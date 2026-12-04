@@ -1595,6 +1595,7 @@ async fn cmd_run_control(
     }
     if (cmd.command_type == "ResumeRun" && commit.state == unleash_domain::RunState::Running)
         || (cmd.command_type == "CancelRun" && commit.state == unleash_domain::RunState::Cancelling)
+        || (cmd.command_type == "PauseRun" && commit.state == unleash_domain::RunState::Blocked)
     {
         super::spawn_mechanical_replay_for_run(state, run_id);
     }

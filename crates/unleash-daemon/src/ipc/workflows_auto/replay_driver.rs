@@ -31,7 +31,8 @@ use unleash_harness::engine::automation::{
 use unleash_protocol::EventCursor;
 use unleash_store::{
     BeginMechanicalActionOutcome, BeginMechanicalActionRequest, FinishMechanicalAfterBatchRequest,
-    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalReplayState, StoreError,
+    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalReplayState,
+    NeutralizeAdmittedReplayBeforeStartRequest, PauseAdmittedReplayBeforeStartRequest, StoreError,
     UnleashStore,
 };
 
@@ -253,7 +254,10 @@ async fn drive_mechanical_run_once(runtime: &MechanicalReplayRuntime, run_id: Ru
             .await;
     match rec_res {
         Ok(Ok(Some(_))) => {}
-        Ok(Ok(None)) => return,
+        Ok(Ok(None)) => {
+            handle_non_running_admitted_worker_if_present(runtime, run_id, None).await;
+            return;
+        }
         Ok(Err(StoreError::ActionOutcomeUnknown { action_id, detail })) => {
             block_run_on_unknown(runtime, run_id, None, &action_id.to_string(), &detail).await;
             return;
@@ -284,7 +288,7 @@ async fn drive_mechanical_run_once(runtime: &MechanicalReplayRuntime, run_id: Ru
         let Some(active) = state.active_reservation.clone() else {
             return;
         };
-        if !start_admitted_worker(runtime, state.worker.replay_worker_id, &active).await {
+        if !start_admitted_worker(runtime, run_id, state.worker.replay_worker_id, &active).await {
             return;
         }
     } else if state.worker.state != "running" {
@@ -319,12 +323,24 @@ async fn handle_non_running_checkpoint(
     runtime: &MechanicalReplayRuntime,
     state: &MechanicalReplayState,
 ) {
-    let Some(ref res) = state.active_reservation else {
-        return;
-    };
     if !matches!(state.run_state.as_str(), "blocked" | "cancelling") {
         return;
     }
+    if state.worker.state == "admitted" {
+        let active_hint = state
+            .active_reservation
+            .as_ref()
+            .map(|res| (state.worker.replay_worker_id, res));
+        if try_neutralize_or_pause_admitted_worker(runtime, state, active_hint).await
+            == BeforeStartAttempt::RetryableRace
+        {
+            handle_non_running_admitted_worker_if_present(runtime, state.run_id, active_hint).await;
+        }
+        return;
+    }
+    let Some(ref res) = state.active_reservation else {
+        return;
+    };
     let pause_requested = state.run_state == "blocked";
     let store = Arc::clone(&runtime.store);
     let worker_id = state.worker.replay_worker_id;
@@ -346,6 +362,121 @@ async fn handle_non_running_checkpoint(
         runtime.publish_cursor(cursor, 2).await;
         stream_notify(runtime.stream_id).notify_waiters();
         runtime.wake_scheduler();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeforeStartAttempt {
+    Applied,
+    RetryableRace,
+    NotApplicable,
+}
+
+async fn handle_non_running_admitted_worker_if_present(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+    active_hint: Option<(ReplayWorkerId, &unleash_store::ActiveMechanicalReservation)>,
+) {
+    for _attempt in 0..2 {
+        let Some(fresh) = load_replay_state(runtime, run_id).await else {
+            return;
+        };
+        if !matches!(fresh.run_state.as_str(), "blocked" | "cancelling")
+            || fresh.worker.state != "admitted"
+        {
+            return;
+        }
+        if let Some((expected_worker_id, expected_active)) = active_hint {
+            let matches_active = fresh.worker.replay_worker_id == expected_worker_id
+                && fresh.active_reservation.as_ref().is_some_and(|cur| {
+                    cur.reservation_id == expected_active.reservation_id
+                        && cur.lease_id == expected_active.lease_id
+                        && cur.fence == expected_active.fence
+                });
+            if !matches_active {
+                return;
+            }
+        }
+        match try_neutralize_or_pause_admitted_worker(runtime, &fresh, active_hint).await {
+            BeforeStartAttempt::Applied | BeforeStartAttempt::NotApplicable => return,
+            BeforeStartAttempt::RetryableRace => {}
+        }
+    }
+}
+
+async fn try_neutralize_or_pause_admitted_worker(
+    runtime: &MechanicalReplayRuntime,
+    state: &MechanicalReplayState,
+    active_hint: Option<(ReplayWorkerId, &unleash_store::ActiveMechanicalReservation)>,
+) -> BeforeStartAttempt {
+    if state.worker.state != "admitted" {
+        return BeforeStartAttempt::NotApplicable;
+    }
+    let (worker_id, active) = if let Some((wid, res)) = active_hint {
+        if state.worker.replay_worker_id != wid {
+            return BeforeStartAttempt::NotApplicable;
+        }
+        (wid, res.clone())
+    } else {
+        let Some(res) = state.active_reservation.clone() else {
+            return BeforeStartAttempt::NotApplicable;
+        };
+        (state.worker.replay_worker_id, res)
+    };
+    let run_id = state.run_id;
+    let run_rev = state.run_revision;
+    let worker_rev = state.worker.revision;
+    let run_state = state.run_state.clone();
+    let store = Arc::clone(&runtime.store);
+    let outcome = tokio::task::spawn_blocking(move || match run_state.as_str() {
+        "cancelling" => store.neutralize_admitted_replay_before_start(
+            NeutralizeAdmittedReplayBeforeStartRequest {
+                run_id,
+                replay_worker_id: worker_id,
+                reservation_id: active.reservation_id,
+                lease_id: active.lease_id,
+                expected_fence: active.fence,
+                expected_run_revision: run_rev,
+                expected_worker_revision: worker_rev,
+            },
+        ),
+        "blocked" => {
+            store.pause_admitted_replay_before_start(PauseAdmittedReplayBeforeStartRequest {
+                run_id,
+                replay_worker_id: worker_id,
+                reservation_id: active.reservation_id,
+                lease_id: active.lease_id,
+                expected_fence: active.fence,
+                expected_run_revision: run_rev,
+                expected_worker_revision: worker_rev,
+            })
+        }
+        _ => Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "état run non admissible avant démarrage".to_owned(),
+        }),
+    })
+    .await;
+    match outcome {
+        Ok(Ok(cursor)) => {
+            runtime.publish_cursor(cursor, 2).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+            BeforeStartAttempt::Applied
+        }
+        Ok(Err(StoreError::RevisionConflict { .. } | StoreError::InvalidArgument { .. })) => {
+            BeforeStartAttempt::RetryableRace
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                %run_id,
+                %worker_id,
+                %err,
+                "Neutralisation ou pause avant démarrage replay différée"
+            );
+            BeforeStartAttempt::NotApplicable
+        }
+        Err(_) => BeforeStartAttempt::NotApplicable,
     }
 }
 
@@ -429,7 +560,7 @@ async fn admit_and_start_worker(
                         lease_id: commit.lease.lease_id,
                         fence: commit.lease.fence,
                     };
-                    if !start_admitted_worker(runtime, worker_id, &active).await {
+                    if !start_admitted_worker(runtime, run_id, worker_id, &active).await {
                         return false;
                     }
                     state.active_reservation = Some(active);
@@ -446,8 +577,20 @@ async fn admit_and_start_worker(
                 }
                 if fresh.run_state != "running" || fresh.worker.state != "queued" {
                     *state = fresh;
-                    return state.run_state == "running"
-                        && matches!(state.worker.state.as_str(), "admitted" | "running");
+                    if state.run_state == "running" && state.worker.state == "admitted" {
+                        if let Some(active) = state.active_reservation.clone() {
+                            return start_admitted_worker(runtime, run_id, worker_id, &active)
+                                .await;
+                        }
+                        return false;
+                    }
+                    if matches!(state.run_state.as_str(), "cancelling" | "blocked")
+                        && state.worker.state == "admitted"
+                    {
+                        handle_non_running_admitted_worker_if_present(runtime, run_id, None).await;
+                        return false;
+                    }
+                    return state.run_state == "running" && state.worker.state == "running";
                 }
                 tokio::select! {
                     biased;
@@ -480,6 +623,7 @@ async fn admit_and_start_worker(
 
 async fn start_admitted_worker(
     runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
     worker_id: ReplayWorkerId,
     active: &unleash_store::ActiveMechanicalReservation,
 ) -> bool {
@@ -498,6 +642,12 @@ async fn start_admitted_worker(
         }
         Ok(Err(err)) => {
             tracing::warn!(%worker_id, %err, "Démarrage worker replay admis refusé");
+            handle_non_running_admitted_worker_if_present(
+                runtime,
+                run_id,
+                Some((worker_id, active)),
+            )
+            .await;
             false
         }
         Err(_) => false,
@@ -1220,5 +1370,535 @@ async fn fail_run_and_notify(
         runtime.publish_cursor(cursor, 2).await;
         stream_notify(runtime.stream_id).notify_waiters();
         runtime.wake_scheduler();
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests déterministes du pilote replay avant démarrage"
+)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use unleash_domain::{
+        ActorId, CommandId, CompletionPolicy, DaemonInstanceId, MissionId, MissionState, PoolId,
+        ProjectId, RequestId, Revision, RunState,
+    };
+    use unleash_protocol::{
+        CommandEnvelope, EventEnvelope, ProtocolVersion, ReceiptState, canonicalize_to_vec,
+    };
+    use unleash_store::{
+        AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind, CallerAuthority,
+        CallerRole, CommandMutation, CommitCommandRequest, ExecutionPoolParams,
+        PrepareObjectRequest, PublishObjectReferenceRequest, StoreConfig, WriteCriticality,
+        budgets::BudgetReservationRequest,
+        ensure_global_execution_pool_tx,
+        workflow_simulations::{CancelRunRequest, PauseRunRequest, ResumeRunRequest},
+    };
+    use unleash_testkit::local_test_dir;
+    use uuid::Uuid;
+
+    const DRIVER_WF_VERSION: &str = "wf.driver.test:v1";
+
+    struct DriverTestBench {
+        _dir: tempfile::TempDir,
+        caller: CallerAuthority,
+        project: ProjectId,
+        mission: MissionId,
+        pool: PoolId,
+        scope_hash: Sha256Digest,
+        runtime: MechanicalReplayRuntime,
+        next_seq: u128,
+    }
+
+    fn retain_test_object(
+        store: &UnleashStore,
+        bytes: &[u8],
+        kind: &str,
+        owner: &str,
+        field: &str,
+    ) -> Sha256Digest {
+        let hash = Sha256Digest::from_bytes(bytes);
+        let prepared = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: hash,
+                byte_length: u64::try_from(bytes.len()).unwrap(),
+                media_type: "application/json".to_owned(),
+                owner_kind: kind.to_owned(),
+                owner_id: owner.to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&prepared, bytes).unwrap();
+        store
+            .publish_owned_object_reference(PublishObjectReferenceRequest {
+                pin_id: prepared.pin_id,
+                object_hash: prepared.object_hash,
+                object_generation: prepared.object_generation,
+                owner_kind: kind.to_owned(),
+                owner_id: owner.to_owned(),
+                source_field: field.to_owned(),
+            })
+            .unwrap();
+        hash
+    }
+
+    impl DriverTestBench {
+        fn new(prefix: &str) -> Self {
+            let dir = local_test_dir(prefix).unwrap();
+            let store = Arc::new(UnleashStore::open(StoreConfig::new(dir.path())).unwrap());
+            let (_, prev, ev) = store
+                .enter_daemon_recovery("boot-driver-1", DaemonInstanceId::from_u128(0x00D0_0001))
+                .unwrap();
+            store
+                .finish_daemon_recovery(prev, ev.event_id, Vec::new())
+                .unwrap();
+
+            let ids = Arc::clone(&store.config().id_generator);
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                    ensure_global_execution_pool_tx(tx, ids.as_ref())
+                })
+                .unwrap();
+            let pool = store.global_execution_pool_id().unwrap();
+            store
+                .configure_execution_pool(ExecutionPoolParams {
+                    pool_id: pool,
+                    requested_limit: 1,
+                    ..ExecutionPoolParams::default()
+                })
+                .unwrap();
+
+            let actor = ActorId::new("user:replay-driver-test").unwrap();
+            store
+                .register_principal(actor.as_str(), "user", actor.as_str())
+                .unwrap();
+            let caller = CallerAuthority {
+                actor_id: actor.clone(),
+                role: CallerRole::HumanOperator,
+            };
+            let project = ProjectId::from_u128(0xD500_0001);
+            let mission = MissionId::from_u128(0xD500_0002);
+            let daemon = store.daemon_state().unwrap();
+            let (drain_started_tx, _) = watch::channel(false);
+            let runtime = MechanicalReplayRuntime {
+                store: Arc::clone(&store),
+                subscriptions: SubscriptionHub::new(64),
+                last_published_seq: Arc::new(AsyncMutex::new(None)),
+                activity: BrokerActivity::new(),
+                workers: ManagedWorkers::default(),
+                drain_started_tx,
+                mode: Arc::new(RwLock::new(DaemonMode::Ready)),
+                stream_id: daemon.stream_id,
+            };
+
+            let workflow = json!({
+                "schema_version": "unleash.workflow.v1.2",
+                "workflow_id": "wf.driver.test",
+                "version": 1,
+                "name": "Driver pre-start test",
+                "description": "Synthetic local observation workflow; no model.",
+                "model_policy": "forbidden",
+                "bindings": {},
+                "budget": {
+                    "max_duration_seconds": 60,
+                    "max_step_activations": 10,
+                    "max_llm_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_microusd": 0,
+                    "max_agent_executions": 0,
+                    "max_concurrent_action_executions": 1
+                },
+                "body": {
+                    "id": "journey",
+                    "kind": "sequence",
+                    "steps": [{
+                        "id": "observe_0",
+                        "kind": "action",
+                        "operation": {"id": "demo.data.observe", "version": 1},
+                        "contract_profile": {"id": "demo.contract.observe", "version": 1},
+                        "scope_key": "implementation",
+                        "inputs": {},
+                        "timeout_seconds": 5,
+                        "max_attempts": 1,
+                        "retry_policy": "never"
+                    }]
+                },
+                "completion": {
+                    "success_when": {
+                        "op": "eq",
+                        "path": "/results/journey/status",
+                        "value": "succeeded"
+                    }
+                }
+            });
+            let wf_bytes = canonicalize_to_vec(&workflow).unwrap();
+            let wf_hash = retain_test_object(
+                &store,
+                &wf_bytes,
+                "workflow_version",
+                DRIVER_WF_VERSION,
+                "content_hash",
+            );
+
+            let scope_doc = json!({
+                "schema_version": 1,
+                "mission_id": mission,
+                "mission_revision": 1,
+                "scopes": {"implementation": {"scope_id": project, "scope_revision": 1}},
+            });
+            let scope_bytes = canonicalize_to_vec(&scope_doc).unwrap();
+            let scope_hash = retain_test_object(
+                &store,
+                &scope_bytes,
+                "mission",
+                &mission.to_string(),
+                "scope_manifest:1",
+            );
+
+            let bench = Self {
+                _dir: dir,
+                caller: caller.clone(),
+                project,
+                mission,
+                pool,
+                scope_hash,
+                runtime,
+                next_seq: 100,
+            };
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: actor.clone(),
+                    envelope: bench.make_env(
+                        1,
+                        project.as_uuid(),
+                        Revision::INITIAL,
+                        "CreateProject",
+                        json!({}),
+                    ),
+                    target_aggregate: AggregateKind::Project,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::CreateProject {
+                        project_id: project,
+                        name: "driver fixture".to_owned(),
+                        weight: 1,
+                    },
+                    events: vec![],
+                    capacity_reservations: vec![],
+                    budget_reservations: vec![],
+                })
+                .unwrap();
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: actor.clone(),
+                    envelope: bench.make_env(
+                        2,
+                        mission.as_uuid(),
+                        Revision::INITIAL,
+                        "CreateMission",
+                        json!({}),
+                    ),
+                    target_aggregate: AggregateKind::Mission,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::CreateMission {
+                        mission_id: mission,
+                        goal_id: None,
+                        project_id: project,
+                        owner_principal_id: Some(actor.as_str().to_owned()),
+                        owner_agent_id: None,
+                        completion_policy: CompletionPolicy::Mechanical,
+                        state: MissionState::Active,
+                    },
+                    events: vec![],
+                    capacity_reservations: vec![],
+                    budget_reservations: vec![],
+                })
+                .unwrap();
+            store
+                .register_workflow_version(DRIVER_WF_VERSION, "published", wf_hash)
+                .unwrap();
+            bench
+        }
+
+        fn alloc_seq(&mut self) -> u128 {
+            self.next_seq += 1;
+            self.next_seq
+        }
+
+        fn make_env(
+            &self,
+            seq: u128,
+            aggregate_id: Uuid,
+            expected_revision: Revision,
+            command_type: &str,
+            payload: Value,
+        ) -> CommandEnvelope {
+            CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq),
+                command_id: CommandId::from_u128(seq),
+                authority_generation: self.runtime.store.active_authority_generation().unwrap(),
+                actor_ref: Some(self.caller.actor_id.to_string()),
+                project_id: Some(self.project),
+                aggregate_id,
+                expected_revision,
+                command_type: command_type.to_owned(),
+                payload: serde_json::from_value(payload).unwrap(),
+            }
+        }
+
+        fn create_and_start_run(&mut self, run_id: RunId) -> Revision {
+            let create_seq = self.alloc_seq();
+            let create_env = self.make_env(
+                create_seq,
+                run_id.as_uuid(),
+                Revision::INITIAL,
+                "CreateRun",
+                json!({
+                    "mission_id": self.mission,
+                    "mission_revision": 1,
+                    "workflow_version_id": DRIVER_WF_VERSION,
+                    "scope_manifest_hash": self.scope_hash,
+                    "predecessor_run_id": null,
+                    "selection_reason": "driver unit test run",
+                }),
+            );
+            self.runtime
+                .store
+                .create_prepared_workflow_run(create_env, self.caller.clone())
+                .unwrap();
+
+            let start_seq = self.alloc_seq();
+            let start_env = self.make_env(
+                start_seq,
+                run_id.as_uuid(),
+                Revision::new(1),
+                "StartRun",
+                json!({}),
+            );
+            self.runtime
+                .store
+                .start_prepared_workflow_run(start_env, self.caller.clone())
+                .unwrap()
+                .receipt()
+                .new_revision
+        }
+
+        fn admit_worker(
+            &self,
+            run_id: RunId,
+        ) -> (ReplayWorkerId, unleash_store::ActiveMechanicalReservation) {
+            let worker_id = self
+                .runtime
+                .store
+                .inspect_mechanical_replay_state(run_id)
+                .unwrap()
+                .worker
+                .replay_worker_id;
+            assert!(
+                self.runtime
+                    .store
+                    .observe_replay_worker_eligibility(worker_id)
+                    .unwrap()
+                    .is_some()
+            );
+            let snap = self
+                .runtime
+                .store
+                .execution_admission_snapshot(self.pool)
+                .unwrap();
+            let unit = AdmissionUnit::Replay(worker_id);
+            let cand = snap.queued.iter().find(|c| c.unit == unit).unwrap();
+            let mut deltas = BTreeMap::new();
+            deltas.insert(cand.project_id, 0);
+            let (AdmissionOutcome::Admitted(commit), ()) = self
+                .runtime
+                .store
+                .commit_execution_admission_with_report(self.pool, snap.token, move |_| {
+                    Ok((
+                        AdmissionDecision::Admit {
+                            unit,
+                            deficit_deltas: deltas,
+                            consecutive_controls: 0,
+                            budgets: Vec::<BudgetReservationRequest>::new(),
+                        },
+                        (),
+                    ))
+                })
+                .unwrap()
+            else {
+                panic!("expected admitted commit");
+            };
+            let active = unleash_store::ActiveMechanicalReservation {
+                reservation_id: commit.reservation_id,
+                lease_id: commit.lease.lease_id,
+                fence: commit.lease.fence,
+            };
+            (worker_id, active)
+        }
+    }
+
+    async fn drain_published(
+        sub: &mut crate::subscriptions::InternalEventSubscription,
+    ) -> Vec<EventEnvelope> {
+        let mut out = Vec::new();
+        while let Ok(Some(batch)) =
+            tokio::time::timeout(Duration::from_millis(20), sub.next_events()).await
+        {
+            out.extend(batch);
+        }
+        out
+    }
+
+    #[test]
+    fn t_journey_001_daemon_driver_handles_cancel_and_pause_between_admission_and_start() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut bench = DriverTestBench::new("j001-driver-unit");
+
+        let mut sub = bench.runtime.subscriptions.observe_internal();
+
+        // 1) StartRun(A) -> Admit -> CancelRun(A) -> start_admitted_worker neutralise + libère la place.
+        let run_a = RunId::from_u128(0xD001_0001);
+        let run_b = RunId::from_u128(0xD001_0002);
+        let rev_a = bench.create_and_start_run(run_a);
+        let _rev_b = bench.create_and_start_run(run_b);
+        let (worker_a, active_a) = bench.admit_worker(run_a);
+
+        let cancel_seq = bench.alloc_seq();
+        let cancel_commit = bench
+            .runtime
+            .store
+            .cancel_run(CancelRunRequest {
+                command_id: CommandId::from_u128(cancel_seq),
+                request_id: RequestId::from_u128(cancel_seq),
+                actor_id: bench.caller.actor_id.clone(),
+                authority_generation: bench.runtime.store.active_authority_generation().unwrap(),
+                run_id: run_a,
+                expected_revision: rev_a,
+                reconcile_immediately: true,
+                reason: "driver barrier cancel".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(cancel_commit.state, RunState::Cancelling);
+
+        let started = rt.block_on(start_admitted_worker(
+            &bench.runtime,
+            run_a,
+            worker_a,
+            &active_a,
+        ));
+        assert!(!started, "start_admitted_worker must refuse and neutralize");
+
+        let st_a = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_a)
+            .unwrap();
+        assert_eq!(st_a.run_state, "cancelled");
+        assert_eq!(st_a.worker.state, "ended");
+        assert!(st_a.active_reservation.is_none());
+
+        let evs = rt.block_on(drain_published(&mut sub));
+        let term = evs
+            .iter()
+            .find(|e| e.aggregate_id == run_a.as_uuid() && e.event_type == "RunTerminated")
+            .expect("RunTerminated must be published to subscriptions");
+        assert_eq!(
+            term.payload.get("neutralized_before_start"),
+            Some(&json!(true))
+        );
+        assert!(term.payload.get("recovered_across_epoch").is_none());
+
+        // Pool 1 place est libéré : Run B peut immédiatement s'exécuter jusqu'à succeeded.
+        rt.block_on(drive_mechanical_run_once(&bench.runtime, run_b));
+        let st_b = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_b)
+            .unwrap();
+        assert_eq!(st_b.run_state, "succeeded");
+
+        // 2) StartRun(P) -> Admit -> PauseRun(P) -> drive_mechanical_run_once -> paused -> ResumeRun -> succeeded.
+        let run_p = RunId::from_u128(0xD001_0003);
+        let rev_p = bench.create_and_start_run(run_p);
+        let _admitted_p = bench.admit_worker(run_p);
+
+        let pause_seq = bench.alloc_seq();
+        let pause_commit = bench
+            .runtime
+            .store
+            .pause_run(PauseRunRequest {
+                command_id: CommandId::from_u128(pause_seq),
+                request_id: RequestId::from_u128(pause_seq),
+                actor_id: bench.caller.actor_id.clone(),
+                authority_generation: bench.runtime.store.active_authority_generation().unwrap(),
+                run_id: run_p,
+                expected_revision: rev_p,
+                activities_reconciled: true,
+                reason: "driver barrier pause".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(pause_commit.state, RunState::Blocked);
+
+        // Au réveil (`recover_or_requeue_mechanical_worker` -> None), le driver met proprement en pause.
+        rt.block_on(drive_mechanical_run_once(&bench.runtime, run_p));
+        let paused_p = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_p)
+            .unwrap();
+        assert_eq!(paused_p.run_state, "paused");
+        assert_eq!(paused_p.worker.state, "waiting_durable");
+        assert!(paused_p.active_reservation.is_none());
+        assert!(
+            bench
+                .runtime
+                .store
+                .execution_admission_snapshot(bench.pool)
+                .unwrap()
+                .active
+                .is_empty()
+        );
+        let evs_p = rt.block_on(drain_published(&mut sub));
+        assert!(evs_p.iter().any(|e| {
+            e.aggregate_id == run_p.as_uuid()
+                && e.event_type == "RunPaused"
+                && e.payload.get("neutralized_before_start") == Some(&json!(true))
+                && e.payload.get("recovered_across_epoch").is_none()
+        }));
+
+        let resume_seq = bench.alloc_seq();
+        bench
+            .runtime
+            .store
+            .resume_run(ResumeRunRequest {
+                command_id: CommandId::from_u128(resume_seq),
+                request_id: RequestId::from_u128(resume_seq),
+                actor_id: bench.caller.actor_id.clone(),
+                authority_generation: bench.runtime.store.active_authority_generation().unwrap(),
+                run_id: run_p,
+                expected_revision: paused_p.run_revision,
+                reason: "resume after pre-start pause".to_owned(),
+            })
+            .unwrap();
+        rt.block_on(drive_mechanical_run_once(&bench.runtime, run_p));
+        let done_p = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_p)
+            .unwrap();
+        assert_eq!(done_p.run_state, "succeeded");
     }
 }

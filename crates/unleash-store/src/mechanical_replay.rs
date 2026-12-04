@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, AuthorityGeneration, DaemonEpoch, DaemonMode, Fence, GuardTruth, LeaseId,
     ModelPolicy, ProjectId, ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, RunState,
-    Sha256Digest, StepId, TimestampMs, WaitReason, transition_run,
+    Sequence, Sha256Digest, StepId, TimestampMs, WaitReason, transition_run,
 };
 use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
@@ -23,7 +23,7 @@ use crate::budgets::tx_release_capacity_reservation_verified;
 use crate::commands::{parse_run_state, read_daemon_state_conn, read_daemon_state_tx};
 use crate::leases::{FenceAssertion, tx_release_lease, tx_validate_lease_fence};
 use crate::objects::{
-    read_verified_object_bytes_conn, tx_prepare_object, tx_publish_owned_reference,
+    read_verified_object_bytes_conn, tx_prepare_object, tx_publish_owned_reference, tx_release_pin,
     verify_object_file_before_publish, write_prepared_object_bytes_to_disk,
 };
 use crate::policies_secrets::SubjectKind;
@@ -246,6 +246,46 @@ pub struct FinishMechanicalAfterBatchRequest {
     pub outcome_state: String,
     /// Index exclusif de fin de lot attendu si `observed_success`.
     pub end_exclusive: u64,
+}
+
+/// Requête transactionnelle de neutralisation d'un worker de replay `admitted`
+/// avant tout démarrage face à `CancelRun` (`cancelling` dans la même époque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeutralizeAdmittedReplayBeforeStartRequest {
+    /// Run ciblé (attendu dans l'état `cancelling`).
+    pub run_id: RunId,
+    /// Worker de replay ciblé (attendu dans l'état `admitted`).
+    pub replay_worker_id: ReplayWorkerId,
+    /// Réservation de capacité active exacte du worker.
+    pub reservation_id: ReservationId,
+    /// Bail actif exact du worker.
+    pub lease_id: LeaseId,
+    /// Fence actif attendu (`> 0`).
+    pub expected_fence: Fence,
+    /// Révision optimiste attendue du run (`workflow_runs.revision`).
+    pub expected_run_revision: Revision,
+    /// Révision optimiste attendue du worker (`replay_workers.revision`).
+    pub expected_worker_revision: Revision,
+}
+
+/// Requête transactionnelle de mise en pause avant démarrage d'un worker de replay `admitted`
+/// face à `PauseRun` (`blocked` dans la même époque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseAdmittedReplayBeforeStartRequest {
+    /// Run ciblé (attendu dans l'état `blocked` sur demande de pause).
+    pub run_id: RunId,
+    /// Worker de replay ciblé (attendu dans l'état `admitted`).
+    pub replay_worker_id: ReplayWorkerId,
+    /// Réservation de capacité active exacte du worker.
+    pub reservation_id: ReservationId,
+    /// Bail actif exact du worker.
+    pub lease_id: LeaseId,
+    /// Fence actif attendu (`> 0`).
+    pub expected_fence: Fence,
+    /// Révision optimiste attendue du run (`workflow_runs.revision`).
+    pub expected_run_revision: Revision,
+    /// Révision optimiste attendue du worker (`replay_workers.revision`).
+    pub expected_worker_revision: Revision,
 }
 
 impl UnleashStore {
@@ -835,6 +875,91 @@ impl UnleashStore {
                 )
             }
         })
+    }
+
+    /// Neutralise dans la même époque un worker de replay `admitted` qui n'a jamais démarré
+    /// lorsque son run est passé à `cancelling` (`CancelRun`).
+    ///
+    /// Vérifie atomiquement l'absence d'action non résolue, l'absence d'autre activité active
+    /// sur le run et l'identité exacte `(worker, réservation, bail, fence, révisions, époque)`,
+    /// puis libère la réservation, révoque le bail, termine le worker (`ended`) et passe le run
+    /// à `cancelled` en émettant `RunTerminated` sans `recovered_across_epoch`.
+    ///
+    /// # Errors
+    /// Refuse toute finalisation si le worker a déjà démarré, si le fence/bail/révision/époque
+    /// diverge, si une portée mécanique est gelée, ou si une action/activité reste active.
+    pub fn neutralize_admitted_replay_before_start(
+        &self,
+        req: NeutralizeAdmittedReplayBeforeStartRequest,
+    ) -> Result<EventCursor, StoreError> {
+        let cfg = self.config().clone();
+        let guard = BeforeStartGuard::from(&req);
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx_neutralize_admitted_replay_before_start(tx, &cfg, now, &guard)
+        })
+    }
+
+    /// Met en pause dans la même époque un worker de replay `admitted` qui n'a jamais démarré
+    /// lorsque son run est passé à `blocked` sur demande explicite de pause (`PauseRun`).
+    ///
+    /// Enregistre les observations de checkpoint sur l'état `admitted`, libère la réservation,
+    /// révoque le bail exact, passe le worker en `waiting_durable` (`waiting_owner`, `fence = 0`)
+    /// et le run en `paused` afin que `ResumeRun` puisse le réenfiler avec un nouveau fence.
+    ///
+    /// # Errors
+    /// Refuse la transition si le blocage n'est pas dû à une pause, si le worker a démarré,
+    /// si le fence/bail/révision/époque diverge ou si une action/activité reste active.
+    pub fn pause_admitted_replay_before_start(
+        &self,
+        req: PauseAdmittedReplayBeforeStartRequest,
+    ) -> Result<EventCursor, StoreError> {
+        let cfg = self.config().clone();
+        let guard = BeforeStartGuard::from(&req);
+        let precheck = self.read_snapshot(|conn, _| {
+            verify_admitted_replay_before_start_conn(conn, &cfg, &guard, BeforeStartKind::Pause)
+        })?;
+        let (daemon, status) = precheck;
+        if let Ok(cursor) = status {
+            return Ok(cursor);
+        }
+
+        let obs = ExecutionCheckpointObservation {
+            reservation_id: guard.reservation_id,
+            unit: AdmissionUnit::Replay(guard.replay_worker_id),
+            unit_revision: guard.expected_worker_revision,
+            lease_id: guard.lease_id,
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            fence: guard.expected_fence,
+            boot_identity: daemon.boot_identity,
+            checkpoint_published: cfg.id_generator.new_uuid(),
+            local_model_quiescent: cfg.id_generator.new_uuid(),
+            continuation_neutralized: cfg.id_generator.new_uuid(),
+            resources_disposed: cfg.id_generator.new_uuid(),
+        };
+        let payload = json!({
+            "schema_version": 1,
+            "kind": "mechanical_replay_neutralized_before_start",
+            "reason": "pause_requested",
+            "replay_worker_id": guard.replay_worker_id,
+            "run_id": guard.run_id,
+            "fence": guard.expected_fence,
+        });
+        let Some(staged) =
+            stage_replay_evidence_object(self, &cfg, obs.checkpoint_published, &payload, true)?
+        else {
+            return Err(StoreError::RecoveryInProgress(
+                "pause avant démarrage replay refusée hors mode ready".to_owned(),
+            ));
+        };
+        let pin_id = staged.handle.pin_id.clone();
+        let res = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx_pause_admitted_replay_before_start(tx, &cfg, now, &guard, &obs, &staged)
+        });
+        if res.is_err() {
+            let _ = self.release_pin(&pin_id);
+        }
+        res
     }
 }
 
@@ -1592,6 +1717,18 @@ fn tx_commit_replay_checkpoint(
             "action replay active ou outcome_unknown bloque le checkpoint".to_owned(),
         ));
     }
+    tx_record_replay_checkpoint_evidence(tx, cfg, now, obs, staged)?;
+    let cursor = crate::admission::complete_checkpoint(tx, cfg, now, reservation_id, reason)?;
+    tx_transition_checkpoint_run_state(tx, cfg, now, run_id, pause_requested, cursor)
+}
+
+fn tx_record_replay_checkpoint_evidence(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    obs: &ExecutionCheckpointObservation,
+    staged: &StagedReplayEvidence,
+) -> Result<(), StoreError> {
     tx_upsert_system_principal(tx, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, now)?;
     tx_publish_owned_reference(
         tx,
@@ -1618,9 +1755,793 @@ fn tx_commit_replay_checkpoint(
             ],
         )?;
     }
-    crate::admission::record_checkpoint(tx, now, obs)?;
-    let cursor = crate::admission::complete_checkpoint(tx, cfg, now, reservation_id, reason)?;
-    tx_transition_checkpoint_run_state(tx, cfg, now, run_id, pause_requested, cursor)
+    crate::admission::record_checkpoint(tx, now, obs)
+}
+
+#[derive(Clone, Copy)]
+struct BeforeStartGuard {
+    run_id: RunId,
+    replay_worker_id: ReplayWorkerId,
+    reservation_id: ReservationId,
+    lease_id: LeaseId,
+    expected_fence: Fence,
+    expected_run_revision: Revision,
+    expected_worker_revision: Revision,
+}
+
+impl From<&NeutralizeAdmittedReplayBeforeStartRequest> for BeforeStartGuard {
+    fn from(req: &NeutralizeAdmittedReplayBeforeStartRequest) -> Self {
+        Self {
+            run_id: req.run_id,
+            replay_worker_id: req.replay_worker_id,
+            reservation_id: req.reservation_id,
+            lease_id: req.lease_id,
+            expected_fence: req.expected_fence,
+            expected_run_revision: req.expected_run_revision,
+            expected_worker_revision: req.expected_worker_revision,
+        }
+    }
+}
+
+impl From<&PauseAdmittedReplayBeforeStartRequest> for BeforeStartGuard {
+    fn from(req: &PauseAdmittedReplayBeforeStartRequest) -> Self {
+        Self {
+            run_id: req.run_id,
+            replay_worker_id: req.replay_worker_id,
+            reservation_id: req.reservation_id,
+            lease_id: req.lease_id,
+            expected_fence: req.expected_fence,
+            expected_run_revision: req.expected_run_revision,
+            expected_worker_revision: req.expected_worker_revision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeforeStartKind {
+    Cancel,
+    Pause,
+}
+
+impl BeforeStartKind {
+    const fn expected_run_state(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancelling",
+            Self::Pause => "blocked",
+        }
+    }
+
+    const fn target_run_state(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancelled",
+            Self::Pause => "paused",
+        }
+    }
+
+    const fn target_worker_state(self) -> &'static str {
+        match self {
+            Self::Cancel => "ended",
+            Self::Pause => "waiting_durable",
+        }
+    }
+
+    const fn target_event_type(self) -> &'static str {
+        match self {
+            Self::Cancel => "RunTerminated",
+            Self::Pause => "RunPaused",
+        }
+    }
+}
+
+struct VerifiedBeforeStartContext {
+    project_id: ProjectId,
+    step_id: String,
+    cur_epoch_i64: i64,
+    next_run_rev: Revision,
+    next_worker_rev: Revision,
+}
+
+fn rev_next_i64(rev: Revision) -> Result<(Revision, i64, i64), StoreError> {
+    let cur_i64 = i64::try_from(rev.as_u64()).map_err(|_| invalid("révision hors bornes"))?;
+    let next = rev
+        .as_u64()
+        .checked_add(1)
+        .map(Revision::new)
+        .ok_or_else(|| invalid("révision épuisée"))?;
+    let next_i64 =
+        i64::try_from(next.as_u64()).map_err(|_| invalid("révision suivante hors bornes"))?;
+    Ok((next, cur_i64, next_i64))
+}
+
+fn find_before_start_idempotent_cursor_conn(
+    conn: &Connection,
+    daemon: &DaemonStateRow,
+    guard: &BeforeStartGuard,
+    kind: BeforeStartKind,
+) -> Result<Option<EventCursor>, StoreError> {
+    let Ok((_next_run_rev, _cur_run_i64, next_run_rev_i64)) =
+        rev_next_i64(guard.expected_run_revision)
+    else {
+        return Ok(None);
+    };
+    let Ok((_next_worker_rev, _cur_worker_i64, next_worker_rev_i64)) =
+        rev_next_i64(guard.expected_worker_revision)
+    else {
+        return Ok(None);
+    };
+    let cur_epoch_i64 =
+        i64::try_from(daemon.daemon_epoch.as_u64()).map_err(|_| invalid("époque hors bornes"))?;
+    let expected_fence_i64 =
+        i64::try_from(guard.expected_fence.as_u64()).map_err(|_| invalid("fence hors bornes"))?;
+    let auth_str = daemon.authority_generation.to_string();
+    let run_str = guard.run_id.to_string();
+    let worker_str = guard.replay_worker_id.to_string();
+    let res_str = guard.reservation_id.to_string();
+    let lease_str = guard.lease_id.to_string();
+
+    let post_state_matches: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workflow_runs r
+            JOIN replay_workers w ON w.run_id = r.run_id
+            JOIN capacity_reservations c ON c.owner_type = 'replay_worker' AND c.owner_id = w.replay_worker_id
+            JOIN resource_leases l ON l.owner_type = 'replay_worker' AND l.owner_id = w.replay_worker_id
+            WHERE r.run_id = ?1
+              AND r.state = ?2
+              AND r.revision = ?3
+              AND w.replay_worker_id = ?4
+              AND w.state = ?5
+              AND w.revision = ?6
+              AND w.fence = 0
+              AND w.daemon_epoch = ?7
+              AND w.authority_generation = ?8
+              AND c.reservation_id = ?9
+              AND c.state = 'released'
+              AND c.daemon_epoch = ?7
+              AND c.authority_generation = ?8
+              AND l.lease_id = ?10
+              AND l.state = 'revoked'
+              AND l.fence = ?11
+              AND l.daemon_epoch = ?7
+              AND l.authority_generation = ?8
+        )",
+        params![
+            run_str,
+            kind.target_run_state(),
+            next_run_rev_i64,
+            worker_str,
+            kind.target_worker_state(),
+            next_worker_rev_i64,
+            cur_epoch_i64,
+            auth_str,
+            res_str,
+            lease_str,
+            expected_fence_i64,
+        ],
+        |r| r.get(0),
+    )?;
+    if !post_state_matches {
+        return Ok(None);
+    }
+    if kind == BeforeStartKind::Pause {
+        let has_obs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_checkpoint_observations WHERE reservation_id = ?1)",
+            [&res_str],
+            |r| r.get(0),
+        )?;
+        if !has_obs {
+            return Ok(None);
+        }
+    }
+    let seq_opt: Option<i64> = conn
+        .query_row(
+            "SELECT sequence FROM events
+             WHERE stream_id = ?1
+               AND aggregate_type = 'workflow_run'
+               AND aggregate_id = ?2
+               AND aggregate_revision = ?3
+               AND event_type = ?4
+               AND json_extract(payload_json, '$.neutralized_before_start') = 1
+               AND json_extract(payload_json, '$.worker_id') = ?5
+               AND json_extract(payload_json, '$.recovered_across_epoch') IS NULL
+             ORDER BY sequence DESC LIMIT 1",
+            params![
+                daemon.stream_id.to_string(),
+                run_str,
+                next_run_rev_i64,
+                kind.target_event_type(),
+                worker_str,
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(seq_i64) = seq_opt else {
+        return Ok(None);
+    };
+    let seq = u64::try_from(seq_i64).map_err(|_| invalid("séquence événement négative"))?;
+    Ok(Some(EventCursor::new(daemon.stream_id, Sequence::new(seq))))
+}
+
+fn verify_before_start_pause_block_conn(
+    conn: &Connection,
+    run_str: &str,
+) -> Result<(), StoreError> {
+    let blocked: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.code'),
+                    json_extract(payload_json, '$.has_active_activities')
+             FROM events
+             WHERE aggregate_type = 'workflow_run'
+               AND aggregate_id = ?1
+               AND event_type = 'RunBlocked'
+             ORDER BY sequence DESC LIMIT 1",
+            [run_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((code_opt, has_active_flag)) = blocked else {
+        return Err(invalid(
+            "événement RunBlocked introuvable pour pause avant démarrage",
+        ));
+    };
+    if code_opt.is_some() || has_active_flag != Some(1) {
+        return Err(invalid(
+            "run bloqué hors intention PauseRun : pause avant démarrage refusée",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_before_start_no_blockers_conn(
+    conn: &Connection,
+    run_id: RunId,
+    worker_id: ReplayWorkerId,
+) -> Result<(), StoreError> {
+    let run_str = run_id.to_string();
+    let worker_str = worker_id.to_string();
+    let pending_action: Option<(String, String)> = conn
+        .query_row(
+            "SELECT action_id, state FROM actions
+             WHERE (run_id = ?1
+                    OR replay_worker_id = ?2
+                    OR step_id IN (SELECT step_id FROM step_instances WHERE run_id = ?1)
+                    OR invocation_id IN (SELECT invocation_id FROM invocations WHERE run_id = ?1))
+               AND (state NOT IN ('observed_success', 'observed_failure', 'denied', 'cancelled', 'outcome_unknown')
+                    OR (state = 'outcome_unknown' AND disposition IS NULL))
+             ORDER BY rowid ASC LIMIT 1",
+            params![run_str, worker_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((action_id, state)) = pending_action {
+        return Err(StoreError::CapacityBlocked(format!(
+            "action '{action_id}' dans l'état '{state}' interdit la neutralisation avant démarrage"
+        )));
+    }
+    let other_active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM replay_workers
+            WHERE run_id = ?1 AND replay_worker_id != ?2
+              AND state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+        )
+        OR EXISTS(
+            SELECT 1 FROM invocations
+            WHERE run_id = ?1
+              AND state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+        )
+        OR EXISTS(
+            SELECT 1 FROM invocation_attempts a
+            JOIN invocations i ON i.invocation_id = a.invocation_id
+            WHERE i.run_id = ?1
+              AND a.state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+        )
+        OR EXISTS(
+            SELECT 1 FROM provider_probes
+            WHERE source_run_id = ?1
+              AND state IN ('admitted', 'running', 'reconciling')
+        )",
+        params![run_str, worker_str],
+        |r| r.get(0),
+    )?;
+    if other_active {
+        return Err(StoreError::CapacityBlocked(
+            "autre activité active présente sur le run : neutralisation avant démarrage refusée"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_admitted_replay_before_start_conn(
+    conn: &Connection,
+    cfg: &StoreConfig,
+    guard: &BeforeStartGuard,
+    kind: BeforeStartKind,
+) -> Result<
+    (
+        DaemonStateRow,
+        Result<EventCursor, VerifiedBeforeStartContext>,
+    ),
+    StoreError,
+> {
+    let daemon = read_daemon_state_conn(conn)?;
+    if daemon.mode != DaemonMode::Ready {
+        return Err(StoreError::RecoveryInProgress(
+            "neutralisation replay avant démarrage refusée hors mode ready".to_owned(),
+        ));
+    }
+    if guard.expected_fence.as_u64() == 0 {
+        return Err(StoreError::StaleFence {
+            message: "fence nul interdit pour la neutralisation avant démarrage".to_owned(),
+        });
+    }
+    let run_str = guard.run_id.to_string();
+    let run_row: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT r.state, r.revision, m.project_id
+             FROM workflow_runs r
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE r.run_id = ?1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((run_state, run_rev_i64, proj_str)) = run_row else {
+        return Err(StoreError::NotFound(format!("run replay {}", guard.run_id)));
+    };
+    let project_id: ProjectId = proj_str.parse()?;
+    ensure_mechanical_scopes_not_frozen_tx(conn, cfg, Some(project_id), guard.run_id)?;
+
+    if let Some(cursor) = find_before_start_idempotent_cursor_conn(conn, &daemon, guard, kind)? {
+        return Ok((daemon, Ok(cursor)));
+    }
+
+    if run_state != kind.expected_run_state() {
+        return Err(invalid(&format!(
+            "run '{}' dans l'état '{run_state}' (attendu '{}')",
+            guard.run_id,
+            kind.expected_run_state()
+        )));
+    }
+    if kind == BeforeStartKind::Pause {
+        verify_before_start_pause_block_conn(conn, &run_str)?;
+    }
+    let actual_run_rev =
+        Revision::new(u64::try_from(run_rev_i64).map_err(|_| invalid("révision run négative"))?);
+    if actual_run_rev != guard.expected_run_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: actual_run_rev,
+            expected_revision: guard.expected_run_revision,
+            command_id: None,
+        });
+    }
+
+    let worker_str = guard.replay_worker_id.to_string();
+    let cur_epoch_i64 =
+        i64::try_from(daemon.daemon_epoch.as_u64()).map_err(|_| invalid("époque hors bornes"))?;
+    let auth_str = daemon.authority_generation.to_string();
+
+    let step_id = verify_before_start_worker_conn(
+        conn,
+        guard,
+        &run_str,
+        &worker_str,
+        cur_epoch_i64,
+        &auth_str,
+    )?;
+    verify_before_start_res_and_lease_conn(conn, guard, &worker_str, cur_epoch_i64, &auth_str)?;
+    verify_before_start_no_blockers_conn(conn, guard.run_id, guard.replay_worker_id)?;
+
+    let (next_run_rev, _, _) = rev_next_i64(guard.expected_run_revision)?;
+    let (next_worker_rev, _, _) = rev_next_i64(guard.expected_worker_revision)?;
+    Ok((
+        daemon,
+        Err(VerifiedBeforeStartContext {
+            project_id,
+            step_id,
+            cur_epoch_i64,
+            next_run_rev,
+            next_worker_rev,
+        }),
+    ))
+}
+
+fn verify_before_start_worker_conn(
+    conn: &Connection,
+    guard: &BeforeStartGuard,
+    run_str: &str,
+    worker_str: &str,
+    cur_epoch_i64: i64,
+    auth_str: &str,
+) -> Result<String, StoreError> {
+    let worker_row: Option<(String, String, String, i64, String, i64, i64)> = conn
+        .query_row(
+            "SELECT run_id, step_id, state, daemon_epoch, authority_generation, revision, fence
+             FROM replay_workers WHERE replay_worker_id = ?1",
+            [worker_str],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((w_run, step_id, w_state, w_epoch, w_auth, w_rev_i64, w_fence_i64)) = worker_row
+    else {
+        return Err(StoreError::NotFound(format!(
+            "worker replay {}",
+            guard.replay_worker_id
+        )));
+    };
+    if w_run != run_str {
+        return Err(StoreError::StaleFence {
+            message: "worker replay n'appartient pas au run ciblé".to_owned(),
+        });
+    }
+    if w_auth != auth_str || w_epoch != cur_epoch_i64 {
+        return Err(StoreError::StaleFence {
+            message: "époque ou lignée du worker replay différente de l'incarnation courante"
+                .to_owned(),
+        });
+    }
+    if w_state != "admitted" {
+        return Err(invalid(&format!(
+            "worker replay dans l'état '{w_state}' (attendu 'admitted')"
+        )));
+    }
+    if u64::try_from(w_fence_i64).unwrap_or(0) != guard.expected_fence.as_u64() {
+        return Err(StoreError::StaleFence {
+            message: "fence du worker replay divergent avant démarrage".to_owned(),
+        });
+    }
+    let w_rev =
+        Revision::new(u64::try_from(w_rev_i64).map_err(|_| invalid("révision worker négative"))?);
+    if w_rev != guard.expected_worker_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: w_rev,
+            expected_revision: guard.expected_worker_revision,
+            command_id: None,
+        });
+    }
+    Ok(step_id)
+}
+
+fn verify_before_start_res_and_lease_conn(
+    conn: &Connection,
+    guard: &BeforeStartGuard,
+    worker_str: &str,
+    cur_epoch_i64: i64,
+    auth_str: &str,
+) -> Result<(), StoreError> {
+    let cap_row: Option<(String, String, String, String, i64)> = conn
+        .query_row(
+            "SELECT owner_type, owner_id, state, authority_generation, daemon_epoch
+             FROM capacity_reservations WHERE reservation_id = ?1",
+            [guard.reservation_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((c_owner_type, c_owner_id, c_state, c_auth, c_epoch)) = cap_row else {
+        return Err(StoreError::StaleFence {
+            message: "réservation replay introuvable avant démarrage".to_owned(),
+        });
+    };
+    if c_owner_type != "replay_worker"
+        || c_owner_id != worker_str
+        || c_state != "held"
+        || c_auth != auth_str
+        || c_epoch != cur_epoch_i64
+    {
+        return Err(StoreError::StaleFence {
+            message: "réservation de capacité replay non détenue ou propriétaire divergent"
+                .to_owned(),
+        });
+    }
+
+    let lease_row: Option<(String, String, String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT owner_type, owner_id, state, fence, daemon_epoch, authority_generation
+             FROM resource_leases WHERE lease_id = ?1",
+            [guard.lease_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((l_owner_type, l_owner_id, l_state, l_fence_i64, l_epoch, l_auth)) = lease_row else {
+        return Err(StoreError::StaleFence {
+            message: "bail replay introuvable avant démarrage".to_owned(),
+        });
+    };
+    if l_owner_type != "replay_worker"
+        || l_owner_id != worker_str
+        || l_state != "held"
+        || u64::try_from(l_fence_i64).unwrap_or(0) != guard.expected_fence.as_u64()
+        || l_epoch != cur_epoch_i64
+        || l_auth != auth_str
+    {
+        return Err(StoreError::StaleFence {
+            message: "bail replay invalide, révoqué, expiré d'époque ou de mauvais fence"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn tx_release_and_revoke_before_start(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    daemon: &DaemonStateRow,
+    guard: &BeforeStartGuard,
+    cur_epoch_i64: i64,
+) -> Result<(), StoreError> {
+    tx_release_capacity_reservation_verified(tx, now, guard.reservation_id)?;
+    let fence_i64 =
+        i64::try_from(guard.expected_fence.as_u64()).map_err(|_| invalid("fence hors bornes"))?;
+    let lease_changed = tx.execute(
+        "UPDATE resource_leases
+         SET state = 'revoked'
+         WHERE lease_id = ?1
+           AND owner_type = 'replay_worker'
+           AND owner_id = ?2
+           AND state = 'held'
+           AND fence = ?3
+           AND daemon_epoch = ?4
+           AND authority_generation = ?5",
+        params![
+            guard.lease_id.to_string(),
+            guard.replay_worker_id.to_string(),
+            fence_i64,
+            cur_epoch_i64,
+            daemon.authority_generation.to_string(),
+        ],
+    )?;
+    if lease_changed != 1 {
+        return Err(StoreError::StaleFence {
+            message: "bail replay modifié concurremment avant révocation".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mise à jour atomique commune worker+run avant démarrage pour CancelRun et PauseRun"
+)]
+fn tx_update_worker_and_run_before_start(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    daemon: &DaemonStateRow,
+    guard: &BeforeStartGuard,
+    ctx: &VerifiedBeforeStartContext,
+    kind: BeforeStartKind,
+    target_run_state: RunState,
+    checkpoint_hash: Option<&str>,
+) -> Result<(), StoreError> {
+    let (_, cur_worker_i64, next_worker_i64) = rev_next_i64(guard.expected_worker_revision)?;
+    let (_, cur_run_i64, next_run_i64) = rev_next_i64(guard.expected_run_revision)?;
+    let fence_i64 =
+        i64::try_from(guard.expected_fence.as_u64()).map_err(|_| invalid("fence hors bornes"))?;
+    let run_str = guard.run_id.to_string();
+    let clear_admission_class = i64::from(kind == BeforeStartKind::Cancel);
+    let wait_reason_target = (kind == BeforeStartKind::Pause).then_some("waiting_owner");
+
+    let worker_changed = tx.execute(
+        "UPDATE replay_workers
+         SET state = ?1,
+             wait_reason = ?2,
+             admission_class = CASE WHEN ?3 = 1 THEN NULL ELSE admission_class END,
+             fence = 0,
+             checkpoint_hash = COALESCE(?4, checkpoint_hash),
+             revision = ?5
+         WHERE replay_worker_id = ?6
+           AND run_id = ?7
+           AND state = 'admitted'
+           AND fence = ?8
+           AND revision = ?9
+           AND daemon_epoch = ?10
+           AND authority_generation = ?11",
+        params![
+            kind.target_worker_state(),
+            wait_reason_target,
+            clear_admission_class,
+            checkpoint_hash,
+            next_worker_i64,
+            guard.replay_worker_id.to_string(),
+            run_str,
+            fence_i64,
+            cur_worker_i64,
+            ctx.cur_epoch_i64,
+            daemon.authority_generation.to_string(),
+        ],
+    )?;
+    if worker_changed != 1 {
+        return Err(StoreError::StaleFence {
+            message: "worker replay modifié concurremment avant transition".to_owned(),
+        });
+    }
+
+    match kind {
+        BeforeStartKind::Cancel => {
+            tx.execute(
+                "UPDATE step_instances SET state = 'cancelled', revision = revision + 1
+                 WHERE run_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                [&run_str],
+            )?;
+            tx.execute(
+                "UPDATE workflow_timers SET state = 'cancelled', revision = revision + 1
+                 WHERE run_id = ?1 AND state = 'armed'",
+                [&run_str],
+            )?;
+        }
+        BeforeStartKind::Pause => {
+            tx.execute(
+                "UPDATE step_instances SET state = 'ready', revision = revision + 1
+                 WHERE step_id = ?1 AND run_id = ?2 AND state IN ('running', 'queued')",
+                params![ctx.step_id, run_str],
+            )?;
+        }
+    }
+
+    let ended_at_opt = (kind == BeforeStartKind::Cancel).then_some(now.as_i64());
+    let run_changed = tx.execute(
+        "UPDATE workflow_runs
+         SET state = ?1,
+             revision = ?2,
+             ended_at_ms = CASE WHEN ?3 IS NOT NULL THEN COALESCE(ended_at_ms, ?3) ELSE ended_at_ms END
+         WHERE run_id = ?4
+           AND state = ?5
+           AND revision = ?6",
+        params![
+            target_run_state.to_string(),
+            next_run_i64,
+            ended_at_opt,
+            run_str,
+            kind.expected_run_state(),
+            cur_run_i64,
+        ],
+    )?;
+    if run_changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: ctx.next_run_rev,
+            expected_revision: guard.expected_run_revision,
+            command_id: None,
+        });
+    }
+    Ok(())
+}
+
+fn tx_neutralize_admitted_replay_before_start(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    guard: &BeforeStartGuard,
+) -> Result<EventCursor, StoreError> {
+    let (daemon, status) =
+        verify_admitted_replay_before_start_conn(tx, cfg, guard, BeforeStartKind::Cancel)?;
+    let ctx = match status {
+        Ok(cursor) => return Ok(cursor),
+        Err(ctx) => ctx,
+    };
+    let cancelled = transition_run(RunState::Cancelling, RunEvent::CancellationReconciled)?;
+    tx_release_and_revoke_before_start(tx, now, &daemon, guard, ctx.cur_epoch_i64)?;
+    tx_update_worker_and_run_before_start(
+        tx,
+        now,
+        &daemon,
+        guard,
+        &ctx,
+        BeforeStartKind::Cancel,
+        cancelled,
+        None,
+    )?;
+
+    append_internal_event(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        guard.run_id.as_uuid(),
+        ctx.next_run_rev,
+        Some(ctx.project_id),
+        "RunTerminated",
+        &json!({
+            "run_id": guard.run_id,
+            "state": "cancelled",
+            "ended_at_ms": now,
+            "neutralized_before_start": true,
+            "worker_id": guard.replay_worker_id,
+        }),
+    )
+}
+
+fn tx_pause_admitted_replay_before_start(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    guard: &BeforeStartGuard,
+    obs: &ExecutionCheckpointObservation,
+    staged: &StagedReplayEvidence,
+) -> Result<EventCursor, StoreError> {
+    let (daemon, status) =
+        verify_admitted_replay_before_start_conn(tx, cfg, guard, BeforeStartKind::Pause)?;
+    let ctx = match status {
+        Ok(cursor) => {
+            tx_release_pin(tx, now, &staged.handle.pin_id)?;
+            return Ok(cursor);
+        }
+        Err(ctx) => ctx,
+    };
+    let paused = transition_run(
+        RunState::Blocked,
+        RunEvent::ResolveBlock {
+            resolved_guard: None,
+            pause_requested: true,
+        },
+    )?;
+    tx_record_replay_checkpoint_evidence(tx, cfg, now, obs, staged)?;
+    tx_release_and_revoke_before_start(tx, now, &daemon, guard, ctx.cur_epoch_i64)?;
+    let checkpoint_hash_str = staged.hash.to_string();
+    tx_update_worker_and_run_before_start(
+        tx,
+        now,
+        &daemon,
+        guard,
+        &ctx,
+        BeforeStartKind::Pause,
+        paused,
+        Some(checkpoint_hash_str.as_str()),
+    )?;
+
+    let _ = append_internal_event(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        "replay_worker",
+        guard.replay_worker_id.as_uuid(),
+        ctx.next_worker_rev,
+        Some(ctx.project_id),
+        "ReplayWorkerCheckpointed",
+        &json!({
+            "reservation_id": guard.reservation_id,
+            "checkpoint_evidence": obs.checkpoint_published,
+            "neutralization_evidence": obs.continuation_neutralized,
+            "wait_reason": WaitReason::WaitingOwner,
+            "neutralized_before_start": true,
+        }),
+    )?;
+    append_internal_event(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        guard.run_id.as_uuid(),
+        ctx.next_run_rev,
+        Some(ctx.project_id),
+        "RunPaused",
+        &json!({
+            "run_id": guard.run_id,
+            "state": "paused",
+            "reason": "pause_requested",
+            "neutralized_before_start": true,
+            "worker_id": guard.replay_worker_id,
+        }),
+    )
 }
 
 fn tx_transition_checkpoint_run_state(

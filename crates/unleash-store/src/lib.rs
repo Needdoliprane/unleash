@@ -147,6 +147,7 @@ pub use mechanical_replay::{
     ActiveMechanicalReservation, BeginMechanicalActionOutcome, BeginMechanicalActionRequest,
     FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
     MechanicalAutomationInputs, MechanicalReplayState, MechanicalReplayWorkerRow,
+    NeutralizeAdmittedReplayBeforeStartRequest, PauseAdmittedReplayBeforeStartRequest,
     REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, ReplayActionRecord,
 };
 pub use mission_scope::PreparedMissionScope;
