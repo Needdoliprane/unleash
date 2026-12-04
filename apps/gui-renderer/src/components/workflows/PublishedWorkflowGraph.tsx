@@ -1,11 +1,162 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Button } from "react-aria-components";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
-import { asRecord, readOptionalNumber, readOptionalString, readString } from "../../spaces/shared";
+import {
+  asRecord,
+  CommandFeedbackBox,
+  extractErrorDetails,
+  readOptionalNumber,
+  readOptionalString,
+  readString,
+  useSpaceCommand,
+} from "../../spaces/shared";
 import { WorkflowGraph } from "./WorkflowGraph";
 import { buildWorkflowGraph, parseWorkflowSource } from "./workflowGraphModel";
+import {
+  readWorkflowExportRef,
+  readWorkflowVersionExport,
+  VERSION_DIGEST,
+} from "./workflowVersionExport";
+
+type ExportRead = {
+  reference: string;
+  attempt: number;
+  result: { graph: NonNullable<ReturnType<typeof buildWorkflowGraph>> } | { error: string };
+};
+
+function WorkflowExportGraph({
+  transport,
+  projectId,
+  versionId,
+  digest,
+  title,
+  visibility,
+}: {
+  transport: TransportAdapter;
+  projectId: string;
+  versionId: string;
+  digest: string;
+  title: string;
+  visibility: string;
+}) {
+  const command = useSpaceCommand(transport);
+  const reference = readWorkflowExportRef(command.state);
+  const [read, setRead] = useState<ExportRead | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const current = read && read.reference === reference && read.attempt === attempt ? read : null;
+
+  useEffect(() => {
+    if (!reference) return;
+    const cancel = new AbortController();
+    async function readExport(ref: string) {
+      try {
+        const document = await readWorkflowVersionExport(
+          transport,
+          projectId,
+          versionId,
+          digest,
+          ref,
+          cancel.signal,
+        );
+        const graph = buildWorkflowGraph(document, visibility);
+        if (!graph) throw new Error("L’export ne contient pas d’étapes affichables.");
+        if (!cancel.signal.aborted) setRead({ reference: ref, attempt, result: { graph } });
+      } catch (error) {
+        if (!cancel.signal.aborted) {
+          setRead({
+            reference: ref,
+            attempt,
+            result: { error: extractErrorDetails(error).message },
+          });
+        }
+      }
+    }
+    void readExport(reference);
+    return () => {
+      cancel.abort();
+    };
+  }, [attempt, digest, projectId, reference, transport, versionId, visibility]);
+
+  if (current && "graph" in current.result) {
+    return (
+      <WorkflowGraph
+        title={title}
+        description="Graphe issu de l’export expurgé de la version publiée."
+        graph={current.result.graph}
+      />
+    );
+  }
+  const canCreate =
+    command.state.kind === "idle" ||
+    command.state.kind === "submitting" ||
+    command.state.kind === "refused";
+  return (
+    <div className="space-stack" role="group" aria-label="Export du workflow">
+      {canCreate ? (
+        <>
+          <p>
+            La source de la révision validée est indisponible. Le daemon peut enregistrer un export
+            local expurgé de cette version pour en afficher les étapes.
+          </p>
+          <div className="space-actions">
+            <Button
+              className="control-button"
+              isPending={command.state.kind === "submitting"}
+              onPress={() => {
+                void command.submit("ExportBundle", {
+                  projectId,
+                  payload: {
+                    target_ref: { kind: "workflow_version", id: versionId, digest },
+                    format: "json",
+                    include_dependencies: false,
+                  },
+                });
+              }}
+            >
+              Créer un export local et afficher les étapes
+            </Button>
+          </div>
+        </>
+      ) : null}
+      {reference ? (
+        current && "error" in current.result ? (
+          <div className="space-actions">
+            <p role="alert">{current.result.error}</p>
+            <Button
+              className="control-button"
+              onPress={() => {
+                setAttempt((value) => value + 1);
+              }}
+            >
+              Relire l’export
+            </Button>
+          </div>
+        ) : (
+          <p role="status">Lecture de l’export…</p>
+        )
+      ) : (
+        <CommandFeedbackBox
+          state={command.state}
+          testId="workflow-export-feedback"
+          onInspectReceipt={() => {
+            void command.inspectReceipt();
+          }}
+          onRetryPreserved={() => {
+            void command.retryPreserved();
+          }}
+        />
+      )}
+      {!reference &&
+      command.state.kind === "receipt" &&
+      command.state.receipt.state === "completed" ? (
+        <p role="alert">Le reçu de l’export est incomplet. Les étapes restent indisponibles.</p>
+      ) : null}
+    </div>
+  );
+}
 
 export function PublishedWorkflowGraph({
   transport,
@@ -33,10 +184,9 @@ export function PublishedWorkflowGraph({
     version && version.workflow_version_id === versionId
       ? readOptionalString(version, "content_hash")
       : null;
+  const exactDigest = versionDigest && (!digest || versionDigest === digest) ? versionDigest : null;
   const reportId =
-    version && versionDigest && (!digest || versionDigest === digest)
-      ? readOptionalString(version, "validation_report_id")
-      : null;
+    version && exactDigest ? readOptionalString(version, "validation_report_id") : null;
   const reportRequest = useMemo<GuiQueryInput | null>(
     () =>
       reportId
@@ -105,6 +255,19 @@ export function PublishedWorkflowGraph({
       <p className="space-muted" role="status">
         Lecture de la définition…
       </p>
+    );
+  }
+  if (exactDigest && VERSION_DIGEST.test(exactDigest) && version) {
+    return (
+      <WorkflowExportGraph
+        key={`${projectId}/${versionId}/${exactDigest}`}
+        transport={transport}
+        projectId={projectId}
+        versionId={versionId}
+        digest={exactDigest}
+        title={title}
+        visibility={readString(version, "visibility", "published")}
+      />
     );
   }
   return (

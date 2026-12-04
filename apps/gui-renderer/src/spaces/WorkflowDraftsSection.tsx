@@ -215,7 +215,9 @@ export function WorkflowDraftsSection({
   const [draftReadError, setDraftReadError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [published, setPublished] = useState(false);
-  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<{ id: string; visible: boolean } | null>(
+    null,
+  );
   const expert = useRef<HTMLDetailsElement>(null);
   const sourceEditor = useRef<HTMLTextAreaElement>(null);
   const [draftRevision, setDraftRevision] = useState<number>(0);
@@ -513,7 +515,7 @@ export function WorkflowDraftsSection({
     draftsRead.state === "ready"
       ? draftsRead.data.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
       : [];
-  const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion);
+  const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion?.id);
   const blockingCommand =
     cmd.state.kind === "submitting" ||
     cmd.state.kind === "outcome_unknown" ||
@@ -1037,14 +1039,19 @@ export function WorkflowDraftsSection({
                     {wf.versionId ? (
                       <Button
                         className="control-button"
-                        aria-pressed={selectedVersion === wf.versionId}
+                        aria-pressed={
+                          selectedVersion?.id === wf.versionId && selectedVersion.visible
+                        }
                         onPress={() => {
-                          setSelectedVersion(
-                            selectedVersion === wf.versionId ? null : wf.versionId,
-                          );
+                          setSelectedVersion((current) => ({
+                            id: wf.versionId,
+                            visible: current?.id === wf.versionId ? !current.visible : true,
+                          }));
                         }}
                       >
-                        {selectedVersion === wf.versionId ? "Masquer le graphe" : "Voir le graphe"}
+                        {selectedVersion?.id === wf.versionId && selectedVersion.visible
+                          ? "Masquer le graphe"
+                          : "Voir le graphe"}
                       </Button>
                     ) : null}
                   </li>
@@ -1052,13 +1059,15 @@ export function WorkflowDraftsSection({
               </ul>
             )}
           </QueryStateView>
-          {selectedPublished ? (
-            <PublishedWorkflowGraph
-              transport={transport}
-              projectId={activeProject}
-              versionId={selectedPublished.versionId}
-              digest={selectedPublished.digest}
-            />
+          {selectedPublished && selectedVersion ? (
+            <div hidden={!selectedVersion.visible}>
+              <PublishedWorkflowGraph
+                transport={transport}
+                projectId={activeProject}
+                versionId={selectedPublished.versionId}
+                digest={selectedPublished.digest}
+              />
+            </div>
           ) : null}
         </section>
       ) : null}

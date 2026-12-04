@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
 import { buildWorkflowGraph } from "../components/workflows/workflowGraphModel";
-import type { QueryResponse } from "../ipc/types";
+import type { CommandReceipt, QueryResponse } from "../ipc/types";
+import { WorkflowDraftsSection } from "../spaces/WorkflowDraftsSection";
 import { WorkflowsSpace } from "../spaces/WorkflowsSpace";
 import { FixtureTransport } from "../test/fixtureTransport";
 
@@ -53,6 +54,69 @@ const projection = {
 
 function response(result: unknown): QueryResponse {
   return { request_id: reportId, watermark: null, result };
+}
+
+const versionId = "00000000-0000-4000-8000-000000000104";
+const exportId = "00000000-0000-4000-8000-000000000105";
+const exportQueries = {
+  GetWorkflowVersion: response({
+    workflow_version_id: versionId,
+    publication_project_id: projectId,
+    content_hash: digest,
+    visibility: "published",
+  }),
+};
+const firstBlockSize = 256 * 1024;
+const exportBytes = new TextEncoder().encode(
+  JSON.stringify({
+    schema_version: 1,
+    kind: "bundle_export",
+    export_id: exportId,
+    target_ref: { kind: "workflow_version", id: versionId, digest },
+    secrets_redacted: true,
+    bundle_content: " ".repeat(firstBlockSize),
+    artifact: {
+      kind: "workflow_version",
+      workflow_version_id: versionId,
+      content_hash: digest,
+      document: projection,
+    },
+  }),
+);
+const exportDigest = "sha256:2ba0273da2c177b1624542c5a1caf8686f6b8fc70f89e331d3acdcf059e6e891";
+const exportRef = `export:${exportId}:${exportDigest}`;
+
+function exportReceipt(commandId: string): CommandReceipt {
+  return {
+    receipt_id: reportId,
+    command_id: commandId,
+    aggregate_id: exportId,
+    accepted_at: "2026-12-04T12:00:00Z",
+    new_revision: 1,
+    operation_id: null,
+    state: "completed",
+    event_cursor: { stream_id: projectId, sequence: 10 },
+    result_ref: exportRef,
+  };
+}
+
+function exportBlock(offset: number, scopeProject = projectId) {
+  const end = offset === 0 ? firstBlockSize : exportBytes.length;
+  return response({
+    project_id: scopeProject,
+    artifact_ref: {
+      kind: "artifact_export",
+      export_id: exportId,
+      digest: exportDigest,
+      size_bytes: exportBytes.length,
+      media_type: "application/json",
+    },
+    offset_bytes: offset,
+    data_base64: btoa(
+      Array.from(exportBytes.subarray(offset, end), (byte) => String.fromCharCode(byte)).join(""),
+    ),
+    next_offset_bytes: end !== exportBytes.length ? end : null,
+  });
 }
 
 describe("T-F014-004 — graphe de workflow et inspecteur", () => {
@@ -171,6 +235,160 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     );
     expect(await screen.findByText(/révision validée.*indisponible/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: /Dates · Boucle/ })).not.toBeInTheDocument();
+  });
+
+  it("affiche l’export expurgé par blocs après un geste explicite", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ...exportQueries,
+        ListWorkflows: response({
+          items: [
+            {
+              workflow_version_id: versionId,
+              workflow_id: projection.workflow_id,
+              version: 1,
+              status: "published",
+              digest,
+            },
+          ],
+        }),
+        ListRuns: response({ items: [] }),
+        ReadArtifact: ({ payload }) => {
+          expect(payload.artifact_ref).toBe(exportRef);
+          return exportBlock(Number(payload.offset_bytes));
+        },
+      },
+      commands: {
+        ExportBundle: ({ command_id }) => exportReceipt(command_id),
+      },
+    });
+    render(
+      <WorkflowDraftsSection
+        transport={transport}
+        projectId={projectId}
+        onNavigateRuns={() => undefined}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Voir le graphe" }));
+    const exportButton = await screen.findByRole("button", {
+      name: "Créer un export local et afficher les étapes",
+    });
+    expect(transport.commands("ExportBundle")).toHaveLength(0);
+    expect(transport.queries("ReadArtifact")).toHaveLength(0);
+    await user.click(exportButton);
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(screen.getByText(/issu de l’export expurgé/i)).toBeVisible();
+    expect(transport.commands("ExportBundle")).toHaveLength(1);
+    expect(transport.commands("ExportBundle")[0]?.request).toMatchObject({
+      project_id: projectId,
+      expected_revision: 0,
+      payload: {
+        target_ref: { kind: "workflow_version", id: versionId, digest },
+        format: "json",
+        include_dependencies: false,
+      },
+    });
+    expect(
+      transport.queries("ReadArtifact").map((call) => call.request.payload.offset_bytes),
+    ).toEqual([0, firstBlockSize]);
+    await user.click(screen.getByRole("button", { name: "Masquer le graphe" }));
+    expect(screen.queryByRole("button", { name: /Dates · Boucle/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Voir le graphe" }));
+    expect(screen.getByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(transport.commands("ExportBundle")).toHaveLength(1);
+    expect(transport.queries("ReadArtifact")).toHaveLength(2);
+  });
+
+  it("affiche le refus d’export et ne tente aucune lecture d’artefact", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: exportQueries,
+      commands: {
+        ExportBundle: () => {
+          throw Object.assign(new Error("Version inaccessible."), {
+            code: "ScopeDenied",
+            retry_class: "never",
+          });
+        },
+      },
+    });
+    render(
+      <PublishedWorkflowGraph transport={transport} projectId={projectId} versionId={versionId} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Créer un export local et afficher les étapes" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("Version inaccessible.");
+    expect(transport.commands("ExportBundle")).toHaveLength(1);
+    expect(transport.queries("ReadArtifact")).toHaveLength(0);
+  });
+
+  it("écarte un bloc hors projet et relit le même reçu sans créer un autre export", async () => {
+    const user = userEvent.setup();
+    let activeScope = reportId;
+    const transport = new FixtureTransport({
+      queries: {
+        ...exportQueries,
+        ReadArtifact: ({ payload }) => exportBlock(Number(payload.offset_bytes), activeScope),
+      },
+      commands: { ExportBundle: ({ command_id }) => exportReceipt(command_id) },
+    });
+    render(
+      <PublishedWorkflowGraph transport={transport} projectId={projectId} versionId={versionId} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Créer un export local et afficher les étapes" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "L’artefact relu ne correspond pas au reçu d’export.",
+    );
+    expect(screen.queryByRole("button", { name: /Dates · Boucle/ })).not.toBeInTheDocument();
+    activeScope = projectId;
+    await user.click(screen.getByRole("button", { name: "Relire l’export" }));
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(transport.commands("ExportBundle")).toHaveLength(1);
+    expect(
+      transport.queries("ReadArtifact").map((call) => call.request.payload.artifact_ref),
+    ).toEqual([exportRef, exportRef, exportRef]);
+  });
+
+  it("réconcilie l’export au moyen du reçu même si l’agrégat a été attribué par le daemon", async () => {
+    const user = userEvent.setup();
+    let committed: CommandReceipt | null = null;
+    const transport = new FixtureTransport({
+      queries: {
+        ...exportQueries,
+        GetCommandReceipt: ({ payload }) => {
+          expect(payload.command_id).toBe(committed?.command_id);
+          return response({ lineage_status: "current", receipt: committed });
+        },
+        ReadArtifact: ({ payload }) => exportBlock(Number(payload.offset_bytes)),
+      },
+      commands: {
+        ExportBundle: ({ command_id, aggregate_id }) => {
+          expect(aggregate_id).not.toBe(exportId);
+          committed = exportReceipt(command_id);
+          throw new Error("Connexion perdue.");
+        },
+      },
+    });
+    render(
+      <PublishedWorkflowGraph transport={transport} projectId={projectId} versionId={versionId} />,
+    );
+    const exportButton = await screen.findByRole("button", {
+      name: "Créer un export local et afficher les étapes",
+    });
+    await user.click(exportButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Issue inconnue");
+    expect(transport.queries("ReadArtifact")).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: "Créer un export local et afficher les étapes" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Inspecter le reçu (GetCommandReceipt)" }));
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(transport.commands("ExportBundle")).toHaveLength(1);
+    expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
   });
 
   it("crée un brouillon depuis une intention, relit la bonne source et vérifie sur demande", async () => {
