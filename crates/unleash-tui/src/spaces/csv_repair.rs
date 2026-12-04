@@ -760,11 +760,11 @@ impl CsvRepairModalState {
 
     /// Gère un collage terminal (`Event::Paste`) selon le sous-mode actif.
     pub fn handle_paste(&mut self, pasted: &str) {
-        let clean = pasted.replace(['\r', '\n'], "");
         if self.path_prompt {
-            insert_graphemes_at(&mut self.path_buf, &mut self.path_cursor, &clean);
+            let single_line = pasted.replace(['\r', '\n'], "");
+            insert_graphemes_at(&mut self.path_buf, &mut self.path_cursor, &single_line);
         } else if self.editing {
-            insert_graphemes_at(&mut self.edit_buf, &mut self.edit_cursor, &clean);
+            insert_graphemes_at(&mut self.edit_buf, &mut self.edit_cursor, pasted);
         }
     }
 
