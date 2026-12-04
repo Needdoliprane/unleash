@@ -130,7 +130,8 @@ jobs:
             --skip ::track_b_process_host_driver \
             --skip c5_eof_tracker_fixture \
             --skip listener_fixture_child \
-            --skip connection_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"
+            --skip connection_fixture_child \
+            --skip ownership_listener_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"
           ran=$(grep -Ec '^test .* \.\.\. .*(ok|FAILED)' "$RUNNER_TEMP/fixture-tests.log" || :)
           echo "tests à binaires de fixture exécutés : $ran"
           if [ "$ran" -lt 1 ]; then

@@ -592,6 +592,8 @@ class SbomGeneratorTests(unittest.TestCase):
         self.assertIn("pnpm --dir apps/gui-renderer run format:check", gates_text)
         self.assertIn("--skip ::track_b_process_host_driver", ci_text)
         self.assertIn("--skip ::track_b_process_host_driver", gates_text)
+        self.assertIn("--skip ownership_listener_fixture_child", ci_text)
+        self.assertIn("--skip ownership_listener_fixture_child", gates_text)
 
     def test_gen_m2_evidence_never_promotes_passed_without_full_clauses(self):
         gen_path = TOOLS_DIR / "qualification" / "gen_m2_evidence.py"
