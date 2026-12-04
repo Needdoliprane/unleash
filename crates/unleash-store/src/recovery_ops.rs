@@ -1,7 +1,7 @@
 //! Opérations F018 de récupération, réconciliation et approbations humaines :
 //! `InspectRecovery`, `ReconcileAction`, `ResolveActionOutcome` et `ResolveActionApproval`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -1514,6 +1514,7 @@ pub(crate) fn inspect_recovery_conn(
         }
     }
 
+    let active_ledger_ids: HashSet<ActionId> = items.iter().map(|item| item.action_id).collect();
     let mut item_positions: HashMap<_, _> = items
         .iter()
         .enumerate()
@@ -1540,7 +1541,7 @@ pub(crate) fn inspect_recovery_conn(
                 restore_id: import.restore_id,
                 capsule_object_hash: import.capsule_object_hash,
                 source_authority_generation: import.source_authority_generation,
-                present_in_active_ledger: false,
+                present_in_active_ledger: active_ledger_ids.contains(&action.action_id),
             };
             if let Some(&index) = item_positions.get(&action.action_id) {
                 let item = items.get_mut(index).ok_or_else(|| {
@@ -1548,10 +1549,7 @@ pub(crate) fn inspect_recovery_conn(
                         "position de l'action de récupération incohérente".to_owned(),
                     )
                 })?;
-                item.provenance = Some(RecoveryActionProvenance {
-                    present_in_active_ledger: true,
-                    ..provenance
-                });
+                item.provenance = Some(provenance);
                 continue;
             }
             let dispatch = last_dispatches.get(&action.action_id).copied();
@@ -1734,4 +1732,182 @@ pub(crate) fn lookup_restore_receipt_cfg(
 
     let _ = Uuid::nil();
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::CapsuleActionDelta;
+    use crate::store::UnleashStore;
+    use unleash_domain::Sequence;
+
+    fn seed_capsule_import(
+        store: &UnleashStore,
+        cfg: &StoreConfig,
+        tgt_auth: AuthorityGeneration,
+        file_name: &str,
+        capsule: &RestoreCapsule,
+    ) -> Sha256Digest {
+        let bytes = serde_json::to_vec(capsule).expect("serialize capsule");
+        let digest = Sha256Digest::from_bytes(&bytes);
+        std::fs::create_dir_all(&cfg.artifacts_dir).expect("create artifacts dir");
+        std::fs::write(cfg.artifacts_dir.join(file_name), &bytes).expect("write capsule file");
+        let digest_s = digest.as_prefixed_str();
+        let bytes_len = i64::try_from(bytes.len()).expect("capsule bytes len");
+        let file_name_s = file_name.to_owned();
+        let restore_id_s = capsule.restore_id.to_string();
+        let receipt_id_s = capsule.command_receipt_id.to_string();
+        let backup_id_s = capsule.backup_id.to_string();
+        let src_auth_s = capsule.source_authority_generation.to_string();
+        let tgt_auth_s = tgt_auth.to_string();
+        store
+            .execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO object_records(
+                        object_hash, object_generation, relative_path, byte_length,
+                        media_type, state, created_at_ms
+                     ) VALUES(?1, 1, ?2, ?3, 'application/json', 'live', ?4)",
+                    rusqlite::params![digest_s, file_name_s, bytes_len, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO restore_imports(
+                        restore_id, command_receipt_id, backup_id,
+                        source_authority_generation, target_authority_generation,
+                        capsule_object_hash, coverage, state, frozen_scopes_json, revision
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'complete', 'activated', '[]', 1)",
+                    rusqlite::params![
+                        restore_id_s,
+                        receipt_id_s,
+                        backup_id_s,
+                        src_auth_s,
+                        tgt_auth_s,
+                        digest_s,
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("insert restore_imports");
+        digest
+    }
+
+    fn insert_active_action(
+        store: &UnleashStore,
+        action_id: ActionId,
+        payload_hash: Sha256Digest,
+        tgt_auth: AuthorityGeneration,
+    ) {
+        let aid_s = action_id.to_string();
+        let auth_s = tgt_auth.to_string();
+        let ph_s = payload_hash.as_prefixed_str();
+        let epoch_i = i64::try_from(DaemonEpoch::new(1).as_u64()).expect("epoch");
+        let fence_i = i64::try_from(Fence::new(1).as_u64()).expect("fence");
+        store
+            .execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO actions(
+                        action_id, origin_kind, control_principal_id, action_type, payload_hash,
+                        policy_revision, authority_generation, daemon_epoch, fence,
+                        state, reconcile_strategy, revision, created_at_ms, updated_at_ms
+                     ) VALUES(
+                        ?1, 'control_plane', 'p-q13b', 'webhook', ?2,
+                        1, ?3, ?4, ?5, 'outcome_unknown', 'observe_then_decide', 1, ?6, ?6
+                     )",
+                    rusqlite::params![aid_s, ph_s, auth_s, epoch_i, fence_i, now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .expect("insert active action");
+    }
+
+    fn build_test_capsule(
+        seed: u128,
+        action_ids: &[ActionId],
+        payload_hash: Sha256Digest,
+    ) -> RestoreCapsule {
+        let actions = action_ids
+            .iter()
+            .copied()
+            .map(|action_id| CapsuleActionDelta {
+                source_state: None,
+                run_id: None,
+                invocation_id: None,
+                project_id: None,
+                payload_hash: Some(payload_hash),
+                source_revision: 3,
+                action_id,
+                scope_id: String::from("global"),
+                state: String::from("outcome_unknown"),
+                reconcile_strategy: String::from("observe_then_decide"),
+                settled_micros: None,
+                reserved_unknown_micros: None,
+                account_id: None,
+            })
+            .collect();
+        RestoreCapsule {
+            restore_id: RestoreId::from_u128(seed + 2),
+            command_receipt_id: ReceiptId::from_u128(seed + 3),
+            backup_id: BackupId::from_u128(seed + 4),
+            source_authority_generation: AuthorityGeneration::from_u128(seed + 1),
+            snapshot_stream_id: StreamId::from_u128(seed + 5),
+            snapshot_sequence: Sequence::new(1),
+            coverage: CapsuleCoverage::Complete,
+            affected_scopes: vec![String::from("global")],
+            actions,
+            dispatches: vec![],
+            tombstones: vec![],
+            manifest_entries: vec![],
+            budget_reservations: vec![],
+            receipts: vec![],
+            inbox_consumptions: vec![],
+            sealed_at_ms: TimestampMs::new(10),
+        }
+    }
+
+    #[test]
+    fn q13b_multi_capsule_absent_action_preserves_present_in_active_ledger_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = StoreConfig::new(dir.path());
+        let store = UnleashStore::open(cfg.clone()).expect("open store");
+        store
+            .register_principal("p-q13b", "user", "user:q13b")
+            .expect("register principal");
+        let tgt_auth = store.active_authority_generation().expect("auth gen");
+
+        let orphan_action = ActionId::from_u128(0x13b0_0001);
+        let active_action = ActionId::from_u128(0x13b0_0002);
+        let payload_hash = Sha256Digest::from_bytes(b"q13b-action");
+        insert_active_action(&store, active_action, payload_hash, tgt_auth);
+
+        let cap_1 = build_test_capsule(0x13b1_0000, &[orphan_action, active_action], payload_hash);
+        let cap_2 = build_test_capsule(0x13b2_0000, &[orphan_action, active_action], payload_hash);
+        let _d1 = seed_capsule_import(&store, &cfg, tgt_auth, "cap-1.json", &cap_1);
+        let d2 = seed_capsule_import(&store, &cfg, tgt_auth, "cap-2.json", &cap_2);
+
+        let report = store.inspect_recovery().expect("inspect recovery");
+        let orphan_item = report
+            .items
+            .iter()
+            .find(|item| item.action_id == orphan_action)
+            .expect("orphan item present");
+        let orphan_prov = orphan_item.provenance.as_ref().expect("orphan provenance");
+        assert!(
+            !orphan_prov.present_in_active_ledger,
+            "action absente de actions présente dans deux capsules ne doit jamais devenir present_in_active_ledger=true"
+        );
+        assert_eq!(orphan_prov.restore_id, cap_2.restore_id);
+        assert_eq!(orphan_prov.capsule_object_hash, d2);
+
+        let active_item = report
+            .items
+            .iter()
+            .find(|item| item.action_id == active_action)
+            .expect("active item present");
+        assert!(
+            active_item
+                .provenance
+                .as_ref()
+                .expect("active provenance")
+                .present_in_active_ledger
+        );
+    }
 }
