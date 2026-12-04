@@ -28,7 +28,7 @@ type TimelinePanelProps = {
   projectId?: string | null;
   totalEvents?: number;
   pageSize?: number;
-  laggingCount?: number;
+  laggingCount?: number | null;
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
   refreshSignal?: number;
@@ -43,7 +43,7 @@ function DemoTimelinePanel({
 }: {
   totalEvents: number;
   pageSize: number;
-  laggingCount: number;
+  laggingCount: number | null;
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
 }) {
@@ -103,7 +103,7 @@ function DemoTimelinePanel({
             <span className="badge">
               Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
             </span>
-            {laggingCount > 0 ? (
+            {laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
                 Flux retardé : {laggingCount} en attente
               </span>
@@ -125,7 +125,7 @@ function DemoTimelinePanel({
           }}
         >
           <Label className="mono" style={{ marginRight: "8px" }}>
-            Filtre events
+            Filtrer
           </Label>
           <Input
             className="control-input"
@@ -146,7 +146,7 @@ function DemoTimelinePanel({
       <div
         ref={scrollContainerRef}
         className="virtual-scroll"
-        role="listbox"
+        role="list"
         aria-label="Journal d'événements paginé"
         data-testid="timeline-scroll"
       >
@@ -164,14 +164,9 @@ function DemoTimelinePanel({
             }
             const isSelected = item.envelope.event_id === selectedEventId;
             return (
-              <button
+              <div
                 key={item.envelope.event_id}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                data-selected={isSelected}
-                data-testid={`event-row-${String(item.envelope.sequence)}`}
-                className="virtual-row"
+                role="listitem"
                 style={{
                   position: "absolute",
                   top: 0,
@@ -180,27 +175,36 @@ function DemoTimelinePanel({
                   height: `${String(virtualRow.size)}px`,
                   transform: `translateY(${String(virtualRow.start)}px)`,
                 }}
-                onClick={() => {
-                  onSelectEvent(item);
-                }}
               >
-                <span
-                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  data-selected={isSelected}
+                  data-testid={`event-row-${String(item.envelope.sequence)}`}
+                  className="virtual-row"
+                  style={{ height: "100%" }}
+                  onClick={() => {
+                    onSelectEvent(item);
+                  }}
                 >
-                  {item.summary}
-                </span>
-                <span
-                  className={`badge ${
-                    item.severity === "danger"
-                      ? "badge-danger"
-                      : item.severity === "attention"
-                        ? "badge-attention"
-                        : ""
-                  }`}
-                >
-                  {item.envelope.sensitivity}
-                </span>
-              </button>
+                  <span
+                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {item.summary}
+                  </span>
+                  <span
+                    className={`badge ${
+                      item.severity === "danger"
+                        ? "badge-danger"
+                        : item.severity === "attention"
+                          ? "badge-attention"
+                          : ""
+                    }`}
+                  >
+                    {item.envelope.sensitivity}
+                  </span>
+                </button>
+              </div>
             );
           })}
         </div>
@@ -261,7 +265,7 @@ function ConnectedTimelinePanel({
   connectionStatus: ConnectionStatusLabel;
   projectId: string | null;
   pageSize: number;
-  laggingCount: number;
+  laggingCount: number | null;
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
   refreshSignal: number;
@@ -538,7 +542,7 @@ function ConnectedTimelinePanel({
             {activityRead.state === "ready" ? (
               <span className="badge mono">
                 Runs : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
-                {String(activityRead.data.activeTerminals)} · OutcomeUnknown :{" "}
+                {String(activityRead.data.activeTerminals)} · Issues inconnues :{" "}
                 {String(activityRead.data.unknownOutcomeActions)}
               </span>
             ) : null}
@@ -547,7 +551,7 @@ function ConnectedTimelinePanel({
                 Flux interrompu
                 {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (daemon déconnecté)"}
               </span>
-            ) : laggingCount > 0 ? (
+            ) : laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
                 Flux retardé : {laggingCount} en attente
               </span>
@@ -558,7 +562,9 @@ function ConnectedTimelinePanel({
                   : "Lecture IPC synchronisée"}
               </span>
             ) : (
-              <span className="badge">{connectionStatus}</span>
+              <span className="badge">
+                {connectionStatus === "connecting" ? "Connexion…" : connectionStatus}
+              </span>
             )}
           </div>
         </div>
@@ -577,7 +583,7 @@ function ConnectedTimelinePanel({
             }}
           >
             <Label className="mono" style={{ marginRight: "8px" }}>
-              Filtre events
+              Filtrer
             </Label>
             <Input
               className="control-input"
@@ -625,13 +631,15 @@ function ConnectedTimelinePanel({
         </div>
       ) : items.length === 0 ? (
         <p className="space-empty-note" role="status" data-testid="timeline-empty">
-          Aucun événement enregistré par le daemon.
+          {committedFilter.trim().length > 0
+            ? `Aucun événement ne correspond au filtre « ${committedFilter.trim()} ».`
+            : "Aucun événement enregistré par le daemon."}
         </p>
       ) : (
         <div
           ref={scrollContainerRef}
           className="virtual-scroll"
-          role="listbox"
+          role="list"
           aria-label="Journal d'événements paginé"
           data-testid="timeline-scroll"
         >
@@ -649,14 +657,9 @@ function ConnectedTimelinePanel({
               }
               const isSelected = item.envelope.event_id === selectedEventId;
               return (
-                <button
+                <div
                   key={item.envelope.event_id}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  data-selected={isSelected}
-                  data-testid={`event-row-${String(item.envelope.sequence)}`}
-                  className="virtual-row"
+                  role="listitem"
                   style={{
                     position: "absolute",
                     top: 0,
@@ -665,27 +668,36 @@ function ConnectedTimelinePanel({
                     height: `${String(virtualRow.size)}px`,
                     transform: `translateY(${String(virtualRow.start)}px)`,
                   }}
-                  onClick={() => {
-                    onSelectEvent(item);
-                  }}
                 >
-                  <span
-                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    data-selected={isSelected}
+                    data-testid={`event-row-${String(item.envelope.sequence)}`}
+                    className="virtual-row"
+                    style={{ height: "100%" }}
+                    onClick={() => {
+                      onSelectEvent(item);
+                    }}
                   >
-                    {item.summary}
-                  </span>
-                  <span
-                    className={`badge ${
-                      item.severity === "danger"
-                        ? "badge-danger"
-                        : item.severity === "attention"
-                          ? "badge-attention"
-                          : ""
-                    }`}
-                  >
-                    {item.envelope.sensitivity}
-                  </span>
-                </button>
+                    <span
+                      style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    >
+                      {item.summary}
+                    </span>
+                    <span
+                      className={`badge ${
+                        item.severity === "danger"
+                          ? "badge-danger"
+                          : item.severity === "attention"
+                            ? "badge-attention"
+                            : ""
+                      }`}
+                    >
+                      {item.envelope.sensitivity}
+                    </span>
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -735,7 +747,7 @@ export function TimelinePanel({
   projectId = null,
   totalEvents = 100_000,
   pageSize = 200,
-  laggingCount = 0,
+  laggingCount = null,
   selectedEventId,
   onSelectEvent,
   refreshSignal = 0,

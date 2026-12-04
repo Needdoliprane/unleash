@@ -303,7 +303,10 @@ function TransportProbeControls({
         <p role="alert">Impossible de lire les mandats {labels.mandate}.</p>
       ) : null}
       {mandates.state === "ready" && profile && available.length === 0 ? (
-        <p>Aucun mandat {labels.mandate} disponible pour cette version.</p>
+        <p className="space-muted">
+          Aucun mandat {labels.mandate} disponible pour cette version. Accordez un mandat pour cette
+          version dans « Paramètres &gt; AI-Guard &amp; Isolation » avant de lancer le test.
+        </p>
       ) : null}
       {opened && mandates.state === "ready" ? (
         <div className="provider-mandate-choice">

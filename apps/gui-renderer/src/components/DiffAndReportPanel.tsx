@@ -252,7 +252,7 @@ export function DiffAndReportPanel({
         <div className="panel-header">
           <div>
             <h2 id="report-panel-title" className="panel-title">
-              Rapport Markdown (AST Rust borné)
+              Rapport Markdown
             </h2>
             {reportAst ? (
               <p className="mono" style={{ margin: "4px 0 0 0" }}>
@@ -267,9 +267,9 @@ export function DiffAndReportPanel({
           </div>
           {reportAst ? (
             reportAst.truncated ? (
-              <span className="badge badge-attention">AST tronqué au plafond</span>
+              <span className="badge badge-attention">Contenu tronqué au plafond</span>
             ) : (
-              <span className="badge badge-success">Rendu React sûr (zéro HTML brut)</span>
+              <span className="badge badge-success">Rendu sécurisé (HTML brut bloqué)</span>
             )
           ) : (
             <span className="badge">{reportErrorLabel ? "Erreur" : "Absent"}</span>

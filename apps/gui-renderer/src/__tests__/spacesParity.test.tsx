@@ -169,7 +169,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     );
 
     const banner = within(screen.getByRole("banner"));
-    const statusBadge = await banner.findByText(/IPC unleash\.ipc\.v2 · connected/);
+    const statusBadge = await banner.findByText(/Connexion locale · connecté/);
     expect(statusBadge).toHaveAttribute("aria-live", "polite");
     expect(statusBadge).toHaveClass("badge", "badge-success");
 
@@ -192,10 +192,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(tabs[0]).toHaveAttribute("tabindex", "-1");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-workspaces");
 
-    // La région aria-live de statut d'espace reste montée même hors Overview
+    // La région aria-live de statut d'espace reste montée même hors Vue d'ensemble
     const liveStatus = screen.getByTestId("app-live-status");
     expect(liveStatus).toHaveAttribute("aria-live", "polite");
-    expect(liveStatus).toHaveTextContent(/Espace actif : Workspaces/i);
+    expect(liveStatus).toHaveTextContent(/Espace actif : Espaces de travail/i);
     expect(container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])')).toHaveLength(
       0,
     );
@@ -203,7 +203,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
     expect(tabs[9]).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("app-live-status")).toHaveTextContent(/Espace actif : Settings/i);
+    expect(screen.getByTestId("app-live-status")).toHaveTextContent(/Espace actif : Paramètres/i);
 
     fireEvent.keyDown(tabs[9] as HTMLElement, { key: "Home" });
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
@@ -234,16 +234,16 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(reopened.contains(document.activeElement)).toBe(true);
     const search = within(reopened).getByRole("searchbox");
     await user.type(search, "PAR-SKILLS-01");
-    await user.click(within(reopened).getByRole("button", { name: /Aller à Skills Studio/i }));
+    await user.click(
+      within(reopened).getByRole("button", { name: /Aller à Atelier Compétences/i }),
+    );
     expect(tabs[5]).toHaveAttribute("aria-selected", "true");
 
     // Parcours des 10 espaces : zéro div[aria-labelledby] non-tabpanel, aria-live + badge IPC maintenus
     for (const tab of tabs) {
       await user.click(tab);
       expect(tab).toHaveAttribute("aria-selected", "true");
-      expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
-        "badge-success",
-      );
+      expect(await banner.findByText(/Connexion locale · connecté/)).toHaveClass("badge-success");
       expect(
         container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])'),
       ).toHaveLength(0);

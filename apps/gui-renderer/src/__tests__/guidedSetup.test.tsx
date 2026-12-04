@@ -292,7 +292,9 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     expect(statusStrip).toHaveTextContent(DIGEST_V1);
 
     // Édition d'une référence de politique (dans Détails techniques) après aperçu => invalidation immédiate
-    await user.click(screen.getByText(/Détails techniques/i));
+    await user.click(
+      within(screen.getByTestId("guided-technical-details")).getByText(/Détails techniques/i),
+    );
     await user.type(screen.getByLabelText(/Références de politique/i), "policy.audit");
     expect(applyBtn).toBeDisabled();
     expect(statusStrip).not.toHaveTextContent(VALIDATION_ID_V1);

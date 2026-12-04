@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Button, Input, Label, SearchField } from "react-aria-components";
 import type { AgentNode, PoolStatus } from "../ipc/types";
+import { formatEnumLabel } from "../spaces/shared";
 
 type AgentTreePanelProps = {
   agents: readonly AgentNode[];
@@ -125,7 +126,8 @@ export function AgentTreePanel({
             {pool ? (
               <span className="badge badge-attention">
                 Pool global : {pool.activeSlots}/{pool.configuredLimit} (max {pool.hardMaxLimit},
-                réserve {pool.controlReserve})
+                réserve {pool.controlReserve !== null ? pool.controlReserve : "—"}
+                {pool.queuedCount !== null ? `, file ${String(pool.queuedCount)}` : ", file —"})
               </span>
             ) : (
               <span className="badge">Pool global : indisponible</span>
@@ -294,7 +296,8 @@ export function AgentTreePanel({
                               : ""
                       }`}
                     >
-                      logique:{agent.logicalState} / inv:{agent.invocationState}
+                      {formatEnumLabel(agent.logicalState)} · exécution :{" "}
+                      {formatEnumLabel(agent.invocationState)}
                     </span>
                   </span>
                 </div>

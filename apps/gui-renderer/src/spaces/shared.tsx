@@ -267,6 +267,88 @@ export type SpaceCommandState =
       message: string;
     };
 
+export function sanitizeDaemonErrorText(raw: string): string {
+  // Retirer les fragments Debug Rust de type `Variant { field: value }` (`A04-012`).
+  const strippedDebug = raw.replace(/\s*\{[A-Za-z0-9_]+:\s*(?:true|false|\d+|"[^"]*")[^}]*\}/g, "");
+  return strippedDebug.replace(/\s{2,}/g, " ").trim();
+}
+
+export function formatReceiptStateLabel(state: CommandReceipt["state"]): string {
+  switch (state) {
+    case "completed":
+      return "Action terminée";
+    case "accepted":
+      return "Action acceptée";
+    case "blocked":
+      return "Action bloquée";
+    case "rejected":
+      return "Action refusée";
+  }
+}
+
+export function formatEnumLabel(value: string): string {
+  const labels: Record<string, string> = {
+    broker_only: "Courtier seul (sans Guard externe)",
+    guard_optional: "AI-Guard facultatif",
+    guard_required: "AI-Guard obligatoire",
+    none_accepted: "Aucun profil externe",
+    "unleash.guard_mapping.approval_v1": "Approbation v1 (Guard)",
+    observed_success: "Succès observé",
+    observed_failure: "Échec observé",
+    outcome_unknown: "Issue inconnue",
+    approval_required: "Approbation humaine requise",
+    observe_then_decide: "Observation avant décision",
+    confirmed_failure_no_effect: "Échec confirmé sans effet externe",
+    still_running: "Toujours en cours côté cible",
+    conflict: "Conflit détecté côté cible",
+    unknown: "Toujours incertain",
+    confirmed_success: "Succès confirmé par preuve",
+    abandon_effect: "Abandonner l'effet incertain",
+    accept_risk_retry: "Autoriser une nouvelle action liée",
+    external_effect_confirmed_by_evidence: "Effet externe confirmé hors bande",
+    forbidden: "Sans modèle (replay déterministe)",
+    allowed_bounded: "Modèle borné autorisé",
+    replay: "Replay sans modèle",
+    supervised: "Supervision par blocs",
+    ready: "Prêt",
+    read_only_recovery: "Reprise en lecture seule",
+    starting: "Démarrage",
+    stopping: "Arrêt en cours",
+    active: "Actif",
+    dormant: "Dormant",
+    eligible: "Éligible",
+    blocked: "Bloqué",
+    paused: "En pause",
+    queued: "En file",
+    waiting_tool: "Attente outil",
+    error: "Erreur",
+    retired: "Retiré",
+    running: "En cours",
+    waiting: "En attente",
+    idle: "Inactif",
+    none: "Aucune",
+    validated: "Validée",
+    complete: "Complète",
+    incomplete: "Incomplète",
+    invalid: "Invalide",
+    handed_over: "Restauration remise (bascule manuelle requise)",
+    human: "Validation humaine",
+    owner_agent: "Agent propriétaire",
+    mechanical: "Clôture mécanique",
+    mechanical_gate: "Clôture mécanique",
+    user: "Utilisateur",
+    agent: "Agent",
+    draining: "Transition en cours (draining)",
+    stopped: "Arrêté",
+    degraded: "Dégradé",
+    requested: "Demandée",
+    neutralizing: "Neutralisation en cours",
+    capsule_ready: "Capsule prête",
+    aborted: "Annulée",
+  };
+  return labels[value] ?? value.replace(/_/g, " ");
+}
+
 export function extractErrorDetails(error: unknown): {
   code: string | null;
   reasonCode: string | null;
@@ -279,7 +361,7 @@ export function extractErrorDetails(error: unknown): {
       code: typeof extra.code === "string" ? extra.code : null,
       reasonCode: typeof extra.reason_code === "string" ? extra.reason_code : null,
       retryClass: typeof extra.retry_class === "string" ? extra.retry_class : null,
-      message: error.message,
+      message: sanitizeDaemonErrorText(error.message),
     };
   }
   const obj = asOptionalRecord(error);
@@ -288,14 +370,15 @@ export function extractErrorDetails(error: unknown): {
       code: typeof obj.code === "string" ? obj.code : null,
       reasonCode: typeof obj.reason_code === "string" ? obj.reason_code : null,
       retryClass: typeof obj.retry_class === "string" ? obj.retry_class : null,
-      message: typeof obj.message === "string" ? obj.message : "Erreur IPC",
+      message:
+        typeof obj.message === "string" ? sanitizeDaemonErrorText(obj.message) : "Erreur IPC",
     };
   }
   return {
     code: null,
     reasonCode: null,
     retryClass: null,
-    message: typeof error === "string" ? error : "Erreur IPC inconnue",
+    message: typeof error === "string" ? sanitizeDaemonErrorText(error) : "Erreur IPC inconnue",
   };
 }
 
@@ -472,40 +555,63 @@ export function CommandFeedbackBox({
     <div className="space-feedback" data-testid={testId} aria-live="polite">
       {state.kind === "submitting" ? (
         <p className="badge" role="status">
-          Soumission {state.operation} (command_id={state.commandId})…
+          Envoi en cours…
+          <span className="sr-only">
+            Soumission {state.operation} (command_id={state.commandId})
+          </span>
         </p>
       ) : null}
       {state.kind === "receipt" ? (
         <div className="space-receipt-card" role="status">
           <div className="header-meta">
             <span className={receiptBadgeClass(state.receipt.state)}>
-              {state.operation} · {state.receipt.state}
+              {formatReceiptStateLabel(state.receipt.state)}
             </span>
-            <span className="mono">receipt={state.receipt.receipt_id}</span>
-            <span className="mono">cmd={state.receipt.command_id}</span>
-            <span className="mono">rev={String(state.receipt.new_revision)}</span>
-            {state.receipt.result_ref ? (
-              <span className="mono">ref={state.receipt.result_ref}</span>
-            ) : null}
+            <span className="space-muted">Révision {String(state.receipt.new_revision)}</span>
           </div>
+          <details className="space-muted space-mt-1">
+            <summary>Détails techniques</summary>
+            <div className="header-meta space-mt-1">
+              <span className="mono">
+                {state.operation} · {state.receipt.state}
+              </span>
+              <span className="mono">receipt={state.receipt.receipt_id}</span>
+              <span className="mono">cmd={state.receipt.command_id}</span>
+              <span className="mono">rev={String(state.receipt.new_revision)}</span>
+              {state.receipt.result_ref ? (
+                <span className="mono">ref={state.receipt.result_ref}</span>
+              ) : null}
+            </div>
+          </details>
         </div>
       ) : null}
       {state.kind === "outcome_unknown" ? (
         <div className="space-receipt-card" role="alert">
           <div className="header-meta">
-            <span className="badge badge-unknown">OutcomeUnknown</span>
+            <span className="badge badge-unknown">Issue inconnue — réconciliation requise</span>
             <span className="badge badge-danger">aucune réémission automatique</span>
-            <span className="mono">cmd={state.command.command_id}</span>
-            <span className="mono">expected_rev={String(state.command.expected_revision)}</span>
+            <span className="mono">command_id={state.command.command_id}</span>
           </div>
           <p className="space-receipt-note">
-            {state.operation} : {state.reason}. Inspectez le reçu ou réconciliez explicitement.
+            La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la
+            commande a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
+            action.
           </p>
           {onInspectReceipt ? (
             <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
               Inspecter le reçu (GetCommandReceipt)
             </Button>
           ) : null}
+          <details className="space-muted space-mt-1">
+            <summary>Détails techniques</summary>
+            <div className="header-meta space-mt-1">
+              <span className="mono">OutcomeUnknown</span>
+              <span className="mono">{state.operation}</span>
+              <span className="mono">cmd={state.command.command_id}</span>
+              <span className="mono">expected_rev={String(state.command.expected_revision)}</span>
+              <span>{state.reason}</span>
+            </div>
+          </details>
           {state.inspectedReceipt !== null ? (
             <pre className="mono space-code-preview">
               {JSON.stringify(state.inspectedReceipt, null, 2)}
@@ -515,26 +621,34 @@ export function CommandFeedbackBox({
       ) : null}
       {state.kind === "stale_lineage" ? (
         <p className="badge badge-danger" role="alert">
-          Lignée antérieure (StaleFence) sur {state.operation} : {state.message}
+          Session daemon obsolète : actualisez l&apos;état avant de réessayer ({state.message}).
         </p>
       ) : null}
       {state.kind === "retryable" ? (
         <div className="header-meta" role="alert">
           <span className="badge badge-attention">
-            {state.operation} temporairement indisponible : {state.message}
+            Service temporairement indisponible : {state.message}
           </span>
           {onRetryPreserved ? (
             <Button className="control-button" onPress={onRetryPreserved}>
-              Reprendre avec le même command_id
+              Reprendre avec la même clé d&apos;idempotence
             </Button>
           ) : null}
         </div>
       ) : null}
       {state.kind === "refused" ? (
-        <p className="badge badge-danger" role="alert">
-          Refus {state.code}
-          {state.reasonCode ? `/${state.reasonCode}` : ""} sur {state.operation} : {state.message}
-        </p>
+        <div className="space-error-box" role="alert">
+          <div>
+            <strong>Action refusée :</strong> {state.message}
+            <details className="space-muted space-mt-1">
+              <summary>Détails techniques</summary>
+              <span className="mono">
+                Refus {state.code}
+                {state.reasonCode ? `/${state.reasonCode}` : ""} sur {state.operation}
+              </span>
+            </details>
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -848,8 +962,8 @@ export function ParityOperationDrawer({
   return (
     <details className="space-parity-drawer">
       <summary>
-        Parité catalogue ({groups.length} groupes PAR ·{" "}
-        {groups.reduce((acc, g) => acc + g.operations.length, 0)} entrées)
+        Diagnostic — Parité catalogue ({groups.length} groupes ·{" "}
+        {groups.reduce((acc, g) => acc + g.operations.length, 0)} opérations techniques)
       </summary>
       <div className="space-parity-list">
         {groups.map((group) => (

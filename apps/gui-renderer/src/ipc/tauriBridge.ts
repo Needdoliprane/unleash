@@ -8,6 +8,8 @@ import type {
   MarkdownBlockNode,
   MarkdownDocumentAst,
   MarkdownInlineNode,
+  NativeSecretImportOutcome,
+  NativeSecretImportSpec,
   OperationName,
   QueryResponse,
   StreamSubscription,
@@ -297,6 +299,7 @@ export function createTauriTransportAdapter(options?: { demoMode?: boolean }): T
       }
 
       let closed = false;
+      let explicitlyClosed = false;
       let nextExpectedIndex = 0;
       const pending = new Map<number, GuiStreamNotification>();
 
@@ -307,6 +310,12 @@ export function createTauriTransportAdapter(options?: { demoMode?: boolean }): T
         if (envelope.end) {
           closed = true;
           tauri.unregisterCallback?.(callbackId);
+          if (!explicitlyClosed) {
+            onNotification({
+              kind: "disconnected",
+              reason: "Flux d'événements interrompu par l'hôte.",
+            });
+          }
           return;
         }
         if (envelope.message === undefined) {
@@ -338,12 +347,14 @@ export function createTauriTransportAdapter(options?: { demoMode?: boolean }): T
           close: () => {
             if (!closed) {
               closed = true;
+              explicitlyClosed = true;
               tauri.unregisterCallback?.(callbackId);
             }
           },
         };
       } catch (err) {
         closed = true;
+        explicitlyClosed = true;
         tauri.unregisterCallback?.(callbackId);
         throw err;
       }
@@ -365,6 +376,26 @@ export function createTauriTransportAdapter(options?: { demoMode?: boolean }): T
         return ["GetOverview", "ListAgents", "SearchEvents", "GetWorkspaceDiff", "AcquireTerminal"];
       }
       return tauri.invoke<OperationName[]>("gui_list_exposed_operations");
+    },
+
+    async completeNativeSecretImport(
+      spec: NativeSecretImportSpec,
+    ): Promise<NativeSecretImportOutcome> {
+      const tauri = getTauriInternals();
+      if (!tauri) {
+        if (!resolveDemoAllowed()) {
+          throw createServiceUnavailableError();
+        }
+        return {
+          import_session_id: spec.import_session_id,
+          secret_ref_id: spec.secret_ref_id,
+          state: "no_interactive_channel",
+          byte_length_accepted: 0,
+        };
+      }
+      return tauri.invoke<NativeSecretImportOutcome>("gui_complete_native_secret_import", {
+        input: spec,
+      });
     },
   };
 }

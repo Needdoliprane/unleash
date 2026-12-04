@@ -19,6 +19,7 @@ import {
   asOptionalRecord,
   asRecord,
   decodeRecordList,
+  formatEnumLabel,
   readOptionalNumber,
   readOptionalString,
   readString,
@@ -80,15 +81,35 @@ type OverviewApprovalRow = {
   readonly state: string;
 };
 
-function decodeOverviewApprovals(value: unknown): OverviewApprovalRow[] {
-  return decodeRecordList(value, ["items", "pending_unknown_actions"]).flatMap((rec) => {
+type OverviewUnknownRow = {
+  readonly actionId: string;
+  readonly runId: string | null;
+  readonly reason: string;
+  readonly classification: string;
+};
+
+type OverviewRecoveryData = {
+  readonly approvals: OverviewApprovalRow[];
+  readonly unknownActions: OverviewUnknownRow[];
+  readonly blockedRuns: string[];
+};
+
+function decodeOverviewRecovery(value: unknown): OverviewRecoveryData {
+  const obj = asOptionalRecord(value);
+  const blockedRuns = Array.isArray(obj?.blocked_runs)
+    ? obj.blocked_runs.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const approvals: OverviewApprovalRow[] = [];
+  const unknownActions: OverviewUnknownRow[] = [];
+
+  for (const rec of decodeRecordList(value, ["items", "pending_unknown_actions"])) {
     const actionId = readOptionalString(rec, "action_id");
     const state = readString(rec, "state", "");
-    if (!actionId || state !== "approval_required") {
-      return [];
+    if (!actionId) {
+      continue;
     }
-    return [
-      {
+    if (state === "approval_required") {
+      approvals.push({
         actionId,
         projectId: readOptionalString(rec, "project_id"),
         scopeKey: readString(rec, "scope_key", "external_effect"),
@@ -96,9 +117,17 @@ function decodeOverviewApprovals(value: unknown): OverviewApprovalRow[] {
         approvalScope: readOptionalString(rec, "approval_scope"),
         reason: readString(rec, "reason", "Approbation humaine requise"),
         state,
-      },
-    ];
-  });
+      });
+    } else if (state === "outcome_unknown") {
+      unknownActions.push({
+        actionId,
+        runId: readOptionalString(rec, "run_id"),
+        reason: readString(rec, "reason", "Issue externe incertaine"),
+        classification: readString(rec, "classification", "external_effect"),
+      });
+    }
+  }
+  return { approvals, unknownActions, blockedRuns };
 }
 
 export function OverviewSpace({
@@ -135,18 +164,40 @@ export function OverviewSpace({
   const [editProjectName, setEditProjectName] = useState("");
   const [editProjectDesc, setEditProjectDesc] = useState("");
   const [editProjectWeight, setEditProjectWeight] = useState(1);
+  const [dirtyProjectFields, setDirtyProjectFields] = useState<{
+    name: boolean;
+    description: boolean;
+    weight: boolean;
+  }>({ name: false, description: false, weight: false });
   const [editGoalDefRef, setEditGoalDefRef] = useState("");
   const [editGoalPolicy, setEditGoalPolicy] = useState<"mechanical" | "human" | "owner_agent">(
     "human",
   );
+  const [dirtyGoalFields, setDirtyGoalFields] = useState<{
+    definitionRef: boolean;
+    completionPolicy: boolean;
+  }>({ definitionRef: false, completionPolicy: false });
   const [editGoalReason, setEditGoalReason] = useState("Révision depuis Vue d'ensemble");
   const [conflictTarget, setConflictTarget] = useState<"project" | "goal" | null>(null);
+  const [remoteProjectNotice, setRemoteProjectNotice] = useState<string | null>(null);
+  const [remoteGoalNotice, setRemoteGoalNotice] = useState<string | null>(null);
 
   const guidedHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const createProjectInputRef = useRef<HTMLInputElement | null>(null);
   const resumeNonceRef = useRef(0);
-  const syncedProjectIdRef = useRef<string | null>(null);
-  const syncedGoalIdRef = useRef<string | null>(null);
+  const syncedProjectRef = useRef<{
+    id: string;
+    revision: number;
+    name: string;
+    description: string;
+    weight: number;
+  } | null>(null);
+  const syncedGoalRef = useRef<{
+    goalId: string;
+    revision: number;
+    definitionRef: string;
+    completionPolicy: string;
+  } | null>(null);
 
   const isLoaded = loadedExplicitly || autoLoad;
 
@@ -206,7 +257,7 @@ export function OverviewSpace({
     transport,
     "InspectRecovery",
     isLoaded ? emptyReq : null,
-    decodeOverviewApprovals,
+    decodeOverviewRecovery,
     effectiveAttempt,
   );
 
@@ -234,36 +285,67 @@ export function OverviewSpace({
   const cmd = useSpaceCommand(
     transport,
     (operation) => {
-      if (operation === "ReviseProject" || operation === "ReviseGoal") {
+      if (operation === "ReviseProject") {
         setConflictTarget(null);
+        setDirtyProjectFields({ name: false, description: false, weight: false });
+        setRemoteProjectNotice(null);
+      } else if (operation === "ReviseGoal") {
+        setConflictTarget(null);
+        setDirtyGoalFields({ definitionRef: false, completionPolicy: false });
+        setRemoteGoalNotice(null);
       }
       refresh();
       onMutation?.();
     },
-    (operation) => {
+    (operation, details) => {
       if (operation === "ReviseProject") {
         setConflictTarget("project");
+        if (details.code === "RevisionConflict") {
+          refresh();
+        }
       } else if (operation === "ReviseGoal") {
         setConflictTarget("goal");
+        if (details.code === "RevisionConflict") {
+          refresh();
+        }
       }
     },
   );
 
   const syncProjectFormFields = useCallback((proj: typeof selectedProject) => {
-    syncedProjectIdRef.current = proj?.id ?? null;
+    syncedProjectRef.current = proj
+      ? {
+          id: proj.id,
+          revision: proj.revision,
+          name: proj.name,
+          description: proj.description,
+          weight: proj.weight || 1,
+        }
+      : null;
     setEditProjectName(proj?.name ?? "");
     setEditProjectDesc(proj?.description ?? "");
     setEditProjectWeight(proj ? proj.weight || 1 : 1);
+    setDirtyProjectFields({ name: false, description: false, weight: false });
+    setRemoteProjectNotice(null);
   }, []);
 
   const syncGoalFormFields = useCallback((goal: ConnectedGoalSummary | null) => {
-    syncedGoalIdRef.current = goal?.goalId ?? null;
-    setEditGoalDefRef(goal?.definitionRef ?? "");
-    setEditGoalPolicy(
+    const policy =
       goal && (goal.completionPolicy === "mechanical" || goal.completionPolicy === "owner_agent")
         ? goal.completionPolicy
-        : "human",
-    );
+        : "human";
+    syncedGoalRef.current = goal
+      ? {
+          goalId: goal.goalId,
+          revision: goal.revision,
+          definitionRef: goal.definitionRef,
+          completionPolicy: policy,
+        }
+      : null;
+    setEditGoalDefRef(goal?.definitionRef ?? "");
+    setEditGoalPolicy(policy);
+    setDirtyGoalFields({ definitionRef: false, completionPolicy: false });
+    setRemoteGoalNotice(null);
   }, []);
 
   const openInlineRevise = useCallback(() => {
@@ -273,21 +355,127 @@ export function OverviewSpace({
     setShowInlineRevise(true);
   }, [selectedGoal, selectedProject, syncGoalFormFields, syncProjectFormFields]);
 
+  const activeProjectId = selectedProject?.id ?? null;
+  useEffect(() => {
+    if (!showInlineRevise || !isLoaded || !activeProjectId) {
+      return;
+    }
+    let active = true;
+    let sub: { close: () => void } | null = null;
+    void transport
+      .subscribeEvents(
+        { project_id: activeProjectId, aggregate_id: null, batch_limit: 10 },
+        (notif) => {
+          if (active && notif.kind === "events") {
+            refresh();
+          }
+        },
+      )
+      .then((created) => {
+        if (active) {
+          sub = created;
+        } else {
+          created.close();
+        }
+      })
+      .catch(() => {
+        // Pas d'abonnement si déconnecté
+      });
+    return () => {
+      active = false;
+      sub?.close();
+    };
+  }, [activeProjectId, isLoaded, refresh, showInlineRevise, transport]);
+
   useEffect(() => {
     if (!showInlineRevise) {
       return;
     }
+    const prevProj = syncedProjectRef.current;
     const nextProjectId = selectedProject?.id ?? null;
-    if (nextProjectId !== syncedProjectIdRef.current) {
+    if (nextProjectId !== (prevProj?.id ?? null)) {
       syncProjectFormFields(selectedProject);
       setConflictTarget((prev) => (prev === "project" ? null : prev));
+    } else if (
+      selectedProject &&
+      prevProj &&
+      (selectedProject.revision !== prevProj.revision ||
+        selectedProject.name !== prevProj.name ||
+        selectedProject.description !== prevProj.description ||
+        (selectedProject.weight || 1) !== prevProj.weight)
+    ) {
+      // Fusion champ par champ (`GUI-001` / `A04-016`) : ne jamais écraser les champs modifiés par
+      // l'utilisateur, tout en adoptant immédiatement les champs modifiés par un client concurrent.
+      if (!dirtyProjectFields.name) {
+        setEditProjectName(selectedProject.name);
+      }
+      if (!dirtyProjectFields.description) {
+        setEditProjectDesc(selectedProject.description);
+      }
+      if (!dirtyProjectFields.weight) {
+        setEditProjectWeight(selectedProject.weight || 1);
+      }
+      syncedProjectRef.current = {
+        id: selectedProject.id,
+        revision: selectedProject.revision,
+        name: selectedProject.name,
+        description: selectedProject.description,
+        weight: selectedProject.weight || 1,
+      };
+      if (dirtyProjectFields.name || dirtyProjectFields.description || dirtyProjectFields.weight) {
+        setRemoteProjectNotice(
+          `Révision distante ${String(selectedProject.revision)} relue : les champs non modifiés localement ont été mis à jour.`,
+        );
+      }
     }
+
+    const prevGoal = syncedGoalRef.current;
     const nextGoalId = selectedGoal?.goalId ?? null;
-    if (nextGoalId !== syncedGoalIdRef.current) {
+    if (nextGoalId !== (prevGoal?.goalId ?? null)) {
       syncGoalFormFields(selectedGoal);
       setConflictTarget((prev) => (prev === "goal" ? null : prev));
+    } else if (
+      selectedGoal &&
+      prevGoal &&
+      (selectedGoal.revision !== prevGoal.revision ||
+        selectedGoal.definitionRef !== prevGoal.definitionRef ||
+        selectedGoal.completionPolicy !== prevGoal.completionPolicy)
+    ) {
+      if (!dirtyGoalFields.definitionRef) {
+        setEditGoalDefRef(selectedGoal.definitionRef);
+      }
+      if (!dirtyGoalFields.completionPolicy) {
+        const nextPolicy =
+          selectedGoal.completionPolicy === "mechanical" ||
+          selectedGoal.completionPolicy === "owner_agent"
+            ? selectedGoal.completionPolicy
+            : "human";
+        setEditGoalPolicy(nextPolicy);
+      }
+      syncedGoalRef.current = {
+        goalId: selectedGoal.goalId,
+        revision: selectedGoal.revision,
+        definitionRef: selectedGoal.definitionRef,
+        completionPolicy: selectedGoal.completionPolicy,
+      };
+      if (dirtyGoalFields.definitionRef || dirtyGoalFields.completionPolicy) {
+        setRemoteGoalNotice(
+          `Révision distante du goal ${String(selectedGoal.revision)} relue : champs non modifiés fusionnés.`,
+        );
+      }
     }
-  }, [selectedGoal, selectedProject, showInlineRevise, syncGoalFormFields, syncProjectFormFields]);
+  }, [
+    dirtyGoalFields.completionPolicy,
+    dirtyGoalFields.definitionRef,
+    dirtyProjectFields.description,
+    dirtyProjectFields.name,
+    dirtyProjectFields.weight,
+    selectedGoal,
+    selectedProject,
+    showInlineRevise,
+    syncGoalFormFields,
+    syncProjectFormFields,
+  ]);
 
   const handleCreateProject = async (): Promise<void> => {
     const trimmed = projectName.trim();
@@ -334,7 +522,13 @@ export function OverviewSpace({
   const isOverviewStale =
     (overviewRead.state !== "ready" || projectsDir.projectsRead.state === "error") &&
     displayedOverview !== null;
-  const pendingApprovals = approvalsRead.state === "ready" ? approvalsRead.data : [];
+  const recoverySummary =
+    approvalsRead.state === "ready"
+      ? approvalsRead.data
+      : { approvals: [], unknownActions: [], blockedRuns: [] };
+  const pendingApprovals = recoverySummary.approvals;
+  const unknownActions = recoverySummary.unknownActions;
+  const blockedRuns = recoverySummary.blockedRuns;
 
   return (
     <section className="panel-card space-panel" aria-labelledby={headingId}>
@@ -381,6 +575,9 @@ export function OverviewSpace({
           onApplied={() => {
             refresh();
             onMutation?.();
+          }}
+          onNavigateWorkflows={() => {
+            onNavigateSpace("workflows");
           }}
         />
       ) : null}
@@ -517,9 +714,39 @@ export function OverviewSpace({
 
           <section className="space-subcard" aria-label="Alertes système et métier">
             <h3>Alertes</h3>
+            {unknownActions.length > 0 || blockedRuns.length > 0 ? (
+              <div
+                className="space-error-box space-mb-2"
+                role="alert"
+                data-testid="overview-blocked-runs-alert"
+              >
+                <div>
+                  <strong>
+                    {blockedRuns.length > 0
+                      ? `${String(blockedRuns.length)} run(s) bloqué(s)`
+                      : "Reprise humaine requise"}{" "}
+                    · {String(unknownActions.length)} action(s) en issue inconnue
+                  </strong>
+                  <div className="space-muted">
+                    {blockedRuns.length > 0 ? `Runs : ${blockedRuns.join(", ")} · ` : ""}
+                    {unknownActions.map((a) => `${a.reason} (${a.actionId})`).join(" | ")}
+                  </div>
+                </div>
+                <Button
+                  className="control-button control-button-primary"
+                  onPress={() => {
+                    onNavigateSpace("activity");
+                  }}
+                >
+                  Résoudre dans Activité
+                </Button>
+              </div>
+            ) : null}
             <QueryStateView
               reading={alertsRead}
-              emptyCheck={(items) => items.length === 0}
+              emptyCheck={(items) =>
+                items.length === 0 && unknownActions.length === 0 && blockedRuns.length === 0
+              }
               emptyLabel="Aucune alerte active."
               onRetry={refresh}
             >
@@ -533,7 +760,7 @@ export function OverviewSpace({
                           alert.severity === "danger" ? "badge-danger" : "badge-attention"
                         }`}
                       >
-                        {alert.severity}
+                        {formatEnumLabel(alert.severity)}
                       </span>
                     </li>
                   ))}
@@ -724,6 +951,11 @@ export function OverviewSpace({
 
           {showInlineRevise ? (
             <div className="space-mt-2" data-testid="inline-revise-panel">
+              {remoteProjectNotice ? (
+                <p className="badge badge-attention space-mb-2" role="status">
+                  {remoteProjectNotice}
+                </p>
+              ) : null}
               <div className="space-form-grid">
                 <label className="space-field">
                   <span>Nom mis à jour du projet (rév {String(selectedProject.revision)})</span>
@@ -731,6 +963,7 @@ export function OverviewSpace({
                     className="control-input"
                     value={editProjectName}
                     onChange={(e) => {
+                      setDirtyProjectFields((prev) => ({ ...prev, name: true }));
                       setEditProjectName(e.currentTarget.value);
                     }}
                   />
@@ -741,6 +974,7 @@ export function OverviewSpace({
                     className="control-input"
                     value={editProjectDesc}
                     onChange={(e) => {
+                      setDirtyProjectFields((prev) => ({ ...prev, description: true }));
                       setEditProjectDesc(e.currentTarget.value);
                     }}
                   />
@@ -754,6 +988,7 @@ export function OverviewSpace({
                     className="control-input mono"
                     value={editProjectWeight}
                     onChange={(e) => {
+                      setDirtyProjectFields((prev) => ({ ...prev, weight: true }));
                       setEditProjectWeight(
                         Math.max(1, Math.min(10, Number(e.currentTarget.value) || 1)),
                       );
@@ -794,14 +1029,25 @@ export function OverviewSpace({
                   Enregistrer projet
                 </Button>
                 {conflictTarget === "project" ? (
-                  <Button
-                    className="control-button"
-                    onPress={() => {
-                      refresh();
-                    }}
-                  >
-                    Comparer à la révision relue
-                  </Button>
+                  <>
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        refresh();
+                      }}
+                    >
+                      Comparer à la révision relue
+                    </Button>
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        syncProjectFormFields(selectedProject);
+                        setConflictTarget(null);
+                      }}
+                    >
+                      Adopter la révision serveur
+                    </Button>
+                  </>
                 ) : null}
               </div>
 
@@ -812,10 +1058,18 @@ export function OverviewSpace({
                   data-testid="revise-conflict-compare"
                 >
                   <span>
-                    Votre saisie projet : « {editProjectName} » · Valeur serveur actuelle (rév{" "}
-                    {String(selectedProject.revision)}) : « {selectedProject.name} »
+                    Votre saisie projet : « {editProjectName} » (description : «{" "}
+                    {editProjectDesc || "—"} ») · Valeur serveur actuelle (rév{" "}
+                    {String(selectedProject.revision)}) : « {selectedProject.name} » (description :
+                    « {selectedProject.description || "—"} »)
                   </span>
                 </div>
+              ) : null}
+
+              {remoteGoalNotice ? (
+                <p className="badge badge-attention space-mt-2" role="status">
+                  {remoteGoalNotice}
+                </p>
               ) : null}
 
               {goals.length > 0 && selectedGoal ? (
@@ -845,6 +1099,7 @@ export function OverviewSpace({
                       className="control-input mono"
                       value={editGoalDefRef}
                       onChange={(e) => {
+                        setDirtyGoalFields((prev) => ({ ...prev, definitionRef: true }));
                         setEditGoalDefRef(e.currentTarget.value);
                       }}
                     />
@@ -857,13 +1112,14 @@ export function OverviewSpace({
                       onChange={(e) => {
                         const val = e.currentTarget.value;
                         if (val === "mechanical" || val === "human" || val === "owner_agent") {
+                          setDirtyGoalFields((prev) => ({ ...prev, completionPolicy: true }));
                           setEditGoalPolicy(val);
                         }
                       }}
                     >
-                      <option value="human">human</option>
-                      <option value="mechanical">mechanical</option>
-                      <option value="owner_agent">owner_agent</option>
+                      <option value="human">Validation humaine</option>
+                      <option value="mechanical">Clôture mécanique</option>
+                      <option value="owner_agent">Agent propriétaire</option>
                     </select>
                   </label>
                   <label className="space-field">
@@ -902,14 +1158,25 @@ export function OverviewSpace({
                     Enregistrer goal
                   </Button>
                   {conflictTarget === "goal" ? (
-                    <Button
-                      className="control-button"
-                      onPress={() => {
-                        refresh();
-                      }}
-                    >
-                      Comparer à la révision relue
-                    </Button>
+                    <>
+                      <Button
+                        className="control-button"
+                        onPress={() => {
+                          refresh();
+                        }}
+                      >
+                        Comparer à la révision relue
+                      </Button>
+                      <Button
+                        className="control-button"
+                        onPress={() => {
+                          syncGoalFormFields(selectedGoal);
+                          setConflictTarget(null);
+                        }}
+                      >
+                        Adopter la révision serveur
+                      </Button>
+                    </>
                   ) : null}
                 </div>
               ) : null}
@@ -921,9 +1188,10 @@ export function OverviewSpace({
                   data-testid="revise-conflict-compare"
                 >
                   <span>
-                    Votre saisie goal : « {editGoalDefRef} » ({editGoalPolicy}) · Valeur serveur
-                    actuelle (rév {String(selectedGoal.revision)}) : « {selectedGoal.definitionRef}{" "}
-                    » ({selectedGoal.completionPolicy})
+                    Votre saisie goal : « {editGoalDefRef} » ({formatEnumLabel(editGoalPolicy)}) ·
+                    Valeur serveur actuelle (rév {String(selectedGoal.revision)}) : «{" "}
+                    {selectedGoal.definitionRef} » ({formatEnumLabel(selectedGoal.completionPolicy)}
+                    )
                   </span>
                 </div>
               ) : null}

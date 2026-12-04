@@ -211,15 +211,19 @@ fn reject_embedded_raw_secret(value: &str, field: &str) -> Result<(), GuiError> 
 const MAX_TRACKED_IMPORT_SESSIONS: usize = 256;
 const MAX_COMPLETED_IMPORT_TOMBSTONES: usize = 16_384;
 
+/// Durée de vie maximale d'une session `BeginSecretImport` en attente côté hôte (10 min = `600_000` ms, `PRIV-002`).
+pub const SECRET_IMPORT_SESSION_TTL_MS: u64 = 600_000;
+
 #[derive(Debug, Default, Clone)]
 struct BoundImportSession {
     bound_secret_ref_id: Option<String>,
     expected_purpose: Option<String>,
+    expires_at_ms: u64,
     in_flight: bool,
 }
 
 /// Registre borné côté hôte liant `import_session_id` à son `secret_ref_id` et son `purpose`,
-/// refusant toute session inconnue et empêchant tout rejeu d'une session déjà complétée (`REQ-SEC-003`).
+/// refusant toute session inconnue/expirée et empêchant tout rejeu d'une session déjà complétée (`REQ-SEC-003`, `PRIV-002`).
 #[derive(Debug, Default)]
 pub(crate) struct SecretImportSessionRegistry {
     sessions: BTreeMap<String, BoundImportSession>,
@@ -227,11 +231,17 @@ pub(crate) struct SecretImportSessionRegistry {
 }
 
 impl SecretImportSessionRegistry {
-    fn register_session_internal(
+    fn purge_expired_at(&mut self, now_ms: u64) {
+        self.sessions
+            .retain(|_, entry| entry.in_flight || now_ms < entry.expires_at_ms);
+    }
+
+    fn register_session_internal_at(
         &mut self,
         import_session_id: &str,
         secret_ref_id: &str,
         expected_purpose: Option<&str>,
+        now_ms: u64,
     ) -> Result<(), GuiError> {
         validate_bounded_text(
             import_session_id,
@@ -257,6 +267,8 @@ impl SecretImportSessionRegistry {
                 detail: String::from("Session d'import secrète déjà terminée : rejeu refusé"),
             });
         }
+
+        self.purge_expired_at(now_ms);
 
         if !self.sessions.contains_key(import_session_id)
             && (self.sessions.len() >= MAX_TRACKED_IMPORT_SESSIONS
@@ -289,6 +301,7 @@ impl SecretImportSessionRegistry {
             entry.expected_purpose = Some(purpose.to_owned());
         }
         entry.bound_secret_ref_id = Some(secret_ref_id.to_owned());
+        entry.expires_at_ms = now_ms.saturating_add(SECRET_IMPORT_SESSION_TTL_MS);
         Ok(())
     }
 
@@ -297,7 +310,12 @@ impl SecretImportSessionRegistry {
         import_session_id: &str,
         secret_ref_id: &str,
     ) -> Result<(), GuiError> {
-        self.register_session_internal(import_session_id, secret_ref_id, None)
+        self.register_session_internal_at(
+            import_session_id,
+            secret_ref_id,
+            None,
+            crate::state::current_unix_ms_nonneg(),
+        )
     }
 
     pub(crate) fn register_begin_session(
@@ -306,20 +324,49 @@ impl SecretImportSessionRegistry {
         secret_ref_id: &str,
         expected_purpose: &str,
     ) -> Result<(), GuiError> {
-        self.register_session_internal(import_session_id, secret_ref_id, Some(expected_purpose))
+        self.register_begin_session_at(
+            import_session_id,
+            secret_ref_id,
+            expected_purpose,
+            crate::state::current_unix_ms_nonneg(),
+        )
+    }
+
+    pub(crate) fn register_begin_session_at(
+        &mut self,
+        import_session_id: &str,
+        secret_ref_id: &str,
+        expected_purpose: &str,
+        now_ms: u64,
+    ) -> Result<(), GuiError> {
+        self.register_session_internal_at(
+            import_session_id,
+            secret_ref_id,
+            Some(expected_purpose),
+            now_ms,
+        )
     }
 
     fn preflight_and_claim(&mut self, spec: &NativeSecretImportSpec) -> Result<(), GuiError> {
+        self.preflight_and_claim_at(spec, crate::state::current_unix_ms_nonneg())
+    }
+
+    fn preflight_and_claim_at(
+        &mut self,
+        spec: &NativeSecretImportSpec,
+        now_ms: u64,
+    ) -> Result<(), GuiError> {
         let _ = spec.validate()?;
         if self.completed_sessions.contains(&spec.import_session_id) {
             return Err(GuiError::InvalidInput {
                 detail: String::from("import_session_id déjà consommé : rejeu refusé"),
             });
         }
+        self.purge_expired_at(now_ms);
         let Some(entry) = self.sessions.get_mut(&spec.import_session_id) else {
             return Err(GuiError::InvalidInput {
                 detail: String::from(
-                    "import_session_id inconnu ou non enregistré par BeginSecretImport",
+                    "import_session_id inconnu, expiré ou non enregistré par BeginSecretImport",
                 ),
             });
         };
@@ -675,4 +722,77 @@ pub async fn gui_complete_native_secret_import(
     })??;
     claim_guard.final_state = Some(outcome.state);
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_priv_002_session_ttl_expiry_and_capacity_reclamation() {
+        assert_eq!(SECRET_IMPORT_SESSION_TTL_MS, 600_000);
+        let mut reg = SecretImportSessionRegistry::default();
+        let t0: u64 = 1_000_000;
+
+        for idx in 0..MAX_TRACKED_IMPORT_SESSIONS {
+            reg.register_begin_session_at(
+                &format!("sis-ttl-{idx:03}"),
+                &format!("sec-ttl-{idx:03}"),
+                "api_key",
+                t0,
+            )
+            .expect("capacité initiale disponible");
+        }
+
+        // Juste avant l'échéance, la saturation refuse toute nouvelle session.
+        assert!(
+            reg.register_begin_session_at(
+                "sis-before-ttl",
+                "sec-before-ttl",
+                "api_key",
+                t0 + SECRET_IMPORT_SESSION_TTL_MS - 1,
+            )
+            .is_err()
+        );
+
+        // Réclamation d'une session active en vol : non purgée à l'échéance.
+        let in_flight_spec = NativeSecretImportSpec {
+            import_session_id: String::from("sis-ttl-000"),
+            secret_ref_id: String::from("sec-ttl-000"),
+            prompt_label: String::from("Clé"),
+            purpose: String::from("api_key"),
+            max_bytes: None,
+        };
+        reg.preflight_and_claim_at(&in_flight_spec, t0 + SECRET_IMPORT_SESSION_TTL_MS - 1)
+            .expect("session active avant TTL");
+
+        // Une session déjà terminée (tombstone) reste bloquée même après expiration du TTL.
+        reg.release_claim("sis-ttl-000", Some(NativeSecretImportState::Completed));
+        let completed_replay =
+            reg.preflight_and_claim_at(&in_flight_spec, t0 + SECRET_IMPORT_SESSION_TTL_MS + 10_000);
+        assert!(completed_replay.is_err());
+
+        // À T + 600_000 ms, une session non complétée et non en vol est expirée et purgée.
+        let expired_spec = NativeSecretImportSpec {
+            import_session_id: String::from("sis-ttl-001"),
+            secret_ref_id: String::from("sec-ttl-001"),
+            prompt_label: String::from("Clé"),
+            purpose: String::from("api_key"),
+            max_bytes: None,
+        };
+        assert!(
+            reg.preflight_and_claim_at(&expired_spec, t0 + SECRET_IMPORT_SESSION_TTL_MS)
+                .is_err(),
+            "une session expirée (TTL SQLite 600 000 ms) ne doit plus être acceptée"
+        );
+
+        // Les créneaux expirés ayant été purgés, une nouvelle session peut être enregistrée.
+        reg.register_begin_session_at(
+            "sis-after-ttl",
+            "sec-after-ttl",
+            "api_key",
+            t0 + SECRET_IMPORT_SESSION_TTL_MS,
+        )
+        .expect("les sessions expirées doivent libérer la capacité du cache");
+    }
 }

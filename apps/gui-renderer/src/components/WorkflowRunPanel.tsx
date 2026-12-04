@@ -4,6 +4,7 @@ import { list, number, PROJECTS_REQUEST, projectChoices, record, text } from "..
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid, UUID_PATTERN } from "../ipc/uuid";
+import { extractErrorDetails, formatEnumLabel } from "../spaces/shared";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
 
 const RUN_STATES = new Map([
@@ -21,6 +22,13 @@ const RUN_PURPOSES = new Map([
   ["evaluation", "Évaluation"],
 ]);
 
+type ForEachCursorView = {
+  readonly stepId: string;
+  readonly nextIndex: number;
+  readonly itemCount: number;
+  readonly phase: string;
+};
+
 type RunTarget = { projectId: string; runId: string };
 
 function runDetails(value: unknown, target: RunTarget | null) {
@@ -31,7 +39,27 @@ function runDetails(value: unknown, target: RunTarget | null) {
   const state = text(fields.state);
   const purpose = text(fields.purpose);
   const isPrepared = state === "prepared";
+  const forEachCursors: ForEachCursorView[] = Array.isArray(fields.for_each_cursors)
+    ? fields.for_each_cursors.flatMap((entry) => {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          return [];
+        }
+        const cur = entry as Record<string, unknown>;
+        return [
+          {
+            stepId: typeof cur.step_id === "string" ? cur.step_id : "for_each",
+            nextIndex: typeof cur.next_index === "number" ? cur.next_index : 0,
+            itemCount: typeof cur.item_count === "number" ? cur.item_count : 0,
+            phase: typeof cur.phase === "string" ? cur.phase : "running",
+          },
+        ];
+      })
+    : [];
+  const replayWorkersCount = Array.isArray(fields.replay_workers)
+    ? fields.replay_workers.length
+    : 0;
   return {
+    rawState: state,
     state: RUN_STATES.get(state) ?? state,
     isPrepared,
     purpose: RUN_PURPOSES.get(purpose) ?? purpose,
@@ -40,6 +68,8 @@ function runDetails(value: unknown, target: RunTarget | null) {
     workflowVersion: text(fields.workflow_version_id),
     definitionHash: text(fields.definition_hash),
     bundleHash: text(fields.effective_bundle_hash),
+    forEachCursors,
+    replayWorkersCount,
     offersStart:
       isPrepared &&
       purpose === "operational" &&
@@ -63,6 +93,8 @@ function RunDetail({
   refresh,
   onConfirmed,
   transport,
+  daemonReady = false,
+  onMutation,
 }: {
   headingId: string;
   read: Reading<ReturnType<typeof runDetails>>;
@@ -70,8 +102,15 @@ function RunDetail({
   refresh: () => void;
   onConfirmed: () => void;
   transport: TransportAdapter;
+  daemonReady?: boolean;
+  onMutation?: (() => void) | undefined;
 }) {
   const [feedback, setFeedback] = useState<StartFeedback | null>(null);
+  const [controlStatus, setControlStatus] = useState<{
+    readonly kind: "pending" | "success" | "error";
+    readonly message: string;
+  } | null>(null);
+  const [controlling, setControlling] = useState(false);
   const sending = useRef(false);
   const lastConfirmedStart = useRef<number | null>(null);
   const detail = read.state === "ready" ? read.data : null;
@@ -86,12 +125,133 @@ function RunDetail({
       ? feedback.command
       : null;
   const submitting = feedback?.kind === "submitting";
+  const rawState = detail?.rawState ?? null;
 
   useEffect(() => {
     if (confirmedStart === null || lastConfirmedStart.current === confirmedStart) return;
     lastConfirmedStart.current = confirmedStart;
     onConfirmed();
   }, [confirmedStart, onConfirmed]);
+
+  useEffect(() => {
+    if (!daemonReady || rawState !== "running") {
+      return;
+    }
+    let active = true;
+    let sub: { close: () => void } | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (!active || timer !== null) {
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (active) {
+          refresh();
+        }
+      }, 350);
+    };
+    void transport
+      .subscribeEvents(
+        { project_id: target.projectId, aggregate_id: target.runId, batch_limit: 20 },
+        (notif) => {
+          if (active && notif.kind === "events") {
+            scheduleRefresh();
+          }
+        },
+      )
+      .then((created) => {
+        if (active) {
+          sub = created;
+        } else {
+          created.close();
+        }
+      })
+      .catch(() => {
+        // Repli silencieux en l'absence de flux d'événements
+      });
+    return () => {
+      active = false;
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      sub?.close();
+    };
+  }, [daemonReady, rawState, refresh, target.projectId, target.runId, transport]);
+
+  async function sendRunControl(op: "PauseRun" | "ResumeRun" | "CancelRun") {
+    if (!detail || controlling) {
+      return;
+    }
+    setControlling(true);
+    setControlStatus({ kind: "pending", message: `${op} en cours sur le run…` });
+    try {
+      let nextRev = detail.revision;
+      for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
+        try {
+          const snap = await transport.executeQuery("GetRun", {
+            project_id: target.projectId,
+            payload: { run_id: target.runId },
+          });
+          const snapObj = record(snap.result);
+          if (typeof snapObj.revision === "number" && snapObj.revision > 0) {
+            nextRev = snapObj.revision;
+          }
+        } catch {
+          // Utilise la révision la plus récente connue
+        }
+        try {
+          const receipt = await transport.submitCommand(op, {
+            project_id: target.projectId,
+            aggregate_id: target.runId,
+            expected_revision: nextRev,
+            command_id: newUuid(),
+            payload:
+              op === "CancelRun"
+                ? {
+                    reason: "Annulation demandée depuis la fiche du run",
+                    reconcile_immediately: true,
+                  }
+                : {
+                    reason:
+                      op === "PauseRun"
+                        ? "Pause demandée depuis la fiche du run"
+                        : "Reprise demandée depuis la fiche du run",
+                  },
+          });
+          if (receipt.state === "rejected" || receipt.state === "blocked") {
+            setControlStatus({
+              kind: "error",
+              message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
+            });
+            return;
+          }
+          setControlStatus({
+            kind: "success",
+            message: `${op} confirmé (rév ${String(receipt.new_revision)}).`,
+          });
+          refresh();
+          onConfirmed();
+          onMutation?.();
+          return;
+        } catch (err) {
+          const errDetails = extractErrorDetails(err);
+          if (errDetails.code === "RevisionConflict" && attemptIdx < 11) {
+            nextRev += 1;
+            continue;
+          }
+          setControlStatus({ kind: "error", message: errDetails.message });
+          return;
+        }
+      }
+      setControlStatus({
+        kind: "error",
+        message: "Le run avance trop rapidement après 12 tentatives ; utilisez Annuler Run.",
+      });
+    } finally {
+      setControlling(false);
+    }
+  }
 
   async function start() {
     if (!canStart || sending.current) return;
@@ -186,6 +346,25 @@ function RunDetail({
           <dd>
             <code>{detail.bundleHash}</code>
           </dd>
+          {detail.forEachCursors.length > 0 ? (
+            <>
+              <dt>Progression (for_each)</dt>
+              <dd data-testid="run-foreach-progress">
+                {detail.forEachCursors.map((c) => (
+                  <div key={c.stepId}>
+                    <code>{c.stepId}</code> : {String(c.nextIndex)} / {String(c.itemCount)} (
+                    {formatEnumLabel(c.phase)})
+                  </div>
+                ))}
+              </dd>
+            </>
+          ) : null}
+          {detail.replayWorkersCount > 0 ? (
+            <>
+              <dt>Workers de replay actifs</dt>
+              <dd>{String(detail.replayWorkersCount)}</dd>
+            </>
+          ) : null}
         </dl>
       )}
       {canStart || feedback !== null ? (
@@ -204,10 +383,50 @@ function RunDetail({
           {label}
         </Button>
       ) : null}
+      {detail && (detail.rawState === "running" || detail.rawState === "paused") ? (
+        <div className="space-actions space-mt-2">
+          {detail.rawState === "running" ? (
+            <Button
+              className="control-button"
+              isDisabled={controlling}
+              onPress={() => {
+                void sendRunControl("PauseRun");
+              }}
+            >
+              Pause Run
+            </Button>
+          ) : (
+            <Button
+              className="control-button"
+              isDisabled={controlling}
+              onPress={() => {
+                void sendRunControl("ResumeRun");
+              }}
+            >
+              Reprendre Run
+            </Button>
+          )}
+          <Button
+            className="control-button"
+            isDisabled={controlling}
+            onPress={() => {
+              void sendRunControl("CancelRun");
+            }}
+          >
+            Annuler Run
+          </Button>
+        </div>
+      ) : null}
+      {controlStatus ? (
+        <p role={controlStatus.kind === "error" ? "alert" : "status"}>{controlStatus.message}</p>
+      ) : null}
       {submitting ? <p role="status">Demande de démarrage en cours…</p> : null}
       {waiting && read.state !== "loading" ? <p role="alert">Démarrage non confirmé.</p> : null}
       {feedback?.kind === "conflict" ? (
-        <p role="alert">Les données du run ont changé. Vérifiez la version relue.</p>
+        <p role="alert">
+          Les données du run ont changé. Une dépendance de portée ou la révision a pu évoluer :
+          vérifiez la version relue.
+        </p>
       ) : null}
       {feedback?.kind === "refused" ? (
         <p role="alert">Démarrage refusé. {feedback.explanation}</p>
@@ -336,7 +555,15 @@ function WorkflowRunList({
   );
 }
 
-export function WorkflowRunPanel({ transport }: { transport: TransportAdapter }) {
+export function WorkflowRunPanel({
+  transport,
+  daemonReady = false,
+  onMutation,
+}: {
+  transport: TransportAdapter;
+  daemonReady?: boolean;
+  onMutation?: (() => void) | undefined;
+}) {
   const formId = useId();
   const listId = `${formId}-runs`;
   const [projectId, setProjectId] = useState("");
@@ -477,6 +704,8 @@ export function WorkflowRunPanel({ transport }: { transport: TransportAdapter })
             target={target}
             onConfirmed={refreshRuns}
             transport={transport}
+            daemonReady={daemonReady}
+            onMutation={onMutation}
             refresh={() => {
               setTarget((current) =>
                 current?.projectId === target.projectId && current.runId === target.runId

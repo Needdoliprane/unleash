@@ -5994,7 +5994,8 @@ fn execute_save_guided_draft(
         detail.value.draft.project_id,
         Some(cid),
     )?;
-    let (next_name, doc) = merge_guided_setup_document(detail.value.document, payload, cid)?;
+    let (next_name, doc) =
+        merge_guided_setup_document(detail.value.document, payload, &cmd.payload, cid)?;
 
     let res = store
         .save_guided_setup_draft(SaveGuidedSetupDraftRequest {
@@ -6015,19 +6016,31 @@ fn execute_save_guided_draft(
 fn merge_guided_setup_document(
     mut doc: GuidedSetupDocument,
     payload: SaveGuidedSetupDraftPayload,
+    raw_payload: &serde_json::Map<String, Value>,
     cid: CommandId,
 ) -> Result<(Option<String>, GuidedSetupDocument), IpcError> {
     if let Some(goal) = payload.goal {
         doc.goal_title = goal;
+    } else if raw_payload.get("goal").is_some_and(Value::is_null) {
+        doc.goal_title.clear();
     }
     if let Some(criteria) = payload.completion_criteria {
         doc.goal_criteria = criteria;
+    } else if raw_payload
+        .get("completion_criteria")
+        .is_some_and(Value::is_null)
+    {
+        doc.goal_criteria.clear();
     }
     if let Some(sources) = payload.sources {
         doc.sources = sources;
+    } else if raw_payload.get("sources").is_some_and(Value::is_null) {
+        doc.sources.clear();
     }
     if let Some(params) = payload.parameters {
         doc.parameters = Value::Object(params);
+    } else if raw_payload.get("parameters").is_some_and(Value::is_null) {
+        doc.parameters = Value::Object(serde_json::Map::new());
     }
     if payload.mode.is_some() || payload.model_policy.is_some() {
         doc.model_policy = resolve_guided_model_policy(
@@ -6038,15 +6051,34 @@ fn merge_guided_setup_document(
         )?;
     }
     if let Some(pref) = payload.provider_profile_ref {
-        doc.provider_profile_ref = Some(pref);
+        let trimmed = pref.trim();
+        doc.provider_profile_ref = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    } else if raw_payload
+        .get("provider_profile_ref")
+        .is_some_and(Value::is_null)
+    {
+        doc.provider_profile_ref = None;
     }
     if let Some(budget) = payload.budget_micros {
         doc.budget_limit_micros = Some(budget);
+    } else if raw_payload.get("budget_micros").is_some_and(Value::is_null) {
+        doc.budget_limit_micros = None;
     }
     if let Some(policy_refs) = payload.policy_refs {
         doc.policy_refs = policy_refs;
+    } else if raw_payload.get("policy_refs").is_some_and(Value::is_null) {
+        doc.policy_refs.clear();
     }
-    Ok((payload.name, doc))
+    let next_name = if raw_payload.get("name").is_some_and(Value::is_null) {
+        Some(String::new())
+    } else {
+        payload.name
+    };
+    Ok((next_name, doc))
 }
 
 async fn handle_validate_guided_setup(
@@ -6518,6 +6550,197 @@ mod tests {
         assert_eq!(out_4.receipt_id, r_4.receipt_id);
         assert!(newly_4);
         assert_eq!(count_live_wire_markers(&store, r_4.receipt_id)?, 0);
+
+        store.shutdown()?;
+        Ok(())
+    }
+
+    fn gui_002_test_session() -> Result<AuthenticatedSession, Box<dyn std::error::Error>> {
+        use crate::auth::Capability;
+        use unleash_domain::ActorId;
+        use unleash_platform::PeerCredentials;
+        use unleash_protocol::ClientKind;
+
+        let mut caps = HashSet::new();
+        caps.insert(Capability::Administer);
+        caps.insert(Capability::ManageMissions);
+        Ok(AuthenticatedSession {
+            peer_creds: PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(42),
+            },
+            client_kind: ClientKind::Gui,
+            actor_ref: String::from("user:gui-002"),
+            actor_id: ActorId::new("user:gui-002")?,
+            capabilities: caps,
+            allowed_projects: None,
+        })
+    }
+
+    fn create_populated_guided_draft_step(
+        store: &UnleashStore,
+        session: &AuthenticatedSession,
+        auth_gen: unleash_domain::AuthorityGeneration,
+        draft_uuid: Uuid,
+    ) -> Result<DraftId, Box<dyn std::error::Error>> {
+        let templates = store.list_guided_templates(StoreListGuidedTemplatesQuery {
+            model_policy: None,
+            limit: Some(20),
+            offset: Some(0),
+        })?;
+        let template_id = templates
+            .value
+            .items
+            .first()
+            .ok_or("Aucun gabarit Q-20 disponible")?
+            .template_id
+            .clone();
+        let create_cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x6100_0002_0001),
+            command_id: CommandId::from_u128(0x6100_0002_0002),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: draft_uuid,
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("CreateGuidedSetupDraft"),
+            payload: json!({
+                "template_id": template_id,
+                "name": "Brouillon initial",
+                "goal": "Objectif initial",
+                "completion_criteria": ["critere 1"],
+                "sources": ["src/input.csv"],
+                "parameters": { "join_key": "invoice_id" },
+                "mode": "allowed_bounded",
+                "provider_profile_ref": "prof.openai",
+                "budget_micros": 250_000,
+                "policy_refs": ["policy.alpha"]
+            })
+            .as_object()
+            .cloned()
+            .ok_or("objet JSON attendu")?,
+        };
+        let create_payload: CreateGuidedSetupDraftPayload =
+            decode_command_payload(&create_cmd, "Create").map_err(|e| ipc_err_box(&e))?;
+        let (create_receipt, _) =
+            execute_create_guided_draft(store, session, &create_cmd, create_payload)
+                .map_err(|e| ipc_err_box(&e))?;
+        assert_eq!(create_receipt.new_revision, Revision::new(1));
+        Ok(DraftId::from_uuid(draft_uuid))
+    }
+
+    fn save_guided_draft_step(
+        store: &UnleashStore,
+        session: &AuthenticatedSession,
+        auth_gen: unleash_domain::AuthorityGeneration,
+        draft_uuid: Uuid,
+        expected_rev: u64,
+        nonce: u128,
+        payload_json: &Value,
+    ) -> Result<CommandReceipt, Box<dyn std::error::Error>> {
+        let cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x6100_0002_0000 + nonce * 2 + 1),
+            command_id: CommandId::from_u128(0x6100_0002_0000 + nonce * 2 + 2),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: draft_uuid,
+            expected_revision: Revision::new(expected_rev),
+            command_type: String::from("SaveGuidedSetupDraft"),
+            payload: payload_json
+                .as_object()
+                .cloned()
+                .ok_or("objet JSON attendu")?,
+        };
+        let decoded: SaveGuidedSetupDraftPayload =
+            decode_command_payload(&cmd, "Save").map_err(|e| ipc_err_box(&e))?;
+        let (receipt, _) = execute_save_guided_draft(store, session, &cmd, None, decoded)
+            .map_err(|e| ipc_err_box(&e))?;
+        Ok(receipt)
+    }
+
+    #[test]
+    fn t_gui_002_save_guided_draft_clears_optional_fields() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = local_test_dir("mconv-gui-002")?;
+        let store = UnleashStore::open(StoreConfig::new(dir.path()))?;
+        let auth_gen = store.daemon_state()?.authority_generation;
+        let session = gui_002_test_session()?;
+
+        let draft_uuid = Uuid::from_u128(0x6100_0002_0000_4000_8000_0000_0000_0001);
+        let draft_id = create_populated_guided_draft_step(&store, &session, auth_gen, draft_uuid)?;
+        let initial = store.get_guided_setup_draft(draft_id)?;
+        assert_eq!(
+            initial.value.document.provider_profile_ref.as_deref(),
+            Some("prof.openai")
+        );
+        assert_eq!(initial.value.document.budget_limit_micros, Some(250_000));
+
+        // Effacement explicite des champs optionnels persistés via SaveGuidedSetupDraft
+        let clear_receipt = save_guided_draft_step(
+            &store,
+            &session,
+            auth_gen,
+            draft_uuid,
+            1,
+            1,
+            &json!({
+                "name": "",
+                "goal": "",
+                "completion_criteria": [],
+                "sources": [],
+                "parameters": {},
+                "provider_profile_ref": null,
+                "budget_micros": null,
+                "policy_refs": []
+            }),
+        )?;
+        assert_eq!(clear_receipt.new_revision, Revision::new(2));
+
+        let after_clear = store.get_guided_setup_draft(draft_id)?;
+        assert_eq!(after_clear.value.draft.name, "");
+        assert!(after_clear.value.document.sources.is_empty());
+        assert_eq!(after_clear.value.document.parameters, json!({}));
+        assert_eq!(after_clear.value.document.provider_profile_ref, None);
+        assert_eq!(after_clear.value.document.budget_limit_micros, None);
+        assert!(after_clear.value.document.policy_refs.is_empty());
+
+        // Réalimentation puis effacement via chaîne vide et parameters: null
+        let _ = save_guided_draft_step(
+            &store,
+            &session,
+            auth_gen,
+            draft_uuid,
+            2,
+            2,
+            &json!({
+                "provider_profile_ref": "prof.local",
+                "budget_micros": 1000,
+                "parameters": { "k": "v" }
+            }),
+        )?;
+        let _ = save_guided_draft_step(
+            &store,
+            &session,
+            auth_gen,
+            draft_uuid,
+            3,
+            3,
+            &json!({
+                "name": null,
+                "provider_profile_ref": "   ",
+                "parameters": null
+            }),
+        )?;
+
+        let after_empty = store.get_guided_setup_draft(draft_id)?;
+        assert_eq!(after_empty.value.draft.name, "");
+        assert_eq!(after_empty.value.document.provider_profile_ref, None);
+        assert_eq!(after_empty.value.document.budget_limit_micros, Some(1000));
+        assert_eq!(after_empty.value.document.parameters, json!({}));
 
         store.shutdown()?;
         Ok(())

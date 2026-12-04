@@ -21,13 +21,13 @@ it("attend une réponse du daemon avant d'afficher la connexion IPC", async () =
   render(<App transport={transport} agentCount={12} eventTotalCount={50} diffLineCount={40} />);
 
   const header = within(screen.getByRole("banner"));
-  const connected = "IPC unleash.ipc.v2 · connected";
+  const connected = "Connexion locale · connecté";
   expect(header.queryByText(connected)).not.toBeInTheDocument();
   await waitFor(() => {
     expect(transport.queries("GetDaemonStatus")).toHaveLength(1);
   });
   expect(header.queryByText(connected)).not.toBeInTheDocument();
-  expect(header.getByText("IPC unleash.ipc.v2 · connecting")).toBeInTheDocument();
+  expect(header.getByText("Connexion locale · connexion…")).toBeInTheDocument();
 
   await act(async () => {
     await transport.release("GetDaemonStatus");
@@ -38,7 +38,7 @@ it("attend une réponse du daemon avant d'afficher la connexion IPC", async () =
   expect(badge).toHaveClass("badge", "badge-success");
 });
 
-it("distingue les statuts dégradés et garde le badge visible dans Workflows et Settings", async () => {
+it("distingue les statuts dégradés et garde le badge visible dans Workflows et Paramètres", async () => {
   const user = userEvent.setup();
   const notReadyTransport = new FixtureTransport({
     queries: {
@@ -61,14 +61,14 @@ it("distingue les statuts dégradés et garde le badge visible dans Workflows et
     <App transport={notReadyTransport} agentCount={12} eventTotalCount={50} diffLineCount={40} />,
   );
   const header = within(screen.getByRole("banner"));
-  const notReadyBadge = await header.findByText("IPC unleash.ipc.v2 · daemon non prêt");
+  const notReadyBadge = await header.findByText("Connexion locale · daemon non prêt");
   expect(notReadyBadge).toHaveClass("badge", "badge-attention");
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  expect(header.getByText("IPC unleash.ipc.v2 · daemon non prêt")).toHaveClass("badge-attention");
+  expect(header.getByText("Connexion locale · daemon non prêt")).toHaveClass("badge-attention");
 
-  await user.click(screen.getByRole("tab", { name: /^Settings/u }));
-  expect(header.getByText("IPC unleash.ipc.v2 · daemon non prêt")).toHaveClass("badge-attention");
+  await user.click(screen.getByRole("tab", { name: /^Paramètres/u }));
+  expect(header.getByText("Connexion locale · daemon non prêt")).toHaveClass("badge-attention");
   unmount();
 
   const disconnectedTransport = new FixtureTransport({
@@ -88,8 +88,8 @@ it("distingue les statuts dégradés et garde le badge visible dans Workflows et
     />,
   );
   const banner = within(screen.getByRole("banner"));
-  const disconnectedBadge = await banner.findByText("IPC unleash.ipc.v2 · disconnected");
+  const disconnectedBadge = await banner.findByText("Connexion locale · déconnecté");
   expect(disconnectedBadge).toHaveClass("badge", "badge-danger");
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  expect(banner.getByText("IPC unleash.ipc.v2 · disconnected")).toHaveClass("badge-danger");
+  expect(banner.getByText("Connexion locale · déconnecté")).toHaveClass("badge-danger");
 });

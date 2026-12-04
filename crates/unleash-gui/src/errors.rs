@@ -52,6 +52,17 @@ pub enum GuiError {
         /// Description bornée et non secrète du motif d'échec.
         detail: String,
     },
+
+    /// Issue IPC/externe incertaine après envoi d'une commande mutante (`REQ-CORE-005`, `INV-026`).
+    #[error(
+        "Issue inconnue pour la commande {command_id} ({detail}) — réconciliation requise avant toute réémission"
+    )]
+    CommandOutcomeUnknown {
+        /// Identifiant d'idempotence durable de la commande soumise.
+        command_id: unleash_domain::CommandId,
+        /// Motif borné de l'interruption ou du dépassement de délai.
+        detail: String,
+    },
 }
 
 /// Projection JSON sûre d'une [`GuiError`] retournée à la `WebView` par les commandes Tauri.
@@ -175,6 +186,12 @@ impl From<&GuiError> for GuiErrorPayload {
                 retry_class: RetryClass::AfterHumanDecision,
                 message: detail.clone(),
             },
+            GuiError::CommandOutcomeUnknown { .. } => Self {
+                code: ErrorCode::OutcomeUnknown,
+                reason_code: None,
+                retry_class: RetryClass::AfterReconciliation,
+                message: err.to_string(),
+            },
         }
     }
 }
@@ -269,6 +286,14 @@ mod tests {
                 },
                 ErrorCode::InternalFailure,
                 RetryClass::AfterHumanDecision,
+            ),
+            (
+                GuiError::CommandOutcomeUnknown {
+                    command_id: unleash_domain::CommandId::from_u128(0xABCD_0001),
+                    detail: String::from("timeout IPC après envoi"),
+                },
+                ErrorCode::OutcomeUnknown,
+                RetryClass::AfterReconciliation,
             ),
         ];
 
