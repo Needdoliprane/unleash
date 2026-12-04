@@ -734,3 +734,159 @@ async fn t_f012_r05_ollama_transport_preserves_durations_and_absence() -> TestRe
     assert_eq!(result_none.outcome.durations(), None);
     Ok(())
 }
+
+// Q09 / REQ-MODEL-015 : `localhost` en HTTP est admis uniquement avec un `OwnedLoopbackPeer`
+// explicite ; `verify_local_ollama_show` rejette 3xx, `remote_host`, `remote_model` et excès.
+#[test]
+fn t_q09_frozen_connect_request_allows_localhost_only_with_owned_peer() -> TestResult {
+    let profile = inventory_profile()?;
+    let process = managed_fixture_process()?;
+    let peer = OwnedLoopbackPeer::new(ENDPOINT, process)?;
+
+    assert!(
+        crate::connect_transport::FrozenConnectRequest::new_loopback(
+            "http://localhost:11434/api/chat",
+            inventory_profile()?,
+            CONNECT_MS,
+        )
+        .is_err()
+    );
+    let owned = crate::connect_transport::FrozenConnectRequest::new_owned_loopback(
+        "http://localhost:11434/api/chat",
+        profile,
+        CONNECT_MS,
+        peer,
+    )?;
+    assert_eq!(
+        owned.resource(),
+        NormalizedResourceRef::NetworkEndpoint {
+            host: "localhost".to_owned(),
+            port: Some(11434),
+            is_private_or_loopback: true,
+        }
+    );
+    assert_ne!(owned.payload_digest()?, Sha256Digest::from_bytes(b"empty"));
+    assert!(
+        crate::connect_transport::FrozenConnectRequest::new_owned_loopback(
+            "http://example.invalid:11434/api/chat",
+            inventory_profile()?,
+            CONNECT_MS,
+            OwnedLoopbackPeer::new(ENDPOINT, managed_fixture_process()?)?,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+async fn spawn_show_server_fixture(
+    responses: Vec<Vec<u8>>,
+) -> Result<(SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>), TestError> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+    let handle = tokio::spawn(async move {
+        for wire in responses {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0_u8; 4096];
+                let _ = sock.read(&mut req).await;
+                hits_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(&wire).await;
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+    Ok((addr, hits, handle))
+}
+
+#[tokio::test]
+async fn t_q09_verify_local_ollama_show_rejects_remote_offload_redirects_and_oversize() -> TestResult
+{
+    let http_json = |status: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    };
+    let clean =
+        r#"{"modelfile":"FROM llama","details":{"family":"qwen3","parameter_size":"0.6B"}}"#;
+    let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let remote_host = r#"{"remote_host":"https://ollama.com","modelfile":"FROM remote"}"#;
+    let nested_remote_model =
+        r#"{"modelfile":"FROM cloud","details":{"remote_model":"gpt-oss:120b-cloud"}}"#;
+    let oversized_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(1_100_000));
+    let (addr, hits, srv) = spawn_show_server_fixture(vec![
+        http_json("200 OK", clean),
+        http_json("200 OK", clean),
+        redirect,
+        http_json("200 OK", remote_host),
+        http_json("200 OK", nested_remote_model),
+        http_json("404 Not Found", r#"{"error":"not found"}"#),
+        http_json("200 OK", &oversized_body),
+    ])
+    .await?;
+
+    let timeout = Duration::from_secs(2);
+    let ip_ok = crate::ollama_transport::verify_local_ollama_show(
+        &format!("http://{addr}/"),
+        addr,
+        "qwen3:0.6b",
+        timeout,
+    )
+    .await?;
+    assert_eq!(ip_ok.show_endpoint, format!("http://{addr}/api/show"));
+    assert_eq!(
+        ip_ok.response_digest,
+        Sha256Digest::from_bytes(clean.as_bytes())
+    );
+
+    let localhost_ok = crate::ollama_transport::verify_local_ollama_show(
+        &format!("http://localhost:{}/api/chat", addr.port()),
+        addr,
+        "qwen3:0.6b",
+        timeout,
+    )
+    .await?;
+    assert_eq!(
+        localhost_ok.show_endpoint,
+        format!("http://localhost:{}/api/show", addr.port())
+    );
+
+    for (expected_err, label) in [
+        (
+            crate::ollama_transport::OllamaShowError::RedirectRejected,
+            "redirect",
+        ),
+        (
+            crate::ollama_transport::OllamaShowError::RemoteOffloadDeclared,
+            "remote_host",
+        ),
+        (
+            crate::ollama_transport::OllamaShowError::RemoteOffloadDeclared,
+            "remote_model",
+        ),
+        (
+            crate::ollama_transport::OllamaShowError::RequestFailed,
+            "404",
+        ),
+        (
+            crate::ollama_transport::OllamaShowError::ResponseTooLarge,
+            "oversize",
+        ),
+    ] {
+        let res = crate::ollama_transport::verify_local_ollama_show(
+            &format!("http://{addr}/"),
+            addr,
+            "qwen3:0.6b",
+            timeout,
+        )
+        .await;
+        assert_eq!(res, Err(expected_err), "case={label}");
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 7);
+    let _ = srv.await;
+    Ok(())
+}

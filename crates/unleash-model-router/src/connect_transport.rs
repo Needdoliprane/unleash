@@ -119,16 +119,11 @@ impl fmt::Debug for FrozenConnectRequest {
 }
 
 impl FrozenConnectRequest {
-    /// Fix endpoint/profile and one total timeout. The target must be a loopback
-    /// literal, or `localhost` over TLS. TLS retains the name for certificate checks.
-    /// No DNS, socket, credential or qualification is obtained by this constructor.
-    ///
-    /// # Errors
-    /// Rejects userinfo, query/fragment, unsupported schemes, port zero or bounds.
-    pub fn new_loopback(
+    fn freeze_parts(
         endpoint: &str,
         profile: ProfileRef,
         timeout_ms: u64,
+        allow_http_localhost: bool,
     ) -> Result<Self, ConnectError> {
         let endpoint = reqwest::Url::parse(endpoint).map_err(|_| ConnectError::InvalidRequest)?;
         let host = endpoint
@@ -140,6 +135,8 @@ impl FrozenConnectRequest {
         let port = endpoint
             .port_or_known_default()
             .ok_or(ConnectError::InvalidRequest)?;
+        let host_ok = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            || (host == "localhost" && (allow_http_localhost || endpoint.scheme() == "https"));
         if !matches!(endpoint.scheme(), "http" | "https")
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
@@ -147,8 +144,7 @@ impl FrozenConnectRequest {
             || endpoint.fragment().is_some()
             || port == 0
             || !(1..=60_000).contains(&timeout_ms)
-            || !(host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                || endpoint.scheme() == "https" && host == "localhost")
+            || !host_ok
         {
             return Err(ConnectError::InvalidRequest);
         }
@@ -160,6 +156,36 @@ impl FrozenConnectRequest {
             timeout_ms,
             owned_peer: None,
         })
+    }
+
+    /// Fix endpoint/profile and one total timeout. The target must be a loopback
+    /// literal, or `localhost` over TLS. TLS retains the name for certificate checks.
+    /// No DNS, socket, credential or qualification is obtained by this constructor.
+    ///
+    /// # Errors
+    /// Rejects userinfo, query/fragment, unsupported schemes, port zero or bounds.
+    pub fn new_loopback(
+        endpoint: &str,
+        profile: ProfileRef,
+        timeout_ms: u64,
+    ) -> Result<Self, ConnectError> {
+        Self::freeze_parts(endpoint, profile, timeout_ms, false)
+    }
+
+    /// Pin a loopback literal or explicit `localhost` HTTP/HTTPS endpoint exclusively to an already
+    /// observed [`OwnedLoopbackPeer`]. Neither DNS resolution nor proxy/redirects can widen this
+    /// target beyond `owned`.
+    ///
+    /// # Errors
+    /// Rejects non-loopback destinations, unsupported schemes, mismatched endpoints or out-of-range
+    /// timeouts.
+    pub fn new_owned_loopback(
+        endpoint: &str,
+        profile: ProfileRef,
+        timeout_ms: u64,
+        owned: OwnedLoopbackPeer,
+    ) -> Result<Self, ConnectError> {
+        Self::freeze_parts(endpoint, profile, timeout_ms, true)?.with_owned_peer(owned)
     }
 
     /// Require native listener and connection verification for this request.

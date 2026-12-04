@@ -66,6 +66,26 @@ pub(crate) fn schedule_managed_generation(
     })
 }
 
+/// Admet une sonde `user_managed + local_only + ollama_chat` déjà placée dans le pool global
+/// partagé sans réclamer de budget de coût fournisseur.
+///
+/// # Errors
+/// Refuse une preuve périmée ou divergente, un writer indisponible ou une admission divergente.
+pub(crate) fn schedule_user_managed_local_generation(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+) -> Result<(Option<ManagedGenerationAdmission>, Decision), StoreError> {
+    let own_unit = AdmissionUnit::Probe(unleash_domain::ProviderProbeId::from_uuid(
+        command.aggregate_id,
+    ));
+    store.admit_user_managed_local_generation(command, caller, move |snapshot| {
+        let mut inputs = ExecutionSchedulingInputs::default();
+        inputs.budgets.insert(own_unit, Vec::new());
+        decision_for_executor(snapshot, &mut inputs, |selected| selected == own_unit)
+    })
+}
+
 /// Admet une sonde distante déjà placée : la proposition de budget figé est réservée avec la
 /// place, par le writer, dans la même transaction et avant tout réseau (REQ-MODEL-006).
 ///

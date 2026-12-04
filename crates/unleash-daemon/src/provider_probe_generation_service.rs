@@ -2,6 +2,11 @@
 //! managed local process or an approved remote destination (REQ-MODEL-015).
 
 use self::decision::{GenerationDecisionError, continue_staged_generation};
+#[cfg(test)]
+use self::local_ollama::ObservedLoopbackPeer;
+use self::local_ollama::{
+    LocalOllamaPlacementOutcome, LoopbackPeerObserver, SystemLoopbackPeerObserver,
+};
 use crate::auth::AuthenticatedSession;
 use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
@@ -26,6 +31,7 @@ use unleash_store::{
 use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
 
 mod decision;
+mod local_ollama;
 
 /// Adaptateurs d'une sonde de génération distante : validation TLS et coffre des secrets.
 #[derive(Clone)]
@@ -107,6 +113,8 @@ impl GenerationTransport {
 
 enum GenerationRoute {
     Native,
+    /// Serveur Ollama local géré par l'utilisateur (`user_managed + local_only`).
+    UserManagedLocal,
     /// Destination distante approuvée, au transport de son dialecte.
     Remote,
     #[cfg(test)]
@@ -268,36 +276,51 @@ pub(crate) fn start(
     };
     let command = command.clone();
     tokio::spawn(async move {
-        let owner = Arc::clone(&state);
-        let job = run_start_job(
-            &state,
-            &command,
-            &caller,
-            activity,
-            move |store, target| match target {
-                GenerationListenerTarget::Waiting(probe) => owner
-                    .provider_service_hosts
-                    .observe_probe_listener(store, probe),
-                GenerationListenerTarget::AttestedLaunch(dispatch) => owner
-                    .provider_service_hosts
-                    .observe_attested_listener(store, dispatch),
-            },
-            |_, _, observation| {
-                let peer = OwnedLoopbackPeer::new(
-                    observation.endpoint(),
-                    observation.process_identity().clone(),
-                )
-                .map_err(|_| unavailable())?;
-                Ok(GenerationTransport {
-                    peer: Some(peer),
-                    route: GenerationRoute::Native,
-                })
-            },
-        );
+        let observer: Arc<dyn LoopbackPeerObserver> = Arc::new(SystemLoopbackPeerObserver);
+        let job =
+            run_start_job_with_local_ollama_observer(&state, &command, &caller, activity, observer);
         let _ = Box::pin(job).await;
     });
 }
 
+async fn run_start_job_with_local_ollama_observer(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: GenerationActivity,
+    observer: Arc<dyn LoopbackPeerObserver>,
+) -> Result<(), GenerationDecisionError> {
+    let owner = Arc::clone(state);
+    run_start_job_inner(
+        state,
+        command,
+        caller,
+        activity,
+        move |store, target| match target {
+            GenerationListenerTarget::Waiting(probe) => owner
+                .provider_service_hosts
+                .observe_probe_listener(store, probe),
+            GenerationListenerTarget::AttestedLaunch(dispatch) => owner
+                .provider_service_hosts
+                .observe_attested_listener(store, dispatch),
+        },
+        |_, _, observation| {
+            let peer = OwnedLoopbackPeer::new(
+                observation.endpoint(),
+                observation.process_identity().clone(),
+            )
+            .map_err(|_| unavailable())?;
+            Ok(GenerationTransport {
+                peer: Some(peer),
+                route: GenerationRoute::Native,
+            })
+        },
+        observer,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn run_start_job<Observation: Send + 'static>(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
@@ -316,6 +339,24 @@ async fn run_start_job<Observation: Send + 'static>(
     ) -> Result<GenerationTransport, StoreError>
     + Send
     + 'static,
+) -> Result<(), GenerationDecisionError> {
+    run_start_job_inner(
+        state,
+        command,
+        caller,
+        activity,
+        observe,
+        transport,
+        Arc::new(SystemLoopbackPeerObserver),
+    )
+    .await
+}
+
+async fn commit_authorizing_phase(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &GenerationActivity,
 ) -> Result<(), GenerationDecisionError> {
     let store = Arc::clone(&state.store);
     let writer_activity = activity.clone();
@@ -339,56 +380,101 @@ async fn run_start_job<Observation: Send + 'static>(
                 &[],
             )
             .await;
+            Ok(())
         }
-        Ok(Ok(None)) => {}
+        Ok(Ok(None)) => Ok(()),
         Ok(Err(error)) => {
             tracing::warn!(
                 code=%error.error_code(), reason=?error.reason_code(),
                 "Préparation du broker de génération en attente",
             );
-            return Err(error.into());
+            Err(error.into())
         }
         Err(_) => {
             tracing::warn!("Issue du writer de génération indéterminée");
-            return Err(StoreError::StorageUnavailable(
-                "issue du writer de génération indéterminée".into(),
+            Err(
+                StoreError::StorageUnavailable("issue du writer de génération indéterminée".into())
+                    .into(),
             )
-            .into());
         }
     }
+}
+
+async fn run_start_job_inner<Observation: Send + 'static>(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: GenerationActivity,
+    observe: impl FnOnce(
+        &UnleashStore,
+        GenerationListenerTarget<'_>,
+    ) -> Result<Option<ListenerObservation<Observation>>, StoreError>
+    + Send
+    + 'static,
+    transport: impl FnOnce(
+        &UnleashStore,
+        StagedManagedGenerationPlacement,
+        Observation,
+    ) -> Result<GenerationTransport, StoreError>
+    + Send
+    + 'static,
+    observer: Arc<dyn LoopbackPeerObserver>,
+) -> Result<(), GenerationDecisionError> {
+    commit_authorizing_phase(state, command, caller, &activity).await?;
     if *state.drain_started_tx.borrow() {
         return Ok(());
     }
-    let store = Arc::clone(&state.store);
-    let writer_activity = activity.clone();
-    let request = command.clone();
-    let actor = caller.clone();
-    let placed = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
-        if let Some((staged, evaluation)) =
-            store.read_managed_generation_placement(&request, &actor)?
-        {
-            let Some((placement, observation)) =
-                observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
-            else {
-                return Ok(None);
-            };
-            let transport = transport(&store, placement, observation)?;
-            let (evidence, _) = placement;
-            return Ok::<_, StoreError>(Some(((evidence, evaluation), transport)));
+    let placed = match local_ollama::resolve_or_verify(state, command, caller, &activity, &observer)
+        .await?
+    {
+        LocalOllamaPlacementOutcome::Ready((evidence_id, evaluation, local_transport)) => {
+            Some(((evidence_id, evaluation), local_transport))
         }
-        // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
-        // Elle rend `None` tant que la sonde n'a pas de transport distant qualifié.
-        let Some(decision) = store.decide_remote_provider_generation_placement(&request, &actor)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((
-            (decision.evidence_id, decision.evaluation),
-            GenerationTransport::remote(),
-        )))
-    })
-    .await??;
+        LocalOllamaPlacementOutcome::RefusedLocalityUnknown => {
+            let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+            decision::fail_queued_probe_on_timeout_or_drain(
+                state,
+                probe_id,
+                "inference_locality_unknown",
+                &activity,
+            )
+            .await;
+            return Ok(());
+        }
+        LocalOllamaPlacementOutcome::NotApplicable => {
+            let store = Arc::clone(&state.store);
+            let writer_activity = activity.clone();
+            let request = command.clone();
+            let actor = caller.clone();
+            tokio::task::spawn_blocking(move || {
+                let _activity = writer_activity;
+                if let Some((staged, evaluation)) =
+                    store.read_managed_generation_placement(&request, &actor)?
+                {
+                    let Some((placement, observation)) = observe_or_stage_generation_placement(
+                        &store, &request, &actor, staged, observe,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let transport = transport(&store, placement, observation)?;
+                    let (evidence, _) = placement;
+                    return Ok::<_, StoreError>(Some(((evidence, evaluation), transport)));
+                }
+                // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
+                let Some(decision) =
+                    store.decide_remote_provider_generation_placement(&request, &actor)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    (decision.evidence_id, decision.evaluation),
+                    GenerationTransport::remote(),
+                )))
+            })
+            .await??
+        }
+    };
     let Some((placement, transport)) = placed else {
         await_unplaced_probe_deadline(state, command, activity).await?;
         return Ok(());

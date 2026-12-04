@@ -31,6 +31,7 @@ use crate::{
 mod admission_handoff;
 mod managed;
 mod remote;
+mod user_managed_local;
 pub use admission_handoff::{ManagedGenerationAdmission, StagedManagedGenerationPlacement};
 pub use managed::ManagedProviderListener;
 pub(crate) use remote::qualification;
@@ -41,6 +42,13 @@ pub use remote::{
     RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
 };
 pub(super) use remote::{admitted_generation_at_state, admitted_remote_inputs_at_state};
+use user_managed_local::UserManagedLocalObservation;
+pub use user_managed_local::{
+    PendingUserManagedLocalDecision, PendingUserManagedLocalTarget,
+    USER_MANAGED_LOCAL_ALLOWLISTED_BINARIES, UserManagedLocalPeerObservation,
+    UserManagedLocalPlacementEvidence, UserManagedLocalShowEvidence,
+    is_allowlisted_ollama_executable_basename,
+};
 
 use super::authorizing::{read_bound_record, verify_live_generation};
 use super::{FIXTURE_PROMPT, unavailable};
@@ -151,6 +159,7 @@ impl RemoteObservation {
 enum Observation {
     Managed(ManagedObservation),
     Remote(RemoteObservation),
+    UserManagedLocal(UserManagedLocalObservation),
 }
 
 impl Observation {
@@ -164,6 +173,9 @@ impl Observation {
             PlacementMethod::ApprovedRemoteEndpoint => {
                 Ok(Self::Remote(RemoteObservation::from_object(object)?))
             }
+            PlacementMethod::UserManagedLocalOsPeerAndShowV1 => Ok(Self::UserManagedLocal(
+                UserManagedLocalObservation::from_object(object)?,
+            )),
         }
     }
 
@@ -171,18 +183,19 @@ impl Observation {
         match self {
             Self::Managed(fact) => &fact.header,
             Self::Remote(fact) => &fact.header,
+            Self::UserManagedLocal(fact) => &fact.header,
         }
     }
 
-    /// Lancement managé lié à la preuve ; absent pour un placement distant.
+    /// Lancement managé lié à la preuve ; absent pour un placement distant ou géré par l'utilisateur.
     fn managed_launch(&self) -> Option<&managed::LaunchBinding> {
         match self {
             Self::Managed(fact) => fact.managed_launch.as_ref(),
-            Self::Remote(_) => None,
+            Self::Remote(_) | Self::UserManagedLocal(_) => None,
         }
     }
 
-    /// Identité du serveur qui porte la capacité d'une sonde : processus managé ou destination.
+    /// Identité du serveur qui porte la capacité d'une sonde : processus local ou destination.
     fn server_key(&self) -> Result<Sha256Digest, StoreError> {
         match self {
             Self::Managed(fact) => fact.server.key(),
@@ -191,6 +204,7 @@ impl Observation {
                 &fact.host,
                 fact.port,
             ))?),
+            Self::UserManagedLocal(fact) => fact.server_key(),
         }
     }
 }
@@ -277,6 +291,7 @@ impl std::fmt::Debug for AdmittedOllamaChatInputs {
 
 fn verify_observation(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     daemon: &DaemonStateRow,
     now: TimestampMs,
     record: &PreparedProviderProbe,
@@ -285,6 +300,7 @@ fn verify_observation(
 ) -> Result<(), StoreError> {
     verify_observation_at_state(
         tx,
+        config,
         daemon,
         now,
         record,
@@ -296,8 +312,13 @@ fn verify_observation(
 }
 
 /// Vérifie une preuve de placement champ par champ contre l'état durable.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Recoupe chaque preuve de placement contre l'état exact d'action et le daemon"
+)]
 fn verify_observation_at_state(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     daemon: &DaemonStateRow,
     now: TimestampMs,
     record: &PreparedProviderProbe,
@@ -310,6 +331,12 @@ fn verify_observation_at_state(
         Observation::Managed(managed) => managed::verify(tx, daemon, record, profile, managed),
         Observation::Remote(remote_fact) => {
             remote::verify(tx, record, profile, remote_fact)?;
+            Ok(None)
+        }
+        Observation::UserManagedLocal(local_fact) => {
+            user_managed_local::verify_against_daemon(
+                tx, daemon, config, record, profile, local_fact,
+            )?;
             Ok(None)
         }
     }
@@ -959,14 +986,8 @@ pub(super) fn admitted_chat_inputs_at_state(
     }
     let daemon = read_daemon_state_conn(tx)?;
     let (fact, proof_hash) = verified_fact(tx, config, &probe, selected.eligible, now)?;
-    let Observation::Managed(managed_fact) = &fact else {
-        return Err(unavailable());
-    };
-    if require_launch && managed_fact.managed_launch.is_none() {
-        return Err(unavailable());
-    }
     let managed_launch =
-        verify_observation_at_state(tx, &daemon, now, &probe, &profile, &fact, state)?;
+        verify_observation_at_state(tx, config, &daemon, now, &probe, &profile, &fact, state)?;
     let body = owned_body(
         tx,
         config,
@@ -978,22 +999,54 @@ pub(super) fn admitted_chat_inputs_at_state(
             &BTreeMap::new(),
         ),
     )?;
-    let valid_until_ms = selected.valid_until.min(managed_fact.header.valid_until_ms);
-    let transport_placement = OllamaChatPlacement {
-        endpoint: managed_fact.header.destination.clone(),
-        boot_identity: managed_fact.server.boot_identity.clone(),
-        process_id: managed_fact.server.process_id,
-        process_start_identity: managed_fact.server.process_start_identity.clone(),
-        evidence_digest: proof_hash,
-        admission_digest: selected.admission_digest,
-        valid_until_ms,
-    };
-    let (transport_placement, managed_transport) = if let Some(launch) = managed_launch {
-        let (placement, transport) =
-            super::dispatch::derive_transport(&probe, &profile, transport_placement, &launch)?;
-        (placement, Some(transport))
-    } else {
-        (transport_placement, None)
+    let valid_until_ms = selected.valid_until.min(fact.header().valid_until_ms);
+    let (transport_placement, managed_transport) = match &fact {
+        Observation::Managed(managed_fact) => {
+            if require_launch && managed_fact.managed_launch.is_none() {
+                return Err(unavailable());
+            }
+            let transport_placement = OllamaChatPlacement {
+                endpoint: managed_fact.header.destination.clone(),
+                boot_identity: managed_fact.server.boot_identity.clone(),
+                process_id: managed_fact.server.process_id,
+                process_start_identity: managed_fact.server.process_start_identity.clone(),
+                evidence_digest: proof_hash,
+                admission_digest: selected.admission_digest,
+                valid_until_ms,
+            };
+            if let Some(launch) = managed_launch {
+                let (placement, transport) = super::dispatch::derive_transport(
+                    &probe,
+                    &profile,
+                    transport_placement,
+                    &launch,
+                )?;
+                (placement, Some(transport))
+            } else {
+                (transport_placement, None)
+            }
+        }
+        Observation::UserManagedLocal(local_fact) => {
+            let transport_placement = OllamaChatPlacement {
+                endpoint: local_fact.header.destination.clone(),
+                boot_identity: local_fact.process.boot_identity.clone(),
+                process_id: local_fact.process.pid,
+                process_start_identity: local_fact.process.start_identity.clone(),
+                evidence_digest: proof_hash,
+                admission_digest: selected.admission_digest,
+                valid_until_ms,
+            };
+            let (placement, transport) = super::dispatch::derive_user_managed_local_transport(
+                &probe,
+                &profile,
+                transport_placement,
+                local_fact.endpoint,
+                &local_fact.process,
+                &local_fact.identity_backend,
+            )?;
+            (placement, Some(transport))
+        }
+        Observation::Remote(_) => return Err(unavailable()),
     };
     Ok(AdmittedOllamaChatInputs {
         probe,
@@ -1156,7 +1209,7 @@ impl UnleashStore {
             let record = read_bound_record(tx, &daemon, &command, &caller)?;
             let resolved = verify_live_generation(tx, &daemon, now, &command, &caller, &record)?;
             crate::provider_probes::verify_frozen_inputs(tx, &record)?;
-            verify_observation(tx, &daemon, now, &record, &resolved.profile, &fact)?;
+            verify_observation(tx, &config, &daemon, now, &record, &resolved.profile, &fact)?;
             record_placement(
                 tx,
                 &config,

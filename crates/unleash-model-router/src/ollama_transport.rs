@@ -1,6 +1,9 @@
 //! Single authorized native Ollama Chat exchange. The caller retains ownership
 //! of admission, placement evidence and final resource disposition.
 
+mod show;
+pub use show::{OllamaShowError, OllamaShowVerification, verify_local_ollama_show};
+
 use crate::MAX_TOOLS;
 use crate::connect_transport::{
     FrozenConnectRequest, OwnedLoopbackPeer, SystemResolver, resolve_loopback_peer,
@@ -234,9 +237,9 @@ impl FrozenOllamaChatRequest {
             .map_err(|_| OllamaChatError::DigestUnavailable)?;
         // REQ-MODEL-016 : la cible de connexion porte le seul délai de connexion.
         // Le délai de génération démarre quand le canal est qualifié.
-        let target = FrozenConnectRequest::new_loopback(endpoint, profile, limits.connect_ms)
-            .and_then(|target| target.with_owned_peer(peer))
-            .map_err(|_| OllamaChatError::InvalidRequest)?;
+        let target =
+            FrozenConnectRequest::new_owned_loopback(endpoint, profile, limits.connect_ms, peer)
+                .map_err(|_| OllamaChatError::InvalidRequest)?;
         let decoder =
             OllamaStream::new(model, contracts).map_err(|_| OllamaChatError::InvalidRequest)?;
         Ok(Self {

@@ -1775,3 +1775,406 @@ fn t_g0011_remote_probe_zero_remaining_ms_fails_without_leaving_queued() -> Test
     assert_eq!(action_after.state, ActionState::Denied);
     Ok(())
 }
+
+struct InjectedLoopbackObserver {
+    basename: String,
+    identity: Option<OsProcessIdentity>,
+}
+
+impl super::LoopbackPeerObserver for InjectedLoopbackObserver {
+    fn observe_loopback_peer(
+        &self,
+        candidates: &[std::net::SocketAddr],
+    ) -> Result<super::ObservedLoopbackPeer, &'static str> {
+        let endpoint = candidates
+            .first()
+            .copied()
+            .ok_or("missing candidate loopback address")?;
+        let identity = if let Some(ref id) = self.identity {
+            id.clone()
+        } else {
+            unleash_platform::observe_loopback_listener_owner(endpoint)
+                .map_err(|_| "loopback listener owner unavailable")?
+        };
+        Ok(super::ObservedLoopbackPeer {
+            endpoint,
+            identity,
+            executable_basename: self.basename.clone(),
+            executable_digest: None,
+        })
+    }
+}
+
+fn setup_q09_user_managed_profile(
+    runtime: &tokio::runtime::Runtime,
+    store: &Arc<UnleashStore>,
+    caller: &CallerAuthority,
+    endpoint: &str,
+) -> TestResult {
+    let session = AuthenticatedSession {
+        peer_creds: unleash_platform::PeerCredentials {
+            uid: store.config().owner_uid,
+            gid: 0,
+            pid: None,
+        },
+        client_kind: ClientKind::Cli,
+        actor_ref: caller.actor_id.to_string(),
+        actor_id: caller.actor_id.clone(),
+        capabilities: [Capability::Administer].into(),
+        allowed_projects: None,
+    };
+    let command = envelope(
+        store,
+        caller,
+        1,
+        PROFILE_ID,
+        "SetProviderProfile",
+        json!({
+            "provider_kind":"ollama", "dialect":{"kind":"ollama_chat","version":1},
+            "endpoint":endpoint, "model":"inert-fixture", "locality":"local_only",
+            "server_management":"user_managed", "auth":{"kind":"none"},
+            "declared_capabilities":["text"],
+            "limits":{"max_inflight":1,"connect_timeout_ms":1000,"queue_timeout_ms":1000,
+                "load_timeout_ms":5000,"first_token_timeout_ms":2000,"generation_timeout_ms":2000},
+            "pricing":{"kind":"none_local"},
+        }),
+    )?;
+    runtime
+        .block_on(crate::provider_profile_service::commit(
+            Arc::clone(store),
+            session,
+            command,
+        ))
+        .map_err(|e| format!("profile refused: {}", e.message))?;
+    Ok(())
+}
+
+fn spawn_q09_http_server(
+    runtime: &tokio::runtime::Runtime,
+    show_wire: Vec<u8>,
+    chat_wire: Vec<u8>,
+) -> TestResult<(
+    std::net::SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let addr = listener.local_addr()?;
+    let show_calls = Arc::new(AtomicUsize::new(0));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let show_ref = Arc::clone(&show_calls);
+    let chat_ref = Arc::clone(&chat_calls);
+    let task = runtime.spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0_u8; 4096];
+            let read = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(buf.get(..read).unwrap_or(&[]));
+            let reply = if req.contains("POST /api/chat") {
+                chat_ref.fetch_add(1, Ordering::SeqCst);
+                chat_wire.clone()
+            } else {
+                show_ref.fetch_add(1, Ordering::SeqCst);
+                show_wire.clone()
+            };
+            let _ = sock.write_all(&reply).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    Ok((addr, show_calls, chat_calls, task))
+}
+
+fn build_runtime_state_for_q09(
+    store: &Arc<UnleashStore>,
+    directory: &tempfile::TempDir,
+    cursor: EventCursor,
+) -> TestResult<Arc<DaemonRuntimeState>> {
+    let daemon = store.daemon_state()?;
+    let config = crate::DaemonConfig::default();
+    let rendezvous_dir = directory.path().to_path_buf();
+    let (drain_started_tx, _) = watch::channel(false);
+    let (stop_tx, _) = mpsc::channel(1);
+    Ok(Arc::new(DaemonRuntimeState {
+        provider_service_hosts:
+            crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                rendezvous_dir.clone(),
+            ),
+        rendezvous_dir,
+        terminal_children: Mutex::new(Vec::new()),
+        terminal_host_launcher: config.terminal_host_launcher,
+        broker_activity: BrokerActivity::new(),
+        invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+        provider_transport: super::RemoteProbeEnvironment::default(),
+        store: Arc::clone(store),
+        worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+        authority_generation: daemon.authority_generation,
+        daemon_epoch: daemon.daemon_epoch,
+        daemon_instance_id: daemon.daemon_instance_id,
+        stream_id: daemon.stream_id,
+        mode: Arc::new(RwLock::new(daemon.mode)),
+        browser_search_paths: LocalInventorySearchPaths::default(),
+        access: SocketAccess::new(config.auth_verifier, 1),
+        post_commit_hook: None,
+        subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
+        last_published_seq: Arc::new(AsyncMutex::new(Some((
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+        )))),
+        subscriber_write_timeout: config.subscriber_write_timeout,
+        in_flight_mutations: Arc::new(Semaphore::new(1)),
+        drain_started_tx,
+        stop_tx,
+    }))
+}
+
+fn open_q09_attested_store(dir: &std::path::Path) -> TestResult<Arc<UnleashStore>> {
+    let mut cfg = StoreConfig::new(dir);
+    cfg.clock = Arc::new(ManualClock::new(10_000));
+    cfg.boot_identity = unleash_platform::current_boot_identity()?.as_str().into();
+    cfg.owner_uid = unleash_platform::effective_uid();
+    let store = Arc::new(UnleashStore::open(cfg)?);
+    let instance =
+        unleash_domain::DaemonInstanceId::from_uuid(store.config().id_generator.new_uuid());
+    let (_, previous, event) = crate::recovery::enter_recovering_and_emit_event(
+        &store,
+        &store.config().boot_identity,
+        instance,
+    )?;
+    crate::recovery::classify_and_finish_recovery(&store, previous, event.event_id)?;
+    Ok(store)
+}
+
+fn assert_q09_refusal_case(
+    show_wire: Vec<u8>,
+    observer: InjectedLoopbackObserver,
+    expected_show_calls: usize,
+) -> TestResult {
+    let http_chat = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (addr, show_calls, chat_calls, srv) =
+        spawn_q09_http_server(&runtime, show_wire, http_chat)?;
+    let directory = local_test_dir("q09-refusal")?;
+    let store = open_q09_attested_store(directory.path())?;
+    let caller = CallerAuthority {
+        actor_id: ActorId::new("user:q09-refusal-fixture")?,
+        role: CallerRole::HumanOperator,
+    };
+    let endpoint = format!("http://{addr}/");
+    setup_q09_user_managed_profile(&runtime, &store, &caller, &endpoint)?;
+    let command = generation_command(&store, &caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, &caller)?
+        .receipt()
+        .clone();
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let state = build_runtime_state_for_q09(&store, &directory, accepted.event_cursor)?;
+    let activity = GenerationActivity {
+        broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+        mutation_permit: Some(Arc::new(
+            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+        )),
+    };
+    let observer: Arc<dyn super::LoopbackPeerObserver> = Arc::new(observer);
+    runtime.block_on(super::run_start_job_with_local_ollama_observer(
+        &state, &command, &caller, activity, observer,
+    ))?;
+    srv.abort();
+    assert_eq!(show_calls.load(Ordering::SeqCst), expected_show_calls);
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+    let view = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, None)?
+        .value
+        .ok_or("profile snapshot missing")?;
+    assert!(view.observations.is_empty());
+    let outcome = view
+        .latest_probe_outcome
+        .ok_or("latest_probe_outcome missing on Q09 refusal")?;
+    assert_eq!(outcome.probe_id, probe);
+    assert_eq!(outcome.outcome, "refused");
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("inference_locality_unknown")
+    );
+    let pool = store.global_execution_pool_id()?;
+    assert_eq!(store.execution_pool_state(pool)?.current_occupation, 0);
+    Ok(())
+}
+
+#[test]
+fn t_q09_user_managed_local_ollama_rejects_python_remote_offload_and_redirect() -> TestResult {
+    let identity = unleash_platform::current_process_identity()?;
+    assert_q09_refusal_case(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            .to_vec(),
+        InjectedLoopbackObserver {
+            basename: "python3".to_owned(),
+            identity: Some(identity.clone()),
+        },
+        0,
+    )?;
+    let cloud_show = r#"{"remote_host":"https://ollama.com","remote_model":"gpt-oss:120b-cloud"}"#;
+    let cloud_wire = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        cloud_show.len(),
+        cloud_show
+    )
+    .into_bytes();
+    assert_q09_refusal_case(
+        cloud_wire,
+        InjectedLoopbackObserver {
+            basename: "ollama".to_owned(),
+            identity: Some(identity.clone()),
+        },
+        1,
+    )?;
+    let redirect_wire =
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    assert_q09_refusal_case(
+        redirect_wire,
+        InjectedLoopbackObserver {
+            basename: "ollama".to_owned(),
+            identity: Some(identity),
+        },
+        1,
+    )
+}
+
+fn q09_show_and_chat_wires() -> (Vec<u8>, Vec<u8>) {
+    let show_body =
+        r#"{"modelfile":"FROM qwen3","details":{"family":"qwen3","quantization_level":"Q4_K_M"}}"#;
+    let show_wire = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        show_body.len(),
+        show_body
+    )
+    .into_bytes();
+    let chat_ndjson = concat!(
+        r#"{"model":"inert-fixture","created_at":"2026-12-04T00:00:00Z","message":{"role":"assistant","content":"O"},"done":false}"#,
+        "\n",
+        r#"{"model":"inert-fixture","created_at":"2026-12-04T00:00:01Z","message":{"role":"assistant","content":"K"},"done":true,"done_reason":"stop","prompt_eval_count":14,"eval_count":5,"total_duration":50000000,"load_duration":0,"prompt_eval_duration":10000000,"eval_duration":40000000}"#,
+        "\n",
+    );
+    let chat_wire = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        chat_ndjson.len(),
+        chat_ndjson
+    )
+    .into_bytes();
+    (show_wire, chat_wire)
+}
+
+fn assert_q09_attested_success_metrics(store: &UnleashStore, probe: ProviderProbeId) -> TestResult {
+    let evidence = store
+        .read_user_managed_local_placement_evidence(probe)?
+        .ok_or("UserManagedLocalPlacementEvidence missing")?;
+    assert_eq!(
+        evidence.method,
+        unleash_store::PlacementMethod::UserManagedLocalOsPeerAndShowV1
+    );
+    let view = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, None)?
+        .value
+        .ok_or("profile snapshot missing")?;
+    let view_json = serde_json::to_value(&view)?;
+    let gen_view = view_json
+        .get("observations")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| o.get("phase") == Some(&json!("generation_probe")))
+        })
+        .and_then(|o| o.get("generation"))
+        .ok_or("GenerationObserved missing from profile view")?;
+    assert_eq!(gen_view.pointer("/usage/input"), Some(&json!(14)));
+    assert_eq!(gen_view.pointer("/usage/output"), Some(&json!(5)));
+    assert_eq!(
+        gen_view.pointer("/durations/unit"),
+        Some(&json!("nanoseconds"))
+    );
+    assert_eq!(
+        gen_view.pointer("/durations/total_duration"),
+        Some(&json!(50_000_000_u64))
+    );
+    assert_eq!(
+        gen_view.pointer("/durations/load_duration"),
+        Some(&json!(0_u64))
+    );
+    assert_eq!(
+        gen_view.pointer("/durations/prompt_eval_duration"),
+        Some(&json!(10_000_000_u64))
+    );
+    assert_eq!(
+        gen_view.pointer("/durations/eval_duration"),
+        Some(&json!(40_000_000_u64))
+    );
+    let outcome = view
+        .latest_probe_outcome
+        .ok_or("latest_probe_outcome missing after attested success")?;
+    assert_eq!(outcome.probe_id, probe);
+    assert_eq!(outcome.outcome, "succeeded");
+    assert_eq!(outcome.reason, None);
+    let pool = store.global_execution_pool_id()?;
+    assert_eq!(store.execution_pool_state(pool)?.current_occupation, 0);
+    Ok(())
+}
+
+fn assert_q09_attested_success_for(use_localhost: bool) -> TestResult {
+    let (show_wire, chat_wire) = q09_show_and_chat_wires();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (addr, show_calls, chat_calls, srv) =
+        spawn_q09_http_server(&runtime, show_wire, chat_wire)?;
+    let directory = local_test_dir("q09-attested-ok")?;
+    let store = open_q09_attested_store(directory.path())?;
+    let caller = CallerAuthority {
+        actor_id: ActorId::new("user:q09-attested-fixture")?,
+        role: CallerRole::HumanOperator,
+    };
+    let endpoint = if use_localhost {
+        format!("http://localhost:{}/", addr.port())
+    } else {
+        format!("http://{addr}/")
+    };
+    setup_q09_user_managed_profile(&runtime, &store, &caller, &endpoint)?;
+    let command = generation_command(&store, &caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, &caller)?
+        .receipt()
+        .clone();
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let state = build_runtime_state_for_q09(&store, &directory, accepted.event_cursor)?;
+    let observer: Arc<dyn super::LoopbackPeerObserver> = Arc::new(InjectedLoopbackObserver {
+        basename: "ollama".to_owned(),
+        identity: None,
+    });
+    for _ in 0..2 {
+        let activity = GenerationActivity {
+            broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+            mutation_permit: Some(Arc::new(
+                Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+            )),
+        };
+        runtime.block_on(super::run_start_job_with_local_ollama_observer(
+            &state,
+            &command,
+            &caller,
+            activity,
+            Arc::clone(&observer),
+        ))?;
+    }
+    srv.abort();
+    assert_eq!(show_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+    assert_q09_attested_success_metrics(&store, probe)
+}
+
+#[test]
+fn t_q09_user_managed_local_ollama_executes_attested_loopback_and_localhost_e2e() -> TestResult {
+    assert_q09_attested_success_for(false)?;
+    assert_q09_attested_success_for(true)
+}

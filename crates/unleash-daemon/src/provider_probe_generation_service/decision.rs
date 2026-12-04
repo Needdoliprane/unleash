@@ -70,19 +70,22 @@ pub(super) enum GenerationDecisionError {
 /// Admission retenue par l'exécuteur, avec la méthode de placement de la sonde.
 enum GenerationAdmission {
     Managed(ManagedGenerationAdmission),
+    UserManagedLocal(ManagedGenerationAdmission),
     Remote(RemoteGenerationAdmission),
 }
 
 impl GenerationAdmission {
     fn commit(&self) -> &AdmissionCommit {
         match self {
-            Self::Managed(admission) => admission.commit.as_ref(),
+            Self::Managed(admission) | Self::UserManagedLocal(admission) => {
+                admission.commit.as_ref()
+            }
             Self::Remote(admission) => admission.commit.as_ref(),
         }
     }
 }
 
-async fn wait_for_admission_wakeup(
+pub(super) async fn wait_for_admission_wakeup(
     state: &Arc<DaemonRuntimeState>,
     draining: &mut tokio::sync::watch::Receiver<bool>,
     changes: &mut crate::subscriptions::InternalEventSubscription,
@@ -185,7 +188,7 @@ pub(super) async fn fail_queued_probe_on_timeout_or_drain(
     }
 }
 
-async fn wait_for_retry_backoff_or_drain(
+pub(super) async fn wait_for_retry_backoff_or_drain(
     draining: &mut tokio::sync::watch::Receiver<bool>,
     activity: &mut GenerationActivity,
 ) -> bool {
@@ -216,7 +219,7 @@ async fn mark_probe_budget_exhausted_and_wait(
     wait_for_admission_wakeup(state, draining, changes, deadline, activity).await
 }
 
-async fn compute_remote_wait_deadline(
+pub(super) async fn compute_wait_deadline(
     state: &Arc<DaemonRuntimeState>,
     probe_id: unleash_domain::ProviderProbeId,
     activity: &GenerationActivity,
@@ -261,7 +264,7 @@ async fn acquire_remote_admission_waiting_if_needed(
     let mut draining = state.drain_started_tx.subscribe();
     let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
     let mut consecutive_conflicts = 0_u8;
-    let Some(deadline) = compute_remote_wait_deadline(state, probe_id, activity).await? else {
+    let Some(deadline) = compute_wait_deadline(state, probe_id, activity).await? else {
         return Ok(None);
     };
     let mut last_failure_reason: &'static str = "provider_probe_queue_deadline_expired";
@@ -351,6 +354,62 @@ async fn acquire_remote_admission_waiting_if_needed(
     }
 }
 
+#[derive(Clone, Copy)]
+enum AdmissionRouteKind {
+    Remote,
+    UserManagedLocal,
+    Managed,
+}
+
+impl From<&GenerationRoute> for AdmissionRouteKind {
+    fn from(route: &GenerationRoute) -> Self {
+        match route {
+            GenerationRoute::Remote => Self::Remote,
+            GenerationRoute::UserManagedLocal => Self::UserManagedLocal,
+            GenerationRoute::Native => Self::Managed,
+            #[cfg(test)]
+            GenerationRoute::Fixture(_) | GenerationRoute::NativeStream(_) => Self::Managed,
+        }
+    }
+}
+
+async fn admit_staged_generation(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &mut GenerationActivity,
+    evidence: Uuid,
+    route: AdmissionRouteKind,
+) -> Result<Option<GenerationAdmission>, GenerationDecisionError> {
+    match route {
+        AdmissionRouteKind::Remote => {
+            // REQ-MODEL-006 : la réservation de budget et la place sont engagées par le writer,
+            // dans la même transaction, avant tout réseau.
+            acquire_remote_admission_waiting_if_needed(state, command, caller, activity).await
+        }
+        AdmissionRouteKind::UserManagedLocal => {
+            super::local_ollama::wait_and_admit_local_ollama(state, command, caller, activity)
+                .await
+                .map(|admitted| admitted.map(GenerationAdmission::UserManagedLocal))
+        }
+        AdmissionRouteKind::Managed => {
+            let store = Arc::clone(&state.store);
+            let writer_activity = activity.clone();
+            let command = command.clone();
+            let caller = caller.clone();
+            tokio::task::spawn_blocking(move || {
+                let _activity = writer_activity;
+                crate::execution_scheduler::schedule_managed_generation(
+                    &store, &command, &caller, evidence,
+                )
+                .map(|(admitted, _)| admitted.map(GenerationAdmission::Managed))
+            })
+            .await?
+            .map_err(Into::into)
+        }
+    }
+}
+
 pub(super) async fn continue_staged_generation(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
@@ -360,32 +419,17 @@ pub(super) async fn continue_staged_generation(
     transport: GenerationTransport,
 ) -> Result<(), GenerationDecisionError> {
     let (evidence, evaluation) = placement;
-    let store = Arc::clone(&state.store);
-    let writer_activity = activity.clone();
-    let command = command.clone();
-    let caller = caller.clone();
-    let remote = matches!(transport.route, GenerationRoute::Remote);
-    let admission = if remote {
-        // REQ-MODEL-006 : la réservation de budget et la place sont engagées par le writer,
-        // dans la même transaction, avant tout réseau. Si un autre flux tient déjà `max_inflight`
-        // ou le pool, attendre un changement d'état dans la limite d'échéance de la sonde.
-        acquire_remote_admission_waiting_if_needed(state, &command, &caller, &mut activity).await?
-    } else {
-        tokio::task::spawn_blocking(move || {
-            let _activity = writer_activity;
-            crate::execution_scheduler::schedule_managed_generation(
-                &store, &command, &caller, evidence,
-            )
-            .map(|(admitted, _)| admitted.map(GenerationAdmission::Managed))
-        })
-        .await??
-    };
-    let Some(admission) = admission else {
+    let route_kind = AdmissionRouteKind::from(&transport.route);
+    let Some(admission) =
+        admit_staged_generation(state, command, caller, &mut activity, evidence, route_kind)
+            .await?
+    else {
         return Ok(());
     };
     publish_cursor(state, admission.commit().event_cursor).await;
-    let remote_commit = match &admission {
-        GenerationAdmission::Remote(remote) => Some(remote.commit.clone()),
+    let pre_dispatch_commit = match &admission {
+        GenerationAdmission::Remote(remote) => Some((true, remote.commit.clone())),
+        GenerationAdmission::UserManagedLocal(local) => Some((false, local.commit.clone())),
         GenerationAdmission::Managed(_) => None,
     };
     let store = Arc::clone(&state.store);
@@ -393,7 +437,8 @@ pub(super) async fn continue_staged_generation(
     let writer_result = tokio::task::spawn_blocking(move || {
         let _activity = reader_activity;
         let original = match &admission {
-            GenerationAdmission::Managed(managed) => {
+            GenerationAdmission::Managed(managed)
+            | GenerationAdmission::UserManagedLocal(managed) => {
                 store.read_managed_generation_authorizing(managed)?
             }
             GenerationAdmission::Remote(remote) => {
@@ -415,14 +460,16 @@ pub(super) async fn continue_staged_generation(
     let writer = match writer_result {
         Ok(writer) => Arc::new(writer),
         Err(error) => {
-            if let Some(commit) = remote_commit {
-                dispose_remote_commit_pre_dispatch(
-                    state,
-                    &activity,
-                    &commit,
-                    RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
-                )
-                .await;
+            if let Some((is_remote, commit)) = pre_dispatch_commit {
+                let reason = RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated;
+                if is_remote {
+                    dispose_remote_commit_pre_dispatch(state, &activity, &commit, reason).await;
+                } else {
+                    super::local_ollama::dispose_local_commit_pre_dispatch(
+                        state, &activity, &commit, reason,
+                    )
+                    .await;
+                }
             }
             return Err(error.into());
         }
@@ -430,7 +477,7 @@ pub(super) async fn continue_staged_generation(
     let outcome =
         authorize_and_execute(state, activity.clone(), Arc::clone(&writer), transport).await;
     if let Err(error) = &outcome {
-        dispose_remote_writer_pre_dispatch(state, &activity, &writer, error).await;
+        dispose_writer_pre_dispatch(state, &activity, &writer, error).await;
     }
     outcome
 }
@@ -460,15 +507,12 @@ async fn dispose_remote_commit_pre_dispatch(
     }
 }
 
-async fn dispose_remote_writer_pre_dispatch(
+async fn dispose_writer_pre_dispatch(
     state: &Arc<DaemonRuntimeState>,
     activity: &GenerationActivity,
     writer: &Arc<GenerationWriter>,
     error: &GenerationDecisionError,
 ) {
-    if !matches!(writer.admission, GenerationAdmission::Remote(_)) {
-        return;
-    }
     let (dispatch_committed, authorized) = writer.pre_dispatch_state();
     // Barrière stricte : dès qu'un marqueur de dispatch est durable, OutcomeUnknown prévaut.
     if dispatch_committed {
@@ -481,29 +525,45 @@ async fn dispose_remote_writer_pre_dispatch(
     } else {
         RemoteGenerationPreDispatchRefusalReason::DispatchRefused
     };
-    let store = Arc::clone(&state.store);
-    let writer_activity = activity.clone();
-    let writer = Arc::clone(writer);
-    let result = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
-        let GenerationAdmission::Remote(remote) = &writer.admission else {
-            return Ok(None);
-        };
-        let refusal = remote.bind_pre_dispatch_refusal(reason)?;
-        store
-            .commit_remote_generation_pre_dispatch_refusal(remote, &refusal)
-            .map(Some)
-    })
-    .await;
-    match result {
-        Ok(Ok(Some(cursor))) => publish_cursor(state, cursor).await,
-        Ok(Ok(None)) => {}
-        Ok(Err(dispose_error)) => tracing::warn!(
-            code = %dispose_error.error_code(),
-            reason = ?dispose_error.reason_code(),
-            "Libération pré-dispatch d'une sonde distante refusée",
-        ),
-        Err(_) => tracing::warn!("Issue de la libération pré-dispatch distante indéterminée"),
+    match &writer.admission {
+        GenerationAdmission::Managed(_) => {}
+        GenerationAdmission::UserManagedLocal(local) => {
+            super::local_ollama::dispose_local_commit_pre_dispatch(
+                state,
+                activity,
+                &local.commit,
+                reason,
+            )
+            .await;
+        }
+        GenerationAdmission::Remote(_) => {
+            let store = Arc::clone(&state.store);
+            let writer_activity = activity.clone();
+            let writer = Arc::clone(writer);
+            let result = tokio::task::spawn_blocking(move || {
+                let _activity = writer_activity;
+                let GenerationAdmission::Remote(remote) = &writer.admission else {
+                    return Ok(None);
+                };
+                let refusal = remote.bind_pre_dispatch_refusal(reason)?;
+                store
+                    .commit_remote_generation_pre_dispatch_refusal(remote, &refusal)
+                    .map(Some)
+            })
+            .await;
+            match result {
+                Ok(Ok(Some(cursor))) => publish_cursor(state, cursor).await,
+                Ok(Ok(None)) => {}
+                Ok(Err(dispose_error)) => tracing::warn!(
+                    code = %dispose_error.error_code(),
+                    reason = ?dispose_error.reason_code(),
+                    "Libération pré-dispatch d'une sonde distante refusée",
+                ),
+                Err(_) => {
+                    tracing::warn!("Issue de la libération pré-dispatch distante indéterminée");
+                }
+            }
+        }
     }
 }
 
@@ -637,7 +697,7 @@ async fn execute_route(
                 )
                 .await?;
         }
-        GenerationRoute::Native => {
+        GenerationRoute::Native | GenerationRoute::UserManagedLocal => {
             let request = prepare_native_generation(
                 journal.managed().ok_or(OllamaChatError::InvalidRequest)?,
                 decision,
@@ -813,7 +873,7 @@ fn prepare_native_generation(
     Ok(request)
 }
 
-async fn publish_cursor(state: &DaemonRuntimeState, cursor: EventCursor) {
+pub(super) async fn publish_cursor(state: &DaemonRuntimeState, cursor: EventCursor) {
     publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
         .await;
 }
@@ -1084,7 +1144,8 @@ impl GenerationWriter {
 
     fn managed(&self) -> Option<&ManagedGenerationAdmission> {
         match &self.admission {
-            GenerationAdmission::Managed(admission) => Some(admission),
+            GenerationAdmission::Managed(admission)
+            | GenerationAdmission::UserManagedLocal(admission) => Some(admission),
             GenerationAdmission::Remote(_) => None,
         }
     }
@@ -1092,7 +1153,8 @@ impl GenerationWriter {
     /// Empreinte de la requête native que le marqueur de dispatch doit porter.
     fn transport_digest(&self) -> Result<Sha256Digest, BrokerJournalError> {
         match &self.admission {
-            GenerationAdmission::Managed(admission) => admission
+            GenerationAdmission::Managed(admission)
+            | GenerationAdmission::UserManagedLocal(admission) => admission
                 .inputs
                 .managed_transport
                 .as_ref()

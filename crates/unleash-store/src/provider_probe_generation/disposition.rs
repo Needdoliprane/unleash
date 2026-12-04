@@ -458,7 +458,15 @@ impl UnleashStore {
         let refusal = refusal.clone();
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            dispose_remote_pre_dispatch(tx, &config, now, &commit, refusal.reason, Some(&refusal))
+            dispose_remote_pre_dispatch(
+                tx,
+                &config,
+                now,
+                &commit,
+                refusal.reason,
+                Some(&refusal),
+                true,
+            )
         })
     }
 
@@ -476,7 +484,24 @@ impl UnleashStore {
         let commit = admission.clone();
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            dispose_remote_pre_dispatch(tx, &config, now, &commit, reason, None)
+            dispose_remote_pre_dispatch(tx, &config, now, &commit, reason, None, true)
+        })
+    }
+
+    /// Libère une admission locale (`user_managed + local_only`) déjà engagée avant tout dispatch
+    /// lorsqu'une relecture ou autorisation échoue avant écriture du marqueur de dispatch.
+    ///
+    /// # Errors
+    /// Refuse une autorité périmée, une attente d'approbation ou tout marqueur déjà engagé.
+    pub fn dispose_local_generation_admission_without_dispatch(
+        &self,
+        admission: &AdmissionCommit,
+        reason: RemoteGenerationPreDispatchRefusalReason,
+    ) -> Result<EventCursor, StoreError> {
+        let commit = admission.clone();
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            dispose_remote_pre_dispatch(tx, &config, now, &commit, reason, None, false)
         })
     }
 }
@@ -707,6 +732,7 @@ fn validate_remote_pre_dispatch_inputs(
     tx: &Transaction<'_>,
     commit: &AdmissionCommit,
     binding: Option<&RemoteGenerationPreDispatchRefusal>,
+    expect_remote: bool,
 ) -> Result<VerifiedRemotePreDispatch, StoreError> {
     let AdmissionUnit::Probe(probe_id) = commit.unit else {
         return Err(unavailable("disposition pré-dispatch distante hors sonde"));
@@ -715,10 +741,10 @@ fn validate_remote_pre_dispatch_inputs(
     let record = crate::provider_probes::read_context(tx, probe_id)?
         .ok_or_else(|| unavailable("contexte de sonde distante absent"))?;
     let context = &record.context;
-    if context.remote_endpoint.is_none() {
-        return Err(unavailable(
-            "disposition distante refusée sur une sonde non distante",
-        ));
+    if expect_remote && context.remote_endpoint.is_none()
+        || !expect_remote && context.remote_endpoint.is_some()
+    {
+        return Err(unavailable("disposition pré-dispatch d'un autre mode"));
     }
     let lease = &commit.lease;
     if context.authority_generation != daemon.authority_generation
@@ -776,8 +802,9 @@ fn dispose_remote_pre_dispatch(
     commit: &AdmissionCommit,
     reason: RemoteGenerationPreDispatchRefusalReason,
     binding: Option<&RemoteGenerationPreDispatchRefusal>,
+    expect_remote: bool,
 ) -> Result<EventCursor, StoreError> {
-    let verified = validate_remote_pre_dispatch_inputs(tx, commit, binding)?;
+    let verified = validate_remote_pre_dispatch_inputs(tx, commit, binding, expect_remote)?;
     let (daemon, record, action, intent) = (
         verified.daemon,
         verified.record,

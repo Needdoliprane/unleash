@@ -599,7 +599,10 @@ fn ollama_endpoint(
     let payload = &profile.configuration.payload;
     if payload.dialect().kind != ProviderDialectKind::OllamaChat
         || payload.dialect().version != 1
-        || payload.server_management() != ProviderServerManagement::UnleashManaged
+        || !matches!(
+            payload.server_management(),
+            ProviderServerManagement::UnleashManaged | ProviderServerManagement::UserManaged
+        )
         || payload.locality() != DataLocality::LocalOnly
         // Une sonde `approved_remote` accepte aussi le placement local, le plus strict.
         || !matches!(
@@ -613,7 +616,14 @@ fn ollama_endpoint(
     let destination = payload
         .endpoint_destination()
         .map_err(|_| invalid("destination Ollama invalide"))?;
-    if destination.scheme() != "http" || !destination.is_loopback_literal() {
+    let route_ok = match payload.server_management() {
+        ProviderServerManagement::UnleashManaged => destination.ollama_chat_endpoint().is_some(),
+        ProviderServerManagement::UserManaged => destination
+            .user_managed_local_ollama_chat_endpoint()
+            .is_some(),
+        _ => false,
+    };
+    if !route_ok {
         return Ok(None);
     }
     Ok(Some(OllamaProbeEndpoint {

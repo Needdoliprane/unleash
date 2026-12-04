@@ -196,9 +196,12 @@ pub use provider_probe_generation::disposition::{
 pub use provider_probe_generation::placement::{
     AdmittedOllamaChatInputs, AdmittedRemoteProbeInputs, InferencePlacementEvidence,
     ManagedGenerationAdmission, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
-    PlacementLimit, PlacementMethod, PlacementState, PlacementVerification,
-    RemoteGenerationAdmission, RemotePlacementDecision, RemoteProbeTransport, RemoteProxyPolicy,
-    RemoteRedirectPolicy, RemoteTlsPolicy, StagedManagedGenerationPlacement,
+    PendingUserManagedLocalDecision, PendingUserManagedLocalTarget, PlacementLimit,
+    PlacementMethod, PlacementState, PlacementVerification, RemoteGenerationAdmission,
+    RemotePlacementDecision, RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy,
+    RemoteTlsPolicy, StagedManagedGenerationPlacement, USER_MANAGED_LOCAL_ALLOWLISTED_BINARIES,
+    UserManagedLocalPeerObservation, UserManagedLocalPlacementEvidence,
+    UserManagedLocalShowEvidence, is_allowlisted_ollama_executable_basename,
 };
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,

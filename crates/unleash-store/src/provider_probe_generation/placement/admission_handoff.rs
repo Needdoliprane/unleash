@@ -139,7 +139,7 @@ fn read_pending_placement(
                 .parse()
                 .map_err(|_| unavailable("identité du placement illisible"))?;
             let (fact, _) = read_staged_fact(tx, config, &record, evidence)?;
-            verify_observation(tx, &daemon, now, &record, &resolved.profile, &fact)?;
+            verify_observation(tx, config, &daemon, now, &record, &resolved.profile, &fact)?;
             let service_launch_dispatch_id = fact
                 .managed_launch()
                 .ok_or_else(|| unavailable("preuve de lancement managé indisponible"))?
@@ -174,7 +174,7 @@ where
     let record = read_bound_record(tx, &daemon, command, caller)?;
     let resolved = verify_live_generation(tx, &daemon, now, command, caller, &record)?;
     let (fact, hash) = read_staged_fact(tx, config, &record, evidence)?;
-    verify_observation(tx, &daemon, now, &record, &resolved.profile, &fact)?;
+    verify_observation(tx, config, &daemon, now, &record, &resolved.profile, &fact)?;
     pending_evaluation(tx, &daemon, &record)?;
     let pool = crate::budgets::tx_global_execution_pool_id(tx)?
         .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;

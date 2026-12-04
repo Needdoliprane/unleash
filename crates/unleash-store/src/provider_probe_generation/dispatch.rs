@@ -78,27 +78,16 @@ pub struct ManagedOllamaTransport {
     pub total_ms: u64,
 }
 
-pub(super) fn derive_transport(
+fn derive_ollama_transport_inner(
     probe: &PreparedProviderProbe,
     profile: &ConfiguredProviderProfile,
     mut placement: OllamaChatPlacement,
-    launch: &AttestedProviderServiceLaunch,
+    chat_endpoint: String,
+    peer_addr: SocketAddr,
+    identity: &crate::ProviderServiceProcessIdentity,
+    backend: &str,
 ) -> Result<(OllamaChatPlacement, ManagedOllamaTransport), StoreError> {
-    let destination = profile
-        .configuration
-        .payload
-        .endpoint_destination()
-        .map_err(|_| unavailable("destination native Ollama invalide"))?;
-    if destination.normalized_endpoint() != placement.endpoint {
-        return Err(unavailable("destination de placement Ollama divergente"));
-    }
-    placement.endpoint = destination
-        .ollama_chat_endpoint()
-        .ok_or_else(|| unavailable("destination native Ollama non qualifiée"))?;
-    let ip: IpAddr = destination
-        .host()
-        .parse()
-        .map_err(|_| unavailable("destination native Ollama non numérique"))?;
+    placement.endpoint = chat_endpoint;
     let preparation = &probe.context.preparation;
     let total_ms = preparation.limits.timeout_ms;
     let connect_ms = profile
@@ -116,13 +105,9 @@ pub(super) fn derive_transport(
         total_ms,
         body_digest: probe.payload_digest(),
     };
-    let identity = &launch.attestation.child;
-    let backend = match launch.context.plan.backend {
-        ProviderServiceBackend::MacosSeatbeltStrictServiceV1 => "macos_proc_pidinfo",
-    };
     let owned = owned_loopback_request_digest(
         binding.digest()?,
-        SocketAddr::new(ip, destination.port()),
+        peer_addr,
         &json!({
             "pid": identity.pid,
             "pgid": identity.pgid,
@@ -139,6 +124,71 @@ pub(super) fn derive_transport(
         total_ms,
     };
     Ok((placement, transport))
+}
+
+pub(super) fn derive_transport(
+    probe: &PreparedProviderProbe,
+    profile: &ConfiguredProviderProfile,
+    placement: OllamaChatPlacement,
+    launch: &AttestedProviderServiceLaunch,
+) -> Result<(OllamaChatPlacement, ManagedOllamaTransport), StoreError> {
+    let destination = profile
+        .configuration
+        .payload
+        .endpoint_destination()
+        .map_err(|_| unavailable("destination native Ollama invalide"))?;
+    if destination.normalized_endpoint() != placement.endpoint {
+        return Err(unavailable("destination de placement Ollama divergente"));
+    }
+    let chat_endpoint = destination
+        .ollama_chat_endpoint()
+        .ok_or_else(|| unavailable("destination native Ollama non qualifiée"))?;
+    let ip: IpAddr = destination
+        .host()
+        .parse()
+        .map_err(|_| unavailable("destination native Ollama non numérique"))?;
+    let backend = match launch.context.plan.backend {
+        ProviderServiceBackend::MacosSeatbeltStrictServiceV1 => "macos_proc_pidinfo",
+    };
+    derive_ollama_transport_inner(
+        probe,
+        profile,
+        placement,
+        chat_endpoint,
+        SocketAddr::new(ip, destination.port()),
+        &launch.attestation.child,
+        backend,
+    )
+}
+
+pub(super) fn derive_user_managed_local_transport(
+    probe: &PreparedProviderProbe,
+    profile: &ConfiguredProviderProfile,
+    placement: OllamaChatPlacement,
+    peer_addr: SocketAddr,
+    identity: &crate::ProviderServiceProcessIdentity,
+    backend: &str,
+) -> Result<(OllamaChatPlacement, ManagedOllamaTransport), StoreError> {
+    let destination = profile
+        .configuration
+        .payload
+        .endpoint_destination()
+        .map_err(|_| unavailable("destination native Ollama invalide"))?;
+    if destination.normalized_endpoint() != placement.endpoint {
+        return Err(unavailable("destination de placement Ollama divergente"));
+    }
+    let chat_endpoint = destination
+        .user_managed_local_ollama_chat_endpoint()
+        .ok_or_else(|| unavailable("destination locale Ollama non qualifiée"))?;
+    derive_ollama_transport_inner(
+        probe,
+        profile,
+        placement,
+        chat_endpoint,
+        peer_addr,
+        identity,
+        backend,
+    )
 }
 
 /// Lien d'un dispatch de génération à sa requête native, son placement et son admission.

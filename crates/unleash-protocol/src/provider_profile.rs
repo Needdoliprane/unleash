@@ -290,6 +290,32 @@ impl ProviderEndpointDestination {
         Some(endpoint.to_string())
     }
 
+    fn user_managed_local_ollama_route(&self, target_path: &str) -> Option<String> {
+        if self.scheme != "http" || !(self.is_loopback_literal() || self.host == "localhost") {
+            return None;
+        }
+        let mut endpoint = Url::parse(&self.normalized_endpoint).ok()?;
+        if !matches!(endpoint.path(), "/" | "/api/chat") {
+            return None;
+        }
+        endpoint.set_path(target_path);
+        Some(endpoint.to_string())
+    }
+
+    /// Dérive la route `/api/chat` d'une origine `user_managed + local_only` (`127.0.0.1`, `[::1]`
+    /// ou `localhost`). Ne démontre aucune identité de pair ; la vérification OS reste requise.
+    #[must_use]
+    pub fn user_managed_local_ollama_chat_endpoint(&self) -> Option<String> {
+        self.user_managed_local_ollama_route("/api/chat")
+    }
+
+    /// Dérive la route passive `/api/show` d'une origine `user_managed + local_only` (`127.0.0.1`,
+    /// `[::1]` ou `localhost`).
+    #[must_use]
+    pub fn user_managed_local_ollama_show_endpoint(&self) -> Option<String> {
+        self.user_managed_local_ollama_route("/api/show")
+    }
+
     /// Dérive la route native d'un dialecte distant qualifié sur l'origine HTTPS exacte.
     ///
     /// Accepte une URL à la racine, au préfixe `/v1` ou déjà sur cette route. Aucune résolution

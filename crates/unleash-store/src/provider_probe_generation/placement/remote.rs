@@ -48,6 +48,8 @@ pub enum PlacementMethod {
     ManagedProcessNoEgress,
     /// Destination distante déjà autorisée, au transport épinglé.
     ApprovedRemoteEndpoint,
+    /// Processus loopback géré par l'utilisateur vérifié par pair OS et `/api/show` passif.
+    UserManagedLocalOsPeerAndShowV1,
 }
 
 /// État vérifié d'un placement ; seul un état vérifié est jamais engagé.
@@ -104,7 +106,7 @@ pub(super) const PINNED_TRANSPORT: PlacementVerification = PlacementVerification
     redirects: RemoteRedirectPolicy::Refused,
 };
 
-/// Ce qu'une preuve de placement distant ne démontre pas.
+/// Ce qu'une preuve de placement ne démontre pas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementLimit {
@@ -114,6 +116,12 @@ pub enum PlacementLimit {
     UpstreamRelaysUnverified,
     /// La révocation en ligne du certificat distant n'est pas observée par le transport.
     RevocationUnobserved,
+    /// L'isolation entre processus d'un même compte OS n'est pas prouvée (`local-models.md`).
+    SameUidProcessIsolationUnverified,
+    /// L'absence d'intermédiaire sur boucle locale au sein du même compte OS reste non exclue.
+    LoopbackIntermediaryNotExcluded,
+    /// Une observation passive bornée n'établit pas l'absence future de fuite après le contrôle.
+    PostObservationLeakageUnverified,
 }
 
 /// Limites explicites portées par toute preuve de placement distant approuvé.
@@ -121,6 +129,13 @@ pub(crate) const LIMITS: [PlacementLimit; 3] = [
     PlacementLimit::PhysicalLocalityUnverified,
     PlacementLimit::UpstreamRelaysUnverified,
     PlacementLimit::RevocationUnobserved,
+];
+
+/// Limites explicites portées par toute preuve de placement local géré par l'utilisateur.
+pub(crate) const USER_MANAGED_LOCAL_LIMITS: [PlacementLimit; 3] = [
+    PlacementLimit::SameUidProcessIsolationUnverified,
+    PlacementLimit::LoopbackIntermediaryNotExcluded,
+    PlacementLimit::PostObservationLeakageUnverified,
 ];
 
 /// Preuve de placement d'une sonde de génération, lue par le writer dans son objet publié.
@@ -416,19 +431,7 @@ fn engaged(
     }))
 }
 
-/// Réobserve l'éligibilité des sondes distantes déjà placées et bloquées par capacité dès qu'une
-/// place de génération est libérée, afin qu'aucune sonde en file ne reste orpheline.
-pub(crate) fn refresh_waiting_remote_probes(
-    tx: &Transaction<'_>,
-    config: &StoreConfig,
-    now: TimestampMs,
-) -> Result<(), StoreError> {
-    if config.clock_uncertain.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
-        return Ok(());
-    };
+fn refresh_budget_waiting_remote_probes(tx: &Transaction<'_>) -> Result<(), StoreError> {
     let budget_waiting: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT probe_id FROM provider_probes
@@ -460,6 +463,23 @@ pub(crate) fn refresh_waiting_remote_probes(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Réobserve l'éligibilité des sondes distantes déjà placées et bloquées par capacité dès qu'une
+/// place de génération est libérée, afin qu'aucune sonde en file ne reste orpheline.
+pub(crate) fn refresh_waiting_remote_probes(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    if config.clock_uncertain.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
+        return Ok(());
+    };
+    refresh_budget_waiting_remote_probes(tx)?;
     let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let daemon = read_daemon_state_conn(tx)?;
     for candidate in &snapshot.queued {
@@ -472,7 +492,7 @@ pub(crate) fn refresh_waiting_remote_probes(
         let Some(record) = crate::provider_probes::read_context(tx, probe_id)? else {
             continue;
         };
-        if record.context.remote_endpoint.is_none() || !queued(tx, &record)? {
+        if !queued(tx, &record)? {
             continue;
         }
         let Some(object_hash): Option<String> = tx
@@ -499,20 +519,37 @@ pub(crate) fn refresh_waiting_remote_probes(
         let Ok(fact) = serde_json::from_slice::<Observation>(&bytes) else {
             continue;
         };
-        let Observation::Remote(remote_fact) = &fact else {
-            continue;
+        let valid = match &fact {
+            Observation::Remote(remote_fact) if record.context.remote_endpoint.is_some() => {
+                verify_header(
+                    tx,
+                    now,
+                    &record,
+                    &profile,
+                    &remote_fact.header,
+                    ActionState::Authorizing,
+                )
+                .is_ok()
+                    && verify(tx, &record, &profile, remote_fact).is_ok()
+            }
+            Observation::UserManagedLocal(local_fact)
+                if record.context.remote_endpoint.is_none() =>
+            {
+                verify_header(
+                    tx,
+                    now,
+                    &record,
+                    &profile,
+                    &local_fact.header,
+                    ActionState::Authorizing,
+                )
+                .is_ok()
+                    && super::user_managed_local::verify(tx, config, &record, &profile, local_fact)
+                        .is_ok()
+            }
+            _ => false,
         };
-        if verify_header(
-            tx,
-            now,
-            &record,
-            &profile,
-            &remote_fact.header,
-            ActionState::Authorizing,
-        )
-        .is_err()
-            || verify(tx, &record, &profile, remote_fact).is_err()
-        {
+        if !valid {
             continue;
         }
         let Ok(server) = fact.server_key() else {
@@ -605,7 +642,7 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
     let Observation::Remote(remote_fact) = &fact else {
         return Err(unavailable());
     };
-    verify_observation_at_state(tx, &daemon, now, &probe, profile, &fact, state)?;
+    verify_observation_at_state(tx, config, &daemon, now, &probe, profile, &fact, state)?;
     let preparation = &context.preparation;
     let body = owned_body(
         tx,
