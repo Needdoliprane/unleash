@@ -130,6 +130,9 @@ pub struct ProviderGenerationOutcomeView {
     /// Usage normalisé rapporté quand il est disponible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<unleash_protocol::provider_probe::ProbeUsage>,
+    /// Durées natives rapportées quand elles sont disponibles (F012-R05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durations: Option<unleash_protocol::provider_probe::ProbeNativeDurations>,
 }
 
 /// Read-only projection of the verified native pair.

@@ -8,9 +8,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActionId, AuthorityGeneration, DaemonEpoch, DaemonMode, Fence, LeaseId, ModelPolicy, ProjectId,
-    ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, Sha256Digest, StepId, TimestampMs,
-    WaitReason, transition_run,
+    ActionId, AuthorityGeneration, DaemonEpoch, DaemonMode, Fence, GuardTruth, LeaseId,
+    ModelPolicy, ProjectId, ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, RunState,
+    Sha256Digest, StepId, TimestampMs, WaitReason, transition_run,
 };
 use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
@@ -249,10 +249,10 @@ pub struct FinishMechanicalAfterBatchRequest {
 }
 
 impl UnleashStore {
-    /// Liste les runs opérationnels `running` éligibles au pilotage mécanique sans modèle.
+    /// Liste les runs opérationnels éligibles au pilotage ou à la reprise mécanique sans modèle.
     ///
-    /// Ne retourne que les runs réellement démarrés par `StartRun` dont la définition vérifiée
-    /// déclare `model_policy='forbidden'` et au moins un worker de replay non terminé.
+    /// Inclut les runs `running`, ainsi que les runs `blocked` (pause ou barrière inter-run)
+    /// et `cancelling` ayant encore un worker de replay non terminé.
     ///
     /// # Errors
     /// Retourne [`StoreError`] en cas d'erreur de lecture `SQLite` ou CAS.
@@ -265,9 +265,9 @@ impl UnleashStore {
                  JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
                  JOIN replay_workers w ON w.run_id = r.run_id
                  JOIN step_instances s ON s.step_id = w.step_id AND s.run_id = r.run_id
-                 WHERE r.state = 'running'
+                 WHERE r.state IN ('running', 'blocked', 'cancelling')
                    AND r.purpose = 'operational'
-                   AND s.state IN ('ready', 'queued', 'running')
+                   AND s.state IN ('ready', 'queued', 'running', 'blocked')
                    AND w.state IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling', 'waiting_durable')
                    AND EXISTS(
                        SELECT 1 FROM command_receipts cr
@@ -320,9 +320,19 @@ impl UnleashStore {
             if daemon.mode != DaemonMode::Ready {
                 return Ok(None);
             }
-            read_eligible_worker_snapshot(conn, &cfg, &daemon, replay_worker_id)
+            let Some(snap) = read_eligible_worker_snapshot(conn, &cfg, &daemon, replay_worker_id)?
+            else {
+                return Ok(None);
+            };
+            let existing = find_current_replay_eligibility_conn(
+                conn,
+                replay_worker_id,
+                &snap,
+                cfg.clock.now_ms(),
+            )?;
+            Ok(Some((snap, existing)))
         })?;
-        let Some(snap) = initial else {
+        let Some((snap, existing)) = initial else {
             return Ok(None);
         };
         let evidence_id = cfg.id_generator.new_uuid();
@@ -336,6 +346,12 @@ impl UnleashStore {
             "authority_generation": snap.authority_generation,
             "daemon_epoch": snap.daemon_epoch,
         });
+        let expected_hash = Sha256Digest::from_bytes(&canonicalize_to_vec(&payload)?);
+        if let Some((existing_id, existing_hash)) = existing
+            && existing_hash == expected_hash
+        {
+            return Ok(Some(existing_id));
+        }
         let Some(staged) = stage_replay_evidence_object(self, &cfg, evidence_id, &payload, true)?
         else {
             return Ok(None);
@@ -590,7 +606,7 @@ impl UnleashStore {
             let Some((next_index, batch_start, phase)) = cursor_row else {
                 return Ok(None);
             };
-            if phase == "body" && u64::try_from(batch_start).unwrap_or(0) >= end_exclusive {
+            if u64::try_from(batch_start).unwrap_or(0) >= end_exclusive {
                 return Ok(None);
             }
             if phase != "after_batch" || u64::try_from(next_index).unwrap_or(0) != end_exclusive {
@@ -723,7 +739,39 @@ impl UnleashStore {
         lease_id: LeaseId,
         fence: Fence,
     ) -> Result<EventCursor, StoreError> {
+        self.complete_mechanical_replay_run_with_guard(
+            run_id,
+            replay_worker_id,
+            reservation_id,
+            lease_id,
+            fence,
+            GuardTruth::True,
+            None,
+        )
+    }
+
+    /// Clôt durablement le corps d'un run mécanique selon la vérité évaluée de `completion.success_when`
+    /// (`True -> succeeded`, `False -> failed (DONE_NOT_MET)`, `Unknown -> blocked (GUARD_UNKNOWN)`),
+    /// en libérant bail, capacité et worker.
+    ///
+    /// # Errors
+    /// Refuse la clôture si le curseur `for_each` n'est pas terminé ou si une action échoue/bloque.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Clôture atomique mécanique portant la garde finale évaluée"
+    )]
+    pub fn complete_mechanical_replay_run_with_guard(
+        &self,
+        run_id: RunId,
+        replay_worker_id: ReplayWorkerId,
+        reservation_id: ReservationId,
+        lease_id: LeaseId,
+        fence: Fence,
+        done: GuardTruth,
+        detail: Option<&str>,
+    ) -> Result<EventCursor, StoreError> {
         let cfg = self.config().clone();
+        let detail_owned = detail.map(str::to_owned);
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
@@ -737,6 +785,8 @@ impl UnleashStore {
                 reservation_id,
                 lease_id,
                 fence,
+                done,
+                detail_owned.as_deref(),
             )
         })
     }
@@ -1004,15 +1054,13 @@ fn tx_record_replay_eligibility(
         return Ok(None);
     }
     tx_upsert_system_principal(tx, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, now)?;
-    if !staged.handle.already_live {
-        tx_publish_owned_reference(
-            tx,
-            cfg.id_generator.as_ref(),
-            now,
-            &staged.pub_req,
-            daemon.authority_generation,
-        )?;
-    }
+    tx_publish_owned_reference(
+        tx,
+        cfg.id_generator.as_ref(),
+        now,
+        &staged.pub_req,
+        daemon.authority_generation,
+    )?;
     let source_rev_i64: i64 = tx.query_row(
         "SELECT revision FROM admission_source_clock WHERE singleton = 1",
         [],
@@ -1158,7 +1206,7 @@ fn tx_begin_replay_action(
     let step_str = req.step_id.to_string();
     let worker_str = req.replay_worker_id.to_string();
 
-    let (run_state, run_rev, used, max_acts, worker_state, worker_fence, proj_str): (
+    let (run_state, _run_rev, used, max_acts, worker_state, worker_fence, proj_str): (
         String,
         i64,
         i64,
@@ -1218,6 +1266,31 @@ fn tx_begin_replay_action(
             action_id: act_id_str.parse()?,
             detail: format!(
                 "effet '{act_id_str}' encore dans l'état bloquant '{st}' : réconciliation requise"
+            ),
+        });
+    }
+
+    // REQ-AUTO-011 (barrière inter-run par projet) : tout effet unresolved sur la même clé
+    // dans un autre run du même projet interdit le dispatch et nomme l'action d'origine.
+    if let Some((orig_act_id_str, orig_st)) = tx
+        .query_row(
+            "SELECT action_id, state FROM actions
+             WHERE project_id = ?1
+               AND run_id IS NOT ?2
+               AND provider_idempotency_key = ?3
+               AND state IN ('dispatching', 'in_flight', 'outcome_unknown', 'cancel_requested')
+               AND disposition IS NULL
+             ORDER BY rowid ASC LIMIT 1",
+            params![proj_str, run_str, req.provider_idempotency_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        return Err(StoreError::ActionOutcomeUnknown {
+            action_id: orig_act_id_str.parse()?,
+            detail: format!(
+                "effet '{orig_act_id_str}' d'un autre run du projet encore dans l'état bloquant '{orig_st}' pour la clé '{}' : réconciliation requise",
+                req.provider_idempotency_key
             ),
         });
     }
@@ -1301,15 +1374,13 @@ fn tx_begin_replay_action(
             req.scope_key,
         ],
     )?;
-    let next_run_rev = Revision::new(u64::try_from(run_rev).unwrap_or(0).saturating_add(1).max(1));
+    // B8-AUTO-PAUSE-ACTIVE : le décompte d'activations d'action n'incrémente pas la révision
+    // de contrôle (`PauseRun` / `CancelRun`) de `workflow_runs`.
     tx.execute(
         "UPDATE workflow_runs
-         SET step_activations_used = step_activations_used + 1, revision = ?1
-         WHERE run_id = ?2",
-        params![
-            i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
-            run_str
-        ],
+         SET step_activations_used = step_activations_used + 1
+         WHERE run_id = ?1",
+        [&run_str],
     )?;
     let project: ProjectId = proj_str.parse()?;
     append_internal_event(
@@ -1471,7 +1542,7 @@ fn tx_close_after_batch_cursor(
          WHERE step_id = ?2",
         params![c_rev.saturating_add(1), step_id.to_string()],
     )?;
-    let run_rev = read_and_bump_run_rev_tx(tx, run_id)?;
+    let run_rev = read_run_rev_tx(tx, run_id)?;
     append_internal_event(
         tx,
         cfg,
@@ -1522,15 +1593,13 @@ fn tx_commit_replay_checkpoint(
         ));
     }
     tx_upsert_system_principal(tx, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, now)?;
-    if !staged.handle.already_live {
-        tx_publish_owned_reference(
-            tx,
-            cfg.id_generator.as_ref(),
-            now,
-            &staged.pub_req,
-            obs.authority_generation,
-        )?;
-    }
+    tx_publish_owned_reference(
+        tx,
+        cfg.id_generator.as_ref(),
+        now,
+        &staged.pub_req,
+        obs.authority_generation,
+    )?;
     for (role, ev_id) in [
         ("checkpoint-published", obs.checkpoint_published),
         ("local-model-quiescent", obs.local_model_quiescent),
@@ -1663,6 +1732,401 @@ pub(crate) fn requeue_paused_replay_worker_tx(
     Ok(tx_requeue_worker_for_run(tx, cfg, daemon, now, run_id)?.is_some())
 }
 
+/// Récupère au démarrage daemon les runs mécaniques figés en `blocked` (intention pause) ou
+/// `cancelling` après disparition de l'incarnation précédente sans action non résolue.
+///
+/// # Errors
+/// Retourne [`StoreError`] en cas d'erreur transactionnelle ou de transition invalide.
+pub(crate) fn recover_stuck_paused_or_cancelling_runs_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT r.run_id, v.content_hash
+         FROM workflow_runs r
+         JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+         JOIN replay_workers w ON w.run_id = r.run_id
+         WHERE r.state IN ('blocked', 'cancelling')
+           AND r.purpose = 'operational'
+           AND w.state IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling', 'waiting_durable')
+         ORDER BY r.rowid ASC",
+    )?;
+    let candidates = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (run_str, def_hash_str) in candidates {
+        let Ok(run_id) = run_str.parse::<RunId>() else {
+            continue;
+        };
+        if !is_verified_mechanical_run_conn(tx, cfg, &run_str, &def_hash_str)? {
+            continue;
+        }
+        let _ = tx_recover_stuck_non_running_mechanical(tx, cfg, daemon, now, run_id)?;
+    }
+    Ok(())
+}
+
+fn has_unresolved_actions_for_run_tx(
+    tx: &Transaction<'_>,
+    run_id: RunId,
+) -> Result<Option<ActionId>, StoreError> {
+    let action_str = tx
+        .query_row(
+            "SELECT action_id FROM actions
+             WHERE run_id = ?1
+               AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
+               AND disposition IS NULL
+             ORDER BY rowid ASC LIMIT 1",
+            [run_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(action_str.map(|s| s.parse::<ActionId>()).transpose()?)
+}
+
+fn release_replay_worker_resources_tx(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    worker_id: ReplayWorkerId,
+) -> Result<(), StoreError> {
+    let worker_str = worker_id.to_string();
+    let mut res_stmt = tx.prepare(
+        "SELECT reservation_id FROM capacity_reservations
+         WHERE owner_type = 'replay_worker' AND owner_id = ?1
+           AND state IN ('held', 'reconciling')",
+    )?;
+    let reservations = res_stmt
+        .query_map([&worker_str], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(res_stmt);
+    for res_s in reservations {
+        let res_id: ReservationId = res_s.parse()?;
+        tx_release_capacity_reservation_verified(tx, now, res_id)?;
+    }
+    tx.execute(
+        "UPDATE resource_leases SET state = 'revoked'
+         WHERE owner_type = 'replay_worker' AND owner_id = ?1
+           AND state IN ('held', 'suspect', 'reconciling')",
+        [&worker_str],
+    )?;
+    Ok(())
+}
+
+struct StuckReplayWorkerMeta {
+    run_id: RunId,
+    run_rev: i64,
+    project: ProjectId,
+    worker_id: ReplayWorkerId,
+    step_id: String,
+    worker_epoch: i64,
+    worker_rev: i64,
+    worker_state: String,
+    cur_epoch: i64,
+}
+
+fn tx_finalize_stuck_cancelling_mechanical(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    meta: &StuckReplayWorkerMeta,
+) -> Result<(), StoreError> {
+    let run_str = meta.run_id.to_string();
+    let worker_str = meta.worker_id.to_string();
+    release_replay_worker_resources_tx(tx, now, meta.worker_id)?;
+    let cancelled = transition_run(RunState::Cancelling, RunEvent::CancellationReconciled)?;
+    let next_run_rev = Revision::new(u64::try_from(meta.run_rev).unwrap_or(0).saturating_add(1));
+    let next_worker_rev = Revision::new(
+        u64::try_from(meta.worker_rev)
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
+    tx.execute(
+        "UPDATE replay_workers
+         SET state = 'ended', wait_reason = NULL, admission_class = NULL,
+             fence = 0, revision = ?1
+         WHERE replay_worker_id = ?2
+           AND state NOT IN ('ended', 'failed', 'fenced')",
+        params![
+            i64::try_from(next_worker_rev.as_u64()).unwrap_or(i64::MAX),
+            worker_str
+        ],
+    )?;
+    tx.execute(
+        "UPDATE step_instances SET state = 'cancelled', revision = revision + 1
+         WHERE run_id = ?1 AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+        [&run_str],
+    )?;
+    tx.execute(
+        "UPDATE workflow_timers SET state = 'cancelled', revision = revision + 1
+         WHERE run_id = ?1 AND state = 'armed'",
+        [&run_str],
+    )?;
+    tx.execute(
+        "UPDATE workflow_runs
+         SET state = ?1, revision = ?2, ended_at_ms = COALESCE(ended_at_ms, ?3)
+         WHERE run_id = ?4",
+        params![
+            cancelled.to_string(),
+            i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+            now.as_i64(),
+            run_str,
+        ],
+    )?;
+    let _ = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        meta.run_id.as_uuid(),
+        next_run_rev,
+        Some(meta.project),
+        "RunTerminated",
+        &json!({
+            "run_id": meta.run_id,
+            "state": "cancelled",
+            "ended_at_ms": now,
+            "recovered_across_epoch": true,
+        }),
+    )?;
+    Ok(())
+}
+
+fn tx_finalize_stuck_paused_mechanical(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    meta: &StuckReplayWorkerMeta,
+) -> Result<(), StoreError> {
+    let run_str = meta.run_id.to_string();
+    let worker_str = meta.worker_id.to_string();
+    release_replay_worker_resources_tx(tx, now, meta.worker_id)?;
+    let paused = transition_run(
+        RunState::Blocked,
+        RunEvent::ResolveBlock {
+            resolved_guard: None,
+            pause_requested: true,
+        },
+    )?;
+    let next_run_rev = Revision::new(u64::try_from(meta.run_rev).unwrap_or(0).saturating_add(1));
+    let next_worker_rev = Revision::new(
+        u64::try_from(meta.worker_rev)
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
+    // Conserver `daemon_epoch` si le worker vient d'une incarnation précédente afin que
+    // `tx_requeue_worker_for_run` passe par `tx_requeue_stale_replay_worker` au ResumeRun.
+    let target_worker_state = if meta.worker_epoch < meta.cur_epoch {
+        "waiting_durable"
+    } else {
+        meta.worker_state.as_str()
+    };
+    tx.execute(
+        "UPDATE replay_workers
+         SET state = ?1,
+             wait_reason = CASE WHEN ?1 = 'waiting_durable' THEN 'waiting_owner' ELSE wait_reason END,
+             fence = 0,
+             revision = ?2
+         WHERE replay_worker_id = ?3",
+        params![
+            target_worker_state,
+            i64::try_from(next_worker_rev.as_u64()).unwrap_or(i64::MAX),
+            worker_str,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE step_instances SET state = 'ready', revision = revision + 1
+         WHERE step_id = ?1 AND state IN ('running', 'queued')",
+        [&meta.step_id],
+    )?;
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
+        params![
+            paused.to_string(),
+            i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+            run_str,
+        ],
+    )?;
+    let _ = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        meta.run_id.as_uuid(),
+        next_run_rev,
+        Some(meta.project),
+        "RunPaused",
+        &json!({
+            "run_id": meta.run_id,
+            "state": "paused",
+            "reason": "pause_requested",
+            "recovered_across_epoch": true,
+        }),
+    )?;
+    Ok(())
+}
+
+fn tx_unblock_resolved_unknown_mechanical(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    meta: &StuckReplayWorkerMeta,
+    blocker_id_str: &str,
+) -> Result<Option<ReplayWorkerId>, StoreError> {
+    let still_unresolved: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM actions
+            WHERE action_id = ?1
+              AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
+              AND disposition IS NULL
+        )",
+        [blocker_id_str],
+        |r| r.get(0),
+    )?;
+    if still_unresolved {
+        return Ok(None);
+    }
+    let running = transition_run(
+        RunState::Blocked,
+        RunEvent::ResolveBlock {
+            resolved_guard: None,
+            pause_requested: false,
+        },
+    )?;
+    let next_run_rev = Revision::new(u64::try_from(meta.run_rev).unwrap_or(0).saturating_add(1));
+    tx.execute(
+        "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
+        params![
+            running.to_string(),
+            i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+            meta.run_id.to_string(),
+        ],
+    )?;
+    let _ = append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        meta.run_id.as_uuid(),
+        next_run_rev,
+        Some(meta.project),
+        "EffectOutcomeResolved",
+        &json!({
+            "action_id": blocker_id_str,
+            "resolution_kind": "cross_run_blocker_cleared",
+            "remaining_unresolved_actions": 0,
+            "new_run_state": "running",
+        }),
+    )?;
+    tx_requeue_worker_for_run(tx, cfg, daemon, now, meta.run_id)
+}
+
+fn tx_recover_stuck_non_running_mechanical(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+) -> Result<Option<ReplayWorkerId>, StoreError> {
+    let run_str = run_id.to_string();
+    let run_meta: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT r.state, r.revision, m.project_id
+             FROM workflow_runs r
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE r.run_id = ?1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((run_state, run_rev, proj_str)) = run_meta else {
+        return Ok(None);
+    };
+    if !matches!(run_state.as_str(), "blocked" | "cancelling") {
+        return Ok(None);
+    }
+    if has_unresolved_actions_for_run_tx(tx, run_id)?.is_some() {
+        return Ok(None);
+    }
+
+    let worker: Option<(String, String, i64, i64, String)> = tx
+        .query_row(
+            "SELECT replay_worker_id, step_id, daemon_epoch, revision, state
+             FROM replay_workers WHERE run_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((worker_str, step_id, worker_epoch, worker_rev, worker_state)) = worker else {
+        return Ok(None);
+    };
+    let worker_id: ReplayWorkerId = worker_str.parse()?;
+    let cur_epoch = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap_or(i64::MAX);
+    let worker_dead_or_idle = worker_epoch < cur_epoch
+        || matches!(
+            worker_state.as_str(),
+            "queued" | "waiting_durable" | "reconciling" | "ended" | "failed" | "fenced"
+        );
+    if !worker_dead_or_idle {
+        return Ok(None);
+    }
+
+    let meta = StuckReplayWorkerMeta {
+        run_id,
+        run_rev,
+        project: proj_str.parse()?,
+        worker_id,
+        step_id,
+        worker_epoch,
+        worker_rev,
+        worker_state,
+        cur_epoch,
+    };
+    if run_state == "cancelling" {
+        tx_finalize_stuck_cancelling_mechanical(tx, cfg, daemon, now, &meta)?;
+        return Ok(None);
+    }
+
+    let blocked_code: Option<(Option<String>, Option<i64>)> = tx
+        .query_row(
+            "SELECT json_extract(payload_json, '$.code'),
+                    json_extract(payload_json, '$.has_active_activities')
+             FROM events
+             WHERE aggregate_type = 'workflow_run'
+               AND aggregate_id = ?1
+               AND event_type = 'RunBlocked'
+             ORDER BY sequence DESC LIMIT 1",
+            [&run_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((code_opt, has_active_flag)) = blocked_code else {
+        return Ok(None);
+    };
+
+    if code_opt.is_none() || has_active_flag == Some(1) {
+        tx_finalize_stuck_paused_mechanical(tx, cfg, daemon, now, &meta)?;
+        return Ok(None);
+    }
+
+    if let Some(blocker_id_str) = code_opt
+        .as_deref()
+        .and_then(|c| c.strip_prefix("ACTION_OUTCOME_UNKNOWN:"))
+    {
+        return tx_unblock_resolved_unknown_mechanical(tx, cfg, daemon, now, &meta, blocker_id_str);
+    }
+
+    Ok(None)
+}
+
 fn tx_recover_or_requeue_worker(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
@@ -1686,6 +2150,9 @@ fn tx_recover_or_requeue_worker(
     let Some((run_state, proj_str)) = run_row else {
         return Err(StoreError::NotFound(format!("run {run_id}")));
     };
+    if matches!(run_state.as_str(), "blocked" | "cancelling") {
+        return tx_recover_stuck_non_running_mechanical(tx, cfg, &daemon, now, run_id);
+    }
     if run_state != "running" {
         return Ok(None);
     }
@@ -1695,20 +2162,9 @@ fn tx_recover_or_requeue_worker(
         Err(StoreError::RecoveryInProgress(_)) => return Ok(None),
         Err(err) => return Err(err),
     }
-    if let Some(action_str) = tx
-        .query_row(
-            "SELECT action_id FROM actions
-             WHERE run_id = ?1
-               AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
-               AND disposition IS NULL
-             LIMIT 1",
-            [run_id.to_string()],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
+    if let Some(action_id) = has_unresolved_actions_for_run_tx(tx, run_id)? {
         return Err(StoreError::ActionOutcomeUnknown {
-            action_id: action_str.parse()?,
+            action_id,
             detail: "effet non résolu : reprise replay bloquée".to_owned(),
         });
     }
@@ -1913,7 +2369,83 @@ fn load_replay_run_worker_row_tx(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Clôture atomique réussie du run, step, worker, timers, bail et capacité"
+    reason = "Émission de l'événement terminal du run mécanique selon GuardTruth"
+)]
+fn append_replay_run_completion_event_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+    project: ProjectId,
+    next_run_rev: Revision,
+    target_run_state: RunState,
+    row: &ReplayRunWorkerRow,
+    done: GuardTruth,
+    detail: Option<&str>,
+) -> Result<EventCursor, StoreError> {
+    let (event_type, payload) = match done {
+        GuardTruth::True => (
+            "RunTerminated",
+            json!({
+                "run_id": run_id,
+                "workflow_version_id": row.wf_ver_id,
+                "definition_hash": row.def_hash,
+                "effective_bundle_hash": row.bundle_hash,
+                "definition_node_id": row.node_id,
+                "state": target_run_state.to_string(),
+                "ended_at_ms": now,
+                "model_dispatch_count": 0,
+            }),
+        ),
+        GuardTruth::False => (
+            "RunTerminated",
+            json!({
+                "run_id": run_id,
+                "workflow_version_id": row.wf_ver_id,
+                "definition_hash": row.def_hash,
+                "effective_bundle_hash": row.bundle_hash,
+                "definition_node_id": row.node_id,
+                "state": target_run_state.to_string(),
+                "code": "DONE_NOT_MET",
+                "reason": "DONE_NOT_MET",
+                "message": detail.unwrap_or("condition finale success_when non satisfaite"),
+                "ended_at_ms": now,
+                "model_dispatch_count": 0,
+            }),
+        ),
+        GuardTruth::Unknown => (
+            "RunBlocked",
+            json!({
+                "run_id": run_id,
+                "workflow_version_id": row.wf_ver_id,
+                "definition_hash": row.def_hash,
+                "effective_bundle_hash": row.bundle_hash,
+                "definition_node_id": row.node_id,
+                "state": target_run_state.to_string(),
+                "code": "GUARD_UNKNOWN",
+                "reason": "GUARD_UNKNOWN",
+                "message": detail.unwrap_or("condition finale success_when indéterminée"),
+            }),
+        ),
+    };
+    append_internal_event(
+        tx,
+        cfg,
+        daemon,
+        now,
+        AggregateKind::WorkflowRun.as_str(),
+        run_id.as_uuid(),
+        next_run_rev,
+        Some(project),
+        event_type,
+        &payload,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Clôture atomique du corps mécanique selon GuardTruth avec libération de bail/capacité"
 )]
 fn tx_complete_replay_run(
     tx: &Transaction<'_>,
@@ -1925,17 +2457,14 @@ fn tx_complete_replay_run(
     reservation_id: ReservationId,
     lease_id: LeaseId,
     fence: Fence,
+    done: GuardTruth,
+    detail: Option<&str>,
 ) -> Result<EventCursor, StoreError> {
     let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
     let run_str = run_id.to_string();
     let worker_str = replay_worker_id.to_string();
     let cur_run_state = parse_run_state(&row.run_state)?;
-    let succeeded = transition_run(
-        cur_run_state,
-        RunEvent::BodyClosed {
-            done: unleash_domain::GuardTruth::True,
-        },
-    )?;
+    let target_run_state = transition_run(cur_run_state, RunEvent::BodyClosed { done })?;
     tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
 
     let next_worker_rev =
@@ -1952,19 +2481,22 @@ fn tx_complete_replay_run(
         [&row.step_id],
     )?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
+    let terminal = target_run_state.is_terminal();
+    let ended_at = terminal.then_some(now.as_i64());
     tx.execute(
-        "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3 WHERE run_id = ?4",
+        "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = COALESCE(?3, ended_at_ms) WHERE run_id = ?4",
         params![
-            succeeded.to_string(),
+            target_run_state.to_string(),
             i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
-            now.as_i64(),
+            ended_at,
             run_str,
         ],
     )?;
     tx.execute(
         "UPDATE workflow_timers SET state = 'cancelled', revision = revision + 1
-         WHERE run_id = ?1 AND state = 'armed'",
-        [&run_str],
+         WHERE run_id = ?1 AND state = 'armed'
+           AND (step_id = ?2 OR (?3 AND timer_kind = 'run_deadline' AND step_id IS NULL))",
+        params![run_str, row.step_id, terminal],
     )?;
     tx_release_lease(tx, lease_id)?;
     tx_release_capacity_reservation_verified(tx, now, reservation_id)?;
@@ -1987,26 +2519,18 @@ fn tx_complete_replay_run(
             "fence": fence,
         }),
     )?;
-    append_internal_event(
+    append_replay_run_completion_event_tx(
         tx,
         cfg,
         daemon,
         now,
-        AggregateKind::WorkflowRun.as_str(),
-        run_id.as_uuid(),
+        run_id,
+        project,
         next_run_rev,
-        Some(project),
-        "RunTerminated",
-        &json!({
-            "run_id": run_id,
-            "workflow_version_id": row.wf_ver_id,
-            "definition_hash": row.def_hash,
-            "effective_bundle_hash": row.bundle_hash,
-            "definition_node_id": row.node_id,
-            "state": succeeded.to_string(),
-            "ended_at_ms": now,
-            "model_dispatch_count": 0,
-        }),
+        target_run_state,
+        &row,
+        done,
+        detail,
     )
 }
 
@@ -2100,12 +2624,19 @@ fn tx_fail_replay_run(
 ) -> Result<EventCursor, StoreError> {
     validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
     let cur_state = parse_run_state(&row.run_state)?;
-    let failed = transition_run(
-        cur_state,
+    let fail_event = if matches!(
+        code,
+        "BUDGET_EXHAUSTED" | "WORKFLOW_ACTIVATION_BUDGET_EXHAUSTED"
+    ) {
+        RunEvent::BudgetExhausted {
+            activities_closed: true,
+        }
+    } else {
         RunEvent::UnhandledFailure {
             activities_closed: true,
-        },
-    )?;
+        }
+    };
+    let failed = transition_run(cur_state, fail_event)?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
     let next_worker_rev =
         Revision::new(u64::try_from(row.worker_rev).unwrap_or(0).saturating_add(1));
@@ -2171,6 +2702,49 @@ struct EligibleWorkerSnapshot {
     worker_revision: Revision,
     authority_generation: AuthorityGeneration,
     daemon_epoch: DaemonEpoch,
+}
+
+fn find_current_replay_eligibility_conn(
+    conn: &Connection,
+    replay_worker_id: ReplayWorkerId,
+    snap: &EligibleWorkerSnapshot,
+    now: TimestampMs,
+) -> Result<Option<(Uuid, Sha256Digest)>, StoreError> {
+    let source_rev_i64: i64 = conn.query_row(
+        "SELECT revision FROM admission_source_clock WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let source_rev = Revision::new(u64::try_from(source_rev_i64).unwrap_or(0));
+    let binding = format!(
+        "execution-eligibility:v1:replay_worker:{replay_worker_id}:{}:{}:{}:{source_rev}",
+        snap.worker_revision, snap.authority_generation, snap.daemon_epoch
+    );
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT e.evidence_id, e.object_hash, a.valid_until_ms
+             FROM evidence e
+             JOIN admission_eligibility_observations a USING(evidence_id)
+             JOIN object_references r
+               ON r.owner_kind = 'evidence'
+              AND r.owner_id = e.evidence_id
+              AND r.object_hash = e.object_hash
+              AND r.state = 'live'
+             WHERE e.snapshot_ref = ?1
+             ORDER BY a.observation_seq DESC
+             LIMIT 1",
+            [binding],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((ev_str, hash_str, _)) = row.filter(|(_, _, u)| *u > now.as_i64()) else {
+        return Ok(None);
+    };
+    let ev_id = ev_str
+        .parse()
+        .map_err(|_| invalid("evidence_id replay existant invalide"))?;
+    let hash = parse_hash(&hash_str)?;
+    Ok(Some((ev_id, hash)))
 }
 
 fn read_eligible_worker_snapshot(
@@ -2690,7 +3264,7 @@ fn advance_cursor_item_tx(
         ],
     )?;
 
-    let run_rev = read_and_bump_run_rev_tx(tx, run_id)?;
+    let run_rev = read_run_rev_tx(tx, run_id)?;
     let mut cursor = append_internal_event(
         tx,
         cfg,
@@ -2711,7 +3285,7 @@ fn advance_cursor_item_tx(
         }),
     )?;
     if batch_complete && !adv.has_after_batch {
-        let batch_rev = read_and_bump_run_rev_tx(tx, run_id)?;
+        let batch_rev = read_run_rev_tx(tx, run_id)?;
         cursor = append_internal_event(
             tx,
             cfg,
@@ -2733,21 +3307,13 @@ fn advance_cursor_item_tx(
     Ok(cursor)
 }
 
-fn read_and_bump_run_rev_tx(tx: &Transaction<'_>, run_id: RunId) -> Result<Revision, StoreError> {
+fn read_run_rev_tx(tx: &Transaction<'_>, run_id: RunId) -> Result<Revision, StoreError> {
     let rev_i64: i64 = tx.query_row(
         "SELECT revision FROM workflow_runs WHERE run_id = ?1",
         [run_id.to_string()],
         |r| r.get(0),
     )?;
-    let next = Revision::new(u64::try_from(rev_i64).unwrap_or(0).saturating_add(1).max(1));
-    tx.execute(
-        "UPDATE workflow_runs SET revision = ?1 WHERE run_id = ?2",
-        params![
-            i64::try_from(next.as_u64()).unwrap_or(i64::MAX),
-            run_id.to_string()
-        ],
-    )?;
-    Ok(next)
+    Ok(Revision::new(u64::try_from(rev_i64).unwrap_or(1).max(1)))
 }
 
 fn tx_upsert_system_principal(
@@ -2755,20 +3321,102 @@ fn tx_upsert_system_principal(
     principal_id: &str,
     now: TimestampMs,
 ) -> Result<(), StoreError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM principals
+             WHERE principal_id = ?1
+               AND principal_kind = 'system'
+               AND actor_id = ?1
+               AND state = 'active'
+         )",
+        [principal_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
          VALUES (?1, 'system', ?1, 'active', ?2)
-         ON CONFLICT(principal_id) DO UPDATE SET state = 'active'",
+         ON CONFLICT(principal_id) DO UPDATE SET
+           principal_kind = 'system',
+           actor_id = ?1,
+           state = 'active'",
         params![principal_id, now.as_i64()],
     )?;
     Ok(())
+}
+
+/// Rafraîchit, dans la même transaction writer et au `admission_source_clock` courant,
+/// l'éligibilité d'un worker replay en file dont l'objet CAS d'éligibilité est déjà `live`.
+pub(crate) fn refresh_queued_replay_worker_eligibility_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    replay_worker_id: ReplayWorkerId,
+) -> Result<bool, StoreError> {
+    if daemon.mode != DaemonMode::Ready {
+        return Ok(false);
+    }
+    let Some(snap) = read_eligible_worker_snapshot(tx, cfg, daemon, replay_worker_id)? else {
+        return Ok(false);
+    };
+    if find_current_replay_eligibility_conn(tx, replay_worker_id, &snap, now)?.is_some() {
+        return Ok(false);
+    }
+    let payload = json!({
+        "schema_version": 1,
+        "source": REPLAY_ELIGIBILITY_SOURCE,
+        "replay_worker_id": replay_worker_id,
+        "run_id": snap.run_id,
+        "step_id": snap.step_id,
+        "worker_revision": snap.worker_revision,
+        "authority_generation": snap.authority_generation,
+        "daemon_epoch": snap.daemon_epoch,
+    });
+    let expected_hash = Sha256Digest::from_bytes(&canonicalize_to_vec(&payload)?);
+    let obj_live: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM object_records o
+            JOIN object_references r ON r.object_hash = o.object_hash AND r.state = 'live'
+            WHERE o.object_hash = ?1 AND o.state = 'live'
+        )",
+        [expected_hash.to_string()],
+        |r| r.get(0),
+    )?;
+    if !obj_live {
+        return Ok(false);
+    }
+    tx_upsert_system_principal(tx, REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, now)?;
+    let source_rev_i64: i64 = tx.query_row(
+        "SELECT revision FROM admission_source_clock WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let source_revision = Revision::new(u64::try_from(source_rev_i64).unwrap_or(0));
+    let evidence_id = cfg.id_generator.new_uuid();
+    let obs = AdmissionEligibilityObservation {
+        evidence_id,
+        observer_principal_id: REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL.to_owned(),
+        object_hash: expected_hash,
+        unit: AdmissionUnit::Replay(replay_worker_id),
+        unit_revision: snap.worker_revision,
+        source_revision,
+        authority_generation: daemon.authority_generation,
+        daemon_epoch: daemon.daemon_epoch,
+        valid_until: TimestampMs::new(now.as_i64().saturating_add(MAX_ELIGIBILITY_TTL_MS)),
+        urgency: AdmissionUrgency::Ordinary,
+    };
+    crate::admission::record_eligibility(tx, now, &obs)?;
+    Ok(true)
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "Émission homogène événement + outbox F001 pour les transitions replay"
 )]
-fn append_internal_event(
+pub(crate) fn append_internal_event(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
     daemon: &DaemonStateRow,

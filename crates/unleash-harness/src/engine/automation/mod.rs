@@ -162,6 +162,12 @@ pub enum AutomationError {
         /// Détail du plafond atteint.
         reason: String,
     },
+    /// Budget d'activations d'étapes du workflow épuisé (`BUDGET_EXHAUSTED`).
+    #[error("budget d'activations du workflow épuisé (`BUDGET_EXHAUSTED`) : {reason}")]
+    ActivationBudgetExhausted {
+        /// Détail du plafond atteint.
+        reason: String,
+    },
     /// Cible métier introuvable.
     #[error("cible introuvable : {target}")]
     TargetMissing {
@@ -242,6 +248,18 @@ pub enum AutomationError {
         /// Motif de sécurité.
         reason: String,
     },
+    /// Condition finale (`completion.success_when`) non satisfaite en fin d'exécution.
+    #[error("condition de complétion non satisfaite (`DONE_NOT_MET`) : {reason}")]
+    DoneNotMet {
+        /// Détail de la garde non satisfaite.
+        reason: String,
+    },
+    /// Condition finale (`completion.success_when`) indéterminée faute de fait observable.
+    #[error("condition de complétion indéterminée (`GUARD_UNKNOWN`) : {reason}")]
+    GuardUnknown {
+        /// Détail du fait manquant ou inaccessible.
+        reason: String,
+    },
     /// Pool global d'admission ou sous-plafond navigateur saturé.
     #[error("capacité d'admission saturée : {reason}")]
     PoolExhausted {
@@ -269,13 +287,16 @@ impl AutomationError {
             | Self::AccountMismatch { .. }
             | Self::StaleEvidence { .. }
             | Self::BundleUnavailable { .. }
+            | Self::DoneNotMet { .. }
             | Self::ContractViolation { .. } => ErrorClass::ContractViolation,
             Self::ModelCallsForbidden { .. }
             | Self::VersionRevokedOrDeprecated { .. }
             | Self::PermissionDenied { .. } => ErrorClass::CapabilityDenied,
             Self::InputInvalid { .. } | Self::BoundExceeded { .. } => ErrorClass::InvalidArgument,
-            Self::SupervisionBudgetExhausted { .. } => ErrorClass::BudgetExceeded,
-            Self::UnresolvedEffect { .. } => ErrorClass::OutcomeUnknown,
+            Self::SupervisionBudgetExhausted { .. } | Self::ActivationBudgetExhausted { .. } => {
+                ErrorClass::BudgetExceeded
+            }
+            Self::UnresolvedEffect { .. } | Self::GuardUnknown { .. } => ErrorClass::OutcomeUnknown,
             Self::HumanStepRequired { .. } | Self::PoolExhausted { .. } => ErrorClass::ResourceBusy,
             Self::IsolationUnavailable { .. } => ErrorClass::IsolationUnavailable,
         }
@@ -289,6 +310,7 @@ impl AutomationError {
             Self::ModelCallsForbidden { .. } => "MODEL_CALLS_FORBIDDEN",
             Self::InputInvalid { .. } | Self::BoundExceeded { .. } => "AUTOMATION_INPUT_INVALID",
             Self::SupervisionBudgetExhausted { .. } => "SUPERVISION_BUDGET_EXHAUSTED",
+            Self::ActivationBudgetExhausted { .. } => "BUDGET_EXHAUSTED",
             Self::TargetMissing { .. } => "AUTOMATION_TARGET_MISSING",
             Self::TargetAmbiguous { .. } => "AUTOMATION_TARGET_AMBIGUOUS",
             Self::TargetDrift { .. } => "AUTOMATION_TARGET_DRIFT",
@@ -301,6 +323,8 @@ impl AutomationError {
             Self::BundleUnavailable { .. } => "AUTOMATION_BUNDLE_UNAVAILABLE",
             Self::VersionRevokedOrDeprecated { .. } => "DEFINITION_REVOKED",
             Self::PermissionDenied { .. } => "PERMISSION_EXPANSION_DENIED",
+            Self::DoneNotMet { .. } => "DONE_NOT_MET",
+            Self::GuardUnknown { .. } => "GUARD_UNKNOWN",
             Self::PoolExhausted { .. } => "BACKPRESSURE",
             Self::ContractViolation { .. } => "CONTRACT_REJECTED",
         }
@@ -317,9 +341,12 @@ impl AutomationError {
             | Self::VersionRevokedOrDeprecated { .. }
             | Self::PermissionDenied { .. } => RetryClass::Never,
             Self::PoolExhausted { .. } => RetryClass::AfterBackoff,
-            Self::UnresolvedEffect { .. } => RetryClass::AfterReconciliation,
+            Self::UnresolvedEffect { .. } | Self::GuardUnknown { .. } => {
+                RetryClass::AfterReconciliation
+            }
             Self::StaleEvidence { .. } => RetryClass::AfterRefresh,
             Self::SupervisionBudgetExhausted { .. }
+            | Self::ActivationBudgetExhausted { .. }
             | Self::TargetMissing { .. }
             | Self::TargetAmbiguous { .. }
             | Self::TargetDrift { .. }
@@ -328,6 +355,7 @@ impl AutomationError {
             | Self::AccountMismatch { .. }
             | Self::IsolationUnavailable { .. }
             | Self::BundleUnavailable { .. }
+            | Self::DoneNotMet { .. }
             | Self::ContractViolation { .. } => RetryClass::AfterHumanDecision,
         }
     }

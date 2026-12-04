@@ -16,9 +16,9 @@ use unleash_domain::{
 };
 use unleash_protocol::ProviderPricing;
 use unleash_protocol::provider_probe::{
-    OllamaChatPlacement, OllamaChatRequestBinding, ProbeTerminalKind, ProbeUsage,
-    REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect, admitted_ollama_chat_digest,
-    is_remote_probe_refusal_reason, owned_loopback_request_digest,
+    OllamaChatPlacement, OllamaChatRequestBinding, ProbeNativeDurations, ProbeTerminalKind,
+    ProbeUsage, REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect, admitted_ollama_chat_digest,
+    is_remote_probe_terminal_failure_reason, owned_loopback_request_digest,
 };
 
 use super::placement::admitted_generation_at_state;
@@ -174,6 +174,9 @@ pub struct ManagedGenerationObservation {
     /// Usage rapporté par le fournisseur ; absent quand il ne l'a pas rapporté.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ProbeUsage>,
+    /// Durées natives rapportées par le fournisseur ; absentes quand il ne les a pas rapportées.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durations: Option<ProbeNativeDurations>,
     /// Variante terminale fermée rapportée par la sonde distante (`F012-R04`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_kind: Option<ProbeTerminalKind>,
@@ -509,7 +512,7 @@ fn classify_generation_observation<'a>(
         }
         (ActionState::ObservedFailure, Some(reason), None, DispatchClaim::Claimed)
             if remote_adapters().contains(&check.adapter)
-                && is_remote_probe_refusal_reason(reason)
+                && is_remote_probe_terminal_failure_reason(reason)
                 && check.expected_revision == check.dispatch_revision
                 && receipt.observed_at_ms.as_i64() >= check.started_at
                 && receipt.output_digest.is_none()

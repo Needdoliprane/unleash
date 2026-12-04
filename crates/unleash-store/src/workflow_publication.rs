@@ -163,7 +163,6 @@ pub struct PreparedWorkflowPublication {
     report: WorkflowValidationProjection,
     object_generation: i64,
     dependencies: Vec<catalogue::PinnedDependency>,
-    history: history::LegacyHistory,
 }
 
 impl PreparedWorkflowPublication {
@@ -322,8 +321,7 @@ fn prepare(
         .checked_add(1)
         .ok_or_else(|| invalid("Le prochain numéro dépasse la borne de CreateRun"))?;
     let report = verify_report(conn, envelope, project, &payload)?;
-    let history = history::LegacyHistory::read(conn, config, project, payload.workflow_id())?;
-    history.require_previous_version(conn, project, &payload)?;
+    history::require_previous_version(conn, project, &payload)?;
 
     let normalized_digest = payload.normalized_digest();
     let object_generation = read_object_record_conn(conn, normalized_digest)?.object_generation;
@@ -351,7 +349,6 @@ fn prepare(
         report,
         object_generation,
         dependencies,
-        history,
     })
 }
 
@@ -410,7 +407,6 @@ pub(crate) fn commit_tx(
         report,
         object_generation,
         dependencies,
-        history,
     } = publication;
     if verify_report(tx, envelope, *project, payload)? != *report
         || read_object_record_conn(tx, payload.normalized_digest())?.object_generation
@@ -420,8 +416,7 @@ pub(crate) fn commit_tx(
             "Rapport ou incarnation CAS de publication modifié".to_owned(),
         ));
     }
-    history.require_unchanged(tx)?;
-    history.require_previous_version(tx, *project, payload)?;
+    history::require_previous_version(tx, *project, payload)?;
     for dependency in dependencies {
         dependency.require_eligible(tx, *project)?;
     }

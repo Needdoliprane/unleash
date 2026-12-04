@@ -298,7 +298,13 @@ fn build_replay_rows(p: &ReplayRowsParams) -> Result<Value, TemplateError> {
     let n = u64::from(p.max_items);
     let b = u64::from(p.batch_size);
     let batch_count = n.div_ceil(b);
-    let max_step_activations = checked_bounded_add(1, checked_bounded_add(n, batch_count)?)?;
+    let base_activations = checked_bounded_add(1, checked_bounded_add(n, batch_count)?)?;
+    // Marge bornée pour absorber des relances explicites autorisées (`accept_risk_retry` /
+    // `confirmed_failure_no_effect`) sans condamner un run saturant `max_items`.
+    let retry_margin = n.saturating_add(batch_count).div_ceil(10).clamp(2, 64);
+    let max_step_activations = base_activations
+        .saturating_add(retry_margin)
+        .min(MAX_WORKFLOW_ACTIVATIONS);
     Ok(json!({
         "schema_version": "unleash.workflow.v1.2",
         "workflow_id": "fixture.rows-replay",

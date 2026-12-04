@@ -5,10 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
-use unleash_domain::{DaemonInstanceId, DaemonMode};
-use unleash_platform::{ProcessVerification, inspect_process_identity, verify_process_identity};
-use unleash_protocol::EventEnvelope;
-use unleash_store::{DaemonStateRow, RecoveryProcessVerdict, UnleashStore};
+use unleash_domain::{DaemonInstanceId, DaemonMode, InvocationId, RunId, WaitReason};
+use unleash_platform::{
+    BootIdentity, OsProcessIdentity, PlatformError, ProcessVerification, StartIdentity,
+    current_boot_identity, inspect_process_identity, verify_process_identity,
+};
+use unleash_protocol::{EventCursor, EventEnvelope};
+use unleash_store::{
+    DaemonStateRow, ReconcilingInvocationTarget, RecoveryProcessVerdict, StoreError, UnleashStore,
+    VerifiedWorkerNeutralization, WorkerNeutralizationOutcome,
+};
 use uuid::Uuid;
 
 use crate::error::DaemonError;
@@ -149,4 +155,166 @@ pub fn has_unresolved_inflight_actions(store: &UnleashStore) -> Result<Vec<Strin
         Ok(out)
     })?;
     Ok(rows)
+}
+
+fn verify_reconciling_target_dead(
+    target: &ReconcilingInvocationTarget,
+    allow_no_process: bool,
+    current_boot: Option<&str>,
+) -> Option<&'static str> {
+    if target.exit_observed_in_ledger {
+        return Some("reaped_child");
+    }
+    if let (Some(pid), Some(uid), Some(boot), Some(start)) = (
+        target.pid,
+        target.owner_uid,
+        target.process_boot_identity.as_deref(),
+        target.start_identity.as_deref(),
+    ) {
+        return match inspect_process_identity(pid) {
+            Err(PlatformError::ProcessNotFound { .. }) => Some("os_process_not_found"),
+            Err(_) => None,
+            Ok(observed) => {
+                let expected = OsProcessIdentity {
+                    pid,
+                    pgid: observed.pgid,
+                    owner_uid: uid,
+                    boot_identity: BootIdentity::new(boot.to_owned())
+                        .unwrap_or_else(|_| observed.boot_identity.clone()),
+                    start_identity: StartIdentity::new(start.to_owned())
+                        .unwrap_or_else(|_| observed.start_identity.clone()),
+                    backend: observed.backend,
+                };
+                match verify_process_identity(&expected) {
+                    Ok(ProcessVerification::Exited) => Some("os_process_exited"),
+                    Ok(ProcessVerification::BootChanged) => Some("boot_changed"),
+                    Ok(ProcessVerification::IdentityMismatch { .. }) => Some("pid_reused"),
+                    Ok(_) | Err(_) => None,
+                }
+            }
+        };
+    }
+    if let Some(pid) = target.pid {
+        if matches!(
+            inspect_process_identity(pid),
+            Err(PlatformError::ProcessNotFound { .. })
+        ) {
+            return Some("os_process_not_found");
+        }
+        if allow_no_process && current_boot.is_some_and(|cur| cur != target.boot_identity.as_str())
+        {
+            return Some("boot_changed");
+        }
+        return None;
+    }
+    allow_no_process.then_some("prior_epoch_never_started")
+}
+
+fn neutralize_target_blocking(
+    store: &UnleashStore,
+    target: &ReconcilingInvocationTarget,
+    allow_prior_epoch: bool,
+    explicit_signal: Option<i32>,
+    reason: &str,
+    current_boot: Option<&str>,
+) -> Result<Option<EventCursor>, StoreError> {
+    let Some(verification) =
+        verify_reconciling_target_dead(target, allow_prior_epoch, current_boot)
+    else {
+        return Ok(None);
+    };
+    let signal = explicit_signal.or(target.exit_signal);
+    let outcome = store.record_verified_worker_neutralization(
+        VerifiedWorkerNeutralization {
+            invocation_id: target.invocation_id,
+            reservation_id: Some(target.reservation_id),
+            process_exit_observed: target.exit_observed_in_ledger || signal.is_some(),
+            exit_code: target.exit_code,
+            exit_signal: signal,
+            verification: verification.to_owned(),
+            reason: reason.to_owned(),
+        },
+        WaitReason::WaitingOwner,
+        allow_prior_epoch,
+    )?;
+    match outcome {
+        WorkerNeutralizationOutcome::ProofsRecordedSameEpoch { reservation_id } => store
+            .complete_execution_checkpoint(reservation_id, WaitReason::WaitingOwner)
+            .map(Some),
+        WorkerNeutralizationOutcome::CompletedPriorEpoch { event_cursor } => Ok(Some(event_cursor)),
+        WorkerNeutralizationOutcome::Skipped => Ok(None),
+    }
+}
+
+/// Vérifie côté OS et neutralise par 4 preuves CAS les invocations `reconciling` dont le worker
+/// n'existe plus, libérant leurs places et retournant les curseurs `InvocationCheckpointed` émis.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la lecture du ledger ou l'engagement du checkpoint échoue.
+pub(crate) fn neutralize_reconciling_invocations_blocking(
+    store: &UnleashStore,
+    prior_epoch_only: bool,
+    run_filter: Option<RunId>,
+    reason: &str,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let targets =
+        store.read_reconciling_invocations_for_neutralization(prior_epoch_only, run_filter)?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current_boot = current_boot_identity().ok().map(|b| b.as_str().to_owned());
+    let mut emitted = Vec::new();
+    for target in targets {
+        match neutralize_target_blocking(
+            store,
+            &target,
+            prior_epoch_only,
+            None,
+            reason,
+            current_boot.as_deref(),
+        ) {
+            Ok(Some(cursor)) => emitted.push(cursor),
+            Ok(None) => {}
+            Err(StoreError::CapacityBlocked(_)) => {
+                tracing::debug!(
+                    invocation_id = %target.invocation_id,
+                    "Appel modèle encore actif : place conservée en réconciliation"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(emitted)
+}
+
+/// Neutralise une invocation vivante précise après observation explicite d'une mort par signal.
+///
+/// # Errors
+/// Retourne [`StoreError`] en cas d'échec de persistance non transitoire.
+pub(crate) fn neutralize_single_reconciling_invocation_blocking(
+    store: &UnleashStore,
+    invocation_id: InvocationId,
+    exit_signal: Option<i32>,
+    reason: &str,
+) -> Result<Option<EventCursor>, StoreError> {
+    let targets = store.read_reconciling_invocations_for_neutralization(false, None)?;
+    let Some(target) = targets
+        .into_iter()
+        .find(|item| item.invocation_id == invocation_id)
+    else {
+        return Ok(None);
+    };
+    let current_boot = current_boot_identity().ok().map(|b| b.as_str().to_owned());
+    match neutralize_target_blocking(
+        store,
+        &target,
+        false,
+        exit_signal,
+        reason,
+        current_boot.as_deref(),
+    ) {
+        Ok(cursor) => Ok(cursor),
+        Err(StoreError::CapacityBlocked(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }

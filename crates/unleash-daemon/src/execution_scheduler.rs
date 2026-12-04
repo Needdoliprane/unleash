@@ -115,22 +115,33 @@ pub(crate) fn schedule_remote_generation(
     Ok((admitted, decision))
 }
 
-/// Admet un worker mécanique de replay sans modèle dans le pool global partagé (5/50).
+/// Admet un worker mécanique de replay sans modèle dans le pool global partagé (5/50)
+/// en rafraîchissant d'abord les réveils de contrôle en attente et son éligibilité dans la
+/// même transaction writer.
 ///
 /// L'unité garde son rang dans la file : si un autre candidat prioritaire ou de contrôle
-/// doit passer avant elle (ou si le pool est plein), retourne `Ok((None, decision))`.
+/// doit passer avant elle (ou si le pool est plein), retourne `Ok((None, decision, wakeups))`.
 ///
 /// # Errors
 /// Refuse une snapshot expirée ou une incohérence du writer d'admission.
-pub(crate) fn schedule_replay_worker(
+pub(crate) fn schedule_replay_worker_with_wakeups(
     store: &UnleashStore,
     replay_worker_id: unleash_domain::ReplayWorkerId,
-) -> Result<(Option<unleash_store::AdmissionCommit>, Decision), StoreError> {
+) -> Result<
+    (
+        Option<unleash_store::AdmissionCommit>,
+        Decision,
+        unleash_store::decisions::ManagerWakeupBatchSummary,
+    ),
+    StoreError,
+> {
+    crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
+    let wakeup_batch = store
+        .consume_pending_manager_wakeups_with(&crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY)?;
     let unit = AdmissionUnit::Replay(replay_worker_id);
     let pool = store.global_execution_pool_id()?;
-    let token = store.execution_admission_snapshot(pool)?.token;
     let (outcome, decision) =
-        store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+        store.commit_replay_worker_admission(pool, replay_worker_id, move |snapshot| {
             let mut inputs = ExecutionSchedulingInputs::default();
             inputs.budgets.insert(unit, Vec::new());
             decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
@@ -139,6 +150,19 @@ pub(crate) fn schedule_replay_worker(
         AdmissionOutcome::Admitted(commit) => Some(*commit),
         AdmissionOutcome::Unchanged => None,
     };
+    Ok((admitted, decision, wakeup_batch))
+}
+
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Helper existant pour les témoins d'ordonnancement replay"
+)]
+pub(crate) fn schedule_replay_worker(
+    store: &UnleashStore,
+    replay_worker_id: unleash_domain::ReplayWorkerId,
+) -> Result<(Option<unleash_store::AdmissionCommit>, Decision), StoreError> {
+    let (admitted, decision, _) = schedule_replay_worker_with_wakeups(store, replay_worker_id)?;
     Ok((admitted, decision))
 }
 
@@ -182,11 +206,31 @@ pub(crate) fn schedule_prepared_invocations(
     store: &UnleashStore,
     pool: PoolId,
     token: AdmissionSnapshotToken,
-    inputs: ExecutionSchedulingInputs,
+    mut inputs: ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
     let prepared: BTreeSet<AdmissionUnit> = inputs.budgets.keys().copied().collect();
-    schedule_where(store, pool, token, inputs, move |_, unit| {
-        prepared.contains(&unit)
+    store.commit_scheduler_turn_admission(pool, token, move |snapshot| {
+        let decision = decide(snapshot, &inputs)?;
+        let mutation = match &decision {
+            Decision::Idle => AdmissionDecision::Idle,
+            Decision::Wait { .. } => AdmissionDecision::Wait,
+            Decision::Admit(plan) => {
+                let unit = store_unit(plan.unit);
+                if !prepared.contains(&unit) {
+                    return Ok((AdmissionDecision::Wait, decision));
+                }
+                let budgets = inputs.budgets.remove(&unit).ok_or_else(|| {
+                    StoreError::InvariantViolation("Plan budgétaire de l’admission absent".into())
+                })?;
+                AdmissionDecision::Admit {
+                    unit,
+                    deficit_deltas: plan.deficit_deltas.clone(),
+                    consecutive_controls: plan.consecutive_controls_with_work,
+                    budgets,
+                }
+            }
+        };
+        Ok((mutation, decision))
     })
 }
 

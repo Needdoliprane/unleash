@@ -7,12 +7,12 @@ use std::path::{Component, Path};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use unleash_domain::{CommandId, ProjectId, Revision, TimestampMs};
+use unleash_domain::{AccountId, CommandId, MicrosAmount, ProjectId, Revision, TimestampMs};
 use unleash_protocol::ReasonCode;
 
 use crate::budgets::{
-    ControlReserveMode, ExecutionPoolParams, tx_configure_execution_pool,
-    tx_global_execution_pool_id,
+    BudgetScopeType, ControlReserveMode, ExecutionPoolParams, tx_configure_execution_pool,
+    tx_global_execution_pool_id, tx_upsert_budget_account,
 };
 use crate::error::StoreError;
 use crate::policies_secrets::{
@@ -278,6 +278,79 @@ pub struct AnalyzerPathConfig {
     pub executable_path: String,
     /// Origine déclarée (`project_explicit`, `toolchain`, `user_declared`).
     pub source: String,
+}
+
+/// Paramètres typés pour créer ou réviser un compte budgétaire (`global`, `project`, `provider`) via `SetSettings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetAccountSettingsPatch {
+    /// Identifiant explicite du compte ; omis lors d'une création/révision par portée et devise.
+    #[serde(default)]
+    pub account_id: Option<AccountId>,
+    /// Portée budgétaire (`global`, `project`, `provider`).
+    pub scope_type: BudgetScopeType,
+    /// Identifiant de portée (`global`, UUID projet ou identifiant fournisseur).
+    pub scope_id: String,
+    /// Devise fermée (`USD`).
+    pub currency: String,
+    /// Plafond atomique autorisé en micro-USD.
+    pub limit_micros: u64,
+}
+
+impl BudgetAccountSettingsPatch {
+    /// Valide le patch budgétaire par rapport à la portée du `SetSettings` courant.
+    ///
+    /// # Errors
+    /// Refuse toute devise non `USD`, portée incohérente ou limite hors plage `SQLite`.
+    pub fn validate(
+        &self,
+        scope_kind: SettingsScopeKind,
+        scope_id: &str,
+    ) -> Result<(), StoreError> {
+        let invalid_arg = |msg: &str| StoreError::InvalidArgument {
+            reason: None,
+            message: msg.to_owned(),
+        };
+        if self.currency.trim() != "USD" {
+            return Err(invalid_arg(
+                "la devise du compte budgétaire doit être 'USD'",
+            ));
+        }
+        if i64::try_from(self.limit_micros).is_err() {
+            return Err(invalid_arg("plafond budgétaire hors plage SQLite"));
+        }
+        let target_scope = self.scope_id.trim();
+        if target_scope.is_empty() {
+            return Err(invalid_arg("scope_id du compte budgétaire vide interdit"));
+        }
+        match self.scope_type {
+            BudgetScopeType::Global => {
+                if scope_kind != SettingsScopeKind::User || target_scope != "global" {
+                    return Err(invalid_arg(
+                        "un compte budgétaire global exige portée user et scope_id='global'",
+                    ));
+                }
+            }
+            BudgetScopeType::Project => {
+                let project_id = target_scope.parse::<ProjectId>()?;
+                if scope_kind == SettingsScopeKind::Project
+                    && project_id.to_string() != scope_id.trim()
+                {
+                    return Err(invalid_arg(
+                        "scope_id du compte projet diverge de la commande SetSettings",
+                    ));
+                }
+            }
+            BudgetScopeType::Provider => {
+                if scope_kind != SettingsScopeKind::User {
+                    return Err(invalid_arg(
+                        "un compte budgétaire fournisseur exige la portée user",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Patch typé accepté par `SetSettings`.
@@ -1108,6 +1181,10 @@ pub(crate) fn tx_set_settings(
     {
         next_extra.insert("terminal_runtime".into(), old.clone());
     }
+    if let Some(raw_budget) = next_extra.remove("budget_account") {
+        let budget_patch: BudgetAccountSettingsPatch = serde_json::from_value(raw_budget)?;
+        apply_budget_account_patch_tx(tx, scope_kind, trimmed_scope, &budget_patch, id_generator)?;
+    }
     let prepared = next_extra.remove("__terminal_prepared");
     if patch
         .extra_typed
@@ -1190,4 +1267,79 @@ pub(crate) fn tx_set_settings(
 
     let _ = ReasonCode::ControlReserveIncoherent;
     Ok(Revision::new(next_rev))
+}
+
+fn apply_budget_account_patch_tx(
+    tx: &Transaction<'_>,
+    scope_kind: SettingsScopeKind,
+    settings_scope_id: &str,
+    patch: &BudgetAccountSettingsPatch,
+    id_generator: &dyn unleash_domain::IdGeneratorPort,
+) -> Result<(), StoreError> {
+    patch.validate(scope_kind, settings_scope_id)?;
+    let target_scope_id = patch.scope_id.trim();
+    if patch.scope_type == BudgetScopeType::Project {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE project_id = ?1",
+                [target_scope_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        if exists != 1 {
+            return Err(StoreError::NotFound(format!("project {target_scope_id}")));
+        }
+    }
+    let existing_by_scope: Option<String> = tx
+        .query_row(
+            "SELECT account_id FROM budget_accounts WHERE scope_type = ?1 AND scope_id = ?2 AND currency = 'USD'",
+            rusqlite::params![patch.scope_type.as_str(), target_scope_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+    let account_id = match (patch.account_id, existing_by_scope) {
+        (Some(requested), Some(existing)) if requested.to_string() != existing => {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: format!(
+                    "portée {}/{} déjà rattachée à un autre compte budgétaire ({existing})",
+                    patch.scope_type.as_str(),
+                    target_scope_id
+                ),
+            });
+        }
+        (Some(requested), _) => {
+            let conflicting: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT scope_type, scope_id, currency FROM budget_accounts WHERE account_id = ?1",
+                    [requested.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(StoreError::from_rusqlite)?;
+            if let Some((st, sid, curr)) = conflicting
+                && (st != patch.scope_type.as_str() || sid != target_scope_id || curr != "USD")
+            {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!(
+                        "account_id {requested} déjà utilisé par une autre portée ({st}/{sid}/{curr})"
+                    ),
+                });
+            }
+            requested
+        }
+        (None, Some(existing)) => existing.parse()?,
+        (None, None) => AccountId::from_uuid(id_generator.new_uuid()),
+    };
+    tx_upsert_budget_account(
+        tx,
+        account_id,
+        patch.scope_type,
+        target_scope_id,
+        "USD",
+        MicrosAmount::new(patch.limit_micros),
+    )?;
+    Ok(())
 }

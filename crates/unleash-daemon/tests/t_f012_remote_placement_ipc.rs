@@ -505,6 +505,21 @@ impl Bench {
 /// Référence secrète de fixture liée au profil et compte `USD` global ; aucune valeur secrète.
 /// À exécuter hors du runtime asynchrone : la fermeture du writer du Store y bloque.
 fn seed(root: &std::path::Path, secret: SecretRef) -> TestResult {
+    seed_profiles(
+        root,
+        &[(PROFILE, "remote-probe-credential", secret, 0xf012_3004)],
+    )
+}
+
+fn seed_profiles(root: &std::path::Path, entries: &[(Uuid, &str, SecretRef, u128)]) -> TestResult {
+    seed_profiles_with_budget(root, entries, true)
+}
+
+fn seed_profiles_with_budget(
+    root: &std::path::Path,
+    entries: &[(Uuid, &str, SecretRef, u128)],
+    with_global_budget: bool,
+) -> TestResult {
     use unleash_store::{
         AggregateKind, BudgetScopeType, CallerAuthority, CallerRole, CommandMutation,
         CommitCommandRequest, SecretReferenceInput, StoreConfig, UnleashStore,
@@ -512,55 +527,59 @@ fn seed(root: &std::path::Path, secret: SecretRef) -> TestResult {
     let store = UnleashStore::open(StoreConfig::new(root))?;
     let actor = ActorId::new(format!("uid:{}", unleash_platform::effective_uid()))?;
     store.register_principal(actor.as_str(), "user", actor.as_str())?;
-    store.upsert_budget_account(
-        GLOBAL,
-        BudgetScopeType::Global,
-        "global",
-        "USD",
-        MicrosAmount::new(1_000_000),
-    )?;
-    store.commit_command(CommitCommandRequest {
-        actor_id: actor.clone(),
-        envelope: CommandEnvelope {
-            protocol_version: ProtocolVersion,
-            request_id: RequestId::from_u128(0xf012_3004),
-            command_id: CommandId::from_u128(0xf012_3004),
-            authority_generation: store.active_authority_generation()?,
-            actor_ref: Some(actor.to_string()),
-            project_id: None,
-            aggregate_id: Uuid::from_u128(0xf012_3004),
-            expected_revision: Revision::INITIAL,
-            command_type: "SetSecretReference".to_owned(),
-            payload: serde_json::Map::new(),
-        },
-        target_aggregate: AggregateKind::SecretReference,
-        operation_id: None,
-        receipt_state: ReceiptState::Completed,
-        result_ref: None,
-        retention_days_override: None,
-        fence_assertion: None,
-        mutation: CommandMutation::SetSecretReference {
-            input: SecretReferenceInput {
-                secret_ref_id: "remote-probe-credential".to_owned(),
-                secret_ref: secret,
-                namespace: "provider".to_owned(),
-                purpose: "api_key".to_owned(),
-                secret_kind: "bearer_token".to_owned(),
-                target_kind: "provider_profile".to_owned(),
-                target_id: PROFILE.to_string(),
-                scope_kind: "user".to_owned(),
-                scope_id: "default".to_owned(),
-                backend_kind: "os_keychain".to_owned(),
+    if with_global_budget {
+        store.upsert_budget_account(
+            GLOBAL,
+            BudgetScopeType::Global,
+            "global",
+            "USD",
+            MicrosAmount::new(1_000_000),
+        )?;
+    }
+    for (profile_id, secret_ref_id, secret, cmd_num) in entries {
+        store.commit_command(CommitCommandRequest {
+            actor_id: actor.clone(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(*cmd_num),
+                command_id: CommandId::from_u128(*cmd_num),
+                authority_generation: store.active_authority_generation()?,
+                actor_ref: Some(actor.to_string()),
+                project_id: None,
+                aggregate_id: Uuid::from_u128(*cmd_num),
+                expected_revision: Revision::INITIAL,
+                command_type: "SetSecretReference".to_owned(),
+                payload: serde_json::Map::new(),
             },
-            caller: CallerAuthority {
-                actor_id: actor,
-                role: CallerRole::HumanOperator,
+            target_aggregate: AggregateKind::SecretReference,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetSecretReference {
+                input: SecretReferenceInput {
+                    secret_ref_id: (*secret_ref_id).to_owned(),
+                    secret_ref: secret.clone(),
+                    namespace: "provider".to_owned(),
+                    purpose: "api_key".to_owned(),
+                    secret_kind: "bearer_token".to_owned(),
+                    target_kind: "provider_profile".to_owned(),
+                    target_id: profile_id.to_string(),
+                    scope_kind: "user".to_owned(),
+                    scope_id: "default".to_owned(),
+                    backend_kind: "os_keychain".to_owned(),
+                },
+                caller: CallerAuthority {
+                    actor_id: actor.clone(),
+                    role: CallerRole::HumanOperator,
+                },
             },
-        },
-        events: vec![],
-        capacity_reservations: vec![],
-        budget_reservations: vec![],
-    })?;
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })?;
+    }
     store.shutdown()?;
     Ok(())
 }
@@ -972,11 +991,11 @@ async fn t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_un
         bench.server.abort();
     }
 
-    // Cas 2 : HTTP 429 -> OutcomeUnknown (`provider_rate_limited_unmapped`), réservation conservée.
+    // Cas 2 : HTTP 429 (`Retry-After: 301`, > 300 s) -> ObservedFailure (`provider_rate_limited`) + libération.
     {
         let body_429 = r#"{"error":{"message":"rate limit exceeded"}}"#;
         let raw_429 = format!(
-            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_429}",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 301\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_429}",
             body_429.len()
         );
         let mut bench = Bench::open_with_raw_response(raw_429).await?;
@@ -987,11 +1006,8 @@ async fn t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_un
         assert_eq!(accepted.state, ReceiptState::Accepted);
         let _ = hold_until_request(&bench).await?;
         bench.release.notify_one();
-        let obs = settle_action_state(&bench, "outcome_unknown").await?;
-        assert_eq!(
-            obs.reserved, WORST_CASE_RESERVED_MICROS,
-            "429 en issue inconnue doit conserver la réservation budget"
-        );
+        let obs = settle_action_state(&bench, "observed_failure").await?;
+        assert_eq!(obs.reserved, 0, "429 terminal doit libérer le budget");
         assert_eq!(obs.spent, 0);
         let phase_payload: String = bench.db()?.query_row(
             "SELECT r.phase_json FROM broker_phase_records r
@@ -1002,12 +1018,521 @@ async fn t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_un
             |row| row.get(0),
         )?;
         assert!(
-            phase_payload.contains("provider_rate_limited_unmapped"),
+            phase_payload.contains("provider_rate_limited"),
             "motif 429 attendu dans broker_phase_records : {phase_payload}"
         );
         bench.stop().await?;
         bench.server.abort();
     }
 
+    Ok(())
+}
+
+const SECRET_REF_B: &str = "unleash://test/f012/remote-probe-token-b";
+
+struct SequenceServerSpec {
+    tls: Arc<ServerConfig>,
+    arrived: Arc<Notify>,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    hold_first: Option<Arc<Notify>>,
+    responses: Vec<String>,
+}
+
+async fn serve_sequence_tls(listener: TcpListener, spec: SequenceServerSpec) {
+    let idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    while let Ok((socket, _)) = listener.accept().await {
+        let acceptor = TlsAcceptor::from(Arc::clone(&spec.tls));
+        let arrived = Arc::clone(&spec.arrived);
+        let seen = Arc::clone(&spec.seen);
+        let idx = Arc::clone(&idx);
+        let hold = spec.hold_first.clone();
+        let responses = spec.responses.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(mut stream)) =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await
+            else {
+                return;
+            };
+            let Some(req) = read_request(&mut stream).await else {
+                return;
+            };
+            let pos = idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut guard) = seen.lock() {
+                guard.push(req);
+            }
+            arrived.notify_one();
+            if pos == 0
+                && let Some(hold) = hold
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(10), hold.notified()).await;
+            }
+            let raw = responses
+                .get(pos)
+                .or_else(|| responses.last())
+                .cloned()
+                .unwrap_or_default();
+            let _ = stream.write_all(raw.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+async fn open_sequence_bench(
+    responses: Vec<String>,
+    profile_b: Uuid,
+    secret_ref_b: &str,
+) -> TestResult<(Bench, Arc<Notify>)> {
+    let (ca_der, tls) = tls_fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hold_first = Arc::new(Notify::new());
+    let server = tokio::spawn(serve_sequence_tls(
+        listener,
+        SequenceServerSpec {
+            tls,
+            arrived: Arc::clone(&arrived),
+            seen: Arc::clone(&seen),
+            hold_first: Some(Arc::clone(&hold_first)),
+            responses,
+        },
+    ));
+    let rendezvous = local_test_dir("a01-202-rdv")?;
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))?;
+    let data = local_test_dir("a01-202-data")?;
+    let secret = SecretRef::new(SECRET_REF)?;
+    let secret_b = SecretRef::new(secret_ref_b)?;
+    let keyring = Arc::new(unleash_platform::keyring::LocalSecureKeyring::new());
+    keyring
+        .store(&secret, SecretString::from(TOKEN.to_owned()))
+        .map_err(|error| format!("coffre de fixture indisponible : {error:?}"))?;
+    keyring
+        .store(&secret_b, SecretString::from(TOKEN.to_owned()))
+        .map_err(|error| format!("coffre B de fixture indisponible : {error:?}"))?;
+    let root = data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        seed_profiles(
+            &root,
+            &[
+                (PROFILE, "remote-probe-credential", secret, 0xf012_3004),
+                (
+                    profile_b,
+                    "remote-probe-credential-b",
+                    secret_b,
+                    0xf012_3104,
+                ),
+            ],
+        )
+    })
+    .await??;
+    Ok((
+        Bench {
+            rendezvous,
+            data,
+            port,
+            ca_der,
+            keyring,
+            arrived,
+            release,
+            seen,
+            server,
+            handle: None,
+        },
+        hold_first,
+    ))
+}
+
+async fn launch_secondary_profile(
+    bench: &Bench,
+    client: &mut UnleashClient,
+    profile_b: Uuid,
+    probe_b: Uuid,
+    secret_ref_b: &str,
+) -> TestResult<CommandReceipt> {
+    let conf_b = client
+        .send_command(&envelope(
+            client,
+            0xf012_3110,
+            "SetProviderProfile",
+            profile_b,
+            json!({
+                "provider_kind":"openai","dialect":{"kind":"openai_responses","version":1},
+                "endpoint":format!("https://localhost:{}/v1", bench.port),
+                "model":"synthetic-remote-probe","locality":"approved_remote","server_management":"user_managed",
+                "auth":{"kind":"secret_ref","secret_ref":secret_ref_b},
+                "limits":{"max_inflight":1,"connect_timeout_ms":2_000,"queue_timeout_ms":5_000,
+                          "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":60_000},
+                "declared_capabilities":["text"],
+                "pricing":{"kind":"user_declared","entry":{"currency":"USD","input_micros_per_million":1000,
+                          "cached_input_micros_per_million":null,"cache_write_micros_per_million":null,
+                          "output_micros_per_million":2000,"observed_at_ms":0,
+                          "valid_until_ms":now_ms()? + 3_600_000,"source_url":null},"stale_policy":"block"}
+            }),
+        ))
+        .await?;
+    let principal_b: String = bench.db()?.query_row(
+        "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id=p.actor_id WHERE c.receipt_id=?1",
+        [conf_b.receipt_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let mut grant_b_cmd = envelope(
+        client,
+        0xf012_3111,
+        "SetPolicy",
+        client.hello().authority_generation.as_uuid(),
+        json!({"scope_kind":"global","scope_id":"global","isolation_mode":"standard",
+               "policy_version":"remote-probe-b","reason":"profil B"}),
+    );
+    grant_b_cmd.expected_revision = Revision::new(1);
+    grant_b_cmd.payload.insert(
+        "provider_probe_mandate".into(),
+        json!({"kind":"issue","principal_id":principal_b,"profile_id":profile_b,"profile_version":1,
+               "phase":"generation_probe","locality":"approved_remote","capability_set":["text"],
+               "limits":limits(),"expires_at_ms":now_ms()? + 60_000}),
+    );
+    let grant_b = client.send_command(&grant_b_cmd).await?;
+    Ok(client
+        .send_command(&envelope(
+            client,
+            probe_b.as_u128(),
+            "TestProviderProfile",
+            probe_b,
+            json!({"profile_id":profile_b,"profile_version":1,"phase":"generation_probe",
+                   "capability_set":["text"],"limits":limits(),
+                   "locality":"approved_remote","mandate_ref":grant_b.receipt_id}),
+        ))
+        .await?)
+}
+
+async fn wait_probe_observed_success(bench: &Bench, probe_id: Uuid) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state: Option<String> = bench
+            .db()?
+            .query_row(
+                "SELECT a.state FROM provider_probe_contexts c JOIN actions a ON a.action_id=c.action_id WHERE c.probe_id=?1",
+                [probe_id.to_string()],
+                |r| r.get(0),
+            )
+            .ok();
+        if state.as_deref() == Some("observed_success") {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("sonde {probe_id} bloquée : state={state:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn ok_sse_http_response() -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RESPONSE}",
+        RESPONSE.len()
+    )
+}
+
+#[tokio::test]
+async fn t_a01_202_remote_probe_429_retry_exhaustion_reconcile_a() -> TestResult {
+    let profile_b = Uuid::from_u128(0xf012_3101);
+    let ok_resp = ok_sse_http_response();
+    let r429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+
+    // Cas A : 429 (Retry-After: 0) suivi de 200 -> 2 requêtes + observed_success.
+    let (mut bench, hold) =
+        open_sequence_bench(vec![r429.clone(), ok_resp.clone()], profile_b, SECRET_REF_B).await?;
+    let mut client = bench.start().await?;
+    let configured = configure(&bench, &mut client).await?;
+    let grant = issue(&bench, &mut client, &configured).await?;
+    let accepted = client.send_command(&probe_request(&client, &grant)).await?;
+    assert_eq!(accepted.state, ReceiptState::Accepted);
+    tokio::time::timeout(Duration::from_secs(5), bench.arrived.notified()).await?;
+    hold.notify_one();
+    let obs = settle_action_state(&bench, "observed_success").await?;
+    assert_eq!(bench.requests()?, 2);
+    assert_eq!(obs.spent, EXPECTED_COST_MICROS);
+    assert_eq!(obs.reserved, 0);
+    assert_eq!(obs.capacity, vec!["released".to_owned()]);
+    assert_eq!(obs.leases, vec!["released".to_owned()]);
+    bench.stop().await?;
+    bench.server.abort();
+
+    // Cas B : 3 x 429 sur profil A -> ObservedFailure (`provider_rate_limited`), libération totale,
+    // puis profil B en attente sur le même hôte (max_inflight=1) aboutit à `observed_success`.
+    let (mut bench, hold) = open_sequence_bench(
+        vec![r429.clone(), r429.clone(), r429, ok_resp],
+        profile_b,
+        SECRET_REF_B,
+    )
+    .await?;
+    let mut client = bench.start().await?;
+    let conf_a = configure(&bench, &mut client).await?;
+    let grant_a = issue(&bench, &mut client, &conf_a).await?;
+    let probe_b = Uuid::from_u128(0xf012_3102);
+
+    let acc_a = client
+        .send_command(&probe_request(&client, &grant_a))
+        .await?;
+    assert_eq!(acc_a.state, ReceiptState::Accepted);
+    tokio::time::timeout(Duration::from_secs(5), bench.arrived.notified()).await?;
+
+    let acc_b =
+        launch_secondary_profile(&bench, &mut client, profile_b, probe_b, SECRET_REF_B).await?;
+    assert_eq!(acc_b.state, ReceiptState::Accepted);
+
+    hold.notify_one();
+    let obs_a = settle_action_state(&bench, "observed_failure").await?;
+    assert_eq!(obs_a.probe.as_deref(), Some("ended"));
+    assert_eq!(obs_a.capacity, vec!["released".to_owned()]);
+    assert_eq!(obs_a.leases, vec!["released".to_owned()]);
+    assert_eq!(
+        obs_a.budgets,
+        vec![("released".to_owned(), WORST_CASE_RESERVED_MICROS, None)]
+    );
+
+    wait_probe_observed_success(&bench, probe_b).await?;
+    assert_eq!(bench.requests()?, 4);
+    bench.stop().await?;
+    bench.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_a01_202_remote_probe_503_reconcile_releases_and_unblocks_b() -> TestResult {
+    let profile_b = Uuid::from_u128(0xf012_3101);
+    let ok_resp = ok_sse_http_response();
+    let r503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        .to_owned();
+
+    // Cas C : 503 sur A -> `outcome_unknown` (ressources tenues) ; B reste en attente ;
+    // `ReconcileAction(confirmed_failure_no_effect)` libère place, bail et budget et débloque B.
+    let (mut bench, hold) =
+        open_sequence_bench(vec![r503, ok_resp], profile_b, SECRET_REF_B).await?;
+    let mut client = bench.start().await?;
+    let conf_a = configure(&bench, &mut client).await?;
+    let grant_a = issue(&bench, &mut client, &conf_a).await?;
+    let probe_b = Uuid::from_u128(0xf012_3103);
+
+    let _ = client
+        .send_command(&probe_request(&client, &grant_a))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), bench.arrived.notified()).await?;
+    hold.notify_one();
+    let obs_503 = settle_action_state(&bench, "outcome_unknown").await?;
+    assert_eq!(obs_503.reserved, WORST_CASE_RESERVED_MICROS);
+
+    let acc_b =
+        launch_secondary_profile(&bench, &mut client, profile_b, probe_b, SECRET_REF_B).await?;
+    assert_eq!(acc_b.state, ReceiptState::Accepted);
+
+    let (action_a_id, rev_a): (String, i64) = bench.db()?.query_row(
+        "SELECT a.action_id, a.revision FROM provider_probe_contexts c JOIN actions a ON a.action_id=c.action_id WHERE c.probe_id=?1",
+        [PROBE.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let action_a_uuid: Uuid = action_a_id.parse()?;
+    let mut reconcile = envelope(
+        &client,
+        0xf012_3199,
+        "ReconcileAction",
+        action_a_uuid,
+        json!({
+            "action_id": action_a_uuid,
+            "outcome": "confirmed_failure_no_effect",
+            "reason": "opérateur confirme 503 sans effet"
+        }),
+    );
+    reconcile.expected_revision = Revision::new(u64::try_from(rev_a)?);
+    let rec_receipt = client.send_command(&reconcile).await?;
+    assert_eq!(rec_receipt.state, ReceiptState::Completed);
+
+    let obs_after = settle_action_state(&bench, "observed_failure").await?;
+    assert_eq!(obs_after.probe.as_deref(), Some("ended"));
+    assert_eq!(obs_after.capacity, vec!["released".to_owned()]);
+    assert_eq!(obs_after.leases, vec!["released".to_owned()]);
+    assert_eq!(obs_after.reserved, 0);
+    assert_eq!(
+        obs_after.budgets,
+        vec![("released".to_owned(), WORST_CASE_RESERVED_MICROS, None)]
+    );
+    wait_probe_observed_success(&bench, probe_b).await?;
+    assert_eq!(bench.requests()?, 2);
+    bench.stop().await?;
+    bench.server.abort();
+    Ok(())
+}
+
+async fn open_no_budget_bench() -> TestResult<Bench> {
+    let ok_resp = ok_sse_http_response();
+    let (ca_der, tls) = tls_fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(serve_sequence_tls(
+        listener,
+        SequenceServerSpec {
+            tls,
+            arrived: Arc::clone(&arrived),
+            seen: Arc::clone(&seen),
+            hold_first: None,
+            responses: vec![ok_resp],
+        },
+    ));
+    let rendezvous = local_test_dir("a01-204-rdv")?;
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))?;
+    let data = local_test_dir("a01-204-data")?;
+    let secret = SecretRef::new(SECRET_REF)?;
+    let keyring = Arc::new(unleash_platform::keyring::LocalSecureKeyring::new());
+    keyring
+        .store(&secret, SecretString::from(TOKEN.to_owned()))
+        .map_err(|error| format!("coffre de fixture indisponible : {error:?}"))?;
+    let root = data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        seed_profiles_with_budget(
+            &root,
+            &[(PROFILE, "remote-probe-credential", secret, 0xf012_3004)],
+            false,
+        )
+    })
+    .await??;
+
+    Ok(Bench {
+        rendezvous,
+        data,
+        port,
+        ca_der,
+        keyring,
+        arrived,
+        release,
+        seen,
+        server,
+        handle: None,
+    })
+}
+
+async fn expect_budget_exceeded_probe(
+    client: &mut UnleashClient,
+    probe_id: Uuid,
+    mandate_ref: unleash_domain::ReceiptId,
+) -> TestResult {
+    let Err(err) = client
+        .send_command(&envelope(
+            client,
+            probe_id.as_u128(),
+            "TestProviderProfile",
+            probe_id,
+            json!({"profile_id":PROFILE,"profile_version":1,"phase":"generation_probe",
+                   "capability_set":["text"],"limits":limits(),
+                   "locality":"approved_remote","mandate_ref":mandate_ref}),
+        ))
+        .await
+    else {
+        return Err("sonde sans compte/budget épuisé doit échouer explicitement".into());
+    };
+    match err {
+        ClientError::Remote(ref ipc) => {
+            assert_eq!(ipc.code, ErrorCode::BudgetExceeded);
+            assert_eq!(ipc.reason_code, Some(ReasonCode::BudgetExhausted));
+            Ok(())
+        }
+        other => Err(format!("BudgetExceeded attendu, reçu {other:?}").into()),
+    }
+}
+
+async fn upsert_global_usd_budget_via_ipc(
+    client: &mut UnleashClient,
+    cmd_seed: u128,
+    expected_revision: u64,
+    limit_micros: u64,
+) -> TestResult {
+    let mut cmd = envelope(
+        client,
+        cmd_seed,
+        "SetSettings",
+        client.hello().authority_generation.as_uuid(),
+        json!({
+            "scope_kind": "user",
+            "scope_id": "default",
+            "patch": {
+                "budget_account": {
+                    "scope_type": "global",
+                    "scope_id": "global",
+                    "currency": "USD",
+                    "limit_micros": limit_micros
+                }
+            }
+        }),
+    );
+    cmd.expected_revision = Revision::new(expected_revision);
+    let receipt = client.send_command(&cmd).await?;
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    Ok(())
+}
+
+// A01-204 : sans compte budgétaire ou lorsque le budget global est épuisé, `TestProviderProfile`
+// refuse explicitement avec `BudgetExceeded`/`BUDGET_EXHAUSTED` (jamais un état `queued` muet) ;
+// `SetSettings` crée et ajuste le compte USD global sans amorçage par l'API store.
+#[tokio::test]
+async fn t_a01_204_set_settings_budget_account_and_missing_or_exhausted_budget_refusal()
+-> TestResult {
+    let mut bench = open_no_budget_bench().await?;
+    let mut client = bench.start().await?;
+    let configured = configure(&bench, &mut client).await?;
+    let grant = issue(&bench, &mut client, &configured).await?;
+
+    // 1. Aucun compte budgétaire en base -> refus explicite `BudgetExceeded`/`BUDGET_EXHAUSTED`.
+    expect_budget_exceeded_probe(&mut client, Uuid::from_u128(0xf012_4001), grant.receipt_id)
+        .await?;
+    assert_eq!(bench.requests()?, 0);
+
+    // 2. Création du compte global USD (limit=1 micro-USD) via IPC `SetSettings`.
+    upsert_global_usd_budget_via_ipc(&mut client, 0xf012_4010, 0, 1).await?;
+
+    // 3. Sonde #1 aboutit sans appel direct à `upsert_budget_account` et dépense 1 micro-USD.
+    let probe_ok_1 = Uuid::from_u128(0xf012_4002);
+    let acc_1 = client
+        .send_command(&envelope(
+            &client,
+            probe_ok_1.as_u128(),
+            "TestProviderProfile",
+            probe_ok_1,
+            json!({"profile_id":PROFILE,"profile_version":1,"phase":"generation_probe",
+                   "capability_set":["text"],"limits":limits(),
+                   "locality":"approved_remote","mandate_ref":grant.receipt_id}),
+        ))
+        .await?;
+    assert_eq!(acc_1.state, ReceiptState::Accepted);
+    wait_probe_observed_success(&bench, probe_ok_1).await?;
+
+    // 4. Budget global épuisé (spent=1, limit=1) -> refus explicite `BudgetExceeded`/`BUDGET_EXHAUSTED`.
+    expect_budget_exceeded_probe(&mut client, Uuid::from_u128(0xf012_4003), grant.receipt_id)
+        .await?;
+    assert_eq!(bench.requests()?, 1);
+
+    // 5. Révision de la limite globale via `SetSettings` (expected_revision=1, limit=10) -> sonde #2 réussit.
+    upsert_global_usd_budget_via_ipc(&mut client, 0xf012_4011, 1, 10).await?;
+
+    let probe_ok_2 = Uuid::from_u128(0xf012_4004);
+    let acc_2 = client
+        .send_command(&envelope(
+            &client,
+            probe_ok_2.as_u128(),
+            "TestProviderProfile",
+            probe_ok_2,
+            json!({"profile_id":PROFILE,"profile_version":1,"phase":"generation_probe",
+                   "capability_set":["text"],"limits":limits(),
+                   "locality":"approved_remote","mandate_ref":grant.receipt_id}),
+        ))
+        .await?;
+    assert_eq!(acc_2.state, ReceiptState::Accepted);
+    wait_probe_observed_success(&bench, probe_ok_2).await?;
+    assert_eq!(bench.requests()?, 2);
+
+    bench.stop().await?;
+    bench.server.abort();
     Ok(())
 }

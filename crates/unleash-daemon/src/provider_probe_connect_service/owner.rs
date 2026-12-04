@@ -1,7 +1,9 @@
 //! Phase-specific capabilities retained by the shared transport orchestrator.
 
 use unleash_domain::{Fence, LineageFence, ProviderProbeId, ReceiptId, Sha256Digest};
-use unleash_protocol::{CommandEnvelope, provider_profile::ProviderEndpointDestination};
+use unleash_protocol::{
+    CommandEnvelope, EventCursor, provider_profile::ProviderEndpointDestination,
+};
 use unleash_store::{
     AdoptedProviderConnectObservation, AdoptedProviderInventoryObservation, BrokerPhaseCommit,
     BrokerPhaseRequest, CallerAuthority, ClaimProviderProbeConnectRequest,
@@ -167,6 +169,27 @@ impl TransportOwner {
             Self::Inventory(owner) => {
                 store.dispose_provider_probe_inventory_without_dispatch(owner, continuation)
             }
+        }
+    }
+
+    pub(super) fn dispose_aborted_without_dispatch(
+        &self,
+        store: &UnleashStore,
+        continuation: Option<&ExecutionContinuation>,
+        reason_hint: &str,
+    ) -> Result<Option<EventCursor>, StoreError> {
+        match self {
+            Self::Connect(owner) => store.dispose_aborted_provider_probe_connect_without_dispatch(
+                owner,
+                continuation,
+                reason_hint,
+            ),
+            Self::Inventory(owner) => store
+                .dispose_aborted_provider_probe_inventory_without_dispatch(
+                    owner,
+                    continuation,
+                    reason_hint,
+                ),
         }
     }
 

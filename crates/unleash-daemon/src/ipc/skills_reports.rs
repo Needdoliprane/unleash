@@ -12879,10 +12879,32 @@ async fn verify_post_cas_observation(
     }
 }
 
+fn target_moved_cas_outcome(
+    pre: &CasPrecheckOk,
+    observed_old_oid: Option<GitObjectId>,
+    after_oid: Option<GitObjectId>,
+    message: &str,
+    detail: &str,
+) -> GitCasPublishOutcome {
+    GitCasPublishOutcome::FailedOrUnknown {
+        error: IpcError::from_reason(ReasonCode::TargetMoved, message),
+        reconciliation_status: "target_diverged",
+        observed_old_oid,
+        post: GitCasPostObservation {
+            observed_new_oid: after_oid,
+            inventory_coverage: Some(pre.inventory.coverage.status),
+            target_checked_out: Some(false),
+            git_profile_digest: Some(pre.inventory.git_profile_digest),
+            detail: Some(detail.to_owned()),
+        },
+    }
+}
+
 async fn classify_cas_non_zero_exit(
     repo: &Path,
     target_ref: &str,
     old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
     pre: &CasPrecheckOk,
     outcome: &std::process::Output,
 ) -> GitCasPublishOutcome {
@@ -12897,42 +12919,63 @@ async fn classify_cas_non_zero_exit(
             && before_oid != expected_old
             && after_oid.as_ref().is_some_and(|after| after == before_oid)
         {
+            return target_moved_cas_outcome(
+                pre,
+                pre_old,
+                after_oid,
+                "L'OID courant de la branche diffère de l'ancien OID attendu",
+                "cible déplacée avant CAS",
+            );
+        }
+        if after_oid.as_ref().is_some_and(|after| after == new_oid) {
             return GitCasPublishOutcome::FailedOrUnknown {
                 error: IpcError::from_reason(
-                    ReasonCode::TargetMoved,
-                    "L'OID courant de la branche diffère de l'ancien OID attendu",
+                    ReasonCode::GitOutcomeUnknown,
+                    "L'état cible attendu est déjà présent sur la référence ; réconciliation requise",
                 ),
-                reconciliation_status: "target_diverged",
+                reconciliation_status: "desired_state_present",
                 observed_old_oid: pre_old,
                 post: GitCasPostObservation {
                     observed_new_oid: after_oid,
                     inventory_coverage: Some(pre.inventory.coverage.status),
                     target_checked_out: Some(false),
                     git_profile_digest: Some(pre.inventory.git_profile_digest),
-                    detail: Some(String::from("cible déplacée avant CAS")),
+                    detail: Some(String::from(
+                        "état cible déjà présent sur la référence lors du CAS",
+                    )),
                 },
             };
+        }
+        if let Some(expected_old) = old_oid {
+            let moved_to_other_oid = after_oid
+                .as_ref()
+                .is_some_and(|after| after != expected_old);
+            let ref_deleted = after_oid.is_none()
+                && run_git_cas_command(repo, &["show-ref", "--verify", "--quiet", target_ref])
+                    .await
+                    .is_ok_and(|chk| chk.status.code() == Some(1));
+            if moved_to_other_oid || ref_deleted {
+                return target_moved_cas_outcome(
+                    pre,
+                    pre_old,
+                    after_oid,
+                    "L'OID courant de la branche diffère de l'ancien OID attendu",
+                    "cible déplacée avant CAS",
+                );
+            }
         }
         if old_oid.is_none()
             && run_git_cas_command(repo, &["show-ref", "--verify", "--quiet", target_ref])
                 .await
                 .is_ok_and(|chk| chk.status.success())
         {
-            return GitCasPublishOutcome::FailedOrUnknown {
-                error: IpcError::from_reason(
-                    ReasonCode::TargetMoved,
-                    "La référence cible existe déjà",
-                ),
-                reconciliation_status: "target_diverged",
-                observed_old_oid: pre_old,
-                post: GitCasPostObservation {
-                    observed_new_oid: after_oid,
-                    inventory_coverage: Some(pre.inventory.coverage.status),
-                    target_checked_out: Some(false),
-                    git_profile_digest: Some(pre.inventory.git_profile_digest),
-                    detail: Some(String::from("référence cible déjà créée avant CAS")),
-                },
-            };
+            return target_moved_cas_outcome(
+                pre,
+                pre_old,
+                after_oid,
+                "La référence cible existe déjà",
+                "référence cible déjà créée avant CAS",
+            );
         }
     }
     GitCasPublishOutcome::FailedOrUnknown {
@@ -12965,10 +13008,38 @@ where
             Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
         >,
 {
+    execute_ref_cas_with_hooks(
+        repo,
+        target_ref,
+        old_oid,
+        new_oid,
+        |_, _, _| async {},
+        reobserve,
+    )
+    .await
+}
+
+async fn execute_ref_cas_with_hooks<B, BFut, F, Fut>(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
+    before_cas: B,
+    reobserve: F,
+) -> GitCasPublishOutcome
+where
+    B: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> BFut,
+    BFut: std::future::Future<Output = ()>,
+    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
+        >,
+{
     let pre = match prepare_cas_publication_prechecks(repo, target_ref, old_oid, new_oid).await {
         Ok(pre) => pre,
         Err(err_outcome) => return err_outcome,
     };
+    before_cas(repo.to_path_buf(), target_ref.to_owned(), pre.format).await;
     let expected_cas_old = match old_oid {
         Some(old) => old.hex.as_str(),
         None => match pre.format {
@@ -13014,7 +13085,7 @@ where
         .await;
     }
 
-    classify_cas_non_zero_exit(repo, target_ref, old_oid, &pre, &outcome).await
+    classify_cas_non_zero_exit(repo, target_ref, old_oid, new_oid, &pre, &outcome).await
 }
 
 async fn apply_adoption_ref_cas(
@@ -16632,6 +16703,136 @@ mod delta_tests {
         assert_eq!(state3, "outcome_unknown");
         assert_eq!(rec3.as_deref(), Some("observation_unavailable"));
         assert_eq!(lease3, "held");
+
+        drop(fixture);
+        Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+    }
+
+    fn run_pre_update_cas_race_case(
+        ctx: &Git02Run<'_>,
+        candidate_id: unleash_store::IntegrationCandidateId,
+        target_ref: &str,
+        raced_oid: &GitObjectId,
+        seq: u128,
+    ) -> (IpcError, String, String, Option<String>) {
+        let actor_str = "user:git02-test";
+        let actor_id = ActorId::new(actor_str).unwrap();
+        let cmd = make_publish_cmd(
+            ctx.auth,
+            actor_str,
+            ctx.project_id,
+            candidate_id,
+            target_ref,
+            seq,
+        );
+        let payload: PublishIntegrationPayload =
+            serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+        let digest = compute_wire_digest(&cmd).unwrap();
+        let prep = prepare_and_record_integration_intent_tx(
+            ctx.store,
+            &cmd,
+            &actor_id,
+            actor_str,
+            digest,
+            &payload,
+            candidate_id,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let raced_hex = raced_oid.hex.clone();
+        let outcome = ctx.rt.block_on(execute_ref_cas_with_hooks(
+            ctx.repo,
+            target_ref,
+            Some(ctx.old_oid),
+            ctx.new_oid,
+            |repo_p, tref, _| async move {
+                let _ = run_git_cas_command(&repo_p, &["update-ref", &tref, &raced_hex]).await;
+            },
+            reobserve_post_cas_real,
+        ));
+        let err = finalize_integration_publish(
+            ctx.store, &cmd, &actor_id, actor_str, digest, &prep, outcome,
+        )
+        .unwrap_err()
+        .0;
+        let (state, lease_state, rec): (String, String, Option<String>) = ctx
+            .store
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT p.state, l.state, p.reconciliation_status
+                     FROM integration_publications p
+                     JOIN resource_leases l ON l.lease_id = p.lease_id
+                     WHERE p.publication_id = ?1",
+                    [&prep.publication_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap();
+        (err, state, lease_state, rec)
+    }
+
+    #[test]
+    fn t_a01_203_cas_pre_update_race_returns_target_moved_and_r4_desired_state_present() {
+        use crate::git_ref_adoption::tests::GitFixture;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fixture, repo, old_oid, new_oid, concurrent_oid) = rt.block_on(async {
+            let fixture = GitFixture::initialize("main").await.unwrap();
+            let repo = fixture.path().canonicalize().unwrap();
+            let old_oid = fixture.oid("HEAD").await.unwrap();
+            let new_oid = fixture
+                .commit_after(&old_oid, "candidate commit")
+                .await
+                .unwrap();
+            let concurrent_oid = fixture
+                .commit_after(&old_oid, "concurrent pre-cas commit")
+                .await
+                .unwrap();
+            for branch in ["integration_ok", "integration_chk", "integration_unavail"] {
+                fixture
+                    .git(&["branch", branch, &old_oid.hex])
+                    .await
+                    .unwrap();
+            }
+            (fixture, repo, old_oid, new_oid, concurrent_oid)
+        });
+        let (_data_dir, store, auth, project_id, [cand_r1, cand_r4, _]) =
+            setup_git02_bench(&rt, &repo, &old_oid, &new_oid);
+        let ctx = Git02Run {
+            rt: &rt,
+            store: &store,
+            repo: &repo,
+            auth,
+            project_id,
+            old_oid: &old_oid,
+            new_oid: &new_oid,
+        };
+
+        let (err_r1, state_r1, lease_r1, _) = run_pre_update_cas_race_case(
+            &ctx,
+            cand_r1,
+            "refs/heads/integration_ok",
+            &concurrent_oid,
+            10,
+        );
+        assert_eq!(
+            err_r1.reason_code,
+            Some(ReasonCode::TargetMoved),
+            "R1 doit rendre TargetMoved quand une course déplace la cible avant update-ref"
+        );
+        assert_eq!(state_r1, "failed");
+        assert_eq!(lease_r1, "released");
+
+        let (err_r4, state_r4, _, rec_r4) =
+            run_pre_update_cas_race_case(&ctx, cand_r4, "refs/heads/integration_chk", &new_oid, 11);
+        assert_eq!(err_r4.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+        assert_eq!(state_r4, "outcome_unknown");
+        assert_eq!(rec_r4.as_deref(), Some("desired_state_present"));
 
         drop(fixture);
         Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();

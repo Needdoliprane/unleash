@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Handlers IPC pour le cycle de vie complet des automatisations (`F019`, `Q-20`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,10 +22,11 @@ use unleash_harness::engine::automation::evaluator::{
 };
 use unleash_harness::engine::automation::replay::{
     BatchSummary, EffectBarrierRegistry, EffectStatus, ReplayActionPort, ReplayExecutionBudget,
-    TargetObservation, execute_for_each_replay,
+    TargetObservation, execute_mechanical_replay_with_capabilities,
 };
 use unleash_harness::engine::automation::{
-    AutomationError, ExecutionMode, ModelDispatchGate, NullModelPort, validate_workflow_mode,
+    AutomationError, ExecutionMode, ModelDispatchGate, NullModelPort, builtin_replay_capabilities,
+    validate_workflow_mode,
 };
 use unleash_harness::profile::Profile;
 use unleash_harness::templates::{
@@ -2163,6 +2164,7 @@ async fn stage_and_commit_evaluation(
                 checks_json: &checks_json,
                 passed: p.eval_outcome.passed,
                 report_digest: p.eval_outcome.report_digest,
+                executed_steps: &p.eval_outcome.executed_steps,
             },
         ) {
             cleanup_eval_qualification_rows_tx(
@@ -2310,6 +2312,7 @@ struct EvalRowsSpec<'a> {
     checks_json: &'a str,
     passed: bool,
     report_digest: Sha256Digest,
+    executed_steps: &'a [(String, bool)],
 }
 
 fn insert_eval_qualification_rows_tx(
@@ -2329,6 +2332,7 @@ fn insert_eval_qualification_rows_tx(
     let run_terminal = if spec.passed { "succeeded" } else { "failed" }.to_owned();
     let report_result = if spec.passed { "passed" } else { "failed" }.to_owned();
     let report_digest = spec.report_digest.as_prefixed_str();
+    let executed_steps = spec.executed_steps.to_vec();
 
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
         let t = now.as_i64();
@@ -2360,6 +2364,23 @@ fn insert_eval_qualification_rows_tx(
                 t,
             ],
         )?;
+        let mut attempts_by_node: HashMap<String, i64> = HashMap::new();
+        for (idx, (node_id, ok)) in executed_steps.into_iter().enumerate() {
+            let step_attempt = {
+                let entry = attempts_by_node.entry(node_id.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let step_id = format!("evstep-{eval_run_id}-{idx}");
+            let step_state = if ok { "succeeded" } else { "failed" };
+            tx.execute(
+                "INSERT OR IGNORE INTO step_instances
+                 (step_id, run_id, iteration_id, definition_node_id, iteration_vector,
+                  step_attempt, state, revision)
+                 VALUES (?1, ?2, NULL, ?3, '[]', ?4, ?5, 1)",
+                params![step_id, eval_run_id, node_id, step_attempt, step_state],
+            )?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO evaluation_reports
              (evaluation_report_id, subject_kind, subject_id, required_checks, judge_policy,
@@ -2404,6 +2425,10 @@ fn cleanup_eval_qualification_rows_tx(
             .unwrap_or(true);
         if !used {
             let _ = tx.execute(
+                "DELETE FROM step_instances WHERE run_id = ?1",
+                [&run_id],
+            );
+            let _ = tx.execute(
                 "DELETE FROM workflow_runs WHERE run_id = ?1",
                 [&run_id],
             );
@@ -2446,6 +2471,7 @@ struct EvalExecutionResult {
     checks_json: Value,
     report_digest: Sha256Digest,
     compiled_bytes: Vec<u8>,
+    executed_steps: Vec<(String, bool)>,
 }
 
 fn run_deterministic_evaluation(spec: &EvalInputSpec<'_>) -> Result<EvalExecutionResult, IpcError> {
@@ -2553,6 +2579,7 @@ fn evaluate_q20_template(
         checks_json,
         report_digest,
         compiled_bytes: compiled.normalized_bytes,
+        executed_steps: Vec::new(),
     })
 }
 
@@ -2681,7 +2708,9 @@ fn validate_oracles_for_q20(
 }
 
 #[derive(Default)]
-struct V12DryRunPort;
+struct V12DryRunPort {
+    executed_steps: Vec<(String, bool)>,
+}
 
 impl ReplayActionPort for V12DryRunPort {
     fn execute_item(
@@ -2707,6 +2736,10 @@ impl ReplayActionPort for V12DryRunPort {
         _batch: &BatchSummary,
     ) -> Result<(), AutomationError> {
         Ok(())
+    }
+
+    fn on_node_completed(&mut self, node_id: &str, succeeded: bool) {
+        self.executed_steps.push((node_id.to_owned(), succeeded));
     }
 }
 
@@ -2738,7 +2771,9 @@ fn evaluate_v1_2_workflow(
     let mut passed = true;
     let mut denied_attempts = 0_u64;
 
-    if validate_local_references(&def).is_empty() && validate_result_visibility(&def).is_empty() {
+    let refs_ok =
+        validate_local_references(&def).is_empty() && validate_result_visibility(&def).is_empty();
+    if refs_ok {
         checks.push(json!({ "check_id": "references_and_visibility", "status": "pass" }));
     } else {
         passed = false;
@@ -2782,14 +2817,25 @@ fn evaluate_v1_2_workflow(
     }));
     passed &= budget_ok;
 
-    if let Some(sample_dr) = spec.sample_dr {
-        passed &= evaluate_v1_2_sample_data(
+    let (items, data_ok) = extract_v1_2_sample_items(spec.sample_dr, &mut checks);
+    passed &= data_ok;
+
+    let mut executed_steps = Vec::new();
+    if exec_mode == ExecutionMode::DeterministicReplay
+        && (spec.dry_run || spec.sample_dr.is_some())
+        && refs_ok
+        && mode_policy_ok
+        && bounds_ok
+        && data_ok
+    {
+        let dry_ok = execute_v1_2_replay_dry_run(
             &def,
-            exec_mode,
-            sample_dr,
+            &items,
             &mut checks,
             &mut denied_attempts,
+            &mut executed_steps,
         );
+        passed &= dry_ok;
     }
 
     passed &= check_v1_2_oracles(spec, &mut checks);
@@ -2812,48 +2858,82 @@ fn evaluate_v1_2_workflow(
         checks_json,
         report_digest,
         compiled_bytes: canonical,
+        executed_steps,
     })
 }
 
-fn evaluate_v1_2_sample_data(
-    def: &ast::Definition,
-    exec_mode: ExecutionMode,
-    sample_dr: &LoadedEvalDataSample,
+fn extract_v1_2_sample_items(
+    sample_dr: Option<&LoadedEvalDataSample>,
     checks: &mut Vec<Value>,
-    denied_attempts: &mut u64,
-) -> bool {
+) -> (Vec<Value>, bool) {
+    let Some(sample_dr) = sample_dr else {
+        return (Vec::new(), true);
+    };
     let Ok(rev) = import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None) else {
         checks.push(json!({ "check_id": "data_revision_csv", "status": "fail" }));
-        return false;
+        return (Vec::new(), false);
     };
-    if contains_for_each_node(def.body()) && exec_mode == ExecutionMode::DeterministicReplay {
-        let items: Vec<Value> = rev
-            .rows
-            .iter()
-            .map(|r| json!({ "row_id": r.row_id, "cells": r.raw_cells }))
-            .collect();
-        let mut port = V12DryRunPort;
-        let mut null_port = NullModelPort;
-        let mut gate = ModelDispatchGate::forbidden(&mut null_port);
-        let mut barrier = EffectBarrierRegistry::default();
-        let fe_res = execute_for_each_replay(
-            def,
-            &items,
-            &ReplayExecutionBudget::default(),
-            &mut port,
-            &mut gate,
-            &mut barrier,
-        );
-        *denied_attempts = denied_attempts.saturating_add(gate.denied_attempt_count());
-        if fe_res.is_err() {
-            checks.push(json!({ "check_id": "for_each_dry_run", "status": "fail" }));
-            return false;
-        }
-        checks.push(json!({ "check_id": "for_each_dry_run", "status": "pass" }));
-        return true;
-    }
     checks.push(json!({ "check_id": "data_revision_csv", "status": "pass" }));
-    true
+    let items = rev
+        .rows
+        .iter()
+        .map(|r| json!({ "row_id": r.row_id, "cells": r.raw_cells }))
+        .collect();
+    (items, true)
+}
+
+fn execute_v1_2_replay_dry_run(
+    def: &ast::Definition,
+    items: &[Value],
+    checks: &mut Vec<Value>,
+    denied_attempts: &mut u64,
+    executed_steps: &mut Vec<(String, bool)>,
+) -> bool {
+    let mut port = V12DryRunPort::default();
+    let mut null_port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_port);
+    let mut barrier = EffectBarrierRegistry::default();
+    let budget = ReplayExecutionBudget {
+        max_items: 10_000,
+        max_bytes: 10 * 1024 * 1024,
+        max_steps: def.budget().max_step_activations().get(),
+        max_concurrent_workers: def
+            .budget()
+            .max_concurrent_action_executions()
+            .map_or(1, |c| usize::try_from(c.get()).unwrap_or(1).max(1)),
+    };
+    let caps = builtin_replay_capabilities();
+    let res = execute_mechanical_replay_with_capabilities(
+        def,
+        items,
+        &budget,
+        &mut port,
+        &mut gate,
+        &mut barrier,
+        &caps,
+    );
+    *denied_attempts = denied_attempts.saturating_add(gate.denied_attempt_count());
+    *executed_steps = port.executed_steps;
+    let check_id = if contains_for_each_node(def.body()) {
+        "for_each_dry_run"
+    } else {
+        "replay_dry_run"
+    };
+    match res {
+        Ok(_) => {
+            checks.push(json!({ "check_id": check_id, "status": "pass" }));
+            true
+        }
+        Err(err) => {
+            checks.push(json!({
+                "check_id": check_id,
+                "status": "fail",
+                "reason_code": err.reason_code(),
+                "detail": err.to_string(),
+            }));
+            false
+        }
+    }
 }
 
 fn check_v1_2_oracles(spec: &EvalInputSpec<'_>, checks: &mut Vec<Value>) -> bool {

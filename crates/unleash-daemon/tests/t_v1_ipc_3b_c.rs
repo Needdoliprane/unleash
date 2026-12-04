@@ -2597,18 +2597,23 @@ fn sample_v1_2_workflow_draft(model_policy: &str, max_cost_microusd: u64) -> Str
             "max_output_tokens": 0,
             "max_cost_microusd": max_cost_microusd,
             "max_agent_executions": 0,
-            "max_concurrent_action_executions": 0
+            "max_concurrent_action_executions": 1
         },
         "body": {
-            "id": "step_noop",
-            "kind": "fail",
-            "code": "END",
-            "message": "Fin déterministe"
+            "id": "step_observe",
+            "kind": "action",
+            "operation": { "id": "demo.data.observe", "version": 1 },
+            "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+            "scope_key": "implementation",
+            "inputs": {},
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "retry_policy": "never"
         },
         "completion": {
             "success_when": {
                 "op": "eq",
-                "path": "/results/step_noop/status",
+                "path": "/results/step_observe/status",
                 "value": "succeeded"
             }
         }
@@ -3937,4 +3942,385 @@ async fn t_3bc_idempotency_accept_step_waiting_evidence_and_simulate_guards() {
         .shutdown_graceful("e4e5 3bc ok")
         .await
         .expect("arrêt propre");
+}
+
+#[tokio::test]
+async fn t_auto_dryrun_false_green_01_fail_step_and_budget_enforced() {
+    let data = local_test_dir("dryrun-false-green-data").expect("dir data");
+    let rdv = local_test_dir("dryrun-false-green-rdv").expect("dir rdv");
+    let proj_root = local_test_dir("dryrun-false-green-proj").expect("dir proj");
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).expect("chmod");
+    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
+    let auth = client.hello().authority_generation;
+    let pid = ProjectId::from_u128(0xD2A0_0001);
+    let root_str = proj_root.path().display().to_string();
+    create_project(&mut client, auth, pid, 1, "DryRun Proj", Some(&root_str)).await;
+
+    let fail_wf = serde_json::to_string_pretty(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.dryrun.fail.step",
+        "version": 1,
+        "name": "Sequence with Fail step",
+        "description": "Regression AUTO-DRYRUN-FALSE-GREEN-01",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "seq_root",
+            "kind": "sequence",
+            "steps": [
+                {
+                    "id": "step_one",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                },
+                {
+                    "id": "step_fail",
+                    "kind": "fail",
+                    "code": "EXPECTED_FAILURE",
+                    "message": "Fail must stop dry-run"
+                },
+                {
+                    "id": "step_three",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            ]
+        },
+        "completion": {
+            "success_when": {
+                "op": "eq",
+                "path": "/results/seq_root/status",
+                "value": "succeeded"
+            }
+        }
+    }))
+    .unwrap();
+
+    let disc_id = issue_f009_discovery_receipt(&mut client, auth, pid, 5_000, 0xD2A0_F009).await;
+    let d_fail = Uuid::from_u128(0xD2A0_1001);
+    let d_fail_id = d_fail.to_string();
+    client
+        .send_command(&cmd_env(
+            auth,
+            10,
+            10,
+            Some(pid),
+            d_fail,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.dryrun.fail",
+                "discovery_receipt_id": disc_id,
+                "supported_modes": ["replay"],
+                "content": fail_wf
+            }),
+        ))
+        .await
+        .unwrap();
+    client
+        .send_command(&cmd_env(
+            auth,
+            11,
+            11,
+            Some(pid),
+            d_fail,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": d_fail_id, "draft_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+    let eval_fail_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            12,
+            12,
+            Some(pid),
+            d_fail,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": d_fail_id,
+                "draft_revision": 2,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "oracles": ["bounds", "dry_run"],
+                "budget_micros": 0,
+                "dry_run": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let eval_fail_id = eval_fail_rcpt
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .unwrap()
+        .to_owned();
+    let eval_fail_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                13,
+                Some(pid),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": eval_fail_id }),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        eval_fail_proj.state,
+        AutomationEvaluationState::Failed,
+        "sequence containing Fail node MUST evaluate as Failed in dry-run"
+    );
+    let pub_fail = client
+        .send_command(&cmd_env(
+            auth,
+            14,
+            14,
+            Some(pid),
+            d_fail,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({
+                "draft_id": d_fail_id,
+                "draft_revision": 2,
+                "evaluation_id": eval_fail_id
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(pub_fail).reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    // Budget boundary cases: 1 and 3 must FAIL for 4-activation sequence; 4 must PASS.
+    let mut pass_eval_id = None;
+    for (idx, max_acts) in [1_u64, 3_u64, 4_u64].into_iter().enumerate() {
+        let base = 100 + u128::try_from(idx).unwrap() * 10;
+        let wf = serde_json::to_string_pretty(&json!({
+            "schema_version": "unleash.workflow.v1.2",
+            "workflow_id": format!("wf.dryrun.budget.{max_acts}"),
+            "version": 1,
+            "name": "Sequence budget test",
+            "description": "Budget 1/3 vs 4",
+            "model_policy": "forbidden",
+            "bindings": {},
+            "budget": {
+                "max_duration_seconds": 60,
+                "max_step_activations": max_acts,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            },
+            "body": {
+                "id": "seq_root",
+                "kind": "sequence",
+                "steps": [
+                    {
+                        "id": "s1",
+                        "kind": "action",
+                        "operation": { "id": "demo.data.observe", "version": 1 },
+                        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                        "scope_key": "implementation",
+                        "inputs": {},
+                        "timeout_seconds": 30,
+                        "max_attempts": 1,
+                        "retry_policy": "never"
+                    },
+                    {
+                        "id": "s2",
+                        "kind": "action",
+                        "operation": { "id": "demo.data.observe", "version": 1 },
+                        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                        "scope_key": "implementation",
+                        "inputs": {},
+                        "timeout_seconds": 30,
+                        "max_attempts": 1,
+                        "retry_policy": "never"
+                    },
+                    {
+                        "id": "s3",
+                        "kind": "action",
+                        "operation": { "id": "demo.data.observe", "version": 1 },
+                        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                        "scope_key": "implementation",
+                        "inputs": {},
+                        "timeout_seconds": 30,
+                        "max_attempts": 1,
+                        "retry_policy": "never"
+                    }
+                ]
+            },
+            "completion": {
+                "success_when": {
+                    "op": "eq",
+                    "path": "/results/seq_root/status",
+                    "value": "succeeded"
+                }
+            }
+        }))
+        .unwrap();
+        let did = Uuid::from_u128(0xD2A0_2000 + u128::from(max_acts));
+        let did_s = did.to_string();
+        client
+            .send_command(&cmd_env(
+                auth,
+                base,
+                base,
+                Some(pid),
+                did,
+                Revision::INITIAL,
+                "CreateAutomationDraft",
+                json!({
+                    "entry_id": format!("auto.dryrun.b{max_acts}"),
+                    "discovery_receipt_id": disc_id,
+                    "supported_modes": ["replay"],
+                    "content": wf
+                }),
+            ))
+            .await
+            .unwrap();
+        client
+            .send_command(&cmd_env(
+                auth,
+                base + 1,
+                base + 1,
+                Some(pid),
+                did,
+                Revision::new(1),
+                "ValidateAutomationDraft",
+                json!({ "draft_id": did_s, "draft_revision": 1 }),
+            ))
+            .await
+            .unwrap();
+        let rcpt = client
+            .send_command(&cmd_env(
+                auth,
+                base + 2,
+                base + 2,
+                Some(pid),
+                did,
+                Revision::new(2),
+                "EvaluateAutomationDraft",
+                json!({
+                    "draft_id": did_s,
+                    "draft_revision": 2,
+                    "automation_mode": "replay",
+                    "model_policy": "forbidden",
+                    "target": "fixture",
+                    "oracles": ["bounds", "dry_run"],
+                    "budget_micros": 0,
+                    "dry_run": true
+                }),
+            ))
+            .await
+            .unwrap();
+        let eid = rcpt
+            .result_ref
+            .as_deref()
+            .and_then(|s| s.strip_prefix("automation-evaluation:"))
+            .unwrap()
+            .to_owned();
+        let proj: AutomationEvaluationProjection = decode_query(
+            client
+                .query(&qry_env(
+                    base + 3,
+                    Some(pid),
+                    "GetAutomationEvaluation",
+                    json!({ "evaluation_id": eid }),
+                ))
+                .await
+                .unwrap(),
+        );
+        if max_acts < 4 {
+            assert_eq!(
+                proj.state,
+                AutomationEvaluationState::Failed,
+                "budget {max_acts} < 4 must fail dry-run"
+            );
+        } else {
+            assert_eq!(proj.state, AutomationEvaluationState::Passed);
+            pass_eval_id = Some((did, did_s, eid));
+        }
+    }
+    let (pass_uuid, pass_draft_id, pass_eval_ref) = pass_eval_id.unwrap();
+    client
+        .send_command(&cmd_env(
+            auth,
+            200,
+            200,
+            Some(pid),
+            pass_uuid,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({
+                "draft_id": pass_draft_id,
+                "draft_revision": 2,
+                "evaluation_id": pass_eval_ref
+            }),
+        ))
+        .await
+        .expect("publish with budget 4 passes");
+
+    handle
+        .shutdown_graceful("dryrun test done")
+        .await
+        .expect("shutdown");
+
+    let db_path = local_store_config(data.path()).db_path;
+    let fail_eval_run_id = eval_fail_proj.evaluation_run_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT definition_node_id, state FROM step_instances WHERE run_id = ?1 ORDER BY rowid ASC")
+            .unwrap();
+        let steps: Vec<(String, String)> = stmt
+            .query_map([&fail_eval_run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            steps.iter().any(|(id, st)| id == "step_one" && st == "succeeded"),
+            "step_one must be persisted in step_instances as succeeded: {steps:?}"
+        );
+        assert!(
+            steps.iter().any(|(id, st)| id == "step_fail" && st == "failed"),
+            "step_fail must be persisted in step_instances as failed: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|(id, _)| id == "step_three"),
+            "step_three after Fail must NOT execute: {steps:?}"
+        );
+    })
+    .await
+    .unwrap();
 }

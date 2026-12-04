@@ -45,39 +45,14 @@ impl ConnectJournal {
         let Ok(slot) = self.continuation.lock().map(|slot| slot.clone()) else {
             return;
         };
-        let Some(continuation) = slot else {
-            return;
+        let reason_hint = if *state.drain_started_tx.borrow() {
+            "daemon_draining"
+        } else if state.store.config().clock.now_ms() >= self.claim.context().deadline {
+            "deadline_expired"
+        } else {
+            "pre_dispatch_aborted"
         };
-        let store = Arc::clone(&state.store);
-        let claim = Arc::clone(&self.claim);
-        let activity = Arc::clone(&self.activity);
-        let result = tokio::task::spawn_blocking(move || {
-            let _activity = activity;
-            claim.dispose_without_dispatch(&store, &continuation)
-        })
-        .await;
-        match result {
-            Ok(Ok(committed)) => {
-                publish_committed_events_ordered(
-                    state,
-                    committed.event_cursor.stream_id,
-                    committed.event_cursor.sequence.as_u64(),
-                    1,
-                    &[],
-                )
-                .await;
-            }
-            Ok(Err(error)) => tracing::debug!(
-                stage="pre_dispatch_disposition",code=%error.error_code(),
-                reason=?error.reason_code(),refusal=closed_disposition_refusal(&error),
-                "Connect disposition not committed"
-            ),
-            Err(_) => tracing::warn!(
-                stage = "pre_dispatch_disposition_task",
-                "Connect disposition not acknowledged"
-            ),
-        }
-        // Any unproven condition, task error or marker keeps the durable slot.
+        dispose_pre_dispatch_abort(state, &self.claim, &self.activity, slot, reason_hint).await;
     }
 
     async fn await_admission(
@@ -93,84 +68,161 @@ impl ConnectJournal {
             .and_then(|n| u64::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or(BrokerJournalError)?;
+        let deadline_at = tokio::time::Instant::now() + Duration::from_millis(remaining);
         // Subscribe before reading durable inputs; a wakeup is never permission.
         let mut changes = state.subscriptions.observe_internal();
         let mut draining = state.drain_started_tx.subscribe();
         let eligibility_doc = Arc::new(Mutex::new(None));
         let mut consecutive_conflicts = 0_u8;
-        tokio::time::timeout(Duration::from_millis(remaining), async {
-            loop {
-                if *state.drain_started_tx.borrow() {
-                    return Err(BrokerJournalError);
+        loop {
+            if *state.drain_started_tx.borrow() || tokio::time::Instant::now() >= deadline_at {
+                return Err(BrokerJournalError);
+            }
+            let store = Arc::clone(&state.store);
+            let claim = Arc::clone(&self.claim);
+            let slot = Arc::clone(&self.continuation);
+            let activity = Arc::clone(&self.activity);
+            let doc = Arc::clone(&eligibility_doc);
+            // Always await the in-flight blocking attempt so an admitted commit
+            // is never abandoned without populating `slot` before refusal disposal.
+            let step = tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                attempt_admission(&store, &claim, &slot, &doc)
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+            .map_err(|_| BrokerJournalError)?;
+            match step {
+                AdmissionStep::AlreadyAdmitted => {
+                    if *state.drain_started_tx.borrow()
+                        || tokio::time::Instant::now() >= deadline_at
+                    {
+                        return Err(BrokerJournalError);
+                    }
+                    return Ok(());
                 }
-                let store = Arc::clone(&state.store);
-                let claim = Arc::clone(&self.claim);
-                let slot = Arc::clone(&self.continuation);
-                let activity = Arc::clone(&self.activity);
-                let doc = Arc::clone(&eligibility_doc);
-                let step = tokio::task::spawn_blocking(move || {
-                    let _activity = activity;
-                    attempt_admission(&store, &claim, &slot, &doc)
-                })
-                .await
-                .map_err(|_| BrokerJournalError)?
-                .map_err(|_| BrokerJournalError)?;
-                match step {
-                    AdmissionStep::AlreadyAdmitted => return Ok(()),
-                    AdmissionStep::Admitted(cursor) => {
-                        publish_committed_events_ordered(
-                            state,
-                            cursor.stream_id,
-                            cursor.sequence.as_u64(),
-                            1,
-                            &[],
-                        )
-                        .await;
-                        return Ok(());
+                AdmissionStep::Admitted(cursor) => {
+                    publish_committed_events_ordered(
+                        state,
+                        cursor.stream_id,
+                        cursor.sequence.as_u64(),
+                        1,
+                        &[],
+                    )
+                    .await;
+                    if *state.drain_started_tx.borrow()
+                        || tokio::time::Instant::now() >= deadline_at
+                    {
+                        return Err(BrokerJournalError);
                     }
-                    AdmissionStep::RetryImmediately => {
-                        // A concurrent admission-clock advance (e.g. a sibling connect
-                        // probe releasing capacity) may produce no further wakeup if
-                        // its event already committed; re-observe immediately (REQ-MODEL-013).
-                        consecutive_conflicts = consecutive_conflicts.saturating_add(1);
-                        if consecutive_conflicts <= 4 {
-                            tokio::task::yield_now().await;
-                        } else if wait_for_retry_or_drain(&mut draining, Duration::from_millis(5))
-                            .await
-                        {
-                            return Err(BrokerJournalError);
-                        }
+                    return Ok(());
+                }
+                AdmissionStep::RetryImmediately => {
+                    consecutive_conflicts = consecutive_conflicts.saturating_add(1);
+                    if consecutive_conflicts <= 2 {
+                        tokio::task::yield_now().await;
+                    } else if wait_for_retry_or_drain(
+                        &mut draining,
+                        deadline_at,
+                        Duration::from_millis(u64::from(consecutive_conflicts.min(10))),
+                    )
+                    .await
+                    {
+                        return Err(BrokerJournalError);
                     }
-                    AdmissionStep::RetryAfterBackoff => {
-                        consecutive_conflicts = 0;
-                        if wait_for_retry_or_drain(&mut draining, Duration::from_millis(5)).await {
-                            return Err(BrokerJournalError);
-                        }
+                }
+                AdmissionStep::RetryAfterBackoff => {
+                    consecutive_conflicts = 0;
+                    if wait_for_retry_or_drain(&mut draining, deadline_at, Duration::from_millis(5))
+                        .await
+                    {
+                        return Err(BrokerJournalError);
                     }
-                    AdmissionStep::WaitForChange => {
-                        consecutive_conflicts = 0;
-                        // The stop coordinator first waits for broker activity and only
-                        // then publishes stop events. An outbox-only wait would keep
-                        // this original owner alive until its deadline, blocking drain.
-                        tokio::select! {
-                            biased;
-                            _ = draining.changed() => return Err(BrokerJournalError),
-                            notification = changes.changed() => {
-                                if notification.is_err() {
-                                    if *state.drain_started_tx.borrow() {
-                                        return Err(BrokerJournalError);
-                                    }
-                                    changes = state.subscriptions.observe_internal();
+                }
+                AdmissionStep::WaitForChange => {
+                    consecutive_conflicts = 0;
+                    state.wake_scheduler();
+                    // The stop coordinator first waits for broker activity and only
+                    // then publishes stop events. An outbox-only wait would keep
+                    // this original owner alive until its deadline, blocking drain.
+                    tokio::select! {
+                        biased;
+                        _ = draining.changed() => return Err(BrokerJournalError),
+                        () = tokio::time::sleep_until(deadline_at) => return Err(BrokerJournalError),
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        notification = changes.changed() => {
+                            if notification.is_err() {
+                                if *state.drain_started_tx.borrow() {
+                                    return Err(BrokerJournalError);
                                 }
+                                changes = state.subscriptions.observe_internal();
                             }
                         }
                     }
                 }
             }
-        })
-        .await
-        .map_err(|_| BrokerJournalError)?
+        }
     }
+}
+
+pub(super) async fn dispose_pre_dispatch_abort(
+    state: &Arc<DaemonRuntimeState>,
+    claim: &Arc<TransportOwner>,
+    activity: &Arc<BrokerActivityGuard>,
+    slot: Option<ExecutionContinuation>,
+    reason_hint: &'static str,
+) {
+    let store = Arc::clone(&state.store);
+    let claim = Arc::clone(claim);
+    let activity = Arc::clone(activity);
+    let result = tokio::task::spawn_blocking(move || {
+        let _activity = activity;
+        if let Some(continuation) = slot.as_ref() {
+            match claim.dispose_without_dispatch(&store, continuation) {
+                Ok(committed) => return Ok(Some(committed.event_cursor)),
+                Err(error) => {
+                    let refusal = closed_disposition_refusal(&error);
+                    tracing::debug!(
+                        stage = "pre_dispatch_disposition",
+                        code = %error.error_code(),
+                        reason = ?error.reason_code(),
+                        refusal,
+                        "Connect disposition falling back to pre-dispatch abort cleanup"
+                    );
+                    if refusal == "marker_or_observation" {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        claim.dispose_aborted_without_dispatch(&store, slot.as_ref(), reason_hint)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(cursor))) => {
+            publish_committed_events_ordered(
+                state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::debug!(
+            stage = "pre_dispatch_disposition",
+            code = %error.error_code(),
+            reason = ?error.reason_code(),
+            refusal = closed_disposition_refusal(&error),
+            "Connect disposition not committed"
+        ),
+        Err(_) => tracing::warn!(
+            stage = "pre_dispatch_disposition_task",
+            "Connect disposition not acknowledged"
+        ),
+    }
+    // Any unproven condition, task error or marker keeps the durable slot.
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -214,15 +266,17 @@ fn retry_busy_step<T>(
 
 async fn wait_for_retry_or_drain(
     draining: &mut tokio::sync::watch::Receiver<bool>,
+    deadline_at: tokio::time::Instant,
     delay: Duration,
 ) -> bool {
-    if *draining.borrow() {
+    if *draining.borrow() || tokio::time::Instant::now() >= deadline_at {
         return true;
     }
     tokio::select! {
         biased;
         _ = draining.changed() => true,
-        () = tokio::time::sleep(delay) => *draining.borrow(),
+        () = tokio::time::sleep_until(deadline_at) => true,
+        () = tokio::time::sleep(delay) => *draining.borrow() || tokio::time::Instant::now() >= deadline_at,
     }
 }
 
@@ -314,8 +368,8 @@ fn attempt_admission_inner(
                 fence: commit.lease.fence,
                 boot_identity: commit.lease.boot_identity.clone(),
             };
-            claim.validate_continuation(store, continuation.clone())?;
-            *slot.lock().map_err(|_| unavailable())? = Some(continuation);
+            *slot.lock().map_err(|_| unavailable())? = Some(continuation.clone());
+            claim.validate_continuation(store, continuation)?;
             Ok(AdmissionStep::Admitted(commit.event_cursor))
         }
         AdmissionOutcome::Admitted(_) => Err(unavailable()),
@@ -487,7 +541,10 @@ fn project(
         ..
     } = entry
         && intent.verb == verb
-        && receipt.state == ActionState::OutcomeUnknown
+        && matches!(
+            receipt.state,
+            ActionState::OutcomeUnknown | ActionState::ObservedFailure
+        )
         && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
     {
@@ -640,7 +697,7 @@ mod tests {
     use uuid::Uuid;
 
     struct ClaimedConnectFixture {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         store: UnleashStore,
         claim: TransportOwner,
         pool: PoolId,
@@ -913,7 +970,7 @@ mod tests {
             )
             .unwrap();
         ClaimedConnectFixture {
-            _dir: dir,
+            dir,
             store,
             claim,
             pool,
@@ -1218,5 +1275,165 @@ mod tests {
             AdmissionUnit::Probe(fixture.claim.context().probe_id)
         );
         assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
+    }
+
+    fn build_runtime_state(
+        dir: &tempfile::TempDir,
+        store: &Arc<UnleashStore>,
+    ) -> Arc<DaemonRuntimeState> {
+        let daemon = store.daemon_state().unwrap();
+        let config = crate::DaemonConfig::default();
+        let rendezvous_dir = dir.path().to_path_buf();
+        let (drain_started_tx, _) = tokio::sync::watch::channel(false);
+        let (stop_tx, _) = tokio::sync::mpsc::channel(1);
+        Arc::new(DaemonRuntimeState {
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                    rendezvous_dir.clone(),
+                ),
+            rendezvous_dir,
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: config.terminal_host_launcher,
+            broker_activity: crate::broker_activity::BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_transport:
+                crate::provider_probe_generation_service::RemoteProbeEnvironment::default(),
+            store: Arc::clone(store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            daemon_instance_id: daemon.daemon_instance_id,
+            stream_id: daemon.stream_id,
+            mode: Arc::new(std::sync::RwLock::new(daemon.mode)),
+            browser_search_paths: unleash_browser::LocalInventorySearchPaths::default(),
+            access: crate::ipc::SocketAccess::new(config.auth_verifier, 1),
+            post_commit_hook: None,
+            subscriptions: crate::subscriptions::SubscriptionHub::new(
+                config.subscriber_queue_capacity,
+            ),
+            last_published_seq: Arc::new(tokio::sync::Mutex::new(None)),
+            subscriber_write_timeout: config.subscriber_write_timeout,
+            in_flight_mutations: Arc::new(tokio::sync::Semaphore::new(1)),
+            drain_started_tx,
+            stop_tx,
+        })
+    }
+
+    fn snapshot_probe_cleanup_state(
+        store: &UnleashStore,
+        probe_id: ProviderProbeId,
+        action_id: unleash_domain::ActionId,
+    ) -> (i64, i64, String, String) {
+        store
+            .read_snapshot(|conn, _| {
+                let held: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM capacity_reservations WHERE owner_type='provider_probe' AND state IN ('held','reconciling')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let leases: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM resource_leases WHERE owner_type='provider_probe' AND state IN ('held','suspect','reconciling')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let pstate: String = conn.query_row(
+                    "SELECT state FROM provider_probes WHERE probe_id=?1",
+                    [probe_id.to_string()],
+                    |r| r.get(0),
+                )?;
+                let astate: String = conn.query_row(
+                    "SELECT state FROM actions WHERE action_id=?1",
+                    [action_id.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok((held, leases, pstate, astate))
+            })
+            .unwrap()
+    }
+
+    async fn assert_a01_301_dispose_releases_admitted_probe(clear_slot_window: bool) {
+        let tag = if clear_slot_window {
+            "a01-301-clear-slot"
+        } else {
+            "a01-301-with-slot"
+        };
+        let fixture = tokio::task::spawn_blocking(move || setup_claimed_connect_probe(tag))
+            .await
+            .unwrap();
+        let dir = fixture.dir;
+        let store = Arc::new(fixture.store);
+        let state = build_runtime_state(&dir, &store);
+        let activity = Arc::new(state.broker_activity.admit().unwrap());
+        let journal = ConnectJournal::new(&state, Arc::new(fixture.claim), activity);
+        let store_admit = Arc::clone(&store);
+        let claim_admit = Arc::clone(&journal.claim);
+        let cont_admit = Arc::clone(&journal.continuation);
+        let step = tokio::task::spawn_blocking(move || {
+            let eligibility_doc = Mutex::new(None);
+            attempt_admission(&store_admit, &claim_admit, &cont_admit, &eligibility_doc)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(step, AdmissionStep::Admitted(_)));
+        assert!(journal.continuation.lock().unwrap().is_some());
+
+        if clear_slot_window {
+            // Simule la fenêtre `validate_continuation` (fiA / fiC de A01-301) où
+            // l'admission a committé avant que le slot `continuation` soit lu.
+            *journal.continuation.lock().unwrap() = None;
+        }
+
+        let probe_id = journal.claim.context().probe_id;
+        let action_id = journal.claim.context().action_id;
+        let store_before = Arc::clone(&store);
+        let (held_before, _, _, _) = tokio::task::spawn_blocking(move || {
+            snapshot_probe_cleanup_state(&store_before, probe_id, action_id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(held_before, 1);
+
+        journal.dispose_known_refusal(&state).await;
+
+        let store_after = Arc::clone(&store);
+        let (held_after, leases_after, probe_state, action_state) =
+            tokio::task::spawn_blocking(move || {
+                snapshot_probe_cleanup_state(&store_after, probe_id, action_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            held_after, 0,
+            "A01-301 (clear_slot={clear_slot_window}): reservation must be released"
+        );
+        assert_eq!(
+            leases_after, 0,
+            "A01-301 (clear_slot={clear_slot_window}): lease must be released"
+        );
+        assert!(
+            matches!(probe_state.as_str(), "ended" | "failed" | "cancelled"),
+            "A01-301 (clear_slot={clear_slot_window}): expected terminal probe state, got {probe_state}"
+        );
+        assert!(
+            matches!(action_state.as_str(), "denied" | "cancelled"),
+            "A01-301 (clear_slot={clear_slot_window}): expected terminal action state, got {action_state}"
+        );
+
+        drop(journal);
+        drop(state);
+        if let Ok(store) = Arc::try_unwrap(store) {
+            tokio::task::spawn_blocking(move || store.shutdown().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t_g0011_a01_301_dispose_known_refusal_releases_admitted_probe_without_authorization_row()
+     {
+        for clear_slot_window in [false, true] {
+            assert_a01_301_dispose_releases_admitted_probe(clear_slot_window).await;
+        }
     }
 }

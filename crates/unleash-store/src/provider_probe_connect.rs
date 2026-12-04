@@ -649,8 +649,10 @@ fn validate_bound_destination(
             message: "fence de contrôle connect différente du contexte".to_owned(),
         });
     }
+    let is_loopback_or_localhost =
+        destination.host() == "localhost" || destination.is_loopback_literal();
     let resources = serde_json::json!([{"kind":"network_endpoint","value":{"host":destination.host(),
-        "port":destination.port(),"is_private_or_loopback":destination.is_loopback_literal()}}]);
+        "port":destination.port(),"is_private_or_loopback":is_loopback_or_localhost}}]);
     if intent.action_id != context.action_id
         || intent.origin
             != (ActionOrigin::ControlPlane {
@@ -1506,5 +1508,25 @@ impl UnleashStore {
         probe: ProviderProbeId,
     ) -> Result<SnapshotProjection<Option<ProviderProbeConnectRecord>>, StoreError> {
         self.project_snapshot(|conn| read_context(conn, probe))
+    }
+
+    /// Libère proprement une sonde connect fraîchement revendiquée dont l'orchestration
+    /// s'est interrompue avant tout dispatch réseau (y compris avant la phase `authorization`
+    /// ou pendant l'attente en file), sans toucher aux actions déjà dispatchées.
+    ///
+    /// # Errors
+    /// Refuse une sonde sans claim fraîche originale ou déjà dispatchée/observée.
+    pub fn dispose_aborted_provider_probe_connect_without_dispatch(
+        &self,
+        claim: &ProviderProbeConnectClaim,
+        continuation: Option<&crate::ExecutionContinuation>,
+        reason_hint: &str,
+    ) -> Result<Option<unleash_protocol::EventCursor>, StoreError> {
+        self.dispose_aborted_provider_probe_transport_without_dispatch(
+            claim.permission(),
+            continuation,
+            TransportPhase::Connect,
+            reason_hint,
+        )
     }
 }

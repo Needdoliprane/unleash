@@ -6194,3 +6194,418 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
     drop(cli);
     handle.shutdown_graceful("delta7 done").await.unwrap();
 }
+
+// ============================================================================
+// TEST A01-203 : Réconciliation PublishIntegration (outcome_unknown -> reconciled)
+// ============================================================================
+
+#[tokio::test]
+async fn t_a01_203_reconcile_outcome_unknown_integration_releases_lease_and_unblocks_next_publish()
+{
+    let proj_a = ProjectId::from_u128(0xA203_0001);
+    let bench = TestBench::new("w3bd-a01-203", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    cli.send_command(&cmd_env(
+        &cli,
+        0x203_0001,
+        Some(proj_a),
+        proj_a.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({"name": "A01-203 Proj", "weight": 1}),
+    ))
+    .await
+    .unwrap();
+    let auth_gen = cli.hello().authority_generation;
+    drop(cli);
+    handle.shutdown_graceful("setup a01-203").await.unwrap();
+
+    let repo_dir = local_test_dir("a01-203-git").unwrap();
+    let (old_oid_hex, new_oid_hex, next_oid_hex) = setup_git_repo(repo_dir.path()).await;
+    git_exec(repo_dir.path(), &["branch", "integration_r2", &old_oid_hex]).await;
+    git_exec(repo_dir.path(), &["branch", "integration_r3", &old_oid_hex]).await;
+
+    let cand_r1_unk = Uuid::from_u128(0xA203_1001);
+    let cand_r1_next = Uuid::from_u128(0xA203_1002);
+    let cand_r2_unk = Uuid::from_u128(0xA203_1003);
+    let cand_r2_next = Uuid::from_u128(0xA203_1004);
+    let cand_r3_unk = Uuid::from_u128(0xA203_1005);
+    let cand_r3_next = Uuid::from_u128(0xA203_1006);
+
+    {
+        let cfg = bench.store_config();
+        let repo_root_str = repo_dir.path().to_string_lossy().into_owned();
+        let old_obj = json!({"format": "sha1", "hex": old_oid_hex});
+        let new_obj = json!({"format": "sha1", "hex": new_oid_hex});
+        let next_obj = json!({"format": "sha1", "hex": next_oid_hex});
+        let prof_digest = Sha256Digest::from_bytes(b"git-profile-203").as_prefixed_str();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let owner = format!("uid:{}", effective_uid());
+            let _ = store.register_principal(&owner, "user", &owner);
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+                    for (cid, ref_name, old_j, new_j) in [
+                        (
+                            cand_r1_unk,
+                            "refs/heads/integration_unk",
+                            &old_obj,
+                            &new_obj,
+                        ),
+                        (
+                            cand_r1_next,
+                            "refs/heads/integration_unk",
+                            &old_obj,
+                            &next_obj,
+                        ),
+                        (cand_r2_unk, "refs/heads/integration_r2", &old_obj, &new_obj),
+                        (
+                            cand_r2_next,
+                            "refs/heads/integration_r2",
+                            &old_obj,
+                            &next_obj,
+                        ),
+                        (cand_r3_unk, "refs/heads/integration_r3", &old_obj, &new_obj),
+                        (
+                            cand_r3_next,
+                            "refs/heads/integration_r3",
+                            &new_obj,
+                            &next_obj,
+                        ),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO integration_candidates(
+                                candidate_id, project_id, project_revision, revision, repo_id,
+                                repository_root_path, target_ref, git_profile_digest, old_oid_json,
+                                source_oid_json, new_oid_json
+                             ) VALUES(?1, ?2, 1, 0, 'repo-main', ?3, ?4, ?5, ?6, ?7, ?8)",
+                            rusqlite::params![
+                                cid.to_string(),
+                                proj_a.to_string(),
+                                repo_root_str,
+                                ref_name,
+                                prof_digest,
+                                old_j.to_string(),
+                                old_j.to_string(),
+                                new_j.to_string(),
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    // Cas 1 : Lockfile Git -> `outcome_unknown`, redémarrage -> `suspect`, puis `ReconcileAction(confirmed_failure_no_effect)`
+    // passe la publication à `reconciled`, libère le bail et débloque `cand_r1_next`.
+    let lock_r1 = repo_dir.path().join(".git/refs/heads/integration_unk.lock");
+    std::fs::write(&lock_r1, b"race-lock\n").unwrap();
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let err_r1 = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x203_0010,
+            Some(proj_a),
+            cand_r1_unk,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_unk", "candidate_id": cand_r1_unk.to_string()}),
+        ))
+        .await,
+        ErrorCode::OutcomeUnknown,
+    );
+    assert_eq!(err_r1.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    let _ = std::fs::remove_file(&lock_r1);
+
+    drop(cli);
+    handle.shutdown_graceful("restart r1").await.unwrap();
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+
+    // Sans réconciliation, la branche reste bloquée (`ResourceBusy`).
+    let _blocked = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x203_0011,
+            Some(proj_a),
+            cand_r1_next,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_unk", "candidate_id": cand_r1_next.to_string()}),
+        ))
+        .await,
+        ErrorCode::ResourceBusy,
+    );
+
+    let (action_r1_s, rev_r1): (String, i64) = {
+        let cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let pair = store
+                .read_snapshot(|conn, _| {
+                    conn.query_row(
+                        "SELECT ip.action_id, a.revision
+                         FROM integration_publications ip
+                         JOIN actions a ON a.action_id = ip.action_id
+                         WHERE ip.candidate_id = ?1",
+                        [cand_r1_unk.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(unleash_store::StoreError::from_rusqlite)
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+            pair
+        })
+        .await
+        .unwrap()
+    };
+    let action_r1: ActionId = action_r1_s.parse().unwrap();
+    let rec_r1 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0012,
+            Some(proj_a),
+            action_r1.as_uuid(),
+            Revision::new(u64::try_from(rev_r1).unwrap()),
+            "ReconcileAction",
+            json!({
+                "action_id": action_r1,
+                "outcome": "confirmed_failure_no_effect",
+                "reason": "verrou retiré, cible inchangée"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rec_r1.state, ReceiptState::Completed);
+
+    let gi_r1: GetIntegrationResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x203_0013,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": cand_r1_unk.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(
+        gi_r1.state, "reconciled",
+        "A01-203: ReconcileAction doit faire passer integration_publications à 'reconciled'"
+    );
+
+    let pub_r1_next = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0014,
+            Some(proj_a),
+            cand_r1_next,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_unk", "candidate_id": cand_r1_next.to_string()}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pub_r1_next.state, ReceiptState::Completed);
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_unk").await,
+        next_oid_hex
+    );
+
+    // Cas 2 : ResolveActionOutcome(abandon_effect) sur `outcome_unknown` libère aussi la branche.
+    let lock_r2 = repo_dir.path().join(".git/refs/heads/integration_r2.lock");
+    std::fs::write(&lock_r2, b"race-lock-2\n").unwrap();
+    let _ = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x203_0020,
+            Some(proj_a),
+            cand_r2_unk,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_r2", "candidate_id": cand_r2_unk.to_string()}),
+        ))
+        .await,
+        ErrorCode::OutcomeUnknown,
+    );
+    let _ = std::fs::remove_file(&lock_r2);
+
+    let (action_r2_s, rev_r2): (String, i64) = {
+        let cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let pair = store
+                .read_snapshot(|conn, _| {
+                    conn.query_row(
+                        "SELECT ip.action_id, a.revision
+                         FROM integration_publications ip
+                         JOIN actions a ON a.action_id = ip.action_id
+                         WHERE ip.candidate_id = ?1",
+                        [cand_r2_unk.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(unleash_store::StoreError::from_rusqlite)
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+            pair
+        })
+        .await
+        .unwrap()
+    };
+    let action_r2: ActionId = action_r2_s.parse().unwrap();
+    let res_r2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0021,
+            Some(proj_a),
+            action_r2.as_uuid(),
+            Revision::new(u64::try_from(rev_r2).unwrap()),
+            "ResolveActionOutcome",
+            json!({
+                "action_id": action_r2,
+                "disposition": "abandon_effect",
+                "reason": "abandon manuel après verrou"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res_r2.state, ReceiptState::Completed);
+
+    let pub_r2_next = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0022,
+            Some(proj_a),
+            cand_r2_next,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_r2", "candidate_id": cand_r2_next.to_string()}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pub_r2_next.state, ReceiptState::Completed);
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_r2").await,
+        next_oid_hex
+    );
+
+    // Cas 3 : Course/verrou sur `refs/heads/integration_r3` donnant `OutcomeUnknown`, puis
+    // réconciliation `ReconcileAction(confirmed_success)` avec preuve durable -> `reconciled`,
+    // libération du bail et déblocage de `cand_r3_next` (`new_oid -> next_oid`).
+    let lock_r3 = repo_dir.path().join(".git/refs/heads/integration_r3.lock");
+    std::fs::write(&lock_r3, b"race-lock-3\n").unwrap();
+    let err_r3 = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x203_0030,
+            Some(proj_a),
+            cand_r3_unk,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_r3", "candidate_id": cand_r3_unk.to_string()}),
+        ))
+        .await,
+        ErrorCode::OutcomeUnknown,
+    );
+    assert_eq!(err_r3.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    let _ = std::fs::remove_file(&lock_r3);
+    git_exec(
+        repo_dir.path(),
+        &["update-ref", "refs/heads/integration_r3", &new_oid_hex],
+    )
+    .await;
+    let _ = auth_gen;
+
+    let (action_r3_s, rev_r3, ev_r3_s): (String, i64, String) = {
+        let cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let triple = store
+                .read_snapshot(|conn, _| {
+                    conn.query_row(
+                        "SELECT ip.action_id, a.revision, ip.evidence_id
+                         FROM integration_publications ip
+                         JOIN actions a ON a.action_id = ip.action_id
+                         WHERE ip.candidate_id = ?1",
+                        [cand_r3_unk.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(unleash_store::StoreError::from_rusqlite)
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+            triple
+        })
+        .await
+        .unwrap()
+    };
+    let action_r3: ActionId = action_r3_s.parse().unwrap();
+    let rec_r3 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0031,
+            Some(proj_a),
+            action_r3.as_uuid(),
+            Revision::new(u64::try_from(rev_r3).unwrap()),
+            "ReconcileAction",
+            json!({
+                "action_id": action_r3,
+                "outcome": "confirmed_success",
+                "observation_evidence_id": ev_r3_s,
+                "reason": "état désiré déjà présent sur la cible"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rec_r3.state, ReceiptState::Completed);
+
+    let gi_r3: GetIntegrationResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x203_0032,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": cand_r3_unk.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gi_r3.state, "reconciled");
+    assert_eq!(
+        gi_r3.publications[0]
+            .reconciliation_status
+            .map(|s| format!("{s:?}")),
+        Some(String::from("EffectObserved"))
+    );
+
+    let pub_r3_next = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x203_0033,
+            Some(proj_a),
+            cand_r3_next,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_r3", "candidate_id": cand_r3_next.to_string()}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pub_r3_next.state, ReceiptState::Completed);
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_r3").await,
+        next_oid_hex
+    );
+
+    drop(cli);
+    handle.shutdown_graceful("a01-203 done").await.unwrap();
+}

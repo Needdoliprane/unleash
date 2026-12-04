@@ -37,8 +37,8 @@ use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 /// Nombre maximal d'admissions d'un même tour : la borne dure du pool.
 const MAX_ADMISSIONS_PER_TURN: usize = 50;
 /// Nombre maximal de tours périmés consécutifs avant de rendre la main au prochain réveil.
-const MAX_STALE_TURNS: u8 = 8;
-/// Nombre maximal de nouveaux essais automatiques après une erreur transitoire.
+const MAX_STALE_TURNS: u8 = 16;
+/// Nombre maximal de paliers de backoff après une erreur transitoire (`20..=80` ms).
 const MAX_TRANSIENT_RETRIES: u8 = 4;
 
 /// Délai borné avant un nouvel essai automatique d'observation ou de tour.
@@ -677,11 +677,12 @@ async fn run_scheduler(
             transient_retries = 0;
             continue;
         }
-        if transient_retries >= MAX_TRANSIENT_RETRIES || !task.accepting() {
-            transient_retries = 0;
-            continue;
+        if !task.accepting() {
+            return;
         }
-        transient_retries += 1;
+        transient_retries = transient_retries
+            .saturating_add(1)
+            .min(MAX_TRANSIENT_RETRIES);
         let delay = retry_backoff(transient_retries);
         let next = tokio::select! {
             biased;
@@ -834,11 +835,12 @@ async fn execute_turn_loop(
         }
         let (prepared_opt, wakeup_cursors) =
             fetch_prepared_turn(task, &activity, &mut retry_needed).await;
-        publish_latest_store_cursors(task, &wakeup_cursors).await;
         let Some(prepared) = prepared_opt else {
+            publish_latest_store_cursors(task, &wakeup_cursors).await;
             break;
         };
         let Some(executable) = current_launchable_worker(task, workers) else {
+            publish_latest_store_cursors(task, &wakeup_cursors).await;
             break;
         };
         let candidats: Vec<_> = prepared
@@ -856,6 +858,7 @@ async fn execute_turn_loop(
                 task.draining.clone(),
             )
             .await;
+        publish_latest_store_cursors(task, &wakeup_cursors).await;
         match step {
             Ok(InvocationWorkerStep::Admitted { admission, start }) => {
                 admissions += 1;
@@ -886,6 +889,7 @@ async fn execute_turn_loop(
             }
             Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {
                 stale += 1;
+                tokio::task::yield_now().await;
             }
             Err(error) => {
                 if let WorkerLaunchError::Admission(ref refusal) = error
@@ -943,6 +947,54 @@ async fn publish_admitted_step_events(
 /// l'observateur interne, sauf lorsque l'observateur propre à l'affectation travaille
 /// déjà. Les autres unités restent sans plan : ce contrôleur ne les admet pas, leur
 /// classe et leur rang sont conservés par la politique.
+fn observe_turn_candidate(
+    store: &UnleashStore,
+    activity: &BrokerActivity,
+    candidate: &unleash_store::AdmissionCandidate,
+    renewed: &mut bool,
+    retry_needed: &mut bool,
+) {
+    let AdmissionUnit::Invocation(invocation) = candidate.unit else {
+        return;
+    };
+    if candidate.eligibility_evidence.is_some()
+        || activity.assignment_observation_pending(invocation)
+    {
+        return;
+    }
+    match store.observe_invocation_admission_eligibility(invocation) {
+        Ok(Some(_)) => *renewed = true,
+        Ok(None) => match store.observe_manager_wakeup_eligibility(invocation) {
+            Ok(Some(_)) => *renewed = true,
+            Ok(None) => {}
+            Err(error) => {
+                if is_retryable_observation_error(&error) {
+                    *retry_needed = true;
+                }
+                tracing::debug!(
+                    %invocation,
+                    code = %error.error_code(),
+                    reason = ?error.reason_code(),
+                    retry_needed = *retry_needed,
+                    "Observation d'un réveil manager en attente impossible"
+                );
+            }
+        },
+        Err(error) => {
+            if is_retryable_observation_error(&error) {
+                *retry_needed = true;
+            }
+            tracing::debug!(
+                %invocation,
+                code = %error.error_code(),
+                reason = ?error.reason_code(),
+                retry_needed = *retry_needed,
+                "Observation d'une invocation en attente impossible"
+            );
+        }
+    }
+}
+
 fn prepare_turn(
     store: &UnleashStore,
     activity: &BrokerActivity,
@@ -953,44 +1005,27 @@ fn prepare_turn(
     let before = store.execution_admission_snapshot(pool)?;
     let mut renewed = false;
     let mut retry_needed = false;
+    let has_control = before.queued.iter().any(|c| {
+        matches!(c.unit, AdmissionUnit::Invocation(_))
+            && c.class == unleash_domain::AdmissionClass::Control
+    });
+    let has_work = before
+        .queued
+        .iter()
+        .any(|c| c.class == unleash_domain::AdmissionClass::Work);
+    let burst_limit = u64::try_from(before.settings.control_burst_limit).unwrap_or(0);
+    let control_first = has_control && (!has_work || before.consecutive_controls < burst_limit);
+    // Observer d'abord la classe contrôle afin de ne jamais retarder un réveil urgent par le
+    // montage CAS des affectations de travail en file.
     for candidate in &before.queued {
-        let AdmissionUnit::Invocation(invocation) = candidate.unit else {
-            continue;
-        };
-        if candidate.eligibility_evidence.is_some()
-            || activity.assignment_observation_pending(invocation)
-        {
-            continue;
+        if candidate.class == unleash_domain::AdmissionClass::Control {
+            observe_turn_candidate(store, activity, candidate, &mut renewed, &mut retry_needed);
         }
-        match store.observe_invocation_admission_eligibility(invocation) {
-            Ok(Some(_)) => renewed = true,
-            Ok(None) => match store.observe_manager_wakeup_eligibility(invocation) {
-                Ok(Some(_)) => renewed = true,
-                Ok(None) => {}
-                Err(error) => {
-                    if is_retryable_observation_error(&error) {
-                        retry_needed = true;
-                    }
-                    tracing::debug!(
-                        %invocation,
-                        code = %error.error_code(),
-                        reason = ?error.reason_code(),
-                        retry_needed,
-                        "Observation d'un réveil manager en attente impossible"
-                    );
-                }
-            },
-            Err(error) => {
-                if is_retryable_observation_error(&error) {
-                    retry_needed = true;
-                }
-                tracing::debug!(
-                    %invocation,
-                    code = %error.error_code(),
-                    reason = ?error.reason_code(),
-                    retry_needed,
-                    "Observation d'une invocation en attente impossible"
-                );
+    }
+    if !control_first {
+        for candidate in &before.queued {
+            if candidate.class != unleash_domain::AdmissionClass::Control {
+                observe_turn_candidate(store, activity, candidate, &mut renewed, &mut retry_needed);
             }
         }
     }

@@ -1,10 +1,15 @@
 //! One-shot claim of the exact admitted worker launch, before native startup.
 
 mod continuation;
+mod neutralization;
 mod output;
 mod truth;
 mod workflow_task;
 pub(crate) use continuation::{WorkerContinuationLoss, record_worker_continuation_lost};
+pub use neutralization::{
+    ReconcilingInvocationTarget, VerifiedWorkerNeutralization, WORKER_NEUTRALIZER_PRINCIPAL,
+    WorkerNeutralizationOutcome,
+};
 pub use output::{WorkflowOutputContractVerdict, WorkflowOutputVerdict};
 pub use workflow_task::{WorkerEntrySkill, WorkerWorkflowTask};
 

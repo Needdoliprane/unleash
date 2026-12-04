@@ -556,7 +556,8 @@ impl DaemonHandle {
         true
     }
 
-    /// Termine le checkpoint d'un exécuteur actif et publie l'événement engagé.
+    /// Termine le checkpoint d'un exécuteur actif et publie l'événement engagé (`B8-WORKER-CHECKPOINT`,
+    /// `A01-001`).
     ///
     /// Port interne en processus du contrôleur d'un exécuteur. Le writer n'agit qu'avec
     /// les preuves de neutralisation déjà persistées : il rend la place, termine la
@@ -568,12 +569,7 @@ impl DaemonHandle {
     ///
     /// Refuse un daemon qui ferme ses travaux, un checkpoint sans preuve et une
     /// réservation qui n'est plus active.
-    ///
-    /// Port d'essai réservé au raccord M3 (libération d'une place par le vrai
-    /// binaire) : aucun appelant produit à ce jour, seuls des témoins internes l'exercent.
-    /// Il n'est compilé que par les témoins, pour ne pas être du code mort en production.
-    #[cfg(test)]
-    pub(crate) async fn complete_execution_checkpoint(
+    pub async fn complete_execution_checkpoint(
         &self,
         reservation: unleash_domain::ReservationId,
         reason: unleash_domain::WaitReason,
@@ -1305,6 +1301,32 @@ async fn finish_recovery_step(
             &emitted,
         )
         .await;
+    }
+
+    if row.mode == DaemonMode::Ready {
+        let store_rec = Arc::clone(&state.store);
+        let checkpoint_cursors = tokio::task::spawn_blocking(move || {
+            crate::recovery::neutralize_reconciling_invocations_blocking(
+                &store_rec,
+                true,
+                None,
+                "prior-epoch worker neutralized during daemon recovery",
+            )
+        })
+        .await
+        .map_err(|e| {
+            DaemonError::InvalidConfiguration(format!("Join error worker recovery checkpoint: {e}"))
+        })??;
+        for cursor in checkpoint_cursors {
+            publish_committed_events_ordered(
+                state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
     }
     Ok(())
 }

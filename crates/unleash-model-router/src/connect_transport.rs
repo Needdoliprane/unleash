@@ -223,33 +223,68 @@ impl FrozenConnectRequest {
         deadline: Instant,
         is_live: impl Fn() -> bool,
     ) -> Result<TcpStream, ConnectError> {
+        self.open_socket_checked(peer, deadline, is_live)
+            .await
+            .map_err(OpenSocketError::into_connect_error)
+    }
+
+    pub(crate) async fn open_socket_checked(
+        &self,
+        peer: SocketAddr,
+        deadline: Instant,
+        is_live: impl Fn() -> bool,
+    ) -> Result<TcpStream, OpenSocketError> {
         let listener = if let Some(owned) = &self.owned_peer {
             if peer != owned.endpoint {
-                return Err(ConnectError::DestinationRejected);
+                return Err(OpenSocketError::PreConnect(
+                    ConnectError::DestinationRejected,
+                ));
             }
-            Some(owned_loopback_socket::listener(owned.process.clone(), peer, deadline).await?)
+            Some(
+                owned_loopback_socket::listener(owned.process.clone(), peer, deadline)
+                    .await
+                    .map_err(|err| match err {
+                        ConnectError::OwnershipUnavailable => {
+                            OpenSocketError::PreConnect(ConnectError::OwnershipUnavailable)
+                        }
+                        other => OpenSocketError::DuringOrAfter(other),
+                    })?,
+            )
         } else {
             None
         };
         if !is_live() || Instant::now() >= deadline {
-            return Err(ConnectError::DeadlineExpired);
+            return Err(OpenSocketError::PreConnect(ConnectError::DeadlineExpired));
         }
         // A literal sockaddr is the only dial target, including for TLS names.
-        let socket = TcpStream::connect(peer)
-            .await
-            .map_err(|_| ConnectError::TransportUnavailable)?;
+        let socket = TcpStream::connect(peer).await.map_err(|error| {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+            ) {
+                OpenSocketError::ConnectionRefused
+            } else {
+                OpenSocketError::DuringOrAfter(ConnectError::TransportUnavailable)
+            }
+        })?;
         if socket
             .peer_addr()
-            .map_err(|_| ConnectError::TransportUnavailable)?
+            .map_err(|_| OpenSocketError::DuringOrAfter(ConnectError::TransportUnavailable))?
             != peer
         {
-            return Err(ConnectError::DestinationRejected);
+            return Err(OpenSocketError::DuringOrAfter(
+                ConnectError::DestinationRejected,
+            ));
         }
         if Instant::now() >= deadline {
-            return Err(ConnectError::DeadlineExpired);
+            return Err(OpenSocketError::DuringOrAfter(
+                ConnectError::DeadlineExpired,
+            ));
         }
         if let Some(listener) = listener {
-            owned_loopback_socket::check(socket, listener, deadline).await
+            owned_loopback_socket::check(socket, listener, deadline)
+                .await
+                .map_err(OpenSocketError::DuringOrAfter)
         } else {
             Ok(socket)
         }
@@ -335,6 +370,44 @@ pub struct ConnectExecution {
 impl fmt::Debug for ConnectExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectExecution").finish_non_exhaustive()
+    }
+}
+
+pub(crate) enum OpenSocketError {
+    ConnectionRefused,
+    PreConnect(ConnectError),
+    DuringOrAfter(ConnectError),
+}
+
+impl OpenSocketError {
+    pub(crate) fn into_connect_error(self) -> ConnectError {
+        match self {
+            Self::ConnectionRefused => ConnectError::TransportUnavailable,
+            Self::PreConnect(err) | Self::DuringOrAfter(err) => err,
+        }
+    }
+}
+
+enum ConnectFailureKind {
+    ConfirmedNoEffect(&'static str),
+    OutcomeUnknown,
+}
+
+impl ConnectFailureKind {
+    fn from_pre_socket(error: &ConnectError) -> Self {
+        match error {
+            ConnectError::ResolutionUnavailable => {
+                Self::ConfirmedNoEffect("connect_resolution_unavailable")
+            }
+            ConnectError::DestinationRejected => {
+                Self::ConfirmedNoEffect("connect_destination_rejected")
+            }
+            ConnectError::TrustUnavailable => Self::ConfirmedNoEffect("connect_trust_unavailable"),
+            ConnectError::OwnershipUnavailable => {
+                Self::ConfirmedNoEffect("connect_ownership_unavailable")
+            }
+            _ => Self::OutcomeUnknown,
+        }
     }
 }
 
@@ -553,35 +626,49 @@ impl ConnectExecutor {
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
         deadline: Instant,
-    ) -> Result<(SocketAddr, CertificateValidation), ConnectError> {
+    ) -> Result<(SocketAddr, CertificateValidation), ConnectFailureKind> {
         let tls = if self.request.endpoint.scheme() == "https" {
-            Some(self.tls().await?)
+            Some(
+                self.tls()
+                    .await
+                    .map_err(|err| ConnectFailureKind::from_pre_socket(&err))?,
+            )
         } else {
             None
         };
-        let peer = self.peer().await?;
+        let peer = self
+            .peer()
+            .await
+            .map_err(|err| ConnectFailureKind::from_pre_socket(&err))?;
         if !self.live(intent, decision) {
-            return Err(ConnectError::DeadlineExpired);
+            return Err(ConnectFailureKind::OutcomeUnknown);
         }
         let socket = self
             .request
-            .open_socket(peer, deadline, || self.live(intent, decision))
-            .await?;
+            .open_socket_checked(peer, deadline, || self.live(intent, decision))
+            .await
+            .map_err(|err| match err {
+                OpenSocketError::ConnectionRefused => {
+                    ConnectFailureKind::ConfirmedNoEffect("connect_connection_refused")
+                }
+                OpenSocketError::PreConnect(inner) => ConnectFailureKind::from_pre_socket(&inner),
+                OpenSocketError::DuringOrAfter(_) => ConnectFailureKind::OutcomeUnknown,
+            })?;
         if !self.live(intent, decision) || Instant::now() >= deadline {
-            return Err(ConnectError::DeadlineExpired);
+            return Err(ConnectFailureKind::OutcomeUnknown);
         }
         let source = if let Some(tls) = tls {
             let name = rustls::pki_types::ServerName::try_from(self.request.host.clone())
-                .map_err(|_| ConnectError::TrustUnavailable)?;
+                .map_err(|_| ConnectFailureKind::OutcomeUnknown)?;
             let mut stream = TlsConnector::from(tls.config)
                 .connect(name, socket)
                 .await
-                .map_err(|_| ConnectError::TransportUnavailable)?;
+                .map_err(|_| ConnectFailureKind::OutcomeUnknown)?;
             // Only TLS close_notify is written, never application data.
             stream
                 .shutdown()
                 .await
-                .map_err(|_| ConnectError::TransportUnavailable)?;
+                .map_err(|_| ConnectFailureKind::OutcomeUnknown)?;
             drop(stream);
             tls.source
         } else {
@@ -595,7 +682,7 @@ impl ConnectExecutor {
             probe.store(true, Ordering::SeqCst);
         }
         if !self.live(intent, decision) {
-            return Err(ConnectError::DeadlineExpired);
+            return Err(ConnectFailureKind::OutcomeUnknown);
         }
         Ok((peer, source))
     }
@@ -671,13 +758,23 @@ impl ActionExecutorPort for ConnectExecutor {
             let result = tokio::time::timeout_at(deadline, async {
                 let (peer, source) = self.connect(intent, decision, deadline).await?;
                 if Instant::now() >= deadline {
-                    return Err(ConnectError::DeadlineExpired);
+                    return Err(ConnectFailureKind::OutcomeUnknown);
                 }
-                self.observe(dispatch_id, peer, source).await
+                self.observe(dispatch_id, peer, source)
+                    .await
+                    .map_err(|_| ConnectFailureKind::OutcomeUnknown)
             })
             .await
             .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|kind| match kind {
+                ConnectFailureKind::ConfirmedNoEffect(reason) => {
+                    ActionExecutionFailure::ConfirmedFailureNoEffect {
+                        dispatch_id,
+                        reason: reason.to_owned(),
+                    }
+                }
+                ConnectFailureKind::OutcomeUnknown => unknown(),
+            })?;
             if !self.live(intent, decision) {
                 return Err(unknown());
             }

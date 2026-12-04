@@ -2017,6 +2017,91 @@ impl UnleashStore {
         })
     }
 
+    /// Engage le tour automatique du daemon sans affamer les contrôles urgents sous charge replay.
+    ///
+    /// # Errors
+    /// Refuse une lignée obsolète, une preuve d'effets divergente ou une absence de capacité.
+    pub fn commit_scheduler_turn_admission<F, R>(
+        &self,
+        pool_id: PoolId,
+        source_revision: crate::AdmissionSnapshotToken,
+        decide: F,
+    ) -> Result<(crate::AdmissionOutcome, R), StoreError>
+    where
+        F: FnOnce(
+                &crate::ExecutionAdmissionSnapshot,
+            ) -> Result<(crate::AdmissionDecision, R), StoreError>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        let (source_revision, inventories) =
+            match self.prepare_scheduled_assignments(pool_id, source_revision) {
+                Ok(ok) => ok,
+                Err(err @ StoreError::RevisionConflict { .. }) => {
+                    if self.has_queued_manager_wakeups()? {
+                        let current = self.read_snapshot(|conn, _| {
+                            crate::admission::ScheduledAssignmentInventories::prepare_current(
+                                conn,
+                                &self.config,
+                            )
+                        })?;
+                        (source_revision, current)
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            crate::admission::commit_scheduler_turn(
+                tx,
+                &config,
+                now,
+                pool_id,
+                source_revision,
+                &inventories,
+                decide,
+            )
+        })
+    }
+
+    /// Admet un worker replay en atomisant l'observation des contrôles et du replay sous le writer.
+    ///
+    /// # Errors
+    /// Refuse une lignée ou une capacité incompatibles.
+    pub fn commit_replay_worker_admission<F, R>(
+        &self,
+        pool_id: PoolId,
+        replay_worker_id: unleash_domain::ReplayWorkerId,
+        decide: F,
+    ) -> Result<(crate::AdmissionOutcome, R), StoreError>
+    where
+        F: FnOnce(
+                &crate::ExecutionAdmissionSnapshot,
+            ) -> Result<(crate::AdmissionDecision, R), StoreError>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        let inventories = self.read_snapshot(|conn, _| {
+            crate::admission::ScheduledAssignmentInventories::prepare_current(conn, &self.config)
+        })?;
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            crate::admission::commit_replay_worker_admission(
+                tx,
+                &config,
+                now,
+                pool_id,
+                replay_worker_id,
+                &inventories,
+                decide,
+            )
+        })
+    }
+
     /// Claims the native startup of one admitted invocation attempt.
     ///
     /// The invocation stays admitted and the held reservations are preserved.

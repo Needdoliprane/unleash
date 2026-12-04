@@ -121,6 +121,11 @@ pub struct LocalRuntimeInventory {
     pub status_note: String,
 }
 
+const MAX_INVENTORY_ENTRIES_PER_DIR: usize = 64;
+const MAX_METADATA_PLIST_BYTES: u64 = 64 * 1024;
+const MAX_METADATA_VERSION_BYTES: u64 = 256;
+const MAX_INVENTORY_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Calcule l'empreinte `SHA-256` d'un fichier régulier sans charger le fichier complet en RAM.
 ///
 /// # Errors
@@ -129,6 +134,14 @@ pub struct LocalRuntimeInventory {
 pub fn compute_file_sha256(
     path: &Path,
     component_label: &str,
+) -> Result<Sha256Digest, BrowserError> {
+    compute_file_sha256_bounded(path, component_label, None)
+}
+
+fn compute_file_sha256_bounded(
+    path: &Path,
+    component_label: &str,
+    max_bytes: Option<u64>,
 ) -> Result<Sha256Digest, BrowserError> {
     let metadata = std::fs::metadata(path).map_err(|err| BrowserError::RuntimeMismatch {
         details_ref: component_label.to_owned(),
@@ -147,6 +160,15 @@ pub fn compute_file_sha256(
             ),
         });
     }
+    if max_bytes.is_some_and(|cap| metadata.len() > cap) {
+        return Err(BrowserError::RuntimeMismatch {
+            details_ref: component_label.to_owned(),
+            message: format!(
+                "Le fichier '{}' pour '{component_label}' dépasse la borne d'inventaire",
+                path.display()
+            ),
+        });
+    }
 
     let file = File::open(path).map_err(|err| BrowserError::RuntimeMismatch {
         details_ref: component_label.to_owned(),
@@ -155,10 +177,29 @@ pub fn compute_file_sha256(
             path.display()
         ),
     })?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| BrowserError::RuntimeMismatch {
+            details_ref: component_label.to_owned(),
+            message: format!(
+                "Impossible de vérifier les métadonnées de '{component_label}' à '{}': {err}",
+                path.display()
+            ),
+        })?;
+    if !fmeta.is_file() || max_bytes.is_some_and(|cap| fmeta.len() > cap) {
+        return Err(BrowserError::RuntimeMismatch {
+            details_ref: component_label.to_owned(),
+            message: format!(
+                "Le fichier '{}' pour '{component_label}' est invalide ou surdimensionné",
+                path.display()
+            ),
+        });
+    }
 
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 65_536];
+    let mut total = 0_u64;
 
     loop {
         let read_bytes = reader
@@ -172,6 +213,16 @@ pub fn compute_file_sha256(
             })?;
         if read_bytes == 0 {
             break;
+        }
+        total = total.saturating_add(read_bytes as u64);
+        if max_bytes.is_some_and(|cap| total > cap) {
+            return Err(BrowserError::RuntimeMismatch {
+                details_ref: component_label.to_owned(),
+                message: format!(
+                    "Lecture bornée dépassée pour '{component_label}' à '{}'",
+                    path.display()
+                ),
+            });
         }
         let slice = buffer
             .get(..read_bytes)
@@ -280,6 +331,47 @@ pub fn verify_pinned_runtime(
     })
 }
 
+fn scan_runtime_cache_dir(
+    root: &Path,
+    browser_label: &str,
+    driver_label: &str,
+    chrome_for_testing: &mut Vec<DetectedBrowserArtifact>,
+    chromedrivers: &mut Vec<DetectedBrowserArtifact>,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_INVENTORY_ENTRIES_PER_DIR) {
+        let path = entry.path();
+        if let Some(bin) = find_cft_binary_in_dir(&path) {
+            let version = read_adjacent_chrome_version(&bin);
+            let sha256 = compute_file_sha256_bounded(
+                &bin,
+                "chrome_for_testing",
+                Some(MAX_INVENTORY_BINARY_BYTES),
+            )
+            .ok();
+            chrome_for_testing.push(DetectedBrowserArtifact {
+                label: browser_label.into(),
+                path: bin,
+                version,
+                sha256,
+            });
+        }
+        if let Some(drv) = find_driver_binary_in_dir(&path, "chromedriver") {
+            let sha256 =
+                compute_file_sha256_bounded(&drv, "chromedriver", Some(MAX_INVENTORY_BINARY_BYTES))
+                    .ok();
+            chromedrivers.push(DetectedBrowserArtifact {
+                label: driver_label.into(),
+                path: drv,
+                version: None,
+                sha256,
+            });
+        }
+    }
+}
+
 /// Inventorie en lecture seule les binaires navigateur/driver disponibles localement.
 ///
 /// Ne télécharge rien et n'exécute aucun binaire.
@@ -288,64 +380,39 @@ pub fn inventory_local_runtimes(paths: &LocalInventorySearchPaths) -> LocalRunti
     let mut chrome_for_testing = Vec::new();
     let mut chromedrivers = Vec::new();
 
-    if let Some(pw_dir) = &paths.playwright_cache_dir
-        && let Ok(entries) = std::fs::read_dir(pw_dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(bin) = find_cft_binary_in_dir(&path) {
-                let version = read_adjacent_chrome_version(&bin);
-                let sha256 = compute_file_sha256(&bin, "chrome_for_testing").ok();
-                chrome_for_testing.push(DetectedBrowserArtifact {
-                    label: "Google Chrome for Testing".into(),
-                    path: bin,
-                    version,
-                    sha256,
-                });
-            }
-            if let Some(drv) = find_driver_binary_in_dir(&path, "chromedriver") {
-                let sha256 = compute_file_sha256(&drv, "chromedriver").ok();
-                chromedrivers.push(DetectedBrowserArtifact {
-                    label: "chromedriver".into(),
-                    path: drv,
-                    version: None,
-                    sha256,
-                });
-            }
-        }
+    if let Some(pw_dir) = &paths.playwright_cache_dir {
+        scan_runtime_cache_dir(
+            pw_dir,
+            "Google Chrome for Testing",
+            "chromedriver",
+            &mut chrome_for_testing,
+            &mut chromedrivers,
+        );
     }
 
-    if let Some(runtimes_dir) = &paths.unleash_runtimes_dir
-        && let Ok(entries) = std::fs::read_dir(runtimes_dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(bin) = find_cft_binary_in_dir(&path) {
-                let version = read_adjacent_chrome_version(&bin);
-                let sha256 = compute_file_sha256(&bin, "chrome_for_testing").ok();
-                chrome_for_testing.push(DetectedBrowserArtifact {
-                    label: "Unleash Pinned Chrome for Testing".into(),
-                    path: bin,
-                    version,
-                    sha256,
-                });
-            }
-            if let Some(drv) = find_driver_binary_in_dir(&path, "chromedriver") {
-                let sha256 = compute_file_sha256(&drv, "chromedriver").ok();
-                chromedrivers.push(DetectedBrowserArtifact {
-                    label: "Unleash Pinned chromedriver".into(),
-                    path: drv,
-                    version: None,
-                    sha256,
-                });
-            }
-        }
+    if let Some(runtimes_dir) = &paths.unleash_runtimes_dir {
+        scan_runtime_cache_dir(
+            runtimes_dir,
+            "Unleash Pinned Chrome for Testing",
+            "Unleash Pinned chromedriver",
+            &mut chrome_for_testing,
+            &mut chromedrivers,
+        );
     }
 
-    for dir in &paths.executable_search_dirs {
+    for dir in paths
+        .executable_search_dirs
+        .iter()
+        .take(MAX_INVENTORY_ENTRIES_PER_DIR)
+    {
         let candidate = dir.join("chromedriver");
-        if candidate.is_file() {
-            let sha256 = compute_file_sha256(&candidate, "chromedriver").ok();
+        if std::fs::metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file()) {
+            let sha256 = compute_file_sha256_bounded(
+                &candidate,
+                "chromedriver",
+                Some(MAX_INVENTORY_BINARY_BYTES),
+            )
+            .ok();
             chromedrivers.push(DetectedBrowserArtifact {
                 label: "chromedriver".into(),
                 path: candidate,
@@ -378,6 +445,10 @@ pub fn inventory_local_runtimes(paths: &LocalInventorySearchPaths) -> LocalRunti
     }
 }
 
+fn is_regular_file_resolved(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
 fn find_cft_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     let mac_candidates = [
         dir.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
@@ -385,7 +456,9 @@ fn find_cft_binary_in_dir(dir: &Path) -> Option<PathBuf> {
         dir.join("chrome-linux64/chrome"),
         dir.join("chrome"),
     ];
-    mac_candidates.into_iter().find(|p| p.is_file())
+    mac_candidates
+        .into_iter()
+        .find(|p| is_regular_file_resolved(p))
 }
 
 fn find_driver_binary_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -394,7 +467,30 @@ fn find_driver_binary_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
         dir.join("chromedriver-mac-arm64").join(name),
         dir.join("chromedriver-linux64").join(name),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    candidates.into_iter().find(|p| is_regular_file_resolved(p))
+}
+
+/// Lit un fichier texte de métadonnée strictement régulier (refuse FIFO, symlink, périphérique
+/// ou fichier surdimensionné avant lecture).
+fn read_bounded_regular_metadata_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if !lmeta.file_type().is_file() || lmeta.len() > max_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file() || fmeta.len() > max_bytes {
+        return None;
+    }
+    let cap = usize::try_from(max_bytes).ok()?;
+    let mut bytes = Vec::with_capacity(cap.min(4096));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Lit la version dans `Info.plist` adjacent (macOS `.app`) ou un fichier `VERSION` voisin sans lancer de processus.
@@ -402,7 +498,7 @@ fn read_adjacent_chrome_version(binary_path: &Path) -> Option<String> {
     // Cas macOS: .../Contents/MacOS/Google Chrome for Testing -> .../Contents/Info.plist
     if let Some(contents_dir) = binary_path.parent().and_then(Path::parent) {
         let info_plist = contents_dir.join("Info.plist");
-        if let Ok(xml) = std::fs::read_to_string(&info_plist)
+        if let Some(xml) = read_bounded_regular_metadata_text(&info_plist, MAX_METADATA_PLIST_BYTES)
             && let Some(ver) = extract_plist_string_value(&xml, "CFBundleShortVersionString")
         {
             return Some(ver);
@@ -410,7 +506,9 @@ fn read_adjacent_chrome_version(binary_path: &Path) -> Option<String> {
     }
     if let Some(parent) = binary_path.parent() {
         let version_file = parent.join("VERSION");
-        if let Ok(raw) = std::fs::read_to_string(version_file) {
+        if let Some(raw) =
+            read_bounded_regular_metadata_text(&version_file, MAX_METADATA_VERSION_BYTES)
+        {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
@@ -545,5 +643,44 @@ mod tests {
         );
         assert!(inv.chromedrivers.is_empty());
         assert!(!inv.paired_chrome_driver_ready);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eng_async_003_rejects_fifo_and_oversized_metadata_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir
+            .path()
+            .join("chromium-fifo/Google Chrome for Testing.app/Contents");
+        std::fs::create_dir_all(entry.join("MacOS")).unwrap();
+        let bin = entry.join("MacOS/Google Chrome for Testing");
+        std::fs::write(&bin, b"cft-bin").unwrap();
+
+        // FIFO sans écrivain à la place d'Info.plist et fichier VERSION surdimensionné.
+        let fifo = entry.join("Info.plist");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo doit réussir");
+
+        let oversized = vec![b'9'; 1024 * 256];
+        std::fs::write(entry.join("MacOS/VERSION"), &oversized).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let search = LocalInventorySearchPaths {
+            unleash_runtimes_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let inv = inventory_local_runtimes(&search);
+            let _ = tx.send(inv);
+        });
+
+        let inv = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("ENG-ASYNC-003: inventory_local_runtimes ne doit jamais bloquer sur un FIFO ou une métadonnée surdimensionnée");
+        assert_eq!(inv.chrome_for_testing.len(), 1);
+        assert_eq!(inv.chrome_for_testing.first().unwrap().version, None);
     }
 }

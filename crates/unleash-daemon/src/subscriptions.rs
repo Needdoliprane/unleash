@@ -370,6 +370,18 @@ async fn stream_live_batches<S: std::hash::BuildHasher>(
             () = abort_flag.notified() => {
                 return;
             }
+            readable_res = stream.readable() => {
+                match readable_res {
+                    Ok(()) => {
+                        let mut probe = [0_u8; 64];
+                        match stream.try_read(&mut probe) {
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Ok(_) | Err(_) => return,
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
             maybe_batch = rx.recv() => {
                 let Some(batch) = maybe_batch else {
                     return;

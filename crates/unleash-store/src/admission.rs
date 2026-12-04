@@ -37,13 +37,15 @@ mod worker;
 
 pub use invocation_eligibility::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 pub(crate) use invocation_eligibility::ScheduledAssignmentInventories;
+pub use worker::{
+    ReconcilingInvocationTarget, VerifiedWorkerNeutralization, WORKER_NEUTRALIZER_PRINCIPAL,
+    WorkerEntrySkill, WorkerLaunchPreparation, WorkerNeutralizationOutcome,
+    WorkerProcessObservation, WorkerWorkflowTask, WorkflowOutputContractVerdict,
+    WorkflowOutputVerdict,
+};
 pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
-};
-pub use worker::{
-    WorkerEntrySkill, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
-    WorkflowOutputContractVerdict, WorkflowOutputVerdict,
 };
 
 /// Unité réelle projetée de sa table d'origine, sans agent fictif pour un probe.
@@ -346,14 +348,14 @@ impl ExecutionCheckpointObservation {
     }
 }
 
-fn invalid(message: &str) -> StoreError {
+pub(crate) fn invalid(message: &str) -> StoreError {
     StoreError::InvalidArgument {
         reason: None,
         message: message.to_owned(),
     }
 }
 
-fn integer(value: u64) -> Result<i64, StoreError> {
+pub(crate) fn integer(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("entier admission hors plage SQLite"))
 }
 
@@ -383,7 +385,7 @@ fn revision(conn: &Connection) -> Result<Revision, StoreError> {
     Ok(Revision::new(unsigned(value)?))
 }
 
-fn eligibility_binding(
+pub(crate) fn eligibility_binding(
     unit: AdmissionUnit,
     unit_revision: Revision,
     daemon: &DaemonStateRow,
@@ -400,13 +402,13 @@ fn eligibility_binding(
     )
 }
 
-struct CurrentEligibility {
-    evidence: Uuid,
-    urgency: AdmissionUrgency,
-    valid_until: TimestampMs,
+pub(crate) struct CurrentEligibility {
+    pub(crate) evidence: Uuid,
+    pub(crate) urgency: AdmissionUrgency,
+    pub(crate) valid_until: TimestampMs,
 }
 
-fn current_eligibility(
+pub(crate) fn current_eligibility(
     conn: &Connection,
     binding: &str,
     now: TimestampMs,
@@ -444,7 +446,7 @@ fn observation_revision(conn: &Connection) -> Result<Revision, StoreError> {
     Ok(Revision::new(unsigned(value)?))
 }
 
-fn verified_evidence_producer(
+pub(crate) fn verified_evidence_producer(
     conn: &Connection,
     evidence: Uuid,
     binding: &str,
@@ -963,6 +965,128 @@ where
     )
 }
 
+/// Engage le tour automatique du daemon sans affamer les contrôles urgents sous les écritures
+/// continues d'un replay actif (`A01-302`).
+pub(crate) fn commit_scheduler_turn<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    expected: AdmissionSnapshotToken,
+    inventories: &ScheduledAssignmentInventories,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let daemon = admission_authority(tx, config, expected)?;
+    let refreshed_ctrl = crate::decisions::refresh_queued_manager_wakeup_eligibility_tx(
+        tx, config, &daemon, now, true,
+    )?;
+    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
+    if snapshot.source_revision == expected.inputs && (snapshot.token == expected || refreshed_ctrl)
+    {
+        let all_lack_inventory = inventories.apply_scheduled(tx, &daemon, now, &mut snapshot)?;
+        return commit_selection(
+            tx,
+            config,
+            now,
+            &daemon,
+            &snapshot,
+            all_lack_inventory,
+            decide,
+        );
+    }
+    // Une écriture concurrente (ex. replay actif avançant `admission_source_clock`) ne doit
+    // jamais affamer un `Control` déjà matériel : sa preuve est liée à `snapshot.source_revision`
+    // dans la même transaction. Les affectations `Work` non vérifiées à ce jeton gardent leur
+    // exigence de fraîcheur.
+    let has_control = snapshot
+        .queued
+        .iter()
+        .any(|c| c.class == AdmissionClass::Control && c.eligibility_evidence.is_some());
+    if !has_control {
+        return Err(StoreError::RevisionConflict {
+            current_revision: snapshot.source_revision,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    for candidate in &mut snapshot.queued {
+        if candidate.class == AdmissionClass::Work
+            && candidate.eligibility_evidence.is_some()
+            && let AdmissionUnit::Invocation(inv) = candidate.unit
+            && invocation_eligibility::is_task_assignment(tx, inv)?
+        {
+            candidate.eligibility_evidence = None;
+            candidate.eligibility_valid_until = None;
+            candidate.urgency = AdmissionUrgency::Ordinary;
+        }
+    }
+    let source_rev = snapshot.source_revision;
+    let control_ids: BTreeSet<AdmissionUnit> = snapshot
+        .queued
+        .iter()
+        .filter(|c| c.class == AdmissionClass::Control && c.eligibility_evidence.is_some())
+        .map(|c| c.unit)
+        .collect();
+    commit_selection(tx, config, now, &daemon, &snapshot, false, move |snap| {
+        let (decision, report) = decide(snap)?;
+        if let AdmissionDecision::Admit { unit, .. } = &decision
+            && !control_ids.contains(unit)
+        {
+            return Err(StoreError::RevisionConflict {
+                current_revision: source_rev,
+                expected_revision: expected.inputs,
+                command_id: None,
+            });
+        }
+        Ok((decision, report))
+    })
+}
+
+/// Admet un worker replay en atomisant le rafraîchissement des réveils de contrôle et de sa
+/// propre éligibilité sous le writer unique afin qu'aucun replay ne double un contrôle en file.
+pub(crate) fn commit_replay_worker_admission<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    replay_worker_id: ReplayWorkerId,
+    inventories: &ScheduledAssignmentInventories,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let daemon = read_daemon_state_tx(tx)?;
+    check_lineage(&daemon, daemon.authority_generation, daemon.daemon_epoch)?;
+    if daemon.mode != DaemonMode::Ready {
+        return Err(invalid("admission interdite dans ce mode daemon"));
+    }
+    let _ = crate::decisions::refresh_queued_manager_wakeup_eligibility_tx(
+        tx, config, &daemon, now, true,
+    )?;
+    let _ = crate::mechanical_replay::refresh_queued_replay_worker_eligibility_tx(
+        tx,
+        config,
+        &daemon,
+        now,
+        replay_worker_id,
+    )?;
+    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
+    let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &snapshot,
+        all_lack_inventory,
+        decide,
+    )
+}
+
 /// Rank a privately presented probe alongside the observations of the unchanged peers.
 pub(crate) fn commit_presented_probe<F, R>(
     tx: &Transaction<'_>,
@@ -986,12 +1110,25 @@ where
     if revision(tx)? != snapshot.source_revision {
         return Err(invalid("sources modifiées pendant l'observation du probe"));
     }
+    let daemon = admission_authority(tx, config, snapshot.token)?;
+    if crate::decisions::refresh_queued_manager_wakeup_eligibility_tx(
+        tx, config, &daemon, now, false,
+    )? {
+        for cand in &mut snapshot.queued {
+            if cand.class == AdmissionClass::Control && cand.eligibility_evidence.is_none() {
+                load_candidate_eligibility(tx, cand, &daemon, snapshot.source_revision, now)?;
+                if let Some(until) = cand.eligibility_valid_until {
+                    let prior = snapshot.token.valid_until.unwrap_or(until);
+                    snapshot.token.valid_until = Some(prior.min(until));
+                }
+            }
+        }
+    }
     let candidate = snapshot
         .queued
         .iter_mut()
         .find(|candidate| candidate.unit == AdmissionUnit::Probe(probe))
         .ok_or_else(|| invalid("probe présenté absent de la file"))?;
-    let daemon = admission_authority(tx, config, snapshot.token)?;
     load_candidate_eligibility(tx, candidate, &daemon, snapshot.source_revision, now)?;
     if let Some(until) = candidate.eligibility_valid_until {
         let prior = snapshot.token.valid_until.unwrap_or(until);
@@ -1468,7 +1605,7 @@ fn validate_deltas(
     clippy::too_many_arguments,
     reason = "Enveloppe interne d'événement atomique liée à l'unité"
 )]
-fn append_event(
+pub(crate) fn append_event(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     daemon: &DaemonStateRow,
@@ -1669,7 +1806,7 @@ pub(crate) fn request_checkpoint(
 
 /// Refuse le checkpoint ou la libération de place tant qu'un appel modèle est encore
 /// en vol pour cette invocation ou sonde (`REQ-AGENT-004`).
-fn ensure_no_inflight_local_model_call(
+pub(crate) fn ensure_no_inflight_local_model_call(
     tx: &Transaction<'_>,
     unit: AdmissionUnit,
 ) -> Result<(), StoreError> {

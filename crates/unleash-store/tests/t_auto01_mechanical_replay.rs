@@ -16,7 +16,8 @@ mod workflow_run;
 use serde_json::json;
 use std::collections::BTreeMap;
 use unleash_domain::{
-    ActorId, AgentLevel, PoolId, ReplayWorkerId, Revision, Sha256Digest, WaitReason,
+    ActorId, AgentLevel, CommandId, DaemonInstanceId, PoolId, ReplayWorkerId, RequestId, Revision,
+    RunId, RunState, Sha256Digest, WaitReason,
 };
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit,
@@ -24,7 +25,7 @@ use unleash_store::{
     FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
     StoreConfig, StoreError, UnleashStore, WriteCriticality,
     budgets::BudgetReservationRequest,
-    workflow_simulations::{PauseRunRequest, ResumeRunRequest},
+    workflow_simulations::{CancelRunRequest, PauseRunRequest, ResumeRunRequest},
 };
 use unleash_testkit::local_test_dir;
 
@@ -811,4 +812,867 @@ fn t_auto01_stale_fence_guards_abandon_effect_and_non_first_action_scope_freeze(
             ..
         })
     ));
+}
+
+#[test]
+fn t_b8_auto_pause_active_control_revision_does_not_race_item_progress() {
+    let dir = local_test_dir("b8-auto-pause-rev").unwrap();
+    let (f, create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:pause-rev").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "rows",
+                "kind": "for_each",
+                "items": {"source": "path", "path": "/input/rows"},
+                "max_items": 10,
+                "batch_size": 1,
+                "body": {
+                    "id": "observe-row",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                },
+                "after_batch": {
+                    "id": "record-batch",
+                    "kind": "action",
+                    "operation": {"id": "fixture.record-batch", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/rows/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0xF019_B801);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    let run_id = workflow_run::RUN;
+    f.store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let started = f
+        .store
+        .start_prepared_workflow_run(
+            f.envelope(300, run_id.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+    let control_rev = started.receipt().new_revision;
+    let state = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    let worker_id = state.worker.replay_worker_id;
+    let step_id = state.step_id;
+
+    f.store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "UPDATE for_each_cursors SET item_count = 3 WHERE step_id = ?1",
+                [step_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let commit = admit_replay(&f.store, pool, worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            worker_id,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+        )
+        .unwrap();
+
+    // Advance multiple item actions & batch hooks: control revision MUST stay unchanged!
+    let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = f
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            run_id,
+            step_id,
+            replay_worker_id: worker_id,
+            lease_id: commit.lease.lease_id,
+            fence: commit.lease.fence,
+            action_type: "fixture.observe-row".to_owned(),
+            scope_key: "implementation".to_owned(),
+            provider_idempotency_key: "wf:observe-row:row-0".to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"row0"),
+        })
+        .unwrap()
+    else {
+        panic!("expected Dispatched");
+    };
+    f.store
+        .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+            action_id: a0,
+            replay_worker_id: worker_id,
+            lease_id: commit.lease.lease_id,
+            fence: commit.lease.fence,
+            outcome_state: "observed_success".to_owned(),
+            advance_item: Some(ItemCursorAdvance {
+                item_index: 0,
+                batch_size: 1,
+                has_after_batch: true,
+                item_results_ref: None,
+            }),
+        })
+        .unwrap();
+    let BeginMechanicalActionOutcome::Dispatched { action_id: b0, .. } = f
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            run_id,
+            step_id,
+            replay_worker_id: worker_id,
+            lease_id: commit.lease.lease_id,
+            fence: commit.lease.fence,
+            action_type: "fixture.record-batch".to_owned(),
+            scope_key: "implementation".to_owned(),
+            provider_idempotency_key: "wf:record-batch:batch-0".to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"batch0"),
+        })
+        .unwrap()
+    else {
+        panic!("expected Dispatched");
+    };
+    f.store
+        .finish_mechanical_after_batch_action(FinishMechanicalAfterBatchRequest {
+            action_id: b0,
+            step_id,
+            replay_worker_id: worker_id,
+            lease_id: commit.lease.lease_id,
+            fence: commit.lease.fence,
+            outcome_state: "observed_success".to_owned(),
+            end_exclusive: 1,
+        })
+        .unwrap();
+    f.store
+        .close_confirmed_after_batch_cursor(
+            run_id,
+            step_id,
+            worker_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+            1,
+        )
+        .unwrap();
+
+    let after_progress = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(
+        after_progress.run_revision, control_rev,
+        "item/batch progress must not bump control revision of workflow_runs"
+    );
+
+    // PauseRun with the initial control_rev MUST succeed cleanly on first attempt!
+    let paused = f
+        .store
+        .pause_run(PauseRunRequest {
+            command_id: CommandId::from_u128(0xB801),
+            request_id: RequestId::from_u128(0xB801),
+            actor_id: caller.actor_id,
+            authority_generation: f.store.active_authority_generation().unwrap(),
+            run_id,
+            expected_revision: control_rev,
+            activities_reconciled: true,
+            reason: "pause active run without revision race".to_owned(),
+        })
+        .expect("PauseRun must succeed with initial control_rev");
+    assert_eq!(paused.state, RunState::Blocked);
+}
+
+#[test]
+fn t_a01_102_cross_run_effect_barrier_blocks_unresolved_key_across_runs_in_same_project() {
+    let dir = local_test_dir("a01-102-cross-run-barrier").unwrap();
+    let (f, create_a, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:cross-run").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "rows",
+                "kind": "for_each",
+                "items": {"source": "path", "path": "/input/rows"},
+                "max_items": 10,
+                "batch_size": 1,
+                "body": {
+                    "id": "observe-row",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/rows/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0xF019_A102);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    let project = create_a.project_id.unwrap();
+    let run_a = workflow_run::RUN;
+    f.store
+        .create_prepared_workflow_run(create_a.clone(), caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(400, run_a.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+    let state_a = f.store.inspect_mechanical_replay_state(run_a).unwrap();
+    let commit_a = admit_replay(&f.store, pool, state_a.worker.replay_worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            state_a.worker.replay_worker_id,
+            commit_a.reservation_id,
+            commit_a.lease.lease_id,
+            commit_a.lease.fence,
+        )
+        .unwrap();
+
+    // Run A leaves key K in outcome_unknown without disposition.
+    let shared_key = "fixture.cross:record-batch:batch:sha256:aaaa";
+    let BeginMechanicalActionOutcome::Dispatched {
+        action_id: act_a, ..
+    } = f
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            run_id: run_a,
+            step_id: state_a.step_id,
+            replay_worker_id: state_a.worker.replay_worker_id,
+            lease_id: commit_a.lease.lease_id,
+            fence: commit_a.lease.fence,
+            action_type: "fixture.observe-row".to_owned(),
+            scope_key: "implementation".to_owned(),
+            provider_idempotency_key: shared_key.to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"shared"),
+        })
+        .unwrap()
+    else {
+        panic!("expected Dispatched in run A");
+    };
+    f.store
+        .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+            action_id: act_a,
+            replay_worker_id: state_a.worker.replay_worker_id,
+            lease_id: commit_a.lease.lease_id,
+            fence: commit_a.lease.fence,
+            outcome_state: "outcome_unknown".to_owned(),
+            advance_item: None,
+        })
+        .unwrap();
+
+    // Create and start Run B in a new mission within the SAME project.
+    let mission_b = unleash_domain::MissionId::from_u128(0x0005_902B);
+    let run_b = RunId::from_u128(0x5902_A102);
+    f.store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            let wf_ver: String = tx.query_row(
+                "SELECT workflow_version_id FROM workflow_runs WHERE run_id = ?1",
+                [run_a.to_string()],
+                |r| r.get(0),
+            )?;
+            let bundle_hash: String = tx.query_row(
+                "SELECT effective_bundle_hash FROM workflow_runs WHERE run_id = ?1",
+                [run_a.to_string()],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO missions(mission_id, project_id, owner_kind, owner_user_id, completion_policy, state, revision)
+                 VALUES (?1, ?2, 'user', 'user:cross-run', 'mechanical', 'active', 1)",
+                rusqlite::params![mission_b.to_string(), project.to_string()],
+            )?;
+            let new_step = unleash_domain::StepId::from_uuid(uuid::Uuid::from_u128(0x5902_57E0)).to_string();
+            let new_worker = ReplayWorkerId::from_uuid(uuid::Uuid::from_u128(0x5902_7001)).to_string();
+            let daemon_auth: String = tx.query_row("SELECT authority_generation FROM daemon_state WHERE singleton = 1", [], |r| r.get(0))?;
+            let daemon_epoch: i64 = tx.query_row("SELECT daemon_epoch FROM daemon_state WHERE singleton = 1", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, purpose, selection_reason, effective_bundle_hash, state, revision, started_at_ms, max_step_activations, step_activations_used)
+                 VALUES (?1, ?2, ?3, 'operational', 'cross-run test', ?4, 'running', 2, 1000, 20, 1)",
+                rusqlite::params![run_b.to_string(), mission_b.to_string(), wf_ver, bundle_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO step_instances(step_id, run_id, iteration_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+                 VALUES (?1, ?2, NULL, 'rows', '[]', 1, 'ready', 1)",
+                rusqlite::params![new_step, run_b.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO replay_workers(replay_worker_id, run_id, step_id, attempt_ordinal, authority_generation, daemon_epoch, fence, state, admission_class, revision, queued_at_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 0, 'queued', 'work', 1, 1000)",
+                rusqlite::params![new_worker, run_b.to_string(), new_step, daemon_auth, daemon_epoch],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let state_b = f.store.inspect_mechanical_replay_state(run_b).unwrap();
+    let commit_b = admit_replay(&f.store, pool, state_b.worker.replay_worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            state_b.worker.replay_worker_id,
+            commit_b.reservation_id,
+            commit_b.lease.lease_id,
+            commit_b.lease.fence,
+        )
+        .unwrap();
+
+    // Run B MUST NOT dispatch shared_key while act_a in Run A is unresolved!
+    let err_b = f
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            run_id: run_b,
+            step_id: state_b.step_id,
+            replay_worker_id: state_b.worker.replay_worker_id,
+            lease_id: commit_b.lease.lease_id,
+            fence: commit_b.lease.fence,
+            action_type: "fixture.observe-row".to_owned(),
+            scope_key: "implementation".to_owned(),
+            provider_idempotency_key: shared_key.to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"shared"),
+        })
+        .expect_err("second run must be blocked before dispatching unresolved key of run A");
+    match err_b {
+        StoreError::ActionOutcomeUnknown { action_id, .. } => {
+            assert_eq!(
+                action_id, act_a,
+                "blocker error must name the originating unresolved action of Run A"
+            );
+        }
+        other => panic!("expected ActionOutcomeUnknown naming Run A's action, got {other:?}"),
+    }
+
+    // Confirm zero action row inserted for Run B.
+    let run_b_actions = f
+        .store
+        .inspect_mechanical_replay_state(run_b)
+        .unwrap()
+        .actions;
+    assert!(
+        run_b_actions.is_empty(),
+        "Run B must not insert an action row when blocked by cross-run effect barrier"
+    );
+}
+
+#[test]
+fn t_a01_103_pause_acked_then_epoch_crash_recovers_to_paused_and_frees_slot_plus_cancel() {
+    let dir = local_test_dir("a01-103-pause-kill").unwrap();
+    let (f, create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:pause-kill").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "rows",
+                "kind": "for_each",
+                "items": {"source": "path", "path": "/input/rows"},
+                "max_items": 10,
+                "batch_size": 1,
+                "body": {
+                    "id": "observe-row",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/rows/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0xF019_A103);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    // Initial daemon boot sequence so DaemonRecoveryStarted exists at epoch 1 (real daemon crash increments epoch to 2).
+    let (_, prev_1, ev_1) = f
+        .store
+        .enter_daemon_recovery("boot-epoch-1", DaemonInstanceId::from_u128(0x1))
+        .unwrap();
+    f.store
+        .finish_daemon_recovery(prev_1, ev_1.event_id, Vec::new())
+        .unwrap();
+    let run_id = workflow_run::RUN;
+    f.store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let started = f
+        .store
+        .start_prepared_workflow_run(
+            f.envelope(500, run_id.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+    let state = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    let worker_id = state.worker.replay_worker_id;
+    let commit = admit_replay(&f.store, pool, worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            worker_id,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+        )
+        .unwrap();
+
+    // PauseRun acked while worker is actively running -> run is 'blocked' (pause intention).
+    let paused = f
+        .store
+        .pause_run(PauseRunRequest {
+            command_id: CommandId::from_u128(0x00A1_0301),
+            request_id: RequestId::from_u128(0x00A1_0301),
+            actor_id: caller.actor_id.clone(),
+            authority_generation: f.store.active_authority_generation().unwrap(),
+            run_id,
+            expected_revision: started.receipt().new_revision,
+            activities_reconciled: true,
+            reason: "pause before crash".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(paused.state, RunState::Blocked);
+
+    // Simulate daemon SIGKILL BEFORE handle_non_running_checkpoint ran, followed by restart recovery!
+    let (_d_row, prev_mode, started_ev) = f
+        .store
+        .enter_daemon_recovery("boot-epoch-2", DaemonInstanceId::from_u128(0x2))
+        .unwrap();
+    f.store
+        .finish_daemon_recovery(prev_mode, started_ev.event_id, Vec::new())
+        .unwrap();
+
+    let after_restart = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(
+        after_restart.run_state, "paused",
+        "pause-intended blocked replay run must recover cleanly to paused on restart"
+    );
+    assert!(
+        after_restart.active_reservation.is_none(),
+        "stale slot reservation from dead epoch must be released on recovery"
+    );
+
+    // CancelRun from paused must reach Cancelled cleanly OR ResumeRun must requeue cleanly.
+    let resumed = f
+        .store
+        .resume_run(ResumeRunRequest {
+            command_id: CommandId::from_u128(0x00A1_0302),
+            request_id: RequestId::from_u128(0x00A1_0302),
+            actor_id: caller.actor_id.clone(),
+            authority_generation: f.store.active_authority_generation().unwrap(),
+            run_id,
+            expected_revision: after_restart.run_revision,
+            reason: "resume after pause-kill recovery".to_owned(),
+        })
+        .expect("ResumeRun after pause-kill recovery must succeed");
+    assert_eq!(resumed.state, RunState::Running);
+
+    let active = f.store.list_active_mechanical_replay_runs().unwrap();
+    assert!(active.contains(&run_id));
+    let requeued = f
+        .store
+        .recover_or_requeue_mechanical_worker(run_id)
+        .unwrap();
+    assert_eq!(requeued, Some(worker_id));
+
+    // Also test: CancelRun leaving run 'cancelling' across epoch crash -> recovers to 'cancelled'.
+    let commit_2 = admit_replay(&f.store, pool, worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            worker_id,
+            commit_2.reservation_id,
+            commit_2.lease.lease_id,
+            commit_2.lease.fence,
+        )
+        .unwrap();
+    let cancelling = f
+        .store
+        .cancel_run(CancelRunRequest {
+            command_id: CommandId::from_u128(0x00A1_0303),
+            request_id: RequestId::from_u128(0x00A1_0303),
+            actor_id: caller.actor_id,
+            authority_generation: f.store.active_authority_generation().unwrap(),
+            run_id,
+            expected_revision: resumed.revision,
+            reconcile_immediately: true,
+            reason: "cancel before epoch crash".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(cancelling.state, RunState::Cancelling);
+
+    let (_d_row3, prev_mode3, started_ev3) = f
+        .store
+        .enter_daemon_recovery("boot-epoch-3", DaemonInstanceId::from_u128(0x3))
+        .unwrap();
+    f.store
+        .finish_daemon_recovery(prev_mode3, started_ev3.event_id, Vec::new())
+        .unwrap();
+
+    let after_cancel_restart = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(after_cancel_restart.run_state, "cancelled");
+    assert!(after_cancel_restart.active_reservation.is_none());
+}
+
+#[test]
+fn t_func_auto_done_02_store_guard_false_and_unknown_transitions() {
+    for (label, done, expected_state, expected_deadline_state) in [
+        (
+            "false -> failed DONE_NOT_MET",
+            unleash_domain::GuardTruth::False,
+            "failed",
+            "cancelled",
+        ),
+        (
+            "unknown -> blocked GUARD_UNKNOWN",
+            unleash_domain::GuardTruth::Unknown,
+            "blocked",
+            "armed",
+        ),
+    ] {
+        let dir = local_test_dir("done02-store").unwrap();
+        let (f, create, caller) = workflow_run::prepare(
+            StoreConfig::new(dir.path()),
+            ActorId::new("user:done02-store").unwrap(),
+            AgentLevel::N,
+            |w, s, p| {
+                s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+                w["schema_version"] = json!("unleash.workflow.v1.2");
+                w["model_policy"] = json!("forbidden");
+                w["bindings"] = json!({});
+                w["budget"] = json!({
+                    "max_duration_seconds": 86400,
+                    "max_step_activations": 20,
+                    "max_llm_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_microusd": 0,
+                    "max_agent_executions": 0,
+                    "max_concurrent_action_executions": 1
+                });
+                w["body"] = json!({
+                    "id": "seq",
+                    "kind": "sequence",
+                    "steps": [{
+                        "id": "a1",
+                        "kind": "action",
+                        "operation": {"id": "fixture.observe-row", "version": 1},
+                        "contract_profile": {"id": "fixture.observation", "version": 1},
+                        "scope_key": "implementation",
+                        "inputs": {},
+                        "timeout_seconds": 30,
+                        "max_attempts": 1,
+                        "retry_policy": "never"
+                    }]
+                });
+                w["completion"] =
+                    json!({"success_when": {"op": "exists", "path": "/results/seq/outputs"}});
+            },
+        );
+        let pool = PoolId::from_u128(0xF019_D002);
+        f.store
+            .configure_execution_pool(ExecutionPoolParams {
+                pool_id: pool,
+                ..ExecutionPoolParams::default()
+            })
+            .unwrap();
+        let run_id = workflow_run::RUN;
+        f.store
+            .create_prepared_workflow_run(create, caller.clone())
+            .unwrap();
+        f.store
+            .start_prepared_workflow_run(
+                f.envelope(600, run_id.as_uuid(), Revision::new(1), "StartRun"),
+                caller,
+            )
+            .unwrap();
+        let state = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+        let commit = admit_replay(&f.store, pool, state.worker.replay_worker_id);
+        f.store
+            .start_mechanical_replay_worker(
+                state.worker.replay_worker_id,
+                commit.reservation_id,
+                commit.lease.lease_id,
+                commit.lease.fence,
+            )
+            .unwrap();
+
+        f.store
+            .complete_mechanical_replay_run_with_guard(
+                run_id,
+                state.worker.replay_worker_id,
+                commit.reservation_id,
+                commit.lease.lease_id,
+                commit.lease.fence,
+                done,
+                Some("guard evaluation verdict"),
+            )
+            .unwrap();
+
+        let after = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+        assert_eq!(after.run_state, expected_state, "{label}");
+        assert!(
+            after.active_reservation.is_none(),
+            "{label} frees reservation"
+        );
+        assert_eq!(after.worker.state, "ended", "{label} ends worker");
+
+        let deadline_state: String = f
+            .store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT state FROM workflow_timers WHERE run_id = ?1 AND timer_kind = 'run_deadline' AND step_id IS NULL",
+                    [run_id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            deadline_state, expected_deadline_state,
+            "{label} deadline state"
+        );
+    }
+}
+
+#[test]
+fn t_a01_306_repeated_replay_eligibility_and_checkpoint_never_leak_preparation_pins() {
+    let dir = local_test_dir("a01-306-pins").unwrap();
+    let (f, create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:a01-306").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "seq",
+                "kind": "sequence",
+                "steps": [{
+                    "id": "a1",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }]
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/seq/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0xF019_A306);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    let run_id = workflow_run::RUN;
+    f.store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(700, run_id.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    let state = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    let worker_id = state.worker.replay_worker_id;
+
+    for _ in 0..4 {
+        f.store
+            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, |tx, _| {
+                tx.execute(
+                    "UPDATE admission_source_clock SET revision = revision + 1 WHERE singleton = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let ev = f
+            .store
+            .observe_replay_worker_eligibility(worker_id)
+            .unwrap()
+            .expect("eligibility observed");
+        let ref_count: i64 = f
+            .store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM object_references
+                     WHERE owner_kind = 'evidence' AND owner_id = ?1 AND state = 'live'",
+                    [ev.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            ref_count, 1,
+            "chaque évidence d'éligibilité créée doit publier sa référence vivante"
+        );
+    }
+
+    let held_pins: i64 = f
+        .store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM object_pins
+                 WHERE pin_kind = 'preparation' AND state IN ('held', 'reconciling')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        held_pins, 0,
+        "A01-306: aucune épingle preparation ne doit rester bloquée en held après observation already_live"
+    );
+
+    let commit = admit_replay(&f.store, pool, worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            worker_id,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+        )
+        .unwrap();
+
+    // Pré-insérer l'objet CAS du payload de checkpoint pour exercer already_live == true côté checkpoint aussi.
+    let ck_payload = json!({
+        "schema_version": 1,
+        "kind": "mechanical_replay_checkpoint",
+        "replay_worker_id": worker_id,
+        "run_id": run_id,
+        "fence": commit.lease.fence,
+    });
+    let ck_bytes = unleash_protocol::canonicalize_to_vec(&ck_payload).unwrap();
+    let ck_hash = unleash_domain::Sha256Digest::from_bytes(&ck_bytes);
+    let ck_prep = f
+        .store
+        .prepare_object(unleash_store::PrepareObjectRequest {
+            object_hash: ck_hash,
+            byte_length: u64::try_from(ck_bytes.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: "evidence".to_owned(),
+            owner_id: "preseeded-checkpoint".to_owned(),
+        })
+        .unwrap();
+    f.store
+        .write_prepared_object_bytes(&ck_prep, &ck_bytes)
+        .unwrap();
+    f.store
+        .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+            object_hash: ck_hash,
+            pin_id: ck_prep.pin_id,
+            object_generation: ck_prep.object_generation,
+            owner_kind: "evidence".to_owned(),
+            owner_id: "preseeded-checkpoint".to_owned(),
+            source_field: "object_hash".to_owned(),
+        })
+        .unwrap();
+
+    f.store
+        .checkpoint_mechanical_replay_worker(
+            worker_id,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+            unleash_domain::WaitReason::WaitingOwner,
+            true,
+        )
+        .unwrap();
+
+    let held_after_ck: i64 = f
+        .store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM object_pins
+                 WHERE pin_kind = 'preparation' AND state IN ('held', 'reconciling')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        held_after_ck, 0,
+        "A01-306: checkpoint_mechanical_replay_worker ne doit jamais fuir une épingle preparation"
+    );
 }

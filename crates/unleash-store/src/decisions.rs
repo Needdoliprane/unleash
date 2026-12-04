@@ -3700,6 +3700,29 @@ impl UnleashStore {
         })
     }
 
+    /// Indique si au moins une invocation de contrôle `ManagerWakeupQueued` est en file.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture échoue.
+    pub fn has_queued_manager_wakeups(&self) -> Result<bool, StoreError> {
+        self.read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                      FROM invocations i
+                      JOIN events e ON e.event_id = i.trigger_event_id
+                     WHERE i.state = 'queued'
+                       AND i.wait_reason IS NULL
+                       AND i.admission_class = 'control'
+                       AND e.event_type = 'ManagerWakeupQueued'
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+    }
+
     /// Consomme les messages humains et items mailbox en attente pour les managers (`N+1`/`N+2`),
     /// applique le contrôle de chaîne `decision_chains`, crée l'invocation `control` bornée
     /// (ou bloque sur `DecisionStalled`) et atteste son éligibilité dans le même pool global (`FUN-012`).
@@ -5477,12 +5500,114 @@ fn ensure_wakeup_observer_principal_tx(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
 ) -> Result<(), StoreError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM principals
+             WHERE principal_id = ?1
+               AND principal_kind = 'system'
+               AND actor_id = ?1
+               AND state = 'active'
+         )",
+        [MANAGER_WAKEUP_OBSERVER_PRINCIPAL],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
     tx.execute(
-        "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
-         VALUES(?1, 'system', ?1, 'active', ?2)",
+        "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+         VALUES(?1, 'system', ?1, 'active', ?2)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           principal_kind = 'system',
+           actor_id = ?1,
+           state = 'active'",
         params![MANAGER_WAKEUP_OBSERVER_PRINCIPAL, now_ms.as_i64()],
     )?;
     Ok(())
+}
+
+/// Rafraîchit, dans la même transaction writer et au `admission_source_clock` courant,
+/// les observations d'éligibilité manquantes ou décalées des réveils managers en file.
+pub(crate) fn refresh_queued_manager_wakeup_eligibility_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now_ms: TimestampMs,
+    allow_principal_insert: bool,
+) -> Result<bool, StoreError> {
+    if daemon.mode != DaemonMode::Ready {
+        return Ok(false);
+    }
+    let queued: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.invocation_id, i.revision, m.content_hash
+               FROM invocations i
+               JOIN context_manifests m ON m.manifest_id = i.context_manifest_id
+               JOIN events e ON e.event_id = i.trigger_event_id
+              WHERE i.state = 'queued'
+                AND i.wait_reason IS NULL
+                AND i.admission_class = 'control'
+                AND e.event_type = 'ManagerWakeupQueued'
+              ORDER BY i.queued_at_ms ASC, i.invocation_id ASC",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if queued.is_empty() {
+        return Ok(false);
+    }
+    if allow_principal_insert {
+        ensure_wakeup_observer_principal_tx(tx, now_ms)?;
+    } else {
+        let has_principal: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM principals
+                 WHERE principal_id = ?1 AND principal_kind IN ('service', 'system') AND state = 'active'
+             )",
+            [MANAGER_WAKEUP_OBSERVER_PRINCIPAL],
+            |r| r.get(0),
+        )?;
+        if !has_principal {
+            return Ok(false);
+        }
+    }
+    let source_revision = read_admission_source_revision_conn(tx)?;
+    let mut refreshed = false;
+    for (inv_str, rev_raw, hash_str) in queued {
+        let invocation_id: InvocationId = inv_str.parse()?;
+        let rev_u64 = u64::try_from(rev_raw).map_err(|_| {
+            StoreError::InvariantViolation("révision invocation négative".to_owned())
+        })?;
+        let unit_revision = Revision::new(rev_u64);
+        let unit = AdmissionUnit::Invocation(invocation_id);
+        let binding =
+            crate::admission::eligibility_binding(unit, unit_revision, daemon, source_revision);
+        if crate::admission::current_eligibility(tx, &binding, now_ms)?.is_some_and(|obs| {
+            crate::admission::verified_evidence_producer(tx, obs.evidence, &binding).is_ok()
+        }) {
+            continue;
+        }
+        let object_hash = hash_str.parse::<Sha256Digest>()?;
+        let evidence_id = config.id_generator.new_uuid();
+        record_eligibility(
+            tx,
+            now_ms,
+            &AdmissionEligibilityObservation {
+                evidence_id,
+                observer_principal_id: MANAGER_WAKEUP_OBSERVER_PRINCIPAL.to_owned(),
+                object_hash,
+                unit,
+                unit_revision,
+                source_revision,
+                authority_generation: daemon.authority_generation,
+                daemon_epoch: daemon.daemon_epoch,
+                valid_until: TimestampMs::new(now_ms.as_i64().saturating_add(60_000)),
+                urgency: AdmissionUrgency::UrgentControl,
+            },
+        )?;
+        refreshed = true;
+    }
+    Ok(refreshed)
 }
 
 fn read_admission_source_revision_conn(conn: &Connection) -> Result<Revision, StoreError> {

@@ -4069,7 +4069,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
         )
         .unwrap();
         tx.execute(
-            "UPDATE invocations SET state = 'running' WHERE invocation_id = ?1",
+            "UPDATE invocations SET state = 'running', wait_reason = NULL WHERE invocation_id = ?1",
             [inv_id.to_string()],
         )
         .unwrap();

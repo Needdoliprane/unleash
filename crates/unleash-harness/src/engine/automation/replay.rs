@@ -237,6 +237,9 @@ pub trait ReplayActionPort {
     ) -> Result<(), AutomationError> {
         Ok(())
     }
+
+    /// Trace optionnelle de fin d'activation d'un nœud AST (ex. qualification dry-run).
+    fn on_node_completed(&mut self, _node_id: &str, _succeeded: bool) {}
 }
 
 /// Registre des barrières d'effets logiques empêchant tout retry aveugle sur `OutcomeUnknown`
@@ -748,21 +751,14 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
     )
 }
 
-/// Exécute une procédure mécanique (`v1.1` ou `v1.2`) avec ou sans nœud `for_each`,
-/// sous `ModelPolicy::Forbidden`, barrière `EffectBarrierRegistry` et capacités qualifiées.
-///
-/// # Errors
-/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
-/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
-pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+fn preflight_mechanical_replay<P: ModelCallPort>(
     definition: &Definition,
     items: &[Value],
     budget: &ReplayExecutionBudget,
-    action_port: &mut A,
-    gate: &mut ModelDispatchGate<'_, P>,
-    effect_barrier: &mut EffectBarrierRegistry,
+    gate: &ModelDispatchGate<'_, P>,
+    effect_barrier: &EffectBarrierRegistry,
     capabilities: &[OperationCapability],
-) -> Result<ForEachExecutionResult, AutomationError> {
+) -> Result<u64, AutomationError> {
     if !matches!(definition.profile(), Profile::V1_1 | Profile::V1_2) {
         return Err(AutomationError::ModePolicyMismatch {
             reason: "le replay mécanique exige le profil unleash.workflow.v1.1 ou v1.2".to_owned(),
@@ -796,9 +792,7 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
     let step_limit = budget
         .max_steps
         .min(definition.budget().max_step_activations().get());
-    let preflight_steps = precheck_replay_bounds(definition.body(), items, budget, step_limit)?;
-    let _ = preflight_steps;
-
+    let _preflight_steps = precheck_replay_bounds(definition.body(), items, budget, step_limit)?;
     check_items_byte_budget(items, budget.max_bytes)?;
 
     // Pré-contrôle strict (`REQ-AUTO-011`, R1) : tout effet du workflow encore
@@ -820,19 +814,32 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
             });
         }
     }
+    Ok(step_limit)
+}
 
-    // Cas racine `for_each` vide sans enveloppe : conserve la sortie vide exacte à zéro activation.
-    if items.is_empty() && matches!(definition.body().kind(), NodeKind::ForEach(_)) {
-        return Ok(ForEachExecutionResult {
-            item_count: 0,
-            completed_count: 0,
-            batch_count: 0,
-            all_items_completed: true,
-            batches: Vec::new(),
-            model_dispatch_count: gate.dispatch_count(),
-            model_denied_attempt_count: gate.denied_attempt_count(),
-        });
-    }
+/// Exécute une procédure mécanique (`v1.1` ou `v1.2`) avec ou sans nœud `for_each`,
+/// sous `ModelPolicy::Forbidden`, barrière `EffectBarrierRegistry` et capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
+/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
+pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
+    let step_limit = preflight_mechanical_replay(
+        definition,
+        items,
+        budget,
+        gate,
+        effect_barrier,
+        capabilities,
+    )?;
 
     let mut ctx = ReplayAstContext {
         workflow_id: definition.workflow_id().as_str(),
@@ -852,7 +859,35 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
         is_root_for_each: matches!(definition.body().kind(), NodeKind::ForEach(_)),
     };
 
+    // Cas racine `for_each` vide sans enveloppe : conserve la sortie vide exacte à zéro activation,
+    // puis évalue malgré tout la garde finale (`completion.success_when`).
+    if items.is_empty() && matches!(definition.body().kind(), NodeKind::ForEach(_)) {
+        let empty_out = serde_json::json!({
+            "status": "succeeded",
+            "outputs": {
+                "item_count": 0,
+                "completed_count": 0,
+                "batch_count": 0,
+                "all_items_completed": true,
+            }
+        });
+        let _ = ctx
+            .results
+            .insert(definition.body().id().as_str().to_owned(), empty_out);
+        evaluate_completion_guard(definition, &ctx)?;
+        return Ok(ForEachExecutionResult {
+            item_count: 0,
+            completed_count: 0,
+            batch_count: 0,
+            all_items_completed: true,
+            batches: Vec::new(),
+            model_dispatch_count: gate.dispatch_count(),
+            model_denied_attempt_count: gate.denied_attempt_count(),
+        });
+    }
+
     ctx.execute_node(definition.body(), &ExecutionFrame::Root)?;
+    evaluate_completion_guard(definition, &ctx)?;
 
     Ok(ForEachExecutionResult {
         item_count: ctx.total_items,
@@ -863,6 +898,30 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
         model_dispatch_count: gate.dispatch_count(),
         model_denied_attempt_count: gate.denied_attempt_count(),
     })
+}
+
+fn evaluate_completion_guard<A: ReplayActionPort>(
+    definition: &Definition,
+    ctx: &ReplayAstContext<'_, A>,
+) -> Result<(), AutomationError> {
+    match evaluate_guard(definition.success_when(), &|path| ctx.read_projection(path)) {
+        Ok(GuardTruth::True) => Ok(()),
+        Ok(GuardTruth::False) => Err(AutomationError::DoneNotMet {
+            reason: format!(
+                "garde de complétion non satisfaite pour `{}`",
+                definition.workflow_id().as_str()
+            ),
+        }),
+        Ok(GuardTruth::Unknown) => Err(AutomationError::GuardUnknown {
+            reason: format!(
+                "garde de complétion indéterminée pour `{}`",
+                definition.workflow_id().as_str()
+            ),
+        }),
+        Err(err) => Err(AutomationError::ContractViolation {
+            reason: err.to_string(),
+        }),
+    }
 }
 
 fn contains_for_each(node: &Node) -> bool {
@@ -1127,8 +1186,9 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     return resolve_json_pointer(&self.top_items_value, sub)
                         .map_or(ProjectionRead::Absent, ProjectionRead::Present);
                 }
-                None
+                return ProjectionRead::Unknown;
             }
+            (Root::Facts, _) => return ProjectionRead::Unknown,
             (Root::Items, "items") => {
                 let (loop_id, rest) = suffix.split_once('/').unwrap_or((suffix, ""));
                 let Some(scope_val) = self.item_scopes.get(loop_id) else {
@@ -1159,7 +1219,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         node: &Node,
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
-        match node.kind() {
+        let res = match node.kind() {
             NodeKind::Action(action) => self.execute_action_node(node.id().as_str(), action, frame),
             NodeKind::Sequence(seq) => {
                 self.account_step()?;
@@ -1177,14 +1237,20 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             NodeKind::Choice(choice) => self.execute_choice_node(node.id().as_str(), choice, frame),
             NodeKind::Repeat(repeat) => self.execute_repeat_node(node.id().as_str(), repeat, frame),
             NodeKind::ForEach(fe) => self.execute_for_each_node(node.id().as_str(), fe, frame),
-            NodeKind::Fail(fail) => Err(AutomationError::ContractViolation {
-                reason: format!("{}: {}", fail.code(), fail.message().as_str()),
-            }),
+            NodeKind::Fail(fail) => {
+                self.account_step()?;
+                Err(AutomationError::ContractViolation {
+                    reason: format!("{}: {}", fail.code(), fail.message().as_str()),
+                })
+            }
             NodeKind::Task(_) => Err(AutomationError::ModelCallsForbidden {
                 kind: crate::engine::automation::ModelRequestKind::TextGeneration,
                 caller: node.id().as_str().to_owned(),
             }),
-        }
+        };
+        self.action_port
+            .on_node_completed(node.id().as_str(), res.is_ok());
+        res
     }
 
     fn execute_parallel_node(
@@ -1194,6 +1260,16 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         frame: &ExecutionFrame,
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
+        let total_branches = par.branches().len();
+        let threshold = match par.join() {
+            Join::All => total_branches,
+            Join::AnySuccess => 1,
+            Join::Quorum => par
+                .required_successes()
+                .and_then(|c| usize::try_from(c.get()).ok())
+                .unwrap_or(1)
+                .min(total_branches),
+        };
         let pre_results = self.results.clone();
         let pre_unknown: BTreeSet<String> = self
             .effect_barrier
@@ -1204,13 +1280,16 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let mut successes = 0_usize;
         let mut first_err: Option<AutomationError> = None;
 
-        for branch in par.branches() {
+        for (idx, branch) in par.branches().enumerate() {
             // Isolation par branche parallèle : chaque branche lit l'instantané pré-parallel.
             self.results = pre_results.clone();
             match self.execute_node(branch, frame) {
                 Ok(out) => {
                     successes += 1;
                     let _ = branch_outputs.insert(branch.id().as_str().to_owned(), out);
+                    if successes >= threshold {
+                        break;
+                    }
                 }
                 Err(err) => {
                     let branch_recorded_unknown = self
@@ -1239,6 +1318,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                    let remaining = total_branches.saturating_sub(idx + 1);
+                    if successes.saturating_add(remaining) < threshold {
+                        break;
+                    }
                 }
             }
         }
@@ -1251,18 +1334,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         {
             return Err(AutomationError::UnresolvedEffect { effect_key });
         }
-        let joined = match par.join() {
-            Join::All => successes == par.branches().len(),
-            Join::AnySuccess => successes >= 1,
-            Join::Quorum => {
-                let threshold = par
-                    .required_successes()
-                    .and_then(|c| usize::try_from(c.get()).ok())
-                    .unwrap_or(1);
-                successes >= threshold
-            }
-        };
-        if !joined {
+        if successes < threshold {
             return Err(
                 first_err.unwrap_or_else(|| AutomationError::ContractViolation {
                     reason: format!("jointure parallèle non satisfaite pour `{node_id}`"),
@@ -1561,10 +1633,23 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let key = frame.item_barrier_key(self.workflow_id, leaf_id);
         match self.effect_barrier.state(&key) {
             Some(ActionState::ObservedSuccess) => {
-                let out = serde_json::json!({
-                    "status": "succeeded",
-                    "outputs": { "replayed_confirmed": true },
-                });
+                let out = match frame {
+                    ExecutionFrame::AfterBatch { summary, .. } => serde_json::json!({
+                        "status": "succeeded",
+                        "outputs": {
+                            "replayed_confirmed": true,
+                            "batch_start": summary.start_index,
+                            "batch_end": summary.end_exclusive,
+                        },
+                    }),
+                    ExecutionFrame::Root | ExecutionFrame::Item { .. } => serde_json::json!({
+                        "status": "succeeded",
+                        "outputs": {
+                            "replayed_confirmed": true,
+                            "mutation_count": 1,
+                        },
+                    }),
+                };
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 return Ok(out);
             }
@@ -1601,41 +1686,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 ..
             } => {
                 let _ = is_composite_after;
-                match self
-                    .action_port
-                    .execute_batch_hook_with_key(leaf_id, summary, &key)
-                {
-                    Ok(()) => {
-                        self.effect_barrier.mark_succeeded(key);
-                        let out = serde_json::json!({
-                            "status": "succeeded",
-                            "outputs": {
-                                "batch_start": summary.start_index,
-                                "batch_end": summary.end_exclusive,
-                            },
-                        });
-                        let _ = self.results.insert(leaf_id.to_owned(), out.clone());
-                        Ok(out)
-                    }
-                    Err(AutomationError::UnresolvedEffect { effect_key }) => {
-                        self.effect_barrier
-                            .mark_unknown_with_alias(key, &effect_key);
-                        Err(AutomationError::UnresolvedEffect { effect_key })
-                    }
-                    Err(AutomationError::BusinessPostconditionFailed {
-                        detail,
-                        locked_effect_key,
-                    }) => {
-                        if let Some(logical) = &locked_effect_key {
-                            self.effect_barrier.mark_unknown_with_alias(key, logical);
-                        }
-                        Err(AutomationError::BusinessPostconditionFailed {
-                            detail,
-                            locked_effect_key,
-                        })
-                    }
-                    Err(other) => Err(other),
-                }
+                self.execute_after_batch_action(leaf_id, key, summary)
             }
             ExecutionFrame::Root => self.dispatch_item_action(
                 leaf_id,
@@ -1653,6 +1704,49 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 action.scope_key().as_str(),
                 &key,
             ),
+        }
+    }
+
+    fn execute_after_batch_action(
+        &mut self,
+        leaf_id: &str,
+        key: String,
+        summary: &BatchSummary,
+    ) -> Result<Value, AutomationError> {
+        match self
+            .action_port
+            .execute_batch_hook_with_key(leaf_id, summary, &key)
+        {
+            Ok(()) => {
+                self.effect_barrier.mark_succeeded(key);
+                let out = serde_json::json!({
+                    "status": "succeeded",
+                    "outputs": {
+                        "batch_start": summary.start_index,
+                        "batch_end": summary.end_exclusive,
+                    },
+                });
+                let _ = self.results.insert(leaf_id.to_owned(), out.clone());
+                Ok(out)
+            }
+            Err(AutomationError::UnresolvedEffect { effect_key }) => {
+                self.effect_barrier
+                    .mark_unknown_with_alias(key, &effect_key);
+                Err(AutomationError::UnresolvedEffect { effect_key })
+            }
+            Err(AutomationError::BusinessPostconditionFailed {
+                detail,
+                locked_effect_key,
+            }) => {
+                if let Some(logical) = &locked_effect_key {
+                    self.effect_barrier.mark_unknown_with_alias(key, logical);
+                }
+                Err(AutomationError::BusinessPostconditionFailed {
+                    detail,
+                    locked_effect_key,
+                })
+            }
+            Err(other) => Err(other),
         }
     }
 

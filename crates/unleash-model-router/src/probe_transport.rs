@@ -21,13 +21,13 @@ use unleash_action_broker::{
 use unleash_domain::{ActionId, ClockPort, DataLocality, DispatchId, SecretRef, Sha256Digest};
 use unleash_protocol::provider_probe::{
     ProbeTerminalKind, ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
-    REMOTE_PROBE_RATE_LIMITED_UNMAPPED, RemoteProbeDialect, RemoteProbePlacement,
-    RemoteProbeRequestBinding, admitted_remote_probe_digest,
+    REMOTE_PROBE_RATE_LIMITED, REMOTE_PROBE_RATE_LIMITED_UNMAPPED, RemoteProbeDialect,
+    RemoteProbePlacement, RemoteProbeRequestBinding, admitted_remote_probe_digest,
 };
 use zeroize::Zeroizing;
 
 use crate::provider_answer::{ModelDivergence, RefusedByProvider};
-use crate::transport::{BrokerDispatch, ProfileRef, RateLimited, TransportError};
+use crate::transport::{BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError};
 
 use exchange::{ExchangeFailure, Exchanged, FrozenExchange, exchange};
 
@@ -333,6 +333,33 @@ pub async fn execute_remote_probe(
     take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
     roots: &ProbeTlsRoots,
 ) -> Result<ProbeExecution, ProbeTransportError> {
+    execute_remote_probe_inner(request, dispatch, port, take_permit, roots, false).await
+}
+
+/// Exécute une sonde distante avec reprise bornée sur HTTP 429 (`F012-R02` / `Q-07`) :
+/// au plus 3 tentatives, respect de `Retry-After` (<= 300 s) ou backoff exponentiel borné,
+/// puis échec terminal certain sans effet (`provider_rate_limited`).
+///
+/// # Errors
+/// Même contrat d'erreur locale que [`execute_remote_probe`].
+pub async fn execute_remote_probe_with_retry(
+    request: FrozenProbeRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ProbeObservationPort,
+    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
+    roots: &ProbeTlsRoots,
+) -> Result<ProbeExecution, ProbeTransportError> {
+    execute_remote_probe_inner(request, dispatch, port, take_permit, roots, true).await
+}
+
+async fn execute_remote_probe_inner(
+    request: FrozenProbeRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ProbeObservationPort,
+    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
+    roots: &ProbeTlsRoots,
+    retry_on_rate_limit: bool,
+) -> Result<ProbeExecution, ProbeTransportError> {
     Box::pin(async move {
         let executor = ProbeExecutor {
             digest: request.digest,
@@ -342,6 +369,7 @@ pub async fn execute_remote_probe(
             port,
             take_permit: Mutex::new(Some(Box::new(take_permit) as TakePermit)),
             roots: roots.clone(),
+            retry_on_rate_limit,
             consumed: AtomicBool::new(false),
             refusal: Mutex::new(None),
             rate_limit: Mutex::new(None),
@@ -394,6 +422,7 @@ struct ProbeExecutor<'a> {
     port: &'a dyn ProbeObservationPort,
     take_permit: Mutex<Option<TakePermit>>,
     roots: ProbeTlsRoots,
+    retry_on_rate_limit: bool,
     consumed: AtomicBool,
     refusal: Mutex<Option<RefusedByProvider>>,
     rate_limit: Mutex<Option<RateLimited>>,
@@ -523,12 +552,102 @@ impl ProbeExecutor<'_> {
                     dispatch_id,
                     retry_after,
                 });
-                ActionExecutionFailure::OutcomeUnknown {
-                    dispatch_id,
-                    reason: REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
+                if self.retry_on_rate_limit {
+                    ActionExecutionFailure::ConfirmedFailureNoEffect {
+                        dispatch_id,
+                        reason: REMOTE_PROBE_RATE_LIMITED.into(),
+                    }
+                } else {
+                    ActionExecutionFailure::OutcomeUnknown {
+                        dispatch_id,
+                        reason: REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
+                    }
                 }
             }
             ExchangeFailure::Unknown => unknown(),
+        }
+    }
+
+    fn rate_limit_retry_delay_ms(&self, attempt: u32, retry_after: RetryAfter) -> Option<u64> {
+        if !self.retry_on_rate_limit || attempt >= 3 {
+            return None;
+        }
+        match retry_after {
+            RetryAfter::BeyondLimit => None,
+            RetryAfter::Seconds(secs) => Some(secs.saturating_mul(1_000)),
+            RetryAfter::Unavailable => {
+                let base_ms = 1_000_u64
+                    .checked_shl(attempt.saturating_sub(1))
+                    .unwrap_or(4_000);
+                let min_jitter = 50_u64.min(base_ms);
+                let span = base_ms.saturating_sub(min_jitter).saturating_add(1);
+                let seed = self.clock.now_ms().as_i64().unsigned_abs()
+                    ^ (u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                Some(min_jitter.saturating_add(seed % span))
+            }
+        }
+    }
+}
+
+impl ProbeExecutor<'_> {
+    async fn execute_with_rate_limit_retries(
+        &self,
+        dispatch_id: DispatchId,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secret: &ResolvedSecret,
+    ) -> Result<Exchanged, ActionExecutionFailure> {
+        let denied = || ActionExecutionFailure::ConfirmedFailureNoEffect {
+            dispatch_id,
+            reason: BINDING_REJECTED.into(),
+        };
+        let unknown = || ActionExecutionFailure::OutcomeUnknown {
+            dispatch_id,
+            reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
+        };
+        let mut attempt = 1_u32;
+        loop {
+            if !self.bound(intent, decision, std::slice::from_ref(secret)) {
+                return Err(denied());
+            }
+            let credential = self.credential(secret).ok_or_else(denied)?;
+            let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
+            match exchange(
+                FrozenExchange {
+                    url: &self.request.url,
+                    dialect: self.request.dialect,
+                    body: &self.request.body,
+                    credential,
+                    connect_ms: self.request.connect_ms,
+                    total_ms: self.request.total_ms,
+                },
+                remaining_ms,
+                &self.roots,
+            )
+            .await
+            {
+                Ok(exchanged) => return Ok(exchanged),
+                Err(failure @ ExchangeFailure::RateLimited { retry_after }) => {
+                    let mapped = self.record_exchange_failure(dispatch_id, &failure);
+                    let Some(delay_ms) = self.rate_limit_retry_delay_ms(attempt, retry_after)
+                    else {
+                        return Err(mapped);
+                    };
+                    let Some(left_ms) = self.remaining_ms(intent, decision) else {
+                        return Err(mapped);
+                    };
+                    if delay_ms >= left_ms {
+                        return Err(mapped);
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(failure) => {
+                    return Err(self.record_exchange_failure(dispatch_id, &failure));
+                }
+            }
         }
     }
 }
@@ -577,8 +696,7 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
             if secret.expose_for_transport().is_empty() {
                 return Err(denied());
             }
-            let credential = self.credential(secret).ok_or_else(denied)?;
-            let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
+
             let Exchanged {
                 body_digest,
                 outcome_digest,
@@ -586,20 +704,9 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 reported_model,
                 usage,
                 usage_incoherent,
-            } = exchange(
-                FrozenExchange {
-                    url: &self.request.url,
-                    dialect: self.request.dialect,
-                    body: &self.request.body,
-                    credential,
-                    connect_ms: self.request.connect_ms,
-                    total_ms: self.request.total_ms,
-                },
-                remaining_ms,
-                &self.roots,
-            )
-            .await
-            .map_err(|failure| self.record_exchange_failure(dispatch_id, &failure))?;
+            } = self
+                .execute_with_rate_limit_retries(dispatch_id, intent, decision, secret)
+                .await?;
             *self.divergence.lock().map_err(|_| unknown())? =
                 ModelDivergence::between(&self.request.model, reported_model.as_deref());
             let observation = ProbeObservation {

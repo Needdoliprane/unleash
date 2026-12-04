@@ -15,7 +15,8 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use unleash_domain::{
-    DaemonMode, Fence, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId, StreamId, WaitReason,
+    DaemonMode, Fence, GuardTruth, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId, StreamId,
+    WaitReason,
 };
 use unleash_harness::ast::{self, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;
@@ -36,11 +37,14 @@ use unleash_store::{
 
 use super::data::parse_profile_for_hash;
 use crate::broker_activity::BrokerActivity;
-use crate::execution_scheduler::schedule_replay_worker;
+use crate::execution_scheduler::schedule_replay_worker_with_wakeups;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered_with};
+use crate::managed_workers::ManagedWorkers;
 use crate::subscriptions::SubscriptionHub;
+use unleash_scheduler::{Decision, ExecutionUnit};
 
-const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const ERROR_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_LOCAL_PAYLOAD_BYTES: usize = 64;
 
 static ACTIVE_DRIVERS: OnceLock<Mutex<HashMap<(StreamId, RunId), Arc<AtomicBool>>>> =
@@ -67,6 +71,7 @@ struct MechanicalReplayRuntime {
     subscriptions: Arc<SubscriptionHub>,
     last_published_seq: Arc<AsyncMutex<Option<(StreamId, u64)>>>,
     activity: Arc<BrokerActivity>,
+    workers: ManagedWorkers,
     drain_started_tx: watch::Sender<bool>,
     mode: Arc<RwLock<DaemonMode>>,
     stream_id: StreamId,
@@ -79,6 +84,7 @@ impl MechanicalReplayRuntime {
             subscriptions: Arc::clone(&state.subscriptions),
             last_published_seq: Arc::clone(&state.last_published_seq),
             activity: Arc::clone(&state.broker_activity),
+            workers: state.invocation_workers.clone(),
             drain_started_tx: state.drain_started_tx.clone(),
             mode: Arc::clone(&state.mode),
             stream_id: state.stream_id,
@@ -88,6 +94,14 @@ impl MechanicalReplayRuntime {
     fn accepting(&self) -> bool {
         !*self.drain_started_tx.borrow()
             && *self.mode.read().unwrap_or_else(PoisonError::into_inner) == DaemonMode::Ready
+    }
+
+    fn wake_scheduler(&self) {
+        if self.accepting()
+            && let Some(sink) = self.workers.event_sink()
+        {
+            sink.wake_scheduler();
+        }
     }
 
     async fn publish_cursor(&self, cursor: EventCursor, hint: usize) {
@@ -101,6 +115,20 @@ impl MechanicalReplayRuntime {
             &[],
         )
         .await;
+    }
+
+    async fn publish_wakeup_batch(
+        &self,
+        batch: &unleash_store::decisions::ManagerWakeupBatchSummary,
+    ) {
+        for cursor in &batch.emitted_event_cursors {
+            self.publish_cursor(*cursor, 1).await;
+        }
+        if batch.emitted_event_cursors.is_empty()
+            && let Some(cursor) = batch.latest_event_cursor
+        {
+            self.publish_cursor(cursor, 1).await;
+        }
     }
 }
 
@@ -317,7 +345,62 @@ async fn handle_non_running_checkpoint(
     {
         runtime.publish_cursor(cursor, 2).await;
         stream_notify(runtime.stream_id).notify_waiters();
+        runtime.wake_scheduler();
     }
+}
+
+async fn try_admit_replay_worker_once(
+    store: Arc<UnleashStore>,
+    worker_id: ReplayWorkerId,
+    need_seed: bool,
+) -> Result<
+    Result<
+        (
+            Option<unleash_store::AdmissionCommit>,
+            Decision,
+            unleash_store::decisions::ManagerWakeupBatchSummary,
+            bool,
+        ),
+        StoreError,
+    >,
+    tokio::task::JoinError,
+> {
+    tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        if need_seed
+            && store
+                .observe_replay_worker_eligibility(worker_id)?
+                .is_none()
+        {
+            return Ok((
+                None,
+                Decision::Idle,
+                unleash_store::decisions::ManagerWakeupBatchSummary::default(),
+                false,
+            ));
+        }
+        let (admitted, decision, wakeups) = schedule_replay_worker_with_wakeups(&store, worker_id)?;
+        Ok((admitted, decision, wakeups, true))
+    })
+    .await
+}
+
+fn should_wake_after_replay_decision(
+    worker_id: ReplayWorkerId,
+    decision: &Decision,
+    wakeups: &unleash_store::decisions::ManagerWakeupBatchSummary,
+) -> bool {
+    !wakeups.queued_invocations.is_empty()
+        || matches!(
+            decision,
+            Decision::Admit(plan) if plan.unit != ExecutionUnit::ReplayWorker(worker_id)
+        )
+        || matches!(
+            decision,
+            Decision::Wait {
+                checkpoint: Some(_),
+                ..
+            }
+        )
 }
 
 async fn admit_and_start_worker(
@@ -327,36 +410,40 @@ async fn admit_and_start_worker(
     let worker_id = state.worker.replay_worker_id;
     let run_id = state.run_id;
     let notify = stream_notify(runtime.stream_id);
+    let mut changes = runtime.subscriptions.observe_internal();
     let mut drain_rx = runtime.drain_started_tx.subscribe();
+    let mut observed_rev = None;
 
     while runtime.accepting() {
-        let store = Arc::clone(&runtime.store);
-        let attempt = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-            let Some(_) = store.observe_replay_worker_eligibility(worker_id)? else {
-                return Ok(None);
-            };
-            let (admitted, _decision) = schedule_replay_worker(&store, worker_id)?;
-            Ok(admitted)
-        })
-        .await;
-        match attempt {
-            Ok(Ok(Some(commit))) => {
-                runtime.publish_cursor(commit.event_cursor, 2).await;
-                let active = unleash_store::ActiveMechanicalReservation {
-                    reservation_id: commit.reservation_id,
-                    lease_id: commit.lease.lease_id,
-                    fence: commit.lease.fence,
-                };
-                if !start_admitted_worker(runtime, worker_id, &active).await {
-                    return false;
+        let need_seed = observed_rev != Some(state.worker.revision);
+        match try_admit_replay_worker_once(Arc::clone(&runtime.store), worker_id, need_seed).await {
+            Ok(Ok((commit_opt, decision, wakeups, seeded))) => {
+                if seeded {
+                    observed_rev = Some(state.worker.revision);
                 }
-                state.active_reservation = Some(active);
-                return true;
-            }
-            Ok(Ok(None)) => {
+                runtime.publish_wakeup_batch(&wakeups).await;
+                if let Some(commit) = commit_opt {
+                    runtime.publish_cursor(commit.event_cursor, 2).await;
+                    let active = unleash_store::ActiveMechanicalReservation {
+                        reservation_id: commit.reservation_id,
+                        lease_id: commit.lease.lease_id,
+                        fence: commit.lease.fence,
+                    };
+                    if !start_admitted_worker(runtime, worker_id, &active).await {
+                        return false;
+                    }
+                    state.active_reservation = Some(active);
+                    return true;
+                }
+                if should_wake_after_replay_decision(worker_id, &decision, &wakeups) {
+                    runtime.wake_scheduler();
+                }
                 let Some(fresh) = load_replay_state(runtime, run_id).await else {
                     return false;
                 };
+                if fresh.worker.revision != state.worker.revision {
+                    observed_rev = None;
+                }
                 if fresh.run_state != "running" || fresh.worker.state != "queued" {
                     *state = fresh;
                     return state.run_state == "running"
@@ -366,6 +453,14 @@ async fn admit_and_start_worker(
                     biased;
                     _ = drain_rx.changed() => return false,
                     () = notify.notified() => {}
+                    notif = changes.changed() => {
+                        if notif.is_err() {
+                            if !runtime.accepting() {
+                                return false;
+                            }
+                            changes = runtime.subscriptions.observe_internal();
+                        }
+                    }
                     () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => {}
                 }
             }
@@ -374,7 +469,7 @@ async fn admit_and_start_worker(
                 tokio::select! {
                     biased;
                     _ = drain_rx.changed() => return false,
-                    () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => {}
+                    () = tokio::time::sleep(ERROR_RETRY_INTERVAL) => {}
                 }
             }
             Err(_) => return false,
@@ -441,8 +536,8 @@ async fn execute_replay_body(
     };
 
     match outcome {
-        BlockingReplayOutcome::Completed => {
-            complete_run_and_notify(runtime, run_id, worker_id, &active).await;
+        BlockingReplayOutcome::Completed { done, detail } => {
+            complete_run_and_notify(runtime, run_id, worker_id, &active, done, detail).await;
         }
         BlockingReplayOutcome::Interrupted { pause_requested } => {
             checkpoint_interrupted_run(runtime, worker_id, &active, pause_requested).await;
@@ -464,10 +559,21 @@ async fn execute_replay_body(
 }
 
 enum BlockingReplayOutcome {
-    Completed,
-    Interrupted { pause_requested: bool },
-    Unresolved { effect_key: String, detail: String },
-    Failed { code: String, message: String },
+    Completed {
+        done: GuardTruth,
+        detail: Option<String>,
+    },
+    Interrupted {
+        pause_requested: bool,
+    },
+    Unresolved {
+        effect_key: String,
+        detail: String,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
 }
 
 fn run_blocking_ast_replay(
@@ -524,7 +630,10 @@ fn run_blocking_ast_replay(
         &mut barrier,
         &caps,
     ) {
-        Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed,
+        Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
+            done: GuardTruth::True,
+            detail: None,
+        },
         Err(_) if port.interrupted => BlockingReplayOutcome::Interrupted {
             pause_requested: port.pause_requested,
         },
@@ -534,6 +643,14 @@ fn run_blocking_ast_replay(
                 effect_key,
             }
         }
+        Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
+            done: GuardTruth::False,
+            detail: Some(reason),
+        },
+        Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
+            done: GuardTruth::Unknown,
+            detail: Some(reason),
+        },
         Err(err) => BlockingReplayOutcome::Failed {
             code: err.reason_code().to_owned(),
             message: err.to_string(),
@@ -603,6 +720,7 @@ struct DurableReplayPort<'a> {
     fence: Fence,
     top_for_each_id: Option<String>,
     next_cursor_index: u64,
+    batch_start_index: u64,
     node_operations: BTreeMap<String, String>,
     node_scopes: BTreeMap<String, String>,
     confirmed_keys: HashSet<String>,
@@ -642,6 +760,10 @@ impl<'a> DurableReplayPort<'a> {
             .cursor
             .as_ref()
             .map_or(0, |c| u64::try_from(c.next_index).unwrap_or(0));
+        let batch_start_index = state
+            .cursor
+            .as_ref()
+            .map_or(0, |c| u64::try_from(c.batch_start).unwrap_or(0));
         let mut confirmed_keys = HashSet::new();
         let mut abandoned_keys = HashSet::new();
         for act in &state.actions {
@@ -668,6 +790,7 @@ impl<'a> DurableReplayPort<'a> {
             fence: active.fence,
             top_for_each_id,
             next_cursor_index,
+            batch_start_index,
             node_operations,
             node_scopes,
             confirmed_keys,
@@ -678,12 +801,26 @@ impl<'a> DurableReplayPort<'a> {
         }
     }
 
+    fn check_interrupted_on_err<T>(
+        &mut self,
+        res: Result<T, StoreError>,
+    ) -> Result<T, AutomationError> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                self.checkpoint_poll()?;
+                Err(map_store_err_to_automation(err))
+            }
+        }
+    }
+
     fn begin_action(
-        &self,
+        &mut self,
         leaf_id: &str,
         fallback_scope: &str,
         effect_key: &str,
     ) -> Result<BeginMechanicalActionOutcome, AutomationError> {
+        self.checkpoint_poll()?;
         let action_type = self
             .node_operations
             .get(leaf_id)
@@ -709,10 +846,8 @@ impl<'a> DurableReplayPort<'a> {
             provider_idempotency_key: effect_key.to_owned(),
             payload_hash: Sha256Digest::from_bytes(payload_bytes),
         };
-        self.runtime
-            .store
-            .begin_mechanical_replay_action(req)
-            .map_err(map_store_err_to_automation)
+        let res = self.runtime.store.begin_mechanical_replay_action(req);
+        self.check_interrupted_on_err(res)
     }
 }
 
@@ -799,18 +934,18 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             });
         };
 
-        let cursor = self
-            .runtime
-            .store
-            .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
-                action_id,
-                replay_worker_id: self.worker_id,
-                lease_id: self.lease_id,
-                fence: self.fence,
-                outcome_state: "observed_success".to_owned(),
-                advance_item: None,
-            })
-            .map_err(map_store_err_to_automation)?;
+        let cursor_res =
+            self.runtime
+                .store
+                .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+                    action_id,
+                    replay_worker_id: self.worker_id,
+                    lease_id: self.lease_id,
+                    fence: self.fence,
+                    outcome_state: "observed_success".to_owned(),
+                    advance_item: None,
+                });
+        let cursor = self.check_interrupted_on_err(cursor_res)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
         Ok(ActionInvocationOutcome {
@@ -841,24 +976,20 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         if idx_u64 < self.next_cursor_index {
             return Ok(());
         }
-        if let Some(cursor) = self
-            .runtime
-            .store
-            .advance_confirmed_for_each_cursor(
-                self.run_id,
-                self.step_id,
-                self.worker_id,
-                self.lease_id,
-                self.fence,
-                ItemCursorAdvance {
-                    item_index: idx_u64,
-                    batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
-                    has_after_batch,
-                    item_results_ref: None,
-                },
-            )
-            .map_err(map_store_err_to_automation)?
-        {
+        let adv_res = self.runtime.store.advance_confirmed_for_each_cursor(
+            self.run_id,
+            self.step_id,
+            self.worker_id,
+            self.lease_id,
+            self.fence,
+            ItemCursorAdvance {
+                item_index: idx_u64,
+                batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
+                has_after_batch,
+                item_results_ref: None,
+            },
+        );
+        if let Some(cursor) = self.check_interrupted_on_err(adv_res)? {
             self.next_cursor_index = idx_u64.saturating_add(1);
             let _ = self.ev_tx.blocking_send(cursor);
         }
@@ -898,10 +1029,8 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             return Ok(());
         };
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
-        let cursor = self
-            .runtime
-            .store
-            .finish_mechanical_after_batch_action(FinishMechanicalAfterBatchRequest {
+        let cursor_res = self.runtime.store.finish_mechanical_after_batch_action(
+            FinishMechanicalAfterBatchRequest {
                 action_id,
                 step_id: self.step_id,
                 replay_worker_id: self.worker_id,
@@ -909,8 +1038,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 fence: self.fence,
                 outcome_state: "observed_success".to_owned(),
                 end_exclusive,
-            })
-            .map_err(map_store_err_to_automation)?;
+            },
+        );
+        let cursor = self.check_interrupted_on_err(cursor_res)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
         Ok(())
@@ -929,19 +1059,19 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             return Ok(());
         }
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
-        if let Some(cursor) = self
-            .runtime
-            .store
-            .close_confirmed_after_batch_cursor(
-                self.run_id,
-                self.step_id,
-                self.worker_id,
-                self.lease_id,
-                self.fence,
-                end_exclusive,
-            )
-            .map_err(map_store_err_to_automation)?
-        {
+        if end_exclusive <= self.batch_start_index {
+            return Ok(());
+        }
+        let close_res = self.runtime.store.close_confirmed_after_batch_cursor(
+            self.run_id,
+            self.step_id,
+            self.worker_id,
+            self.lease_id,
+            self.fence,
+            end_exclusive,
+        );
+        if let Some(cursor) = self.check_interrupted_on_err(close_res)? {
+            self.batch_start_index = end_exclusive;
             let _ = self.ev_tx.blocking_send(cursor);
         }
         Ok(())
@@ -953,6 +1083,11 @@ fn map_store_err_to_automation(err: StoreError) -> AutomationError {
         StoreError::ActionOutcomeUnknown { action_id, .. } => AutomationError::UnresolvedEffect {
             effect_key: action_id.to_string(),
         },
+        StoreError::WorkflowActivationBudgetExhausted => {
+            AutomationError::ActivationBudgetExhausted {
+                reason: "budget d'activations d'étapes épuisé".to_owned(),
+            }
+        }
         other => AutomationError::ContractViolation {
             reason: other.to_string(),
         },
@@ -964,18 +1099,29 @@ async fn complete_run_and_notify(
     run_id: RunId,
     worker_id: ReplayWorkerId,
     active: &unleash_store::ActiveMechanicalReservation,
+    done: GuardTruth,
+    detail: Option<String>,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
     let lease_id = active.lease_id;
     let fence = active.fence;
     if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
-        store.complete_mechanical_replay_run(run_id, worker_id, res_id, lease_id, fence)
+        store.complete_mechanical_replay_run_with_guard(
+            run_id,
+            worker_id,
+            res_id,
+            lease_id,
+            fence,
+            done,
+            detail.as_deref(),
+        )
     })
     .await
     {
         runtime.publish_cursor(cursor, 4).await;
         stream_notify(runtime.stream_id).notify_waiters();
+        runtime.wake_scheduler();
     }
 }
 
@@ -1003,6 +1149,7 @@ async fn checkpoint_interrupted_run(
     {
         runtime.publish_cursor(cursor, 2).await;
         stream_notify(runtime.stream_id).notify_waiters();
+        runtime.wake_scheduler();
     }
 }
 
@@ -1047,6 +1194,7 @@ async fn block_run_on_unknown(
     .await
     {
         runtime.publish_cursor(cursor, 2).await;
+        runtime.wake_scheduler();
     }
 }
 
@@ -1071,5 +1219,6 @@ async fn fail_run_and_notify(
     {
         runtime.publish_cursor(cursor, 2).await;
         stream_notify(runtime.stream_id).notify_waiters();
+        runtime.wake_scheduler();
     }
 }

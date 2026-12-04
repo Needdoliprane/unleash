@@ -933,13 +933,27 @@ pub(crate) fn tx_release_action_budget(
     tx: &Transaction<'_>,
     action_id: ActionId,
 ) -> Result<(), StoreError> {
+    if tx_release_action_budget_if_open(tx, action_id)? == 0 {
+        return Err(StoreError::NotFound(format!(
+            "aucune réservation held à libérer pour action {action_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Libère les réservations budgétaires encore ouvertes (`held` ou `unknown`) lors d'une
+/// réconciliation confirmant l'absence d'effet ; retourne le nombre de réservations libérées.
+pub(crate) fn tx_release_action_budget_if_open(
+    tx: &Transaction<'_>,
+    action_id: ActionId,
+) -> Result<usize, StoreError> {
     let act_str = action_id.to_string();
     let rows: Vec<(String, String, i64)> = {
         let mut stmt = tx
             .prepare(
                 "SELECT reservation_id, account_id, reserved_micros
                  FROM budget_reservations
-                 WHERE action_id = ?1 AND state = 'held'",
+                 WHERE action_id = ?1 AND state IN ('held', 'unknown')",
             )
             .map_err(StoreError::from_rusqlite)?;
         let mapped = stmt
@@ -951,11 +965,7 @@ pub(crate) fn tx_release_action_budget(
         }
         v
     };
-    if rows.is_empty() {
-        return Err(StoreError::NotFound(format!(
-            "aucune réservation held à libérer pour action {action_id}"
-        )));
-    }
+    let released_count = rows.len();
     for (res_id, acc_id, reserved) in rows {
         tx.execute(
             "UPDATE budget_reservations SET state = 'released' WHERE reservation_id = ?1",
@@ -971,5 +981,5 @@ pub(crate) fn tx_release_action_budget(
         )
         .map_err(StoreError::from_rusqlite)?;
     }
-    Ok(())
+    Ok(released_count)
 }

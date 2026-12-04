@@ -91,7 +91,7 @@ impl ManagedWorkers {
         let _ = self.0.event_sink.set(sink);
     }
 
-    fn event_sink(&self) -> Option<WorkerEventSink> {
+    pub(crate) fn event_sink(&self) -> Option<WorkerEventSink> {
         self.0.event_sink.get().cloned()
     }
 
@@ -323,24 +323,87 @@ async fn run_worker(
             OutputCollection::ChannelClosed
         }
     };
-    let closed = worker.close_with_outcome(outcome).await;
-    if closed.is_ok()
-        && !matches!(outcome, OutputCollection::Shutdown)
-        && !*draining.borrow()
-        && let Some(inv_id) = invocation_id
-    {
-        let channel_closed = matches!(outcome, OutputCollection::ChannelClosed);
-        settle_control_wakeup_turn(
-            &store,
-            inv_id,
-            output_failed,
-            channel_closed,
-            sink_for_settlement.as_ref(),
-        )
-        .await;
+    let closed_res = worker.close_with_outcome_signal(outcome).await;
+    match closed_res {
+        Ok(exit_signal) => {
+            handle_worker_close_outcome(
+                &store,
+                outcome,
+                &draining,
+                invocation_id,
+                output_failed,
+                exit_signal,
+                sink_for_settlement.as_ref(),
+            )
+            .await;
+            drop(store);
+            Ok(())
+        }
+        Err(error) => {
+            drop(store);
+            Err(error)
+        }
     }
-    drop(store);
-    closed
+}
+
+async fn handle_worker_close_outcome(
+    store: &Arc<UnleashStore>,
+    outcome: OutputCollection,
+    draining: &watch::Receiver<bool>,
+    invocation_id: Option<InvocationId>,
+    output_failed: bool,
+    exit_signal: Option<i32>,
+    event_sink: Option<&WorkerEventSink>,
+) {
+    if matches!(outcome, OutputCollection::Shutdown) || *draining.borrow() {
+        return;
+    }
+    let Some(inv_id) = invocation_id else {
+        return;
+    };
+    let channel_closed = matches!(outcome, OutputCollection::ChannelClosed);
+    let ctrl_settled =
+        settle_control_wakeup_turn(store, inv_id, output_failed, channel_closed, event_sink).await;
+    if !ctrl_settled && exit_signal.is_some() {
+        neutralize_signaled_worker_checkpoint(store, inv_id, exit_signal, event_sink).await;
+    }
+}
+
+async fn neutralize_signaled_worker_checkpoint(
+    store: &Arc<UnleashStore>,
+    invocation_id: InvocationId,
+    exit_signal: Option<i32>,
+    event_sink: Option<&WorkerEventSink>,
+) {
+    let store_ref = Arc::clone(store);
+    let res = tokio::task::spawn_blocking(move || {
+        crate::recovery::neutralize_single_reconciling_invocation_blocking(
+            &store_ref,
+            invocation_id,
+            exit_signal,
+            "worker killed by OS signal; OS exit and local model quiescence verified",
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(cursor))) => {
+            if let Some(sink) = event_sink {
+                sink.publish_cursor(store, cursor, 1).await;
+                sink.wake_scheduler();
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => tracing::warn!(
+            %invocation_id,
+            code = %err.error_code(),
+            "Checkpoint automatique après signal du worker refusé"
+        ),
+        Err(err) => tracing::warn!(
+            %invocation_id,
+            %err,
+            "Tâche de checkpoint après signal interrompue"
+        ),
+    }
 }
 
 async fn settle_if_pre_activation_error(
@@ -370,7 +433,7 @@ async fn settle_control_wakeup_turn(
     failed: bool,
     channel_closed: bool,
     event_sink: Option<&WorkerEventSink>,
-) {
+) -> bool {
     let settle_store = Arc::clone(store);
     let settled = tokio::task::spawn_blocking(move || {
         if channel_closed {
@@ -398,19 +461,26 @@ async fn settle_control_wakeup_turn(
                 sink.publish_cursor(store, cursor, hint).await;
                 sink.wake_scheduler();
             }
+            true
         }
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(
-            %invocation_id,
-            code = %error.error_code(),
-            reason = ?error.reason_code(),
-            "Règlement automatique du tour contrôle refusé"
-        ),
-        Err(error) => tracing::warn!(
-            %invocation_id,
-            %error,
-            "Tâche de règlement du tour contrôle interrompue"
-        ),
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %invocation_id,
+                code = %error.error_code(),
+                reason = ?error.reason_code(),
+                "Règlement automatique du tour contrôle refusé"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                %invocation_id,
+                %error,
+                "Tâche de règlement du tour contrôle interrompue"
+            );
+            false
+        }
     }
 }
 

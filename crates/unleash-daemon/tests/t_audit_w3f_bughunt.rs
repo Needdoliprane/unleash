@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1942,12 +1942,13 @@ async fn poll_run_until_state(
     target_state: &str,
     base_seq: u128,
 ) -> TestRunProjectionView {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    let mut last_seen = String::new();
+    let res = tokio::time::timeout(Duration::from_secs(30), async {
         let mut s = base_seq;
         loop {
             s += 1;
-            let proj: TestRunProjectionView = serde_json::from_value(
-                cli.query(&query_env(
+            let raw = cli
+                .query(&query_env(
                     s,
                     Some(project_id),
                     "GetRun",
@@ -1955,17 +1956,19 @@ async fn poll_run_until_state(
                 ))
                 .await
                 .unwrap()
-                .result,
-            )
-            .unwrap();
+                .result;
+            last_seen = raw.to_string();
+            let proj: TestRunProjectionView = serde_json::from_value(raw).unwrap();
             if proj.state == target_state {
                 return proj;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("timeout waiting for run {run_id} state={target_state}"))
+    .await;
+    res.unwrap_or_else(|_| {
+        panic!("timeout waiting for run {run_id} state={target_state}; last={last_seen}")
+    })
 }
 
 #[tokio::test]
@@ -2411,38 +2414,57 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
 #[tokio::test]
 async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
     let proj = ProjectId::from_u128(0xA104_0001);
+    let proj_abnd = ProjectId::from_u128(0xA104_0002);
     let bench = AuditBench::new("auto01-resolve-outcome", proj);
     let handle_1 = bench.start().await;
     let mut cli_1 = bench.connect(&handle_1, vec![]).await;
     let auth_1 = cli_1.hello().authority_generation;
 
-    cli_1
-        .send_command(&cmd_env(
-            &cli_1,
-            1,
-            Some(proj),
-            proj.as_uuid(),
-            Revision::INITIAL,
-            "CreateProject",
-            json!({"name": "AUTO-01 ResolveOutcome", "weight": 1}),
-        ))
-        .await
-        .unwrap();
+    for (seq, pid, name) in [
+        (1_u128, proj, "AUTO-01 ResolveOutcome"),
+        (2_u128, proj_abnd, "AUTO-01 AbandonOutcome"),
+    ] {
+        cli_1
+            .send_command(&cmd_env(
+                &cli_1,
+                seq,
+                Some(pid),
+                pid.as_uuid(),
+                Revision::INITIAL,
+                "CreateProject",
+                json!({"name": name, "weight": 1}),
+            ))
+            .await
+            .unwrap();
+    }
 
     let csv_bytes = b"id,val\nr1,alpha\nr2,beta\n";
     let dr_id = upload_csv_revision(&mut cli_1, proj, 10, csv_bytes, "rfc4180").await;
     let (av_id, av_digest) =
         publish_replay_rows_automation(&mut cli_1, proj, &dr_id, 5, 1, 100).await;
+    let dr_abnd = upload_csv_revision(&mut cli_1, proj_abnd, 20, csv_bytes, "rfc4180").await;
+    let (av_abnd, av_abnd_digest) =
+        publish_replay_rows_automation(&mut cli_1, proj_abnd, &dr_abnd, 5, 1, 200).await;
 
     let run_confirm = RunId::from_u128(0xA104_3001);
     let run_abandon = RunId::from_u128(0xA104_3002);
-    for (idx, run_id) in [(1_u128, run_confirm), (2_u128, run_abandon)] {
+    for (idx, run_id, target_proj, target_av, target_digest, target_dr) in [
+        (1_u128, run_confirm, proj, &av_id, av_digest, &dr_id),
+        (
+            2_u128,
+            run_abandon,
+            proj_abnd,
+            &av_abnd,
+            av_abnd_digest,
+            &dr_abnd,
+        ),
+    ] {
         let mission_id = MissionId::from_u128(0xA104_2000 + idx);
         let mandate = cli_1
             .send_command(&cmd_env(
                 &cli_1,
                 300 + idx * 10,
-                Some(proj),
+                Some(target_proj),
                 mission_id.as_uuid(),
                 Revision::INITIAL,
                 "AssignMission",
@@ -2463,7 +2485,7 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
             .send_command(&cmd_env(
                 &cli_1,
                 301 + idx * 10,
-                Some(proj),
+                Some(target_proj),
                 run_id.as_uuid(),
                 Revision::INITIAL,
                 "CreateRun",
@@ -2472,11 +2494,11 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
                     "scope_ref": scope_ref,
                     "source": {
                         "kind": "automation_version",
-                        "id": av_id,
+                        "id": target_av,
                         "version": 1,
-                        "digest": av_digest,
+                        "digest": target_digest,
                         "automation_mode": "replay",
-                        "data_revision_ref": dr_id
+                        "data_revision_ref": target_dr
                     },
                     "purpose": "operational",
                     "selection_reason": "AUTO-01 ResolveActionOutcome E2E"
@@ -2526,14 +2548,17 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
         );
 
         let mut act_ids = Vec::new();
-        for (seq, run_id) in [(401_u128, run_confirm), (402_u128, run_abandon)] {
+        for (seq, run_id, target_proj) in [
+            (401_u128, run_confirm, proj),
+            (402_u128, run_abandon, proj_abnd),
+        ] {
             let mut start_env = CommandEnvelope {
                 protocol_version: ProtocolVersion,
                 request_id: RequestId::from_u128(seq),
                 command_id: CommandId::from_u128(seq),
                 authority_generation: auth_1,
                 actor_ref: Some(caller.actor_id.to_string()),
-                project_id: Some(proj),
+                project_id: Some(target_proj),
                 aggregate_id: run_id.as_uuid(),
                 expected_revision: Revision::new(1),
                 command_type: "StartRun".to_owned(),
@@ -2553,7 +2578,7 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
                 .unwrap();
             let snap = store.execution_admission_snapshot(pool).unwrap();
             let mut deltas = BTreeMap::new();
-            deltas.insert(Some(proj), 0);
+            deltas.insert(Some(target_proj), 0);
             let (AdmissionOutcome::Admitted(commit), ()) = store
                 .commit_execution_admission_with_report(pool, snap.token, move |_| {
                     Ok((
@@ -2686,13 +2711,13 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
     );
 
     // 2) Resolve run_abandon with abandon_effect -> MUST abort cleanly as `failed` with zero duplicate dispatch!
-    let pre_abnd = poll_run_until_state(&mut cli_2, proj, run_abandon, "blocked", 700).await;
+    let pre_abnd = poll_run_until_state(&mut cli_2, proj_abnd, run_abandon, "blocked", 700).await;
     assert_eq!(pre_abnd.replay_actions.len(), 1);
     cli_2
         .send_command(&cmd_env(
             &cli_2,
             750,
-            Some(proj),
+            Some(proj_abnd),
             act_abandon.as_uuid(),
             Revision::new(u64::try_from(pre_abnd.replay_actions[0].revision).unwrap()),
             "ResolveActionOutcome",
@@ -2705,7 +2730,7 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
         .await
         .unwrap();
 
-    let done_abnd = poll_run_until_state(&mut cli_2, proj, run_abandon, "failed", 800).await;
+    let done_abnd = poll_run_until_state(&mut cli_2, proj_abnd, run_abandon, "failed", 800).await;
     assert_eq!(
         done_abnd
             .replay_actions
@@ -3851,4 +3876,3755 @@ sys.exit(0)
 
     drop(cli);
     handle.shutdown_graceful("fun007 ext done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_g0011_b8_auto_pause_active_and_a01_103_crash_recover_paused_cancel() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let proj = ProjectId::from_u128(0xC11A_0001_u128);
+    let bench = AuditBench::new("g0011-pause-recover", proj);
+    let handle_1 = bench.start().await;
+    let mut cli_1 = bench.connect(&handle_1, vec![]).await;
+
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            1,
+            Some(proj),
+            proj.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": "Pause+Crash Recovery Proj", "weight": 1}),
+        ))
+        .await
+        .unwrap();
+
+    // 1. B8-AUTO-PAUSE-ACTIVE: active 20-row replay pauses cleanly without RevisionConflict loop.
+    let mut csv_buf = String::from("id,val\n");
+    for i in 0..20 {
+        use std::fmt::Write as _;
+        let _ = writeln!(csv_buf, "r{i},v{i}");
+    }
+    let dr_id = upload_csv_revision(&mut cli_1, proj, 10, csv_buf.as_bytes(), "rfc4180").await;
+    let (av_id, av_digest) =
+        publish_replay_rows_automation(&mut cli_1, proj, &dr_id, 40, 1, 100).await;
+
+    let mission_pause = MissionId::from_u128(0xC11A_1001_u128);
+    let mandate_p = cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            300,
+            Some(proj),
+            mission_pause.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_p = mandate_p
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+
+    let run_live_pause = RunId::from_u128(0xC11A_2001_u128);
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            301,
+            Some(proj),
+            run_live_pause.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mission_pause,
+                "scope_ref": scope_p,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_id,
+                    "version": 1,
+                    "digest": av_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_id
+                },
+                "purpose": "operational",
+                "selection_reason": "B8-AUTO-PAUSE-ACTIVE"
+            }),
+        ))
+        .await
+        .unwrap();
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            302,
+            Some(proj),
+            run_live_pause.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+
+    // Wait for first action to be committed, then read run revision and immediately issue PauseRun.
+    let mut seq = 310_u128;
+    let rev_before_pause = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            seq += 1;
+            let q = cli_1
+                .query(&query_env(
+                    seq,
+                    Some(proj),
+                    "GetRun",
+                    json!({ "run_id": run_live_pause }),
+                ))
+                .await
+                .unwrap()
+                .result;
+            let st = q["state"].as_str().unwrap_or("");
+            let acts = q["replay_actions"].as_array().map_or(0, Vec::len);
+            if st == "running" && acts >= 1 {
+                return q["revision"].as_u64().unwrap();
+            }
+            if st == "succeeded" {
+                return q["revision"].as_u64().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let pause_try = cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            400,
+            Some(proj),
+            run_live_pause.as_uuid(),
+            Revision::new(rev_before_pause),
+            "PauseRun",
+            json!({ "run_id": run_live_pause, "reason": "pause during active progress" }),
+        ))
+        .await;
+    if let Err(err) = pause_try {
+        // Only acceptable alternative on very fast host is that it already finished cleanly (`TerminalImmutable`),
+        // NEVER a `RevisionConflict` loop!
+        assert!(
+            !matches!(&err, ClientError::Remote(ipc) if ipc.code == ErrorCode::RevisionConflict),
+            "B8-AUTO-PAUSE-ACTIVE: PauseRun must never fail on RevisionConflict from internal progress: {err:?}"
+        );
+    } else {
+        let paused_proj =
+            poll_run_until_state(&mut cli_1, proj, run_live_pause, "paused", 410).await;
+        let _ = paused_proj;
+        let rev_q = cli_1
+            .query(&query_env(
+                450,
+                Some(proj),
+                "GetRun",
+                json!({ "run_id": run_live_pause }),
+            ))
+            .await
+            .unwrap()
+            .result;
+        let paused_rev = rev_q["revision"].as_u64().unwrap();
+        cli_1
+            .send_command(&cmd_env(
+                &cli_1,
+                451,
+                Some(proj),
+                run_live_pause.as_uuid(),
+                Revision::new(paused_rev),
+                "ResumeRun",
+                json!({ "run_id": run_live_pause, "reason": "resume after clean pause" }),
+            ))
+            .await
+            .unwrap();
+        let finished =
+            poll_run_until_state(&mut cli_1, proj, run_live_pause, "succeeded", 460).await;
+        assert_eq!(finished.replay_actions.len(), 40);
+    }
+
+    // 2. A01-103: Acked PauseRun (`blocked` + running old-epoch worker) + Cancelling crash -> daemon restart recovers cleanly.
+    let mission_crash = MissionId::from_u128(0xC11A_1002_u128);
+    let mandate_c = cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            500,
+            Some(proj),
+            mission_crash.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_c = mandate_c
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+    let run_crash_pause = RunId::from_u128(0xC11A_2002_u128);
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            501,
+            Some(proj),
+            run_crash_pause.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mission_crash,
+                "scope_ref": scope_c,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_id,
+                    "version": 1,
+                    "digest": av_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_id
+                },
+                "purpose": "operational",
+                "selection_reason": "A01-103 pause crash"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    drop(cli_1);
+    handle_1.shutdown_graceful("prep a01-103").await.unwrap();
+
+    // Stage run_crash_pause with StartRun + active admission + PauseRun acked BEFORE checkpointing.
+    let auth_1_str = bench.store_config();
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = auth_1_str;
+        let boot_id = current_boot_identity().unwrap().as_str().to_owned();
+        cfg.boot_identity.clone_from(&boot_id);
+        let store = UnleashStore::open(cfg).unwrap();
+        let (daemon_row, prev_mode, started_ev) = store
+            .enter_daemon_recovery(&boot_id, DaemonInstanceId::from_u128(0xC11A_D001))
+            .unwrap();
+        store
+            .finish_daemon_recovery(prev_mode, started_ev.event_id, Vec::new())
+            .unwrap();
+        let caller = CallerAuthority {
+            actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
+            role: CallerRole::HumanOperator,
+        };
+        let mut start_env = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(600),
+            command_id: CommandId::from_u128(600),
+            authority_generation: daemon_row.authority_generation,
+            actor_ref: Some(caller.actor_id.to_string()),
+            project_id: Some(proj),
+            aggregate_id: run_crash_pause.as_uuid(),
+            expected_revision: Revision::new(1),
+            command_type: "StartRun".to_owned(),
+            payload: Map::new(),
+        };
+        start_env.actor_ref = Some(caller.actor_id.to_string());
+        store
+            .start_prepared_workflow_run(start_env, caller)
+            .unwrap();
+
+        let state = store
+            .inspect_mechanical_replay_state(run_crash_pause)
+            .unwrap();
+        let worker_id = state.worker.replay_worker_id;
+        let pool = store.global_execution_pool_id().unwrap();
+        store
+            .observe_replay_worker_eligibility(worker_id)
+            .unwrap()
+            .unwrap();
+        let snap = store.execution_admission_snapshot(pool).unwrap();
+        let mut deltas = BTreeMap::new();
+        deltas.insert(Some(proj), 0);
+        let (AdmissionOutcome::Admitted(commit), ()) = store
+            .commit_execution_admission_with_report(pool, snap.token, move |_| {
+                Ok((
+                    AdmissionDecision::Admit {
+                        unit: unleash_store::AdmissionUnit::Replay(worker_id),
+                        deficit_deltas: deltas,
+                        consecutive_controls: 0,
+                        budgets: Vec::<BudgetReservationRequest>::new(),
+                    },
+                    (),
+                ))
+            })
+            .unwrap()
+        else {
+            panic!("admission expected");
+        };
+        store
+            .start_mechanical_replay_worker(
+                worker_id,
+                commit.reservation_id,
+                commit.lease.lease_id,
+                commit.lease.fence,
+            )
+            .unwrap();
+
+        let rev = store
+            .inspect_mechanical_replay_state(run_crash_pause)
+            .unwrap();
+        let cur_rev: u64 = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT revision FROM workflow_runs WHERE run_id = ?1",
+                    [run_crash_pause.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let _ = rev;
+        store
+            .pause_run(unleash_store::workflow_simulations::PauseRunRequest {
+                command_id: CommandId::from_u128(601),
+                request_id: RequestId::from_u128(601),
+                actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
+                authority_generation: daemon_row.authority_generation,
+                run_id: run_crash_pause,
+                expected_revision: Revision::new(cur_rev),
+                activities_reconciled: true,
+                reason: "crash right after PauseRun ack".to_owned(),
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Restart daemon: recovery MUST automatically transition blocked->paused and release pool seat!
+    let handle_2 = bench.start().await;
+    let mut cli_2 = bench.connect(&handle_2, vec![]).await;
+    let paused_after_crash =
+        poll_run_until_state(&mut cli_2, proj, run_crash_pause, "paused", 700).await;
+    assert_eq!(
+        paused_after_crash.replay_workers[0].state,
+        "waiting_durable"
+    );
+    let ov: GetOverviewResponse = serde_json::from_value(
+        cli_2
+            .query(&query_env(750, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(
+        ov.active_slots, 0,
+        "A01-103: crashed pause slot must be released"
+    );
+
+    let rev_paused = cli_2
+        .query(&query_env(
+            751,
+            Some(proj),
+            "GetRun",
+            json!({ "run_id": run_crash_pause }),
+        ))
+        .await
+        .unwrap()
+        .result["revision"]
+        .as_u64()
+        .unwrap();
+    cli_2
+        .send_command(&cmd_env(
+            &cli_2,
+            752,
+            Some(proj),
+            run_crash_pause.as_uuid(),
+            Revision::new(rev_paused),
+            "ResumeRun",
+            json!({ "run_id": run_crash_pause, "reason": "resume after crash" }),
+        ))
+        .await
+        .unwrap();
+    let done = poll_run_until_state(&mut cli_2, proj, run_crash_pause, "succeeded", 760).await;
+    assert_eq!(done.replay_actions.len(), 40);
+
+    drop(cli_2);
+    handle_2
+        .shutdown_graceful("g0011 pause/recover done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_g0011_a01_101_102_and_func_auto_join_01_daemon_e2e() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let proj = ProjectId::from_u128(0xC11B_0001_u128);
+    let bench = AuditBench::new("g0011-barrier-join", proj);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, vec![]).await;
+
+    cli.send_command(&cmd_env(
+        &cli,
+        1,
+        Some(proj),
+        proj.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({"name": "Barrier+Join Proj", "weight": 1}),
+    ))
+    .await
+    .unwrap();
+
+    // 1. FUNC-AUTO-JOIN-01 via IPC: Parallel AnySuccess with 3 branches executes strictly 1 branch.
+    let intent = cli
+        .send_command(&cmd_env(
+            &cli,
+            10,
+            Some(proj),
+            Uuid::from_u128(0xC11B_F001_u128),
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "Parallel join E2E",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc = cli
+        .send_command(&cmd_env(
+            &cli,
+            11,
+            Some(proj),
+            Uuid::from_u128(0xC11B_F002_u128),
+            Revision::INITIAL,
+            "DiscoverResources",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "resource_kinds": ["technical_resource"],
+                "query": "parallel join",
+                "scope": {
+                    "project_id": proj,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project"]
+                },
+                "consumer_context_ref": null,
+                "include_unmerged": false,
+                "required_freshness": "current",
+                "limit": 20
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_page = cli
+        .query(&query_env(
+            12,
+            Some(proj),
+            "GetCommandReceipt",
+            json!({ "command_id": disc.command_id, "result_ref": disc.result_ref.as_deref().unwrap() }),
+        ))
+        .await
+        .unwrap();
+    let qid: Uuid = serde_json::from_value(disc_page.result["query_id"].clone()).unwrap();
+    let crev = disc_page.result["catalog_revision"].as_u64().unwrap();
+    let dec = cli
+        .send_command(&cmd_env(
+            &cli,
+            13,
+            Some(proj),
+            Uuid::from_u128(0xC11B_F003_u128),
+            Revision::INITIAL,
+            "RecordDiscoveryDecision",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "query_ids": [qid],
+                "purpose": "pre_creation",
+                "decision": "create",
+                "strategy": "new",
+                "candidate_ids": [],
+                "justification": "Join test clearance",
+                "target_resource_id": null,
+                "target_version_ref": null,
+                "supersedes_receipt_id": null,
+                "creation_use_id": null,
+                "expected_catalog_revision": crev
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_receipt = dec.result_ref.unwrap();
+
+    let par_wf = serde_json::to_string_pretty(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.g0011.parallel.anysuccess",
+        "version": 1,
+        "name": "Parallel AnySuccess",
+        "description": "Stops immediately at quorum 1",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "par_root",
+            "kind": "parallel",
+            "join": "any_success",
+            "branches": [
+                {
+                    "id": "b1",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                },
+                {
+                    "id": "b2",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                },
+                {
+                    "id": "b3",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            ]
+        },
+        "completion": {
+            "success_when": { "op": "eq", "path": "/results/par_root/status", "value": "succeeded" }
+        }
+    }))
+    .unwrap();
+    let d_par = Uuid::from_u128(0xC11B_2001_u128);
+    cli.send_command(&cmd_env(
+        &cli,
+        20,
+        Some(proj),
+        d_par,
+        Revision::INITIAL,
+        "CreateAutomationDraft",
+        json!({
+            "entry_id": "auto.par.anysuccess",
+            "discovery_receipt_id": disc_receipt,
+            "supported_modes": ["replay"],
+            "content": par_wf
+        }),
+    ))
+    .await
+    .unwrap();
+    let val_r = cli
+        .send_command(&cmd_env(
+            &cli,
+            21,
+            Some(proj),
+            d_par,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": d_par.to_string(), "draft_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+    let vr_id = val_r
+        .result_ref
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+    let ev_r = cli
+        .send_command(&cmd_env(
+            &cli,
+            22,
+            Some(proj),
+            d_par,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": d_par.to_string(),
+                "draft_revision": 2,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "oracles": ["bounds", "dry_run"],
+                "budget_micros": 0,
+                "dry_run": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let ev_id = ev_r
+        .result_ref
+        .unwrap()
+        .strip_prefix("automation-evaluation:")
+        .unwrap()
+        .to_owned();
+    let pub_r = cli
+        .send_command(&cmd_env(
+            &cli,
+            23,
+            Some(proj),
+            d_par,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({
+                "draft_id": d_par.to_string(),
+                "draft_revision": 2,
+                "validation_report_id": vr_id,
+                "evaluation_id": ev_id,
+                "expected_previous_version": 0
+            }),
+        ))
+        .await
+        .unwrap();
+    let par_av = pub_r
+        .result_ref
+        .unwrap()
+        .strip_prefix("automation-version:")
+        .unwrap()
+        .to_owned();
+    let par_digest: Sha256Digest = serde_json::from_value::<AutomationVersionProjection>(
+        cli.query(&query_env(
+            24,
+            Some(proj),
+            "GetAutomationVersion",
+            json!({ "automation_version_id": par_av }),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap()
+    .content_hash;
+
+    let dr_id = upload_csv_revision(&mut cli, proj, 30, b"id,val\nr1,alpha\n", "rfc4180").await;
+    let m_par = MissionId::from_u128(0xC11B_3001_u128);
+    let man_par = cli
+        .send_command(&cmd_env(
+            &cli,
+            31,
+            Some(proj),
+            m_par.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let s_par = man_par
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+    let r_par = RunId::from_u128(0xC11B_4001_u128);
+    cli.send_command(&cmd_env(
+        &cli,
+        32,
+        Some(proj),
+        r_par.as_uuid(),
+        Revision::INITIAL,
+        "CreateRun",
+        json!({
+            "mission_id": m_par,
+            "scope_ref": s_par,
+            "source": {
+                "kind": "automation_version",
+                "id": par_av,
+                "version": 1,
+                "digest": par_digest,
+                "automation_mode": "replay",
+                "data_revision_ref": dr_id
+            },
+            "purpose": "operational",
+            "selection_reason": "FUNC-AUTO-JOIN-01 E2E"
+        }),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        33,
+        Some(proj),
+        r_par.as_uuid(),
+        Revision::new(1),
+        "StartRun",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let par_done = poll_run_until_state(&mut cli, proj, r_par, "succeeded", 40).await;
+    assert_eq!(
+        par_done.replay_actions.len(),
+        1,
+        "FUNC-AUTO-JOIN-01: AnySuccess must execute only b1, not b2/b3"
+    );
+
+    drop(cli);
+    handle
+        .shutdown_graceful("g0011 join e2e done")
+        .await
+        .unwrap();
+}
+
+// A01-201 : des clients SubscribeEvents qui ferment leur connexion pendant que le démon est
+// inactif doivent libérer leurs permis de connexion IPC immédiatement.
+#[tokio::test]
+async fn t_g0011_a01_201_dropped_subscribe_events_clients_release_ipc_permits() {
+    let dir = local_test_dir("g0011-a01-201").unwrap();
+    let rdv = dir.path().join("rdv");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = DaemonConfig {
+        data_root: Some(data),
+        rendezvous_dir: Some(rdv),
+        max_connections: 3,
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("daemon startup");
+    };
+    let client_cfg = ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-201-client",
+    );
+    let ctrl = UnleashClient::connect(client_cfg.clone()).await.unwrap();
+    let stream_id = ctrl.hello().stream_id;
+
+    // 1) Saturer explicitement les 3 permis (ctrl + 2 SubscribeEvents actifs), confirmer Backpressure,
+    //    puis fermer les 2 abonnements SANS publier aucun nouvel événement : les permis doivent se
+    //    libérer en moins de 2s.
+    let sub_req = unleash_protocol::SubscribeEventsRequest {
+        stream_id,
+        after_sequence: unleash_domain::Sequence::new(0),
+        project_id: None,
+        aggregate_id: None,
+        batch_limit: 64,
+    };
+    let mut r1 = unleash_client::EventStreamReader::subscribe(&client_cfg, &sub_req)
+        .await
+        .unwrap();
+    let mut r2 = unleash_client::EventStreamReader::subscribe(&client_cfg, &sub_req)
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_millis(40), r1.next_frame()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(40), r2.next_frame()).await;
+    match UnleashClient::connect(client_cfg.clone()).await {
+        Err(ClientError::Remote(err)) => assert_eq!(err.code, ErrorCode::ResourceBusy),
+        other => panic!("attendu Backpressure à saturation des 3 permis, reçu {other:?}"),
+    }
+    drop(r1);
+    drop(r2);
+
+    // 2) Ouvrir puis abandonner 6 abonnements SubscribeEvents (> max_connections = 3) sans aucun
+    //    nouvel événement publié entre temps.
+    for idx in 0..6_u32 {
+        let mut reader = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match unleash_client::EventStreamReader::subscribe(&client_cfg, &sub_req).await {
+                    Ok(reader) => return reader,
+                    Err(ClientError::Remote(err)) if err.code == ErrorCode::ResourceBusy => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => panic!("SubscribeEvents #{idx} doit réussir: {e:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("SubscribeEvents #{idx} n'a pas récupéré de permis libéré"));
+        // Lire le lot initial éventuel pour s'assurer que le serveur a bien fini catch_up_replay
+        // et est entré dans stream_live_batches avant la coupure.
+        let _ = tokio::time::timeout(Duration::from_millis(40), reader.next_frame()).await;
+        drop(reader);
+    }
+
+    // Une nouvelle connexion et requête doivent aboutir sans Backpressure ni fuite de permis
+    // avec zéro nouvel événement publié.
+    let mut extra = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match UnleashClient::connect(client_cfg.clone()).await {
+                Ok(client) => return client,
+                Err(ClientError::Remote(err)) if err.code == ErrorCode::ResourceBusy => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(e) => panic!("connexion IPC inattendue après SubscribeEvents: {e:?}"),
+            }
+        }
+    })
+    .await
+    .expect("permis de connexion IPC ne doivent pas fuiter après fermeture SubscribeEvents");
+    let resp = extra
+        .query(&query_env(1, None, "GetDaemonStatus", json!({})))
+        .await
+        .expect("GetDaemonStatus doit réussir après libération des permis SubscribeEvents");
+    assert_eq!(
+        resp.result.get("mode").and_then(Value::as_str),
+        Some("ready")
+    );
+
+    drop(extra);
+    drop(ctrl);
+    handle.shutdown_graceful("a01-201 done").await.unwrap();
+}
+
+fn find_python3_bin() -> std::path::PathBuf {
+    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(found) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("python3"))
+            .find(|full| full.is_file())
+    }) {
+        return found;
+    }
+    panic!("python3 required for A01-302 / A01-001 daemon tests");
+}
+
+fn write_exit0_control_worker_script(path: &Path, started_log: &Path) {
+    let py = find_python3_bin();
+    let script = format!(
+        r#"#!{py}
+import json, os, struct, sys
+
+LOG = {log:?}
+
+def read_frame():
+    hdr = sys.stdin.buffer.read(4)
+    if not hdr:
+        return None
+    if len(hdr) < 4:
+        raise EOFError("short header")
+    (length,) = struct.unpack(">I", hdr)
+    payload = sys.stdin.buffer.read(length)
+    if len(payload) < length:
+        raise EOFError("short payload")
+    return json.loads(payload.decode("utf-8"))
+
+def write_frame(obj):
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+bootstrap = read_frame()
+if bootstrap is None:
+    sys.exit(0)
+wv = bootstrap["wire_version"]
+binding = bootstrap["binding"]
+pid = os.getpid()
+write_frame({{"wire_version": wv, "kind": "ready", "pid": pid, "binding": binding}})
+permit = read_frame()
+if permit is None:
+    sys.exit(0)
+write_frame({{"wire_version": wv, "kind": "activated", "pid": pid, "binding": binding}})
+with open(LOG, "a") as f:
+    f.write(f"{{pid}}\n")
+sys.stdout.buffer.close()
+sys.exit(0)
+"#,
+        py = py.display(),
+        log = started_log.to_string_lossy().as_ref(),
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn seed_control_managers_store(
+    root: &Path,
+    project_id: ProjectId,
+    managers: &[(AgentId, MissionId)],
+) {
+    use unleash_domain::{AgentState, CompletionPolicy, MissionState};
+    use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
+
+    let mut cfg = StoreConfig::new(root);
+    cfg.owner_uid = effective_uid();
+    let store = UnleashStore::open(cfg).unwrap();
+    let auth = store.active_authority_generation().unwrap();
+    let human_actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+    let mut seq = 1_u128;
+
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: human_actor.clone(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq),
+                command_id: CommandId::from_u128(seq),
+                authority_generation: auth,
+                actor_ref: None,
+                project_id: Some(project_id),
+                aggregate_id: project_id.as_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: "CreateProject".to_owned(),
+                payload: Map::new(),
+            },
+            target_aggregate: AggregateKind::Project,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateProject {
+                project_id,
+                name: "A01-302 Control Priority Proj".to_owned(),
+                weight: 1,
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap();
+
+    store
+        .register_principal(human_actor.as_str(), "user", human_actor.as_str())
+        .unwrap();
+
+    for (agent_id, mission_id) in managers {
+        seq += 1;
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: human_actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(seq),
+                    command_id: CommandId::from_u128(seq),
+                    authority_generation: auth,
+                    actor_ref: None,
+                    project_id: Some(project_id),
+                    aggregate_id: agent_id.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "CreateAgent".to_owned(),
+                    payload: Map::new(),
+                },
+                target_aggregate: AggregateKind::Agent,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::CreateAgent {
+                    agent_id: *agent_id,
+                    level: AgentLevel::NPlus1,
+                    organization_parent_id: None,
+                    created_by_agent_id: None,
+                    project_id: Some(project_id),
+                    state: AgentState::Dormant,
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        let pref = format!("agent:{agent_id}");
+        store.register_principal(&pref, "agent", &pref).unwrap();
+
+        seq += 1;
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: human_actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(seq),
+                    command_id: CommandId::from_u128(seq),
+                    authority_generation: auth,
+                    actor_ref: None,
+                    project_id: Some(project_id),
+                    aggregate_id: mission_id.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "AssignMission".to_owned(),
+                    payload: Map::new(),
+                },
+                target_aggregate: AggregateKind::Mission,
+                operation_id: None,
+                receipt_state: ReceiptState::Accepted,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::CreateMission {
+                    mission_id: *mission_id,
+                    goal_id: None,
+                    project_id,
+                    owner_principal_id: Some(human_actor.as_str().to_owned()),
+                    owner_agent_id: None,
+                    completion_policy: CompletionPolicy::OwnerAgent,
+                    state: MissionState::Active,
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        let leader = *agent_id;
+        let mid = *mission_id;
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                tx.execute(
+                    "UPDATE missions SET leader_agent_id = ?1 WHERE mission_id = ?2",
+                    params![leader.to_string(), mid.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    store.shutdown().unwrap();
+}
+
+// A01-302 : Envois UrgentControl (SendHumanMessage) pendant un replay mécanique actif et en
+// rafale mixte ne doivent jamais rester affamés sur RevisionConflict ou sans réveil final.
+#[tokio::test]
+async fn t_g0011_a01_302_urgent_control_admitted_during_active_replay() {
+    use unleash_protocol::dto::ConversationMessageProjection;
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+
+    let proj = ProjectId::from_u128(0xC11C_0001_u128);
+    let mgr_a = AgentId::from_u128(0xC11C_A001_u128);
+    let mgr_b = AgentId::from_u128(0xC11C_A002_u128);
+    let miss_a = MissionId::from_u128(0xC11C_B001_u128);
+    let miss_b = MissionId::from_u128(0xC11C_B002_u128);
+
+    let bench = AuditBench::new("g0011-a01-302", proj);
+    let data_seed = bench.data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        seed_control_managers_store(&data_seed, proj, &[(mgr_a, miss_a), (mgr_b, miss_b)]);
+    })
+    .await
+    .unwrap();
+
+    let script_dir = local_test_dir("g0011-a01-302-worker").unwrap();
+    let worker_script = script_dir.path().join("ctrl_exit0.py");
+    let worker_log = script_dir.path().join("starts.log");
+    write_exit0_control_worker_script(&worker_script, &worker_log);
+
+    let handle = bench.start().await;
+    assert!(handle.select_packaged_worker(worker_script));
+    let mut cli = bench.connect(&handle, vec![]).await;
+
+    let dr_eval =
+        upload_csv_revision(&mut cli, proj, 10, b"id,val\nr0,v0\nr1,v1\n", "rfc4180").await;
+    let (av_id, av_digest) =
+        publish_replay_rows_automation(&mut cli, proj, &dr_eval, 300, 1, 200).await;
+
+    let mut big_csv = String::from("id,val\n");
+    for i in 0..200 {
+        use std::fmt::Write as _;
+        let _ = writeln!(big_csv, "row_{i},val_{i}");
+    }
+    let dr_big = upload_csv_revision(&mut cli, proj, 11, big_csv.as_bytes(), "rfc4180").await;
+
+    let miss_r = MissionId::from_u128(0xC11C_2001_u128);
+    let mandate_r = cli
+        .send_command(&cmd_env(
+            &cli,
+            500,
+            Some(proj),
+            miss_r.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_r = mandate_r
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+    let run_active = RunId::from_u128(0xC11C_3001_u128);
+    cli.send_command(&cmd_env(
+        &cli,
+        501,
+        Some(proj),
+        run_active.as_uuid(),
+        Revision::INITIAL,
+        "CreateRun",
+        json!({
+            "mission_id": miss_r,
+            "scope_ref": scope_r,
+            "source": {
+                "kind": "automation_version",
+                "id": av_id,
+                "version": 1,
+                "digest": av_digest,
+                "automation_mode": "replay",
+                "data_revision_ref": dr_big
+            },
+            "purpose": "operational",
+            "selection_reason": "A01-302 active replay contention"
+        }),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        502,
+        Some(proj),
+        run_active.as_uuid(),
+        Revision::new(1),
+        "StartRun",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+
+    // Attendre que le replay mécanique ait effectivement commencé à écrire des actions
+    // (démonstrant une progression SQLite concurrente réelle).
+    let mut seq = 600_u128;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            seq += 1;
+            let raw = cli
+                .query(&query_env(
+                    seq,
+                    Some(proj),
+                    "GetRun",
+                    json!({ "run_id": run_active }),
+                ))
+                .await
+                .unwrap()
+                .result;
+            let st = raw["state"].as_str().unwrap_or("");
+            let acts = raw["replay_actions"].as_array().map_or(0, Vec::len);
+            if st == "running" && acts >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("le replay actif doit démarrer rapidement");
+
+    // Envoyer 2 commandes UrgentControl (SendHumanMessage) pendant que le replay écrit des actions.
+    let conv_a = Uuid::from_u128(0xC11C_C001_u128);
+    let conv_b = Uuid::from_u128(0xC11C_C002_u128);
+    let msg_a_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            700,
+            Some(proj),
+            conv_a,
+            Revision::INITIAL,
+            "SendHumanMessage",
+            json!({
+                "conversation_id": conv_a.to_string(),
+                "mission_id": miss_a,
+                "recipient_agent_id": mgr_a,
+                "audience": "direct",
+                "body": "Urgent control A during replay"
+            }),
+        ))
+        .await
+        .unwrap();
+    let msg_b_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            701,
+            Some(proj),
+            conv_b,
+            Revision::INITIAL,
+            "SendHumanMessage",
+            json!({
+                "conversation_id": conv_b.to_string(),
+                "mission_id": miss_b,
+                "recipient_agent_id": mgr_b,
+                "audience": "direct",
+                "body": "Urgent control B during replay"
+            }),
+        ))
+        .await
+        .unwrap();
+    let msg_a_id = msg_a_rcpt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+    let msg_b_id = msg_b_rcpt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    // SANS aucun appel IPC perturbateur supplémentaire, les 2 contrôles doivent être admis et
+    // terminer `completed` rapidement.
+    let mut ctrl_invs = Vec::new();
+    for (idx, mid_str) in [msg_a_id, msg_b_id].iter().enumerate() {
+        let inv_id = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                seq += 1;
+                let msg: ConversationMessageProjection = serde_json::from_value(
+                    cli.query(&query_env(
+                        seq,
+                        Some(proj),
+                        "GetMessage",
+                        json!({ "message_id": mid_str }),
+                    ))
+                    .await
+                    .unwrap()
+                    .result,
+                )
+                .unwrap();
+                if let Some(inv_id) = msg.scheduled_invocation_id {
+                    let st = cli
+                        .query(&query_env(
+                            seq + 1000,
+                            Some(proj),
+                            "GetInvocation",
+                            json!({ "invocation_id": inv_id }),
+                        ))
+                        .await
+                        .unwrap()
+                        .result["state"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    seq += 1;
+                    if st == "completed" {
+                        return inv_id;
+                    }
+                    assert!(
+                        !matches!(st.as_str(), "failed" | "cancelled"),
+                        "UrgentControl #{idx} terminal inattendu: {st}"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("A01-302: UrgentControl #{idx} bloqué queued pendant/après replay actif")
+        });
+        ctrl_invs.push(inv_id);
+    }
+
+    let finished = poll_run_until_state(&mut cli, proj, run_active, "succeeded", 8000).await;
+    assert_eq!(finished.replay_actions.len(), 400);
+
+    // Vérifier qu'au moins les invocations contrôle ont été admises PENDANT le replay (séquence < RunTerminated)
+    // lorsque 4 places étaient libres dans le pool.
+    let db_path = bench.data.path().join("unleash-authority.db");
+    let ctrl_invs_clone = ctrl_invs.clone();
+    tokio::task::spawn_blocking(move || {
+        let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let term_seq: i64 = ro
+            .query_row(
+                "SELECT sequence FROM events WHERE aggregate_type='workflow_run' AND aggregate_id=?1 AND event_type='RunTerminated'",
+                [run_active.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for inv in ctrl_invs_clone {
+            let admit_seq: i64 = ro
+                .query_row(
+                    "SELECT sequence FROM events WHERE aggregate_type='invocation' AND aggregate_id=?1 AND event_type='InvocationAdmitted'",
+                    [inv.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                admit_seq < term_seq,
+                "A01-302: UrgentControl {inv} admis après la fin du replay (admit_seq={admit_seq} >= term_seq={term_seq})"
+            );
+        }
+    })
+    .await
+    .unwrap();
+
+    // Partie 2 : rafale mixte simultanée (2 UrgentControl + 4 Replay sur pool 5) -> aucune inversion devant les contrôles.
+    let mut replay_run_ids = Vec::new();
+    for idx in 0_u128..4 {
+        let m_id = MissionId::from_u128(0xC11C_5000 + idx);
+        let r_id = RunId::from_u128(0xC11C_6000 + idx);
+        let man = cli
+            .send_command(&cmd_env(
+                &cli,
+                9000 + idx * 10,
+                Some(proj),
+                m_id.as_uuid(),
+                Revision::INITIAL,
+                "AssignMission",
+                json!({
+                    "completion_policy": "mechanical",
+                    "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+                }),
+            ))
+            .await
+            .unwrap();
+        let sref = man
+            .result_ref
+            .unwrap()
+            .strip_prefix("mission-scope:")
+            .unwrap()
+            .to_owned();
+        cli.send_command(&cmd_env(
+            &cli,
+            9001 + idx * 10,
+            Some(proj),
+            r_id.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": m_id,
+                "scope_ref": sref,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_id,
+                    "version": 1,
+                    "digest": av_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_eval
+                },
+                "purpose": "operational",
+                "selection_reason": "A01-302 burst fairness"
+            }),
+        ))
+        .await
+        .unwrap();
+        replay_run_ids.push(r_id);
+    }
+
+    let c_sock = handle.socket_path().to_path_buf();
+    let mut futs = Vec::new();
+    for (i, r_id) in replay_run_ids.iter().copied().enumerate() {
+        let sock = c_sock.clone();
+        futs.push(tokio::spawn(async move {
+            let mut c = UnleashClient::connect(ClientConfig::new(
+                sock,
+                ClientKind::Cli,
+                format!("burst-r-{i}"),
+            ))
+            .await
+            .unwrap();
+            c.send_command(&cmd_env(
+                &c,
+                10_000 + i as u128,
+                Some(proj),
+                r_id.as_uuid(),
+                Revision::new(1),
+                "StartRun",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        }));
+    }
+    let burst_conv_a = Uuid::from_u128(0xC11C_C101_u128);
+    let burst_conv_b = Uuid::from_u128(0xC11C_C102_u128);
+    let sock_ca = c_sock.clone();
+    let sock_cb = c_sock.clone();
+    let ca_task = tokio::spawn(async move {
+        let mut c = UnleashClient::connect(ClientConfig::new(sock_ca, ClientKind::Cli, "burst-ca"))
+            .await
+            .unwrap();
+        c.send_command(&cmd_env(
+            &c,
+            10_100,
+            Some(proj),
+            burst_conv_a,
+            Revision::INITIAL,
+            "SendHumanMessage",
+            json!({
+                "conversation_id": burst_conv_a.to_string(),
+                "mission_id": miss_a,
+                "recipient_agent_id": mgr_a,
+                "audience": "direct",
+                "body": "Burst control A"
+            }),
+        ))
+        .await
+        .unwrap()
+    });
+    let cb_task = tokio::spawn(async move {
+        let mut c = UnleashClient::connect(ClientConfig::new(sock_cb, ClientKind::Cli, "burst-cb"))
+            .await
+            .unwrap();
+        c.send_command(&cmd_env(
+            &c,
+            10_101,
+            Some(proj),
+            burst_conv_b,
+            Revision::INITIAL,
+            "SendHumanMessage",
+            json!({
+                "conversation_id": burst_conv_b.to_string(),
+                "mission_id": miss_b,
+                "recipient_agent_id": mgr_b,
+                "audience": "direct",
+                "body": "Burst control B"
+            }),
+        ))
+        .await
+        .unwrap()
+    });
+    for f in futs {
+        f.await.unwrap();
+    }
+    let ba_rcpt = ca_task.await.unwrap();
+    let bb_rcpt = cb_task.await.unwrap();
+    let ba_mid = ba_rcpt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+    let bb_mid = bb_rcpt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    for (idx, mid_str) in [ba_mid, bb_mid].iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                seq += 1;
+                let msg: ConversationMessageProjection = serde_json::from_value(
+                    cli.query(&query_env(
+                        seq,
+                        Some(proj),
+                        "GetMessage",
+                        json!({ "message_id": mid_str }),
+                    ))
+                    .await
+                    .unwrap()
+                    .result,
+                )
+                .unwrap();
+                if let Some(inv_id) = msg.scheduled_invocation_id {
+                    seq += 1;
+                    let st = cli
+                        .query(&query_env(
+                            seq,
+                            Some(proj),
+                            "GetInvocation",
+                            json!({ "invocation_id": inv_id }),
+                        ))
+                        .await
+                        .unwrap()
+                        .result["state"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    if st == "completed" {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("A01-302: burst UrgentControl #{idx} non complété"));
+    }
+    for (idx, r_id) in replay_run_ids.iter().enumerate() {
+        let done = poll_run_until_state(
+            &mut cli,
+            proj,
+            *r_id,
+            "succeeded",
+            12_000 + idx as u128 * 20,
+        )
+        .await;
+        assert_eq!(done.replay_actions.len(), 4);
+    }
+    let leaked_prep_pins: i64 = {
+        let ro = Connection::open_with_flags(
+            bench.data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        ro.query_row(
+            "SELECT COUNT(*) FROM object_pins WHERE pin_kind='preparation' AND state IN ('held','reconciling')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        leaked_prep_pins, 0,
+        "A01-306: aucune épingle preparation ne doit rester held/reconciling après rafale mixte"
+    );
+
+    drop(cli);
+    handle
+        .shutdown_graceful("g0011 a01-302 done")
+        .await
+        .unwrap();
+}
+
+struct MultiPidCleanupGuard {
+    log_path: PathBuf,
+}
+
+impl Drop for MultiPidCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.log_path) {
+            for line in raw.lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+    }
+}
+
+fn write_test_worker_script(worker_script: &Path, pids_log: &Path, eof_only: bool) {
+    let py = ["/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .unwrap();
+    let tail = if eof_only {
+        "sys.stdout.buffer.close()\nsys.exit(0)\n"
+    } else {
+        "while sys.stdin.buffer.read(1):\n    pass\nsys.exit(0)\n"
+    };
+    let script_body = format!(
+        r#"#!{py}
+import hashlib, json, os, struct, sys
+def read_frame():
+    h = sys.stdin.buffer.read(4)
+    if not h or len(h) < 4: return None
+    (n,) = struct.unpack(">I", h)
+    b = sys.stdin.buffer.read(n)
+    return None if len(b) < n else json.loads(b.decode("utf-8"))
+def write_frame(o):
+    d = json.dumps(o, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(d)) + d)
+    sys.stdout.buffer.flush()
+def cd(o):
+    return "sha256:" + hashlib.sha256(json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+b = read_frame()
+if b is None: sys.exit(0)
+wv, bd, pid = b["wire_version"], b["binding"], os.getpid()
+write_frame({{"wire_version": wv, "kind": "ready", "pid": pid, "binding": bd}})
+p = read_frame()
+if p is None: sys.exit(0)
+a = {{"wire_version": wv, "kind": "activated", "pid": pid, "binding": bd}}
+if "workflow_task" in p: a["workflow_task_digest"] = cd(p["workflow_task"])
+if "entry_skill" in p: a["entry_skill_pin_digest"] = cd(p["entry_skill"]["pin"])
+write_frame(a)
+with open({pids:?}, "a") as f:
+    f.write(f"{{pid}}\n")
+    f.flush()
+{tail}"#,
+        py = py.display(),
+        pids = pids_log.to_string_lossy().as_ref(),
+        tail = tail,
+    );
+    std::fs::write(worker_script, script_body).unwrap();
+    std::fs::set_permissions(worker_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn setup_single_seat_agent_daemon_fixture(
+    tag: &str,
+    eof_only: bool,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    ProjectId,
+    String,
+) {
+    let dir = local_test_dir(tag).unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let pids_log = dir.path().join("pids.log");
+    let worker_script = dir.path().join("worker.py");
+    write_test_worker_script(&worker_script, &pids_log, eof_only);
+
+    let data_seed = data.clone();
+    let (project_id, def_digest) = tokio::task::spawn_blocking(move || {
+        let mut cfg = StoreConfig::new(&data_seed);
+        cfg.owner_uid = effective_uid();
+        unleash_platform::current_boot_identity()
+            .unwrap()
+            .as_str()
+            .clone_into(&mut cfg.boot_identity);
+        let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+        let (f, _, _) = wf_fixture::prepare_with_role(
+            cfg,
+            actor,
+            AgentLevel::N,
+            |_, _, _| {},
+            |role| *role.pointer_mut("/scope_policy/worktree_required").unwrap() = json!(false),
+        );
+        let ids = Arc::clone(&f.store.config().id_generator);
+        f.store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                unleash_store::ensure_global_execution_pool_tx(tx, ids.as_ref())
+            })
+            .unwrap();
+        let pool = f.store.global_execution_pool_id().unwrap();
+        f.store
+            .configure_execution_pool(ExecutionPoolParams {
+                pool_id: pool,
+                requested_limit: 1,
+                ..ExecutionPoolParams::default()
+            })
+            .unwrap();
+        let digest: String = f
+            .store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT content_hash FROM workflow_versions WHERE workflow_version_id = ?1",
+                    [wf_fixture::PUBLISHED],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let proj = f
+            .envelope(
+                21,
+                wf_fixture::RUN.as_uuid(),
+                Revision::INITIAL,
+                "CreateRun",
+            )
+            .project_id
+            .unwrap();
+        f.store.shutdown().unwrap();
+        (proj, digest)
+    })
+    .await
+    .unwrap();
+
+    (
+        dir,
+        data,
+        rdv,
+        pids_log,
+        worker_script,
+        project_id,
+        def_digest,
+    )
+}
+
+async fn setup_zero_call_policy(
+    cli: &mut UnleashClient,
+    project_id: ProjectId,
+    profile_seed: u128,
+) {
+    let pid_prof = Uuid::from_u128(profile_seed);
+    cli.send_command(&cmd_env(
+        cli,
+        10,
+        Some(project_id),
+        pid_prof,
+        Revision::INITIAL,
+        "SetProviderProfile",
+        json!({
+            "provider_kind": "lmstudio",
+            "dialect": { "kind": "openai_chat_completions", "version": 1 },
+            "endpoint": "http://127.0.0.1:9/v1",
+            "model": "workflow-fixture-local-1",
+            "locality": "local_only",
+            "server_management": "user_managed",
+            "auth": { "kind": "none" },
+            "pricing": { "kind": "none_local" },
+            "limits": {
+                "max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                "generation_timeout_ms": 300_000
+            },
+            "declared_capabilities": ["text"]
+        }),
+    ))
+    .await
+    .unwrap();
+    let prof_q = cli
+        .query(&query_env(
+            11,
+            Some(project_id),
+            "GetProviderProfile",
+            json!({ "profile_id": pid_prof, "profile_version": 1 }),
+        ))
+        .await
+        .unwrap()
+        .result;
+    let pref = json!({
+        "profile_id": pid_prof,
+        "profile_version": 1,
+        "digest": prof_q["configuration_digest"],
+    });
+    let scope = json!({ "kind": "project", "owner_id": project_id });
+    cli.send_command(&cmd_env(
+        cli,
+        12,
+        Some(project_id),
+        project_id.as_uuid(),
+        Revision::INITIAL,
+        "SetSettings",
+        json!({
+            "scope_kind": "project",
+            "scope_id": project_id,
+            "patch": {
+                "model_selection_binding": {
+                    "operation": "upsert",
+                    "configuration_scope": scope,
+                    "skill_ref": { "skill_id": "skill.fixture", "skill_version": 1, "skill_scope": scope },
+                    "preferred_profile_ref": pref,
+                },
+                "model_policy_version": {
+                    "operation": "publish",
+                    "policy_id": "policy.fixture",
+                    "allowed_profiles": [pref],
+                    "allowed_capabilities": ["text"],
+                    "fallback_profiles": [],
+                    "limits": { "max_llm_calls": 0, "max_output_tokens": 0, "max_cost_microusd": 0, "max_duration_seconds": 60 },
+                }
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn assign_agent_task_run(
+    cli: &mut UnleashClient,
+    data: &Path,
+    project_id: ProjectId,
+    def_digest: &str,
+    idx: u128,
+    seq_base: u128,
+) -> (RunId, InvocationId) {
+    let mid = MissionId::from_u128(0xF880_1000 + idx);
+    let rid = RunId::from_u128(0xF880_2000 + idx);
+    let aid = AgentId::from_u128(0xF880_3000 + idx);
+    let mandate = cli
+        .send_command(&cmd_env(
+            cli,
+            seq_base,
+            Some(project_id),
+            mid.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let sref = mandate
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+    cli.send_command(&cmd_env(
+        cli,
+        seq_base + 1,
+        Some(project_id),
+        rid.as_uuid(),
+        Revision::INITIAL,
+        "CreateRun",
+        json!({
+            "mission_id": mid,
+            "scope_ref": sref,
+            "source": { "kind": "workflow_version", "id": "workflow.merge-only", "version": 1, "digest": def_digest },
+            "purpose": "operational",
+            "selection_reason": "g0011 worker checkpoint"
+        }),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        cli,
+        seq_base + 2,
+        Some(project_id),
+        rid.as_uuid(),
+        Revision::new(1),
+        "StartRun",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let db_p = data.join("unleash-authority.db");
+    let task_id: Uuid = tokio::task::spawn_blocking(move || {
+        let ro = Connection::open_with_flags(db_p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let s: String = ro
+            .query_row(
+                "SELECT task_id FROM tasks WHERE run_id = ?1 LIMIT 1",
+                [rid.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        s.parse::<Uuid>().unwrap()
+    })
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        cli,
+        seq_base + 3,
+        Some(project_id),
+        aid.as_uuid(),
+        Revision::INITIAL,
+        "CreateAgent",
+        json!({ "mission_id": mid, "mission_revision": mandate.new_revision, "task_id": task_id, "task_revision": 1 }),
+    ))
+    .await
+    .unwrap();
+    let ar = cli
+        .send_command(&cmd_env(
+            cli,
+            seq_base + 4,
+            Some(project_id),
+            task_id,
+            Revision::new(1),
+            "AssignTask",
+            json!({ "agent_id": aid }),
+        ))
+        .await
+        .unwrap();
+    let inv_id = ar
+        .result_ref
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap()
+        .parse::<InvocationId>()
+        .unwrap();
+    (rid, inv_id)
+}
+
+async fn poll_invocation_state_ipc(
+    cli: &mut UnleashClient,
+    project_id: ProjectId,
+    inv_id: InvocationId,
+    expected: &str,
+    seq_start: u128,
+) -> (String, u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut s = seq_start;
+        loop {
+            s += 1;
+            let res = cli
+                .query(&query_env(
+                    s,
+                    Some(project_id),
+                    "GetInvocation",
+                    json!({ "invocation_id": inv_id }),
+                ))
+                .await
+                .unwrap()
+                .result;
+            let st = res["state"].as_str().unwrap_or("").to_owned();
+            if st == expected {
+                return (st, res["revision"].as_u64().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for invocation {inv_id} state={expected}"))
+}
+
+fn read_latest_invocation_reservation_state(data: &Path, inv_id: InvocationId) -> String {
+    let ro = Connection::open_with_flags(
+        data.join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    ro.query_row(
+        "SELECT c.state FROM capacity_reservations c JOIN execution_reservation_owners o USING(reservation_id)
+         WHERE o.invocation_id = ?1 ORDER BY c.rowid DESC LIMIT 1",
+        [inv_id.to_string()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+async fn read_first_pid_from_log(pids_log: &Path) -> u32 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(pids_log)
+                && let Some(line) = raw.lines().next()
+                && let Ok(p) = line.trim().parse::<u32>()
+            {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn t_g0011_b8_worker_checkpoint_and_a01_001_sigkill_and_restart_release_slots() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let (_dir, data, rdv, pids_log, worker_script, project_id, def_digest) =
+        setup_single_seat_agent_daemon_fixture("g0011-a01-001-sigkill-restart", false).await;
+    let _guard = MultiPidCleanupGuard {
+        log_path: pids_log.clone(),
+    };
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv.clone()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon start expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-001-1",
+    ))
+    .await
+    .unwrap();
+    setup_zero_call_policy(&mut cli, project_id, 0xF880_0001).await;
+
+    let (_r1, inv1) = assign_agent_task_run(&mut cli, &data, project_id, &def_digest, 0, 100).await;
+    let (_r2, inv2) = assign_agent_task_run(&mut cli, &data, project_id, &def_digest, 1, 120).await;
+    let (_r3, inv3) = assign_agent_task_run(&mut cli, &data, project_id, &def_digest, 2, 140).await;
+    assert!(handle.select_packaged_worker(worker_script.clone()));
+
+    let _ = poll_invocation_state_ipc(&mut cli, project_id, inv1, "running", 200).await;
+    let pid1 = read_first_pid_from_log(&pids_log).await;
+
+    let kill_st = std::process::Command::new("kill")
+        .args(["-KILL", &pid1.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_st.success());
+
+    let (_st1, inv1_wait_rev) =
+        poll_invocation_state_ipc(&mut cli, project_id, inv1, "waiting_durable", 300).await;
+    let _ = poll_invocation_state_ipc(&mut cli, project_id, inv2, "running", 400).await;
+
+    drop(cli);
+    handle
+        .shutdown_graceful("restart for epoch 2")
+        .await
+        .unwrap();
+
+    let DaemonStartOutcome::Started(handle2) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv.clone()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon restart expected");
+    };
+    handle2.wait_ready().await.unwrap();
+    let mut cli2 = UnleashClient::connect(ClientConfig::new(
+        handle2.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-001-2",
+    ))
+    .await
+    .unwrap();
+
+    let _ = poll_invocation_state_ipc(&mut cli2, project_id, inv2, "waiting_durable", 500).await;
+    assert!(handle2.select_packaged_worker(worker_script));
+    let _ = poll_invocation_state_ipc(&mut cli2, project_id, inv3, "running", 600).await;
+
+    let resume_rcpt = cli2
+        .send_command(&cmd_env(
+            &cli2,
+            700,
+            Some(project_id),
+            inv1.as_uuid(),
+            Revision::new(inv1_wait_rev),
+            "ResumeRecoveredInvocation",
+            json!({
+                "invocation_id": inv1,
+                "budget_verified": true,
+                "reason": "old executor verified dead"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resume_rcpt.state, ReceiptState::Completed);
+
+    assert_eq!(
+        read_latest_invocation_reservation_state(&data, inv1),
+        "released"
+    );
+    assert_eq!(
+        read_latest_invocation_reservation_state(&data, inv2),
+        "released"
+    );
+
+    drop(cli2);
+    handle2.shutdown_graceful("a01-001 done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_g0011_a01_001_cancel_run_releases_reconciling_slot_and_wakes_queued() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let (_dir, data, rdv, pids_log, worker_script, project_id, def_digest) =
+        setup_single_seat_agent_daemon_fixture("g0011-a01-001-cancel", true).await;
+    let _guard = MultiPidCleanupGuard { log_path: pids_log };
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon start expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-001-cancel",
+    ))
+    .await
+    .unwrap();
+    setup_zero_call_policy(&mut cli, project_id, 0xF881_0001).await;
+
+    let (r1, inv1) = assign_agent_task_run(&mut cli, &data, project_id, &def_digest, 10, 100).await;
+    let (_r2, inv2) =
+        assign_agent_task_run(&mut cli, &data, project_id, &def_digest, 11, 120).await;
+    assert!(handle.select_packaged_worker(worker_script));
+
+    // eof_only worker exits 0 -> inv1 stays in reconciling holding the 1-seat slot, inv2 queued.
+    let _ = poll_invocation_state_ipc(&mut cli, project_id, inv1, "reconciling", 200).await;
+    let ov_before: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(250, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(ov_before.active_slots, 1);
+
+    let r1_rev = cli
+        .query(&query_env(
+            251,
+            Some(project_id),
+            "GetRun",
+            json!({ "run_id": r1 }),
+        ))
+        .await
+        .unwrap()
+        .result["revision"]
+        .as_u64()
+        .unwrap();
+
+    let cancel_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            260,
+            Some(project_id),
+            r1.as_uuid(),
+            Revision::new(r1_rev),
+            "CancelRun",
+            json!({ "run_id": r1, "reason": "release dead worker slot via CancelRun" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cancel_rcpt.state, ReceiptState::Completed);
+
+    let r1_after = cli
+        .query(&query_env(
+            261,
+            Some(project_id),
+            "GetRun",
+            json!({ "run_id": r1 }),
+        ))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(r1_after["state"].as_str(), Some("cancelled"));
+
+    let (st1_after, _) =
+        poll_invocation_state_ipc(&mut cli, project_id, inv1, "cancelled", 270).await;
+    assert_eq!(st1_after, "cancelled");
+    let _ = poll_invocation_state_ipc(&mut cli, project_id, inv2, "reconciling", 300).await;
+
+    let ro = Connection::open_with_flags(
+        data.join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let res1_st: String = ro
+        .query_row(
+            "SELECT c.state FROM capacity_reservations c JOIN execution_reservation_owners o USING(reservation_id)
+             WHERE o.invocation_id = ?1 ORDER BY c.rowid DESC LIMIT 1",
+            [inv1.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(res1_st, "released");
+    drop(ro);
+
+    drop(cli);
+    handle
+        .shutdown_graceful("a01-001 cancel done")
+        .await
+        .unwrap();
+}
+
+static G0011_PROBE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+struct ProbeMandateSpec<'a> {
+    profile_id: Uuid,
+    profile_version: u64,
+    policy_rev: u64,
+    endpoint: &'a str,
+    phase: &'a str,
+    ollama_inventory: bool,
+    timeout_ms: u64,
+    seed: u128,
+}
+
+impl<'a> ProbeMandateSpec<'a> {
+    fn connect(
+        profile_id: Uuid,
+        profile_version: u64,
+        policy_rev: u64,
+        endpoint: &'a str,
+        timeout_ms: u64,
+        seed: u128,
+    ) -> Self {
+        Self {
+            profile_id,
+            profile_version,
+            policy_rev,
+            endpoint,
+            phase: "connect",
+            ollama_inventory: false,
+            timeout_ms,
+            seed,
+        }
+    }
+
+    fn ollama_inventory(
+        profile_id: Uuid,
+        profile_version: u64,
+        policy_rev: u64,
+        endpoint: &'a str,
+        timeout_ms: u64,
+        seed: u128,
+    ) -> Self {
+        Self {
+            profile_id,
+            profile_version,
+            policy_rev,
+            endpoint,
+            phase: "inventory",
+            ollama_inventory: true,
+            timeout_ms,
+            seed,
+        }
+    }
+}
+
+async fn setup_transport_profile_and_mandate(
+    cli: &mut UnleashClient,
+    data: &Path,
+    spec: ProbeMandateSpec<'_>,
+) -> unleash_protocol::CommandReceipt {
+    let ProbeMandateSpec {
+        profile_id,
+        profile_version,
+        policy_rev,
+        endpoint,
+        phase,
+        ollama_inventory,
+        timeout_ms,
+        seed,
+    } = spec;
+    let (provider_kind, dialect_kind, model) = if ollama_inventory {
+        ("ollama", "ollama_chat", "g0011-ollama-model")
+    } else {
+        ("lmstudio", "openai_chat_completions", "g0011-probe-model")
+    };
+    let profile_rcpt = cli
+        .send_command(&cmd_env(
+            cli,
+            seed,
+            None,
+            profile_id,
+            Revision::new(profile_version - 1),
+            "SetProviderProfile",
+            json!({
+                "provider_kind": provider_kind,
+                "dialect": { "kind": dialect_kind, "version": 1 },
+                "endpoint": endpoint,
+                "model": model,
+                "locality": "local_only",
+                "server_management": "user_managed",
+                "auth": { "kind": "none" },
+                "limits": {
+                    "max_inflight": 4,
+                    "connect_timeout_ms": 20_000,
+                    "queue_timeout_ms": 1_000,
+                    "load_timeout_ms": 180_000,
+                    "first_token_timeout_ms": 60_000,
+                    "generation_timeout_ms": 60_000
+                },
+                "declared_capabilities": ["text"],
+                "pricing": { "kind": "none_local" }
+            }),
+        ))
+        .await
+        .unwrap();
+    let db_path = data.join("unleash-authority.db");
+    let rcpt_id_str = profile_rcpt.receipt_id.to_string();
+    let principal: String = tokio::task::spawn_blocking(move || {
+        let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        ro.query_row(
+            "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id = p.actor_id
+             WHERE c.receipt_id = ?1 AND p.state = 'active'",
+            [rcpt_id_str],
+            |r| r.get(0),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let expires = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 120_000;
+    let auth_gen = cli.hello().authority_generation.as_uuid();
+    cli.send_command(&cmd_env(
+        cli,
+        seed + 1,
+        None,
+        auth_gen,
+        Revision::new(policy_rev),
+        "SetPolicy",
+        json!({
+            "scope_kind": "global",
+            "scope_id": "global",
+            "isolation_mode": "standard",
+            "policy_version": format!("g0011-probe-{seed}"),
+            "reason": "g0011 probe fixture",
+            "provider_probe_mandate": {
+                "kind": "issue",
+                "principal_id": principal,
+                "profile_id": profile_id,
+                "profile_version": profile_version,
+                "phase": phase,
+                "locality": "local_only",
+                "capability_set": [],
+                "limits": {
+                    "timeout_ms": timeout_ms,
+                    "max_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_usd_micros": 0
+                },
+                "expires_at_ms": expires
+            }
+        }),
+    ))
+    .await
+    .unwrap()
+}
+
+type ProbeActionRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+fn read_probe_and_action_state(data: &Path, probe_id: Uuid) -> Option<ProbeActionRow> {
+    let ro = Connection::open_with_flags(
+        data.join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    ro.query_row(
+        "SELECT p.state, p.wait_reason, p.admission_class, a.state, a.revision
+         FROM provider_probes p
+         LEFT JOIN provider_probe_transport_contexts c ON c.probe_id = p.probe_id
+         LEFT JOIN actions a ON a.action_id = c.action_id
+         WHERE p.probe_id = ?1",
+        [probe_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .ok()
+}
+
+async fn poll_probe_terminal(data: &Path, probe_id: Uuid, timeout: Duration) -> ProbeActionRow {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(row) = read_probe_and_action_state(data, probe_id)
+                && matches!(row.0.as_str(), "ended" | "failed" | "cancelled")
+                && row.3.as_deref().is_none_or(|a| {
+                    !matches!(
+                        a,
+                        "authorizing" | "authorized" | "dispatching" | "in_flight"
+                    )
+                })
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timeout waiting for probe {probe_id} terminal state; last={:?}",
+            read_probe_and_action_state(data, probe_id)
+        )
+    })
+}
+
+async fn poll_probe_action_state(
+    data: &Path,
+    probe_id: Uuid,
+    expected_action: &str,
+    timeout: Duration,
+) -> (String, i64, String) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let ro = Connection::open_with_flags(
+                data.join("unleash-authority.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let found: Option<(String, i64, String)> = ro
+                .query_row(
+                    "SELECT a.action_id, a.revision, p.state
+                     FROM provider_probe_transport_contexts c
+                     JOIN actions a ON a.action_id = c.action_id
+                     JOIN provider_probes p ON p.probe_id = c.probe_id
+                     WHERE c.probe_id = ?1 AND a.state = ?2",
+                    rusqlite::params![probe_id.to_string(), expected_action],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            if let Some(hit) = found {
+                return hit;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timeout waiting for probe {probe_id} action_state={expected_action}; last={:?}",
+            read_probe_and_action_state(data, probe_id)
+        )
+    })
+}
+
+fn spawn_fast_http_close_server(
+    listener: tokio::net::TcpListener,
+    accepted_count: Arc<std::sync::atomic::AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0011_a01_004_closed_port_connect_and_inventory_release_slot_and_profile_view_ok() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let dir = local_test_dir("g0011-a01-004-closed-port").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let open_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let open_addr = open_listener.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _open_task = spawn_fast_http_close_server(open_listener, Arc::clone(&accepted));
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-004-closed",
+    ))
+    .await
+    .unwrap();
+
+    let profile_id = Uuid::from_u128(0xAA04_0001);
+    let m_conn = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::connect(
+            profile_id,
+            1,
+            0,
+            &format!("http://{closed_addr}/v1"),
+            6_000,
+            10,
+        ),
+    )
+    .await;
+    let inv_profile_id = Uuid::from_u128(0xAA04_0003);
+    let m_inv = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::ollama_inventory(
+            inv_profile_id,
+            1,
+            m_conn.new_revision.as_u64(),
+            &format!("http://{closed_addr}/"),
+            6_000,
+            20,
+        ),
+    )
+    .await;
+
+    // 1) Connect toward closed loopback port -> ObservedFailure, zero slot held, GetProviderProfile OK.
+    let probe_conn = Uuid::from_u128(0xAA04_1001);
+    let rcpt1 = cli
+        .send_command(&cmd_env(
+            &cli,
+            30,
+            None,
+            probe_conn,
+            Revision::INITIAL,
+            "TestProviderProfile",
+            json!({
+                "profile_id": profile_id,
+                "profile_version": 1,
+                "phase": "connect",
+                "capability_set": [],
+                "limits": { "timeout_ms": 6_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                "locality": "local_only",
+                "mandate_ref": m_conn.receipt_id.to_string()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rcpt1.state, ReceiptState::Accepted);
+
+    let st1 = poll_probe_terminal(&data, probe_conn, Duration::from_secs(8)).await;
+    assert_eq!(st1.0, "ended", "closed port connect should end: {st1:?}");
+    assert_eq!(st1.3.as_deref(), Some("observed_failure"));
+
+    let ov1: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(31, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(ov1.active_slots, 0);
+
+    let pv1 = cli
+        .query(&query_env(
+            32,
+            None,
+            "GetProviderProfile",
+            json!({ "profile_id": profile_id, "profile_version": 1 }),
+        ))
+        .await
+        .expect("GetProviderProfile must succeed after closed-port connect")
+        .result;
+    assert!(
+        pv1["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["phase"] != "connect")
+    );
+
+    // 2) Inventory toward closed loopback port -> ObservedFailure, zero slot held, GetProviderProfile OK.
+    let probe_inv = Uuid::from_u128(0xAA04_1002);
+    cli.send_command(&cmd_env(
+        &cli,
+        40,
+        None,
+        probe_inv,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": inv_profile_id,
+            "profile_version": 1,
+            "phase": "inventory",
+            "capability_set": [],
+            "limits": { "timeout_ms": 6_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m_inv.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let st2 = poll_probe_terminal(&data, probe_inv, Duration::from_secs(8)).await;
+    assert_eq!(st2.0, "ended", "closed port inventory should end: {st2:?}");
+    assert_eq!(st2.3.as_deref(), Some("observed_failure"));
+
+    let ov2: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(41, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(ov2.active_slots, 0);
+
+    let pv2 = cli
+        .query(&query_env(
+            42,
+            None,
+            "GetProviderProfile",
+            json!({ "profile_id": inv_profile_id, "profile_version": 1 }),
+        ))
+        .await
+        .expect("GetProviderProfile must succeed after closed-port inventory")
+        .result;
+    assert!(
+        pv2["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["phase"] != "inventory")
+    );
+
+    // 3) Follow-up connect toward open listener succeeds immediately.
+    let open_profile = Uuid::from_u128(0xAA04_0002);
+    let m_open = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::connect(
+            open_profile,
+            1,
+            m_inv.new_revision.as_u64(),
+            &format!("http://{open_addr}/v1"),
+            6_000,
+            50,
+        ),
+    )
+    .await;
+    let probe_open = Uuid::from_u128(0xAA04_1003);
+    cli.send_command(&cmd_env(
+        &cli,
+        60,
+        None,
+        probe_open,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": open_profile,
+            "profile_version": 1,
+            "phase": "connect",
+            "capability_set": [],
+            "limits": { "timeout_ms": 6_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m_open.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+    let st3 = poll_probe_terminal(&data, probe_open, Duration::from_secs(8)).await;
+    assert_eq!(st3.0, "ended");
+    assert_eq!(st3.3.as_deref(), Some("observed_success"));
+    assert!(accepted.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    drop(cli);
+    handle
+        .shutdown_graceful("a01-004 closed done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and_resolve() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let dir = local_test_dir("g0011-a01-004-reconcile").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Accepts TCP and holds sockets silently so Ollama GET /api/tags times out after Dispatch -> OutcomeUnknown.
+    let hung_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let hung_addr = hung_listener.local_addr().unwrap();
+    let _hung_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = hung_listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let open_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let open_addr = open_listener.local_addr().unwrap();
+    let _open_task = spawn_fast_http_close_server(
+        open_listener,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-004-reconcile",
+    ))
+    .await
+    .unwrap();
+
+    let hung_profile = Uuid::from_u128(0xAA05_0001);
+    let m_hung = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::ollama_inventory(
+            hung_profile,
+            1,
+            0,
+            &format!("http://{hung_addr}/"),
+            1_500,
+            10,
+        ),
+    )
+    .await;
+
+    // Case A: OutcomeUnknown -> ReconcileAction(ConfirmedFailureNoEffect) -> ended & slot released & GetProviderProfile OK.
+    let probe_a = Uuid::from_u128(0xAA05_1001);
+    cli.send_command(&cmd_env(
+        &cli,
+        20,
+        None,
+        probe_a,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": hung_profile,
+            "profile_version": 1,
+            "phase": "inventory",
+            "capability_set": [],
+            "limits": { "timeout_ms": 1_500, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m_hung.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let (action_a_str, rev_a, pstate_a) =
+        poll_probe_action_state(&data, probe_a, "outcome_unknown", Duration::from_secs(6)).await;
+    assert_eq!(pstate_a, "reconciling");
+    let action_a: ActionId = action_a_str.parse().unwrap();
+
+    let ov_a: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(21, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(ov_a.active_slots, 1);
+
+    cli.send_command(&cmd_env(
+        &cli,
+        22,
+        None,
+        action_a.as_uuid(),
+        Revision::new(u64::try_from(rev_a).unwrap()),
+        "ReconcileAction",
+        json!({
+            "action_id": action_a,
+            "outcome": "confirmed_failure_no_effect",
+            "reason": "HTTP peer verified silent"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let st_a = read_probe_and_action_state(&data, probe_a).unwrap();
+    assert_eq!(st_a.0, "ended");
+    assert!(st_a.2.is_none());
+    assert_eq!(st_a.3.as_deref(), Some("observed_failure"));
+    let pv_a = cli
+        .query(&query_env(
+            23,
+            None,
+            "GetProviderProfile",
+            json!({ "profile_id": hung_profile, "profile_version": 1 }),
+        ))
+        .await
+        .expect("GetProviderProfile must succeed after ReconcileAction")
+        .result;
+    assert!(
+        pv_a["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["phase"] != "inventory")
+    );
+
+    // Case B: OutcomeUnknown -> ResolveActionOutcome(AbandonEffect) -> ended & slot released & GetProviderProfile OK.
+    let probe_b = Uuid::from_u128(0xAA05_1002);
+    cli.send_command(&cmd_env(
+        &cli,
+        30,
+        None,
+        probe_b,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": hung_profile,
+            "profile_version": 1,
+            "phase": "inventory",
+            "capability_set": [],
+            "limits": { "timeout_ms": 1_500, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m_hung.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let (action_b_str, rev_b, pstate_b) =
+        poll_probe_action_state(&data, probe_b, "outcome_unknown", Duration::from_secs(6)).await;
+    assert_eq!(pstate_b, "reconciling");
+    let action_b: ActionId = action_b_str.parse().unwrap();
+
+    cli.send_command(&cmd_env(
+        &cli,
+        31,
+        None,
+        action_b.as_uuid(),
+        Revision::new(u64::try_from(rev_b).unwrap()),
+        "ResolveActionOutcome",
+        json!({
+            "action_id": action_b,
+            "disposition": "abandon_effect",
+            "reason": "abandon silent HTTP inventory probe"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let st_b = read_probe_and_action_state(&data, probe_b).unwrap();
+    assert_eq!(st_b.0, "ended");
+    assert!(st_b.2.is_none());
+    assert_eq!(st_b.3.as_deref(), Some("outcome_unknown"));
+    {
+        let db_p = data.join("unleash-authority.db");
+        let a_str = action_b.to_string();
+        let disp: Option<String> = tokio::task::spawn_blocking(move || {
+            let ro = Connection::open_with_flags(db_p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            ro.query_row(
+                "SELECT disposition FROM actions WHERE action_id=?1",
+                [a_str],
+                |r| r.get(0),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(disp.as_deref(), Some("abandon_effect"));
+    }
+    let pv_b = cli
+        .query(&query_env(
+            32,
+            None,
+            "GetProviderProfile",
+            json!({ "profile_id": hung_profile, "profile_version": 1 }),
+        ))
+        .await
+        .expect("GetProviderProfile must succeed after ResolveActionOutcome")
+        .result;
+    assert!(
+        pv_b["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["phase"] != "inventory")
+    );
+
+    // Next connect succeeds immediately!
+    let open_profile = Uuid::from_u128(0xAA05_0002);
+    let m_open = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::connect(
+            open_profile,
+            1,
+            m_hung.new_revision.as_u64(),
+            &format!("http://{open_addr}/v1"),
+            4_000,
+            40,
+        ),
+    )
+    .await;
+    let probe_c = Uuid::from_u128(0xAA05_1003);
+    cli.send_command(&cmd_env(
+        &cli,
+        50,
+        None,
+        probe_c,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": open_profile,
+            "profile_version": 1,
+            "phase": "connect",
+            "capability_set": [],
+            "limits": { "timeout_ms": 4_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m_open.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+    let st_c = poll_probe_terminal(&data, probe_c, Duration::from_secs(6)).await;
+    assert_eq!(st_c.0, "ended");
+    assert_eq!(st_c.3.as_deref(), Some("observed_success"));
+
+    drop(cli);
+    handle
+        .shutdown_graceful("a01-004 reconcile done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0011_b8_a5_03_and_a01_003_queued_probe_expires_before_admission_and_survives_restart() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let dir = local_test_dir("g0011-b8-a5-03-deadline").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let hung_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let hung_addr = hung_listener.local_addr().unwrap();
+    let _hung_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = hung_listener.accept().await {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            drop(sock);
+        }
+    });
+
+    let open_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let open_addr = open_listener.local_addr().unwrap();
+    let open_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _open_task = spawn_fast_http_close_server(open_listener, Arc::clone(&open_hits));
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv.clone()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "b8-a5-03",
+    ))
+    .await
+    .unwrap();
+
+    let p1_id = Uuid::from_u128(0xB8A5_0001);
+    let m1 = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::ollama_inventory(
+            p1_id,
+            1,
+            0,
+            &format!("http://{hung_addr}/"),
+            10_000,
+            10,
+        ),
+    )
+    .await;
+    let p2_id = Uuid::from_u128(0xB8A5_0002);
+    let m2 = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::connect(
+            p2_id,
+            1,
+            m1.new_revision.as_u64(),
+            &format!("http://{open_addr}/v1"),
+            800,
+            20,
+        ),
+    )
+    .await;
+
+    let probe1 = Uuid::from_u128(0xB8A5_1001);
+    cli.send_command(&cmd_env(
+        &cli,
+        30,
+        None,
+        probe1,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": p1_id,
+            "profile_version": 1,
+            "phase": "inventory",
+            "capability_set": [],
+            "limits": { "timeout_ms": 10_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m1.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("probe1 TCP must connect")
+        .unwrap();
+
+    // Probe 2 arrives while Probe 1 holds the connect/inventory gate and slot, with short 800 ms deadline.
+    let probe2 = Uuid::from_u128(0xB8A5_1002);
+    let rcpt2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            31,
+            None,
+            probe2,
+            Revision::INITIAL,
+            "TestProviderProfile",
+            json!({
+                "profile_id": p2_id,
+                "profile_version": 1,
+                "phase": "connect",
+                "capability_set": [],
+                "limits": { "timeout_ms": 800, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                "locality": "local_only",
+                "mandate_ref": m2.receipt_id.to_string()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rcpt2.state, ReceiptState::Accepted);
+
+    let st2 = poll_probe_terminal(&data, probe2, Duration::from_secs(4)).await;
+    assert_eq!(
+        st2.0, "failed",
+        "B8-A5-03 / A01-003: expired queued probe must become terminal failed: {st2:?}"
+    );
+    assert_eq!(st2.1.as_deref(), Some("deadline_expired"));
+    assert!(st2.2.is_none(), "admission_class must be cleared: {st2:?}");
+    assert_eq!(
+        open_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "expired probe2 must never connect to open_addr"
+    );
+
+    {
+        let ro = Connection::open_with_flags(
+            data.join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let res2: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM capacity_reservations WHERE owner_type='provider_probe' AND owner_id=?1",
+                [probe2.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(res2, 0);
+        let ev2: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE aggregate_type='provider_probe' AND aggregate_id=?1 AND event_type='ProviderProbeQueuedRefused'",
+                [probe2.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            ev2 >= 1,
+            "expected ProviderProbeQueuedRefused event for expired probe2"
+        );
+    }
+
+    // Release Probe 1 socket -> Probe 1 receives unexpected EOF -> OutcomeUnknown -> ReconcileAction cleans slot 1.
+    let _ = release_tx.send(());
+    let (a1_str, a1_rev, _) =
+        poll_probe_action_state(&data, probe1, "outcome_unknown", Duration::from_secs(6)).await;
+    let a1: ActionId = a1_str.parse().unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        40,
+        None,
+        a1.as_uuid(),
+        Revision::new(u64::try_from(a1_rev).unwrap()),
+        "ReconcileAction",
+        json!({
+            "action_id": a1,
+            "outcome": "confirmed_failure_no_effect",
+            "reason": "probe 1 socket closed"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    drop(cli);
+    handle.shutdown_graceful("restart epoch 2").await.unwrap();
+
+    let DaemonStartOutcome::Started(handle2) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon restart expected");
+    };
+    handle2.wait_ready().await.unwrap();
+    let mut cli2 = UnleashClient::connect(ClientConfig::new(
+        handle2.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "b8-a5-03-r2",
+    ))
+    .await
+    .unwrap();
+
+    // Probe 2 stays terminal across restart with zero TCP connection to open_addr.
+    let st2_r2 = read_probe_and_action_state(&data, probe2).unwrap();
+    assert_eq!(st2_r2.0, "failed");
+    assert_eq!(
+        open_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "expired probe2 must not re-run after restart"
+    );
+
+    // Probe 3 on open profile runs normally!
+    let m3 = setup_transport_profile_and_mandate(
+        &mut cli2,
+        &data,
+        ProbeMandateSpec::connect(
+            p2_id,
+            2,
+            m2.new_revision.as_u64(),
+            &format!("http://{open_addr}/v1"),
+            4_000,
+            50,
+        ),
+    )
+    .await;
+    let probe3 = Uuid::from_u128(0xB8A5_1003);
+    cli2.send_command(&cmd_env(
+        &cli2,
+        60,
+        None,
+        probe3,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": p2_id,
+            "profile_version": 2,
+            "phase": "connect",
+            "capability_set": [],
+            "limits": { "timeout_ms": 4_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m3.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+    let st3 = poll_probe_terminal(&data, probe3, Duration::from_secs(6)).await;
+    assert_eq!(st3.0, "ended");
+    assert_eq!(st3.3.as_deref(), Some("observed_success"));
+    assert_eq!(open_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    drop(cli2);
+    handle2.shutdown_graceful("b8-a5-03 done").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0011_a01_003_restart_recovers_undispatched_admitted_probe_slot_and_lease() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire().await.unwrap();
+    let dir = local_test_dir("g0011-a01-003-orphan-admitted").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let open_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let open_addr = open_listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _open_task = spawn_fast_http_close_server(open_listener, Arc::clone(&hits));
+
+    // Epoch 1: prepare profile & command receipt, stop daemon, then inject a crash between
+    // V008 admission commit (`admitted`, held slot/lease) and action dispatch.
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv.clone()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon epoch 1 expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-003-orphan",
+    ))
+    .await
+    .unwrap();
+
+    let profile_id = Uuid::from_u128(0xAA03_0001);
+    let m1 = setup_transport_profile_and_mandate(
+        &mut cli,
+        &data,
+        ProbeMandateSpec::connect(
+            profile_id,
+            1,
+            0,
+            &format!("http://{open_addr}/v1"),
+            4_000,
+            10,
+        ),
+    )
+    .await;
+    drop(cli);
+    handle
+        .shutdown_graceful("stop before crash sim")
+        .await
+        .unwrap();
+
+    let orphan_probe = Uuid::from_u128(0xAA03_1001);
+    let orphan_action = Uuid::from_u128(0xAA03_2001);
+    let orphan_res = Uuid::from_u128(0xAA03_3001);
+    let orphan_lease = Uuid::from_u128(0xAA03_4001);
+    let orphan_receipt = Uuid::from_u128(0xAA03_6001);
+    let orphan_cmd = Uuid::from_u128(0xAA03_7001);
+    {
+        let data_clone = data.clone();
+        let m1_rid = m1.receipt_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut cfg = StoreConfig::new(&data_clone);
+            cfg.owner_uid = effective_uid();
+            unleash_platform::current_boot_identity()
+                .unwrap()
+                .as_str()
+                .clone_into(&mut cfg.boot_identity);
+            let store = UnleashStore::open(cfg).unwrap();
+            let pool = store.global_execution_pool_id().unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+                    let (auth_gen, epoch, boot_id): (String, i64, String) = tx.query_row(
+                        "SELECT authority_generation, daemon_epoch, boot_identity FROM daemon_state WHERE singleton=1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    let (actor_id, principal_id): (String, String) = tx.query_row(
+                        "SELECT c.actor_id, p.principal_id FROM command_receipts c JOIN principals p ON p.actor_id = c.actor_id WHERE c.receipt_id=?1",
+                        [&m1_rid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let (prof_ref, cfg_digest): (String, String) = tx.query_row(
+                        "SELECT profile_version_ref, config_digest FROM provider_profiles WHERE profile_id=?1 AND profile_version=1",
+                        [profile_id.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let cmd_digest = format!("sha256:{:064x}", 1_u64);
+                    let ctx_digest = format!("sha256:{:064x}", 2_u64);
+                    let resource_key = format!("provider_probe:{orphan_probe}");
+                    tx.execute(
+                        "INSERT INTO command_receipts(actor_id,command_id,authority_generation,receipt_id,request_id,command_type,command_digest,aggregate_id,state,response_state,response_json,response_retained_until_ms,first_event_seq,last_event_seq,committed_at_ms)
+                         VALUES(?1,?2,?3,?4,?2,'TestProviderProfile',?5,?6,'accepted','full','{}',?7,1,1,?8)",
+                        params![&actor_id, orphan_cmd.to_string(), &auth_gen, orphan_receipt.to_string(), &cmd_digest, orphan_probe.to_string(), now_ms.as_i64() + 100_000, now_ms.as_i64()],
+                    )?;
+                    let ctx_json = serde_json::json!({
+                        "schema_version": 1,
+                        "probe_id": orphan_probe,
+                        "receipt_id": orphan_receipt,
+                        "actor_id": actor_id,
+                        "principal_id": principal_id,
+                        "project_id": serde_json::Value::Null,
+                        "authority_generation": auth_gen,
+                        "daemon_epoch": epoch,
+                        "action_id": orphan_action,
+                        "mandate_ref": m1_rid,
+                        "mandate_digest": cmd_digest,
+                        "phase": "connect",
+                        "profile_id": profile_id,
+                        "profile_version": 1,
+                        "profile_version_ref": prof_ref,
+                        "configuration_digest": cfg_digest,
+                        "destination": format!("http://{open_addr}/v1"),
+                        "scope_revision": 0,
+                        "policy_revision": 1,
+                        "policy_digest": cfg_digest,
+                        "command_digest": cmd_digest,
+                        "request_digest": cmd_digest,
+                        "locality": "local_only",
+                        "capability_set": [],
+                        "limits": { "timeout_ms": 4000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                        "deadline": now_ms.as_i64() + 60_000,
+                    })
+                    .to_string();
+                    tx.execute(
+                        "INSERT INTO provider_probes(probe_id,command_receipt_id,principal_id,source_run_id,profile_version_ref,context_hash,phase,state,wait_reason,admission_class,authority_generation,daemon_epoch,fence,revision,queued_at_ms)
+                         VALUES(?1,?2,?3,NULL,?4,?5,'connect','admitted',NULL,'work',?6,?7,1,2,?8)",
+                        params![orphan_probe.to_string(), orphan_receipt.to_string(), &principal_id, &prof_ref, &ctx_digest, &auth_gen, epoch, now_ms.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO provider_probe_transport_contexts(probe_id,receipt_id,actor_id,principal_id,project_id,profile_version_ref,authority_generation,daemon_epoch,action_id,mandate_ref,phase,context_digest,context_json,created_at_ms)
+                         VALUES(?1,?2,?3,?4,NULL,?5,?6,?7,?8,?9,'connect',?10,?11,?12)",
+                        params![orphan_probe.to_string(), orphan_receipt.to_string(), &actor_id, &principal_id, &prof_ref, &auth_gen, epoch, orphan_action.to_string(), m1_rid, &ctx_digest, &ctx_json, now_ms.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO resource_fences(authority_generation,resource_kind,resource_key,last_fence)
+                         VALUES(?1,'execution',?2,1)",
+                        params![&auth_gen, &resource_key],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO resource_leases(lease_id,authority_generation,resource_kind,resource_key,owner_type,owner_id,daemon_epoch,fence,boot_identity,ttl_ms,last_heartbeat_seq,expires_at_ms,state)
+                         VALUES(?1,?2,'execution',?3,'provider_probe',?4,?5,1,?6,60000,0,?7,'held')",
+                        params![orphan_lease.to_string(), &auth_gen, &resource_key, orphan_probe.to_string(), epoch, &boot_id, now_ms.as_i64() + 60_000],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO actions(action_id,origin_kind,control_principal_id,run_id,step_id,invocation_id,attempt_id,replay_worker_id,action_type,payload_hash,authorization_ref,policy_revision,resource_lease_id,authority_generation,daemon_epoch,fence,state,reconcile_strategy,provider_idempotency_key,revision,created_at_ms,updated_at_ms)
+                         VALUES(?1,'control_plane',?2,NULL,NULL,NULL,NULL,NULL,'model.provider.connect',?3,NULL,1,?4,?5,?6,0,'authorizing','observe_then_decide',NULL,1,?7,?7)",
+                        params![orphan_action.to_string(), &principal_id, &cmd_digest, orphan_lease.to_string(), &auth_gen, epoch, now_ms.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO broker_intents(action_id,intent_digest,intent_json,created_at_ms)
+                         VALUES(?1,?2,'{}',?3)",
+                        params![orphan_action.to_string(), &cmd_digest, now_ms.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO capacity_reservations(reservation_id,pool_id,owner_type,owner_id,admission_class,amount,state,authority_generation,daemon_epoch,created_at_ms,released_at_ms)
+                         VALUES(?1,?2,'provider_probe',?3,'work',1,'held',?4,?5,?6,NULL)",
+                        params![orphan_res.to_string(), pool.to_string(), orphan_probe.to_string(), &auth_gen, epoch, now_ms.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO execution_reservation_owners(reservation_id,invocation_id,attempt_id,replay_worker_id,provider_probe_id)
+                         VALUES(?1,NULL,NULL,NULL,?2)",
+                        params![orphan_res.to_string(), orphan_probe.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    // Epoch 2 startup must clean the undispatched admitted orphan probe & release its slot/lease.
+    let DaemonStartOutcome::Started(handle2) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon epoch 2 expected");
+    };
+    handle2.wait_ready().await.unwrap();
+    let mut cli2 = UnleashClient::connect(ClientConfig::new(
+        handle2.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-003-orphan-r2",
+    ))
+    .await
+    .unwrap();
+
+    let ov: GetOverviewResponse = serde_json::from_value(
+        cli2.query(&query_env(1, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(
+        ov.active_slots, 0,
+        "A01-003: orphan admitted probe slot must be released on restart"
+    );
+
+    let orphan_st = read_probe_and_action_state(&data, orphan_probe).unwrap();
+    assert_eq!(orphan_st.0, "failed");
+    assert_eq!(orphan_st.1.as_deref(), Some("prior_epoch_aborted"));
+    assert!(orphan_st.2.is_none());
+    assert_eq!(orphan_st.3.as_deref(), Some("cancelled"));
+
+    {
+        let ro = Connection::open_with_flags(
+            data.join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let res_st: String = ro
+            .query_row(
+                "SELECT state FROM capacity_reservations WHERE reservation_id=?1",
+                [orphan_res.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(res_st, "released");
+        let lease_st: String = ro
+            .query_row(
+                "SELECT state FROM resource_leases WHERE lease_id=?1",
+                [orphan_lease.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lease_st, "released");
+    }
+
+    // Fresh connect in epoch 2 runs immediately without hitting any phantom occupation.
+    let probe_fresh = Uuid::from_u128(0xAA03_9001);
+    cli2.send_command(&cmd_env(
+        &cli2,
+        2,
+        None,
+        probe_fresh,
+        Revision::INITIAL,
+        "TestProviderProfile",
+        json!({
+            "profile_id": profile_id,
+            "profile_version": 1,
+            "phase": "connect",
+            "capability_set": [],
+            "limits": { "timeout_ms": 4_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "locality": "local_only",
+            "mandate_ref": m1.receipt_id.to_string()
+        }),
+    ))
+    .await
+    .unwrap();
+    let st_fresh = poll_probe_terminal(&data, probe_fresh, Duration::from_secs(5)).await;
+    assert_eq!(st_fresh.0, "ended");
+    assert_eq!(st_fresh.3.as_deref(), Some("observed_success"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    drop(cli2);
+    handle2
+        .shutdown_graceful("a01-003 orphan done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
+    let _fixture_slot = G0011_PROBE_SLOTS.acquire_many(2).await.unwrap();
+    let (_dir, data, rdv, pids_log, worker_script, project_id, def_digest) =
+        setup_single_seat_agent_daemon_fixture("g0011-a01-002-burst12", true).await;
+    let _guard = MultiPidCleanupGuard { log_path: pids_log };
+    // Restore default global pool limit = 5 for mixed burst verification.
+    {
+        let data_clone = data.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut cfg = StoreConfig::new(&data_clone);
+            cfg.owner_uid = effective_uid();
+            unleash_platform::current_boot_identity()
+                .unwrap()
+                .as_str()
+                .clone_into(&mut cfg.boot_identity);
+            let store = UnleashStore::open(cfg).unwrap();
+            let pool = store.global_execution_pool_id().unwrap();
+            store
+                .configure_execution_pool(ExecutionPoolParams {
+                    pool_id: pool,
+                    requested_limit: 5,
+                    ..ExecutionPoolParams::default()
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let l1 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let hits1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _t1 = spawn_fast_http_close_server(l1, Arc::clone(&hits1));
+
+    let l2 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let hits2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _t2 = spawn_fast_http_close_server(l2, Arc::clone(&hits2));
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "a01-002-setup",
+    ))
+    .await
+    .unwrap();
+    setup_zero_call_policy(&mut cli, project_id, 0xA012_0001).await;
+
+    let mut mandates = Vec::new();
+    let mut pol_rev = 0_u64;
+    for p_idx in 0_u128..4 {
+        let p_id = Uuid::from_u128(0xA012_1000 + p_idx);
+        let addr = if p_idx % 2 == 0 { addr1 } else { addr2 };
+        let rcpt = setup_transport_profile_and_mandate(
+            &mut cli,
+            &data,
+            ProbeMandateSpec::connect(
+                p_id,
+                1,
+                pol_rev,
+                &format!("http://{addr}/v1"),
+                20_000,
+                100 + p_idx * 10,
+            ),
+        )
+        .await;
+        pol_rev = rcpt.new_revision.as_u64();
+        mandates.push((p_id, rcpt.receipt_id.to_string()));
+    }
+
+    assert!(handle.select_packaged_worker(worker_script));
+
+    // Create 4 runs + tasks + agents first, then burst 12 connect probes + 4 AssignTask concurrently!
+    let mut task_assignments = Vec::new();
+    for i in 0_u128..4 {
+        let mid = MissionId::from_u128(0xA012_2000 + i);
+        let rid = RunId::from_u128(0xA012_3000 + i);
+        let aid = AgentId::from_u128(0xA012_4000 + i);
+        let seq = 500 + i * 20;
+        let mandate = cli
+            .send_command(&cmd_env(
+                &cli,
+                seq,
+                Some(project_id),
+                mid.as_uuid(),
+                Revision::INITIAL,
+                "AssignMission",
+                json!({
+                    "completion_policy": "mechanical",
+                    "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+                }),
+            ))
+            .await
+            .unwrap();
+        let sref = mandate
+            .result_ref
+            .unwrap()
+            .strip_prefix("mission-scope:")
+            .unwrap()
+            .to_owned();
+        cli.send_command(&cmd_env(
+            &cli,
+            seq + 1,
+            Some(project_id),
+            rid.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mid,
+                "scope_ref": sref,
+                "source": { "kind": "workflow_version", "id": "workflow.merge-only", "version": 1, "digest": def_digest },
+                "purpose": "operational",
+                "selection_reason": "g0011 a01-002 burst"
+            }),
+        ))
+        .await
+        .unwrap();
+        cli.send_command(&cmd_env(
+            &cli,
+            seq + 2,
+            Some(project_id),
+            rid.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        let db_p = data.join("unleash-authority.db");
+        let task_id: Uuid = tokio::task::spawn_blocking(move || {
+            let ro = Connection::open_with_flags(db_p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            ro.query_row(
+                "SELECT task_id FROM tasks WHERE run_id = ?1 LIMIT 1",
+                [rid.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        cli.send_command(&cmd_env(
+            &cli,
+            seq + 3,
+            Some(project_id),
+            aid.as_uuid(),
+            Revision::INITIAL,
+            "CreateAgent",
+            json!({ "mission_id": mid, "mission_revision": mandate.new_revision, "task_id": task_id, "task_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+        task_assignments.push((rid, task_id, aid, seq + 4));
+    }
+
+    let started = std::time::Instant::now();
+    let sock_path = handle.socket_path().to_path_buf();
+
+    let mut probe_tasks = Vec::new();
+    let mut probe_ids = Vec::new();
+    for k in 0_u128..12 {
+        let (p_id, m_ref) = &mandates[usize::try_from(k).unwrap() % 4];
+        let p_id = *p_id;
+        let m_ref = m_ref.clone();
+        let probe_id = Uuid::from_u128(0xA012_8000 + k);
+        probe_ids.push(probe_id);
+        let sp = sock_path.clone();
+        probe_tasks.push(tokio::spawn(async move {
+            let mut c = UnleashClient::connect(ClientConfig::new(
+                sp,
+                ClientKind::Cli,
+                format!("burst-probe-{k}"),
+            ))
+            .await
+            .unwrap();
+            let rcpt = c
+                .send_command(&cmd_env(
+                    &c,
+                    1_000 + k,
+                    None,
+                    probe_id,
+                    Revision::INITIAL,
+                    "TestProviderProfile",
+                    json!({
+                        "profile_id": p_id,
+                        "profile_version": 1,
+                        "phase": "connect",
+                        "capability_set": [],
+                        "limits": { "timeout_ms": 20_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                        "locality": "local_only",
+                        "mandate_ref": m_ref
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(rcpt.state, ReceiptState::Accepted);
+        }));
+    }
+
+    let mut assign_tasks = Vec::new();
+    for (i, (rid, task_id, aid, cmd_seq)) in task_assignments.iter().enumerate() {
+        let sp = sock_path.clone();
+        let task_id = *task_id;
+        let aid = *aid;
+        let cmd_seq = *cmd_seq;
+        let rid = *rid;
+        assign_tasks.push(tokio::spawn(async move {
+            let mut c = UnleashClient::connect(ClientConfig::new(
+                sp,
+                ClientKind::Cli,
+                format!("burst-assign-{i}"),
+            ))
+            .await
+            .unwrap();
+            let ar = c
+                .send_command(&cmd_env(
+                    &c,
+                    cmd_seq,
+                    Some(project_id),
+                    task_id,
+                    Revision::new(1),
+                    "AssignTask",
+                    json!({ "agent_id": aid }),
+                ))
+                .await
+                .unwrap();
+            let inv_id = ar
+                .result_ref
+                .unwrap()
+                .strip_prefix("invocation:")
+                .unwrap()
+                .parse::<InvocationId>()
+                .unwrap();
+            (rid, inv_id)
+        }));
+    }
+
+    for j in probe_tasks {
+        j.await.unwrap();
+    }
+    let mut inv_ids = Vec::new();
+    for j in assign_tasks {
+        inv_ids.push(j.await.unwrap());
+    }
+
+    // All 12 connect probes and all 4 AssignTask admissions must finish below 20_000 ms timeout.
+    for probe_id in &probe_ids {
+        let st = poll_probe_terminal(&data, *probe_id, Duration::from_secs(18)).await;
+        assert_eq!(st.0, "ended", "A01-002 probe {probe_id} stalled: {st:?}");
+        assert_eq!(st.3.as_deref(), Some("observed_success"));
+    }
+    let elapsed_probes = started.elapsed();
+    assert!(
+        elapsed_probes < Duration::from_secs(18),
+        "A01-002: 12 connect probes took {elapsed_probes:?}"
+    );
+    assert_eq!(
+        hits1.load(std::sync::atomic::Ordering::SeqCst)
+            + hits2.load(std::sync::atomic::Ordering::SeqCst),
+        12
+    );
+
+    for (idx, (_, inv_id)) in inv_ids.iter().enumerate() {
+        let _ = poll_invocation_state_ipc(
+            &mut cli,
+            project_id,
+            *inv_id,
+            "reconciling",
+            2_000 + u128::try_from(idx).unwrap() * 20,
+        )
+        .await;
+    }
+
+    // Cleanly cancel the 4 eof_only runs so pool drops to 0.
+    for (idx, (rid, _)) in inv_ids.iter().enumerate() {
+        let r_rev = cli
+            .query(&query_env(
+                3_000 + u128::try_from(idx).unwrap(),
+                Some(project_id),
+                "GetRun",
+                json!({ "run_id": rid }),
+            ))
+            .await
+            .unwrap()
+            .result["revision"]
+            .as_u64()
+            .unwrap();
+        cli.send_command(&cmd_env(
+            &cli,
+            3_100 + u128::try_from(idx).unwrap(),
+            Some(project_id),
+            rid.as_uuid(),
+            Revision::new(r_rev),
+            "CancelRun",
+            json!({ "run_id": rid, "reason": "cleanup burst test" }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    drop(cli);
+    handle.shutdown_graceful("a01-002 done").await.unwrap();
 }

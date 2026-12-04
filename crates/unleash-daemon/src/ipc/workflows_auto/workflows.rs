@@ -1528,6 +1528,13 @@ async fn cmd_run_control(
     let owner_proj = lookup_run_owner_project(&state.store, run_id, cid).await?;
     ensure_command_scope(session, cmd, Some(owner_proj))?;
 
+    let released_slot_on_cancel = if cmd.command_type == "CancelRun" {
+        pre_cancel_neutralize_dead_workers(state, run_id, cmd.expected_revision, cid, &reason)
+            .await?
+    } else {
+        false
+    };
+
     let store = Arc::clone(&state.store);
     let expected_revision = cmd.expected_revision;
     let request_id = cmd.request_id;
@@ -1583,10 +1590,47 @@ async fn cmd_run_control(
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
     publish_command_events(state, &commit.receipt, 1, !commit.replayed, false).await;
-    if cmd.command_type == "ResumeRun" && commit.state == unleash_domain::RunState::Running {
+    if released_slot_on_cancel {
+        state.wake_scheduler();
+    }
+    if (cmd.command_type == "ResumeRun" && commit.state == unleash_domain::RunState::Running)
+        || (cmd.command_type == "CancelRun" && commit.state == unleash_domain::RunState::Cancelling)
+    {
         super::spawn_mechanical_replay_for_run(state, run_id);
     }
     Ok(commit.receipt)
+}
+
+async fn pre_cancel_neutralize_dead_workers(
+    state: &Arc<DaemonRuntimeState>,
+    run_id: RunId,
+    expected_revision: Revision,
+    cid: CommandId,
+    reason: &str,
+) -> Result<bool, IpcError> {
+    let pre_store = Arc::clone(&state.store);
+    let pre_reason = reason.to_owned();
+    let checkpoint_cursors = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        if !pre_store.is_run_cancellable_at_revision(run_id, expected_revision)? {
+            return Ok(Vec::new());
+        }
+        crate::recovery::neutralize_reconciling_invocations_blocking(
+            &pre_store,
+            false,
+            Some(run_id),
+            &pre_reason,
+        )
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Pré-neutralisation CancelRun interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    let freed = !checkpoint_cursors.is_empty();
+    for cursor in checkpoint_cursors {
+        publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
+            .await;
+    }
+    Ok(freed)
 }
 
 fn parse_run_control_inputs(cmd: &CommandEnvelope) -> Result<(RunId, String), IpcError> {
