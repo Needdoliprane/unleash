@@ -170,6 +170,8 @@ export type SecretRefRow = {
   readonly purpose: string;
   readonly targetKind: string;
   readonly targetId: string | null;
+  readonly scopeKind: string | null;
+  readonly scopeId: string | null;
   readonly status: string;
   readonly revision: number;
 };
@@ -195,6 +197,8 @@ export function decodeSecretRefs(value: unknown): SecretRefRow[] {
         purpose: readString(rec, "purpose"),
         targetKind: readString(rec, "target_kind"),
         targetId: readOptionalString(rec, "target_id"),
+        scopeKind: readOptionalString(rec, "scope_kind"),
+        scopeId: readOptionalString(rec, "scope_id"),
         status,
         revision: hasRevision ? revision : 0,
       },

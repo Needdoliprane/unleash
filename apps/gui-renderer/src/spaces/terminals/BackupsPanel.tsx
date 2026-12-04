@@ -102,10 +102,12 @@ function backupLabel(item: KnownBackupRow, index: number) {
 export function BackupsPanel({
   transport,
   daemonReady = true,
+  showHeading = true,
   onMutation,
 }: {
   transport: TransportAdapter;
   daemonReady?: boolean;
+  showHeading?: boolean;
   onMutation?: (() => void) | undefined;
 }) {
   const [attempt, setAttempt] = useState(0);
@@ -270,7 +272,7 @@ export function BackupsPanel({
 
   return (
     <section className="panel-card space-panel" aria-label="Sauvegardes et restauration">
-      <h3 className="panel-title">Sauvegardes et restauration</h3>
+      {showHeading ? <h3 className="panel-title">Sauvegardes et restauration</h3> : null}
       <p className="space-muted">
         Conservez une copie des données du service. Vérifiez la sauvegarde avant de la restaurer.
       </p>

@@ -775,7 +775,12 @@ export function TerminalsSpace({
       >
         <summary>Sauvegardes et restauration</summary>
         {backupsOpened ? (
-          <BackupsPanel transport={transport} daemonReady={daemonReady} onMutation={onMutation} />
+          <BackupsPanel
+            transport={transport}
+            daemonReady={daemonReady}
+            showHeading={false}
+            onMutation={onMutation}
+          />
         ) : null}
       </details>
 

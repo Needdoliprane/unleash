@@ -16,6 +16,7 @@ import {
   isValidUuid,
   readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "../shared";
 
@@ -51,6 +52,8 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
     readonly message: string;
   } | null>(null);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
+  const { projects } = useProjectDirectory(transport, null, attempt);
+  const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
   const connectors = useIpcRead(
     transport,
     "ListConnectorAccounts",
@@ -77,17 +80,16 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
     () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
     [secretRefsRead],
   );
-  const selectedRef = useMemo(() => {
-    if (selectedRefId) {
-      const found = refs.find((r) => r.refId === selectedRefId);
-      if (found) {
-        return found;
-      }
-    }
-    return refs[0] ?? null;
-  }, [refs, selectedRefId]);
-
+  const selectedRef = selectedRefId
+    ? (refs.find((reference) => reference.refId === selectedRefId) ?? null)
+    : (refs[0] ?? null);
   const revocableUuid = selectedRef?.aggregateId ?? null;
+  const revocationProjectId = selectedRef?.scopeKind === "project" ? selectedRef.scopeId : null;
+  const knownRevocationScope =
+    selectedRef?.scopeKind === "user"
+      ? Boolean(selectedRef.scopeId)
+      : isValidUuid(revocationProjectId ?? "");
+
   const connectorTargetValid =
     targetPreset !== "connector" || isValidUuid(connectorTargetId.trim());
 
@@ -96,7 +98,9 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
       <div className="panel-header">
         <div>
           <h3 className="panel-title">Coffre de secrets</h3>
-          <p className="space-subtitle">La saisie se fait dans la fenêtre sécurisée du système.</p>
+          <p className="space-subtitle">
+            Les imports utilisateur passent par la fenêtre sécurisée du système.
+          </p>
         </div>
         <Button className="control-button" onPress={refresh}>
           Actualiser les références
@@ -122,9 +126,19 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
                   {item.purpose ? (
                     <p className="space-subtitle">{formatEnumLabel(item.purpose)}</p>
                   ) : null}
+                  <p className="space-subtitle">
+                    {item.scopeKind === "user"
+                      ? "Utilisateur"
+                      : item.scopeKind === "project" && item.scopeId
+                        ? "Projet · " + (projectNames.get(item.scopeId) ?? "Nom indisponible")
+                        : "Portée indisponible"}
+                  </p>
                   <details className="local-disclosure">
                     <summary>Détails techniques</summary>
                     <p className="mono">{item.refId}</p>
+                    {item.scopeKind === "project" && item.scopeId ? (
+                      <p className="mono">Projet {item.scopeId}</p>
+                    ) : null}
                     {item.targetKind ? <p>{formatEnumLabel(item.targetKind)}</p> : null}
                     {item.targetId ? <p className="mono">{item.targetId}</p> : null}
                   </details>
@@ -380,13 +394,13 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
         </Button>
         <Button
           className="control-button"
-          isDisabled={!revocableUuid || !selectedRef}
+          isDisabled={!revocableUuid || !selectedRef || !knownRevocationScope}
           onPress={() => {
-            if (!revocableUuid || !selectedRef) {
+            if (!revocableUuid || !selectedRef || !knownRevocationScope) {
               return;
             }
             void cmd.submit("RevokeSecretReference", {
-              projectId: null,
+              projectId: revocationProjectId,
               aggregateId: revocableUuid,
               expectedRevision: selectedRef.revision,
               payload: { secret_ref_id: selectedRef.refId, revocation: "local_only" },

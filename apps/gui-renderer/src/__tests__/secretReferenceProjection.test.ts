@@ -70,6 +70,8 @@ describe("Projection de l’état des références de secrets", () => {
               {
                 secret_ref_id: REFERENCE_ID,
                 namespace: "providers.openai",
+                scope_kind: "user",
+                scope_id: "default",
                 status: "active",
                 revision: 4,
                 target_id: CONNECTOR_ACCOUNT_ID,

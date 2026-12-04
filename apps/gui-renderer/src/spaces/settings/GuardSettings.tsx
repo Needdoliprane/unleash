@@ -171,7 +171,10 @@ function decodePolicySummary(value: unknown): PolicySummaryView {
 export function GuardSettings({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
   const [policyScopeKind, setPolicyScopeKind] = useState<"project" | "global">("project");
-  const [targetIsolationEdit, setTargetIsolation] = useState<"strict" | "standard" | null>(null);
+  const [targetIsolationEdit, setTargetIsolation] = useState<{
+    scope: string;
+    mode: "strict" | "standard";
+  } | null>(null);
   const [subjectId, setSubjectId] = useState("");
   const [examinedApprovalId, setExaminedApprovalId] = useState<string | null>(null);
   const lastSubmittedApprovalIdRef = useRef<string | null>(null);
@@ -192,6 +195,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
   const daemonRead = useIpcRead(transport, "GetDaemonStatus", emptyReq, decodeDaemonMeta, attempt);
   const projectsDir = useProjectDirectory(transport, null, attempt);
   const activeProject = projectsDir.selectedProjectId;
+  const policyTarget = policyScopeKind === "project" ? activeProject : "global";
 
   const policyReq = useMemo<GuiQueryInput>(
     () => ({ project_id: policyScopeKind === "project" ? activeProject : null, payload: {} }),
@@ -213,10 +217,14 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
     decodePendingApprovals,
     attempt,
   );
+  const guardSecretsReq = useMemo<GuiQueryInput>(
+    () => ({ project_id: null, payload: { scope_kind: "user" } }),
+    [],
+  );
   const secretRefsRead = useIpcRead(
     transport,
     "GetSecretReferenceStatus",
-    emptyReq,
+    guardSecretsReq,
     decodeSecretRefs,
     attempt,
   );
@@ -283,7 +291,9 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
   const policySummary = policyRead.state === "ready" ? policyRead.data : null;
   const loadedGuardCfg = policySummary?.guardConfig ?? null;
   const targetIsolation =
-    targetIsolationEdit ?? policySummary?.effectiveIsolationMode ?? "standard";
+    targetIsolationEdit?.scope === policyTarget
+      ? targetIsolationEdit.mode
+      : (policySummary?.effectiveIsolationMode ?? "standard");
   const effectiveGuardMode = guardModeEdit ?? loadedGuardCfg?.guardMode ?? "broker_only";
   const effectiveGuardTransport = guardTransportEdit ?? loadedGuardCfg?.transport ?? "none";
   const effectiveGuardEndpoint = guardEndpointEdit ?? loadedGuardCfg?.endpoint ?? "";
@@ -309,6 +319,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
       ? Boolean(authorityGeneration && isValidUuid(authorityGeneration))
       : Boolean(activeProject && isValidUuid(activeProject)));
   const canSubmitGuardConfig = Boolean(
+    policyRead.state === "ready" &&
     authorityGeneration &&
     isValidUuid(authorityGeneration) &&
     guardConfigReason.trim().length > 0 &&
@@ -616,8 +627,8 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
             value={targetIsolation}
             onChange={(e) => {
               const v = e.currentTarget.value;
-              if (v === "strict" || v === "standard") {
-                setTargetIsolation(v);
+              if (policyTarget && (v === "strict" || v === "standard")) {
+                setTargetIsolation({ scope: policyTarget, mode: v });
               }
             }}
           >
@@ -787,7 +798,11 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
             className="control-button"
             isDisabled={!canSubmitGuardConfig}
             onPress={() => {
-              if (!authorityGeneration || !isValidUuid(authorityGeneration)) {
+              if (
+                !canSubmitGuardConfig ||
+                !authorityGeneration ||
+                !isValidUuid(authorityGeneration)
+              ) {
                 return;
               }
               const isBrokerOnly = effectiveGuardMode === "broker_only";

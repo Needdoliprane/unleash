@@ -3,6 +3,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ProjectContext } from "../ipc/projectContext";
 import type { GuiCommandInput, NativeSecretImportSpec, QueryResponse } from "../ipc/types";
 import { SettingsSpace } from "../spaces/SettingsSpace";
 import { TerminalsSpace } from "../spaces/TerminalsSpace";
@@ -83,6 +84,106 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
       },
     });
   });
+
+  it("relit la politique du projet visible et écarte le brouillon de l’autre projet", async () => {
+    const user = userEvent.setup();
+    const projectA = "00000000-0000-4000-8000-000000000240";
+    const projectB = "00000000-0000-4000-8000-000000000241";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: query([
+          { project_id: projectA, name: "Projet A" },
+          { project_id: projectB, name: "Projet B" },
+        ]),
+        GetDaemonStatus: query({ authority_generation: GENERATION, revision: 1 }),
+        ReadGuardHealth: query(null),
+        ReadPolicySummary: ({ project_id }) =>
+          query({
+            effective_isolation_mode: "standard",
+            project_policy: { revision: project_id === projectB ? 12 : 4 },
+          }),
+        InspectRecovery: query({ items: [] }),
+        GetSecretReferenceStatus: query({ items: [] }),
+      },
+      commands: { SetPolicy: completed },
+    });
+    function settings(projectId: string) {
+      return (
+        <ProjectContext.Provider value={{ projectId, setProjectId: vi.fn(), workspace: null }}>
+          <SettingsSpace transport={transport} initialSubView="guard_isolation" />
+        </ProjectContext.Provider>
+      );
+    }
+    const { rerender } = render(settings(projectA));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Mode d'isolation cible" }),
+      "strict",
+    );
+    expect(screen.getByRole("button", { name: "Appliquer le mode strict" })).toBeVisible();
+    transport.hold("ReadPolicySummary");
+    rerender(settings(projectB));
+
+    const save = await screen.findByRole("button", { name: "Appliquer le mode standard" });
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(transport.commands("SetPolicy")).toHaveLength(0);
+
+    await act(() => transport.release("ReadPolicySummary"));
+    expect(save).toBeEnabled();
+    await user.click(save);
+    expect(transport.commands("SetPolicy")).toHaveLength(1);
+    expect(transport.commands("SetPolicy")[0]?.request).toMatchObject({
+      project_id: projectB,
+      aggregate_id: projectB,
+      expected_revision: 12,
+      payload: { scope_kind: "project", scope_id: projectB, isolation_mode: "standard" },
+    });
+  });
+
+  it.each([true, false])(
+    "révoque seulement avec la portée exacte de la référence (projet renseigné : %s)",
+    async (hasScope) => {
+      const user = userEvent.setup();
+      const projectId = "00000000-0000-4000-8000-000000000243";
+      const referenceId = "00000000-0000-4000-8000-000000000244";
+      const transport = new FixtureTransport({
+        queries: {
+          ListProjects: query([{ project_id: projectId, name: "Atelier B" }]),
+          GetSecretReferenceStatus: query({
+            items: [
+              {
+                secret_ref_id: referenceId,
+                namespace: "provider",
+                purpose: "api_key",
+                status: "active",
+                revision: 7,
+                ...(hasScope ? { scope_kind: "project", scope_id: projectId } : {}),
+              },
+            ],
+          }),
+        },
+        commands: { RevokeSecretReference: completed },
+      });
+      render(<SettingsSpace transport={transport} initialSubView="secrets" />);
+      expect(await screen.findByText("provider")).toBeVisible();
+      const revoke = screen.getByRole("button", { name: "Révoquer la référence" });
+      if (hasScope) {
+        expect(await screen.findByText("Projet · Atelier B")).toBeVisible();
+        await user.click(revoke);
+        expect(transport.commands("RevokeSecretReference")).toHaveLength(1);
+        expect(transport.commands("RevokeSecretReference")[0]?.request).toMatchObject({
+          project_id: projectId,
+          aggregate_id: referenceId,
+          expected_revision: 7,
+          payload: { secret_ref_id: referenceId, revocation: "local_only" },
+        });
+      } else {
+        expect(revoke).toBeDisabled();
+        await user.click(revoke);
+        expect(transport.commands("RevokeSecretReference")).toHaveLength(0);
+      }
+    },
+  );
 
   it("propose l’adresse locale du fournisseur et affiche l’issue autoritaire de la dernière sonde", async () => {
     const user = userEvent.setup();
