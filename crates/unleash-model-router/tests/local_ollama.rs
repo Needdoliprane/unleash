@@ -1,5 +1,5 @@
 //! Opt-in smoke tests for the native Ollama decoder with a real, small local model.
-//! Set UNLEASH_TEST_OLLAMA_PORT for a loopback-only forwarding fixture on an offline bench.
+//! Set `UNLEASH_TEST_OLLAMA_PORT` for a loopback-only forwarding fixture on an offline bench.
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -36,6 +36,10 @@ async fn chat(prompt: &str, limit: u32) -> Result<reqwest::Response, Box<dyn std
 
 #[tokio::test]
 #[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in test prints synthetic inference measurements"
+)]
 async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestResult {
     let mut response = chat("Count from one to twenty in English.", 2).await?;
     let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
@@ -50,7 +54,10 @@ async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestR
             .last()
             .ok_or("empty stream")?,
     )?;
-    assert_eq!(raw["done_reason"], "length");
+    assert_eq!(
+        raw.get("done_reason").and_then(Value::as_str),
+        Some("length")
+    );
     let OllamaOutcome::Truncated { usage, durations } = decoder.finish()? else {
         return Err("a token-limited generation must be classified as truncated".into());
     };
@@ -58,21 +65,27 @@ async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestR
     assert_eq!(
         usage.input,
         Some(
-            raw["prompt_eval_count"]
-                .as_u64()
+            raw.get("prompt_eval_count")
+                .and_then(Value::as_u64)
                 .ok_or("missing input usage")?
         )
     );
     let observed = serde_json::to_value(durations.ok_or("missing native durations")?)?;
-    assert_eq!(observed["unit"], "nanoseconds");
+    assert_eq!(
+        observed.get("unit").and_then(Value::as_str),
+        Some("nanoseconds")
+    );
     for key in [
         "total_duration",
         "load_duration",
         "prompt_eval_duration",
         "eval_duration",
     ] {
-        assert!(raw[key].is_u64(), "missing native counter {key}");
-        assert_eq!(observed[key], raw[key]);
+        assert!(
+            raw.get(key).is_some_and(Value::is_u64),
+            "missing native counter {key}"
+        );
+        assert_eq!(observed.get(key), raw.get(key));
     }
     println!("terminal={raw}");
     Ok(())
@@ -85,14 +98,14 @@ async fn local_ollama_e2e_interruption_before_terminal_has_no_completed_outcome(
     let mut line = Vec::new();
     while let Some(bytes) = response.chunk().await? {
         if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&bytes[..=end]);
+            line.extend_from_slice(bytes.get(..=end).ok_or("missing frame bytes")?);
             break;
         }
         line.extend_from_slice(&bytes);
     }
     drop(response);
     let frame: Value = serde_json::from_slice(&line)?;
-    assert_eq!(frame["done"], false);
+    assert_eq!(frame.get("done").and_then(Value::as_bool), Some(false));
     let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
     decoder.push(&line)?;
     assert!(matches!(decoder.finish(), Err(StreamError::Interrupted)));
@@ -101,6 +114,10 @@ async fn local_ollama_e2e_interruption_before_terminal_has_no_completed_outcome(
 
 #[tokio::test]
 #[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in test prints synthetic inference measurements"
+)]
 async fn local_ollama_e2e_plain_answer_does_not_propose_a_tool() -> TestResult {
     let mut response = chat("Greet a colleague in one short sentence in English.", 96).await?;
     let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;

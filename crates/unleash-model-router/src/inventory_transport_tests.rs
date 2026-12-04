@@ -1323,7 +1323,7 @@ async fn t_f012_013_inventory_projects_native_metadata_without_retaining_it() ->
       "server_metadata":{"model_path":"/synthetic/private/server"},
       "models":[{
         "name":"synthetic:135m","model":"synthetic:135m",
-        "modified_at":"2026-12-04T00:00:00Z","size":123456789,
+        "modified_at":"2026-12-04T00:00:00Z","size":123_456_789,
         "digest":"sha256:synthetic-native-digest",
         "capabilities":["completion","tools"],
         "model_path":"/synthetic/private/models/model.gguf",
@@ -1338,7 +1338,7 @@ async fn t_f012_013_inventory_projects_native_metadata_without_retaining_it() ->
     assert!(serde_json::from_slice::<OllamaInventory>(body).is_err());
     let expected = serde_json::json!({"models":[{
         "name":"synthetic:135m","model":"synthetic:135m",
-        "modified_at":"2026-12-04T00:00:00Z","size":123456789,
+        "modified_at":"2026-12-04T00:00:00Z","size":123_456_789,
         "digest":"sha256:synthetic-native-digest",
         "details":{"format":"gguf","family":"llama","families":["llama"],
             "parameter_size":"134.52M","quantization_level":"F16"}
@@ -1362,12 +1362,21 @@ async fn t_f012_013_inventory_projects_native_metadata_without_retaining_it() ->
         .ok_or("inventory was not adopted")?;
     assert_eq!(retained, expected);
     assert_eq!(
-        fact["response_digest"],
+        fact.get("response_digest")
+            .ok_or("missing response_digest")?
+            .clone(),
         serde_json::json!(Sha256Digest::from_bytes(body))
     );
-    assert_eq!(fact["response_body_bytes"], serde_json::json!(body.len()));
     assert_eq!(
-        fact["inventory_digest"],
+        fact.get("response_body_bytes")
+            .ok_or("missing response_body_bytes")?
+            .clone(),
+        serde_json::json!(body.len())
+    );
+    assert_eq!(
+        fact.get("inventory_digest")
+            .ok_or("missing inventory_digest")?
+            .clone(),
         serde_json::json!(unleash_protocol::canonical_sha256(&inventory)?)
     );
     let retained_bytes = serde_json::to_string(&(fact, retained))?;

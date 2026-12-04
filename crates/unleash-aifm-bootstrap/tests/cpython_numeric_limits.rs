@@ -1,4 +1,4 @@
-//! Compare the wire task digest to the AIFM C12 CPython encoder.
+//! Compare the wire task digest to the AIFM C12 `CPython` encoder.
 use unleash_aifm_bootstrap::WorkerReviewTask;
 use unleash_protocol::from_json_str_strict;
 

@@ -1,6 +1,6 @@
 //! Run an opt-in inventory probe through the real CLI and daemon, against local Ollama.
-//! UNLEASH_TEST_CLI_BIN must be a same-source CLI. An offline bench may forward
-//! the local service to UNLEASH_TEST_OLLAMA_PORT on its own loopback interface.
+//! `UNLEASH_TEST_CLI_BIN` must be a same-source CLI. An offline bench may forward
+//! the local service to `UNLEASH_TEST_OLLAMA_PORT` on its own loopback interface.
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -127,7 +127,7 @@ fn local_ollama_e2e_daemon_persists_installed_inventory() -> TestResult {
         "endpoint":format!("http://127.0.0.1:{port}/"),"model":"smollm2:135m","locality":"local_only",
         "server_management":"user_managed","auth":{"kind":"none"},"declared_capabilities":["text"],
         "limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,
-        "load_timeout_ms":180000,"first_token_timeout_ms":60000,"generation_timeout_ms":60000},
+        "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":60_000},
         "pricing":{"kind":"none_local"}
     });
     let _configured = operator.create("SetProviderProfile", &profile, &settings)?;
@@ -142,8 +142,9 @@ fn local_ollama_e2e_daemon_persists_installed_inventory() -> TestResult {
     )?;
     let limits =
         json!({"timeout_ms":2000,"max_calls":0,"max_output_tokens":0,"max_cost_usd_micros":0});
-    let expires = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())? + 60000;
-    let grant = operator.create("SetPolicy", ready["authority_generation"].as_str().ok_or("missing authority")?, &json!({
+    let expires =
+        u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())? + 60_000;
+    let grant = operator.create("SetPolicy", ready.get("authority_generation").and_then(Value::as_str).ok_or("missing authority")?, &json!({
         "scope_kind":"global","scope_id":"global","isolation_mode":"standard","policy_version":"inventory-test-v1",
         "reason":"local inventory qualification","provider_probe_mandate":{"kind":"issue","principal_id":principal,
         "profile_id":profile,"profile_version":1,"phase":"inventory","locality":"local_only","capability_set":[],
@@ -155,7 +156,7 @@ fn local_ollama_e2e_daemon_persists_installed_inventory() -> TestResult {
         &probe,
         &json!({
             "profile_id":profile,"profile_version":1,"phase":"inventory","locality":"local_only",
-            "capability_set":[],"limits":limits,"mandate_ref":grant["receipt_id"]
+            "capability_set":[],"limits":limits,"mandate_ref":grant.get("receipt_id").ok_or("missing receipt ID")?
         }),
     )?;
     let start = Instant::now();
