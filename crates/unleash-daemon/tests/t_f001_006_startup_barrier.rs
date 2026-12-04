@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{
@@ -322,6 +323,43 @@ async fn t_f001_006_startup_barrier_rejects_admission_during_recovering_and_unqu
         Some("ready")
     );
 
+    // At the first public Ready, before any subsequent command or shutdown,
+    // the classified rows must already be visible in the durable ledger.
+    let db_path = data.path().join("unleash-authority.db");
+    let (lease_state, act_state, res_state, action_sequence, ready_sequence) =
+        tokio::task::spawn_blocking(move || {
+            let mut reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let snapshot = reader.transaction().unwrap();
+            snapshot
+                .query_row(
+                    "SELECT
+                       (SELECT state FROM resource_leases WHERE lease_id = ?1),
+                       (SELECT state FROM actions WHERE action_id = ?2),
+                       (SELECT state FROM budget_reservations WHERE reservation_id = ?3),
+                       (SELECT max(sequence) FROM events
+                        WHERE event_type = 'ActionOutcomeUnknown' AND aggregate_id = ?2),
+                       (SELECT max(sequence) FROM events WHERE event_type = 'DaemonReady')",
+                    rusqlite::params![lease_id, action_id.to_string(), res_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease_state, "suspect");
+    assert_eq!(act_state, "outcome_unknown");
+    assert_eq!(res_state, "unknown");
+    assert!(action_sequence < ready_sequence);
+
     // Une nouvelle admission métier passe maintenant
     let new_proj = ProjectId::from_u128(0x7777);
     client
@@ -344,40 +382,6 @@ async fn t_f001_006_startup_barrier_rejects_admission_during_recovering_and_unqu
         .unwrap();
 
     handle.shutdown_graceful("done").await.unwrap();
-
-    // 7. Vérifier en base que lease -> suspect, action -> outcome_unknown, budget_reservation -> unknown
-    let verify_data = data.path().to_path_buf();
-    let (lease_state, act_state, res_state): (String, String, String) =
-        tokio::task::spawn_blocking(move || {
-            let verify_store = UnleashStore::open(StoreConfig::new(&verify_data)).unwrap();
-            let tuple = verify_store
-                .read_snapshot(|conn, _ctx| {
-                    let ls: String = conn.query_row(
-                        "SELECT state FROM resource_leases WHERE lease_id = ?1",
-                        [&lease_id],
-                        |r| r.get(0),
-                    )?;
-                    let ac: String = conn.query_row(
-                        "SELECT state FROM actions WHERE action_id = ?1",
-                        [action_id.to_string()],
-                        |r| r.get(0),
-                    )?;
-                    let rs: String = conn.query_row(
-                        "SELECT state FROM budget_reservations WHERE reservation_id = ?1",
-                        [&res_id],
-                        |r| r.get(0),
-                    )?;
-                    Ok((ls, ac, rs))
-                })
-                .unwrap();
-            verify_store.shutdown().unwrap();
-            tuple
-        })
-        .await
-        .unwrap();
-    assert_eq!(lease_state, "suspect");
-    assert_eq!(act_state, "outcome_unknown");
-    assert_eq!(res_state, "unknown");
 }
 
 #[tokio::test]
