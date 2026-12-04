@@ -4521,7 +4521,7 @@ async fn cmd_rebuild_index(
             state,
             receipt.event_cursor.stream_id,
             receipt.event_cursor.sequence.as_u64(),
-            1,
+            2,
             &[],
         )
         .await;
@@ -15800,6 +15800,8 @@ pub(super) fn insert_direct_event_and_outbox_tx(
     let receipt_str = receipt_id.to_string();
     let event_id_str = event_id.to_string();
     let stream_str = daemon.stream_id.to_string();
+    let canonical_agg_id =
+        unleash_store::events::deterministic_aggregate_uuid(params_ev.aggregate_id).to_string();
     let agg_rev = i64::try_from(params_ev.aggregate_revision.as_u64()).map_err(|_| {
         StoreError::InvariantViolation(String::from("aggregate_revision hors bornes i64"))
     })?;
@@ -15820,7 +15822,7 @@ pub(super) fn insert_direct_event_and_outbox_tx(
             event_id_str,
             stream_str,
             params_ev.aggregate_type,
-            params_ev.aggregate_id,
+            canonical_agg_id,
             agg_rev,
             params_ev.event_ordinal,
             params_ev.event_type,

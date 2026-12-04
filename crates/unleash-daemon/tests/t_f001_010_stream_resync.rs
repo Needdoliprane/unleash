@@ -23,9 +23,10 @@ use unleash_daemon::{DaemonConfig, DaemonStartOutcome, StoreOverrides, UnleashDa
 use unleash_domain::{
     ActorId, CommandId, DaemonMode, ProjectId, RequestId, Revision, Sha256Digest, TimestampMs,
 };
+use unleash_protocol::dto::SearchEventsResponse;
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, SubscribeEventsFrame,
-    SubscribeEventsRequest, compute_command_digest_v2,
+    ClientKind, CommandEnvelope, ErrorCode, EventEnvelope, ProtocolVersion, QueryEnvelope,
+    SubscribeEventsFrame, SubscribeEventsRequest, compute_command_digest_v2,
 };
 use unleash_store::{
     EmptyExecutorNeutralizer, PrepareBackupRequest, RestoreBackupRequest, StoreConfig, UnleashStore,
@@ -583,4 +584,323 @@ async fn t_f001_010_concurrent_commits_deliver_all_live_events_in_sequence_order
 
     drop(reader);
     handle.shutdown_graceful("done-concurrent").await.unwrap();
+}
+
+// Q08 : RebuildIndex (`snap-…` / `gen-…`) + historique non-UUID doivent produire et relire des UUID
+// canoniques identiques dans `SubscribeEvents` et `SearchEvents`, sans `InternalFailure` ni saut.
+#[tokio::test]
+async fn q08_rebuild_index_and_legacy_non_uuid_events_replay_identically_across_subscribe_and_search()
+ {
+    let rdv = local_test_dir("q08-sub-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("q08-sub-dat").unwrap();
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("Daemon Q08 attendu démarré");
+    };
+    let sock = handle.socket_path().to_path_buf();
+    let mut client =
+        UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Cli, "0.1.0"))
+            .await
+            .unwrap();
+    let auth = client.hello().authority_generation;
+    let stream_id = client.hello().stream_id;
+
+    let p1 = ProjectId::from_u128(0x9008_0001);
+    let rcpt_p1 = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9008_1001),
+            command_id: CommandId::from_u128(0x9008_2001),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(p1),
+            aggregate_id: p1.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("CreateProject"),
+            payload: json!({"name": "Q08 Alpha", "weight": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .unwrap();
+    let cursor_before_rebuild = rcpt_p1.event_cursor;
+
+    let rebuild_cmd_id = CommandId::from_u128(0x9008_2002);
+    let rcpt_rebuild = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9008_1002),
+            command_id: rebuild_cmd_id,
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(p1),
+            aggregate_id: uuid::Uuid::nil(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("RebuildIndex"),
+            payload: json!({"scope": "project", "reason": "q08 rebuild"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        rcpt_rebuild.event_cursor.sequence > cursor_before_rebuild.sequence,
+        "RebuildIndex doit faire avancer la séquence d'événements"
+    );
+
+    let p2 = ProjectId::from_u128(0x9008_0002);
+    let rcpt_p2 = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9008_1003),
+            command_id: CommandId::from_u128(0x9008_2003),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(p2),
+            aggregate_id: p2.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("CreateProject"),
+            payload: json!({"name": "Q08 Beta", "weight": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .unwrap();
+    let target_seq = rcpt_p2.event_cursor.sequence.as_u64();
+
+    // 1. Replay SubscribeEvents depuis le curseur antérieur à RebuildIndex (zéro InternalFailure / ResyncRequired)
+    let mut reader = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id,
+            after_sequence: cursor_before_rebuild.sequence,
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 16,
+        })
+        .await
+        .unwrap();
+    let mut sub_events: Vec<EventEnvelope> = Vec::new();
+    let mut seen_seq = cursor_before_rebuild.sequence.as_u64();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen_seq < target_seq {
+            match reader
+                .next_frame()
+                .await
+                .expect("SubscribeEvents ne doit jamais échouer avec InternalFailure")
+            {
+                Some(SubscribeEventsFrame::Events { events, .. }) => {
+                    for ev in events {
+                        assert_eq!(
+                            ev.sequence.as_u64(),
+                            seen_seq + 1,
+                            "Aucun saut de séquence toléré lors du replay"
+                        );
+                        seen_seq = ev.sequence.as_u64();
+                        sub_events.push(ev);
+                    }
+                }
+                Some(SubscribeEventsFrame::ResyncRequired { reason, .. }) => {
+                    panic!("ResyncRequired inattendu après RebuildIndex : {reason}");
+                }
+                Some(other) => panic!("Trame inattendue : {other:?}"),
+                None => {
+                    panic!("Flux SubscribeEvents fermé prématurément à {seen_seq}/{target_seq}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("timeout attente replay SubscribeEvents après RebuildIndex");
+    drop(reader);
+
+    let sub_types: Vec<&str> = sub_events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        sub_types,
+        vec![
+            "SourceSnapshotCaptured",
+            "IndexGenerationPublished",
+            "ProjectCreated"
+        ],
+        "SubscribeEvents doit rejouer SourceSnapshotCaptured, IndexGenerationPublished et ProjectCreated"
+    );
+    let snap_ev = &sub_events[0];
+    let gen_ev = &sub_events[1];
+    assert_eq!(
+        snap_ev.payload.get("snapshot_id").and_then(Value::as_str),
+        Some(format!("snap-{rebuild_cmd_id}").as_str()),
+        "payload_json doit conserver snapshot_id intact"
+    );
+    assert_eq!(
+        gen_ev.payload.get("generation_id").and_then(Value::as_str),
+        Some(format!("gen-{rebuild_cmd_id}").as_str()),
+        "payload_json doit conserver generation_id intact"
+    );
+
+    // 2. Cohérence exacte 100 % avec SearchEvents
+    let search_resp = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9008_1004),
+            query_type: String::from("SearchEvents"),
+            project_id: None,
+            payload: json!({
+                "after_sequence": cursor_before_rebuild.sequence,
+                "page_size": 50
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    let mut searched: SearchEventsResponse = serde_json::from_value(search_resp.result).unwrap();
+    searched.items.sort_by_key(|ev| ev.sequence.as_u64());
+    assert_eq!(searched.items.len(), sub_events.len());
+    for (sub_ev, sch_ev) in sub_events.iter().zip(searched.items.iter()) {
+        assert_eq!(sub_ev.sequence, sch_ev.sequence);
+        assert_eq!(sub_ev.event_id, sch_ev.event_id);
+        assert_eq!(
+            sub_ev.aggregate_id, sch_ev.aggregate_id,
+            "SubscribeEvents et SearchEvents doivent exposer exactement le même aggregate_id pour {}",
+            sub_ev.event_type
+        );
+    }
+
+    // 3. Vérifier qu'en base SQLite les producteurs écrivent désormais un UUID canonique valide
+    {
+        let ro = rusqlite::Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        for ev_type in ["SourceSnapshotCaptured", "IndexGenerationPublished"] {
+            let stored_agg: String = ro
+                .query_row(
+                    "SELECT aggregate_id FROM events WHERE event_type = ?1 ORDER BY sequence DESC LIMIT 1",
+                    [ev_type],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                uuid::Uuid::parse_str(&stored_agg).is_ok(),
+                "events.aggregate_id pour {ev_type} doit être un UUID canonique valide, obtenu : {stored_agg}"
+            );
+        }
+    }
+
+    drop(client);
+    handle.shutdown_graceful("q08-legacy-check").await.unwrap();
+
+    // 4. Défense lecteur sur historique préexistant non-UUID (`snap-legacy-row`, `correlation_id='default'`)
+    let legacy_event_id = uuid::Uuid::from_u128(0x9008_7777);
+    let legacy_seq: u64 = {
+        let rw = rusqlite::Connection::open(data.path().join("unleash-authority.db")).unwrap();
+        let digest = Sha256Digest::from_bytes(b"{}").as_prefixed_str();
+        rw.execute(
+            "INSERT INTO events(
+                event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+                event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+                recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
+                causation_kind, causation_id, correlation_id
+             ) VALUES(
+                ?1, ?2, 'source_snapshot', 'snap-legacy-row', 1, 0,
+                'SourceSnapshotCaptured', 1, ?3, 'uid:1000', 'uid:1000', 1700000000000,
+                1700000000000, '{\"snapshot_id\":\"snap-legacy-row\"}', 'full', ?4, 'project',
+                'external', 'snap-legacy-row', 'default'
+             )",
+            rusqlite::params![
+                legacy_event_id.to_string(),
+                stream_id.to_string(),
+                p1.to_string(),
+                digest,
+            ],
+        )
+        .unwrap();
+        u64::try_from(rw.last_insert_rowid()).unwrap()
+    };
+
+    let DaemonStartOutcome::Started(handle2) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("Redémarrage Q08 attendu démarré");
+    };
+    let mut client2 = UnleashClient::connect(ClientConfig::new(
+        handle2.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .unwrap();
+    let mut reader2 = client2
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id,
+            after_sequence: rcpt_p2.event_cursor.sequence,
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 8,
+        })
+        .await
+        .unwrap();
+    let mut legacy_sub = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while legacy_sub.is_none() {
+            if let Some(SubscribeEventsFrame::Events { events, .. }) =
+                reader2.next_frame().await.unwrap()
+            {
+                legacy_sub = events.into_iter().find(|e| e.event_id == legacy_event_id);
+            }
+        }
+    })
+    .await
+    .expect("timeout lecture ligne historique non-UUID via SubscribeEvents");
+    let legacy_sub = legacy_sub.unwrap();
+    assert_eq!(legacy_sub.sequence.as_u64(), legacy_seq);
+
+    let search_legacy = client2
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9008_1005),
+            query_type: String::from("SearchEvents"),
+            project_id: None,
+            payload: json!({
+                "after_sequence": rcpt_p2.event_cursor.sequence,
+                "page_size": 10
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    let searched_legacy: SearchEventsResponse =
+        serde_json::from_value(search_legacy.result).unwrap();
+    let legacy_sch = searched_legacy
+        .items
+        .into_iter()
+        .find(|e| e.event_id == legacy_event_id)
+        .unwrap();
+    assert_eq!(legacy_sub.aggregate_id, legacy_sch.aggregate_id);
+    assert_eq!(legacy_sub.correlation_id, legacy_sch.correlation_id);
+
+    drop(reader2);
+    drop(client2);
+    handle2.shutdown_graceful("done-q08").await.unwrap();
 }

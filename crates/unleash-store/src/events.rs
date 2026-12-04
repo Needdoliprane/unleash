@@ -239,6 +239,22 @@ pub(crate) fn read_events_with_window(
     })
 }
 
+/// Convertit un identifiant d'agrégat (`UUID` canonique ou chaîne domaine préfixée telle que
+/// `snap-…`, `gen-…`, `pub-…`) en `UUID` déterministe canonique partagé entre écritures,
+/// `SubscribeEvents` et `SearchEvents`.
+#[must_use]
+pub fn deterministic_aggregate_uuid(raw: &str) -> Uuid {
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return uuid;
+    }
+    let digest = Sha256Digest::from_bytes(raw.as_bytes());
+    let mut bytes = [0_u8; 16];
+    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Uuid::from_bytes(bytes)
+}
+
 fn row_to_event_envelope(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
     let event_id_str: String = r.get(0)?;
     let stream_str: String = r.get(1)?;
@@ -272,12 +288,8 @@ fn row_to_event_envelope(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelop
         ),
         None => None,
     };
-    let aggregate_id: Uuid = agg_id_str
-        .parse()
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    let correlation_id: Uuid = corr_str
-        .parse()
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let aggregate_id = deterministic_aggregate_uuid(&agg_id_str);
+    let correlation_id = deterministic_aggregate_uuid(&corr_str);
     let command_id = match cmd_id_opt {
         Some(c) => Some(
             c.parse()
@@ -1264,4 +1276,72 @@ pub(crate) fn tx_execute_retention_purge(
         wal_bytes_after: 0,
         executed_at_ms: now_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StoreConfig, UnleashStore};
+    use unleash_testkit::local_test_dir;
+
+    #[test]
+    fn q08_deterministic_aggregate_uuid_preserves_uuid_and_normalizes_prefixed_ids() {
+        let exact = Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_0000_0001);
+        assert_eq!(deterministic_aggregate_uuid(&exact.to_string()), exact);
+        assert_eq!(
+            deterministic_aggregate_uuid("snap-test-1"),
+            deterministic_aggregate_uuid("snap-test-1")
+        );
+        assert_ne!(
+            deterministic_aggregate_uuid("snap-test-1"),
+            deterministic_aggregate_uuid("gen-test-1")
+        );
+    }
+
+    #[test]
+    fn q08_read_events_handles_preexisting_non_uuid_aggregate_and_correlation_ids() {
+        let dir = local_test_dir("q08-events-legacy").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let initial = store.latest_event_cursor().unwrap();
+        let ev_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_9008);
+        store
+            .execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+                let daemon = crate::commands::read_daemon_state_conn(tx)?;
+                let hash = Sha256Digest::from_bytes(b"{}").as_prefixed_str();
+                tx.execute(
+                    "INSERT INTO events(
+                        event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+                        event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+                        recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
+                        causation_kind, causation_id, correlation_id
+                     ) VALUES(
+                        ?1, ?2, 'source_snapshot', 'snap-legacy', 1, 0,
+                        'SourceSnapshotCaptured', 1, NULL, 'uid:1000', 'uid:1000', ?3,
+                        ?3, '{\"snapshot_id\":\"snap-legacy\"}', 'full', ?4, 'project',
+                        'external', 'snap-legacy', 'global'
+                     )",
+                    rusqlite::params![
+                        ev_id.to_string(),
+                        daemon.stream_id.to_string(),
+                        now.as_i64(),
+                        hash,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = store
+            .read_events(initial.stream_id, initial.sequence, 16, None)
+            .unwrap();
+        let ReadEventsOutcome::Events { events, .. } = outcome else {
+            panic!("attendu ReadEventsOutcome::Events");
+        };
+        let ev = events.iter().find(|e| e.event_id == ev_id).unwrap();
+        assert_eq!(ev.aggregate_id, deterministic_aggregate_uuid("snap-legacy"));
+        assert_eq!(ev.correlation_id, deterministic_aggregate_uuid("global"));
+        assert_eq!(
+            ev.payload.get("snapshot_id").and_then(|v| v.as_str()),
+            Some("snap-legacy")
+        );
+    }
 }

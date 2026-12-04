@@ -2734,7 +2734,7 @@ fn append_event_tx(
             event_id.to_string(),
             daemon.stream_id.to_string(),
             aggregate_type,
-            aggregate_id,
+            aggregate_uuid(aggregate_id).to_string(),
             rev_to_i64(aggregate_revision)?,
             event_type,
             project_id,
@@ -2854,15 +2854,7 @@ fn record_receipt_range_tx(
 }
 
 fn aggregate_uuid(aggregate_id: &str) -> Uuid {
-    if let Ok(parsed) = Uuid::parse_str(aggregate_id) {
-        return parsed;
-    }
-    let raw = Sha256Digest::from_bytes(aggregate_id.as_bytes());
-    let mut out = [0_u8; 16];
-    for (dst, src) in out.iter_mut().zip(raw.as_raw_bytes().iter()) {
-        *dst = *src;
-    }
-    Uuid::from_bytes(out)
+    crate::events::deterministic_aggregate_uuid(aggregate_id)
 }
 
 fn next_event_aggregate_revision_tx(
@@ -2870,11 +2862,12 @@ fn next_event_aggregate_revision_tx(
     aggregate_type: &str,
     aggregate_id: &str,
 ) -> Result<Revision, StoreError> {
+    let canonical_agg_id = aggregate_uuid(aggregate_id).to_string();
     let max_rev: i64 = tx.query_row(
         "SELECT COALESCE(MAX(aggregate_revision), 0)
            FROM events
           WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-        params![aggregate_type, aggregate_id],
+        params![aggregate_type, canonical_agg_id],
         |row| row.get(0),
     )?;
     Ok(i64_to_rev(max_rev)?.next())

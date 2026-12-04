@@ -2078,15 +2078,7 @@ pub(super) fn parse_opt_project_id(raw: Option<&str>) -> Result<Option<ProjectId
 }
 
 fn deterministic_aggregate_uuid(raw: &str) -> Uuid {
-    if let Ok(uuid) = Uuid::parse_str(raw) {
-        return uuid;
-    }
-    let digest = Sha256Digest::from_bytes(raw.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
-        *dst = *src;
-    }
-    Uuid::from_bytes(bytes)
+    unleash_store::events::deterministic_aggregate_uuid(raw)
 }
 
 fn timestamp_ms_to_utc(ms: i64) -> chrono::DateTime<chrono::Utc> {

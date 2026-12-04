@@ -2042,11 +2042,13 @@ fn append_backup_or_restore_event_conn(
     ev: &BackupRestoreEvent<'_>,
 ) -> Result<(Sequence, String), StoreError> {
     let agg_type_str = ev.aggregate_type.as_str();
+    let agg_uuid_str =
+        unleash_store::events::deterministic_aggregate_uuid(ev.aggregate_id).to_string();
     let event_rev: i64 = tx.query_row(
         "SELECT COALESCE(MAX(aggregate_revision), 0) + 1
          FROM events
          WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-        params![agg_type_str, ev.aggregate_id],
+        params![agg_type_str, agg_uuid_str],
         |r| r.get(0),
     )?;
     let event_id = ev.event_id;
@@ -2067,7 +2069,7 @@ fn append_backup_or_restore_event_conn(
             event_id.to_string(),
             daemon.stream_id.to_string(),
             agg_type_str,
-            ev.aggregate_id,
+            agg_uuid_str,
             event_rev,
             ev.event_type,
             ev.actor_ref,

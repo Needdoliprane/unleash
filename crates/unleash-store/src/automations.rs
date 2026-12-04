@@ -4137,15 +4137,7 @@ pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
 }
 
 pub(crate) fn aggregate_uuid(id: &str) -> Uuid {
-    if let Ok(uuid) = Uuid::parse_str(id) {
-        return uuid;
-    }
-    let digest = Sha256Digest::from_bytes(id.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
-        *dst = *src;
-    }
-    Uuid::from_bytes(bytes)
+    crate::events::deterministic_aggregate_uuid(id)
 }
 
 pub(crate) fn contract_err(reason: ReasonCode, message: impl Into<String>) -> StoreError {
