@@ -310,8 +310,25 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertEqual(plist["CFBundleIdentifier"], "org.ovpt.unleash")
             self.assertEqual(plist["CFBundleName"], "OVPT Unleash")
             self.assertEqual(plist["CFBundlePackageType"], "APPL")
-            self.assertEqual(plist["CFBundleShortVersionString"], "0.2.0-rc.1")
+            self.assertEqual(plist["CFBundleShortVersionString"], "0.2.0")
+            self.assertRegex(
+                plist["CFBundleVersion"],
+                r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}$",
+            )
+            self.assertNotIn("0123456789abcdef", plist["CFBundleVersion"])
             self.assertEqual(plist["LSMinimumSystemVersion"], "15.0")
+
+            plutil_bin = shutil.which("plutil")
+            if plutil_bin is not None:
+                lint = subprocess.run(
+                    [plutil_bin, "-lint", str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    lint.returncode, 0, f"plutil -lint failed: {lint.stdout} {lint.stderr}"
+                )
 
             gui_bin = contents / "MacOS" / "unleash-gui"
             self.assertTrue(gui_bin.is_file())
@@ -340,6 +357,74 @@ class ReleaseBundleTests(unittest.TestCase):
             apps_link = dmg_stage / "Applications"
             self.assertTrue(apps_link.is_symlink())
             self.assertEqual(os.readlink(apps_link), "/Applications")
+
+    def test_macos_bundle_versions_apple_spec_and_monotonic_order(self):
+        mod = load_release_bundle()
+        short_re = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+        bundle_re = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}$")
+        to_tuple = lambda s: tuple(int(p) for p in s.split("."))
+
+        cases = [
+            ("v1.0.0", "1.0.0"),
+            ("v1.0.0-rc.1", "1.0.0"),
+            ("v2.3.4-beta.2", "2.3.4"),
+            ("v1.2", "1.2.0"),
+            ("v2026.12.04", "2026.12.4"),
+            ("rc-1", "0.0.0"),
+            ("custom-tag", "0.0.0"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir, repo_root = create_fixture_inputs(tmp_path)
+            plutil_bin = shutil.which("plutil")
+            for idx, (tag, expected_short) in enumerate(cases):
+                stage = tmp_path / f"stage-{idx}"
+                app_dir = mod.stage_macos_app(
+                    tag,
+                    bin_dir,
+                    repo_root,
+                    stage,
+                    commit="deadbeefcafebabe0123456789abcdef01234567",
+                )
+                plist_path = app_dir / "Contents" / "Info.plist"
+                plist = plistlib.loads(plist_path.read_bytes())
+                self.assertEqual(
+                    plist["CFBundleShortVersionString"],
+                    expected_short,
+                    f"tag={tag}",
+                )
+                self.assertRegex(plist["CFBundleShortVersionString"], short_re)
+                self.assertRegex(plist["CFBundleVersion"], bundle_re)
+                self.assertNotIn("deadbeef", plist["CFBundleVersion"])
+                if plutil_bin is not None:
+                    lint = subprocess.run(
+                        [plutil_bin, "-lint", str(plist_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(
+                        lint.returncode,
+                        0,
+                        f"plutil -lint failed for {tag}: {lint.stdout} {lint.stderr}",
+                    )
+
+        chain = [
+            "rc-1",
+            "rc-2",
+            "v1.0.0-alpha.1",
+            "v1.0.0-beta.2",
+            "v1.0.0-rc.1",
+            "v1.0.0-rc.2",
+            "v1.0.0",
+            "v1.0.1-rc.1",
+            "v1.0.1",
+            "v2.3.4-beta.2",
+            "v2.3.4",
+        ]
+        bundle_tuples = [to_tuple(mod.macos_bundle_versions(tag)[1]) for tag in chain]
+        for earlier, later in zip(bundle_tuples, bundle_tuples[1:]):
+            self.assertLess(earlier, later, f"expected monotonic order: {bundle_tuples}")
 
     def test_write_sha256sums_sorted_excludes_self_and_matches_standard_format(self):
         mod = load_release_bundle()

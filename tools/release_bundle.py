@@ -46,6 +46,11 @@ DEB_INVALID_CHAR_RE = re.compile(r"[^A-Za-z0-9.+:~-]+")
 SEMVER_PRERELEASE_RE = re.compile(
     r"(?P<core>[0-9]+\.[0-9]+\.[0-9]+)-(?P<prerelease>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)"
 )
+APPLE_CORE_VERSION_RE = re.compile(
+    r"(?P<major>[0-9]+)\.(?P<minor>[0-9]+)(?:\.(?P<patch>[0-9]+))?(?:-(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
+)
+APPLE_THREE_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+APPLE_BUILD_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}$")
 
 LINUX_DEB_DEPENDS = (
     "libc6, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
@@ -132,6 +137,62 @@ def debian_version(tag: str) -> str:
     if not ver[0].isdigit():
         ver = f"0.0.0+{ver}"
     return ver
+
+
+def _prerelease_build_offset(prerelease: str) -> int:
+    lower = prerelease.lower()
+    head = re.split(r"[.\-_0-9]+", lower, maxsplit=1)[0]
+    stage_ranks = {
+        "dev": 5_000,
+        "alpha": 10_000,
+        "a": 10_000,
+        "beta": 20_000,
+        "b": 20_000,
+        "rc": 30_000,
+    }
+    base = stage_ranks.get(head, 40_000)
+    digits = re.search(r"([0-9]+)$", lower)
+    if digits is not None:
+        counter = min(int(digits.group(1)), 999)
+    elif head in stage_ranks:
+        counter = 0
+    else:
+        digest = hashlib.sha256(prerelease.encode("utf-8")).digest()
+        counter = 1 + (int.from_bytes(digest[:2], "big") % 899)
+    return base + counter
+
+
+def macos_bundle_versions(tag: str) -> tuple[str, str]:
+    """Return strictly Apple-compliant (CFBundleShortVersionString, CFBundleVersion)."""
+    valid_tag = validate_tag(tag)
+    ver = (
+        valid_tag[1:]
+        if len(valid_tag) >= 2 and valid_tag[0] == "v" and valid_tag[1].isdigit()
+        else valid_tag
+    )
+    if match := APPLE_CORE_VERSION_RE.fullmatch(ver):
+        major = int(match["major"])
+        minor = int(match["minor"])
+        patch = int(match["patch"]) if match["patch"] is not None else 0
+        pre = match["pre"]
+        short_version = f"{major}.{minor}.{patch}"
+        offset = 99_000 if pre is None else _prerelease_build_offset(pre)
+        bundle_version = f"{major}.{minor}.{patch * 100_000 + offset}"
+    else:
+        short_version = "0.0.0"
+        trailing = re.fullmatch(r".*?[-_.]([0-9]{1,4})", valid_tag)
+        if trailing is not None:
+            build_num = int(trailing.group(1)) + 1
+        else:
+            digest = hashlib.sha256(valid_tag.encode("utf-8")).digest()
+            build_num = 10_001 + (int.from_bytes(digest[:2], "big") % 10_000)
+        bundle_version = f"0.0.{build_num}"
+
+    if not APPLE_THREE_INT_RE.fullmatch(short_version):
+        raise ValueError(f"invalid Apple CFBundleShortVersionString derived: {short_version!r}")
+    if not APPLE_BUILD_INT_RE.fullmatch(bundle_version):
+        raise ValueError(f"invalid Apple CFBundleVersion derived: {bundle_version!r}")
+    return short_version, bundle_version
 
 
 def _sha256_file(path: Path) -> str:
@@ -382,12 +443,9 @@ def stage_macos_app(
         dir_path.mkdir(parents=True, exist_ok=True)
         dir_path.chmod(0o755)
 
-    short_version = (
-        valid_tag[1:]
-        if len(valid_tag) >= 2 and valid_tag[0] == "v" and valid_tag[1].isdigit()
-        else valid_tag
-    )
-    bundle_version = commit[:12] if commit else short_version
+    # `commit` is retained for CLI compatibility; Apple CFBundleVersion must remain strictly numeric.
+    _ = commit
+    short_version, bundle_version = macos_bundle_versions(valid_tag)
 
     plist_payload = {
         "CFBundleDevelopmentRegion": "en",
