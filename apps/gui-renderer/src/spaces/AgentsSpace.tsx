@@ -3,103 +3,34 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { AgentTreePanel } from "../components/AgentTreePanel";
+import { HierarchyPanel } from "../components/HierarchyPanel";
+import { SmartField } from "../components/SmartField";
+import { decodeInvocations, decodeMissionRows, missionTitle } from "../components/hierarchyData";
 import { buildAgentTree, M0_MISSION_SUMMARY } from "../data/m0Fixtures";
 import { decodeAgentTreeNodes } from "../ipc/connectedProjections";
 import type { AgentNode, GuiQueryInput, PoolStatus, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { AgentCreationForm } from "./AgentCreationForm";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
   asRecord,
-  decodeRecordList,
-  isValidUuid,
-  readNumber,
-  readOptionalString,
+  formatEnumLabel,
   readString,
   useProjectDirectory,
-  useSpaceCommand,
 } from "./shared";
+import { isOrchestrationCommandLocked, useOrchestrationCommand } from "./useOrchestrationCommand";
+import "./orchestrationSpaces.css";
 
-type InvocationRow = {
-  readonly id: string;
-  readonly agentId: string;
-  readonly state: string;
-  readonly attempt: number;
-  readonly revision: number;
-};
-
-type BackendMissionRow = {
-  readonly id: string;
-  readonly title: string;
-  readonly revision: number;
-};
-
-type BackendAgentRow = {
-  readonly id: string;
-  readonly revision: number;
-};
-
-type ContextManifestSummary = {
-  readonly manifestId: string;
-  readonly selection: string;
-  readonly availability: string;
-  readonly transmissionState: string;
-};
-
-function decodeInvocations(value: unknown): InvocationRow[] {
-  return decodeRecordList(value, ["invocations", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "invocation_id");
-    if (!id) {
-      return [];
-    }
-    return [
-      {
-        id,
-        agentId: readString(rec, "agent_id", "agent"),
-        state: readString(rec, "state", "queued"),
-        attempt: readNumber(rec, "attempt", 1),
-        revision: readNumber(rec, "revision", 1),
-      },
-    ];
-  });
-}
-
-function decodeContextManifest(value: unknown): ContextManifestSummary {
-  const rec = asRecord(value);
+function decodeContextManifest(value: unknown) {
+  const record = asRecord(value);
   return {
-    manifestId: readString(rec, "manifest_id", "—"),
-    selection: readString(rec, "selection", "non renseigné"),
-    availability: readString(rec, "availability", "non renseigné"),
-    transmissionState: readString(rec, "transmission_state", "non renseigné"),
+    id: readString(record, "manifest_id"),
+    selection: readString(record, "selection", "non renseigné"),
+    availability: readString(record, "availability", "non renseignée"),
+    transmissionState: readString(record, "transmission_state", "non renseigné"),
   };
-}
-
-function decodeBackendAgents(value: unknown): BackendAgentRow[] {
-  return decodeRecordList(value, ["agents", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "agent_id") ?? readOptionalString(rec, "id");
-    if (!id) {
-      return [];
-    }
-    return [{ id, revision: readNumber(rec, "revision", 1) }];
-  });
-}
-
-function decodeBackendMissions(value: unknown): BackendMissionRow[] {
-  return decodeRecordList(value, ["missions", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "mission_id");
-    if (!id) {
-      return [];
-    }
-    return [
-      {
-        id,
-        title: readString(rec, "title", id),
-        revision: readNumber(rec, "revision", 1),
-      },
-    ];
-  });
 }
 
 export function AgentsSpace({
@@ -108,6 +39,7 @@ export function AgentsSpace({
   pool,
   selectedAgentId = null,
   onSelectAgent,
+  onNavigateSpace,
   demoMode = false,
   daemonReady = true,
 }: {
@@ -116,329 +48,338 @@ export function AgentsSpace({
   pool?: PoolStatus | null;
   selectedAgentId?: string | null;
   onSelectAgent?: (agent: AgentNode) => void;
+  onNavigateSpace?: (spaceId: "activity") => void;
   demoMode?: boolean;
   daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const demoAgents = useMemo(() => (demoMode ? buildAgentTree(12) : []), [demoMode]);
-  const [localSelectedId, setLocalSelectedId] = useState<string | null>(() => selectedAgentId);
-  const [taskId, setTaskId] = useState("");
-  const [taskRevision, setTaskRevision] = useState(1);
-
-  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
-  const activeProject = projectsDir.selectedProjectId;
-  const scopedReq = useMemo<GuiQueryInput | null>(
-    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject, daemonReady],
+  const [creationOpened, setCreationOpened] = useState(false);
+  const [showDirectory, setShowDirectory] = useState(false);
+  const [inspectionOpen, setInspectionOpen] = useState(false);
+  const [selectedMissionId, setSelectedMissionId] = useState("");
+  const [selectedInvocationId, setSelectedInvocationId] = useState("");
+  const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
+  const demoAgents = useMemo(
+    () => (demoMode ? (providedAgents ?? buildAgentTree(30)) : undefined),
+    [demoMode, providedAgents],
   );
-  const agentsReq = useMemo<GuiQueryInput | null>(
-    () => (daemonReady && !demoMode ? { project_id: activeProject, payload: {} } : null),
-    [activeProject, daemonReady, demoMode],
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
+  const projectId = projectsDir.selectedProjectId;
+  const scopedRequest = useMemo<GuiQueryInput | null>(
+    () => (daemonReady && projectId ? { project_id: projectId, payload: {} } : null),
+    [daemonReady, projectId],
+  );
+  const directoryRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && showDirectory && !demoMode && !providedAgents
+        ? { project_id: projectId, payload: {} }
+        : null,
+    [daemonReady, demoMode, projectId, providedAgents, showDirectory],
   );
 
   const missionsRead = useIpcRead(
     transport,
     "ListMissions",
-    scopedReq,
-    decodeBackendMissions,
+    scopedRequest,
+    decodeMissionRows,
     attempt,
   );
-  const agentsBackendRead = useIpcRead(
+  const agentsRead = useIpcRead(
     transport,
     "ListAgents",
-    agentsReq ?? scopedReq,
-    decodeBackendAgents,
-    attempt,
-  );
-  const agentsTreeRead = useIpcRead(
-    transport,
-    "ListAgents",
-    providedAgents || demoMode ? null : agentsReq,
+    directoryRequest,
     decodeAgentTreeNodes,
     attempt,
   );
   const invocationsRead = useIpcRead(
     transport,
     "ListInvocations",
-    scopedReq,
+    inspectionOpen ? scopedRequest : null,
     decodeInvocations,
     attempt,
+  );
+  const missions =
+    missionsRead.state === "ready"
+      ? missionsRead.data.map((mission, index) => ({
+          ...mission,
+          title: missionTitle(mission, index, projectsDir.selectedProject?.name),
+        }))
+      : [];
+  const mission = missions.find((item) => item.id === selectedMissionId) ?? missions[0] ?? null;
+  const invocations = invocationsRead.state === "ready" ? invocationsRead.data : [];
+  const invocation =
+    invocations.find((item) => item.id === selectedInvocationId) ??
+    (invocations.length === 1 ? invocations[0] : null);
+  const invocationId = invocation?.id ?? null;
+  const contextRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      inspectionOpen && daemonReady && projectId && invocationId
+        ? { project_id: projectId, payload: { invocation_id: invocationId } }
+        : null,
+    [daemonReady, inspectionOpen, invocationId, projectId],
   );
   const contextRead = useIpcRead(
     transport,
     "GetContextManifest",
-    scopedReq,
+    contextRequest,
     decodeContextManifest,
     attempt,
   );
 
-  const effectiveAgents =
-    providedAgents ??
-    (demoMode ? demoAgents : agentsTreeRead.state === "ready" ? agentsTreeRead.data : []);
+  const agents =
+    providedAgents ?? demoAgents ?? (agentsRead.state === "ready" ? agentsRead.data : []);
   const effectivePool = pool !== undefined ? pool : demoMode ? M0_MISSION_SUMMARY.pool : null;
-  const effectiveSelectedId = selectedAgentId ?? localSelectedId ?? effectiveAgents[0]?.id ?? null;
-
+  const effectiveSelectedId = localSelectedId ?? selectedAgentId ?? agents[0]?.id ?? null;
   const refresh = useCallback(() => {
-    setAttempt((n) => n + 1);
+    setAttempt((previous) => previous + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, () => {
-    refresh();
-  });
-
-  const activeMission =
-    missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
-  const firstInvocation =
-    invocationsRead.state === "ready" && invocationsRead.data[0] ? invocationsRead.data[0] : null;
-  const firstBackendAgent =
-    agentsBackendRead.state === "ready" && agentsBackendRead.data[0]
-      ? agentsBackendRead.data[0]
-      : null;
-
-  const canCreateAgent = Boolean(activeProject && activeMission && isValidUuid(taskId));
+  const command = useOrchestrationCommand(transport, refresh);
+  const commandLocked = isOrchestrationCommandLocked(command.state);
 
   return (
-    <section className="space-stack" aria-labelledby={headingId}>
-      <section className="panel-card space-panel">
-        <div className="panel-header">
-          <div>
-            <h2 id={headingId} className="panel-title">
-              Agents, Sessions, Invocations &amp; Contexte
-            </h2>
-            <p className="space-subtitle">
-              Séparation stricte entre agent logique, session durable, invocation en file, tentative
-              et état de transmission du contexte (rôle dérivé côté daemon depuis la tâche).
-            </p>
-          </div>
-          <div className="header-meta">
-            {agentsBackendRead.state === "ready" ? (
-              <span className="badge badge-success">
-                Catalogue backend : {agentsBackendRead.data.length} agents
-              </span>
-            ) : null}
-            <Button className="control-button" onPress={refresh}>
-              Actualiser invocations
-            </Button>
-          </div>
-        </div>
-
-        <div className="space-grid">
-          <section className="space-subcard" aria-label="File des invocations et tentatives">
-            <h3>File des invocations &amp; tentatives</h3>
-            {!activeProject ? (
-              <p className="space-empty-note">Aucun projet actif dans le catalogue.</p>
-            ) : (
-              <QueryStateView
-                reading={invocationsRead}
-                emptyCheck={(items) => items.length === 0}
-                emptyLabel="Aucune invocation active (un agent logique dormant n'occupe aucun slot)."
-                onRetry={refresh}
-              >
-                {(invocations) => (
-                  <ul className="space-list">
-                    {invocations.map((inv) => (
-                      <li key={inv.id} className="space-list-row">
-                        <div>
-                          <strong className="mono">{inv.agentId}</strong>
-                          <div className="mono space-muted">
-                            tentative #{String(inv.attempt)} · rev={String(inv.revision)} · {inv.id}
-                          </div>
-                        </div>
-                        <span className="badge">{inv.state}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </QueryStateView>
-            )}
-          </section>
-
-          <section className="space-subcard" aria-label="Lignée et contexte transmis">
-            <h3>Lignée &amp; Contexte transmis</h3>
-            {!activeProject ? (
-              <p className="space-empty-note">Aucun projet sélectionné.</p>
-            ) : (
-              <QueryStateView
-                reading={contextRead}
-                emptyCheck={() => false}
-                emptyLabel="Aucun manifeste de contexte."
-                onRetry={refresh}
-              >
-                {(ctx) => (
-                  <dl className="space-kv-list">
-                    <div>
-                      <dt>Manifeste</dt>
-                      <dd className="mono">{ctx.manifestId}</dd>
-                    </div>
-                    <div>
-                      <dt>Sélection</dt>
-                      <dd className="badge">{ctx.selection}</dd>
-                    </div>
-                    <div>
-                      <dt>Disponibilité (rétention)</dt>
-                      <dd className="badge badge-success">{ctx.availability}</dd>
-                    </div>
-                    <div>
-                      <dt>Transmission ModelCallRecord</dt>
-                      <dd className="badge">{ctx.transmissionState}</dd>
-                    </div>
-                  </dl>
-                )}
-              </QueryStateView>
-            )}
-          </section>
-        </div>
-
-        <div className="space-inline-form">
-          <label className="space-field">
-            <span>Identifiant de tâche (task_id)</span>
-            <input
-              className="control-input mono"
-              value={taskId}
-              placeholder="UUID tâche prête de la mission…"
-              onChange={(e) => {
-                setTaskId(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>Révision de tâche</span>
-            <input
-              type="number"
-              min={1}
-              className="control-input mono"
-              value={taskRevision}
-              onChange={(e) => {
-                setTaskRevision(Math.max(1, Number(e.currentTarget.value) || 1));
-              }}
-            />
-          </label>
+    <section className="space-stack orchestration-space" aria-labelledby={headingId}>
+      <section className="panel-card space-panel space-stack">
+        <div className="panel-header orchestration-header">
+          <h2 id={headingId} className="panel-title">
+            Agents
+          </h2>
           <Button
             className="control-button control-button-primary"
-            isDisabled={!canCreateAgent}
+            aria-expanded={creationOpened}
             onPress={() => {
-              if (!activeProject || !activeMission || !isValidUuid(taskId)) {
-                return;
-              }
-              void cmd.submit("CreateAgent", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  mission_id: activeMission.id,
-                  mission_revision: activeMission.revision,
-                  task_id: taskId.trim(),
-                  task_revision: taskRevision,
-                },
-              });
+              setCreationOpened((open) => !open);
             }}
           >
-            Créer agent
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !activeMission}
-            onPress={() => {
-              if (!activeProject || !activeMission) {
-                return;
-              }
-              void cmd.submit("PauseMission", {
-                projectId: activeProject,
-                aggregateId: activeMission.id,
-                expectedRevision: activeMission.revision,
-                payload: { reason: "Pause demandée depuis Agents" },
-              });
-            }}
-          >
-            Pause mission
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !activeMission}
-            onPress={() => {
-              if (!activeProject || !activeMission) {
-                return;
-              }
-              void cmd.submit("ResumeMission", {
-                projectId: activeProject,
-                aggregateId: activeMission.id,
-                expectedRevision: activeMission.revision,
-                payload: { reason: "Reprise demandée depuis Agents" },
-              });
-            }}
-          >
-            Reprise mission
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !firstInvocation}
-            onPress={() => {
-              if (!activeProject || !firstInvocation) {
-                return;
-              }
-              void cmd.submit("RequestInterruption", {
-                projectId: activeProject,
-                aggregateId: firstInvocation.id,
-                expectedRevision: firstInvocation.revision,
-                payload: { target_kind: "invocation", reason: "Arrêt explicite opérateur" },
-              });
-            }}
-          >
-            Interrompre invocation
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !firstBackendAgent}
-            onPress={() => {
-              if (!activeProject || !firstBackendAgent) {
-                return;
-              }
-              void cmd.submit("RequestAgentReassignment", {
-                projectId: activeProject,
-                aggregateId: firstBackendAgent.id,
-                expectedRevision: firstBackendAgent.revision,
-                payload: { drain_policy: "safe_point", reason: "Réaffectation contrôlée" },
-              });
-            }}
-          >
-            Réaffecter au point sûr
+            {creationOpened ? "Fermer la création" : "Ajouter un agent"}
           </Button>
         </div>
 
-        <CommandFeedbackBox
-          state={cmd.state}
-          testId="agents-command-feedback"
-          onRetryPreserved={() => {
-            void cmd.retryPreserved();
-          }}
-          onInspectReceipt={() => {
-            void cmd.inspectReceipt();
-          }}
+        {creationOpened ? (
+          <section className="orchestration-section" aria-label="Mission de l’agent">
+            {missions.length > 1 ? (
+              <SmartField
+                label="Mission"
+                value={mission?.id ?? ""}
+                options={missions.map((item) => ({
+                  value: item.id,
+                  label: item.title,
+                  description: formatEnumLabel(item.state),
+                }))}
+                onValueChange={setSelectedMissionId}
+              />
+            ) : mission ? (
+              <p className="space-muted">{mission.title}</p>
+            ) : (
+              <p className="space-muted">Préparez une mission pour y rattacher un agent.</p>
+            )}
+            <AgentCreationForm
+              key={mission?.id ?? projectId ?? "none"}
+              transport={transport}
+              projectId={projectId}
+              mission={mission}
+              command={command}
+              attempt={attempt}
+            />
+          </section>
+        ) : null}
+
+        <HierarchyPanel
+          transport={transport}
+          projectId={projectId}
+          enabled={daemonReady}
+          attempt={attempt}
+          mission={mission}
+          onRefresh={refresh}
+          {...(demoAgents ? { demoAgents } : {})}
+          {...(onNavigateSpace
+            ? {
+                onOpenActivity: () => {
+                  onNavigateSpace("activity");
+                },
+              }
+            : {})}
         />
 
+        <details
+          className="orchestration-disclosure"
+          onToggle={(event) => {
+            setInspectionOpen(event.currentTarget.open);
+          }}
+        >
+          <summary>Exécutions et commandes d’agent</summary>
+          {inspectionOpen ? (
+            <div className="space-stack space-mt-2">
+              <section className="space-subcard" aria-label="File des invocations">
+                <h3>File des invocations</h3>
+                {projectId ? (
+                  <QueryStateView
+                    reading={invocationsRead}
+                    emptyCheck={(items) => items.length === 0}
+                    emptyLabel="Aucune exécution enregistrée."
+                    onRetry={refresh}
+                  >
+                    {(items) => (
+                      <SmartField
+                        label="Exécution"
+                        value={invocation?.id ?? ""}
+                        options={items.map((item, index) => ({
+                          value: item.id,
+                          label: `Exécution ${String(index + 1)}`,
+                          description: formatEnumLabel(item.state),
+                          keywords: [item.id, item.agentId],
+                        }))}
+                        onValueChange={setSelectedInvocationId}
+                      />
+                    )}
+                  </QueryStateView>
+                ) : (
+                  <p className="space-empty-note">Choisissez un projet pour voir ses exécutions.</p>
+                )}
+                {invocation ? (
+                  <details className="space-muted space-mt-2">
+                    <summary>Détails techniques · session et contexte</summary>
+                    <dl className="space-kv-list">
+                      <div>
+                        <dt>Exécution</dt>
+                        <dd className="mono">{invocation.id}</dd>
+                      </div>
+                      <div>
+                        <dt>Agent</dt>
+                        <dd className="mono">{invocation.agentId}</dd>
+                      </div>
+                      <div>
+                        <dt>Session</dt>
+                        <dd className="mono">{invocation.sessionId ?? "Non renseignée"}</dd>
+                      </div>
+                      <div>
+                        <dt>Tentative</dt>
+                        <dd>{invocation.attempt ?? "Non renseignée"}</dd>
+                      </div>
+                      <div>
+                        <dt>Révision</dt>
+                        <dd>{invocation.revision ?? "Non renseignée"}</dd>
+                      </div>
+                    </dl>
+                    <QueryStateView
+                      reading={contextRead}
+                      emptyCheck={(data) => !data.id}
+                      emptyLabel="Aucun manifeste de contexte."
+                      errorLabel="Contexte indisponible pour cette exécution."
+                      onRetry={refresh}
+                    >
+                      {(context) => (
+                        <dl className="space-kv-list">
+                          <div>
+                            <dt>Manifeste</dt>
+                            <dd className="mono">{context.id}</dd>
+                          </div>
+                          <div>
+                            <dt>Sélection</dt>
+                            <dd>{context.selection}</dd>
+                          </div>
+                          <div>
+                            <dt>Disponibilité</dt>
+                            <dd>{context.availability}</dd>
+                          </div>
+                          <div>
+                            <dt>Transmission</dt>
+                            <dd>{context.transmissionState}</dd>
+                          </div>
+                        </dl>
+                      )}
+                    </QueryStateView>
+                  </details>
+                ) : null}
+              </section>
+
+              <div className="space-actions">
+                {(["PauseMission", "ResumeMission"] as const).map((operation) => (
+                  <Button
+                    key={operation}
+                    className="control-button"
+                    isDisabled={!projectId || !mission || commandLocked}
+                    onPress={() => {
+                      if (!projectId || !mission || commandLocked) return;
+                      void command.submit(operation, {
+                        projectId,
+                        aggregateId: mission.id,
+                        expectedRevision: mission.revision,
+                        payload: {
+                          reason:
+                            operation === "PauseMission"
+                              ? "Pause demandée depuis Agents"
+                              : "Reprise demandée depuis Agents",
+                        },
+                      });
+                    }}
+                  >
+                    {operation === "PauseMission" ? "Pause mission" : "Reprise mission"}
+                  </Button>
+                ))}
+                <Button
+                  className="control-button"
+                  isDisabled={!projectId || invocation?.revision == null || commandLocked}
+                  onPress={() => {
+                    if (!projectId || invocation?.revision == null || commandLocked) return;
+                    void command.submit("RequestInterruption", {
+                      projectId,
+                      aggregateId: invocation.id,
+                      expectedRevision: invocation.revision,
+                      payload: { target_kind: "invocation", reason: "Arrêt explicite opérateur" },
+                    });
+                  }}
+                >
+                  Interrompre invocation
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </details>
+
+        <CommandFeedbackBox
+          state={command.state}
+          testId="agents-command-feedback"
+          onRetryPreserved={() => {
+            void command.retryPreserved();
+          }}
+          onInspectReceipt={() => {
+            void command.inspectReceipt();
+          }}
+        />
         <ParityOperationDrawer
           spaceId="agents"
           transport={transport}
-          projectId={activeProject}
-          defaultAggregateId={activeMission?.id ?? null}
+          projectId={projectId}
+          defaultAggregateId={mission?.id ?? null}
         />
       </section>
 
-      <AgentTreePanel
-        agents={effectiveAgents}
-        pool={effectivePool}
-        loading={!providedAgents && !demoMode && daemonReady && agentsTreeRead.state === "loading"}
-        errorMessage={
-          !providedAgents && !demoMode && agentsTreeRead.state === "error"
-            ? `Agents indisponibles${agentsTreeRead.code ? ` (${agentsTreeRead.code})` : ""}`
-            : null
-        }
-        selectedAgentId={effectiveSelectedId}
-        onSelectAgent={(agent) => {
-          setLocalSelectedId(agent.id);
-          onSelectAgent?.(agent);
+      <details
+        className="orchestration-disclosure"
+        onToggle={(event) => {
+          setShowDirectory(event.currentTarget.open);
         }}
-      />
+      >
+        <summary>Liste et détails techniques des agents</summary>
+        {showDirectory ? (
+          <AgentTreePanel
+            agents={agents}
+            pool={effectivePool}
+            loading={!providedAgents && !demoMode && daemonReady && agentsRead.state === "loading"}
+            errorMessage={
+              !providedAgents && !demoMode && agentsRead.state === "error"
+                ? "Agents indisponibles"
+                : null
+            }
+            selectedAgentId={effectiveSelectedId}
+            onSelectAgent={(agent) => {
+              setLocalSelectedId(agent.id);
+              onSelectAgent?.(agent);
+            }}
+          />
+        ) : null}
+      </details>
     </section>
   );
 }
