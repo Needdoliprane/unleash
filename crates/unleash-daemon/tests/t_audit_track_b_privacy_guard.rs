@@ -48,7 +48,10 @@ use unleash_guard_adapter::{
     GuardEvaluateResponse, GuardHealthResponse, WireGuardDecision, WireHealthStatus,
 };
 use unleash_platform::keyring::{KeyringPort as _, LocalSecureKeyring};
-use unleash_platform::read_private_file_to_string;
+use unleash_platform::{
+    OsProcessIdentity, ProcessVerification, inspect_process_identity, read_private_file_to_string,
+    verify_process_identity,
+};
 use unleash_process_host::{
     HostBootstrapSpec, OsIsolationBackendProbe, OsProcessInspector, ProcessHostServer,
     configure_setsid_pre_exec,
@@ -87,7 +90,7 @@ const ENV_TRACK_B_BOOTSTRAP: &str = "UNLEASH_TRACK_B_HOST_BOOTSTRAP";
 
 struct TrackBHostLauncher {
     executable: Option<PathBuf>,
-    spawned_pids: Arc<Mutex<Vec<u32>>>,
+    spawned_hosts: Arc<Mutex<Vec<OsProcessIdentity>>>,
 }
 
 impl TerminalHostLauncher for TrackBHostLauncher {
@@ -112,8 +115,10 @@ impl TerminalHostLauncher for TrackBHostLauncher {
             configure_setsid_pre_exec(&mut command);
             command.spawn()?
         };
-        if let Ok(mut guard) = self.spawned_pids.lock() {
-            guard.push(child.id());
+        if let Ok(identity) = inspect_process_identity(child.id())
+            && let Ok(mut guard) = self.spawned_hosts.lock()
+        {
+            guard.push(identity);
         }
         Ok(child)
     }
@@ -140,22 +145,82 @@ mod track_b_fixture {
     }
 }
 
-struct HostDropGuard(Arc<Mutex<Vec<u32>>>);
+struct HostDropGuard(Arc<Mutex<Vec<OsProcessIdentity>>>);
+
+fn is_live_non_zombie(pid_text: &str) -> bool {
+    let Ok(out) = StdCommand::new("ps")
+        .args(["-o", "stat=", "-p", pid_text])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stat.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('Z')
+}
+
+fn host_still_matches_and_live(identity: &OsProcessIdentity, pid_text: &str) -> bool {
+    matches!(
+        verify_process_identity(identity),
+        Ok(ProcessVerification::Match)
+    ) && is_live_non_zombie(pid_text)
+}
+
+fn signal_verified_host(identity: &OsProcessIdentity, sig: &str) {
+    let pid_text = identity.pid.to_string();
+    let pgid_arg =
+        (identity.pgid == identity.pid && identity.pgid > 0).then(|| format!("-{}", identity.pgid));
+    let mut args = vec![sig, "--"];
+    if let Some(ref pgid) = pgid_arg {
+        args.push(pgid);
+    }
+    args.push(&pid_text);
+    let _ = StdCommand::new("kill").args(&args).output();
+}
 
 impl Drop for HostDropGuard {
     fn drop(&mut self) {
-        let pids = self
+        let hosts = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        for pid in pids {
-            let pid_text = pid.to_string();
-            let _ = StdCommand::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}"), &pid_text])
-                .output();
+        for identity in hosts {
+            let pid_text = identity.pid.to_string();
+            if !host_still_matches_and_live(&identity, &pid_text) {
+                continue;
+            }
+            signal_verified_host(&identity, "-TERM");
+            for _ in 0..20 {
+                if !host_still_matches_and_live(&identity, &pid_text) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if host_still_matches_and_live(&identity, &pid_text) {
+                signal_verified_host(&identity, "-KILL");
+                for _ in 0..20 {
+                    if !host_still_matches_and_live(&identity, &pid_text) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
     }
+}
+
+fn track_b_host_launcher() -> (HostDropGuard, Arc<TrackBHostLauncher>) {
+    let spawned_hosts = Arc::new(Mutex::new(Vec::new()));
+    let guard = HostDropGuard(Arc::clone(&spawned_hosts));
+    let launcher = Arc::new(TrackBHostLauncher {
+        executable: find_packaged_host_executable(),
+        spawned_hosts,
+    });
+    (guard, launcher)
 }
 
 async fn setup_terminal_env(
@@ -546,18 +611,13 @@ async fn track_b_priv001_a02_001_a02_002_default_daemon_propagates_argv_secrets_
     let project = ProjectId::from_u128(0xB101);
     let mission = MissionId::from_u128(0xB102);
 
-    let host_bin = find_packaged_host_executable();
-    let spawned_pids = Arc::new(Mutex::new(Vec::new()));
-    let _host_guard = HostDropGuard(Arc::clone(&spawned_pids));
+    let (_host_guard, launcher) = track_b_host_launcher();
 
     // Notice: DEFAULT `terminal_canary_secrets: vec![]` (no test-only injection!)
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
-        terminal_host_launcher: Arc::new(TrackBHostLauncher {
-            executable: host_bin,
-            spawned_pids,
-        }),
+        terminal_host_launcher: launcher,
         ..DaemonConfig::default()
     })
     .await
@@ -705,16 +765,12 @@ async fn track_b_a02_102_backup_rejects_unredacted_terminal_args_and_cleanly_res
 
     let project = ProjectId::from_u128(0xB201);
     let mission = MissionId::from_u128(0xB202);
-    let spawned = Arc::new(Mutex::new(Vec::new()));
-    let _host_guard = HostDropGuard(Arc::clone(&spawned));
+    let (_host_guard, launcher) = track_b_host_launcher();
 
     let DaemonStartOutcome::Started(h1) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data1.path().to_path_buf()),
         rendezvous_dir: Some(rdv1.path().to_path_buf()),
-        terminal_host_launcher: Arc::new(TrackBHostLauncher {
-            executable: find_packaged_host_executable(),
-            spawned_pids: spawned,
-        }),
+        terminal_host_launcher: launcher,
         ..DaemonConfig::default()
     })
     .await
@@ -1420,14 +1476,13 @@ async fn track_b_a04_106_deny_terminal_approval_retires_allocation_and_releases_
     let project = ProjectId::from_u128(0xB401);
     let mission = MissionId::from_u128(0xB402);
 
+    let (_host_guard, launcher) = track_b_host_launcher();
+
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
         allow_loopback_http_guard: true,
-        terminal_host_launcher: Arc::new(TrackBHostLauncher {
-            executable: find_packaged_host_executable(),
-            spawned_pids: Arc::new(Mutex::new(Vec::new())),
-        }),
+        terminal_host_launcher: launcher,
         ..DaemonConfig::default()
     })
     .await
@@ -1701,6 +1756,8 @@ async fn track_b_a04_105_post_expiry_terminal_approval_rejects_clearly_terminate
     let project = ProjectId::from_u128(0xB501);
     let mission = MissionId::from_u128(0xB502);
 
+    let (_host_guard, launcher) = track_b_host_launcher();
+
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
@@ -1709,10 +1766,7 @@ async fn track_b_a04_105_post_expiry_terminal_approval_rejects_clearly_terminate
             clock: Some(Arc::clone(&clock) as Arc<_>),
             ..StoreOverrides::default()
         },
-        terminal_host_launcher: Arc::new(TrackBHostLauncher {
-            executable: find_packaged_host_executable(),
-            spawned_pids: Arc::new(Mutex::new(Vec::new())),
-        }),
+        terminal_host_launcher: launcher,
         ..DaemonConfig::default()
     })
     .await
@@ -2003,8 +2057,7 @@ async fn track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pen
     let project = ProjectId::from_u128(0xB511);
     let mission = MissionId::from_u128(0xB512);
 
-    let spawned_pids = Arc::new(Mutex::new(Vec::new()));
-    let _host_guard = HostDropGuard(Arc::clone(&spawned_pids));
+    let (_host_guard, launcher) = track_b_host_launcher();
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
@@ -2013,10 +2066,7 @@ async fn track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pen
             clock: Some(Arc::clone(&clock) as Arc<_>),
             ..StoreOverrides::default()
         },
-        terminal_host_launcher: Arc::new(TrackBHostLauncher {
-            executable: find_packaged_host_executable(),
-            spawned_pids,
-        }),
+        terminal_host_launcher: launcher,
         ..DaemonConfig::default()
     })
     .await
