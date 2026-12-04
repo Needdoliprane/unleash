@@ -38,7 +38,7 @@ use crate::guard_port::{
 use crate::isolation::{IsolationMode, IsolationProbePort, verify_isolation_requirements};
 use crate::journal::{
     AuthorizationCause, AuthorizationEvaluation, BrokerJournalEntry, BrokerJournalPort,
-    ObservationCause, TestMemoryJournal,
+    ObservationCause, SharedGovernanceSnapshot, SharedSubjectGovernanceStatus, TestMemoryJournal,
 };
 use crate::retention::redact_canaries;
 use crate::secrets::{AuthorizedSecretAccess, ResolvedSecret, SecretStore};
@@ -728,6 +728,7 @@ struct ActionRecord {
     observation_revision: Revision,
     pending_observation: Option<BrokerJournalEntry>,
     pending_approval: Option<PendingApproval>,
+    revocation_epoch_at_eval: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1136,6 +1137,7 @@ impl ActionBroker {
                 observation_revision: Revision::INITIAL,
                 pending_observation: None,
                 pending_approval: None,
+                revocation_epoch_at_eval: None,
             },
         );
         Ok(decision)
@@ -1231,6 +1233,30 @@ impl ActionBroker {
         tokio::select! { result = future => result, () = timer => Err(GuardPortError::Timeout { timeout_ms }) }
     }
 
+    async fn sync_shared_subject_governance(
+        &self,
+        actor_id: &str,
+        key: &str,
+        project_id: Option<ProjectId>,
+        status: SharedSubjectGovernanceStatus,
+    ) {
+        if self
+            .journal
+            .record_subject_governance(actor_id, key, project_id, status)
+            .await
+            .is_err()
+        {
+            self.lock_state()
+                .events
+                .push(BrokerAuditEvent::IncidentOpened {
+                    category: String::from("shared_governance_sync_failed"),
+                    detail: self.sanitize(&format!(
+                        "Gouvernance locale appliquée pour '{key}', propagation au journal partagé échouée"
+                    )),
+                });
+        }
+    }
+
     /// Met à jour le fence courant (utile lors de réélection/epoch ou tests de fencing).
     pub fn set_current_fence(&self, fence: LineageFence) {
         let mut st = self.lock_state();
@@ -1240,10 +1266,13 @@ impl ActionBroker {
 
     /// Met à jour la révision de scope et invalide les décisions en cache concernées.
     pub fn bump_scope_revision(&self, project_id: Option<ProjectId>, new_revision: Revision) {
-        let mut st = self.lock_state();
-        st.scope_revisions.insert(project_id, new_revision);
-        st.cache.invalidate_project(project_id);
-        st.cache_generation = st.cache_generation.next();
+        {
+            let mut st = self.lock_state();
+            st.scope_revisions.insert(project_id, new_revision);
+            st.cache.invalidate_project(project_id);
+            st.cache_generation = st.cache_generation.next();
+        }
+        self.journal.bump_governance_epoch_sync();
     }
 
     /// Rejette toute tentative de mutation d'autorité provenant d'une source externe non fiable
@@ -1304,35 +1333,39 @@ impl ActionBroker {
         }
 
         let sanitized_reason = self.sanitize(&cmd.reason);
-        let mut st = self.lock_state();
-        let next_rev = {
-            let entry = match cmd.project_id {
-                Some(pid) => st.project_policies.entry(pid).or_default(),
-                None => &mut st.global_policy,
+        let summary = {
+            let mut st = self.lock_state();
+            let next_rev = {
+                let entry = match cmd.project_id {
+                    Some(pid) => st.project_policies.entry(pid).or_default(),
+                    None => &mut st.global_policy,
+                };
+                if entry.revision != cmd.expected_revision {
+                    return Err(ActionBrokerError::RevisionConflict {
+                        current_revision: entry.revision,
+                        expected_revision: cmd.expected_revision,
+                    });
+                }
+                entry.revision = entry.revision.next();
+                entry.isolation_mode = cmd.isolation_mode;
+                entry.updated_by = Some(caller.actor_id.to_string());
+                entry.last_reason = Some(sanitized_reason);
+                entry.revision
             };
-            if entry.revision != cmd.expected_revision {
-                return Err(ActionBrokerError::RevisionConflict {
-                    current_revision: entry.revision,
-                    expected_revision: cmd.expected_revision,
-                });
-            }
-            entry.revision = entry.revision.next();
-            entry.isolation_mode = cmd.isolation_mode;
-            entry.updated_by = Some(caller.actor_id.to_string());
-            entry.last_reason = Some(sanitized_reason);
-            entry.revision
+
+            st.cache.invalidate_project(cmd.project_id);
+            st.cache_generation = st.cache_generation.next();
+            st.events.push(BrokerAuditEvent::PolicyUpdated {
+                project_id: cmd.project_id,
+                policy_revision: next_rev,
+                isolation_mode: cmd.isolation_mode,
+                actor: caller.actor_id.to_string(),
+            });
+
+            build_policy_summary(&st, cmd.project_id)
         };
-
-        st.cache.invalidate_project(cmd.project_id);
-        st.cache_generation = st.cache_generation.next();
-        st.events.push(BrokerAuditEvent::PolicyUpdated {
-            project_id: cmd.project_id,
-            policy_revision: next_rev,
-            isolation_mode: cmd.isolation_mode,
-            actor: caller.actor_id.to_string(),
-        });
-
-        Ok(build_policy_summary(&st, cmd.project_id))
+        self.journal.bump_governance_epoch_sync();
+        Ok(summary)
     }
 
     /// Lit le résumé courant de politique sans effet de bord (`ReadPolicySummary`).
@@ -1596,6 +1629,16 @@ impl ActionBroker {
             (next_rev, in_flight, st.guard_port.clone(), supports_remote)
         };
 
+        self.sync_shared_subject_governance(
+            caller.actor_id.as_str(),
+            &key,
+            cmd.project_id,
+            SharedSubjectGovernanceStatus::Suspended {
+                reason: sanitized_reason.clone(),
+            },
+        )
+        .await;
+
         let remote_propagation = match guard_opt {
             None => RemotePropagationStatus::NoGuardConfigured,
             Some(_) if !supports_remote => RemotePropagationStatus::UnsupportedByGuard,
@@ -1689,6 +1732,14 @@ impl ActionBroker {
             (next_rev, st.guard_port.clone(), supports_remote)
         };
 
+        self.sync_shared_subject_governance(
+            caller.actor_id.as_str(),
+            &key,
+            cmd.project_id,
+            SharedSubjectGovernanceStatus::Active,
+        )
+        .await;
+
         let remote_propagation = match guard_opt {
             None => RemotePropagationStatus::NoGuardConfigured,
             Some(_) if !supports_remote => RemotePropagationStatus::UnsupportedByGuard,
@@ -1770,6 +1821,16 @@ impl ActionBroker {
             });
             (next_rev, st.guard_port.clone())
         };
+
+        self.sync_shared_subject_governance(
+            caller.actor_id.as_str(),
+            &key,
+            cmd.project_id,
+            SharedSubjectGovernanceStatus::Revoked {
+                reason: sanitized_reason.clone(),
+            },
+        )
+        .await;
 
         let mut remote_ref = None;
         let remote_propagation = match guard_opt {
@@ -2260,6 +2321,80 @@ impl ActionBroker {
             .get(&action_id)
             .is_some_and(|attempt| attempt.intent_committed);
         if !intent_committed {
+            let subject_keys = subject_keys_for_intent(&intent);
+            let pre_gov = self
+                .journal
+                .read_governance_state(&subject_keys, intent.project_id)
+                .await
+                .map_err(|_| ActionBrokerError::ContractViolation {
+                    reason: String::from("Shared governance journal read unavailable"),
+                    terminal_immutable: false,
+                })?;
+            let blocked = {
+                let mut st = self.lock_state();
+                st.cache.invalidate_stale_epochs(pre_gov.revocation_epoch);
+                let subject_refs = intent.subject.matching_subject_refs();
+                match check_subject_governance_locked(&st.subjects, &subject_refs)
+                    .and_then(|()| check_shared_governance(&pre_gov))
+                {
+                    Ok(()) => None,
+                    Err(err) => {
+                        let initial_state =
+                            transition_action(ActionState::Prepared, ActionEvent::SubmitToBroker)?;
+                        let profile_id = st.mapping_profile.profile_id().to_owned();
+                        let guard_revision = st.guard_revision;
+                        let cache_generation = st.cache_generation;
+                        let revision = st
+                            .actions
+                            .get(&action_id)
+                            .map_or(Revision::INITIAL.next(), |record| record.revision.next());
+                        st.actions.insert(
+                            action_id,
+                            ActionRecord {
+                                evaluation: evaluation.clone(),
+                                intent: intent.clone(),
+                                state: initial_state,
+                                revision,
+                                decision: None,
+                                pending_approval_scope: None,
+                                verified_paths: Vec::new(),
+                                dispatches: Vec::new(),
+                                enforcement_refs: Vec::new(),
+                                committed_at_ms: None,
+                                denial_or_unknown_reason: None,
+                                mapping_profile_id: profile_id,
+                                guard_revision,
+                                cache_generation,
+                                journal_authorization_pending: false,
+                                observation_in_progress: false,
+                                observation_revision: Revision::INITIAL,
+                                pending_observation: None,
+                                pending_approval: None,
+                                revocation_epoch_at_eval: Some(pre_gov.revocation_epoch),
+                            },
+                        );
+                        st.events
+                            .push(BrokerAuditEvent::ActionAuthorizationRequested {
+                                action_id,
+                                effects_class: intent.effects_class,
+                                subject: intent.subject.primary_identity_key(),
+                            });
+                        mark_action_denied_locked(
+                            &mut st,
+                            action_id,
+                            &self.sanitize(&err.to_string()),
+                        );
+                        if let Some(attempt) = st.evaluations.get_mut(&action_id) {
+                            attempt.result = Some(Err(err.clone()));
+                            attempt.result_committed = true;
+                        }
+                        Some(err)
+                    }
+                }
+            };
+            if let Some(err) = blocked {
+                return Err(err);
+            }
             let entry = BrokerJournalEntry::Authorizing {
                 evaluation: evaluation.clone(),
                 intent: intent.clone(),
@@ -2319,34 +2454,39 @@ impl ActionBroker {
                 terminal_immutable: false,
             });
         };
-        let mut st = self.lock_state();
-        if let Some(attempt) = st.evaluations.get_mut(&action_id) {
-            attempt.result_committed = true;
-            if matches!(outcome, Err(ActionBrokerError::GuardUnavailable { .. })) {
-                attempt.retry_after = Some(
-                    self.monotonic_clock
-                        .monotonic_now()
-                        .saturating_add(AUTHORIZATION_RETRY_BACKOFF),
-                );
+        let pending_cache_insert = {
+            let mut st = self.lock_state();
+            if let Some(attempt) = st.evaluations.get_mut(&action_id) {
+                attempt.result_committed = true;
+                if matches!(outcome, Err(ActionBrokerError::GuardUnavailable { .. })) {
+                    attempt.retry_after = Some(
+                        self.monotonic_clock
+                            .monotonic_now()
+                            .saturating_add(AUTHORIZATION_RETRY_BACKOFF),
+                    );
+                }
             }
-        }
-        if let Some(rec) = st.actions.get_mut(&action_id) {
-            rec.journal_authorization_pending = false;
-        }
-        let cache_current = st
-            .actions
-            .get(&action_id)
-            .is_some_and(|rec| rec.cache_generation == st.cache_generation);
-        if let Ok(AuthorizationOutcome::Authorized(decision)) = &outcome
-            && !decision.from_cache
-            && decision.expiry.is_some()
-            && cache_current
-        {
-            let observed = st
-                .evaluations
+            if let Some(rec) = st.actions.get_mut(&action_id) {
+                rec.journal_authorization_pending = false;
+            }
+            let rec_epoch = st
+                .actions
                 .get(&action_id)
-                .and_then(|attempt| attempt.result_observed_at);
-            if let Some((observed_utc, observed_mono)) = observed {
+                .and_then(|rec| rec.revocation_epoch_at_eval);
+            let cache_current = st
+                .actions
+                .get(&action_id)
+                .is_some_and(|rec| rec.cache_generation == st.cache_generation);
+            if let Ok(AuthorizationOutcome::Authorized(decision)) = &outcome
+                && !decision.from_cache
+                && decision.expiry.is_some()
+                && cache_current
+                && let Some(eval_epoch) = rec_epoch
+                && let Some((observed_utc, observed_mono)) = st
+                    .evaluations
+                    .get(&action_id)
+                    .and_then(|attempt| attempt.result_observed_at)
+            {
                 let mapping_profile_id = st
                     .actions
                     .get(&action_id)
@@ -2362,13 +2502,8 @@ impl ActionBroker {
                     scope_revision: intent.scope_revision,
                     mapping_profile_id,
                 };
-                let subjects = intent
-                    .subject
-                    .matching_subject_refs()
-                    .into_iter()
-                    .map(|subject| subject.canonical_key())
-                    .collect();
-                st.cache.insert(
+                let subjects = subject_keys_for_intent(&intent);
+                Some((
                     key,
                     decision.evaluation_id,
                     decision.decision_ref.clone(),
@@ -2377,15 +2512,62 @@ impl ActionBroker {
                     observed_utc,
                     observed_mono,
                     subjects,
+                    eval_epoch,
+                    st.cache_generation,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((
+            key,
+            eval_id,
+            decision_ref,
+            obligations,
+            expiry,
+            observed_utc,
+            observed_mono,
+            subjects,
+            eval_epoch,
+            expected_gen,
+        )) = pending_cache_insert
+            && let Ok(post_gov) = self
+                .journal
+                .read_governance_state(&subjects, intent.project_id)
+                .await
+        {
+            let mut st = self.lock_state();
+            st.cache.invalidate_stale_epochs(post_gov.revocation_epoch);
+            let still_current = st
+                .actions
+                .get(&action_id)
+                .is_some_and(|rec| rec.cache_generation == st.cache_generation)
+                && st.cache_generation == expected_gen;
+            if still_current
+                && post_gov.blocked_subject.is_none()
+                && post_gov.revocation_epoch == eval_epoch
+            {
+                st.cache.insert_with_epoch(
+                    key,
+                    eval_id,
+                    decision_ref,
+                    obligations,
+                    expiry,
+                    observed_utc,
+                    observed_mono,
+                    subjects,
+                    post_gov.revocation_epoch,
                 );
             }
         }
         if let Ok(AuthorizationOutcome::Authorized(decision)) = &outcome {
-            st.events.push(BrokerAuditEvent::ActionAuthorized {
-                action_id,
-                decision_ref: decision.decision_ref.clone(),
-                fallback_policy_ref: decision.fallback_policy_ref.clone(),
-            });
+            self.lock_state()
+                .events
+                .push(BrokerAuditEvent::ActionAuthorized {
+                    action_id,
+                    decision_ref: decision.decision_ref.clone(),
+                    fallback_policy_ref: decision.fallback_policy_ref.clone(),
+                });
         }
         outcome
     }
@@ -2404,6 +2586,17 @@ impl ActionBroker {
         let now_mono = self.monotonic_clock.monotonic_now();
         let action_id = intent.action_id;
         let evaluation_id = evaluation.evaluation_id;
+
+        // 0. Contrôle partagé de gouvernance et d'epoch de révocation avant toute lecture du cache.
+        let subject_keys = subject_keys_for_intent(&intent);
+        let pre_gov = self
+            .journal
+            .read_governance_state(&subject_keys, intent.project_id)
+            .await
+            .map_err(|_| ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal read unavailable"),
+                terminal_immutable: false,
+            })?;
 
         // 1. Transition Prepared -> Authorizing et contrôles locaux déterministes.
         let initial_state = transition_action(ActionState::Prepared, ActionEvent::SubmitToBroker)?;
@@ -2450,6 +2643,7 @@ impl ActionBroker {
                     observation_revision: Revision::INITIAL,
                     pending_observation: None,
                     pending_approval: None,
+                    revocation_epoch_at_eval: Some(pre_gov.revocation_epoch),
                 },
             );
             st.events
@@ -2477,7 +2671,11 @@ impl ActionBroker {
                 return Err(err);
             }
 
-            if let Err(err) = check_subject_governance_locked(&st.subjects, &subject_refs) {
+            st.cache.invalidate_stale_epochs(pre_gov.revocation_epoch);
+
+            if let Err(err) = check_subject_governance_locked(&st.subjects, &subject_refs)
+                .and_then(|()| check_shared_governance(&pre_gov))
+            {
                 mark_action_denied_locked(&mut st, action_id, &self.sanitize(&err.to_string()));
                 return Err(err);
             }
@@ -2534,7 +2732,9 @@ impl ActionBroker {
                 scope_revision: intent.scope_revision,
                 mapping_profile_id: profile_id,
             };
-            let cached_hit = st.cache.get(&cache_key, now_utc, now_mono);
+            let cached_hit =
+                st.cache
+                    .get_for_epoch(&cache_key, now_utc, now_mono, pre_gov.revocation_epoch);
             let eval_req = GuardEvaluateRequest::from_intent(&intent, evaluation_id);
             (
                 st.guard_mode.clone(),
@@ -2609,8 +2809,17 @@ impl ActionBroker {
         };
 
         // 4. Interprétation stricte et atomique de la réponse du garde.
+        let post_gov = self
+            .journal
+            .read_governance_state(&subject_keys, intent.project_id)
+            .await
+            .map_err(|_| ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal read unavailable"),
+                terminal_immutable: false,
+            })?;
         let post_now_utc = self.clock.now_ms();
         let mut st = self.lock_state();
+        st.cache.invalidate_stale_epochs(post_gov.revocation_epoch);
 
         if st
             .actions
@@ -2625,9 +2834,15 @@ impl ActionBroker {
         // Revalider qu'aucune révocation/suspension n'est survenue pendant l'appel réseau.
         if let Err(err) =
             check_subject_governance_locked(&st.subjects, &intent.subject.matching_subject_refs())
+                .and_then(|()| check_shared_governance(&post_gov))
         {
             mark_action_denied_locked(&mut st, action_id, &self.sanitize(&err.to_string()));
             return Err(err);
+        }
+        if post_gov.revocation_epoch != pre_gov.revocation_epoch
+            && let Some(rec) = st.actions.get_mut(&action_id)
+        {
+            rec.revocation_epoch_at_eval = None;
         }
 
         match guard_result {
@@ -2869,9 +3084,32 @@ impl ActionBroker {
     ) -> Result<ActionReceipt, ActionBrokerError> {
         let now_utc = self.clock.now_ms();
 
+        let shared_lookup = {
+            let st = self.lock_state();
+            st.actions
+                .get(&action_id)
+                .map(|rec| (subject_keys_for_intent(&rec.intent), rec.intent.project_id))
+        };
+        let shared_gov = if let Some((keys, pid)) = shared_lookup {
+            Some(
+                self.journal
+                    .read_governance_state(&keys, pid)
+                    .await
+                    .map_err(|_| ActionBrokerError::ContractViolation {
+                        reason: String::from("Shared governance journal read unavailable"),
+                        terminal_immutable: false,
+                    })?,
+            )
+        } else {
+            None
+        };
+
         // Phase 1 : Revalidation atomique stricte sous verrou avant tout marqueur ou secret.
         let (intent, decision, dispatch_id, guard_port_opt) = {
             let mut st = self.lock_state();
+            if let Some(ref gov) = shared_gov {
+                st.cache.invalidate_stale_epochs(gov.revocation_epoch);
+            }
             let current_fence = st.current_fence;
             let project_policy_rev = {
                 let rec =
@@ -2946,11 +3184,18 @@ impl ActionBroker {
 
             let (intent, decision, verified_paths) = rec_snapshot;
 
-            // Vérifier révocation / suspension survenue après Allow.
+            // Vérifier révocation / suspension survenue après Allow (locale ou inter-brokers).
             if let Err(err) = check_subject_governance_locked(
                 &st.subjects,
                 &intent.subject.matching_subject_refs(),
-            ) {
+            )
+            .and_then(|()| {
+                if let Some(ref gov) = shared_gov {
+                    check_shared_governance(gov)
+                } else {
+                    Ok(())
+                }
+            }) {
                 let revoked = matches!(err, ActionBrokerError::SubjectRevoked { .. });
                 if let Some(rec) = st.actions.get_mut(&action_id) {
                     if let Ok(next) =
@@ -3716,6 +3961,44 @@ fn handle_guard_unusable_decision(
             }
         }
     }
+}
+
+fn subject_keys_for_intent(intent: &ActionIntent) -> Vec<String> {
+    intent
+        .subject
+        .matching_subject_refs()
+        .into_iter()
+        .map(|subject| subject.canonical_key())
+        .collect()
+}
+
+fn check_shared_governance(snapshot: &SharedGovernanceSnapshot) -> Result<(), ActionBrokerError> {
+    if let Some((subject, status)) = &snapshot.blocked_subject {
+        match status {
+            SharedSubjectGovernanceStatus::Revoked { reason } => {
+                return Err(ActionBrokerError::SubjectRevoked {
+                    subject: subject.clone(),
+                    reason: if reason.trim().is_empty() {
+                        String::from("Sujet définitivement révoqué")
+                    } else {
+                        reason.clone()
+                    },
+                });
+            }
+            SharedSubjectGovernanceStatus::Suspended { reason } => {
+                return Err(ActionBrokerError::SubjectSuspended {
+                    subject: subject.clone(),
+                    reason: if reason.trim().is_empty() {
+                        String::from("Sujet temporairement suspendu")
+                    } else {
+                        reason.clone()
+                    },
+                });
+            }
+            SharedSubjectGovernanceStatus::Active => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_subject_governance_locked(

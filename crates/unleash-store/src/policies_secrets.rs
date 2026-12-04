@@ -1520,6 +1520,221 @@ pub(crate) fn read_subject_suspension_conn(
     }))
 }
 
+/// État partagé de gouvernance et d'époque de révocation lu dans `SQLite` pour invalider
+/// immédiatement le cache des courtiers d'actions (`REQ-SEC-007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerGovernanceState {
+    /// Compteur monotone dérivé des révisions durables (`subject_suspensions`, `security_policies`, `guard_configs`).
+    pub revocation_epoch: u64,
+    /// Premier sujet actif bloqué (révoqué prioritairement sur suspendu), sous forme `(canonical_key, status, reason)`.
+    pub blocked_subject: Option<(String, SubjectStatus, String)>,
+}
+
+fn broker_subject_sql_candidates(canonical_key: &str) -> Vec<(&str, &str)> {
+    if let Some(id) = canonical_key.strip_prefix("principal:") {
+        vec![("actor", id), ("principal", id)]
+    } else if let Some(rest) = canonical_key.strip_prefix("role:") {
+        vec![("role", rest), ("role_version", rest)]
+    } else if let Some(rest) = canonical_key.strip_prefix("skill:") {
+        vec![("skill", rest), ("skill_version", rest)]
+    } else if let Some(id) = canonical_key.strip_prefix("agent:") {
+        vec![("agent", id)]
+    } else if let Some(id) = canonical_key.strip_prefix("invocation:") {
+        vec![("invocation", id)]
+    } else if let Some(id) = canonical_key.strip_prefix("replay_worker:") {
+        vec![("replay_worker", id)]
+    } else if let Some(id) = canonical_key.strip_prefix("control_plane:") {
+        vec![("control_plane", id)]
+    } else if let Some((kind, id)) = canonical_key.split_once(':')
+        && !kind.trim().is_empty()
+        && !id.trim().is_empty()
+    {
+        vec![(kind, id)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn broker_subject_sql_write_target(canonical_key: &str) -> Result<(&str, &str), StoreError> {
+    let Some((raw_kind, raw_id)) = canonical_key.split_once(':') else {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: String::from("clé canonique de sujet sans préfixe '<kind>:<id>'"),
+        });
+    };
+    let kind = raw_kind.trim();
+    let id = raw_id.trim();
+    if kind.is_empty() || id.is_empty() {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: String::from("clé canonique de sujet vide"),
+        });
+    }
+    let sql_kind = match kind {
+        "principal" => "actor",
+        "role" => "role_version",
+        "skill" => "skill_version",
+        other => other,
+    };
+    Ok((sql_kind, id))
+}
+
+fn read_broker_governance_epoch_conn(conn: &Connection) -> Result<u64, StoreError> {
+    let raw: i64 = conn
+        .query_row(
+            "SELECT
+                COALESCE((SELECT SUM(revision + 1) FROM subject_suspensions), 0)
+              + COALESCE((SELECT SUM(revision + 1) FROM security_policies), 0)
+              + COALESCE((SELECT SUM(revision + 1) FROM guard_configs), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    Ok(u64::try_from(raw.max(0)).unwrap_or(0))
+}
+
+pub(crate) fn read_broker_governance_state_conn(
+    conn: &Connection,
+    subject_keys: &[String],
+    project_id: Option<ProjectId>,
+) -> Result<BrokerGovernanceState, StoreError> {
+    let revocation_epoch = read_broker_governance_epoch_conn(conn)?;
+    let proj_str = project_id.map_or_else(String::new, |p| p.to_string());
+    let mut suspended_match: Option<(String, SubjectStatus, String)> = None;
+
+    for key in subject_keys {
+        for (sql_kind, sql_id) in broker_subject_sql_candidates(key) {
+            let blocked: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT status, reason FROM subject_suspensions
+                     WHERE subject_kind = ?1 AND subject_id = ?2
+                       AND status IN ('suspended', 'revoked')
+                       AND (scope_kind = 'global' OR (scope_kind = 'project' AND scope_id = ?3))
+                     ORDER BY CASE status WHEN 'revoked' THEN 0 ELSE 1 END
+                     LIMIT 1",
+                    rusqlite::params![sql_kind, sql_id, proj_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(StoreError::from_rusqlite)?;
+            if let Some((status_s, reason)) = blocked {
+                let status = SubjectStatus::parse(&status_s)?;
+                match status {
+                    SubjectStatus::Revoked => {
+                        return Ok(BrokerGovernanceState {
+                            revocation_epoch,
+                            blocked_subject: Some((key.clone(), status, reason)),
+                        });
+                    }
+                    SubjectStatus::Suspended => {
+                        if suspended_match.is_none() {
+                            suspended_match = Some((key.clone(), status, reason));
+                        }
+                    }
+                    SubjectStatus::Active => {}
+                }
+            }
+        }
+    }
+
+    Ok(BrokerGovernanceState {
+        revocation_epoch,
+        blocked_subject: suspended_match,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Synchronisation durable d'état de gouvernance courtier vers subject_suspensions"
+)]
+pub(crate) fn record_broker_subject_governance_tx(
+    tx: &Transaction<'_>,
+    id_gen: &dyn IdGeneratorPort,
+    now_ms: TimestampMs,
+    actor_id: &str,
+    canonical_key: &str,
+    project_id: Option<ProjectId>,
+    target_status: SubjectStatus,
+    reason: &str,
+) -> Result<Revision, StoreError> {
+    let actor = require_non_empty(actor_id, "actor_id")?;
+    let (sql_kind, sql_id) = broker_subject_sql_write_target(canonical_key)?;
+    let (scope_kind, scope_id) = project_id.map_or_else(
+        || ("global", String::from("global")),
+        |pid| ("project", pid.to_string()),
+    );
+    let stored_reason = if reason.trim().is_empty() {
+        match target_status {
+            SubjectStatus::Active => String::from("resumed by broker"),
+            SubjectStatus::Suspended => String::from("suspended by broker"),
+            SubjectStatus::Revoked => String::from("revoked by broker"),
+        }
+    } else {
+        reason.trim().to_owned()
+    };
+
+    let existing: Option<(String, String, i64, i64)> = tx
+        .query_row(
+            "SELECT suspension_id, status, revision, created_at_ms
+             FROM subject_suspensions
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND scope_kind = ?3 AND scope_id = ?4",
+            rusqlite::params![sql_kind, sql_id, scope_kind, scope_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+
+    let (suspension_id, cur_status, cur_rev, created_at) = match existing {
+        Some((sid, st_s, rev, cr)) => (sid, SubjectStatus::parse(&st_s)?, rev, cr),
+        None => (
+            id_gen.new_uuid().to_string(),
+            SubjectStatus::Active,
+            0_i64,
+            now_ms.as_i64(),
+        ),
+    };
+
+    if cur_status == SubjectStatus::Revoked && target_status != SubjectStatus::Revoked {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::SubjectRevoked),
+            message: format!(
+                "le sujet '{canonical_key}' est définitivement révoqué et ne peut pas redevenir '{}'",
+                target_status.as_str()
+            ),
+        });
+    }
+
+    let next_rev = cur_rev.saturating_add(1);
+    tx.execute(
+        "INSERT INTO subject_suspensions
+         (suspension_id, subject_kind, subject_id, scope_kind, scope_id, status, reason,
+          guard_propagation_state, acted_by_actor, revision, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'local_only', ?8, ?9, ?10, ?11)
+         ON CONFLICT(subject_kind, subject_id, scope_kind, scope_id) DO UPDATE SET
+           status = excluded.status,
+           reason = excluded.reason,
+           acted_by_actor = excluded.acted_by_actor,
+           revision = excluded.revision,
+           updated_at_ms = excluded.updated_at_ms",
+        rusqlite::params![
+            suspension_id,
+            sql_kind,
+            sql_id,
+            scope_kind,
+            scope_id,
+            target_status.as_str(),
+            stored_reason,
+            actor,
+            next_rev,
+            created_at,
+            now_ms.as_i64(),
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+
+    Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
+}
+
 pub(crate) fn ensure_subject_not_blocked_tx(
     tx: &Connection,
     kind: SubjectKind,

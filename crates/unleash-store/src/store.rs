@@ -60,10 +60,12 @@ use crate::objects::{
     verify_object_file_before_publish, write_prepared_object_bytes_to_disk,
 };
 use crate::policies_secrets::{
-    AlertRecord, AlertSeverity, GuardConfigRecord, ListAlertsFilter, NewAlertSpec, PolicySummary,
-    SecretReferenceStatus, SubjectKind, SubjectSuspensionRecord, get_secret_reference_status_conn,
-    list_alerts_conn, list_secret_references_conn, read_guard_config_conn,
+    AlertRecord, AlertSeverity, BrokerGovernanceState, GuardConfigRecord, ListAlertsFilter,
+    NewAlertSpec, PolicySummary, SecretReferenceStatus, SubjectKind, SubjectStatus,
+    SubjectSuspensionRecord, get_secret_reference_status_conn, list_alerts_conn,
+    list_secret_references_conn, read_broker_governance_state_conn, read_guard_config_conn,
     read_policy_summary_conn, read_subject_suspension_conn, record_alert_tx,
+    record_broker_subject_governance_tx,
 };
 use crate::projects_settings::{
     ProjectRecord, RetentionClass, SettingsRecord, SettingsScopeKind, get_project_conn,
@@ -3604,6 +3606,52 @@ impl UnleashStore {
         self.read_snapshot(|conn, _ctx| {
             read_subject_suspension_conn(conn, kind, subject_id, scope_kind, scope_id)
         })
+    }
+
+    /// Lit l'époque partagée de gouvernance/révocation et tout blocage actif pour `subject_keys`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur de lecture `SQLite`.
+    pub fn read_broker_governance_state(
+        &self,
+        subject_keys: &[String],
+        project_id: Option<ProjectId>,
+    ) -> Result<BrokerGovernanceState, StoreError> {
+        self.read_snapshot(|conn, _ctx| {
+            read_broker_governance_state_conn(conn, subject_keys, project_id)
+        })
+    }
+
+    /// Enregistre atomiquement une suspension, reprise ou révocation initiée par un courtier.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la clé sujet est invalide, si une révocation tente d'être levée
+    /// ou si l'écriture `SQLite` échoue.
+    pub fn record_broker_subject_governance(
+        &self,
+        actor_id: &str,
+        canonical_key: &str,
+        project_id: Option<ProjectId>,
+        status: SubjectStatus,
+        reason: &str,
+    ) -> Result<Revision, StoreError> {
+        let id_gen = Arc::clone(&self.config.id_generator);
+        let actor_owned = actor_id.to_owned();
+        let key_owned = canonical_key.to_owned();
+        let reason_owned = reason.to_owned();
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
+                record_broker_subject_governance_tx(
+                    tx,
+                    id_gen.as_ref(),
+                    now_ms,
+                    &actor_owned,
+                    &key_owned,
+                    project_id,
+                    status,
+                    &reason_owned,
+                )
+            })
     }
 
     /// Retourne les métadonnées d'une référence secrète opaque (`GetSecretReferenceStatus`, zéro octet secret).

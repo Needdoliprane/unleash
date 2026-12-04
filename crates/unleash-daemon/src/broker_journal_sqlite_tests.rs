@@ -24,9 +24,10 @@ use unleash_action_broker::{
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
     AuthorityLayer, AuthorizationCause, AuthorizationDecision, AuthorizationEvaluation,
     AuthorizationOutcome, BoxFuture, BrokerAuditEvent, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret,
-    ScopeKind, compute_effective_authority,
+    BrokerJournalError, BrokerJournalPort, CallerIdentity, ConfigureGuardCommand,
+    EffectiveAuthority, EffectsClass, GuardMode, IsolationMode, IsolationRequirements,
+    LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret, RevokeSubjectCommand,
+    ScopeKind, TypedSubjectRef, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, AuthorityGeneration, AuthorizationEvaluationId, CommandId,
@@ -45,8 +46,9 @@ use unleash_store::{
     SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::{
-    BrokerExecutionSpy, DeterministicIdGenerator, ManualClock, ManualClockTimer,
-    SecretResolutionSpy, SimulatedExecutionFailure, TestIsolationProbe, local_test_dir,
+    BrokerExecutionSpy, DeterministicGuardDouble, DeterministicIdGenerator, ManualClock,
+    ManualClockTimer, SecretResolutionSpy, SimulatedExecutionFailure, TestIsolationProbe,
+    local_test_dir,
 };
 use uuid::Uuid;
 
@@ -2004,4 +2006,497 @@ async fn run_case(loss: Loss) {
     tokio::task::spawn_blocking(move || drop(reopened))
         .await
         .unwrap();
+}
+
+struct SqliteGovernanceCacheJournal {
+    sqlite: Arc<SqliteBrokerJournal>,
+    mem: unleash_action_broker::InMemoryBrokerJournal,
+}
+
+impl SqliteGovernanceCacheJournal {
+    fn new(sqlite: Arc<SqliteBrokerJournal>) -> Self {
+        Self {
+            sqlite,
+            mem: unleash_action_broker::InMemoryBrokerJournal::new(),
+        }
+    }
+}
+
+impl BrokerJournalPort for SqliteGovernanceCacheJournal {
+    fn revocation_epoch(&self) -> BoxFuture<'_, Result<u64, BrokerJournalError>> {
+        self.sqlite.revocation_epoch()
+    }
+
+    fn read_governance_state<'a>(
+        &'a self,
+        subject_keys: &'a [String],
+        project_id: Option<unleash_domain::ProjectId>,
+    ) -> BoxFuture<'a, Result<unleash_action_broker::SharedGovernanceSnapshot, BrokerJournalError>>
+    {
+        self.sqlite.read_governance_state(subject_keys, project_id)
+    }
+
+    fn record_subject_governance<'a>(
+        &'a self,
+        actor_id: &'a str,
+        subject_key: &'a str,
+        project_id: Option<unleash_domain::ProjectId>,
+        status: unleash_action_broker::SharedSubjectGovernanceStatus,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        self.sqlite
+            .record_subject_governance(actor_id, subject_key, project_id, status)
+    }
+
+    fn bump_governance_epoch_sync(&self) {
+        self.sqlite.bump_governance_epoch_sync();
+    }
+
+    fn append<'a>(
+        &'a self,
+        entry: &'a BrokerJournalEntry,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        self.mem.append(entry)
+    }
+}
+
+#[test]
+fn t_lot2_sqlite_multi_broker_cache_invalidates_across_store_and_revocation() {
+    let dir = local_test_dir("lot2-sqlite-inter-broker").unwrap();
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(0xfeed_0022));
+    let mut config = StoreConfig::new(dir.path());
+    config.clock = clock.clone();
+    config.id_generator = ids.clone();
+    let store = Arc::new(UnleashStore::open(config).unwrap());
+    store
+        .register_principal("p-sys", "system", "p-sys")
+        .unwrap();
+    store
+        .register_principal("p-other", "system", "p-other")
+        .unwrap();
+    store
+        .register_principal("p-third", "system", "p-third")
+        .unwrap();
+    store
+        .register_principal("p-clean", "system", "p-clean")
+        .unwrap();
+    store
+        .register_principal("p-admin", "system", "p-admin")
+        .unwrap();
+    let row = store.daemon_state().unwrap();
+    let fence = LineageFence::new(row.authority_generation, row.daemon_epoch, Fence::new(0));
+    let commit_cause_for = |actor_name: &str, expected_rev: Revision| -> ReceiptId {
+        let actor = ActorId::new(actor_name).unwrap();
+        let payload = json!({
+            "scope_kind": "user",
+            "scope_id": "default",
+            "patch": {"confirm_retention_shortening": false}
+        });
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_uuid(ids.new_uuid()),
+                    command_id: ids.new_command_id(),
+                    authority_generation: row.authority_generation,
+                    actor_ref: None,
+                    project_id: None,
+                    aggregate_id: row.authority_generation.as_uuid(),
+                    expected_revision: expected_rev,
+                    command_type: "SetSettings".into(),
+                    payload: payload.as_object().unwrap().clone(),
+                },
+                target_aggregate: AggregateKind::Settings,
+                operation_id: None,
+                receipt_state: ReceiptState::Accepted,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::SetSettings {
+                    scope_kind: SettingsScopeKind::User,
+                    scope_id: "default".into(),
+                    caller: CallerAuthority {
+                        actor_id: actor,
+                        role: CallerRole::PolicyAdmin,
+                    },
+                    patch: SettingsPatch::default(),
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap()
+            .receipt()
+            .receipt_id
+    };
+    let cause_sys = commit_cause_for("p-sys", Revision::INITIAL);
+    let cause_other = commit_cause_for("p-other", Revision::new(1));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let authority = compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        Revision::new(2),
+        &[AuthorityLayer {
+            layer_name: "test-mandate".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::NetworkEgress])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from(["http.post".into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: None,
+            allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let sqlite_a = Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store)));
+    let sqlite_b = Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store)));
+    let cached_journal_b = Arc::new(SqliteGovernanceCacheJournal::new(Arc::clone(&sqlite_b)));
+
+    let mut cfg_zero = BrokerConfig::for_test(fence);
+    cfg_zero.cache_ttl = Duration::ZERO;
+    let mut cfg_cached = BrokerConfig::for_test(fence);
+    cfg_cached.cache_ttl = Duration::from_secs(60);
+
+    let broker_a = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        cfg_zero.clone(),
+        sqlite_a.clone(),
+    );
+    let broker_b_direct = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        cfg_zero,
+        sqlite_b.clone(),
+    );
+    let broker_b_cached = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        cfg_cached,
+        cached_journal_b,
+    );
+
+    let admin = CallerIdentity::admin(ActorId::new("p-admin").unwrap());
+    let guard_a = Arc::new(DeterministicGuardDouble::allowing_unconditional(
+        clock.clone(),
+    ));
+    let guard_b_direct = Arc::new(DeterministicGuardDouble::allowing_unconditional(
+        clock.clone(),
+    ));
+    let guard_b_cached = Arc::new(DeterministicGuardDouble::allowing_unconditional(
+        clock.clone(),
+    ));
+
+    runtime.block_on(async {
+        for (broker, guard) in [
+            (&broker_a, &guard_a),
+            (&broker_b_direct, &guard_b_direct),
+            (&broker_b_cached, &guard_b_cached),
+        ] {
+            broker
+                .configure_guard(
+                    &admin,
+                    ConfigureGuardCommand {
+                        endpoint: Some(String::from("https://guard.internal:8443")),
+                        guard_mode: Some(GuardMode::GuardRequired),
+                        cache_ttl_secs: Some(60),
+                        ..ConfigureGuardCommand::default()
+                    },
+                    Some(guard.clone()),
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let make_cp_intent =
+        |actor: &str, receipt: ReceiptId, tag: &str, policy_rev: Revision| ActionIntent {
+            action_id: ids.new_action_id(),
+            subject: ActionSubject::new_control_plane(
+                ActorId::new(actor).unwrap(),
+                format!("receipt:{receipt}"),
+            )
+            .unwrap(),
+            project_id: None,
+            verb: "http.post".into(),
+            resource_refs: vec![NormalizedResourceRef::NetworkEndpoint {
+                host: "localhost".into(),
+                port: Some(8000),
+                is_private_or_loopback: true,
+            }],
+            payload_digest: ActionIntent::compute_payload_digest(&json!({"tag": tag})).unwrap(),
+            reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+            effects_class: EffectsClass::NetworkEgress,
+            scope_revision: Revision::new(2),
+            policy_revision: policy_rev,
+            lineage_fence: fence,
+            action_deadline: TimestampMs::new(clock.utc_ms() + 60_000),
+            isolation_requirements: IsolationRequirements::from_authority(&authority),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        };
+
+    // 1. Broker B (cache 60 s adossé au port SQLite) met `Allow` en cache pour `p-sys`, `p-third` et `p-clean`.
+    //    Broker B direct (purement `SqliteBrokerJournal`) autorise `p-other` avant révocation.
+    runtime.block_on(async {
+        let sys_1 = make_cp_intent("p-sys", cause_sys, "cache-sys", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_cached.authorize_action(sys_1, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if !d.from_cache
+        ));
+        let sys_2 = make_cp_intent("p-sys", cause_sys, "cache-sys", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_cached.authorize_action(sys_2, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if d.from_cache
+        ));
+        assert_eq!(guard_b_cached.evaluate_call_count(), 1);
+
+        let third_1 = make_cp_intent("p-third", cause_sys, "cache-third", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_cached.authorize_action(third_1, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if !d.from_cache
+        ));
+        let clean_1 = make_cp_intent("p-clean", cause_sys, "cache-clean", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_cached.authorize_action(clean_1, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if !d.from_cache
+        ));
+        assert_eq!(guard_b_cached.evaluate_call_count(), 3);
+
+        let other_1 = make_cp_intent("p-other", cause_other, "direct-other-1", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_direct.authorize_action(other_1, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if !d.from_cache
+        ));
+        assert_eq!(guard_b_direct.evaluate_call_count(), 1);
+    });
+
+    // 2. Révocation via UnleashStore (`CommandMutation::RevokeSubject` pour Actor `p-sys`) :
+    //    Broker B invalide immédiatement son cache `Allow` sans attendre expiration -> `SUBJECT_REVOKED`.
+    let epoch_before_store_revoke = runtime.block_on(sqlite_b.revocation_epoch()).unwrap();
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: ActorId::new("p-admin").unwrap(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_uuid(ids.new_uuid()),
+                command_id: ids.new_command_id(),
+                authority_generation: row.authority_generation,
+                actor_ref: None,
+                project_id: None,
+                aggregate_id: ids.new_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: "RevokeSubject".into(),
+                payload: json!({
+                    "subject_kind": "actor",
+                    "subject_id": "p-sys",
+                    "scope_kind": "global",
+                    "reason": "store revocation invalidates broker B"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            target_aggregate: AggregateKind::SubjectSuspension,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::RevokeSubject {
+                subject_kind: unleash_store::SubjectKind::Actor,
+                subject_id: String::from("p-sys"),
+                scope_kind: String::from("global"),
+                scope_id: String::from("global"),
+                reason: String::from("store revocation invalidates broker B"),
+                caller: CallerAuthority {
+                    actor_id: ActorId::new("p-admin").unwrap(),
+                    role: CallerRole::PolicyAdmin,
+                },
+                guard_propagated: false,
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap();
+
+    runtime.block_on(async {
+        let epoch_after_store_revoke = sqlite_b.revocation_epoch().await.unwrap();
+        assert!(
+            epoch_after_store_revoke > epoch_before_store_revoke,
+            "SQLite revocation_epoch doit progresser immédiatement après RevokeSubject"
+        );
+
+        let sys_3 = make_cp_intent("p-sys", cause_sys, "cache-sys", Revision::INITIAL);
+        let sys_err = broker_b_cached
+            .authorize_action(sys_3, &authority)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sys_err.to_ipc_error(None).reason_code,
+            Some(ReasonCode::SubjectRevoked)
+        );
+        assert_eq!(guard_b_cached.evaluate_call_count(), 3);
+
+        // L'epoch SQLite ayant changé, l'entrée de `p-third` est aussi évincée -> réévaluation forcée!
+        let third_2 = make_cp_intent("p-third", cause_sys, "cache-third", Revision::INITIAL);
+        assert!(matches!(
+            broker_b_cached.authorize_action(third_2, &authority).await.unwrap(),
+            AuthorizationOutcome::Authorized(ref d) if !d.from_cache
+        ));
+        assert_eq!(guard_b_cached.evaluate_call_count(), 4);
+    });
+
+    // 3. Révocation sur Broker A (purement `SqliteBrokerJournal`) propagée via SQLite :
+    //    - `broker_b_cached` avait `p-clean` en cache -> immédiatement rejeté en `SUBJECT_REVOKED` sans appel garde!
+    //    - `broker_b_direct` (purement `SqliteBrokerJournal`) rejette `p-other` en `SUBJECT_REVOKED` sans nouvel appel garde!
+    runtime.block_on(async {
+        let epoch_before_broker_a = sqlite_b.revocation_epoch().await.unwrap();
+        broker_a
+            .revoke_subject(
+                &admin,
+                RevokeSubjectCommand {
+                    subject: TypedSubjectRef::Principal(ActorId::new("p-clean").unwrap()),
+                    project_id: None,
+                    expected_revision: Revision::INITIAL,
+                    reason: String::from("broker A revoke invalidates broker B cached Allow"),
+                },
+            )
+            .await
+            .unwrap();
+        broker_a
+            .revoke_subject(
+                &admin,
+                RevokeSubjectCommand {
+                    subject: TypedSubjectRef::Principal(ActorId::new("p-other").unwrap()),
+                    project_id: None,
+                    expected_revision: Revision::INITIAL,
+                    reason: String::from("broker A revoke propagates to broker B direct"),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(sqlite_b.revocation_epoch().await.unwrap() > epoch_before_broker_a);
+
+        let clean_2 = make_cp_intent("p-clean", cause_sys, "cache-clean", Revision::INITIAL);
+        let clean_err = broker_b_cached
+            .authorize_action(clean_2, &authority)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            clean_err.to_ipc_error(None).reason_code,
+            Some(ReasonCode::SubjectRevoked)
+        );
+        assert_eq!(guard_b_cached.evaluate_call_count(), 4);
+
+        let other_err = broker_b_direct
+            .authorize_action(
+                make_cp_intent("p-other", cause_other, "direct-other-2", Revision::INITIAL),
+                &authority,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            other_err.to_ipc_error(None).reason_code,
+            Some(ReasonCode::SubjectRevoked)
+        );
+        assert_eq!(guard_b_direct.evaluate_call_count(), 1);
+    });
+
+    // 4. Révocation irréversible via SQLite et progression d'époque sur SetPolicy.
+    assert!(
+        store
+            .record_broker_subject_governance(
+                "p-admin",
+                "principal:p-clean",
+                None,
+                unleash_store::SubjectStatus::Active,
+                "cannot un-revoke",
+            )
+            .is_err()
+    );
+    let epoch_before_policy = runtime.block_on(sqlite_b.revocation_epoch()).unwrap();
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: ActorId::new("p-admin").unwrap(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_uuid(ids.new_uuid()),
+                command_id: ids.new_command_id(),
+                authority_generation: row.authority_generation,
+                actor_ref: None,
+                project_id: None,
+                aggregate_id: ids.new_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: "SetPolicy".into(),
+                payload: json!({
+                    "scope_kind": "global",
+                    "scope_id": "global",
+                    "isolation_mode": "standard",
+                    "policy_version": "lot2-v2",
+                    "reason": "policy update bumps epoch"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            target_aggregate: AggregateKind::SecurityPolicy,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetPolicy {
+                scope_kind: PolicyScopeKind::Global,
+                scope_id: String::from("global"),
+                isolation_mode: PolicyIsolationMode::Standard,
+                policy_version: String::from("lot2-v2"),
+                reason: String::from("policy update bumps epoch"),
+                caller: CallerAuthority {
+                    actor_id: ActorId::new("p-admin").unwrap(),
+                    role: CallerRole::PolicyAdmin,
+                },
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap();
+    assert!(runtime.block_on(sqlite_b.revocation_epoch()).unwrap() > epoch_before_policy);
+
+    drop(broker_a);
+    drop(broker_b_direct);
+    drop(broker_b_cached);
+    drop(sqlite_a);
+    drop(sqlite_b);
+    drop(runtime);
+    drop(store);
 }

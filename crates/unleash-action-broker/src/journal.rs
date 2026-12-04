@@ -1,9 +1,13 @@
 //! Durable boundary implemented by the daemon/store adapter; this crate never owns `SQLite`.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
     ActionId, ActorId, ApprovalScopeId, AuthorizationEvaluationId, DispatchId, LineageFence,
-    ReceiptId, Revision, Sha256Digest, TimestampMs,
+    ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
 };
 
 use crate::{
@@ -126,6 +130,32 @@ pub enum BrokerJournalEntry {
 #[error("Broker journal unavailable")]
 pub struct BrokerJournalError;
 
+/// Shared revocation/suspension state tracked across brokers via the journal or durable store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedSubjectGovernanceStatus {
+    /// Subject is active (suspension lifted or never suspended/revoked).
+    Active,
+    /// Subject is temporarily suspended.
+    Suspended {
+        /// Sanitized reason recorded for suspension.
+        reason: String,
+    },
+    /// Subject is permanently revoked.
+    Revoked {
+        /// Sanitized reason recorded for revocation.
+        reason: String,
+    },
+}
+
+/// Snapshot of the shared governance epoch and active subject block status across brokers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SharedGovernanceSnapshot {
+    /// Monotonically incremented counter bumped on any shared revocation, suspension, resume or policy update.
+    pub revocation_epoch: u64,
+    /// Blocking `(subject_key, status)` matching one of the queried canonical subject keys, if any.
+    pub blocked_subject: Option<(String, SharedSubjectGovernanceStatus)>,
+}
+
 /// Store port. `Ok` means the phase and its causal event are durably committed atomically.
 ///
 /// Implementations must reject stale fences/revisions and conflicting action/dispatch identities.
@@ -162,12 +192,165 @@ pub trait BrokerJournalPort: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Return the current shared revocation/governance epoch across all brokers sharing this journal.
+    fn revocation_epoch(&self) -> BoxFuture<'_, Result<u64, BrokerJournalError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// Read both the shared revocation epoch and any active suspension/revocation for `subject_keys`.
+    ///
+    /// Brokers call this before consulting any cached `Allow` decision and before commit/dispatch
+    /// so revocations committed through another broker invalidate caches immediately.
+    fn read_governance_state<'a>(
+        &'a self,
+        _subject_keys: &'a [String],
+        _project_id: Option<ProjectId>,
+    ) -> BoxFuture<'a, Result<SharedGovernanceSnapshot, BrokerJournalError>> {
+        Box::pin(async move {
+            let revocation_epoch = self.revocation_epoch().await?;
+            Ok(SharedGovernanceSnapshot {
+                revocation_epoch,
+                blocked_subject: None,
+            })
+        })
+    }
+
+    /// Record a subject suspension, resume or revocation in the shared journal and bump its epoch.
+    fn record_subject_governance<'a>(
+        &'a self,
+        _actor_id: &'a str,
+        _subject_key: &'a str,
+        _project_id: Option<ProjectId>,
+        _status: SharedSubjectGovernanceStatus,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Synchronously advance the shared governance epoch (used on policy/scope changes).
+    fn bump_governance_epoch_sync(&self) {}
+
     /// Atomically persist the phase. An error prevents any following secret resolution/dispatch;
     /// an observation error after dispatch leaves an uncertain action for recovery.
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>>;
+}
+
+/// Shared in-memory broker journal coordinating entries and governance/revocation epoch across brokers.
+#[derive(Debug, Default)]
+pub struct InMemoryBrokerJournal {
+    revocation_epoch: AtomicU64,
+    subjects: Mutex<BTreeMap<(Option<ProjectId>, String), SharedSubjectGovernanceStatus>>,
+    entries: Mutex<Vec<BrokerJournalEntry>>,
+}
+
+impl InMemoryBrokerJournal {
+    /// Construct an empty shared in-memory journal starting at epoch `0`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inspect the current governance/revocation epoch without blocking.
+    #[must_use]
+    pub fn revocation_epoch_now(&self) -> u64 {
+        self.revocation_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Return a cloned snapshot of all journal entries appended so far.
+    #[must_use]
+    pub fn entries(&self) -> Vec<BrokerJournalEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl BrokerJournalPort for InMemoryBrokerJournal {
+    fn revocation_epoch(&self) -> BoxFuture<'_, Result<u64, BrokerJournalError>> {
+        Box::pin(async move { Ok(self.revocation_epoch.load(Ordering::SeqCst)) })
+    }
+
+    fn read_governance_state<'a>(
+        &'a self,
+        subject_keys: &'a [String],
+        project_id: Option<ProjectId>,
+    ) -> BoxFuture<'a, Result<SharedGovernanceSnapshot, BrokerJournalError>> {
+        Box::pin(async move {
+            let epoch = self.revocation_epoch.load(Ordering::SeqCst);
+            let subjects = self.subjects.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut suspended_match: Option<(String, SharedSubjectGovernanceStatus)> = None;
+
+            for key in subject_keys {
+                let global_status = subjects.get(&(None, key.clone()));
+                let project_status =
+                    project_id.and_then(|pid| subjects.get(&(Some(pid), key.clone())));
+                for st in [global_status, project_status].into_iter().flatten() {
+                    match st {
+                        SharedSubjectGovernanceStatus::Revoked { .. } => {
+                            return Ok(SharedGovernanceSnapshot {
+                                revocation_epoch: epoch,
+                                blocked_subject: Some((key.clone(), st.clone())),
+                            });
+                        }
+                        SharedSubjectGovernanceStatus::Suspended { .. } => {
+                            if suspended_match.is_none() {
+                                suspended_match = Some((key.clone(), st.clone()));
+                            }
+                        }
+                        SharedSubjectGovernanceStatus::Active => {}
+                    }
+                }
+            }
+
+            Ok(SharedGovernanceSnapshot {
+                revocation_epoch: epoch,
+                blocked_subject: suspended_match,
+            })
+        })
+    }
+
+    fn record_subject_governance<'a>(
+        &'a self,
+        _actor_id: &'a str,
+        subject_key: &'a str,
+        project_id: Option<ProjectId>,
+        status: SharedSubjectGovernanceStatus,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        Box::pin(async move {
+            {
+                let mut subjects = self.subjects.lock().unwrap_or_else(PoisonError::into_inner);
+                let map_key = (project_id, subject_key.to_owned());
+                if let Some(SharedSubjectGovernanceStatus::Revoked { .. }) = subjects.get(&map_key)
+                    && !matches!(status, SharedSubjectGovernanceStatus::Revoked { .. })
+                {
+                    return Err(BrokerJournalError);
+                }
+                subjects.insert(map_key, status);
+            }
+            self.revocation_epoch.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn bump_governance_epoch_sync(&self) {
+        self.revocation_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn append<'a>(
+        &'a self,
+        entry: &'a BrokerJournalEntry,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        Box::pin(async move {
+            self.entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(entry.clone());
+            Ok(())
+        })
+    }
 }
 
 /// Explicitly non-durable journal for local tests only; cannot establish a persistence guarantee.

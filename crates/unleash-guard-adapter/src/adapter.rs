@@ -846,13 +846,11 @@ fn ensure_no_response_secret(
     Ok(())
 }
 
-fn validate_capabilities_response(
+fn validate_capabilities_metadata(
     parsed: &WireCapabilitiesResponse,
     expected_contract: &str,
-    requested_profile: &GuardMappingProfile,
-    requested_executor: ExecutorKind,
     config: &GuardAdapterConfig,
-) -> Result<GuardCapabilities, GuardPortError> {
+) -> Result<(), GuardPortError> {
     if parsed.schema_version != expected_contract {
         return Err(GuardPortError::IncompatibleProtocol {
             expected: expected_contract.to_owned(),
@@ -912,6 +910,17 @@ fn validate_capabilities_response(
                 .map_err(GuardAdapterError::into_guard_port_error)?;
         }
     }
+    Ok(())
+}
+
+fn validate_capabilities_response(
+    parsed: &WireCapabilitiesResponse,
+    expected_contract: &str,
+    requested_profile: &GuardMappingProfile,
+    requested_executor: ExecutorKind,
+    config: &GuardAdapterConfig,
+) -> Result<GuardCapabilities, GuardPortError> {
+    validate_capabilities_metadata(parsed, expected_contract, config)?;
 
     if !parsed
         .mapping_profiles

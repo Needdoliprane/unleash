@@ -162,11 +162,12 @@ pub use objects::{
     PublishObjectReferenceRequest,
 };
 pub use policies_secrets::{
-    AlertRecord, AlertSeverity, AlertState, CallerAuthority, CallerRole, GuardConfigInput,
-    GuardConfigRecord, GuardHealthStatus, GuardPolicyMode, GuardPropagationState, GuardTransport,
-    ListAlertsFilter, NewAlertSpec, PolicyIsolationMode, PolicyScopeKind, PolicySummary,
-    RemoteRevocationState, SecretRefState, SecretReferenceInput, SecretReferenceStatus,
-    SecurityPolicyRecord, SubjectKind, SubjectStatus, SubjectSuspensionRecord,
+    AlertRecord, AlertSeverity, AlertState, BrokerGovernanceState, CallerAuthority, CallerRole,
+    GuardConfigInput, GuardConfigRecord, GuardHealthStatus, GuardPolicyMode, GuardPropagationState,
+    GuardTransport, ListAlertsFilter, NewAlertSpec, PolicyIsolationMode, PolicyScopeKind,
+    PolicySummary, RemoteRevocationState, SecretRefState, SecretReferenceInput,
+    SecretReferenceStatus, SecurityPolicyRecord, SubjectKind, SubjectStatus,
+    SubjectSuspensionRecord,
 };
 pub use projects_settings::{
     AnalyzerPathConfig, BudgetAccountSettingsPatch, ExecutionPoolSettings, ProjectRecord,

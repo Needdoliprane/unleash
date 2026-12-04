@@ -4,21 +4,22 @@
 //! requiring evidence remain closed until their verifiers exist.
 
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
     AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerJournalEntry,
     BrokerJournalError, BrokerJournalPort, EffectsClass, ExecutorKind, NormalizedResourceRef,
-    ObservationCause, SubjectKind,
+    ObservationCause, SharedGovernanceSnapshot, SharedSubjectGovernanceStatus, SubjectKind,
 };
-use unleash_domain::{ActionId, ActionOrigin, ActionState, Fence, ReceiptId, Revision};
+use unleash_domain::{ActionId, ActionOrigin, ActionState, Fence, ProjectId, ReceiptId, Revision};
 use unleash_protocol::{ReasonCode, canonical_sha256, worktrees::is_worktree_branch_ref};
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseRequest,
-    PREPARE_INTEGRATION_WORKTREE_VERB, UnleashStore,
+    PREPARE_INTEGRATION_WORKTREE_VERB, SubjectStatus, UnleashStore,
 };
 
 type TerminalLaunchObservationSlot =
@@ -39,6 +40,7 @@ type TerminalReleaseObservationSlot = std::sync::Mutex<
 pub(crate) struct SqliteBrokerJournal {
     store: Arc<UnleashStore>,
     runtime: Option<Weak<DaemonRuntimeState>>,
+    sync_epoch_bump: AtomicU64,
     terminal_observation: Option<Arc<TerminalLaunchObservationSlot>>,
     terminal_control_observation: Option<Arc<TerminalControlObservationSlot>>,
     terminal_input_observation: Option<Arc<TerminalInputObservationSlot>>,
@@ -53,6 +55,7 @@ impl SqliteBrokerJournal {
         Self {
             store: Arc::clone(&runtime.store),
             runtime: Some(Arc::downgrade(runtime)),
+            sync_epoch_bump: AtomicU64::new(0),
             terminal_observation: None,
             terminal_control_observation: None,
             terminal_input_observation: None,
@@ -66,6 +69,7 @@ impl SqliteBrokerJournal {
         Self {
             store,
             runtime: None,
+            sync_epoch_bump: AtomicU64::new(0),
             terminal_observation: None,
             terminal_control_observation: None,
             terminal_input_observation: None,
@@ -478,6 +482,129 @@ fn commit_journal_phase(
 }
 
 impl BrokerJournalPort for SqliteBrokerJournal {
+    fn revocation_epoch(&self) -> BoxFuture<'_, Result<u64, BrokerJournalError>> {
+        Box::pin(async move {
+            let activity = match &self.runtime {
+                Some(runtime) => Some(
+                    runtime
+                        .upgrade()
+                        .ok_or(BrokerJournalError)?
+                        .broker_activity
+                        .admit()
+                        .ok_or(BrokerJournalError)?,
+                ),
+                None => None,
+            };
+            let store = Arc::clone(&self.store);
+            let sync_bump = self.sync_epoch_bump.load(Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                let gov = store
+                    .read_broker_governance_state(&[], None)
+                    .map_err(|_| BrokerJournalError)?;
+                Ok(gov.revocation_epoch.saturating_add(sync_bump))
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+        })
+    }
+
+    fn read_governance_state<'a>(
+        &'a self,
+        subject_keys: &'a [String],
+        project_id: Option<ProjectId>,
+    ) -> BoxFuture<'a, Result<SharedGovernanceSnapshot, BrokerJournalError>> {
+        Box::pin(async move {
+            let activity = match &self.runtime {
+                Some(runtime) => Some(
+                    runtime
+                        .upgrade()
+                        .ok_or(BrokerJournalError)?
+                        .broker_activity
+                        .admit()
+                        .ok_or(BrokerJournalError)?,
+                ),
+                None => None,
+            };
+            let store = Arc::clone(&self.store);
+            let keys = subject_keys.to_vec();
+            let sync_bump = self.sync_epoch_bump.load(Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                let state = store
+                    .read_broker_governance_state(&keys, project_id)
+                    .map_err(|_| BrokerJournalError)?;
+                let blocked_subject =
+                    state
+                        .blocked_subject
+                        .and_then(|(key, status, reason)| match status {
+                            SubjectStatus::Revoked => {
+                                Some((key, SharedSubjectGovernanceStatus::Revoked { reason }))
+                            }
+                            SubjectStatus::Suspended => {
+                                Some((key, SharedSubjectGovernanceStatus::Suspended { reason }))
+                            }
+                            SubjectStatus::Active => None,
+                        });
+                Ok(SharedGovernanceSnapshot {
+                    revocation_epoch: state.revocation_epoch.saturating_add(sync_bump),
+                    blocked_subject,
+                })
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+        })
+    }
+
+    fn record_subject_governance<'a>(
+        &'a self,
+        actor_id: &'a str,
+        subject_key: &'a str,
+        project_id: Option<ProjectId>,
+        status: SharedSubjectGovernanceStatus,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        Box::pin(async move {
+            let activity = match &self.runtime {
+                Some(runtime) => Some(
+                    runtime
+                        .upgrade()
+                        .ok_or(BrokerJournalError)?
+                        .broker_activity
+                        .admit()
+                        .ok_or(BrokerJournalError)?,
+                ),
+                None => None,
+            };
+            let store = Arc::clone(&self.store);
+            let actor = actor_id.to_owned();
+            let key = subject_key.to_owned();
+            let (sql_status, reason) = match status {
+                SharedSubjectGovernanceStatus::Active => {
+                    (SubjectStatus::Active, String::from("resumed by broker"))
+                }
+                SharedSubjectGovernanceStatus::Suspended { reason } => {
+                    (SubjectStatus::Suspended, reason)
+                }
+                SharedSubjectGovernanceStatus::Revoked { reason } => {
+                    (SubjectStatus::Revoked, reason)
+                }
+            };
+            tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                store
+                    .record_broker_subject_governance(&actor, &key, project_id, sql_status, &reason)
+                    .map(|_| ())
+                    .map_err(|_| BrokerJournalError)
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+        })
+    }
+
+    fn bump_governance_epoch_sync(&self) {
+        self.sync_epoch_bump.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn load_pending_authorization(
         &self,
         action_id: ActionId,

@@ -83,7 +83,8 @@ pub use isolation::{
 };
 pub use journal::{
     AuthorizationCause, AuthorizationEvaluation, BrokerJournalEntry, BrokerJournalError,
-    BrokerJournalPort, ObservationCause,
+    BrokerJournalPort, InMemoryBrokerJournal, ObservationCause, SharedGovernanceSnapshot,
+    SharedSubjectGovernanceStatus,
 };
 pub use retention::{
     ManagedBackupRef, PurgeLimitDisclosure, PurgeReport, PurgeTombstone, REDACTED_MARKER,

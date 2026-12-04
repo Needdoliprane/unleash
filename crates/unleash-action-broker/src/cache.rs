@@ -54,6 +54,8 @@ pub struct CachedDecision {
     pub subject_keys: Vec<String>,
     /// Projet concerné (pour invalidation instantanée sur changement de politique).
     pub project_id: Option<ProjectId>,
+    /// Epoch partagée de révocation/gouvernance au moment de l'insertion (`REQ-SEC-007`).
+    pub revocation_epoch: u64,
 }
 
 /// Cache borné en mémoire pour les autorisations `Allow` réutilisables.
@@ -98,7 +100,35 @@ impl DecisionCache {
         Some(entry)
     }
 
-    /// Insère une décision `Allow` uniquement si `expiry` est présente et strictement future.
+    /// Évince toutes les entrées qui ne correspondent pas à `current_revocation_epoch`
+    /// avant de consulter la clé demandée.
+    pub fn get_for_epoch(
+        &mut self,
+        key: &DecisionCacheKey,
+        now_utc: TimestampMs,
+        now_mono: Duration,
+        current_revocation_epoch: u64,
+    ) -> Option<CachedDecision> {
+        self.invalidate_stale_epochs(current_revocation_epoch);
+        self.get(key, now_utc, now_mono)
+    }
+
+    /// Évince instantanément toutes les entrées enregistrées sous une epoch différente de
+    /// `current_revocation_epoch`.
+    pub fn invalidate_stale_epochs(&mut self, current_revocation_epoch: u64) {
+        let stale: Vec<DecisionCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, val)| val.revocation_epoch != current_revocation_epoch)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.remove_key(&key);
+        }
+    }
+
+    /// Insère une décision `Allow` uniquement si `expiry` est présente et strictement future
+    /// (epoch par défaut `0`).
     #[expect(
         clippy::too_many_arguments,
         reason = "Insertion explicite de tous les champs d'expiration UTC et monotone"
@@ -113,6 +143,36 @@ impl DecisionCache {
         now_utc: TimestampMs,
         now_mono: Duration,
         subject_keys: Vec<String>,
+    ) {
+        self.insert_with_epoch(
+            key,
+            source_evaluation_id,
+            decision_ref,
+            obligations,
+            expiry,
+            now_utc,
+            now_mono,
+            subject_keys,
+            0,
+        );
+    }
+
+    /// Insère une décision `Allow` liée à une epoch partagée de gouvernance/révocation exacte.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Insertion explicite avec horodatage UTC, monotone et epoch de révocation partagée"
+    )]
+    pub fn insert_with_epoch(
+        &mut self,
+        key: DecisionCacheKey,
+        source_evaluation_id: AuthorizationEvaluationId,
+        decision_ref: GuardDecisionRef,
+        obligations: Vec<InternalObligation>,
+        expiry: Option<TimestampMs>,
+        now_utc: TimestampMs,
+        now_mono: Duration,
+        subject_keys: Vec<String>,
+        revocation_epoch: u64,
     ) {
         let Some(expires_at_utc) = expiry else {
             // Règle canonique : sans expiry, aucun cache.
@@ -153,6 +213,7 @@ impl DecisionCache {
             effective_monotonic_ttl,
             subject_keys,
             project_id,
+            revocation_epoch,
         };
         self.insertion_order.push_back(key.clone());
         self.entries.insert(key, cached);
@@ -277,5 +338,56 @@ mod tests {
                 .get(&key, TimestampMs::new(900_000), Duration::from_secs(310))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cache_invalidates_stale_entries_when_revocation_epoch_advances() {
+        let mut cache = DecisionCache::new(16, Duration::from_secs(60));
+        let key = DecisionCacheKey {
+            project_id: None,
+            subject_key: String::from("agent:a1"),
+            verb: String::from("fs.write"),
+            effects_class: EffectsClass::LocalWrite,
+            payload_digest: Sha256Digest::from_bytes(b"p2"),
+            policy_revision: Revision::new(1),
+            scope_revision: Revision::new(1),
+            mapping_profile_id: String::from("unleash.guard_mapping.none_accepted.v1"),
+        };
+
+        let t0_utc = TimestampMs::new(1_000_000);
+        let t0_mono = Duration::from_secs(10);
+        cache.insert_with_epoch(
+            key.clone(),
+            AuthorizationEvaluationId::from_u128(10),
+            GuardDecisionRef::new("d-epoch-1").unwrap(),
+            Vec::new(),
+            Some(TimestampMs::new(1_060_000)),
+            t0_utc,
+            t0_mono,
+            vec![String::from("agent:a1")],
+            7,
+        );
+        assert!(
+            cache
+                .get_for_epoch(
+                    &key,
+                    TimestampMs::new(1_005_000),
+                    Duration::from_secs(15),
+                    7
+                )
+                .is_some()
+        );
+        // Dès que l'epoch partagée passe à 8, le hit est immédiatement invalidé et évincé.
+        assert!(
+            cache
+                .get_for_epoch(
+                    &key,
+                    TimestampMs::new(1_005_000),
+                    Duration::from_secs(15),
+                    8
+                )
+                .is_none()
+        );
+        assert!(cache.is_empty());
     }
 }
