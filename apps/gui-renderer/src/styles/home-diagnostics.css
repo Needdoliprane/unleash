@@ -1,0 +1,36 @@
+/* Keep diagnostic content within narrow panes, including unbroken identifiers. */
+.home-diagnostics-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  padding-bottom: var(--space-4);
+  min-width: 0;
+}
+
+.home-diagnostics-content .mission-header-card,
+.home-connection-notice {
+  overflow-wrap: anywhere;
+}
+
+.home-connection-notice .space-actions {
+  margin: 0;
+}
+
+:is(.home-diagnostics-content, .home-connection-notice) dl {
+  display: grid;
+  gap: var(--space-1);
+}
+
+:is(.home-diagnostics-content, .home-connection-notice) dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-3);
+}
+
+:is(.home-diagnostics-content, .home-connection-notice) dl dt {
+  font-weight: 700;
+}
+
+:is(.home-diagnostics-content, .home-connection-notice) dl dd {
+  margin: 0;
+}

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { MergeView } from "@codemirror/merge";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -13,6 +13,7 @@ import type {
 type DiffAndReportPanelProps = {
   diff: DiffDocument | null;
   reportAst: MarkdownDocumentAst | null;
+  mode?: "both" | "diff" | "report";
   diffEmptyLabel?: string;
   reportEmptyLabel?: string;
   diffBadgeLabel?: string | undefined;
@@ -162,6 +163,7 @@ function renderBlockNodes(blocks: readonly MarkdownBlockNode[], keyPrefix: strin
 export function DiffAndReportPanel({
   diff,
   reportAst,
+  mode = "both",
   diffEmptyLabel = "Aucun diff d'espace de travail disponible.",
   reportEmptyLabel = "Aucun rapport généré par le daemon.",
   diffBadgeLabel,
@@ -169,6 +171,8 @@ export function DiffAndReportPanel({
   diffErrorLabel = null,
   reportErrorLabel = null,
 }: DiffAndReportPanelProps) {
+  const diffTitleId = useId();
+  const reportTitleId = useId();
   const mergeHostRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -200,95 +204,98 @@ export function DiffAndReportPanel({
     return () => {
       view.destroy();
     };
-  }, [diff]);
+  }, [diff, mode]);
 
   return (
-    <div className="split-grid">
-      <section className="panel-card" aria-labelledby="diff-panel-title">
-        <div className="panel-header">
-          <div>
-            <h2 id="diff-panel-title" className="panel-title">
+    <div className={mode === "both" ? "split-grid" : undefined}>
+      {mode !== "report" ? (
+        <section className="panel-card" aria-labelledby={diffTitleId}>
+          <div className="panel-header">
+            <div>
+              <h2 id={diffTitleId} className="panel-title">
+                {diff
+                  ? `${diff.title} (${diff.totalLines.toLocaleString("fr-FR")} lignes)`
+                  : "Modifications Git"}
+              </h2>
+              {diff ? (
+                <details className="space-mt-2">
+                  <summary>Détails techniques</summary>
+                  <p className="mono">
+                    {diff.path} ({diff.baseRevision} → {diff.targetRevision})
+                  </p>
+                </details>
+              ) : diffSubtitle ? (
+                <p className="space-subtitle">{diffSubtitle}</p>
+              ) : null}
+            </div>
+            <span className="badge">
               {diff
-                ? `${diff.title} (${diff.totalLines.toLocaleString("fr-FR")} lignes)`
-                : "Diff d'espace de travail"}
-            </h2>
-            {diff ? (
-              <p className="mono" style={{ margin: "4px 0 0 0" }}>
-                {diff.path} ({diff.baseRevision} → {diff.targetRevision})
-              </p>
-            ) : (
-              <p className="mono" style={{ margin: "4px 0 0 0" }}>
-                {diffSubtitle ?? "Comparaison Git / worktree non chargée"}
-              </p>
-            )}
+                ? "Lecture seule"
+                : diffErrorLabel
+                  ? "Erreur"
+                  : (diffBadgeLabel ?? "Indisponible")}
+            </span>
           </div>
-          <span className="badge">
-            {diff
-              ? "CodeMirror Merge (lecture seule)"
-              : diffErrorLabel
-                ? "Erreur"
-                : (diffBadgeLabel ?? "Indisponible")}
-          </span>
-        </div>
-        {diff ? (
-          <div
-            ref={mergeHostRef}
-            className="codemirror-host"
-            data-testid="codemirror-diff-host"
-            aria-label={`Diff CodeMirror de ${String(diff.totalLines)} lignes`}
-          />
-        ) : diffErrorLabel ? (
-          <div className="space-error-box" role="alert" data-testid="diff-error-state">
-            <span>{diffErrorLabel}</span>
-          </div>
-        ) : (
-          <p className="space-empty-note" role="status" data-testid="diff-empty-state">
-            {diffEmptyLabel}
-          </p>
-        )}
-      </section>
+          {diff ? (
+            <div
+              ref={mergeHostRef}
+              className="codemirror-host"
+              data-testid="codemirror-diff-host"
+              aria-label={`Diff CodeMirror de ${String(diff.totalLines)} lignes`}
+            />
+          ) : diffErrorLabel ? (
+            <div className="space-error-box" role="alert" data-testid="diff-error-state">
+              <span>{diffErrorLabel}</span>
+            </div>
+          ) : (
+            <p className="space-empty-note" role="status" data-testid="diff-empty-state">
+              {diffEmptyLabel}
+            </p>
+          )}
+        </section>
+      ) : null}
 
-      <section className="panel-card" aria-labelledby="report-panel-title">
-        <div className="panel-header">
-          <div>
-            <h2 id="report-panel-title" className="panel-title">
-              Rapport Markdown
-            </h2>
+      {mode !== "diff" ? (
+        <section className="panel-card" aria-labelledby={reportTitleId}>
+          <div className="panel-header">
+            <div>
+              <h2 id={reportTitleId} className="panel-title">
+                Lecture du rapport
+              </h2>
+              {reportAst ? (
+                <details className="space-mt-2">
+                  <summary>Détails techniques</summary>
+                  <p className="mono">
+                    Nœuds : {reportAst.total_nodes} · HTML bloqué :{" "}
+                    {reportAst.blocked_raw_html_count} · URLs bloquées :{" "}
+                    {reportAst.blocked_url_count}
+                  </p>
+                </details>
+              ) : null}
+            </div>
             {reportAst ? (
-              <p className="mono" style={{ margin: "4px 0 0 0" }}>
-                Nœuds : {reportAst.total_nodes} · HTML bloqué : {reportAst.blocked_raw_html_count} ·
-                URLs bloquées : {reportAst.blocked_url_count}
-              </p>
-            ) : (
-              <p className="mono" style={{ margin: "4px 0 0 0" }}>
-                Projection rapport daemon
-              </p>
-            )}
+              reportAst.truncated ? (
+                <span className="badge badge-attention">Contenu tronqué au plafond</span>
+              ) : null
+            ) : reportErrorLabel ? (
+              <span className="badge badge-danger">Erreur</span>
+            ) : null}
           </div>
           {reportAst ? (
-            reportAst.truncated ? (
-              <span className="badge badge-attention">Contenu tronqué au plafond</span>
-            ) : (
-              <span className="badge badge-success">Rendu sécurisé (HTML brut bloqué)</span>
-            )
+            <div className="markdown-ast-view" data-testid="markdown-ast-report">
+              {renderBlockNodes(reportAst.blocks, "report")}
+            </div>
+          ) : reportErrorLabel ? (
+            <div className="space-error-box" role="alert" data-testid="report-error-state">
+              <span>{reportErrorLabel}</span>
+            </div>
           ) : (
-            <span className="badge">{reportErrorLabel ? "Erreur" : "Absent"}</span>
+            <p className="space-empty-note" role="status" data-testid="report-empty-state">
+              {reportEmptyLabel}
+            </p>
           )}
-        </div>
-        {reportAst ? (
-          <div className="markdown-ast-view" data-testid="markdown-ast-report">
-            {renderBlockNodes(reportAst.blocks, "report")}
-          </div>
-        ) : reportErrorLabel ? (
-          <div className="space-error-box" role="alert" data-testid="report-error-state">
-            <span>{reportErrorLabel}</span>
-          </div>
-        ) : (
-          <p className="space-empty-note" role="status" data-testid="report-empty-state">
-            {reportEmptyLabel}
-          </p>
-        )}
-      </section>
+        </section>
+      ) : null}
     </div>
   );
 }

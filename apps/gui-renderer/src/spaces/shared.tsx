@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Button } from "react-aria-components";
+import { ProjectContext } from "../ipc/projectContext";
 import { PROJECTS_REQUEST } from "../ipc/projections";
 import type {
   CommandReceipt,
@@ -165,24 +175,30 @@ export type SecretRefRow = {
 };
 
 export function decodeSecretRefs(value: unknown): SecretRefRow[] {
-  return decodeRecordList(value, ["references", "items"]).map((rec, idx) => {
-    const refId =
-      readOptionalString(rec, "secret_ref_id") ??
-      readOptionalString(rec, "ref_id") ??
-      `sec-${String(idx)}`;
-    const targetId = readOptionalString(rec, "target_id");
-    return {
-      refId,
-      aggregateId: isValidUuid(refId)
+  const states = new Set(["pending_import", "active", "locked", "revoked_local", "revoked_remote"]);
+  return decodeRecordList(value, ["references", "items"]).flatMap((rec) => {
+    const refId = readOptionalString(rec, "secret_ref_id") ?? readOptionalString(rec, "ref_id");
+    const status = readOptionalString(rec, "status");
+    if (!refId?.trim() || !status || !states.has(status)) return [];
+
+    const revision = readOptionalNumber(rec, "revision");
+    const hasRevision = revision !== null && Number.isSafeInteger(revision) && revision >= 0;
+    const aggregateId =
+      hasRevision && UUID_REGEX.test(refId) && refId !== "00000000-0000-0000-0000-000000000000"
         ? refId
-        : (targetId ?? readOptionalString(rec, "secret_ref_id")),
-      namespace: readString(rec, "namespace", "default"),
-      purpose: readString(rec, "purpose", ""),
-      targetKind: readString(rec, "target_kind", ""),
-      targetId,
-      status: readString(rec, "status", "active"),
-      revision: readNumber(rec, "revision", 1),
-    };
+        : null;
+    return [
+      {
+        refId,
+        aggregateId,
+        namespace: readString(rec, "namespace", "default"),
+        purpose: readString(rec, "purpose"),
+        targetKind: readString(rec, "target_kind"),
+        targetId: readOptionalString(rec, "target_id"),
+        status,
+        revision: hasRevision ? revision : 0,
+      },
+    ];
   });
 }
 
@@ -192,6 +208,7 @@ export function useProjectDirectory(
   attempt: number,
   enabled = true,
 ) {
+  const global = useContext(ProjectContext);
   const projectsRead = useIpcRead(
     transport,
     "ListProjects",
@@ -207,6 +224,9 @@ export function useProjectDirectory(
   );
 
   const selectedProjectId = useMemo(() => {
+    if (global && global.projectId !== null) {
+      return global.projectId;
+    }
     if (selectedOverride && projects.some((p) => p.id === selectedOverride)) {
       return selectedOverride;
     }
@@ -214,7 +234,7 @@ export function useProjectDirectory(
       return preferredProjectId;
     }
     return projects[0]?.id ?? null;
-  }, [preferredProjectId, projects, selectedOverride]);
+  }, [global, preferredProjectId, projects, selectedOverride]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -226,7 +246,11 @@ export function useProjectDirectory(
     projects,
     selectedProjectId,
     selectedProject,
-    setSelectedProjectId: setSelectedOverride,
+    isGlobal: global !== null,
+    selectedWorkspaceId: global?.workspace?.id ?? null,
+    selectedWorkspaceRepoId: global?.workspace?.repoId ?? null,
+    selectedWorktreeId: global?.workspace?.worktreeId ?? null,
+    setSelectedProjectId: global?.setProjectId ?? setSelectedOverride,
   };
 }
 
@@ -875,8 +899,8 @@ export function QueryStateView<T>({
   reading,
   emptyCheck,
   emptyLabel,
-  loadingLabel = "Chargement des données IPC…",
-  errorLabel = "Lecture IPC indisponible ou daemon déconnecté.",
+  loadingLabel = "Chargement…",
+  errorLabel,
   onRetry,
   children,
 }: {
@@ -898,10 +922,20 @@ export function QueryStateView<T>({
   if (reading.state === "error") {
     return (
       <div className="space-error-box" role="alert">
-        <span>
-          {errorLabel}
-          {reading.code ? ` (${reading.code})` : ""}
-        </span>
+        <div>
+          {errorLabel ??
+            (reading.code === "CapabilityDenied"
+              ? "Accès refusé pour cette ressource."
+              : reading.code === "ServiceUnavailable"
+                ? "Le service est indisponible."
+                : "Impossible de charger cette ressource.")}
+          {reading.code && (
+            <details className="space-muted">
+              <summary>Détails techniques</summary>
+              <code>{reading.code}</code>
+            </details>
+          )}
+        </div>
         {onRetry ? (
           <Button className="control-button" onPress={onRetry}>
             Réessayer la lecture
@@ -1178,10 +1212,11 @@ export function ParityOperationDrawer({
 
   return (
     <details className="space-parity-drawer">
-      <summary>
-        Diagnostic — Parité catalogue ({groups.length} groupes ·{" "}
-        {groups.reduce((acc, g) => acc + g.operations.length, 0)} opérations techniques)
-      </summary>
+      <summary>Commandes avancées</summary>
+      <p className="space-muted">
+        Parité catalogue · {groups.length} groupes ·{" "}
+        {groups.reduce((acc, g) => acc + g.operations.length, 0)} correspondances
+      </p>
       <div className="space-parity-list">
         {groups.map((group) => (
           <div key={group.id} className="space-parity-group">
