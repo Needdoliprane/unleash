@@ -11,6 +11,10 @@ PARTNER_REVISION = "c4c4d2a7560d31768da08d8ad9335f4f08667344"
 
 
 class DecisionRoute(unittest.TestCase):
+    @unittest.skipUnless(
+        os.environ.get("AI_GUARD_REPOSITORY"),
+        "requiert AI_GUARD_REPOSITORY (gate EXT-GUARD)",
+    )
     def test_adapter_targets_a_native_decision_route(self):
         partner = subprocess.check_output(
             ["git", "--no-optional-locks", "-C", os.environ["AI_GUARD_REPOSITORY"],

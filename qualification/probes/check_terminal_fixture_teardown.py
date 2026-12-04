@@ -5,6 +5,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -34,16 +35,18 @@ def owned_handles(binary):
 
 
 class TerminalFixture(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc + pidfd requis")
     def test_expired_renewal_fixture_releases_its_packaged_host(self):
-        target = Path(os.environ["CARGO_TARGET_DIR"])
+        target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
         with tempfile.TemporaryDirectory(prefix="host-owner-") as directory:
             copy = Path(directory) / "unleash-process-host"
             shutil.copy2(target / "debug/unleash-process-host", copy)
             try:
                 env = dict(os.environ, UNLEASH_TEST_PROCESS_HOST_BIN=str(copy))
                 result = subprocess.run(
-                    ["cargo", "test", "--offline", "--locked", "-p", "unleash-daemon",
-                     "--test", "t_audit_track_b_privacy_guard", CASE, "--", "--exact"],
+                    ["cargo", "test", "--offline", "--locked", "--all-features", "-p",
+                     "unleash-daemon", "--test", "t_audit_track_b_privacy_guard", CASE, "--",
+                     "--exact"],
                     cwd=ROOT, env=env, text=True, capture_output=True, timeout=100,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

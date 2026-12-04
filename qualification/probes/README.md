@@ -1,6 +1,20 @@
 # Sondes standalone sur binaires réels
 
-`journey_probe.py` exécute le parcours passant par les opérations publiques : amorçage de développement, projet/mission, brouillon, validation, publication, runs, pause/reprise, annulation avant dispatch, rapport, export et lecture intégrale par `ReadArtifact`. Il attend les états réellement lus, conserve les reçus bruts et vérifie l'empreinte du contenu exporté.
+Ce répertoire regroupe les 9 scripts de sondes et de contrôles hors banc principal :
+
+| Script | Rôle et portée | Prérequis |
+| --- | --- | --- |
+| `journey_probe.py` | Parcours public complet (`dev seed`, projet/mission, brouillon, validation, publication, runs, pause/reprise, annulation, rapport, export et `ReadArtifact`) avec option `--ollama-relay-url` vérifiant `model_calls_count=0` en `model_policy=forbidden`. | `UNLEASH_BIN_DIR`, `--results-dir` neuf |
+| `ollama_request_counter.py` | Compteur HTTP de boucle locale privé utilisé par `journey_probe.py` et `reproduce_cancel_race.py` pour distinguer connexions TCP, requêtes HTTP et appels de génération. | Python stdlib (`http.server`) |
+| `reproduce_cancel_race.py` | Reproducteur borné (max 5 essais) de course d'annulation après pause/reprise ; quitte avec le code 1 si une annulation dépasse 20 s. | `journey_probe.py`, `ollama_request_counter.py`, `UNLEASH_BIN_DIR` |
+| `restart_paused_cancel.py` | Sonde de continuité sur API publiques : met en pause un replay en file, tue uniquement son `unleashd` par `SIGKILL` après contrôle `/proc`, redémarre sur le même store, annule et vérifie la capacité libérée sur le replay suivant. | `journey_probe.py`, `UNLEASH_BIN_DIR`, `--results-dir` |
+| `project_concurrency.py` | Lance 16 commandes `CreateProject` concurrentes contre un `unleashd` privé pendant un pouls `GetDaemonStatus`, réconcilie reçus vs `BACKPRESSURE` et contrôle SQLite en lecture seule. | `--bin-dir`, `--sandbox-parent`, `--artifacts` neuf |
+| `check_broker_evidence_scope.py` | Test `unittest` vérifiant la concordance stricte entre les classes `EffectsClass::*` exercées par le témoin de `EV-F017-002.json` et ses `clauses_verified`. | Arbre du dépôt |
+| `check_standalone_dependencies.py` | Test `unittest` vérifiant via `cargo tree --locked --offline --all-features` que `unleash-aifm-bootstrap` reste absent des dépendances runtime de `unleash-daemon`, `unleash-client`, `unleash-tui` et `unleash-gui`. | `cargo` hors ligne |
+| `check_terminal_fixture_teardown.py` | Test `unittest` Linux (`/proc` + `pidfd_open`) vérifiant que le témoin `track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pending_renewal` ne laisse aucun `unleash-process-host` actif après sortie. | Linux, `unleash-process-host` compilé (`CARGO_TARGET_DIR`) |
+| `check_partner_decision_route.py` | Test `unittest` comparant sans requête réseau la route d'évaluation de `HttpGuardAdapter` aux routes natives du dépôt partenaire `AI_GUARD_REPOSITORY` (ignoré si non défini). | `AI_GUARD_REPOSITORY` (gate `EXT-GUARD`) |
+
+## Règles communes aux sondes CLI (`journey_probe.py`, `restart_paused_cancel.py`, `reproduce_cancel_race.py`)
 
 Les binaires existants `unleash` et `unleashd` sont sélectionnés par `UNLEASH_BIN_DIR`. `--results-dir /chemin/absolu/nouveau` désigne une exécution entière ; le chemin doit être absent. Une racine existante, même vide, est refusée avant écriture. Les fichiers de journal sont créés de façon exclusive. Le dossier contient `execution.json`, les sous-dossiers privés `data/`, `rdv/` et `logs/`, les commandes/payloads, stdout/stderr, codes de sortie, horodatages et `logs/summary.json`. Les empreintes des deux binaires sont enregistrées au démarrage.
 
