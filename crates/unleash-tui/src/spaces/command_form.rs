@@ -362,7 +362,12 @@ impl CommandFormState {
             return;
         }
         if let Some(field) = drawer.fields.get_mut(drawer.focused_field) {
-            let clean = sanitize_single_line(&pasted.replace(['\r', '\n'], " "));
+            let normalized = if field.kind == FieldKind::CsvList {
+                pasted.replace("\r\n", ", ").replace(['\r', '\n'], ", ")
+            } else {
+                pasted.replace(['\r', '\n'], " ")
+            };
+            let clean = sanitize_single_line(&normalized);
             field.insert_str_at_cursor(&clean);
             drawer.dirty = true;
             drawer.validation_error = None;
@@ -1679,7 +1684,15 @@ fn validate_drawer_fields(fields: &[CommandFormField]) -> Result<(), String> {
                     ));
                 }
             }
-            FieldKind::Text | FieldKind::CsvList => {}
+            FieldKind::Text => {}
+            FieldKind::CsvList => {
+                if field.required && parse_csv(trimmed).is_empty() {
+                    return Err(format!(
+                        "{} requiert au moins une valeur non vide",
+                        field.label
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1897,7 +1910,7 @@ fn field_map(fields: &[CommandFormField]) -> BTreeMap<&'static str, String> {
 }
 
 fn parse_csv(raw: &str) -> Vec<String> {
-    raw.split(',')
+    raw.split([',', '\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -5811,12 +5824,26 @@ fn spec_declassification(state: &TuiState, op: OperationName) -> Option<CommandS
         expected_revision: Revision::INITIAL,
         requires_confirmation: true,
         fields: vec![
-            txt(
-                "source_ref",
-                "Source",
+            csv_f(
+                "sources",
+                "Sources",
                 "doc:local",
                 true,
-                "Référence source",
+                "Références sources séparées par virgules ou retours ligne",
+            ),
+            txt(
+                "source_policy",
+                "Politique source",
+                "project",
+                true,
+                "Politique avant déclassification (ex. confidential, restricted, project)",
+            ),
+            txt(
+                "target_policy",
+                "Politique cible",
+                "approved_remote",
+                true,
+                "Politique après déclassification (ex. project, approved_remote, confidential)",
             ),
             txt(
                 "transformation",
@@ -7934,14 +7961,23 @@ fn payload_authority_subjects(
             );
         }
         OperationName::RecordDeclassificationDecision => {
-            payload.insert(
-                String::from("sources"),
-                json!([{
-                    "source_ref": str_or(map, "source_ref", "doc:local"),
-                    "policy_before": "project",
-                    "policy_after": "approved_remote"
-                }]),
-            );
+            let source_policy = str_or(map, "source_policy", "project");
+            let target_policy = str_or(map, "target_policy", "approved_remote");
+            let mut entries = map.get("sources").map_or_else(Vec::new, |s| parse_csv(s));
+            if entries.is_empty() {
+                entries.push(String::from("doc:local"));
+            }
+            let sources: Vec<Value> = entries
+                .into_iter()
+                .map(|source_ref| {
+                    json!({
+                        "source_ref": source_ref,
+                        "policy_before": source_policy,
+                        "policy_after": target_policy,
+                    })
+                })
+                .collect();
+            payload.insert(String::from("sources"), Value::Array(sources));
             payload.insert(
                 String::from("transformation"),
                 Value::String(str_or(map, "transformation", "redaction_pii")),
@@ -8527,5 +8563,105 @@ mod tests {
             }
         }
         assert_eq!(count, 107);
+    }
+
+    #[test]
+    fn q12_record_declassification_supports_multiple_sources_and_custom_policy_pair() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use tokio::sync::mpsc;
+        use unleash_protocol::dto::RecordDeclassificationDecisionPayload;
+
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.connection = crate::state::ConnectionBanner::Connected { cursor: None };
+        state.authority_generation =
+            Some(unleash_domain::AuthorityGeneration::from_u128(0x0012_0001));
+        let pid = unleash_domain::ProjectId::from_u128(0x0012_0002);
+        state.spaces.overview.selected_project = Some(pid);
+
+        let form =
+            CommandFormState::open_operation(&state, OperationName::RecordDeclassificationDecision)
+                .expect("formulaire RecordDeclassificationDecision");
+        state.command_drawer = Some(form);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let transport = Some(&cmd_tx);
+        let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+
+        let set_field = |st: &mut TuiState, field_key: &str, pasted: &str| {
+            let drawer = st.command_drawer.as_mut().unwrap();
+            let pos = drawer
+                .fields
+                .iter()
+                .position(|f| f.key == field_key)
+                .unwrap_or_else(|| panic!("champ '{field_key}' introuvable"));
+            drawer.focused_field = pos;
+            drawer.editing_field = true;
+            drawer.fields[pos].value.clear();
+            drawer.fields[pos].cursor = 0;
+            CommandFormState::handle_paste(st, pasted);
+            st.command_drawer.as_mut().unwrap().editing_field = false;
+        };
+
+        let digest = unleash_domain::Sha256Digest::from_bytes(b"q12-declass").as_prefixed_str();
+        set_field(
+            &mut state,
+            "sources",
+            " artifact:sha256:aaa , \n project:11111111-1111-1111-1111-111111111111 , ",
+        );
+        set_field(&mut state, "source_policy", "confidential");
+        set_field(&mut state, "target_policy", "project");
+        set_field(&mut state, "content_digest", &digest);
+
+        CommandFormState::handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            transport,
+        );
+        assert!(
+            state
+                .command_drawer
+                .as_ref()
+                .is_some_and(|d| d.pending_confirm.is_some()),
+            "validation doit réussir pour plusieurs sources et couple non par défaut : {:?}",
+            state
+                .command_drawer
+                .as_ref()
+                .and_then(|d| d.validation_error.clone())
+        );
+        CommandFormState::handle_key(&mut state, key(KeyCode::Char('y')), transport);
+
+        let cmd = cmd_rx.try_recv().expect("commande émise");
+        let crate::backend::BackendCommand::SendCommand { envelope: env } = cmd else {
+            panic!("attendu BackendCommand::SendCommand");
+        };
+        assert_eq!(env.command_type, "RecordDeclassificationDecision");
+        let parsed: RecordDeclassificationDecisionPayload =
+            serde_json::from_value(serde_json::Value::Object(env.payload)).unwrap();
+        assert_eq!(parsed.sources.len(), 2);
+        assert_eq!(parsed.sources[0].source_ref, "artifact:sha256:aaa");
+        assert_eq!(parsed.sources[0].policy_before, "confidential");
+        assert_eq!(parsed.sources[0].policy_after, "project");
+        assert_eq!(
+            parsed.sources[1].source_ref,
+            "project:11111111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(parsed.sources[1].policy_before, "confidential");
+        assert_eq!(parsed.sources[1].policy_after, "project");
+
+        // Vérifier le rejet d'une liste de sources constituée uniquement de séparateurs
+        let empty_form =
+            CommandFormState::open_operation(&state, OperationName::RecordDeclassificationDecision)
+                .unwrap();
+        state.command_drawer = Some(empty_form);
+        set_field(&mut state, "sources", " , \n , ");
+        set_field(&mut state, "content_digest", &digest);
+        CommandFormState::handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            transport,
+        );
+        let drawer = state.command_drawer.as_ref().unwrap();
+        assert!(drawer.validation_error.is_some());
+        assert!(drawer.pending_confirm.is_none());
     }
 }
