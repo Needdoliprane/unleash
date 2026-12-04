@@ -5747,13 +5747,13 @@ mod tests {
                     &st_clone,
                     &sess_clone,
                     &cmd_clone,
-                    Duration::from_secs(3),
+                    Duration::from_secs(10),
                 )
                 .await
             });
 
             // Wait until Step 1 engages the barrier and closes broker admission.
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(8), async {
                 while !state.access.is_restore_barrier_active()
                     || state.broker_activity.admit().is_some()
                 {

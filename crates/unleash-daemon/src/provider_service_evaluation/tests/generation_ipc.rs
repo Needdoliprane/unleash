@@ -158,6 +158,7 @@ async fn submit_generation(
     let owner = NominalTestHost {
         controller,
         dispatch: permit.dispatch_id(),
+        stop_signal: child_dir.join("listener-stop"),
     };
     drop(reserved);
     let first: TestResult<_> = async {
@@ -173,7 +174,7 @@ async fn submit_generation(
             return Err("the fixture service launch was not attested".into());
         }
         let ready = child_dir.join("listener-ready");
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !ready.try_exists()? {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

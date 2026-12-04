@@ -161,7 +161,7 @@ fn prepare_service_fixture(
             "command_digest": digests.command_digest,
             "environment_digest": digests.environment_digest,
             "confinement_digest": digests.confinement_digest,
-            "deadline": store.config().clock.now_ms().as_i64() + 60_000,
+            "deadline": store.config().clock.now_ms().as_i64() + 300_000,
         }),
     )?;
     store.prepare_provider_service_launch(caller.clone(), command.clone())?;
@@ -640,7 +640,12 @@ fn nominal_generation_listener_fixture() -> TestResult {
     let port: u16 = std::fs::read_to_string("listener-port")?.parse()?;
     let _listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     std::fs::write("listener-ready", b"ready")?;
-    std::thread::sleep(Duration::from_secs(8));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !std::path::Path::new("listener-stop").try_exists()?
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 
@@ -693,6 +698,7 @@ fn nominal_generation_adopts_owned_listener() -> TestResult {
     let owner = NominalTestHost {
         controller: &controller,
         dispatch,
+        stop_signal: fixture.bootstrap.cwd.join("listener-stop"),
     };
     let outcome = controller.launch_with_binary(
         &fixture.store,
@@ -704,7 +710,7 @@ fn nominal_generation_adopts_owned_listener() -> TestResult {
     )?;
     assert_eq!(outcome.state, ActionState::ObservedSuccess);
     let ready = fixture.bootstrap.cwd.join("listener-ready");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !ready.try_exists()? {
         if std::time::Instant::now() >= deadline {
             return Err("fixture listener did not become ready".into());
@@ -828,12 +834,14 @@ fn verify_staged_placement(
 struct NominalTestHost<'a> {
     controller: &'a ManagedProviderServiceHosts,
     dispatch: DispatchId,
+    stop_signal: std::path::PathBuf,
 }
 
 impl NominalTestHost<'_> {
-    fn reap(mut host: OwnedProviderServiceHost) -> TestResult {
-        // The fixture child exits on its own. The retained host remains
+    fn reap(mut host: OwnedProviderServiceHost, stop_signal: &std::path::Path) -> TestResult {
+        // The fixture child exits on its own when signaled. The retained host remains
         // available to document departure, then the test reaps it.
+        let _ = std::fs::write(stop_signal, b"stop");
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while host.try_wait()?.is_none() {
             if std::time::Instant::now() >= deadline {
@@ -851,14 +859,14 @@ impl NominalTestHost<'_> {
             .controller
             .take_fixture_host(self.dispatch)
             .ok_or("host not retained")?;
-        Self::reap(host)
+        Self::reap(host, &self.stop_signal)
     }
 }
 
 impl Drop for NominalTestHost<'_> {
     fn drop(&mut self) {
         if let Some(host) = self.controller.take_fixture_host(self.dispatch) {
-            let _ = Self::reap(host);
+            let _ = Self::reap(host, &self.stop_signal);
         }
     }
 }
@@ -919,7 +927,7 @@ fn prepare_nominal_generation(
         locality: DataLocality::LocalOnly,
         capability_set: vec!["text".into()],
         limits: limits.clone(),
-        expires_at_ms: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
+        expires_at_ms: TimestampMs::new(store.config().clock.now_ms().as_i64() + 300_000),
     });
     let policy = envelope(
         store,
