@@ -11,7 +11,7 @@ use unleash_model_router::{
 const MODEL: &str = "smollm2:135m";
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-async fn chat(limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+async fn chat(prompt: &str, limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
     let port: u16 = std::env::var("UNLEASH_TEST_OLLAMA_PORT")
         .unwrap_or_else(|_| "11434".to_owned())
         .parse()?;
@@ -22,7 +22,7 @@ async fn chat(limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error
         .build()?;
     let request = json!({
         "model": MODEL, "stream": true,
-        "messages": [{"role":"user","content":"Count from one to twenty in English."}],
+        "messages": [{"role":"user","content":prompt}],
         "options": {"temperature":0, "num_predict":limit}
     });
     Ok(client
@@ -37,7 +37,7 @@ async fn chat(limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error
 #[tokio::test]
 #[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
 async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestResult {
-    let mut response = chat(2).await?;
+    let mut response = chat("Count from one to twenty in English.", 2).await?;
     let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
     let mut wire = Vec::new();
     while let Some(bytes) = response.chunk().await? {
@@ -81,7 +81,7 @@ async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestR
 #[tokio::test]
 #[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
 async fn local_ollama_e2e_interruption_before_terminal_has_no_completed_outcome() -> TestResult {
-    let mut response = chat(32).await?;
+    let mut response = chat("Count from one to twenty in English.", 32).await?;
     let mut line = Vec::new();
     while let Some(bytes) = response.chunk().await? {
         if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
@@ -96,5 +96,31 @@ async fn local_ollama_e2e_interruption_before_terminal_has_no_completed_outcome(
     let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
     decoder.push(&line)?;
     assert!(matches!(decoder.finish(), Err(StreamError::Interrupted)));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+async fn local_ollama_e2e_plain_answer_does_not_propose_a_tool() -> TestResult {
+    let mut response = chat("Greet a colleague in one short sentence in English.", 96).await?;
+    let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
+    while let Some(bytes) = response.chunk().await? {
+        decoder.push(&bytes)?;
+    }
+    let OllamaOutcome::Completed {
+        text, tools, usage, ..
+    } = decoder.finish()?
+    else {
+        return Err("expected a complete short greeting".into());
+    };
+    assert!(!text.trim().is_empty());
+    assert!(tools.is_empty());
+    assert!(usage.output.is_some_and(|n| n > 0));
+    println!(
+        "plain response: {} bytes, {} proposed tools, output usage {:?}",
+        text.len(),
+        tools.len(),
+        usage.output
+    );
     Ok(())
 }

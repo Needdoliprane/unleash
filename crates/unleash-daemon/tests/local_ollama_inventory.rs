@@ -3,15 +3,28 @@
 //! the local service to UNLEASH_TEST_OLLAMA_PORT on its own loopback interface.
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unleash_testkit::OwnedChild;
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn wait_for<T>(label: &str, mut sample: impl FnMut() -> TestResult<Option<T>>) -> TestResult<T> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(value) = sample()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}").into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 struct Operator {
     cli: PathBuf,
@@ -28,21 +41,22 @@ impl Operator {
         options: &[&str],
     ) -> TestResult<Value> {
         std::fs::write(&self.payload, serde_json::to_vec(payload)?)?;
-        let output = Command::new(&self.cli)
-            .arg("--socket")
-            .arg(&self.socket)
-            .args(["--timeout-ms", "5000", "--json", "op", verb, operation])
-            .args(options)
-            .args(["--payload", &format!("@{}", self.payload.display())])
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "{operation} refused: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
+        let stdout = self.payload.with_extension("stdout");
+        let mut child = OwnedChild::new(
+            Command::new(&self.cli)
+                .arg("--socket")
+                .arg(&self.socket)
+                .args(["--timeout-ms", "5000", "--json", "op", verb, operation])
+                .args(options)
+                .args(["--payload", &format!("@{}", self.payload.display())])
+                .stdout(File::create(&stdout)?)
+                .spawn()?,
+        );
+        let status = wait_for(operation, || Ok(child.try_wait()?))?;
+        if !status.success() {
+            return Err(format!("{operation} refused: {status}").into());
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        Ok(serde_json::from_slice(&std::fs::read(stdout)?)?)
     }
 
     fn create(&self, operation: &str, aggregate: &str, body: &Value) -> TestResult<Value> {
@@ -62,6 +76,7 @@ impl Operator {
 fn start_daemon(data: &Path, rendezvous: &Path) -> TestResult<(OwnedChild, Value)> {
     let binary = std::env::var_os("UNLEASH_TEST_DAEMON_BIN")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_unleashd").into());
+    let log = rendezvous.join("startup.json");
     let mut child = OwnedChild::new(
         Command::new(binary)
             .arg("--data-root")
@@ -69,12 +84,21 @@ fn start_daemon(data: &Path, rendezvous: &Path) -> TestResult<(OwnedChild, Value
             .arg("--rendezvous-dir")
             .arg(rendezvous)
             .args(["--foreground", "--ready-json"])
-            .stdout(Stdio::piped())
+            .stdout(File::create(&log)?)
             .spawn()?,
     );
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().ok_or("missing ready pipe")?).read_line(&mut line)?;
-    Ok((child, serde_json::from_str(&line)?))
+    let ready = wait_for("daemon readiness", || {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("daemon exited: {status}").into());
+        }
+        let bytes = std::fs::read(&log)?;
+        if bytes.ends_with(b"\n") {
+            Ok(Some(serde_json::from_slice(&bytes)?))
+        } else {
+            Ok(None)
+        }
+    })?;
+    Ok((child, ready))
 }
 
 #[test]
