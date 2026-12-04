@@ -909,6 +909,46 @@ export function AutomationsSpace({
     }
   }, [embeddedInOverview, hydrateDraftFromDaemon, projectId, resumeDraft, transport]);
 
+  const buildLocalDraftSnapshot = useCallback(
+    (
+      targetDraftId: string,
+      revision: number,
+      state: "draft" | "applied",
+      contentHash: string | null,
+    ): GuidedDraftFormSnapshot => ({
+      draftId: targetDraftId,
+      projectId,
+      templateId: selectedTemplate,
+      name: draftName.trim(),
+      goalText,
+      completionCriteriaText,
+      sourcesText,
+      parametersJson,
+      policyMode,
+      providerProfileRef,
+      budgetMicrosText,
+      policyRefsText,
+      revision,
+      state,
+      contentHash,
+      validationId: null,
+      previewDigest: null,
+    }),
+    [
+      budgetMicrosText,
+      completionCriteriaText,
+      draftName,
+      goalText,
+      parametersJson,
+      policyMode,
+      policyRefsText,
+      projectId,
+      providerProfileRef,
+      selectedTemplate,
+      sourcesText,
+    ],
+  );
+
   const cmd = useSpaceCommand(
     transport,
     (operation, receipt) => {
@@ -930,25 +970,7 @@ export function AutomationsSpace({
         setAppliedReceipt(null);
         setReceiptRejection(null);
         setStaleRecoveryError(null);
-        const snap: GuidedDraftFormSnapshot = {
-          draftId: targetId,
-          projectId,
-          templateId: selectedTemplate,
-          name: draftName.trim(),
-          goalText,
-          completionCriteriaText,
-          sourcesText,
-          parametersJson,
-          policyMode,
-          providerProfileRef,
-          budgetMicrosText,
-          policyRefsText,
-          revision: nextRev,
-          state: "draft",
-          contentHash: draftContentHash,
-          validationId: null,
-          previewDigest: null,
-        };
+        const snap = buildLocalDraftSnapshot(targetId, nextRev, "draft", draftContentHash);
         saveGuidedDraftSnapshot(transport, snap);
         setLastSavedSnapshot(snap);
         onDraftChanged?.();
@@ -956,6 +978,7 @@ export function AutomationsSpace({
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : setupDraftRevision + 1;
         setSetupDraftRevision(nextRev);
         setHasUnsavedEdits(false);
+        setDraftContentHash(null);
         setValidationId(null);
         setValidationReport(null);
         setValidationQueryError(null);
@@ -963,25 +986,7 @@ export function AutomationsSpace({
         setSetupPreview({ status: "idle" });
         setReceiptRejection(null);
         setStaleRecoveryError(null);
-        const snap: GuidedDraftFormSnapshot = {
-          draftId,
-          projectId,
-          templateId: selectedTemplate,
-          name: draftName.trim(),
-          goalText,
-          completionCriteriaText,
-          sourcesText,
-          parametersJson,
-          policyMode,
-          providerProfileRef,
-          budgetMicrosText,
-          policyRefsText,
-          revision: nextRev,
-          state: "draft",
-          contentHash: draftContentHash,
-          validationId: null,
-          previewDigest: null,
-        };
+        const snap = buildLocalDraftSnapshot(draftId, nextRev, "draft", null);
         saveGuidedDraftSnapshot(transport, snap);
         setLastSavedSnapshot(snap);
         onDraftChanged?.();
@@ -1500,7 +1505,15 @@ export function AutomationsSpace({
         }
       }
       currentRev = synced.revision;
-      if (hasUnsavedEdits && !formValidationError) {
+      if (hasUnsavedEdits) {
+        if (formValidationError) {
+          setStaleRecoveryError({
+            code: null,
+            reasonCode: null,
+            message: formValidationError,
+          });
+          return;
+        }
         const saveReceipt = await cmd.submitReceipt("SaveGuidedSetupDraft", {
           projectId,
           aggregateId: draftId,
@@ -1511,7 +1524,12 @@ export function AutomationsSpace({
           return;
         }
         currentRev = saveReceipt.new_revision > 0 ? saveReceipt.new_revision : currentRev + 1;
+        setSetupDraftRevision(currentRev);
         setHasUnsavedEdits(false);
+        setDraftContentHash(null);
+        const savedSnap = buildLocalDraftSnapshot(draftId, currentRev, "draft", null);
+        saveGuidedDraftSnapshot(transport, savedSnap);
+        setLastSavedSnapshot(savedSnap);
         assumeCleanSave = true;
       }
       const valResult = await runValidateStep(draftId, currentRev);
@@ -1524,6 +1542,7 @@ export function AutomationsSpace({
     }
   }, [
     buildDraftPayload,
+    buildLocalDraftSnapshot,
     cmd,
     draftId,
     draftState,
@@ -1536,6 +1555,7 @@ export function AutomationsSpace({
     runValidateStep,
     setupDraftRevision,
     syncDraftProjection,
+    transport,
   ]);
 
   const handleResetNewDraft = useCallback(() => {

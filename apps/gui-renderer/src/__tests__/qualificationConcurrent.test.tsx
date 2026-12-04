@@ -469,4 +469,251 @@ describe("Qualification concurrence Q20", () => {
     expect(transport.commands("ValidateGuidedSetup")).toHaveLength(0);
     expect(goal).toHaveValue("Modification locale à conserver");
   });
+
+  it("qualification concurrent Q20: SaveGuidedSetupDraft OK puis échec de runValidateStep ne crée aucun faux conflit au clic suivant", async () => {
+    const user = userEvent.setup();
+    let daemonRev = 0;
+    let draftId = "";
+    let failFirstSave = true;
+    let failFirstValidate = true;
+
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: () =>
+          Promise.resolve(
+            okQuery({ mode: "ready", active_slots: 0, configured_limit: 5, hard_max_limit: 50 }),
+          ),
+        ListProjects: () =>
+          Promise.resolve(okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }])),
+        ListGoals: () => Promise.resolve(okQuery([])),
+        GetOverview: () =>
+          Promise.resolve(
+            okQuery({
+              mode: "ready",
+              effective_isolation_mode: "strict",
+              projects_count: 1,
+              active_goals_count: 0,
+              active_missions_count: 0,
+              active_runs_count: 0,
+              active_slots: 0,
+              configured_limit: 5,
+              hard_max_limit: 50,
+              tasks: [],
+              alerts: [],
+              guided_setup_drafts: [],
+            }),
+          ),
+        ListAlerts: () => Promise.resolve(okQuery([])),
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: daemonRev,
+              state: "draft",
+              goal: daemonRev >= 2 ? "Objectif sauvé au recovery" : "Objectif initial",
+              content_hash: daemonRev >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () =>
+          Promise.resolve(
+            okQuery({
+              validation_id: daemonRev >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: daemonRev,
+              content_hash: daemonRev >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+              preview_digest: daemonRev >= 2 ? DIGEST_V2 : DIGEST_V1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          ),
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: daemonRev,
+              preview_digest: daemonRev >= 2 ? DIGEST_V2 : DIGEST_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          daemonRev = 1;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        SaveGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          if (failFirstSave) {
+            failFirstSave = false;
+            return Promise.reject(
+              Object.assign(new Error("Validation requise avant sauvegarde concurrente"), {
+                code: "ContractViolation",
+                reason_code: "VALIDATION_MISSING",
+              }),
+            );
+          }
+          daemonRev = 2;
+          return okReceipt(command_id, aggregate_id, 2);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) => {
+          if (failFirstValidate) {
+            failFirstValidate = false;
+            return Promise.reject(
+              Object.assign(new Error("Validation transitoirement indisponible"), {
+                code: "ContractViolation",
+                reason_code: "VALIDATION_MISSING",
+              }),
+            );
+          }
+          return okReceipt(
+            command_id,
+            aggregate_id,
+            daemonRev,
+            `guided-validation:${daemonRev >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1}`,
+          );
+        },
+      },
+    });
+
+    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /Préparer une automatisation/i }));
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    const goal = screen.getByLabelText(/Objectif du setup guidé/i);
+    await user.clear(goal);
+    await user.type(goal, "Objectif sauvé au recovery");
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+
+    // 1er SaveGuidedSetupDraft rejette en gardant daemonRev = 1 -> alerte de reprise
+    const alert = await screen.findByTestId("guided-setup-recovery-alert");
+    expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(1);
+
+    // 1er clic sur Revalider et prévisualiser : SaveGuidedSetupDraft réussit (rev 2), puis ValidateGuidedSetup échoue
+    await user.click(within(alert).getByRole("button", { name: /Revalider et prévisualiser/i }));
+    await waitFor(() => {
+      expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(2);
+      expect(transport.commands("ValidateGuidedSetup")).toHaveLength(1);
+    });
+    expect(transport.commands("ValidateGuidedSetup")[0]?.request.expected_revision).toBe(2);
+    const secondAlert = await screen.findByTestId("guided-setup-recovery-alert");
+    expect(secondAlert).toHaveTextContent(/Validation transitoirement indisponible/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 2 \(draft\)/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(
+      /Modifications non enregistrées/i,
+    );
+
+    // 2e clic sur Revalider et prévisualiser : PAS de faux RevisionConflict, PAS de second Save, Validate réussit sur rev 2
+    await user.click(
+      within(secondAlert).getByRole("button", { name: /Revalider et prévisualiser/i }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V2);
+    });
+    expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(2);
+    expect(transport.commands("ValidateGuidedSetup")).toHaveLength(2);
+    expect(transport.commands("ValidateGuidedSetup")[1]?.request.expected_revision).toBe(2);
+    expect(screen.queryByTestId("guided-setup-recovery-alert")).not.toBeInTheDocument();
+  });
+
+  it("qualification concurrent Q20: une erreur locale formValidationError bloque runValidateStep lors du recovery", async () => {
+    const user = userEvent.setup();
+    let daemonRev = 0;
+    let draftId = "";
+    let rejectSlowSave: ((err: Error) => void) | undefined;
+
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: () =>
+          Promise.resolve(
+            okQuery({ mode: "ready", active_slots: 0, configured_limit: 5, hard_max_limit: 50 }),
+          ),
+        ListProjects: () =>
+          Promise.resolve(okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }])),
+        ListGoals: () => Promise.resolve(okQuery([])),
+        GetOverview: () =>
+          Promise.resolve(
+            okQuery({
+              mode: "ready",
+              effective_isolation_mode: "strict",
+              projects_count: 1,
+              active_goals_count: 0,
+              active_missions_count: 0,
+              active_runs_count: 0,
+              active_slots: 0,
+              configured_limit: 5,
+              hard_max_limit: 50,
+              tasks: [],
+              alerts: [],
+              guided_setup_drafts: [],
+            }),
+          ),
+        ListAlerts: () => Promise.resolve(okQuery([])),
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: daemonRev,
+              state: "draft",
+              content_hash: CONTENT_HASH_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          daemonRev = 1;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        SaveGuidedSetupDraft: () =>
+          new Promise<CommandReceipt>((_, reject) => {
+            rejectSlowSave = reject;
+          }),
+      },
+    });
+
+    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /Préparer une automatisation/i }));
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    const goal = screen.getByLabelText(/Objectif du setup guidé/i);
+    await user.clear(goal);
+    await user.type(goal, "Édition avec JSON cassé pendant sauvegarde");
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+
+    await waitFor(() => {
+      expect(rejectSlowSave).toBeDefined();
+    });
+    // Pendant la sauvegarde en vol, saisir du JSON invalide dans Paramètres JSON
+    await user.click(
+      within(screen.getByTestId("guided-technical-details")).getByText(/Détails techniques/i),
+    );
+    const paramsField = screen.getByLabelText(/Paramètres JSON/i);
+    await user.clear(paramsField);
+    await user.type(paramsField, "invalid-json");
+    expect(screen.getByText(/JSON des paramètres invalide/i)).toBeInTheDocument();
+
+    // La sauvegarde en vol rejette ensuite en déclenchant l'alerte de reprise
+    rejectSlowSave?.(
+      Object.assign(new Error("Validation manquante"), {
+        code: "ContractViolation",
+        reason_code: "VALIDATION_MISSING",
+      }),
+    );
+    const alert = await screen.findByTestId("guided-setup-recovery-alert");
+    await user.click(within(alert).getByRole("button", { name: /Revalider et prévisualiser/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-setup-recovery-alert")).toHaveTextContent(
+        /JSON des paramètres invalide/i,
+      );
+    });
+    expect(transport.commands("ValidateGuidedSetup")).toHaveLength(0);
+  });
 });
