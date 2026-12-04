@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Release packaging helpers for OVPT Unleash multi-platform GitHub releases.
+
+Authorities: ADR-14 (Q-06, Q-11, Q-16), INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import os
+import plistlib
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+
+PRODUCT_BINARIES: tuple[str, ...] = (
+    "unleash",
+    "unleashd",
+    "unleash-gui",
+    "unleash-process-host",
+    "unleash-agent-worker",
+)
+MACOS_HELPER_BINARIES: tuple[str, ...] = (
+    "unleashd",
+    "unleash",
+    "unleash-process-host",
+    "unleash-agent-worker",
+)
+LEGAL_DOCS: tuple[str, ...] = (
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD-PARTY-LICENSES",
+    "sbom.cdx.json",
+)
+VALID_DEB_ARCHES: tuple[str, ...] = ("amd64", "arm64")
+
+TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+DEB_INVALID_CHAR_RE = re.compile(r"[^A-Za-z0-9.+:~-]+")
+
+LINUX_DEB_DEPENDS = (
+    "libc6, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
+    "libayatana-appindicator3-1, librsvg2-2, libssl3t64 | libssl3"
+)
+REPOSITORY_URL = "https://github.com/Needdoliprane/unleash"
+
+
+def validate_tag(tag: str) -> str:
+    """Validate a customizable release tag against strict ref and path-safety rules."""
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("release tag must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+        raise ValueError(
+            "release tag must not contain whitespace, newlines, or control characters"
+        )
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError(
+            f"invalid release tag {tag!r}: expected ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
+        )
+    if ".." in tag:
+        raise ValueError(f"invalid release tag {tag!r}: must not contain '..'")
+    if tag.endswith((".", "-")):
+        raise ValueError(
+            f"invalid release tag {tag!r}: must not end with '.' or '-'"
+        )
+    if tag.endswith(".lock"):
+        raise ValueError(
+            f"invalid release tag {tag!r}: must not end with '.lock'"
+        )
+    return tag
+
+
+def validate_target(target: str) -> str:
+    """Validate a platform target identifier used in filenames and archive roots."""
+    if not isinstance(target, str) or not target:
+        raise ValueError("target must be a non-empty string")
+    if not TARGET_RE.fullmatch(target) or ".." in target:
+        raise ValueError(f"invalid target identifier {target!r}")
+    return target
+
+
+def debian_version(tag: str) -> str:
+    """Normalize a tag into a version string valid for dpkg-deb."""
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("tag must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+        raise ValueError(
+            "tag must not contain whitespace, newlines, or control characters"
+        )
+
+    ver = tag[1:] if len(tag) >= 2 and tag[0] == "v" and tag[1].isdigit() else tag
+    ver = DEB_INVALID_CHAR_RE.sub(".", ver).strip(".-")
+    if not ver:
+        raise ValueError(f"tag {tag!r} normalizes to an empty Debian version")
+    if not ver[0].isdigit():
+        ver = f"0.0.0+{ver}"
+    return ver
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_release_inputs(
+    bin_dir: Path,
+    repo_root: Path,
+    sbom_path: Path | None = None,
+    notices_path: Path | None = None,
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    resolved_bins: dict[str, Path] = {}
+    for name in PRODUCT_BINARIES:
+        candidate = bin_dir / name
+        if not candidate.is_file():
+            raise FileNotFoundError(f"missing required product binary: {candidate}")
+        resolved_bins[name] = candidate
+
+    doc_sources = {
+        "LICENSE": repo_root / "LICENSE",
+        "NOTICE": repo_root / "NOTICE",
+        "README.md": repo_root / "README.md",
+        "THIRD-PARTY-LICENSES": (
+            notices_path
+            if notices_path is not None
+            else repo_root / "qualification" / "packaging" / "THIRD-PARTY-LICENSES"
+        ),
+        "sbom.cdx.json": (
+            sbom_path
+            if sbom_path is not None
+            else repo_root / "qualification" / "packaging" / "sbom.cdx.json"
+        ),
+    }
+    for doc_name, doc_path in doc_sources.items():
+        if not doc_path.is_file():
+            raise FileNotFoundError(
+                f"missing required legal/SBOM file {doc_name}: {doc_path}"
+            )
+    return resolved_bins, doc_sources
+
+
+def _prepare_empty_dir(directory: Path) -> None:
+    if directory.exists():
+        if not directory.is_dir():
+            raise NotADirectoryError(f"expected directory path, got {directory}")
+        if any(directory.iterdir()):
+            raise FileExistsError(
+                f"staging directory is not empty: {directory}"
+            )
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o755)
+
+
+def _copy_with_mode(src: Path, dst: Path, mode: int) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    dst.chmod(mode)
+
+
+def _write_text_with_mode(dst: Path, content: str, mode: int) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(content, encoding="utf-8", newline="\n")
+    dst.chmod(mode)
+
+
+def package_tarball(
+    tag: str,
+    target: str,
+    bin_dir: Path,
+    repo_root: Path,
+    output_path: Path,
+    *,
+    sbom_path: Path | None = None,
+    notices_path: Path | None = None,
+    mtime: int = 0,
+) -> Path:
+    """Create a deterministic, clean .tar.gz archive with binaries (0755) and docs/SBOM (0644)."""
+    valid_tag = validate_tag(tag)
+    valid_target = validate_target(target)
+    binaries, docs = _resolve_release_inputs(bin_dir, repo_root, sbom_path, notices_path)
+
+    prefix = f"ovpt-unleash-{valid_tag}-{valid_target}"
+    entries: list[tuple[str, Path | None, int]] = [
+        (prefix, None, 0o755),
+        (f"{prefix}/bin", None, 0o755),
+    ]
+    for bin_name, bin_path in binaries.items():
+        entries.append((f"{prefix}/bin/{bin_name}", bin_path, 0o755))
+    for doc_name, doc_path in docs.items():
+        entries.append((f"{prefix}/{doc_name}", doc_path, 0o644))
+
+    entries.sort(key=lambda item: item[0])
+    for arcname, _, _ in entries:
+        parts = Path(arcname).parts
+        if any(part.startswith(".") or part == ".." for part in parts):
+            raise ValueError(f"forbidden hidden or relative archive member: {arcname}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("wb") as raw_out:
+            with gzip.GzipFile(
+                filename="", fileobj=raw_out, mode="wb", mtime=0
+            ) as compressed:
+                with tarfile.open(
+                    fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT
+                ) as archive:
+                    for arcname, src_path, mode in entries:
+                        info = tarfile.TarInfo(arcname)
+                        info.mode = mode
+                        info.mtime = mtime
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = ""
+                        info.gname = ""
+                        if src_path is None:
+                            info.type = tarfile.DIRTYPE
+                            archive.addfile(info)
+                        else:
+                            info.type = tarfile.REGTYPE
+                            info.size = src_path.stat().st_size
+                            with src_path.open("rb") as handle:
+                                archive.addfile(info, handle)
+        tmp_path.chmod(0o644)
+        tmp_path.replace(output_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+    return output_path
+
+
+def stage_deb(
+    tag: str,
+    arch: str,
+    bin_dir: Path,
+    repo_root: Path,
+    output_dir: Path,
+    *,
+    sbom_path: Path | None = None,
+    notices_path: Path | None = None,
+) -> Path:
+    """Stage a clean Debian package root for dpkg-deb --root-owner-group --build."""
+    valid_tag = validate_tag(tag)
+    if arch not in VALID_DEB_ARCHES:
+        raise ValueError(
+            f"unsupported Debian architecture {arch!r}; expected one of {VALID_DEB_ARCHES}"
+        )
+    deb_ver = debian_version(valid_tag)
+    binaries, docs = _resolve_release_inputs(bin_dir, repo_root, sbom_path, notices_path)
+
+    _prepare_empty_dir(output_dir)
+
+    debian_dir = output_dir / "DEBIAN"
+    usr_dir = output_dir / "usr"
+    bin_out = usr_dir / "bin"
+    apps_out = usr_dir / "share" / "applications"
+    doc_out = usr_dir / "share" / "doc" / "ovpt-unleash"
+
+    for dir_path in (
+        debian_dir,
+        usr_dir,
+        bin_out,
+        usr_dir / "share",
+        apps_out,
+        usr_dir / "share" / "doc",
+        doc_out,
+    ):
+        dir_path.mkdir(parents=True, exist_ok=True)
+        dir_path.chmod(0o755)
+
+    total_bytes = 0
+    for bin_name, bin_src in binaries.items():
+        _copy_with_mode(bin_src, bin_out / bin_name, 0o755)
+        total_bytes += bin_src.stat().st_size
+
+    desktop_entry = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Version=1.0\n"
+        "Name=OVPT Unleash\n"
+        "Comment=Local orchestrator for AI agents and bounded workflows\n"
+        "Exec=/usr/bin/unleash-gui\n"
+        "Icon=ovpt-unleash\n"
+        "Terminal=false\n"
+        "Categories=Development;Utility;\n"
+        "StartupWMClass=ovpt-unleash\n"
+    )
+    _write_text_with_mode(apps_out / "ovpt-unleash.desktop", desktop_entry, 0o644)
+    total_bytes += len(desktop_entry.encode("utf-8"))
+
+    for doc_name, doc_src in docs.items():
+        _copy_with_mode(doc_src, doc_out / doc_name, 0o644)
+        total_bytes += doc_src.stat().st_size
+
+    installed_kb = max(1, (total_bytes + 1023) // 1024)
+    control_text = (
+        "Package: ovpt-unleash\n"
+        f"Version: {deb_ver}\n"
+        f"Architecture: {arch}\n"
+        "Section: devel\n"
+        "Priority: optional\n"
+        "Maintainer: OVPT Unleash Maintainers\n"
+        f"Installed-Size: {installed_kb}\n"
+        f"Homepage: {REPOSITORY_URL}\n"
+        f"Depends: {LINUX_DEB_DEPENDS}\n"
+        "Description: OVPT Unleash local agent and workflow orchestrator\n"
+        " Local Rust daemon, SQLite state store, CLI, TUI, and Tauri desktop GUI\n"
+        " for bounded agent orchestration and reproducible workflows.\n"
+    )
+    _write_text_with_mode(debian_dir / "control", control_text, 0o644)
+    return output_dir
+
+
+def stage_macos_app(
+    tag: str,
+    bin_dir: Path,
+    repo_root: Path,
+    output_dir: Path,
+    *,
+    sbom_path: Path | None = None,
+    notices_path: Path | None = None,
+    commit: str | None = None,
+    applications_symlink: bool = False,
+) -> Path:
+    """Stage an unsigned macOS Apple Silicon OVPT Unleash.app bundle without stripping binaries."""
+    valid_tag = validate_tag(tag)
+    binaries, docs = _resolve_release_inputs(bin_dir, repo_root, sbom_path, notices_path)
+
+    _prepare_empty_dir(output_dir)
+
+    app_dir = output_dir / "OVPT Unleash.app"
+    contents_dir = app_dir / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    helpers_dir = contents_dir / "Helpers"
+    resources_dir = contents_dir / "Resources"
+
+    for dir_path in (app_dir, contents_dir, macos_dir, helpers_dir, resources_dir):
+        dir_path.mkdir(parents=True, exist_ok=True)
+        dir_path.chmod(0o755)
+
+    short_version = (
+        valid_tag[1:]
+        if len(valid_tag) >= 2 and valid_tag[0] == "v" and valid_tag[1].isdigit()
+        else valid_tag
+    )
+    bundle_version = commit[:12] if commit else short_version
+
+    plist_payload = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "OVPT Unleash",
+        "CFBundleExecutable": "unleash-gui",
+        "CFBundleIdentifier": "org.ovpt.unleash",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "OVPT Unleash",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": short_version,
+        "CFBundleVersion": bundle_version,
+        "LSArchitecturePriority": ["arm64"],
+        "LSMinimumSystemVersion": "15.0",
+        "NSHighResolutionCapable": True,
+        "NSHumanReadableCopyright": "Copyright 2026 OVPT. Licensed under Apache-2.0.",
+        "NSSupportsAutomaticGraphicsSwitching": True,
+    }
+    plist_bytes = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=True)
+    plist_path = contents_dir / "Info.plist"
+    plist_path.write_bytes(plist_bytes)
+    plist_path.chmod(0o644)
+
+    # Copy exact bytes (do not strip macOS ARM64 binaries, preserving ad-hoc signatures).
+    _copy_with_mode(binaries["unleash-gui"], macos_dir / "unleash-gui", 0o755)
+    for helper in MACOS_HELPER_BINARIES:
+        _copy_with_mode(binaries[helper], helpers_dir / helper, 0o755)
+    for doc_name, doc_src in docs.items():
+        _copy_with_mode(doc_src, resources_dir / doc_name, 0o644)
+
+    if applications_symlink:
+        os.symlink("/Applications", output_dir / "Applications")
+
+    return app_dir
+
+
+def write_sha256sums(directory: Path) -> Path:
+    """Write a sorted GNU sha256sum manifest excluding SHA256SUMS itself."""
+    if not directory.is_dir():
+        raise NotADirectoryError(f"checksum directory does not exist: {directory}")
+
+    files = sorted(
+        (
+            entry
+            for entry in directory.iterdir()
+            if entry.is_file()
+            and not entry.is_symlink()
+            and entry.name != "SHA256SUMS"
+            and not entry.name.startswith(".")
+        ),
+        key=lambda p: p.name,
+    )
+    if not files:
+        raise ValueError(f"no release assets found in directory: {directory}")
+
+    lines = [f"{_sha256_file(path)}  {path.name}" for path in files]
+    sums_path = directory / "SHA256SUMS"
+    _write_text_with_mode(sums_path, "\n".join(lines) + "\n", 0o644)
+    return sums_path
+
+
+def _classify_asset_platform(filename: str) -> str:
+    if filename.endswith("-linux-x86_64.tar.gz") or filename.endswith("_amd64.deb"):
+        return "Linux x86_64"
+    if filename.endswith("-linux-aarch64.tar.gz") or filename.endswith("_arm64.deb"):
+        return "Linux ARM64 (`aarch64`)"
+    if filename.endswith("-macos-aarch64.tar.gz") or filename.endswith("-macos-aarch64.dmg"):
+        return "macOS Apple Silicon (`aarch64`)"
+    if (
+        filename.endswith("-source.tar.gz")
+        or filename in {"sbom.cdx.json", "THIRD-PARTY-LICENSES", "source-package-receipt.json"}
+    ):
+        return "Source & SBOM"
+    if filename == "SHA256SUMS":
+        return "Checksums"
+    return "Other"
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def render_notes(
+    tag: str,
+    commit: str,
+    *,
+    assets_dir: Path | None = None,
+    custom_notes: str = "",
+) -> str:
+    """Render structured Markdown release notes with honest unsigned status and checksums."""
+    valid_tag = validate_tag(tag)
+    clean_commit = commit.strip()
+    if not clean_commit or any(ch.isspace() for ch in clean_commit):
+        raise ValueError(f"invalid commit SHA: {commit!r}")
+
+    lines: list[str] = [
+        f"# OVPT Unleash {valid_tag}",
+        "",
+        f"- **Tag:** `{valid_tag}`",
+        f"- **Commit:** `{clean_commit}`",
+        "- **Signing & Attestation Status:** **Unsigned** (`EXT-DIST` / `EXT-OSS` pending)",
+        "",
+        "> [!WARNING]",
+        "> All artifacts in this release are **unsigned** while `EXT-DIST` and `EXT-OSS`",
+        "> remain unprovisioned: macOS Apple Silicon binaries carry only the compiler ad-hoc",
+        "> signature (not Developer ID signed or Apple notarized), `.deb` packages are unsigned,",
+        "> and Ed25519 updater manifests are not provisioned. `sbom.cdx.json` and",
+        "> `THIRD-PARTY-LICENSES` provide a deterministic lockfile-only offline inventory",
+        "> pending `EXT-OSS`.",
+        "",
+    ]
+
+    if custom_notes.strip():
+        lines.extend(
+            [
+                "## Release Notes",
+                "",
+                custom_notes.strip(),
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "## Release Assets",
+            "",
+        ]
+    )
+
+    if assets_dir is not None and assets_dir.is_dir():
+        asset_files = sorted(
+            (
+                p
+                for p in assets_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and not p.name.startswith(".")
+            ),
+            key=lambda p: (_classify_asset_platform(p.name), p.name),
+        )
+    else:
+        asset_files = []
+
+    if asset_files:
+        lines.extend(
+            [
+                "| Platform | Asset | Size | SHA-256 |",
+                "| --- | --- | ---: | --- |",
+            ]
+        )
+        for asset in asset_files:
+            platform = _classify_asset_platform(asset.name)
+            size_label = _format_size(asset.stat().st_size)
+            digest = _sha256_file(asset)
+            lines.append(
+                f"| {platform} | `{asset.name}` | {size_label} | `{digest}` |"
+            )
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "Multi-platform archives, installers, reproducible source tarball, CycloneDX 1.5 SBOM, and `SHA256SUMS`.",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "## Verification",
+            "",
+            "Download the desired assets along with `SHA256SUMS` and verify integrity:",
+            "",
+            "```sh",
+            "sha256sum -c SHA256SUMS",
+            "# On macOS:",
+            "shasum -a 256 -c SHA256SUMS",
+            "```",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate-tag", help="Validate a custom release tag")
+    p_val.add_argument("tag", help="Release tag to validate")
+
+    p_debv = sub.add_parser(
+        "debian-version", help="Normalize a release tag to a valid Debian version"
+    )
+    p_debv.add_argument("tag", help="Release tag to normalize")
+
+    p_tar = sub.add_parser(
+        "package-tarball", help="Package binaries and legal/SBOM metadata into .tar.gz"
+    )
+    p_tar.add_argument("--tag", required=True)
+    p_tar.add_argument("--target", required=True)
+    p_tar.add_argument("--bin-dir", required=True, type=Path)
+    p_tar.add_argument("--repo-root", required=True, type=Path)
+    p_tar.add_argument("--output", required=True, type=Path)
+    p_tar.add_argument("--sbom", type=Path, default=None)
+    p_tar.add_argument("--notices", type=Path, default=None)
+    p_tar.add_argument("--mtime", type=int, default=0)
+
+    p_deb = sub.add_parser(
+        "stage-deb", help="Stage a Debian package directory for dpkg-deb"
+    )
+    p_deb.add_argument("--tag", required=True)
+    p_deb.add_argument("--arch", required=True, choices=VALID_DEB_ARCHES)
+    p_deb.add_argument("--bin-dir", required=True, type=Path)
+    p_deb.add_argument("--repo-root", required=True, type=Path)
+    p_deb.add_argument("--output-dir", required=True, type=Path)
+    p_deb.add_argument("--sbom", type=Path, default=None)
+    p_deb.add_argument("--notices", type=Path, default=None)
+
+    p_mac = sub.add_parser(
+        "stage-macos-app", help="Stage OVPT Unleash.app bundle for macOS Apple Silicon"
+    )
+    p_mac.add_argument("--tag", required=True)
+    p_mac.add_argument("--bin-dir", required=True, type=Path)
+    p_mac.add_argument("--repo-root", required=True, type=Path)
+    p_mac.add_argument("--output-dir", required=True, type=Path)
+    p_mac.add_argument("--sbom", type=Path, default=None)
+    p_mac.add_argument("--notices", type=Path, default=None)
+    p_mac.add_argument("--commit", default=None)
+    p_mac.add_argument("--applications-symlink", action="store_true")
+
+    p_sums = sub.add_parser(
+        "write-sha256sums", help="Write sorted SHA256SUMS for a directory of assets"
+    )
+    p_sums.add_argument("--dir", required=True, type=Path)
+
+    p_notes = sub.add_parser(
+        "render-notes", help="Render structured Markdown release notes"
+    )
+    p_notes.add_argument("--tag", required=True)
+    p_notes.add_argument("--commit", required=True)
+    p_notes.add_argument("--assets-dir", type=Path, default=None)
+    p_notes.add_argument("--notes", default="")
+    p_notes.add_argument("--notes-file", type=Path, default=None)
+    p_notes.add_argument("--output", type=Path, default=None)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "validate-tag":
+            print(validate_tag(args.tag))
+        elif args.command == "debian-version":
+            print(debian_version(args.tag))
+        elif args.command == "package-tarball":
+            out = package_tarball(
+                args.tag,
+                args.target,
+                args.bin_dir,
+                args.repo_root,
+                args.output,
+                sbom_path=args.sbom,
+                notices_path=args.notices,
+                mtime=args.mtime,
+            )
+            print(out)
+        elif args.command == "stage-deb":
+            out = stage_deb(
+                args.tag,
+                args.arch,
+                args.bin_dir,
+                args.repo_root,
+                args.output_dir,
+                sbom_path=args.sbom,
+                notices_path=args.notices,
+            )
+            print(out)
+        elif args.command == "stage-macos-app":
+            out = stage_macos_app(
+                args.tag,
+                args.bin_dir,
+                args.repo_root,
+                args.output_dir,
+                sbom_path=args.sbom,
+                notices_path=args.notices,
+                commit=args.commit,
+                applications_symlink=args.applications_symlink,
+            )
+            print(out)
+        elif args.command == "write-sha256sums":
+            out = write_sha256sums(args.dir)
+            print(out)
+        elif args.command == "render-notes":
+            notes_text = args.notes
+            if args.notes_file is not None:
+                notes_text = args.notes_file.read_text(encoding="utf-8")
+            rendered = render_notes(
+                args.tag,
+                args.commit,
+                assets_dir=args.assets_dir,
+                custom_notes=notes_text,
+            )
+            if args.output is not None:
+                _write_text_with_mode(args.output, rendered, 0o644)
+            else:
+                sys.stdout.write(rendered)
+    except (ValueError, FileNotFoundError, FileExistsError, NotADirectoryError) as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
