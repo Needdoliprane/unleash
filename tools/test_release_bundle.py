@@ -153,7 +153,9 @@ class ReleaseBundleTests(unittest.TestCase):
         mod = load_release_bundle()
         cases = {
             "v0.1.0": "0.1.0",
-            "v1.2.3-rc.1": "1.2.3-rc.1",
+            "v1.2.3-rc.1": "1.2.3~rc.1",
+            "1.2.3-alpha.2": "1.2.3~alpha.2",
+            "v1.2.3-pre-release.1": "1.2.3~pre-release.1",
             "v1.2.3~rc.1": "1.2.3~rc.1",
             "0.2.0": "0.2.0",
             "2026.12.04": "2026.12.04",
@@ -169,6 +171,19 @@ class ReleaseBundleTests(unittest.TestCase):
         for bad in ("", "v1.0\n", "bad tag"):
             with self.assertRaises(ValueError):
                 mod.debian_version(bad)
+
+    @unittest.skipUnless(shutil.which("dpkg"), "requires Debian version comparison")
+    def test_debian_prerelease_can_upgrade_to_the_final_tag(self):
+        mod = load_release_bundle()
+        final = mod.debian_version("v1.0.0")
+        for tag in ("v1.0.0-rc.1", "1.0.0-beta.2", "v1.0.0-pre-release.1"):
+            with self.subTest(tag=tag):
+                candidate = mod.debian_version(tag)
+                result = subprocess.run(
+                    ["dpkg", "--compare-versions", candidate, "lt", final],
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, f"{candidate} must sort before {final}")
 
     def test_package_tarball_layout_modes_sorting_and_reproducibility(self):
         mod = load_release_bundle()
@@ -232,7 +247,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
             control = (stage_dir / "DEBIAN" / "control").read_text(encoding="utf-8")
             self.assertIn("Package: ovpt-unleash\n", control)
-            self.assertIn("Version: 0.1.0-rc.1\n", control)
+            self.assertIn("Version: 0.1.0~rc.1\n", control)
             self.assertIn("Architecture: arm64\n", control)
             self.assertIn("Section: devel\n", control)
             self.assertIn("Priority: optional\n", control)
@@ -416,7 +431,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res_deb.returncode, 0, res_deb.stderr)
-            self.assertEqual(res_deb.stdout.strip(), "0.3.0-rc.2")
+            self.assertEqual(res_deb.stdout.strip(), "0.3.0~rc.2")
 
             dist_dir = tmp_path / "dist"
             dist_dir.mkdir()
