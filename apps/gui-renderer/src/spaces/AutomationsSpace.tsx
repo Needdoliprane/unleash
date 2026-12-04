@@ -883,6 +883,7 @@ export function AutomationsSpace({
         } else {
           setResumeNotice(null);
         }
+        return rev;
       } catch {
         if (activeDraftIdRef.current === targetDraftId && cached && fallbackMeta) {
           applySnapshotToForm({ ...cached, validationId: null, previewDigest: null }, null);
@@ -1214,7 +1215,10 @@ export function AutomationsSpace({
   );
 
   const syncDraftProjection = useCallback(
-    async (targetDraftId: string): Promise<{ revision: number; state: string } | null> => {
+    async (
+      targetDraftId: string,
+      adopt = true,
+    ): Promise<{ revision: number; state: string } | null> => {
       try {
         const resp = await transport.executeQuery("GetGuidedSetupDraft", {
           project_id: projectId,
@@ -1224,19 +1228,21 @@ export function AutomationsSpace({
         const rev = readOptionalNumber(rec, "revision");
         const state = readString(rec, "state", "draft");
         const hash = readOptionalString(rec, "content_hash");
-        if (hash) {
+        if (adopt && hash) {
           setDraftContentHash(hash);
           updateGuidedDraftProofs(transport, targetDraftId, { contentHash: hash });
         }
         if (rev !== null && rev > 0) {
-          setSetupDraftRevision(rev);
-          if (state === "applied") {
-            setDraftState("applied");
+          if (adopt) {
+            setSetupDraftRevision(rev);
+            if (state === "applied") {
+              setDraftState("applied");
+            }
+            updateGuidedDraftProofs(transport, targetDraftId, {
+              revision: rev,
+              state: state === "applied" ? "applied" : "draft",
+            });
           }
-          updateGuidedDraftProofs(transport, targetDraftId, {
-            revision: rev,
-            state: state === "applied" ? "applied" : "draft",
-          });
           return { revision: rev, state };
         }
         return null;
@@ -1459,14 +1465,41 @@ export function AutomationsSpace({
     let assumeCleanSave = !hasUnsavedEdits;
     try {
       let currentRev = setupDraftRevision;
-      const synced = await syncDraftProjection(draftId);
-      if (synced) {
-        if (synced.state === "applied") {
-          setStaleRecoveryError(null);
+      const synced = await syncDraftProjection(draftId, false);
+      if (!synced) {
+        setStaleRecoveryError({
+          code: null,
+          reasonCode: null,
+          message: "Lecture de la révision distante impossible ; réessayez avant de poursuivre.",
+        });
+        return;
+      }
+      if (synced.state === "applied") {
+        setStaleRecoveryError(null);
+        setDraftState("applied");
+        return;
+      }
+      if (synced.revision !== setupDraftRevision) {
+        if (hasUnsavedEdits) {
+          setStaleRecoveryError({
+            code: "RevisionConflict",
+            reasonCode: null,
+            message:
+              "Le brouillon a changé ailleurs. Vos modifications locales sont conservées ; relevez-les avant de recharger la version enregistrée.",
+          });
           return;
         }
-        currentRev = synced.revision;
+        const loadedRevision = await hydrateDraftFromDaemon(draftId);
+        if (loadedRevision !== synced.revision) {
+          setStaleRecoveryError({
+            code: "RevisionConflict",
+            reasonCode: null,
+            message: "La version distante a changé ou n'a pas pu être relue. Réessayez.",
+          });
+          return;
+        }
       }
+      currentRev = synced.revision;
       if (hasUnsavedEdits && !formValidationError) {
         const saveReceipt = await cmd.submitReceipt("SaveGuidedSetupDraft", {
           projectId,
@@ -1496,6 +1529,7 @@ export function AutomationsSpace({
     draftState,
     formValidationError,
     hasUnsavedEdits,
+    hydrateDraftFromDaemon,
     inspectSetupPreview,
     projectId,
     recovering,
@@ -2402,6 +2436,7 @@ export function AutomationsSpace({
           {hasUnsavedEdits && lastSavedSnapshot !== null ? (
             <Button
               className="control-button"
+              isDisabled={recovering}
               onPress={() => {
                 void hydrateDraftFromDaemon(lastSavedSnapshot.draftId, {
                   draftId: lastSavedSnapshot.draftId,
@@ -2416,7 +2451,11 @@ export function AutomationsSpace({
             </Button>
           ) : null}
           {draftState !== "uncreated" ? (
-            <Button className="control-button" onPress={handleResetNewDraft}>
+            <Button
+              className="control-button"
+              isDisabled={recovering}
+              onPress={handleResetNewDraft}
+            >
               Nouvelle préparation
             </Button>
           ) : null}
@@ -2456,7 +2495,11 @@ export function AutomationsSpace({
         ))}
       </div>
 
-      <section className="space-subcard" aria-label={`Préparation guidée étape ${String(step)}`}>
+      <fieldset
+        className="space-subcard q20-recovery-fieldset"
+        aria-label={`Préparation guidée étape ${String(step)}`}
+        disabled={recovering}
+      >
         {step === 1 ? (
           <>
             <h3>Choisir le gabarit et nommer la préparation</h3>
@@ -2939,7 +2982,7 @@ export function AutomationsSpace({
         {visiblePreviewPanel}
 
         {technicalDetailsBlock}
-      </section>
+      </fieldset>
 
       {embeddedInOverview ? (
         <details className="q20-tech-details">

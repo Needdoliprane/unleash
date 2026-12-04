@@ -1351,6 +1351,11 @@ body,
   border-top: 2px solid var(--color-accent-border);
 }
 
+.q20-recovery-fieldset {
+  min-width: 0;
+  margin: 0;
+}
+
 .q20-step-nav {
   display: flex;
   flex-wrap: wrap;
