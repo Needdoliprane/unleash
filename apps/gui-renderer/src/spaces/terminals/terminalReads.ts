@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import {
+  asOptionalRecord,
+  asRecord,
+  decodeRecordList,
+  isValidUuid,
+  readNumber,
+  readOptionalString,
+  readString,
+} from "../shared";
+
+export type ProcessRow = {
+  readonly terminalId: string | null;
+  readonly processRunUuid: string;
+  readonly worktree: string;
+  readonly directory: string;
+  readonly label: string | null;
+  readonly leaseId: string | null;
+  readonly fence: number;
+  readonly controlRevision: number;
+  readonly nextInputSeq: number;
+  readonly state: string;
+};
+
+type LogPage = {
+  readonly offset: number;
+  readonly nextOffset: number | null;
+  readonly lines: string[];
+};
+
+type RecoveryItemRow = {
+  readonly actionId: string;
+  readonly projectId: string | null;
+  readonly state: string;
+  readonly classification: string;
+  readonly reconcileStrategy: string;
+  readonly lastDispatchId: string | null;
+  readonly reason: string;
+  readonly revision: number;
+};
+
+export type ReconcileOutcomeChoice =
+  "confirmed_failure_no_effect" | "still_running" | "conflict" | "unknown" | "confirmed_success";
+
+export type HumanDispositionChoice =
+  "" | "abandon_effect" | "accept_risk_retry" | "external_effect_confirmed_by_evidence";
+
+export function decodeProcesses(value: unknown): ProcessRow[] {
+  return decodeRecordList(value, ["processes", "items"]).map((rec, idx) => {
+    const terminalId = readOptionalString(rec, "terminal_id");
+    const fence = readNumber(rec, "fence", readNumber(rec, "resource_fence", 1));
+    const directory = readString(rec, "cwd_canonical", "");
+    const worktree = readString(rec, "worktree", directory || "local");
+    const path = directory || worktree;
+    const directoryName = /[\\/]/u.test(path)
+      ? path
+          .replace(/[\\/]+$/u, "")
+          .split(/[\\/]/u)
+          .at(-1)
+      : null;
+    return {
+      terminalId: terminalId && isValidUuid(terminalId) ? terminalId : null,
+      processRunUuid: readString(rec, "process_run_uuid", `proc-${String(idx)}`),
+      worktree,
+      directory,
+      label: directoryName && !isValidUuid(directoryName) ? directoryName : null,
+      leaseId: readOptionalString(rec, "lease_id"),
+      fence,
+      controlRevision: readNumber(rec, "control_revision", readNumber(rec, "revision", fence)),
+      nextInputSeq: readNumber(rec, "next_input_seq", 1),
+      state: readString(rec, "state", "running"),
+    };
+  });
+}
+
+export function decodeTerminalLog(value: unknown): LogPage {
+  const rec = asRecord(value);
+  const logObj = asOptionalRecord(rec.log);
+  let lines: string[] | null = null;
+
+  if (typeof rec.text === "string") {
+    lines = rec.text.length > 0 ? rec.text.split("\n") : [];
+  } else if (Array.isArray(rec.lines)) {
+    lines = rec.lines.map((line) => (typeof line === "string" ? line : JSON.stringify(line)));
+  } else if (logObj && Array.isArray(logObj.segments)) {
+    const decoder = new TextDecoder();
+    const text = logObj.segments
+      .map((seg) => {
+        const s = asOptionalRecord(seg);
+        if (!s || !Array.isArray(s.bytes)) {
+          return "";
+        }
+        const bytes = new Uint8Array(
+          s.bytes.filter((b): b is number => typeof b === "number" && Number.isInteger(b)),
+        );
+        return decoder.decode(bytes);
+      })
+      .join("");
+    lines = text.length > 0 ? text.split("\n") : [];
+  }
+
+  if (lines === null) {
+    throw new Error("Journal terminal illisible");
+  }
+
+  const nextOffset =
+    typeof rec.next_offset === "number"
+      ? rec.next_offset
+      : logObj && typeof logObj.next_offset === "number"
+        ? logObj.next_offset
+        : typeof rec.durable_log_seq === "number"
+          ? rec.durable_log_seq
+          : logObj && typeof logObj.durable_watermark_seq === "number"
+            ? logObj.durable_watermark_seq
+            : null;
+
+  return {
+    offset: readNumber(rec, "offset", readNumber(rec, "after_offset", 0)),
+    nextOffset,
+    lines,
+  };
+}
+
+export function decodeRecovery(value: unknown): RecoveryItemRow[] {
+  return decodeRecordList(value, ["items", "pending_unknown_actions"]).flatMap((rec) => {
+    const actionId = readOptionalString(rec, "action_id");
+    const state = readString(rec, "state", "");
+    // `A04-015` / `A04-109` : ne lister dans la console de reprise que les actions
+    // véritablement en `outcome_unknown`, jamais l'historique observé résolu.
+    if (!actionId || state !== "outcome_unknown") {
+      return [];
+    }
+    return [
+      {
+        actionId,
+        projectId: readOptionalString(rec, "project_id"),
+        state,
+        classification: readString(rec, "classification", "unknown"),
+        reconcileStrategy: readString(rec, "reconcile_strategy", "observe_then_decide"),
+        lastDispatchId: readOptionalString(rec, "last_dispatch_id"),
+        reason: readString(rec, "reason", "Issue externe incertaine"),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
+}

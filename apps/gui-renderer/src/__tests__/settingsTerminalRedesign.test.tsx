@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { GuiCommandInput, NativeSecretImportSpec, QueryResponse } from "../ipc/types";
+import { SettingsSpace } from "../spaces/SettingsSpace";
+import { TerminalsSpace } from "../spaces/TerminalsSpace";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const GENERATION = "00000000-0000-4000-8000-000000000221";
+
+function query(result: unknown): QueryResponse {
+  return {
+    result,
+    request_id: GENERATION,
+    watermark: null,
+  };
+}
+
+function completed(input: GuiCommandInput) {
+  return {
+    command_id: input.command_id,
+    receipt_id: GENERATION,
+    aggregate_id: input.aggregate_id,
+    new_revision: input.expected_revision + 1,
+    state: "completed" as const,
+    event_cursor: { stream_id: GENERATION, sequence: 1 },
+    result_ref: null,
+    operation_id: null,
+    accepted_at: "2026-01-01T00:00:00Z",
+  };
+}
+
+describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () => {
+  it("permet de rejoindre le réglage de budget au clavier et soumet le montant exact", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: query([]),
+        ListProviderProfiles: query({ profiles: [], next_after_profile_id: null }),
+        GetDaemonStatus: query({ authority_generation: GENERATION, revision: 1, mode: "ready" }),
+        ReadSettings: query({
+          revision: 4,
+          execution_pool: { max_active_executions: 7 },
+        }),
+      },
+      commands: { SetSettings: completed },
+    });
+
+    render(<SettingsSpace transport={transport} />);
+    const tabs = within(screen.getByRole("tablist", { name: "Paramètres" }));
+    const models = tabs.getByRole("tab", { name: "Modèles IA" });
+    expect(tabs.getAllByRole("tab")).toHaveLength(4);
+    models.focus();
+    await user.keyboard("{ArrowRight}{ArrowRight}{Enter}");
+    expect(tabs.getByRole("tab", { name: "Budgets & Capacité" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    const button = screen.getByRole("button", { name: "Enregistrer le budget" });
+    expect(button).toBeDisabled();
+    await user.type(screen.getByRole("textbox", { name: "Nouveau plafond en USD" }), "12,345678");
+    await user.click(button);
+
+    expect(transport.commands("SetSettings")).toHaveLength(1);
+    expect(transport.commands("SetSettings")[0]?.request).toMatchObject({
+      project_id: null,
+      aggregate_id: GENERATION,
+      expected_revision: 4,
+      payload: {
+        scope_kind: "user",
+        scope_id: "default",
+        patch: {
+          budget_account: {
+            scope_type: "global",
+            scope_id: "global",
+            currency: "USD",
+            limit_micros: 12345678,
+          },
+        },
+      },
+    });
+  });
+
+  it("propose l’adresse locale du fournisseur et affiche l’issue autoritaire de la dernière sonde", async () => {
+    const user = userEvent.setup();
+    const profile = {
+      profile_id: GENERATION,
+      profile_version: 1,
+      profile_version_ref: `${GENERATION}@1`,
+      model: "modèle-local-fixture",
+      provider_kind: "lmstudio",
+      data_locality: "local_only",
+      qualification: "required",
+    };
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: query([]),
+        ListProviderProfiles: query({ profiles: [profile], next_after_profile_id: null }),
+        GetProviderProfile: query({
+          ...profile,
+          configuration_receipt_id: GENERATION,
+          latest_probe_outcome: { terminal_kind: "truncated" },
+          observations: [],
+        }),
+      },
+    });
+    render(<SettingsSpace transport={transport} />);
+
+    await user.click(await screen.findByRole("button", { name: /modèle-local-fixture/ }));
+    expect(await screen.findByText(/Dernière sonde · Génération tronquée/)).toBeVisible();
+    expect(screen.getAllByText(/LM Studio · Local uniquement/)).toHaveLength(2);
+    expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
+    expect(screen.queryByText("Prêt")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
+    const provider = screen.getByRole("combobox", { name: "Fournisseur" });
+    const endpoint = screen.getByLabelText("Adresse du serveur");
+    expect(endpoint).toHaveValue("http://127.0.0.1:11434");
+    await user.selectOptions(provider, "lmstudio");
+    expect(endpoint).toHaveValue("http://127.0.0.1:1234/v1");
+    await user.selectOptions(provider, "llama_cpp");
+    expect(endpoint).toHaveValue("http://127.0.0.1:8080/v1");
+    await user.clear(endpoint);
+    await user.type(endpoint, "http://127.0.0.1:9090/v1");
+    await user.selectOptions(provider, "lmstudio");
+    expect(endpoint).toHaveValue("http://127.0.0.1:9090/v1");
+    expect(transport.commands("TestProviderProfile")).toHaveLength(0);
+  });
+
+  it.each(["completed", "cancelled"] as const)(
+    "utilise le coffre natif et la version observée pour le cloud (%s)",
+    async (state) => {
+      const user = userEvent.setup();
+      const nativeImport = vi.fn((spec: NativeSecretImportSpec) =>
+        Promise.resolve({
+          state,
+          secret_ref_id: spec.secret_ref_id,
+          import_session_id: spec.import_session_id,
+          byte_length_accepted: state === "completed" ? 1 : 0,
+        }),
+      );
+      const transport = Object.assign(
+        new FixtureTransport({
+          queries: {
+            ListProjects: query([]),
+            ListProviderProfiles: query({ profiles: [], next_after_profile_id: null }),
+            GetProviderProfile: ({ payload }) => {
+              const profileId = payload.profile_id;
+              return query({
+                profile_id: profileId,
+                profile_version: 1,
+                profile_version_ref: `${String(profileId)}@1`,
+                configuration_receipt_id: GENERATION,
+                qualification: "required",
+                observations: [],
+              });
+            },
+          },
+          commands: {
+            BeginSecretImport: completed,
+            SetSecretReference: completed,
+            SetProviderProfile: completed,
+          },
+        }),
+        { completeNativeSecretImport: nativeImport },
+      );
+      transport.hold("GetProviderProfile");
+      const { container } = render(<SettingsSpace transport={transport} />);
+      await user.click(screen.getByRole("button", { name: "Ajouter un profil cloud" }));
+      expect(container.querySelector('input[type="password"]')).toBeNull();
+
+      const date = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+      await user.type(screen.getByRole("combobox", { name: "Modèle" }), "modele-fixture");
+      await user.type(screen.getByLabelText("Tarif d’entrée"), "1,23");
+      await user.type(screen.getByLabelText("Tarif de sortie"), "4,56789");
+      fireEvent.change(screen.getByLabelText("Valables jusqu’au"), { target: { value: date } });
+      await user.click(screen.getByRole("button", { name: "Importer la clé et enregistrer" }));
+
+      const begin = transport.commands("BeginSecretImport")[0]?.request;
+      expect(begin).toMatchObject({
+        project_id: null,
+        payload: {
+          namespace: "provider",
+          purpose: "api_key",
+          target_kind: "provider_profile",
+        },
+      });
+      const profileId = begin?.payload.target_id;
+      expect(profileId).toBeTypeOf("string");
+      expect(nativeImport).toHaveBeenCalledExactlyOnceWith({
+        import_session_id: begin?.aggregate_id,
+        secret_ref_id: profileId,
+        purpose: "api_key",
+        max_bytes: null,
+        prompt_label: "Clé API OpenAI",
+      });
+
+      if (state === "cancelled") {
+        expect(await screen.findByRole("alert")).toHaveTextContent("Import de la clé annulé.");
+        expect(transport.commands("SetSecretReference")).toHaveLength(0);
+        expect(transport.commands("SetProviderProfile")).toHaveLength(0);
+      } else {
+        expect(transport.commands("SetSecretReference")[0]?.request).toMatchObject({
+          aggregate_id: profileId,
+          project_id: null,
+          payload: {
+            secret_ref_id: profileId,
+            opaque_secret_ref: profileId,
+            target_id: profileId,
+          },
+        });
+        expect(transport.commands("SetProviderProfile")[0]?.request).toMatchObject({
+          aggregate_id: profileId,
+          project_id: null,
+          expected_revision: 0,
+          payload: {
+            model: "modele-fixture",
+            provider_kind: "openai",
+            dialect: { kind: "openai_responses", version: 1 },
+            auth: { kind: "secret_ref", secret_ref: profileId },
+            pricing: {
+              kind: "user_declared",
+              entry: {
+                input_micros_per_million: 1230000,
+                output_micros_per_million: 4567890,
+                valid_until_ms: Date.parse(`${date}T23:59:59.999Z`),
+              },
+            },
+          },
+        });
+        expect(screen.queryByText("Profil enregistré.")).not.toBeInTheDocument();
+        await act(() => transport.release("GetProviderProfile"));
+        expect(await screen.findByText("Profil enregistré.")).toBeVisible();
+      }
+      expect(transport.commands("TestProviderProfile")).toHaveLength(0);
+    },
+  );
+
+  it("ouvre la session en cours et conserve le journal propre à chaque session", async () => {
+    const user = userEvent.setup();
+    const runningId = "00000000-0000-4000-8000-000000000230";
+    const closedId = "00000000-0000-4000-8000-000000000231";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: query([{ project_id: GENERATION, name: "Atlas" }]),
+        ListProcesses: query({
+          items: [
+            {
+              terminal_id: closedId,
+              process_run_uuid: "00000000-0000-4000-8000-000000000232",
+              cwd_canonical: "/projets/atlas/atelier-ferme",
+              worktree: GENERATION,
+              state: "exited",
+            },
+            {
+              terminal_id: runningId,
+              process_run_uuid: "00000000-0000-4000-8000-000000000233",
+              cwd_canonical: "/projets/atlas/atelier-actif",
+              worktree: GENERATION,
+              state: "running",
+            },
+          ],
+        }),
+        InspectRecovery: query({ items: [] }),
+        ReadTerminalLog: ({ payload }) =>
+          query({
+            text:
+              payload.terminal_id === runningId ? "Sortie session active" : "Sortie session fermée",
+          }),
+      },
+    });
+
+    render(<TerminalsSpace transport={transport} />);
+    const sessions = await screen.findByRole("combobox", { name: "Session" });
+    expect(sessions).toHaveValue("atelier-actif");
+    expect(await screen.findByRole("region", { name: "Vue émulateur terminal" })).toBeVisible();
+    await user.click(screen.getByText("Sortie en texte", { selector: "summary" }));
+    const mirror = screen.getByLabelText("Journal textuel borné du terminal");
+    expect(mirror).toBeVisible();
+    await waitFor(() => {
+      expect(mirror).toHaveTextContent("Sortie session active");
+    });
+
+    transport.hold("ReadTerminalLog");
+    sessions.focus();
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: /atelier-ferme/ }));
+    expect(sessions).toHaveValue("atelier-ferme");
+    expect(mirror).not.toHaveTextContent("Sortie session active");
+    expect(transport.queries("ReadTerminalLog").at(-1)?.request).toMatchObject({
+      project_id: GENERATION,
+      payload: { terminal_id: closedId, after_offset: 0 },
+    });
+
+    await act(() => transport.release("ReadTerminalLog"));
+    await waitFor(() => {
+      expect(mirror).toHaveTextContent("Sortie session fermée");
+    });
+  });
+
+  it("présente le terminal en premier et laisse les sauvegardes repliées jusqu’à leur ouverture", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: query([]),
+        InspectRecovery: query({ items: [] }),
+        SearchEvents: query({ items: [] }),
+      },
+    });
+
+    render(<TerminalsSpace transport={transport} />);
+    expect(screen.getByTestId("terminal-empty-state")).toBeVisible();
+    const summary = screen.getByText("Sauvegardes et restauration", { selector: "summary" });
+    const details = summary.closest("details");
+    expect(details).not.toHaveAttribute("open");
+    await user.click(summary);
+    expect(details).toHaveAttribute("open");
+    expect(
+      within(await screen.findByRole("region", { name: "Sauvegardes et restauration" })).getByRole(
+        "button",
+        { name: "Créer une sauvegarde" },
+      ),
+    ).toBeVisible();
+    expect(transport.commands("RequestBackup")).toHaveLength(0);
+  });
+});

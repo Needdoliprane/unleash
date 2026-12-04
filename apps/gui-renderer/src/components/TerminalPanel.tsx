@@ -39,7 +39,7 @@ function fitColsForWidth(hostWidthPx: number): number {
   if (!Number.isFinite(hostWidthPx) || hostWidthPx <= 0) {
     return 64;
   }
-  return Math.max(40, Math.min(120, Math.floor(Math.max(160, hostWidthPx - 24) / 9)));
+  return Math.max(18, Math.min(120, Math.floor((hostWidthPx - 24) / 9)));
 }
 
 type TerminalPanelProps = {
@@ -67,7 +67,7 @@ export function TerminalPanel({
     lines: string[];
   }>({ key: "", lines: [] });
   const [lastReceipt, setLastReceipt] = useState<CommandReceipt | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>("Lecture bornée active");
+  const [statusMessage, setStatusMessage] = useState<string>("Lecture seule");
 
   const terminalKey = terminal
     ? `${terminal.terminalId ?? "proc"}:${terminal.processRunUuid}:${String(terminal.fence)}`
@@ -144,15 +144,12 @@ export function TerminalPanel({
 
   if (!terminal) {
     return (
-      <section className="panel-card" aria-labelledby="terminal-panel-title">
+      <section className="panel-card terminal-output-panel" aria-labelledby="terminal-panel-title">
         <div className="panel-header">
           <div>
             <h2 id="terminal-panel-title" className="panel-title">
-              Terminal interactif
+              Terminal
             </h2>
-            <p className="mono" style={{ margin: "4px 0 0 0" }}>
-              Aucun processus géré sélectionné
-            </p>
           </div>
           <span className="badge">Inactif</span>
         </div>
@@ -208,14 +205,14 @@ export function TerminalPanel({
   };
 
   return (
-    <section className="panel-card" aria-labelledby="terminal-panel-title">
+    <section className="panel-card terminal-output-panel" aria-labelledby="terminal-panel-title">
       <div className="panel-header">
         <div>
           <h2 id="terminal-panel-title" className="panel-title">
-            Terminal interactif
+            Terminal
           </h2>
-          <details className="space-muted">
-            <summary>Détails techniques</summary>
+          <details className="local-disclosure">
+            <summary>Détails techniques du terminal</summary>
             <p className="mono" style={{ margin: "4px 0 0 0" }}>
               process_run_uuid={terminal.processRunUuid} · worktree={terminal.worktree} · bail=
               {terminal.leaseId ?? "non acquis"} (barrière {terminal.fence})
@@ -223,7 +220,6 @@ export function TerminalPanel({
           </details>
         </div>
         <div className="header-meta">
-          <span className="badge badge-success">Séquences dangereuses bloquées</span>
           <span className="badge" role="status">
             {statusMessage}
           </span>
@@ -234,24 +230,16 @@ export function TerminalPanel({
         ref={xtermHostRef}
         className="xterm-host"
         data-testid="xterm-container"
+        role="region"
         aria-label="Vue émulateur terminal"
       />
 
-      <pre
-        className="mono"
-        aria-label="Journal textuel borné du terminal"
-        style={{
-          maxHeight: "110px",
-          overflowY: "auto",
-          margin: "8px 0",
-          padding: "8px",
-          borderRadius: "var(--radius-control)",
-          backgroundColor: "#11151d",
-          color: "#f5f5f0",
-        }}
-      >
-        {lines.join("\n")}
-      </pre>
+      <details className="local-disclosure terminal-text-view">
+        <summary>Sortie en texte</summary>
+        <pre className="mono space-code-preview" aria-label="Journal textuel borné du terminal">
+          {lines.join("\n")}
+        </pre>
+      </details>
 
       {showInput ? (
         <form
@@ -262,13 +250,13 @@ export function TerminalPanel({
           }}
         >
           <label className="space-field">
-            <span>Entrée terminal (seq={String(effectiveSeq)})</span>
+            <span>Commande</span>
             <input
               ref={ptyInputRef}
               className="control-input mono"
               data-testid="terminals-pty-input"
               value={commandInput}
-              placeholder="Commande sous lease actif…"
+              placeholder="Saisir une commande"
               onChange={(e) => {
                 setCommandInput(e.currentTarget.value);
               }}

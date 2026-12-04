@@ -16,13 +16,13 @@ describe("AC-F014-010 — Accessibilité clavier, ARIA, IME et thèmes", () => {
     fireEvent.click(themeToggle);
     expect(shell).toHaveAttribute("data-theme", "dark");
 
-    // Navigation clavier sur les 10 espaces
+    // Navigation dans les espaces
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(10);
+    expect(tabs).toHaveLength(13);
     const activityTab = screen.getByRole("tab", { name: /Activité/ });
     fireEvent.click(activityTab);
     expect(activityTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Activité et terminaux")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Terminaux" })).toBeVisible();
 
     // Composition IME japonaise sur le filtre agents : ne filtre pas avant compositionend
     const filterInput = screen.getByTestId("agent-filter-input");

@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { useCallback, useMemo, useState } from "react";
+import { Button } from "react-aria-components";
+import { SmartField } from "../../components/SmartField";
+import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
+import { useIpcRead } from "../../ipc/useIpcRead";
+import { newUuid } from "../../ipc/uuid";
+import {
+  CommandFeedbackBox,
+  QueryStateView,
+  decodeSecretRefs,
+  decodeRecordList,
+  extractErrorDetails,
+  formatEnumLabel,
+  isValidUuid,
+  readOptionalString,
+  readString,
+  useSpaceCommand,
+} from "../shared";
+
+function decodeConnectorTargets(value: unknown) {
+  return decodeRecordList(value, ["accounts", "connectors", "items"]).flatMap((record) => {
+    const id = readOptionalString(record, "account_id");
+    return id && record.provider === "notion"
+      ? [
+          {
+            id,
+            label: readString(record, "display_name", "Compte Notion"),
+            status: readString(record, "status", ""),
+          },
+        ]
+      : [];
+  });
+}
+
+export function NativeSecretsSettings({ transport }: { transport: TransportAdapter }) {
+  const [attempt, setAttempt] = useState(0);
+  const [targetPreset, setTargetPreset] = useState<"native_os_prompt" | "connector">(
+    "native_os_prompt",
+  );
+  const [namespace, setNamespace] = useState("providers.openai");
+  const [purpose, setPurpose] = useState("api_key");
+  const [newConnectorId, setNewConnectorId] = useState(() => newUuid());
+  const [selectedConnectorId, setConnectorTargetId] = useState<string | null>(null);
+  const connectorTargetId = selectedConnectorId ?? newConnectorId;
+  const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
+  const [nativeImportInFlight, setNativeImportInFlight] = useState(false);
+  const [nativeSecretStatus, setNativeSecretStatus] = useState<{
+    readonly kind: "pending" | "completed" | "error";
+    readonly message: string;
+  } | null>(null);
+  const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
+  const connectors = useIpcRead(
+    transport,
+    "ListConnectorAccounts",
+    targetPreset === "connector" ? emptyReq : null,
+    decodeConnectorTargets,
+    attempt,
+  );
+  const connectorOptions = connectors.state === "ready" ? connectors.data : [];
+  const secretRefsRead = useIpcRead(
+    transport,
+    "GetSecretReferenceStatus",
+    emptyReq,
+    decodeSecretRefs,
+    attempt,
+  );
+  const refresh = useCallback(() => {
+    setAttempt((n) => n + 1);
+  }, []);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
+
+  const refs = useMemo(
+    () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
+    [secretRefsRead],
+  );
+  const selectedRef = useMemo(() => {
+    if (selectedRefId) {
+      const found = refs.find((r) => r.refId === selectedRefId);
+      if (found) {
+        return found;
+      }
+    }
+    return refs[0] ?? null;
+  }, [refs, selectedRefId]);
+
+  const revocableUuid = selectedRef?.aggregateId ?? null;
+  const connectorTargetValid =
+    targetPreset !== "connector" || isValidUuid(connectorTargetId.trim());
+
+  return (
+    <section className="panel-card space-panel" aria-label="Import natif de secrets OS">
+      <div className="panel-header">
+        <div>
+          <h3 className="panel-title">Coffre de secrets</h3>
+          <p className="space-subtitle">La saisie se fait dans la fenêtre sécurisée du système.</p>
+        </div>
+        <Button className="control-button" onPress={refresh}>
+          Actualiser les références
+        </Button>
+      </div>
+
+      <QueryStateView
+        reading={secretRefsRead}
+        emptyCheck={(items) => items.length === 0}
+        emptyLabel="Aucune référence de secret enregistrée."
+        onRetry={refresh}
+      >
+        {(items) => (
+          <ul className="space-list">
+            {items.map((item) => (
+              <li
+                key={item.refId}
+                className="space-list-row"
+                data-selected={selectedRef?.refId === item.refId}
+              >
+                <div>
+                  <strong>{item.namespace}</strong>
+                  {item.purpose ? (
+                    <p className="space-subtitle">{formatEnumLabel(item.purpose)}</p>
+                  ) : null}
+                  <details className="local-disclosure">
+                    <summary>Détails techniques</summary>
+                    <p className="mono">{item.refId}</p>
+                    {item.targetKind ? <p>{formatEnumLabel(item.targetKind)}</p> : null}
+                    {item.targetId ? <p className="mono">{item.targetId}</p> : null}
+                  </details>
+                </div>
+                <div className="header-meta">
+                  <span className={item.status === "active" ? "badge badge-success" : "badge"}>
+                    {formatEnumLabel(item.status)}
+                  </span>
+                  <Button
+                    className="control-button"
+                    aria-pressed={selectedRef?.refId === item.refId}
+                    onPress={() => {
+                      setSelectedRefId(item.refId);
+                    }}
+                  >
+                    Sélectionner
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </QueryStateView>
+
+      <div className="space-inline-form">
+        <label className="space-field">
+          <span>Type de secret</span>
+          <select
+            aria-label="Type de secret"
+            className="control-input mono"
+            value={targetPreset}
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              if (next === "connector") {
+                setTargetPreset("connector");
+                setNamespace("connectors");
+                setPurpose("connector_auth");
+              } else {
+                setTargetPreset("native_os_prompt");
+                setNamespace("providers.openai");
+                setPurpose("api_key");
+              }
+            }}
+          >
+            <option value="native_os_prompt">Clé générale</option>
+            <option value="connector">Jeton Notion</option>
+          </select>
+        </label>
+        {targetPreset === "connector" ? (
+          <SmartField
+            label="Compte Notion"
+            value={connectorTargetId}
+            options={[
+              { value: newConnectorId, label: "Nouveau compte Notion" },
+              ...connectorOptions.map(({ id, label, status }) => ({
+                value: id,
+                label,
+                description: formatEnumLabel(status),
+                keywords: [id],
+              })),
+            ]}
+            disabled={nativeImportInFlight}
+            onValueChange={(id) => {
+              setConnectorTargetId(id || null);
+            }}
+          />
+        ) : null}
+      </div>
+      <details className="local-disclosure">
+        <summary>Paramètres avancés de l’import</summary>
+        <div className="space-form-grid">
+          <label className="space-field">
+            <span>Espace de noms</span>
+            <input
+              aria-label="Espace de noms"
+              className="control-input mono"
+              value={namespace}
+              onChange={(e) => {
+                setNamespace(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Usage</span>
+            <input
+              aria-label="Usage"
+              className="control-input mono"
+              value={purpose}
+              onChange={(e) => {
+                setPurpose(e.currentTarget.value);
+              }}
+            />
+          </label>
+          {targetPreset === "connector" ? (
+            <label className="space-field">
+              <span>Identifiant du compte</span>
+              <input
+                aria-label="Identifiant du compte"
+                className="control-input mono"
+                value={connectorTargetId}
+                onChange={(e) => {
+                  setConnectorTargetId(e.currentTarget.value);
+                }}
+              />
+            </label>
+          ) : null}
+        </div>
+        {targetPreset === "connector" ? (
+          <Button
+            className="control-button space-mt-2"
+            onPress={() => {
+              setNewConnectorId(newUuid());
+              setConnectorTargetId(null);
+            }}
+          >
+            Préparer un nouveau compte
+          </Button>
+        ) : null}
+      </details>
+
+      <div className="space-actions space-mt-2">
+        <Button
+          className="control-button control-button-primary"
+          isDisabled={!connectorTargetValid || nativeImportInFlight}
+          onPress={() => {
+            if (!connectorTargetValid || nativeImportInFlight) {
+              return;
+            }
+            const cleanTargetId = connectorTargetId.trim();
+            const isConnector = targetPreset === "connector";
+            const importSessionId = isConnector ? cleanTargetId : newUuid();
+            const cleanNamespace =
+              namespace.trim() || (isConnector ? "connectors" : "providers.openai");
+            const cleanPurpose = purpose.trim() || (isConnector ? "connector_auth" : "api_key");
+            const resolvedTargetKind = isConnector ? "connector" : "native_os_prompt";
+            const resolvedTargetId = isConnector ? cleanTargetId : importSessionId;
+            // Identifiant unique lié côté hôte Rust par `extract_begin_secret_import_meta`
+            const boundSecretRefId = resolvedTargetId;
+
+            setNativeImportInFlight(true);
+            setNativeSecretStatus({
+              kind: "pending",
+              message: "Ouverture de la fenêtre sécurisée…",
+            });
+
+            void (async () => {
+              try {
+                const beginReceipt = await cmd.submitReceipt("BeginSecretImport", {
+                  projectId: null,
+                  aggregateId: importSessionId,
+                  expectedRevision: 0,
+                  payload: isConnector
+                    ? {
+                        namespace: cleanNamespace,
+                        purpose: cleanPurpose,
+                        secret_kind: "bearer_token",
+                        target_kind: "connector",
+                        target_id: cleanTargetId,
+                      }
+                    : {
+                        namespace: cleanNamespace,
+                        purpose: cleanPurpose,
+                        target_kind: "native_os_prompt",
+                      },
+                });
+                if (!beginReceipt) {
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message:
+                      "La session d'import de secret n'a pas pu être initialisée auprès du daemon.",
+                  });
+                  return;
+                }
+
+                if (!transport.completeNativeSecretImport) {
+                  setNativeSecretStatus({
+                    kind: "pending",
+                    message:
+                      "Session d'import ouverte en attente de capture native OS : aucun secret n'a encore été saisi dans cette vue.",
+                  });
+                  return;
+                }
+
+                setNativeSecretStatus({
+                  kind: "pending",
+                  message:
+                    "Session ouverte — attente de saisie masquée hors WebView (fenêtre native OS)…",
+                });
+
+                const outcome = await transport.completeNativeSecretImport({
+                  import_session_id: importSessionId,
+                  secret_ref_id: boundSecretRefId,
+                  prompt_label: `${cleanNamespace} (${cleanPurpose})`,
+                  purpose: cleanPurpose,
+                  max_bytes: null,
+                });
+
+                if (outcome.state !== "completed") {
+                  const stateMessage =
+                    outcome.state === "cancelled"
+                      ? "Import annulé par l'opérateur : aucun secret enregistré."
+                      : outcome.state === "no_interactive_channel"
+                        ? "Aucun canal interactif OS disponible pour la saisie masquée (aucun repli WebView autorisé). Utilisez la CLI unleash pour importer ce secret."
+                        : outcome.state === "empty_rejected"
+                          ? "Entrée vide rejetée : aucun secret enregistré."
+                          : "Secret trop volumineux (> 64 Kio) : rejeté et zéroïsé.";
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message: stateMessage,
+                  });
+                  return;
+                }
+
+                const opaqueRef = outcome.secret_ref_id.startsWith("os-secret:")
+                  ? outcome.secret_ref_id
+                  : `os-secret:${outcome.secret_ref_id}`;
+                const bindReceipt = await cmd.submitReceipt("SetSecretReference", {
+                  projectId: null,
+                  aggregateId: boundSecretRefId,
+                  expectedRevision: 0,
+                  payload: {
+                    secret_ref_id: boundSecretRefId,
+                    opaque_secret_ref: opaqueRef,
+                    target_kind: resolvedTargetKind,
+                    target_id: resolvedTargetId,
+                    reason: "Capture native OS hors WebView confirmée",
+                  },
+                });
+                if (bindReceipt) {
+                  setNativeSecretStatus({
+                    kind: "completed",
+                    message: "Référence enregistrée dans le coffre.",
+                  });
+                } else {
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message:
+                      "Secret capturé côté OS mais échec d'enregistrement de la référence côté daemon.",
+                  });
+                }
+              } catch (err) {
+                setNativeSecretStatus({
+                  kind: "error",
+                  message: `Import natif interrompu : ${extractErrorDetails(err).message}`,
+                });
+              } finally {
+                setNativeImportInFlight(false);
+              }
+            })();
+          }}
+        >
+          Importer un secret
+        </Button>
+        <Button
+          className="control-button"
+          isDisabled={!revocableUuid || !selectedRef}
+          onPress={() => {
+            if (!revocableUuid || !selectedRef) {
+              return;
+            }
+            void cmd.submit("RevokeSecretReference", {
+              projectId: null,
+              aggregateId: revocableUuid,
+              expectedRevision: selectedRef.revision,
+              payload: { secret_ref_id: selectedRef.refId, revocation: "local_only" },
+            });
+          }}
+        >
+          Révoquer la référence
+        </Button>
+      </div>
+
+      {nativeSecretStatus ? (
+        <div
+          className={
+            nativeSecretStatus.kind === "error"
+              ? "space-error-box space-mt-2"
+              : nativeSecretStatus.kind === "completed"
+                ? "space-receipt-card space-mt-2"
+                : "space-warning-box space-mt-2"
+          }
+          role={nativeSecretStatus.kind === "error" ? "alert" : "status"}
+          data-testid="native-secret-status"
+        >
+          <span>{nativeSecretStatus.message}</span>
+        </div>
+      ) : null}
+
+      <CommandFeedbackBox
+        state={cmd.state}
+        testId="settings-command-feedback"
+        onRetryPreserved={() => {
+          void cmd.retryPreserved();
+        }}
+        onInspectReceipt={() => {
+          void cmd.inspectReceipt();
+        }}
+      />
+    </section>
+  );
+}
