@@ -1917,13 +1917,24 @@ async fn fun007_worker_eof_while_child_still_alive_reconciles_immediately_and_ne
     .await
     .expect("FUN-007: lingering child after stdout EOF must be terminated & reaped without leaking orphan");
 
+    // Once the lingering child is killed and reaped (SIGKILL), production worker
+    // neutralization (B8-WORKER-CHECKPOINT / A01-001) verifies the 4 CAS proofs,
+    // transitions the invocation to waiting_durable, and releases the execution slot.
+    let neutralized =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv1, "waiting_durable", &mut seq)
+            .await;
+    assert_eq!(neutralized.attempts.len(), 1);
+
     let ov_res = cli
         .query(&qry_env(&mut seq, None, "GetOverview", json!({})))
         .await
         .unwrap();
     let ov: GetOverviewResponse = serde_json::from_value(ov_res.result).unwrap();
     assert_eq!(ov.mode, DaemonMode::Ready);
-    assert_eq!(ov.active_slots, 1, "slot held during reconciling");
+    assert_eq!(
+        ov.active_slots, 0,
+        "slot released after verified post-kill worker neutralization"
+    );
 
     drop(cli);
     let report = handle
