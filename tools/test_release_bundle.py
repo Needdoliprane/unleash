@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -530,6 +531,64 @@ class ReleaseBundleTests(unittest.TestCase):
                 any("SPDX-License-Identifier: Apache-2.0" in ln for ln in head),
                 f"missing SPDX header in {path}",
             )
+
+    def test_release_workflow_requires_http_404_at_both_availability_checks(self):
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        blocks = extract_run_blocks_from_text(workflow)
+        validate = next(block for block in blocks if 'VALID_TAG="$(' in block)
+        publish = next(block for block in blocks if "# Fail-closed guard:" in block)
+        publish_guard = publish.split("# Fail-closed guard:", 1)[1].split("gh_args=(", 1)[0]
+        # The first line is the rest of the comment. The publishing command is excluded.
+        publish_guard = "set -euo pipefail\n" + textwrap.dedent(publish_guard.split("\n", 1)[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp)
+            fake_gh = fixture / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n" + textwrap.dedent("""\
+                import os
+                import sys
+                target = "release" if any("releases/tags" in a or a == "release"
+                                         for a in sys.argv[1:]) else "tag"
+                status = int(os.environ[target.upper() + "_STATUS"])
+                if "--include" in sys.argv:
+                    print(f"HTTP/2.0 {status}" if status else "unavailable")
+                    print()
+                if status == 404:
+                    print("gh: Not Found (HTTP 404)", file=sys.stderr)
+                elif status == 200:
+                    print('{"ref":"refs/tags/v1.0.0"}')
+                else:
+                    print("gh: request id x404x (HTTP 503)", file=sys.stderr)
+                sys.exit(0 if status == 200 else 1)
+                """),
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o700)
+            for name, block in (("validate", validate), ("publish", publish_guard)):
+                for tag, release, expected in (
+                    (404, 404, 0), (200, 404, 1), (404, 200, 1),
+                    (503, 404, 1), (404, 503, 1), (0, 404, 1), (404, 0, 1),
+                ):
+                    with self.subTest(stage=name, tag=tag, release=release):
+                        result = subprocess.run(
+                            ["bash", "-c", block],
+                            cwd=WORKTREE_ROOT,
+                            env={
+                                "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
+                                "TAG": "v1.0.0",
+                                "INPUT_TAG": "v1.0.0",
+                                "INCLUDE_LINUX_ARM64": "false",
+                                "GITHUB_REPOSITORY": "synthetic/unleash",
+                                "GITHUB_OUTPUT": str(fixture / "output"),
+                                "TAG_STATUS": str(tag),
+                                "RELEASE_STATUS": str(release),
+                            },
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
 
     def test_release_workflow_security_pinning_and_deliverables(self):
         self.assertTrue(WORKFLOW_PATH.is_file(), f"missing workflow: {WORKFLOW_PATH}")
