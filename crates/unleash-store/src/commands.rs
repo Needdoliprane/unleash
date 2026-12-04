@@ -2887,6 +2887,15 @@ fn apply_command_mutation(
                 patch,
                 config.id_generator.as_ref(),
             )?;
+            let budget_account_updated = patch
+                .extra_typed
+                .as_ref()
+                .is_some_and(|extra| extra.contains_key("budget_account"));
+            if budget_account_updated {
+                crate::provider_probe_generation::placement::refresh_waiting_remote_probes(
+                    tx, config, now_ms,
+                )?;
+            }
             let (binding, policy) = match mutation {
                 CommandMutation::SetSettingsWithModelConfiguration {
                     binding, policy, ..
@@ -3362,41 +3371,67 @@ fn apply_command_mutation(
             reason,
             expected_source_epoch,
             expected_source_fence,
-        } => tx_reconcile_action(
-            tx,
-            now_ms,
-            daemon.daemon_epoch,
-            expected_rev,
-            cmd_id,
-            *action_id,
-            caller,
-            *outcome,
-            *evidence_digest,
-            *receipt_hash,
-            reason,
-            *expected_source_epoch,
-            *expected_source_fence,
-            generated_events,
-        ),
+        } => {
+            let new_rev = tx_reconcile_action(
+                tx,
+                now_ms,
+                daemon.daemon_epoch,
+                expected_rev,
+                cmd_id,
+                *action_id,
+                caller,
+                *outcome,
+                *evidence_digest,
+                *receipt_hash,
+                reason,
+                *expected_source_epoch,
+                *expected_source_fence,
+                generated_events,
+            )?;
+            if matches!(
+                outcome,
+                ReconcileOutcome::ConfirmedSuccess | ReconcileOutcome::ConfirmedFailureNoEffect
+            ) {
+                reconcile_action_domain_resources_tx(tx, config, now_ms, *action_id, *outcome)?;
+            }
+            Ok(new_rev)
+        }
         CommandMutation::ResolveActionOutcome {
             action_id,
             caller,
             disposition,
             reason,
             evidence_ref,
-        } => tx_resolve_action_outcome(
-            tx,
-            now_ms,
-            expected_rev,
-            cmd_id,
-            receipt_id,
-            *action_id,
-            caller,
-            *disposition,
-            reason,
-            evidence_ref.as_deref(),
-            generated_events,
-        ),
+        } => {
+            let new_rev = tx_resolve_action_outcome(
+                tx,
+                now_ms,
+                expected_rev,
+                cmd_id,
+                receipt_id,
+                *action_id,
+                caller,
+                *disposition,
+                reason,
+                evidence_ref.as_deref(),
+                generated_events,
+            )?;
+            release_probe_domain_resources_tx(
+                tx,
+                config,
+                now_ms,
+                *action_id,
+                Some("outcome_unknown"),
+                false,
+            )?;
+            reconcile_integration_publication_tx(
+                tx,
+                now_ms,
+                *action_id,
+                IntegrationPublicationResolution::Disposition(*disposition),
+            )?;
+            Ok(new_rev)
+        }
         CommandMutation::ResolveActionApproval {
             action_id,
             caller,
@@ -3613,4 +3648,239 @@ pub(crate) fn tx_purge_expired_command_receipts(
     Ok(ReceiptPurgeReport::Purged {
         tombstoned_count: count,
     })
+}
+
+#[derive(Clone, Copy)]
+enum IntegrationPublicationResolution {
+    Reconcile(ReconcileOutcome),
+    Disposition(ActionOutcomeDisposition),
+}
+
+fn reconcile_action_domain_resources_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    action_id: ActionId,
+    outcome: ReconcileOutcome,
+) -> Result<(), StoreError> {
+    let (transport_state, release_budget_no_effect) = match outcome {
+        ReconcileOutcome::ConfirmedSuccess => (Some("effect_observed"), false),
+        ReconcileOutcome::ConfirmedFailureNoEffect => (Some("confirmed_failure_no_effect"), true),
+        _ => return Ok(()),
+    };
+    release_probe_domain_resources_tx(
+        tx,
+        config,
+        now_ms,
+        action_id,
+        transport_state,
+        release_budget_no_effect,
+    )?;
+    reconcile_integration_publication_tx(
+        tx,
+        now_ms,
+        action_id,
+        IntegrationPublicationResolution::Reconcile(outcome),
+    )
+}
+
+fn reconcile_integration_publication_tx(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    action_id: ActionId,
+    resolution: IntegrationPublicationResolution,
+) -> Result<(), StoreError> {
+    use rusqlite::OptionalExtension;
+
+    let action_str = action_id.to_string();
+    let row: Option<(String, String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT ip.publication_id, ip.lease_id, ip.reconciliation_status, a.resource_lease_id
+             FROM integration_publications ip
+             JOIN actions a ON a.action_id = ip.action_id
+             WHERE ip.action_id = ?1
+               AND ip.state IN ('intended', 'in_flight', 'outcome_unknown')",
+            [&action_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+
+    let Some((pub_id, pub_lease_str, existing_status, action_lease_str)) = row else {
+        return Ok(());
+    };
+
+    let preserved_success_status = match existing_status.as_deref() {
+        Some("desired_state_present") => "desired_state_present",
+        Some("candidate_included") => "candidate_included",
+        _ => "effect_observed",
+    };
+
+    let next_rec_status = match resolution {
+        IntegrationPublicationResolution::Reconcile(ReconcileOutcome::ConfirmedSuccess)
+        | IntegrationPublicationResolution::Disposition(
+            ActionOutcomeDisposition::ExternalEffectConfirmedByEvidence,
+        ) => preserved_success_status,
+        IntegrationPublicationResolution::Reconcile(ReconcileOutcome::ConfirmedFailureNoEffect)
+        | IntegrationPublicationResolution::Disposition(
+            ActionOutcomeDisposition::AbandonEffect | ActionOutcomeDisposition::AcceptRiskRetry,
+        ) => "target_diverged",
+        IntegrationPublicationResolution::Reconcile(_) => return Ok(()),
+    };
+
+    tx.execute(
+        "UPDATE integration_publications
+         SET state = 'reconciled',
+             reconciliation_status = ?1,
+             revision = revision + 1,
+             updated_at_ms = ?2
+         WHERE publication_id = ?3
+           AND state IN ('intended', 'in_flight', 'outcome_unknown')",
+        rusqlite::params![next_rec_status, now_ms.as_i64(), &pub_id],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+
+    let leases_to_release: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT lease_id FROM resource_leases
+                 WHERE state IN ('held', 'suspect', 'reconciling')
+                   AND (lease_id = ?1 OR (?2 IS NOT NULL AND lease_id = ?2))",
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        let rows = stmt
+            .query_map(rusqlite::params![pub_lease_str, action_lease_str], |r| {
+                r.get(0)
+            })
+            .map_err(StoreError::from_rusqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(StoreError::from_rusqlite)?);
+        }
+        out
+    };
+    for lease_str in leases_to_release {
+        let lease_id: unleash_domain::LeaseId = lease_str.parse()?;
+        crate::leases::tx_release_lease(tx, lease_id)?;
+    }
+
+    Ok(())
+}
+
+fn release_probe_domain_resources_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    action_id: ActionId,
+    transport_state: Option<&str>,
+    release_budget_no_effect: bool,
+) -> Result<(), StoreError> {
+    use rusqlite::OptionalExtension;
+
+    let action_str = action_id.to_string();
+    let probe_id_str: Option<String> = tx
+        .query_row(
+            "SELECT probe_id FROM provider_probe_contexts WHERE action_id = ?1
+             UNION ALL
+             SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id = ?1
+             LIMIT 1",
+            [&action_str],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+
+    let Some(probe_id_str) = probe_id_str else {
+        return Ok(());
+    };
+
+    if let Some(transport_state) = transport_state {
+        tx.execute(
+            "UPDATE action_dispatches
+             SET ended_at_ms = COALESCE(ended_at_ms, ?1),
+                 transport_state = ?2
+             WHERE action_id = ?3 AND ended_at_ms IS NULL",
+            rusqlite::params![now_ms.as_i64(), transport_state, &action_str],
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    }
+
+    let active_reservations: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT reservation_id FROM capacity_reservations
+                 WHERE owner_type = 'provider_probe' AND owner_id = ?1
+                   AND state IN ('held', 'reconciling')",
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        let rows = stmt
+            .query_map([&probe_id_str], |r| r.get(0))
+            .map_err(StoreError::from_rusqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(StoreError::from_rusqlite)?);
+        }
+        out
+    };
+    for res_str in active_reservations {
+        let res_id: unleash_domain::ReservationId = res_str.parse()?;
+        crate::budgets::tx_release_capacity_reservation_verified(tx, now_ms, res_id)?;
+    }
+
+    let action_lease: Option<String> = tx
+        .query_row(
+            "SELECT resource_lease_id FROM actions WHERE action_id = ?1",
+            [&action_str],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?
+        .flatten();
+    let active_leases: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT lease_id FROM resource_leases
+                 WHERE state IN ('held', 'suspect', 'reconciling')
+                   AND ((owner_type = 'provider_probe' AND owner_id = ?1)
+                        OR (?2 IS NOT NULL AND lease_id = ?2))",
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        let rows = stmt
+            .query_map(rusqlite::params![&probe_id_str, action_lease], |r| r.get(0))
+            .map_err(StoreError::from_rusqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(StoreError::from_rusqlite)?);
+        }
+        out
+    };
+    for lease_str in active_leases {
+        let lease_id: unleash_domain::LeaseId = lease_str.parse()?;
+        crate::leases::tx_release_lease(tx, lease_id)?;
+    }
+
+    if release_budget_no_effect {
+        crate::budgets::tx_release_action_budget_if_open(tx, action_id)?;
+    } else {
+        let has_held_budget: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM budget_reservations WHERE action_id = ?1 AND state = 'held')",
+                [&action_str],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        if has_held_budget {
+            crate::budgets::tx_mark_action_budget_unknown(tx, action_id)?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE provider_probes
+         SET state = 'ended', wait_reason = NULL, admission_class = NULL, revision = revision + 1
+         WHERE probe_id = ?1 AND state IN ('queued', 'admitted', 'running', 'reconciling')",
+        [&probe_id_str],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+
+    crate::provider_probe_generation::placement::refresh_waiting_remote_probes(tx, config, now_ms)
 }

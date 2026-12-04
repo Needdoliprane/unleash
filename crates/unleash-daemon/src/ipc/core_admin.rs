@@ -708,7 +708,7 @@ async fn query_health(
     let store = Arc::clone(&state.store);
     let search_paths = state.browser_search_paths.clone();
     let mode_mem = state.current_mode();
-    let (daemon_row, watermark, dead_letters, wal, sqlite_manifest, browser_runtimes) =
+    let (daemon_row, watermark, dead_letters, wal, sqlite_manifest) =
         tokio::task::spawn_blocking(move || {
             let dl = store.list_dead_letters()?;
             let wal = store.wal_telemetry();
@@ -718,12 +718,26 @@ async fn query_health(
                 let wm = read_watermark_conn(conn, row.stream_id)?;
                 Ok((row, wm))
             })?;
-            let inventory = unleash_browser::inventory_local_runtimes(&search_paths);
-            Ok::<_, StoreError>((snap.0, snap.1, dl, wal, manifest, inventory))
+            Ok::<_, StoreError>((snap.0, snap.1, dl, wal, manifest))
         })
         .await
         .map_err(|e| internal_ipc_error(&format!("Join error GetHealth: {e}"), None))?
         .map_err(|e| store_error_to_ipc_error(&e, None))?;
+    // Inventaire hors de la fermeture Store et borné dans le temps (ENG-ASYNC-003) :
+    // une métadonnée/entrée bloquante ne doit ni retenir le Store ni suspendre l'arrêt.
+    let inventory_task = tokio::task::spawn_blocking(move || {
+        unleash_browser::inventory_local_runtimes(&search_paths)
+    });
+    let browser_runtimes =
+        match tokio::time::timeout(std::time::Duration::from_secs(2), inventory_task).await {
+            Ok(Ok(inv)) => inv,
+            Ok(Err(_)) | Err(_) => unleash_browser::LocalRuntimeInventory {
+                chrome_for_testing: Vec::new(),
+                chromedrivers: Vec::new(),
+                paired_chrome_driver_ready: false,
+                status_note: "Inventaire local navigateur indisponible ou expiré".to_owned(),
+            },
+        };
 
     let health_status = if matches!(
         mode_mem,
@@ -825,7 +839,11 @@ struct SetSettingsPayload {
     patch: Value,
 }
 
-fn strict_settings_patch(mut value: Value) -> Option<unleash_store::SettingsPatch> {
+fn strict_settings_patch(
+    mut value: Value,
+    scope_kind: unleash_store::SettingsScopeKind,
+    scope_id: &str,
+) -> Option<unleash_store::SettingsPatch> {
     if !has_only_keys(
         &value,
         &[
@@ -834,6 +852,7 @@ fn strict_settings_patch(mut value: Value) -> Option<unleash_store::SettingsPatc
             "confirm_retention_shortening",
             "analyzer_paths",
             "terminal_runtime",
+            "budget_account",
         ],
     ) {
         return None;
@@ -883,22 +902,36 @@ fn strict_settings_patch(mut value: Value) -> Option<unleash_store::SettingsPatc
     {
         return None;
     }
-    let terminal = value.as_object_mut()?.remove("terminal_runtime");
-    if terminal.is_some() {
+    let terminal = value
+        .as_object_mut()?
+        .remove("terminal_runtime")
+        .filter(|v| !v.is_null());
+    let budget_account = value
+        .as_object_mut()?
+        .remove("budget_account")
+        .filter(|v| !v.is_null());
+    if terminal.is_some() || budget_account.is_some() {
         value
             .as_object_mut()?
             .entry("confirm_retention_shortening")
             .or_insert(Value::Bool(false));
     }
     let mut patch: unleash_store::SettingsPatch = serde_json::from_value(value).ok()?;
+    let mut extra = Map::new();
     if let Some(raw) = terminal {
         let typed: unleash_store::terminal_allocations::TerminalRuntimeSettings =
             serde_json::from_value(raw).ok()?;
         typed.validate().ok()?;
-        patch.extra_typed = Some(Map::from_iter([(
-            "terminal_runtime".into(),
-            serde_json::to_value(typed).ok()?,
-        )]));
+        extra.insert("terminal_runtime".into(), serde_json::to_value(typed).ok()?);
+    }
+    if let Some(raw_budget) = budget_account {
+        let typed: unleash_store::BudgetAccountSettingsPatch =
+            serde_json::from_value(raw_budget).ok()?;
+        typed.validate(scope_kind, scope_id).ok()?;
+        extra.insert("budget_account".into(), serde_json::to_value(typed).ok()?);
+    }
+    if !extra.is_empty() {
+        patch.extra_typed = Some(extra);
     }
     Some(patch)
 }
@@ -955,7 +988,8 @@ async fn prepare_set_settings(
             .entry("confirm_retention_shortening")
             .or_insert(Value::Bool(false));
     }
-    let patch = strict_settings_patch(patch).ok_or_else(invalid)?;
+    let patch =
+        strict_settings_patch(patch, payload.scope_kind, &payload.scope_id).ok_or_else(invalid)?;
     let mutation = match (binding, policy) {
         (None, None) => CommandMutation::SetSettings {
             scope_kind: payload.scope_kind,
@@ -5732,6 +5766,7 @@ struct ProcessTargetInfo {
     lease_id: Option<String>,
     lease_fence: Option<u64>,
     host_id: Option<String>,
+    pid: Option<u32>,
     project_id: Option<ProjectId>,
     action_id: unleash_domain::ActionId,
 }
@@ -5919,6 +5954,7 @@ async fn handle_stop_process_command(
                 target.process_id,
                 target.process_run_uuid,
                 target.action_id,
+                target.pid,
                 lease_fence,
                 wire_digest,
                 cmd_project,
@@ -5944,6 +5980,7 @@ fn resolve_stop_process_target_conn(
         lease_id: Option<String>,
         fence_opt: Option<i64>,
         host_id: Option<String>,
+        os_pid_opt: Option<i64>,
         proj_opt: Option<String>,
         action_id_s: String,
     }
@@ -5960,7 +5997,7 @@ fn resolve_stop_process_target_conn(
     let row = conn
         .query_row(
             "SELECT p.process_id, p.process_run_uuid, t.terminal_id, t.lease_id, l.fence,
-                    p.host_id, COALESCE(a.project_id, m.project_id), p.action_id
+                    p.host_id, p.pid, COALESCE(a.project_id, m.project_id), p.action_id
              FROM processes p
              JOIN actions a ON a.action_id = p.action_id
              LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
@@ -5980,8 +6017,9 @@ fn resolve_stop_process_target_conn(
                     lease_id: r.get(3)?,
                     fence_opt: r.get(4)?,
                     host_id: r.get(5)?,
-                    proj_opt: r.get(6)?,
-                    action_id_s: r.get(7)?,
+                    os_pid_opt: r.get(6)?,
+                    proj_opt: r.get(7)?,
+                    action_id_s: r.get(8)?,
                 })
             },
         )
@@ -5997,9 +6035,154 @@ fn resolve_stop_process_target_conn(
         lease_id: target.lease_id,
         lease_fence: target.fence_opt.and_then(|v| u64::try_from(v).ok()),
         host_id: target.host_id,
+        pid: target.os_pid_opt.and_then(|v| u32::try_from(v).ok()),
         project_id: parse_opt_project_id(target.proj_opt.as_deref())?,
         action_id: target.action_id_s.parse()?,
     }))
+}
+
+fn collect_descendant_pids_from_pairs(root_pid: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let mut children_by_ppid: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    for &(pid, ppid) in pairs {
+        if pid != 0 && pid != ppid {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&parent) {
+            for &child in children {
+                if child != root_pid && visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    visited.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let Some(after) = stat.get(rparen + 1..) else {
+            continue;
+        };
+        if let Some(ppid_str) = after.split_whitespace().nth(1)
+            && let Ok(ppid) = ppid_str.parse::<u32>()
+        {
+            pairs.push((pid, ppid));
+        }
+    }
+    collect_descendant_pids_from_pairs(root_pid, &pairs)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let ps_bin = if Path::new("/bin/ps").exists() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    let mut cmd = std::process::Command::new(ps_bin);
+    cmd.env_clear()
+        .env("LC_ALL", "C")
+        .args(["-axo", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut pairs = Vec::new();
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(pid_s), Some(ppid_s)) = (fields.next(), fields.next())
+            && let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>())
+        {
+            pairs.push((pid, ppid));
+        }
+    }
+    collect_descendant_pids_from_pairs(root_pid, &pairs)
+}
+
+async fn persist_process_stop_observation(
+    state: &Arc<DaemonRuntimeState>,
+    process_id: ProcessId,
+    process_run_uuid: ProcessRunUuid,
+    project_id: ProjectId,
+    observation: unleash_process_host::StopObservation,
+) -> Option<String> {
+    let store = Arc::clone(&state.store);
+    let record_res = tokio::task::spawn_blocking(move || {
+        let (direct_exit_code, direct_exit_signal) = observation
+            .direct_exit
+            .as_ref()
+            .map_or((None, None), |e| (e.exit_code, e.exit_signal));
+        store.record_process_stop_observation(
+            unleash_store::security_recovery_ext::ProcessStopObservationInput {
+                process_id,
+                process_run_uuid,
+                project_id,
+                direct_exit_code,
+                direct_exit_signal,
+                direct_exit_observed: observation.direct_exit.is_some(),
+                group_signaled: observation.group_signaled,
+                remaining_group_pids: observation.remaining_group_pids,
+                detached_or_unknown_descendants: observation.detached_or_unknown_descendants,
+                confirmed_group_clear: observation.confirmed_group_clear,
+                observation_note: observation.observation_note,
+            },
+        )
+    })
+    .await;
+    match record_res {
+        Ok(Ok(obs_commit)) => {
+            publish_committed_events_ordered(
+                state,
+                obs_commit.event_cursor.stream_id,
+                obs_commit.event_cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+            None
+        }
+        Ok(Err(err)) => Some(format!("persistance observation StopProcess : {err}")),
+        Err(join_err) => Some(format!(
+            "tâche persistance observation StopProcess interrompue : {join_err}"
+        )),
+    }
 }
 
 #[expect(
@@ -6012,6 +6195,7 @@ async fn signal_process_host_stop_if_present(
     process_id: ProcessId,
     process_run_uuid: ProcessRunUuid,
     action_id: unleash_domain::ActionId,
+    os_pid: Option<u32>,
     lease_fence: u64,
     command_digest: Sha256Digest,
     project_id: ProjectId,
@@ -6022,49 +6206,64 @@ async fn signal_process_host_stop_if_present(
     let epoch = state.daemon_epoch;
     let cmd_id = CommandId::from_uuid(state.store.config().id_generator.new_uuid());
     let host_for_log = host_id.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let runtime_dir = data_root.join("process-hosts").join(&host_id);
-        let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
-        let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
-        if !socket_path.exists() || !secret_path.exists() {
-            return Err(format!(
-                "canal hôte absent pour '{}' ({})",
-                host_id,
-                socket_path.display()
-            ));
-        }
-        let secret = unleash_process_host::load_control_secret(&secret_path)
-            .map_err(|e| format!("lecture secret hôte '{host_id}': {e}"))?;
-        let fence = unleash_domain::Fence::new(lease_fence);
-        let mut client = unleash_process_host::HostClient::connect(
-            &socket_path,
-            process_run_uuid,
-            authority,
-            epoch,
-            fence,
-        )
-        .map_err(|e| format!("connexion hôte '{host_id}': {e}"))?;
-        let header = client.make_header(cmd_id, action_id, command_digest);
-        let response = client
-            .call(&unleash_process_host::HostRequest::Stop {
-                header,
-                secret: secret.expose_secret().to_owned(),
-                escalate_to_sigkill,
-                known_descendant_pids: Vec::new(),
-            })
-            .map_err(|e| format!("appel Stop hôte '{host_id}': {e}"))?;
-        match response {
-            unleash_process_host::HostResponse::Error { error } => Err(format!(
-                "rejet hôte '{host_id}' ({:?}): {}",
-                error.code, error.message
-            )),
-            _ => Ok(()),
-        }
-    })
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<unleash_process_host::StopObservation, String> {
+            let runtime_dir = data_root.join("process-hosts").join(&host_id);
+            let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
+            let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
+            if !socket_path.exists() || !secret_path.exists() {
+                return Err(format!(
+                    "canal hôte absent pour '{}' ({})",
+                    host_id,
+                    socket_path.display()
+                ));
+            }
+            let secret = unleash_process_host::load_control_secret(&secret_path)
+                .map_err(|e| format!("lecture secret hôte '{host_id}': {e}"))?;
+            let fence = unleash_domain::Fence::new(lease_fence);
+            let mut client = unleash_process_host::HostClient::connect(
+                &socket_path,
+                process_run_uuid,
+                authority,
+                epoch,
+                fence,
+            )
+            .map_err(|e| format!("connexion hôte '{host_id}': {e}"))?;
+            let known_descendant_pids = os_pid.map(collect_descendant_pids).unwrap_or_default();
+            let header = client.make_header(cmd_id, action_id, command_digest);
+            let response = client
+                .call(&unleash_process_host::HostRequest::Stop {
+                    header,
+                    secret: secret.expose_secret().to_owned(),
+                    escalate_to_sigkill,
+                    known_descendant_pids,
+                })
+                .map_err(|e| format!("appel Stop hôte '{host_id}': {e}"))?;
+            match response {
+                unleash_process_host::HostResponse::StopObserved { observation } => Ok(observation),
+                unleash_process_host::HostResponse::Error { error } => Err(format!(
+                    "rejet hôte '{host_id}' ({:?}): {}",
+                    error.code, error.message
+                )),
+                other => Err(format!(
+                    "réponse inattendue de l'hôte '{host_id}' : {other:?}"
+                )),
+            }
+        },
+    )
     .await;
 
     let err_detail = match res {
-        Ok(Ok(())) => None,
+        Ok(Ok(observation)) => {
+            persist_process_stop_observation(
+                state,
+                process_id,
+                process_run_uuid,
+                project_id,
+                observation,
+            )
+            .await
+        }
         Ok(Err(detail)) => Some(detail),
         Err(join_err) => Some(format!("tâche signalement hôte interrompue : {join_err}")),
     };

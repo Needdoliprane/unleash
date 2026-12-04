@@ -101,7 +101,7 @@ pub(crate) async fn commit(
     let id = command.command_id;
     tokio::task::spawn_blocking(move || {
         if phase == ProviderTestPhase::GenerationProbe {
-            store.commit_provider_generation_preparation(&command, &caller)
+            store.commit_provider_generation_preparation_for_ipc(&command, &caller)
         } else {
             commit_blocking(&store, &command, &caller)
         }

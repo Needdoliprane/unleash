@@ -146,6 +146,7 @@ impl GenerationEvidence {
                 reported_model,
                 model_divergence,
                 usage: native.usage,
+                durations: native.durations,
             }),
         })
     }
@@ -253,6 +254,7 @@ mod tests {
                 response_digest,
                 outcome_digest,
                 usage: None,
+                durations: None,
                 terminal_kind: None,
                 reported_model: None,
                 observed_at_ms: TimestampMs::new(5_000),

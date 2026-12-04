@@ -16,8 +16,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use unleash_domain::{
-    AccountId, ActionState, ActorId, DataLocality, DispatchId, MicrosAmount, ModelCallId, PoolId,
-    ProviderProbeId, ReceiptId, Revision, SecretRef, Sha256Digest, TimestampMs,
+    AccountId, ActionState, ActorId, DaemonInstanceId, DataLocality, DispatchId, MicrosAmount,
+    ModelCallId, PoolId, ProviderProbeId, ReceiptId, Revision, SecretRef, Sha256Digest,
+    TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase,
@@ -469,6 +470,7 @@ fn native(
         outcome_digest: Sha256Digest::from_bytes(b"fixture native outcome"),
         observed_at_ms: bench.store.config().clock.now_ms(),
         usage,
+        durations: None,
         terminal_kind: None,
         reported_model: None,
     }
@@ -2064,5 +2066,71 @@ fn t_f012_r03_disjoint_cache_categories_settle_exact_1000_micro_usd() {
     assert_eq!(
         (acct.reserved_micros, acct.spent_micros),
         (MicrosAmount::ZERO, MicrosAmount::new(1_000))
+    );
+}
+
+#[test]
+fn t_g0011_prior_epoch_undispatched_remote_probe_recovery_releases_budget_reservation() {
+    let bench = open();
+    // Émettre un premier DaemonRecoveryStarted pour que le redémarrage suivant incrémente daemon_epoch -> 2.
+    let (_, prev_1, ev_1) = bench
+        .store
+        .enter_daemon_recovery("boot-epoch-1", DaemonInstanceId::from_u128(0x1))
+        .unwrap();
+    bench
+        .store
+        .finish_daemon_recovery(prev_1, ev_1.event_id, Vec::new())
+        .unwrap();
+
+    let profile = remote_profile(
+        &bench.store,
+        "openai",
+        ProviderDialectKind::OpenaiResponses,
+        1,
+    );
+    account(
+        &bench.store,
+        GLOBAL,
+        BudgetScopeType::Global,
+        "global",
+        10_000,
+    );
+    let grant = mandate(&bench, &profile);
+    let probe = ProviderProbeId::from_u128(0xf012_9901);
+    let (cmd, _record) =
+        prepare(&bench, &profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+    decide(&bench, &cmd, probe);
+    let _commit = admit(&bench, probe).unwrap();
+
+    assert_eq!(
+        bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
+        computed_worst_case(),
+        "budget must be held before crash/recovery"
+    );
+
+    let (_, prev_2, ev_2) = bench
+        .store
+        .enter_daemon_recovery("boot-epoch-2", DaemonInstanceId::from_u128(0x2))
+        .unwrap();
+    bench
+        .store
+        .finish_daemon_recovery(prev_2, ev_2.event_id, Vec::new())
+        .unwrap();
+
+    assert_eq!(
+        probe_state(&bench.store, probe).0,
+        "failed",
+        "undispatched prior-epoch probe must finalize as failed"
+    );
+    assert_eq!(
+        resources(&bench.store, probe),
+        Resources::released_without_dispatch(),
+        "capacity, lease and budget_reservations must all be released on prior-epoch recovery"
+    );
+    let acct = bench.store.budget_account(GLOBAL).unwrap();
+    assert_eq!(
+        (acct.reserved_micros, acct.spent_micros),
+        (MicrosAmount::ZERO, MicrosAmount::ZERO),
+        "reserved_micros must return to 0 after prior-epoch undispatched probe recovery"
     );
 }

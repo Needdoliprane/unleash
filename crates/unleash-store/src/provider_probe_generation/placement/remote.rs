@@ -418,7 +418,7 @@ fn engaged(
 
 /// Réobserve l'éligibilité des sondes distantes déjà placées et bloquées par capacité dès qu'une
 /// place de génération est libérée, afin qu'aucune sonde en file ne reste orpheline.
-pub(in crate::provider_probe_generation) fn refresh_waiting_remote_probes(
+pub(crate) fn refresh_waiting_remote_probes(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -429,6 +429,37 @@ pub(in crate::provider_probe_generation) fn refresh_waiting_remote_probes(
     let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
         return Ok(());
     };
+    let budget_waiting: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT probe_id FROM provider_probes
+             WHERE state='queued' AND wait_reason IN ('provider_probe_budget_exhausted','provider_probe_budget_missing') AND fence=0",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for probe_str in budget_waiting {
+        if let Ok(pid) = probe_str.parse::<ProviderProbeId>()
+            && let Some(record) = crate::provider_probes::read_context(tx, pid)?
+            && record.context.remote_endpoint.is_some()
+            && let Ok(worst_case) = crate::provider_probes::remote_probe_worst_case_micros(
+                tx,
+                &record.context.preparation,
+            )
+            && crate::provider_probes::ensure_remote_probe_budget_available_tx(
+                tx,
+                &record.context.profile.provider_id,
+                record.context.project_id,
+                worst_case,
+            )
+            .is_ok()
+        {
+            tx.execute(
+                "UPDATE provider_probes SET wait_reason=NULL, revision=revision+1
+                 WHERE probe_id=?1 AND state='queued' AND wait_reason IN ('provider_probe_budget_exhausted','provider_probe_budget_missing') AND fence=0",
+                [&probe_str],
+            )?;
+        }
+    }
     let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let daemon = read_daemon_state_conn(tx)?;
     for candidate in &snapshot.queued {

@@ -991,6 +991,44 @@ pub struct StopProcessCommit {
     pub replayed: bool,
 }
 
+/// Observation OS retournée par `unleash-process-host` après `HostRequest::Stop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStopObservationInput {
+    /// Identifiant logique du processus supervisé.
+    pub process_id: ProcessId,
+    /// Identifiant d'incarnation du lancement du processus.
+    pub process_run_uuid: ProcessRunUuid,
+    /// Projet propriétaire du processus.
+    pub project_id: ProjectId,
+    /// Code de sortie normal de l'enfant direct si récolté.
+    pub direct_exit_code: Option<i32>,
+    /// Signal POSIX ayant terminé l'enfant direct si récolté.
+    pub direct_exit_signal: Option<i32>,
+    /// Vrai si la récolte OS de l'enfant direct a été observée.
+    pub direct_exit_observed: bool,
+    /// Vrai si l'envoi du signal au groupe `pgid` a été effectué sous ancrage.
+    pub group_signaled: bool,
+    /// PIDs survivants observés dans le PGID après le signal.
+    pub remaining_group_pids: Vec<u32>,
+    /// Descendants détachés (hors PGID ou inobservables dans le groupe).
+    pub detached_or_unknown_descendants: Vec<u32>,
+    /// Vrai uniquement si l'enfant direct est récolté sans survivant ni détaché connu.
+    pub confirmed_group_clear: bool,
+    /// Note explicite produite par l'hôte de processus.
+    pub observation_note: String,
+}
+
+/// Résultat persisté d'une observation d'arrêt de processus (`A06-214`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStopObservationCommit {
+    /// Enregistrement `processes` mis à jour.
+    pub process: ProcessRecord,
+    /// Curseur de l'événement `ProcessStopObserved` engagé.
+    pub event_cursor: unleash_protocol::EventCursor,
+    /// Vrai si une alerte d'arrêt partiel ou descendant détaché a été émise.
+    pub partial_alert_recorded: bool,
+}
+
 impl UnleashStore {
     /// Ouvre une session d'import de secret hors `WebView` (`BeginSecretImport`)
     /// sans jamais persister d'octets secrets.
@@ -1612,6 +1650,213 @@ impl UnleashStore {
                 action_revision: new_action_rev,
                 receipt,
                 replayed: false,
+            })
+        })
+    }
+
+    /// Persiste l'observation OS réelle retournée par `unleash-process-host` après `StopProcess` :
+    /// met à jour `processes` (`exited` + `exit_code`/`exit_signal`), `terminal_sessions` (`exited`),
+    /// libère le bail terminal associé, journalise `ProcessStopObserved` et crée une alerte visible
+    /// si des survivants du groupe ou descendants détachés persistent (`A06-214`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si l'incarnation du processus est absente ou [`StoreError`] `SQLite`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Transaction atomique mettant à jour processus, terminal, bail, événement et alerte partielle"
+    )]
+    pub fn record_process_stop_observation(
+        &self,
+        obs: ProcessStopObservationInput,
+    ) -> Result<ProcessStopObservationCommit, StoreError> {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            let proc_str = obs.process_id.to_string();
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, action_id FROM processes
+                     WHERE process_id = ?1 AND process_run_uuid = ?2",
+                    params![&proc_str, obs.process_run_uuid.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((_proc_state, action_id_s)) = row else {
+                return Err(StoreError::NotFound(format!(
+                    "processus {} ({}) introuvable pour observation d'arrêt",
+                    obs.process_id, obs.process_run_uuid
+                )));
+            };
+
+            let (action_state, action_rev_i64): (String, i64) = tx.query_row(
+                "SELECT state, revision FROM actions WHERE action_id = ?1",
+                [&action_id_s],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let next_action_rev = u64::try_from(action_rev_i64).unwrap_or(0).saturating_add(1);
+
+            if obs.direct_exit_observed {
+                tx.execute(
+                    "UPDATE processes
+                     SET state = 'exited',
+                         exit_code = COALESCE(?1, exit_code),
+                         exit_signal = COALESCE(?2, exit_signal),
+                         last_observed_at_ms = ?3
+                     WHERE process_id = ?4
+                       AND process_run_uuid = ?5
+                       AND state IN ('prepared', 'live', 'suspect', 'unknown')",
+                    params![
+                        obs.direct_exit_code,
+                        obs.direct_exit_signal,
+                        now.as_i64(),
+                        &proc_str,
+                        obs.process_run_uuid.to_string(),
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE terminal_sessions
+                     SET state = 'exited'
+                     WHERE process_id = ?1
+                       AND state IN ('preparing', 'ready', 'busy', 'detached', 'stopping')",
+                    [&proc_str],
+                )?;
+                let lease_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT l.lease_id
+                         FROM terminal_sessions t
+                         JOIN resource_leases l ON l.lease_id = t.lease_id
+                         WHERE t.process_id = ?1
+                           AND l.state IN ('held', 'suspect', 'reconciling')",
+                    )?;
+                    let rows = stmt.query_map([&proc_str], |r| r.get(0))?;
+                    let mut out = Vec::new();
+                    for item in rows {
+                        out.push(item?);
+                    }
+                    out
+                };
+                for lease_s in lease_ids {
+                    let lease_id: unleash_domain::LeaseId = lease_s.parse()?;
+                    crate::leases::tx_release_lease(tx, lease_id)?;
+                }
+                if action_state == "cancel_requested" {
+                    tx.execute(
+                        "UPDATE actions
+                         SET state = 'cancelled', revision = ?1, updated_at_ms = ?2
+                         WHERE action_id = ?3",
+                        params![
+                            i64::try_from(next_action_rev).unwrap_or(i64::MAX),
+                            now.as_i64(),
+                            &action_id_s
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE actions
+                         SET revision = ?1, updated_at_ms = ?2
+                         WHERE action_id = ?3",
+                        params![
+                            i64::try_from(next_action_rev).unwrap_or(i64::MAX),
+                            now.as_i64(),
+                            &action_id_s
+                        ],
+                    )?;
+                }
+            } else {
+                tx.execute(
+                    "UPDATE processes SET last_observed_at_ms = ?1
+                     WHERE process_id = ?2 AND process_run_uuid = ?3",
+                    params![now.as_i64(), &proc_str, obs.process_run_uuid.to_string()],
+                )?;
+                tx.execute(
+                    "UPDATE actions SET revision = ?1, updated_at_ms = ?2 WHERE action_id = ?3",
+                    params![
+                        i64::try_from(next_action_rev).unwrap_or(i64::MAX),
+                        now.as_i64(),
+                        &action_id_s
+                    ],
+                )?;
+            }
+
+            let max_ev_rev: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(aggregate_revision), 0) FROM events
+                 WHERE aggregate_type = 'process' AND aggregate_id = ?1",
+                [&proc_str],
+                |r| r.get(0),
+            )?;
+            let ev_rev = Revision::new(
+                u64::try_from(max_ev_rev)
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .max(next_action_rev),
+            );
+            let payload = json!({
+                "process_id": proc_str,
+                "process_run_uuid": obs.process_run_uuid.to_string(),
+                "action_id": action_id_s,
+                "direct_exit": obs.direct_exit_observed.then(|| json!({
+                    "exit_code": obs.direct_exit_code,
+                    "exit_signal": obs.direct_exit_signal,
+                })),
+                "direct_exit_observed": obs.direct_exit_observed,
+                "exit_code": obs.direct_exit_code,
+                "exit_signal": obs.direct_exit_signal,
+                "group_signaled": obs.group_signaled,
+                "remaining_group_pids": obs.remaining_group_pids,
+                "detached_or_unknown_descendants": obs.detached_or_unknown_descendants,
+                "confirmed_group_clear": obs.confirmed_group_clear,
+                "observation_note": obs.observation_note,
+            });
+            let event_cursor = crate::mechanical_replay::append_internal_event(
+                tx,
+                &cfg,
+                &daemon,
+                now,
+                AggregateKind::Process.as_str(),
+                obs.process_id.as_uuid(),
+                ev_rev,
+                Some(obs.project_id),
+                "ProcessStopObserved",
+                &payload,
+            )?;
+
+            let partial = !obs.confirmed_group_clear
+                || !obs.remaining_group_pids.is_empty()
+                || !obs.detached_or_unknown_descendants.is_empty();
+            if partial {
+                crate::policies_secrets::record_alert_tx(
+                    tx,
+                    now,
+                    &crate::policies_secrets::NewAlertSpec {
+                        alert_id: format!("stop-process-partial:{proc_str}"),
+                        kind: String::from("process_stop_partial"),
+                        severity: crate::policies_secrets::AlertSeverity::Warning,
+                        blocking: false,
+                        project_id: Some(obs.project_id),
+                        subject_kind: String::from("process"),
+                        subject_id: proc_str.clone(),
+                        title: String::from("Arrêt de processus partiel : descendants détectés"),
+                        summary: format!(
+                            "{} (remaining_group_pids={:?}, detached_or_unknown_descendants={:?})",
+                            obs.observation_note,
+                            obs.remaining_group_pids,
+                            obs.detached_or_unknown_descendants
+                        ),
+                        reason_code: Some(String::from("PROCESS_STOP_PARTIAL")),
+                        evidence_ref: None,
+                        allowed_operations: vec![
+                            String::from("GetProcess"),
+                            String::from("DiscoverTerminals"),
+                        ],
+                    },
+                )?;
+            }
+
+            let process = read_process_conn(tx, obs.process_id)?;
+            Ok(ProcessStopObservationCommit {
+                process,
+                event_cursor,
+                partial_alert_recorded: partial,
             })
         })
     }

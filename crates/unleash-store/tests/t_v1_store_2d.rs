@@ -2890,3 +2890,137 @@ fn t_v1_store_2d_adversarial_guided_setup_and_studio_edge_cases() -> TestResult 
 
     Ok(())
 }
+
+fn seed_unknown_cost_report_action(
+    env: &TestEnv,
+    project_id: ProjectId,
+    mission_id: MissionId,
+    action_id: ActionId,
+) -> TestResult {
+    let global_account = "acc-global-usd".to_owned();
+    let project_account = "acc-project-usd".to_owned();
+    let provider_account = "acc-provider-usd".to_owned();
+    let principal = env.user_principal.clone();
+    let auth = env.auth;
+
+    env.store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let t = now.as_i64();
+            for (acc_id, scope_type, scope_id) in [
+                (&global_account, "global", "global".to_owned()),
+                (&project_account, "project", project_id.to_string()),
+                (&provider_account, "provider", "openai".to_owned()),
+            ] {
+                tx.execute(
+                    "INSERT INTO budget_accounts(account_id, scope_type, scope_id, currency, limit_micros, spent_micros, reserved_micros, revision)
+                     VALUES(?1, ?2, ?3, 'USD', 10000, 0, 396, 1)",
+                    params![acc_id, scope_type, scope_id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO actions(
+                    action_id, origin_kind, control_principal_id, action_type, payload_hash,
+                    authorization_ref, policy_revision, authority_generation, daemon_epoch, fence,
+                    state, reconcile_strategy, revision, created_at_ms, project_id,
+                    subject_kind, subject_id, updated_at_ms
+                ) VALUES(
+                    ?1, 'control_plane', ?2, 'provider_probe', 'sha256:p',
+                    'auth-ref-1', 1, ?3, 1, 1,
+                    'outcome_unknown', 'observe_then_decide', 4, ?4, ?5,
+                    'mission', ?6, ?4
+                )",
+                params![
+                    action_id.to_string(),
+                    principal,
+                    auth.to_string(),
+                    t,
+                    project_id.to_string(),
+                    mission_id.to_string(),
+                ],
+            )?;
+            for (idx, acc_id) in [&global_account, &project_account, &provider_account]
+                .iter()
+                .enumerate()
+            {
+                tx.execute(
+                    "INSERT INTO budget_reservations(reservation_id, account_id, action_id, reserved_micros, settled_micros, state, pricing_version, max_request_hash)
+                     VALUES(?1, ?2, ?3, 396, NULL, 'held', 'v1', 'sha256:max')",
+                    params![format!("res-{idx}"), acc_id, action_id.to_string()],
+                )?;
+            }
+            Ok(())
+        })?;
+    Ok(())
+}
+
+// B8-A5-01 : une action en `outcome_unknown` (ex. HTTP 429) avec réservations `held` dédupliquées
+// sur plusieurs comptes doit rendre une section `costs` avec status=partial, coverage=partial,
+// unknown_count=1, reported_micros=null et reserved_micros dédupliqué.
+#[test]
+fn t_b8_a5_01_cost_report_marks_outcome_unknown_held_reservations_as_partial_and_deduped()
+-> TestResult {
+    let env = open_test_env()?;
+    let (project_id, _, mission_id, _, _, _) = seed_project_goal_mission_agents(&env)?;
+    let action_id = ActionId::from_u128(0xB8A5_0101);
+    seed_unknown_cost_report_action(&env, project_id, mission_id, action_id)?;
+
+    let snap = env
+        .store
+        .create_report_snapshot(CreateReportSnapshotRequest {
+            actor_id: env.actor.clone(),
+            command_id: CommandId::from_u128(0xB8A5_0110),
+            request_id: RequestId::from_uuid(Uuid::from_u128(0xB8A5_0111)),
+            authority_generation: env.auth,
+            project_id: Some(project_id),
+            subject_kind: "project".to_owned(),
+            subject_id: project_id.to_string(),
+            boundary: REPORT_BOUNDARY_CURRENT_SNAPSHOT.to_owned(),
+            sections: vec!["costs".to_owned()],
+            format: ReportFormat::Json,
+            created_by_principal_id: env.user_principal.clone(),
+        })?;
+    let detail = env.store.get_report_snapshot(snap.report.report_id)?;
+    let report_json: serde_json::Value =
+        serde_json::from_str(detail.value.content_utf8.as_deref().ok_or("json absent")?)?;
+    let costs = report_json
+        .pointer("/sections/costs")
+        .ok_or("section costs absente")?;
+    assert_eq!(costs.get("status"), Some(&json!("partial")));
+    assert_eq!(costs.get("coverage"), Some(&json!("partial")));
+    assert_eq!(costs.get("unknown_count"), Some(&json!(1)));
+    assert_eq!(costs.get("reported_micros"), Some(&serde_json::Value::Null));
+    assert_eq!(costs.get("reserved_micros"), Some(&json!(396)));
+
+    let snap_mission = env
+        .store
+        .create_report_snapshot(CreateReportSnapshotRequest {
+            actor_id: env.actor.clone(),
+            command_id: CommandId::from_u128(0xB8A5_0112),
+            request_id: RequestId::from_uuid(Uuid::from_u128(0xB8A5_0113)),
+            authority_generation: env.auth,
+            project_id: Some(project_id),
+            subject_kind: "mission".to_owned(),
+            subject_id: mission_id.to_string(),
+            boundary: REPORT_BOUNDARY_CURRENT_SNAPSHOT.to_owned(),
+            sections: vec!["costs".to_owned()],
+            format: ReportFormat::Json,
+            created_by_principal_id: env.user_principal.clone(),
+        })?;
+    let mission_detail = env
+        .store
+        .get_report_snapshot(snap_mission.report.report_id)?;
+    let mission_json: serde_json::Value = serde_json::from_str(
+        mission_detail
+            .value
+            .content_utf8
+            .as_deref()
+            .ok_or("json absent")?,
+    )?;
+    let mission_costs = mission_json
+        .pointer("/sections/costs")
+        .ok_or("section costs absente")?;
+    assert_eq!(mission_costs.get("status"), Some(&json!("partial")));
+    assert_eq!(mission_costs.get("unknown_count"), Some(&json!(1)));
+    assert_eq!(mission_costs.get("reserved_micros"), Some(&json!(396)));
+    Ok(())
+}

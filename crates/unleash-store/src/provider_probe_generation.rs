@@ -41,6 +41,7 @@ pub struct AuthenticatedGenerationPreparation {
     grant_digest: Sha256Digest,
     policy_digest: Sha256Digest,
     candidates: Vec<ArtifactCandidate>,
+    enforce_budget_accounts: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -194,23 +195,14 @@ fn limits(resolved: &Resolution) -> ProbeGenerationLimits {
     }
 }
 
-fn build_preparation(
-    store: &UnleashStore,
-    command: &CommandEnvelope,
-    resolved: Resolution,
-    candidates: &mut Vec<ArtifactCandidate>,
-) -> Result<AuthenticatedGenerationPreparation, StoreError> {
-    let owner = store.config().id_generator.new_uuid().to_string();
+fn build_probe_request_payload(
+    resolved: &Resolution,
+    effective: &ProbeGenerationLimits,
+    fixture_digest: Sha256Digest,
+) -> Value {
     let profile = &resolved.profile.configuration.payload;
-    let effective = limits(&resolved);
-    let fixture = json!({
-        "schema_version":1,"fixture_id":FIXTURE_ID,
-        "messages":[{"role":"user","content":FIXTURE_PROMPT}],
-    });
-    let fixture_digest = canonical_sha256(&fixture)?;
     let dialect = profile.dialect();
-    let request_payload = if dialect.kind == ProviderDialectKind::OllamaChat && dialect.version == 1
-    {
+    if dialect.kind == ProviderDialectKind::OllamaChat && dialect.version == 1 {
         ollama_chat_body(
             profile.model(),
             FIXTURE_PROMPT,
@@ -233,7 +225,24 @@ fn build_preparation(
             "schema_version":1,"fixture_digest":fixture_digest,"model":profile.model(),
             "profile_digest":resolved.profile.configuration_digest,"limits":effective,
         })
-    };
+    }
+}
+
+fn build_preparation(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    resolved: Resolution,
+    candidates: &mut Vec<ArtifactCandidate>,
+) -> Result<AuthenticatedGenerationPreparation, StoreError> {
+    let owner = store.config().id_generator.new_uuid().to_string();
+    let profile = &resolved.profile.configuration.payload;
+    let effective = limits(&resolved);
+    let fixture = json!({
+        "schema_version":1,"fixture_id":FIXTURE_ID,
+        "messages":[{"role":"user","content":FIXTURE_PROMPT}],
+    });
+    let fixture_digest = canonical_sha256(&fixture)?;
+    let request_payload = build_probe_request_payload(&resolved, &effective, fixture_digest);
     let docs = [
         ("fixture", fixture),
         ("request_payload", request_payload),
@@ -301,6 +310,7 @@ fn build_preparation(
         grant_digest: resolved.grant.mandate_digest,
         policy_digest: resolved.policy_digest,
         candidates: candidates.clone(),
+        enforce_budget_accounts: false,
     })
 }
 
@@ -314,6 +324,30 @@ impl UnleashStore {
         &self,
         command: &CommandEnvelope,
         caller: &CallerAuthority,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.commit_provider_generation_preparation_inner(command, caller, false)
+    }
+
+    /// IPC entry point: enforces applicable USD budget accounts atomically alongside preparation
+    /// for remote generation probes so missing or permanently exhausted budgets fail explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing or exhausted USD budget accounts with [`StoreError::BudgetExhausted`],
+    /// plus all mandate and configuration checks.
+    pub fn commit_provider_generation_preparation_for_ipc(
+        &self,
+        command: &CommandEnvelope,
+        caller: &CallerAuthority,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.commit_provider_generation_preparation_inner(command, caller, true)
+    }
+
+    fn commit_provider_generation_preparation_inner(
+        &self,
+        command: &CommandEnvelope,
+        caller: &CallerAuthority,
+        enforce_budget_accounts: bool,
     ) -> Result<CommitOutcome, StoreError> {
         if let Some(receipt) = self.lookup_provider_validation_command(command, caller)? {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
@@ -330,8 +364,9 @@ impl UnleashStore {
             resolved.profile.configuration_digest,
         )?;
         let mut candidates = Vec::new();
-        let outcome =
-            build_preparation(self, command, resolved, &mut candidates).and_then(|preparation| {
+        let outcome = build_preparation(self, command, resolved, &mut candidates).and_then(
+            |mut preparation| {
+                preparation.enforce_budget_accounts = enforce_budget_accounts;
                 self.commit_command(CommitCommandRequest {
                     actor_id: caller.actor_id.clone(),
                     envelope: command.clone(),
@@ -349,7 +384,8 @@ impl UnleashStore {
                     capacity_reservations: vec![],
                     budget_reservations: vec![],
                 })
-            });
+            },
+        );
         retire_candidates(self, &candidates);
         if outcome.is_err()
             && let Some(receipt) = self.lookup_provider_validation_command(command, caller)?
@@ -404,6 +440,20 @@ pub(crate) fn commit_tx(
     let owner_id = probe.to_string();
     for candidate in &prepared.candidates {
         adopt_candidate(tx, config, daemon, &owner_id, candidate)?;
+    }
+    if prepared.enforce_budget_accounts
+        && resolved.profile.configuration.payload.locality() == DataLocality::ApprovedRemote
+    {
+        let snapshot =
+            crate::provider_probes::profile(tx, &prepared.preparation.profile_version_ref)?;
+        let worst_case =
+            crate::provider_probes::remote_probe_worst_case_micros(tx, &prepared.preparation)?;
+        crate::provider_probes::ensure_remote_probe_budget_available_tx(
+            tx,
+            &snapshot.provider_id,
+            input.command.project_id,
+            worst_case,
+        )?;
     }
     Ok(revision)
 }

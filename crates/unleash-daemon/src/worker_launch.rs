@@ -557,6 +557,13 @@ impl RunningInvocationWorker {
         self,
         outcome: OutputCollection,
     ) -> Result<(), WorkerLaunchError> {
+        self.close_with_outcome_signal(outcome).await.map(|_| ())
+    }
+
+    pub(crate) async fn close_with_outcome_signal(
+        self,
+        outcome: OutputCollection,
+    ) -> Result<Option<i32>, WorkerLaunchError> {
         let Self {
             mut pending,
             start_cursor,
@@ -581,7 +588,8 @@ impl RunningInvocationWorker {
                     completion,
                     event_sink.as_ref(),
                 )
-                .await
+                .await?;
+                Ok(None)
             }
             OutputCollection::Shutdown => {
                 let exit = pending.reap().await;
@@ -595,7 +603,8 @@ impl RunningInvocationWorker {
                     exit,
                     event_sink.as_ref(),
                 )
-                .await
+                .await?;
+                Ok(None)
             }
             OutputCollection::ChannelClosed => {
                 close_after_channel_closed(
@@ -671,13 +680,14 @@ async fn close_after_channel_closed(
     store: &Arc<UnleashStore>,
     identity: WorkerProcessObservation,
     event_sink: Option<&WorkerEventSink>,
-) -> Result<(), WorkerLaunchError> {
+) -> Result<Option<i32>, WorkerLaunchError> {
     let preparation = pending.preparation;
     drop(pending.child.stdin.take());
     drop(pending.child.stdout.take());
     match tokio::time::timeout(CHANNEL_CLOSE_EXIT_GRACE, pending.child.wait()).await {
         Ok(Ok(status)) => {
             drop(pending.child);
+            let (_, exit_signal) = extract_exit_code_and_signal(status);
             record_worker_channel_reconciling(
                 store,
                 preparation,
@@ -687,7 +697,8 @@ async fn close_after_channel_closed(
                 Some(status),
                 event_sink,
             )
-            .await
+            .await?;
+            Ok(exit_signal)
         }
         Ok(Err(_)) => {
             let _ = pending.child.start_kill();
@@ -721,8 +732,9 @@ async fn close_after_channel_closed(
             let reaped = tokio::time::timeout(STARTUP_TIMEOUT, pending.child.wait()).await;
             drop(pending.child);
             recorded?;
-            if matches!(reaped, Ok(Ok(_))) {
-                Ok(())
+            if let Ok(Ok(status)) = reaped {
+                let (_, exit_signal) = extract_exit_code_and_signal(status);
+                Ok(exit_signal)
             } else {
                 Err(WorkerLaunchError::ProcessExitUnconfirmed)
             }

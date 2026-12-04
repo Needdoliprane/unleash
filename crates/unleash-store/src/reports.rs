@@ -1248,7 +1248,7 @@ const ACTION_SCOPE_JOIN_AND_WHERE: &str = "
    WHERE (?1 IS NULL OR COALESCE(a.project_id, am.project_id) = ?1)
      AND (
            (?2 IN ('run', 'automation') AND a.run_id = ?3)
-        OR (?2 = 'mission' AND ar.mission_id = ?3)
+        OR (?2 = 'mission' AND (ar.mission_id = ?3 OR (a.subject_kind = 'mission' AND a.subject_id = ?3)))
         OR (?2 = 'goal' AND am.goal_id = ?3)
         OR (?2 = 'project' AND COALESCE(a.project_id, am.project_id) = ?3)
         OR (?2 = 'action' AND a.action_id = ?3)
@@ -1488,15 +1488,18 @@ fn compute_costs_section_conn(
            FROM (
                 SELECT bacc.currency AS currency,
                        br.action_id AS action_id,
-                       MAX(CASE WHEN br.state = 'unknown' OR (br.state = 'settled' AND br.settled_micros IS NULL) THEN 1 ELSE 0 END) AS is_unknown,
+                       MAX(CASE WHEN br.state = 'unknown'
+                                  OR (br.state = 'settled' AND br.settled_micros IS NULL)
+                                  OR sa.action_state IN ('outcome_unknown', 'cancel_requested')
+                                THEN 1 ELSE 0 END) AS is_unknown,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN 1 ELSE 0 END) AS has_settled,
                        MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END) AS settled_micros,
-                       MAX(CASE WHEN br.state = 'held' THEN 1 ELSE 0 END) AS has_held,
-                       MAX(CASE WHEN br.state = 'held' THEN br.reserved_micros ELSE 0 END) AS reserved_micros
+                       MAX(CASE WHEN br.state IN ('held', 'unknown') THEN 1 ELSE 0 END) AS has_held,
+                       MAX(CASE WHEN br.state IN ('held', 'unknown') THEN br.reserved_micros ELSE 0 END) AS reserved_micros
                   FROM budget_reservations br
                   JOIN budget_accounts bacc ON bacc.account_id = br.account_id
                   JOIN (
-                       SELECT a.action_id AS scoped_action_id
+                       SELECT a.action_id AS scoped_action_id, a.state AS action_state
                          {ACTION_SCOPE_JOIN_AND_WHERE}
                   ) sa ON sa.scoped_action_id = br.action_id
                  GROUP BY br.action_id, bacc.currency

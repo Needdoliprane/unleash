@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use unleash_domain::InvocationId;
 
 #[derive(Default)]
@@ -20,6 +20,7 @@ struct State {
 pub(crate) struct BrokerActivity {
     state: Mutex<State>,
     active: watch::Sender<usize>,
+    connect_transport_gate: Arc<Semaphore>,
 }
 
 impl BrokerActivity {
@@ -28,7 +29,12 @@ impl BrokerActivity {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             active,
+            connect_transport_gate: Arc::new(Semaphore::new(1)),
         })
+    }
+
+    pub(crate) const fn connect_transport_gate(&self) -> &Arc<Semaphore> {
+        &self.connect_transport_gate
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Option<BrokerActivityGuard> {

@@ -2658,22 +2658,75 @@ fn verify_passed_evaluation_for_mode_tx(
     candidate_content_hash: Sha256Digest,
     mode: AutomationMode,
 ) -> Result<(), StoreError> {
-    let passed: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM automation_evaluations
-             WHERE draft_id = ?1
-               AND candidate_content_hash = ?2
-               AND automation_mode = ?3
-               AND state = 'passed'
-               AND (?3 != 'replay' OR model_dispatch_count = 0)
-         )",
+    let mut stmt = tx.prepare(
+        "SELECT er.required_checks
+         FROM automation_evaluations e
+         LEFT JOIN evaluation_reports er ON er.evaluation_report_id = e.evaluation_report_id
+         WHERE e.draft_id = ?1
+           AND e.candidate_content_hash = ?2
+           AND e.automation_mode = ?3
+           AND e.state = 'passed'
+           AND (?3 != 'replay' OR e.model_dispatch_count = 0)",
+    )?;
+    let rows = stmt.query_map(
         params![
             draft_id,
             candidate_content_hash.as_prefixed_str(),
             mode.as_str()
         ],
-        |r| r.get(0),
+        |r| r.get::<_, Option<String>>(0),
     )?;
+    let mut passed = false;
+    for row in rows {
+        let checks_opt = row?;
+        let ok = match checks_opt
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        {
+            // F019 IPC structured evaluation objects carry `checks` or `report`.
+            // Direct store fixtures using `validate_automation_draft` store a bare array `["schema", ...]`.
+            Some(ref obj) if obj.is_object() => {
+                if let Some(report) = obj.get("report") {
+                    obj.get("overall_verdict")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pass")
+                        && report
+                            .get("overall_verdict")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("pass")
+                        && report
+                            .get("publish_eligible")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                } else if let Some(checks) = obj.get("checks").and_then(serde_json::Value::as_array)
+                {
+                    let has_status = |id: &str, status: &str| {
+                        checks.iter().any(|c| {
+                            c.get("check_id").and_then(serde_json::Value::as_str) == Some(id)
+                                && c.get("status").and_then(serde_json::Value::as_str)
+                                    == Some(status)
+                        })
+                    };
+                    obj.get("overall_verdict")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pass")
+                        && has_status("static_bounds", "pass")
+                        && !has_status("static_ast_fail", "fail")
+                        && (mode != AutomationMode::Replay
+                            || has_status("replay_dry_run", "pass")
+                            || has_status("for_each_dry_run", "pass"))
+                } else {
+                    false
+                }
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if ok {
+            passed = true;
+            break;
+        }
+    }
     if !passed {
         return Err(contract_err(
             ReasonCode::EvidenceUnavailable,

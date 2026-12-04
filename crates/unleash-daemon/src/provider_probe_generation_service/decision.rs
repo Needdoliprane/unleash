@@ -23,21 +23,22 @@ use unleash_action_broker::{
 use unleash_domain::{ActionId, ActionState, Revision, Sha256Digest};
 use unleash_model_router::{
     connect_transport::OwnedLoopbackPeer,
-    ollama::OllamaOutcome,
+    ollama::{OllamaDurationUnit, OllamaNativeDurations, OllamaOutcome},
     ollama_transport::{
         FrozenOllamaChatRequest, OllamaChatError, OllamaChatLimits, OllamaChatObservation,
         OllamaChatObservationPort, execute_managed,
     },
     probe_transport::{
         AdmittedProbe, FrozenProbeRequest, ProbeDispatchPermit, ProbeLimits, ProbeObservation,
-        ProbeObservationPort, ProbeTransportError, execute_remote_probe,
+        ProbeObservationPort, ProbeTransportError, execute_remote_probe_with_retry,
     },
     transport::{BrokerDispatch, ProfileRef, TransportError},
 };
 use unleash_platform::{KeyringPort, UnavailableOsKeyring};
 use unleash_protocol::provider_probe::{
+    ProbeDurationUnit, ProbeNativeDurations, ProbeTerminalKind, ProbeUsage,
     REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
-    REMOTE_PROBE_RATE_LIMITED_UNMAPPED, is_remote_probe_refusal_reason,
+    REMOTE_PROBE_RATE_LIMITED_UNMAPPED, is_remote_probe_terminal_failure_reason,
 };
 use unleash_protocol::{CommandEnvelope, EventCursor, canonical_sha256};
 use unleash_store::{
@@ -81,11 +82,280 @@ impl GenerationAdmission {
     }
 }
 
+async fn wait_for_admission_wakeup(
+    state: &Arc<DaemonRuntimeState>,
+    draining: &mut tokio::sync::watch::Receiver<bool>,
+    changes: &mut crate::subscriptions::InternalEventSubscription,
+    deadline: tokio::time::Instant,
+    activity: &mut GenerationActivity,
+) -> bool {
+    // Relâcher le permis IPC pendant l'attente asynchrone pour ne pas bloquer d'autres commandes.
+    activity.mutation_permit.take();
+    tokio::select! {
+        biased;
+        _ = draining.changed() => false,
+        () = tokio::time::sleep_until(deadline) => true,
+        notification = changes.changed() => {
+            if notification.is_err() {
+                if *state.drain_started_tx.borrow() {
+                    return false;
+                }
+                *changes = state.subscriptions.observe_internal();
+            }
+            true
+        }
+    }
+}
+
+async fn check_queued_probe_waiting_budget(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+    last_failure_reason: &mut &'static str,
+) -> Result<bool, GenerationDecisionError> {
+    let store = Arc::clone(&state.store);
+    let (still_queued, missing_budget) = tokio::task::spawn_blocking(move || {
+        let missing = matches!(store.provider_probe_budget_proposal(probe_id), Ok(None));
+        let queued_row = store.read_snapshot(move |conn, _| {
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM provider_probes WHERE probe_id=?1",
+                    [probe_id.to_string()],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(state.as_deref() == Some("queued"))
+        })?;
+        Ok::<_, StoreError>((queued_row, missing))
+    })
+    .await??;
+    if !still_queued {
+        return Ok(false);
+    }
+    if missing_budget {
+        *last_failure_reason = "provider_probe_budget_missing";
+        let store = Arc::clone(&state.store);
+        if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
+            store.mark_queued_probe_waiting_budget(probe_id, "provider_probe_budget_missing")
+        })
+        .await
+        {
+            publish_cursor(state, cursor).await;
+        }
+    }
+    Ok(true)
+}
+
+async fn compute_probe_remaining_ms(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+) -> Result<u64, GenerationDecisionError> {
+    let store = Arc::clone(&state.store);
+    let ms = tokio::task::spawn_blocking(move || {
+        let now = store.config().clock.now_ms().as_i64();
+        let deadline = store
+            .inspect_provider_probe(probe_id)?
+            .map_or(now + 60_000, |p| p.context.deadline.as_i64());
+        Ok::<_, StoreError>(
+            deadline
+                .saturating_sub(now)
+                .max(0)
+                .try_into()
+                .unwrap_or(60_000_u64),
+        )
+    })
+    .await??;
+    Ok(ms)
+}
+
+async fn fail_queued_probe_on_timeout_or_drain(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+    reason: &'static str,
+    activity: &GenerationActivity,
+) {
+    let store = Arc::clone(&state.store);
+    let guard = activity.broker_activity.clone();
+    if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        store.fail_queued_probe_without_admission(probe_id, reason)
+    })
+    .await
+    {
+        publish_cursor(state, cursor).await;
+    }
+}
+
+async fn wait_for_retry_backoff_or_drain(
+    draining: &mut tokio::sync::watch::Receiver<bool>,
+    activity: &mut GenerationActivity,
+) -> bool {
+    activity.mutation_permit.take();
+    tokio::select! {
+        biased;
+        _ = draining.changed() => false,
+        () = tokio::time::sleep(std::time::Duration::from_millis(5)) => true,
+    }
+}
+
+async fn mark_probe_budget_exhausted_and_wait(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+    draining: &mut tokio::sync::watch::Receiver<bool>,
+    changes: &mut crate::subscriptions::InternalEventSubscription,
+    deadline: tokio::time::Instant,
+    activity: &mut GenerationActivity,
+) -> bool {
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
+        store.mark_queued_probe_waiting_budget(probe_id, "provider_probe_budget_exhausted")
+    })
+    .await
+    {
+        publish_cursor(state, cursor).await;
+    }
+    wait_for_admission_wakeup(state, draining, changes, deadline, activity).await
+}
+
+async fn compute_remote_wait_deadline(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+    activity: &GenerationActivity,
+) -> Result<Option<tokio::time::Instant>, GenerationDecisionError> {
+    let remaining_ms = compute_probe_remaining_ms(state, probe_id).await?;
+    if remaining_ms == 0 {
+        fail_queued_probe_on_timeout_or_drain(
+            state,
+            probe_id,
+            "provider_probe_queue_deadline_expired",
+            activity,
+        )
+        .await;
+        return Ok(None);
+    }
+    Ok(Some(
+        tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms),
+    ))
+}
+
+#[cfg(test)]
+pub(super) async fn try_acquire_remote_admission_waiting_if_needed(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &mut GenerationActivity,
+) -> Result<bool, GenerationDecisionError> {
+    Ok(
+        acquire_remote_admission_waiting_if_needed(state, command, caller, activity)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn acquire_remote_admission_waiting_if_needed(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &mut GenerationActivity,
+) -> Result<Option<GenerationAdmission>, GenerationDecisionError> {
+    let mut changes = state.subscriptions.observe_internal();
+    let mut draining = state.drain_started_tx.subscribe();
+    let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let mut consecutive_conflicts = 0_u8;
+    let Some(deadline) = compute_remote_wait_deadline(state, probe_id, activity).await? else {
+        return Ok(None);
+    };
+    let mut last_failure_reason: &'static str = "provider_probe_queue_deadline_expired";
+    loop {
+        if *state.drain_started_tx.borrow() || tokio::time::Instant::now() >= deadline {
+            fail_queued_probe_on_timeout_or_drain(state, probe_id, last_failure_reason, activity)
+                .await;
+            return Ok(None);
+        }
+        let store = Arc::clone(&state.store);
+        let cmd = command.clone();
+        let actor = caller.clone();
+        let guard = activity.broker_activity.clone();
+        let step = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _ = store.decide_remote_provider_generation_placement(&cmd, &actor)?;
+            crate::execution_scheduler::schedule_remote_generation(&store, &cmd)
+        })
+        .await?;
+        match step {
+            Ok((Some(admitted), _)) => return Ok(Some(GenerationAdmission::Remote(admitted))),
+            Ok((None, _decision)) => {
+                consecutive_conflicts = 0;
+                if !check_queued_probe_waiting_budget(state, probe_id, &mut last_failure_reason)
+                    .await?
+                    || !wait_for_admission_wakeup(
+                        state,
+                        &mut draining,
+                        &mut changes,
+                        deadline,
+                        activity,
+                    )
+                    .await
+                {
+                    return Ok(None);
+                }
+            }
+            Err(StoreError::BudgetExhausted { .. }) => {
+                consecutive_conflicts = 0;
+                last_failure_reason = "provider_probe_budget_exhausted";
+                if !mark_probe_budget_exhausted_and_wait(
+                    state,
+                    probe_id,
+                    &mut draining,
+                    &mut changes,
+                    deadline,
+                    activity,
+                )
+                .await
+                {
+                    return Ok(None);
+                }
+            }
+            Err(StoreError::CapacityBlocked(_)) => {
+                consecutive_conflicts = 0;
+                if !wait_for_admission_wakeup(
+                    state,
+                    &mut draining,
+                    &mut changes,
+                    deadline,
+                    activity,
+                )
+                .await
+                {
+                    return Ok(None);
+                }
+            }
+            Err(StoreError::RevisionConflict { .. }) => {
+                consecutive_conflicts = consecutive_conflicts.saturating_add(1);
+                if consecutive_conflicts <= 4 {
+                    tokio::task::yield_now().await;
+                } else if !wait_for_retry_backoff_or_drain(&mut draining, activity).await {
+                    return Ok(None);
+                }
+            }
+            Err(
+                StoreError::StorageBusy(_)
+                | StoreError::Backpressure { .. }
+                | StoreError::ReadTimeout { .. },
+            ) => {
+                if !wait_for_retry_backoff_or_drain(&mut draining, activity).await {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 pub(super) async fn continue_staged_generation(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: GenerationActivity,
+    mut activity: GenerationActivity,
     placement: (Uuid, BrokerEvaluation),
     transport: GenerationTransport,
 ) -> Result<(), GenerationDecisionError> {
@@ -95,21 +365,21 @@ pub(super) async fn continue_staged_generation(
     let command = command.clone();
     let caller = caller.clone();
     let remote = matches!(transport.route, GenerationRoute::Remote);
-    let (admission, _) = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
-        if remote {
-            // REQ-MODEL-006 : la réservation de budget et la place sont engagées par le writer,
-            // dans la même transaction, avant tout réseau.
-            crate::execution_scheduler::schedule_remote_generation(&store, &command)
-                .map(|(admitted, decision)| (admitted.map(GenerationAdmission::Remote), decision))
-        } else {
+    let admission = if remote {
+        // REQ-MODEL-006 : la réservation de budget et la place sont engagées par le writer,
+        // dans la même transaction, avant tout réseau. Si un autre flux tient déjà `max_inflight`
+        // ou le pool, attendre un changement d'état dans la limite d'échéance de la sonde.
+        acquire_remote_admission_waiting_if_needed(state, &command, &caller, &mut activity).await?
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let _activity = writer_activity;
             crate::execution_scheduler::schedule_managed_generation(
                 &store, &command, &caller, evidence,
             )
-            .map(|(admitted, decision)| (admitted.map(GenerationAdmission::Managed), decision))
-        }
-    })
-    .await??;
+            .map(|(admitted, _)| admitted.map(GenerationAdmission::Managed))
+        })
+        .await??
+    };
     let Some(admission) = admission else {
         return Ok(());
     };
@@ -332,7 +602,7 @@ async fn execute_route(
     let journal: &GenerationWriter = writer;
     match transport.route {
         GenerationRoute::Remote => {
-            execute_remote_probe(
+            execute_remote_probe_with_retry(
                 remote_request(journal)?,
                 dispatch,
                 journal,
@@ -386,6 +656,41 @@ async fn execute_route(
             })
             .await?
             .receipt?;
+        }
+        #[cfg(test)]
+        GenerationRoute::NativeStream(addr) => {
+            let managed = journal.managed().ok_or(OllamaChatError::InvalidRequest)?;
+            let request = prepare_native_generation(
+                managed,
+                decision,
+                transport.peer.ok_or(OllamaChatError::InvalidRequest)?,
+            )?;
+            let executor = NativeStreamExecutor {
+                store,
+                writer: journal,
+                request_digest: request.payload_digest(),
+                addr,
+                model: managed
+                    .inputs
+                    .probe
+                    .context
+                    .preparation
+                    .resolved_model_id
+                    .clone(),
+                body: managed.inputs.body.clone(),
+                observed_at_ms: store.config().clock.now_ms(),
+            };
+            dispatch
+                .broker
+                .execute_authorized(
+                    dispatch.action,
+                    dispatch.decision,
+                    dispatch.fence,
+                    dispatch.authority,
+                    &executor,
+                    dispatch.secrets,
+                )
+                .await?;
         }
     }
     Ok(())
@@ -606,7 +911,7 @@ fn project_generation_entry(
             OLLAMA_CHAT_PERMIT_UNAVAILABLE | REMOTE_PROBE_PERMIT_UNAVAILABLE
         )
     ) || (receipt.state == ActionState::ObservedFailure
-        && is_remote_probe_refusal_reason(reason.as_str()));
+        && is_remote_probe_terminal_failure_reason(reason.as_str()));
     let closed_reason = closed_reason
         && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
@@ -739,7 +1044,7 @@ impl GenerationDispatch {
             reason,
             Some(OLLAMA_CHAT_PERMIT_UNAVAILABLE | REMOTE_PROBE_PERMIT_UNAVAILABLE)
         );
-        let remote_http_refusal = reason.is_some_and(is_remote_probe_refusal_reason);
+        let remote_http_refusal = reason.is_some_and(is_remote_probe_terminal_failure_reason);
         match (self, state) {
             (
                 Self::Claimed {
@@ -917,13 +1222,67 @@ impl GenerationWriter {
     }
 }
 
+fn ollama_usage_to_probe_usage(usage: &unleash_model_router::Usage) -> Option<ProbeUsage> {
+    if usage.input.is_none()
+        && usage.output.is_none()
+        && usage.cache.is_none()
+        && usage.reasoning.is_none()
+    {
+        return None;
+    }
+    Some(ProbeUsage {
+        input: usage.input,
+        cached_input: usage.cache,
+        cache_write: None,
+        output: usage.output,
+        reasoning: usage.reasoning,
+    })
+}
+
+fn ollama_durations_to_probe_durations(
+    durations: Option<OllamaNativeDurations>,
+) -> Option<ProbeNativeDurations> {
+    durations.map(|native| ProbeNativeDurations {
+        unit: match native.unit {
+            OllamaDurationUnit::Nanoseconds => ProbeDurationUnit::Nanoseconds,
+        },
+        total_duration: native.total_duration,
+        load_duration: native.load_duration,
+        prompt_eval_duration: native.prompt_eval_duration,
+        eval_duration: native.eval_duration,
+    })
+}
+
 impl OllamaChatObservationPort for GenerationWriter {
     fn persist<'a>(
         &'a self,
         observation: &'a OllamaChatObservation,
-        _outcome: &'a OllamaOutcome,
+        outcome: &'a OllamaOutcome,
     ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
         Box::pin(async move {
+            let (terminal_kind, raw_usage, outcome_durations) = match outcome {
+                OllamaOutcome::Completed {
+                    usage, durations, ..
+                } => (ProbeTerminalKind::Complete, usage, *durations),
+                OllamaOutcome::Truncated { usage, durations } => {
+                    (ProbeTerminalKind::Truncated, usage, *durations)
+                }
+                OllamaOutcome::InvalidSchema { usage, durations } => {
+                    (ProbeTerminalKind::InvalidContract, usage, *durations)
+                }
+                OllamaOutcome::Failed { .. } => return Err(OllamaChatError::Unavailable),
+            };
+            let durations =
+                ollama_durations_to_probe_durations(observation.durations.or(outcome_durations));
+            let usage = ollama_usage_to_probe_usage(raw_usage);
+            let reported_model = Some(
+                self.original
+                    .probe()
+                    .context
+                    .preparation
+                    .resolved_model_id
+                    .clone(),
+            );
             self.retain_observation(ManagedGenerationObservation {
                 schema_version: 1,
                 action_id: observation.action_id,
@@ -931,9 +1290,10 @@ impl OllamaChatObservationPort for GenerationWriter {
                 request_digest: observation.request_digest,
                 response_digest: observation.response_digest,
                 outcome_digest: observation.outcome_digest,
-                usage: None,
-                terminal_kind: None,
-                reported_model: None,
+                usage,
+                durations,
+                terminal_kind: Some(terminal_kind),
+                reported_model,
                 observed_at_ms: observation.observed_at_ms,
             })
             .map_err(|_| OllamaChatError::Unavailable)
@@ -955,11 +1315,116 @@ impl ProbeObservationPort for GenerationWriter {
                 response_digest: observation.response_digest,
                 outcome_digest: observation.outcome_digest,
                 usage: observation.usage,
+                durations: None,
                 terminal_kind: Some(observation.terminal_kind),
                 reported_model: observation.reported_model.clone(),
                 observed_at_ms: observation.observed_at_ms,
             })
             .map_err(|_| ProbeTransportError::StagingUnavailable)
+        })
+    }
+}
+
+#[cfg(test)]
+struct NativeStreamExecutor<'a> {
+    store: &'a UnleashStore,
+    writer: &'a GenerationWriter,
+    request_digest: Sha256Digest,
+    addr: std::net::SocketAddr,
+    model: String,
+    body: Vec<u8>,
+    observed_at_ms: unleash_domain::TimestampMs,
+}
+
+#[cfg(test)]
+impl ActionExecutorPort for NativeStreamExecutor<'_> {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: unleash_domain::DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        resolved_secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use unleash_model_router::ollama::OllamaStream;
+
+        Box::pin(async move {
+            let permit_unavailable = || ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: OLLAMA_CHAT_PERMIT_UNAVAILABLE.into(),
+            };
+            if !resolved_secrets.is_empty()
+                || decision.action_id != intent.action_id
+                || decision.evaluation_id != self.writer.original.evaluation().evaluation_id
+            {
+                return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                    dispatch_id,
+                    reason: "ollama_chat_binding_rejected".into(),
+                });
+            }
+            let permit = self
+                .writer
+                .claim_dispatch(
+                    self.store,
+                    intent.action_id,
+                    dispatch_id,
+                    self.request_digest,
+                )
+                .map_err(|_| permit_unavailable())?;
+            let unknown = || ActionExecutionFailure::OutcomeUnknown {
+                dispatch_id,
+                reason: OLLAMA_CHAT_OUTCOME_UNKNOWN.into(),
+            };
+            let mut stream = tokio::net::TcpStream::connect(self.addr)
+                .await
+                .map_err(|_| unknown())?;
+            let head = format!(
+                "POST /api/chat HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/x-ndjson\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                self.addr,
+                self.body.len()
+            );
+            let mut wire = head.into_bytes();
+            wire.extend_from_slice(&self.body);
+            stream.write_all(&wire).await.map_err(|_| unknown())?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.map_err(|_| unknown())?;
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(unknown)?;
+            let body_bytes = raw.get(split + 4..).ok_or_else(unknown)?;
+            let mut decoder = OllamaStream::new(&self.model, std::collections::BTreeMap::new())
+                .map_err(|_| unknown())?;
+            decoder.push(body_bytes).map_err(|_| unknown())?;
+            let outcome = decoder.finish().map_err(|_| unknown())?;
+            let response_digest = Sha256Digest::from_bytes(body_bytes);
+            let outcome_digest = canonical_sha256(&serde_json::json!({
+                "schema": "unleash.ollama_chat_observation.v1",
+                "action_id": intent.action_id,
+                "dispatch_id": dispatch_id,
+                "request_digest": permit.transport_digest(),
+                "response_digest": response_digest,
+                "outcome": outcome
+            }))
+            .map_err(|_| unknown())?;
+            let observation = OllamaChatObservation {
+                action_id: intent.action_id,
+                dispatch_id,
+                request_digest: permit.transport_digest(),
+                response_digest,
+                outcome_digest,
+                durations: outcome.durations(),
+                observed_at_ms: self.observed_at_ms,
+            };
+            OllamaChatObservationPort::persist(self.writer, &observation, &outcome)
+                .await
+                .map_err(|_| unknown())?;
+            Ok(ActionExecutionResult {
+                dispatch_id,
+                provider_request_id: None,
+                output_digest: outcome_digest,
+                observed_at_ms: self.observed_at_ms,
+            })
         })
     }
 }

@@ -3601,3 +3601,232 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
 
     h.handle.shutdown_graceful("test fini").await.unwrap();
 }
+
+#[tokio::test]
+async fn t_a06_214_stop_process_observes_exit_and_detached_descendant() {
+    struct KillPidGuard(Vec<PathBuf>);
+    impl Drop for KillPidGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                if let Ok(raw) = std::fs::read_to_string(p)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                {
+                    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                }
+            }
+        }
+    }
+
+    let (mut h, fx) =
+        DaemonHarness::start_with_seed_res("3ba-a06-214", seed_core_admin_fixtures_offline).await;
+    let canon_repo = fx.repo_dir.canonicalize().unwrap();
+    let rev_cmd = h.build_cmd(
+        "ReviseProject",
+        Some(PROJECT_A),
+        PROJECT_A.as_uuid(),
+        Revision::new(1),
+        json!({
+            "name": "Projet A",
+            "description": "fixture A06-214",
+            "weight": 1,
+            "primary_root_path": canon_repo.to_string_lossy(),
+            "sources": [],
+            "repositories": [{"repo_id": "repo-a", "root_path": canon_repo.to_string_lossy(), "default_branch": "main"}],
+            "settings_json": {}
+        }),
+    );
+    h.admin.send_command(&rev_cmd).await.unwrap();
+    h.configure_terminal_runtime().await;
+
+    let obs_dir = h.data.path().join("a06-214-obs");
+    std::fs::create_dir_all(&obs_dir).unwrap();
+    let ord_pid_file = obs_dir.join("ord.pid");
+    let det_pid_file = obs_dir.join("det.pid");
+    let leader_pid_file = obs_dir.join("leader.pid");
+    let _kill_guard = KillPidGuard(vec![
+        leader_pid_file.clone(),
+        ord_pid_file.clone(),
+        det_pid_file.clone(),
+    ]);
+
+    let py_bin = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let sleep_bin = if Path::new("/bin/sleep").exists() {
+        "/bin/sleep"
+    } else {
+        "/usr/bin/sleep"
+    };
+    let prog_sh = obs_dir.join("prog.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         {sleep_bin} 60 &\n\
+         echo $! > '{}'\n\
+         {py_bin} -c 'import os,time; os.setsid(); open(\"{}\",\"w\").write(str(os.getpid())); time.sleep(60)' &\n\
+         echo $$ > '{}'\n\
+         exec /bin/cat\n",
+        ord_pid_file.display(),
+        det_pid_file.display(),
+        leader_pid_file.display(),
+    );
+    std::fs::write(&prog_sh, script).unwrap();
+    std::fs::set_permissions(&prog_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let term_id = TerminalId::from_u128(0xA621_4001);
+    let acq_cmd = h.build_cmd(
+        "AcquireTerminal",
+        Some(PROJECT_A),
+        term_id.as_uuid(),
+        Revision::INITIAL,
+        json!({
+            "mission_id": fx.mission_a,
+            "invocation_id": null,
+            "purpose_key": "a06-214-tree",
+            "reuse_policy": "reuse_compatible",
+            "scope_id": PROJECT_A.to_string(),
+            "scope_revision": 2,
+            "worktree_id": null,
+            "cwd": ".",
+            "program": "/bin/sh",
+            "arguments": [prog_sh.to_string_lossy()],
+            "environment_profile_id": "terminal-test",
+            "pty": {"rows": 24, "cols": 80},
+            "readiness": {"kind": "process_started", "timeout_ms": 10000}
+        }),
+    );
+    let acq_rcpt = h.admin.send_command(&acq_cmd).await.unwrap();
+    assert_eq!(acq_rcpt.state, ReceiptState::Accepted);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let proc_proj = loop {
+        assert!(
+            Instant::now() < deadline,
+            "AcquireTerminal ou enfants non observés à temps"
+        );
+        if ord_pid_file.exists()
+            && det_pid_file.exists()
+            && leader_pid_file.exists()
+            && !std::fs::read_to_string(&det_pid_file)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            let q = h.build_query(
+                "GetProcess",
+                Some(PROJECT_A),
+                json!({"terminal_id": term_id}),
+            );
+            if let Ok(r) = h.admin.query(&q).await {
+                let p: ProcessProjection = serde_json::from_value(r.result).unwrap();
+                if p.state == "live" && p.lease_id.is_some() && p.resource_fence.is_some() {
+                    break p;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let det_pid: u32 = std::fs::read_to_string(&det_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc_id: ProcessId = proc_proj.process_id.parse().unwrap();
+
+    let cmd_stop = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_A),
+        proc_id.as_uuid(),
+        Revision::new(proc_proj.revision),
+        json!({
+            "process_id": proc_id,
+            "terminal_id": term_id,
+            "grace_timeout_ms": 0,
+            "reason": "arrêt avec descendant détaché A06-214"
+        }),
+    );
+    let stop_rcpt = h.admin.send_command(&cmd_stop).await.unwrap();
+    assert_eq!(stop_rcpt.state, ReceiptState::Completed);
+
+    let (_, after_proc): (_, ProcessProjection) = h
+        .query_ok(
+            true,
+            "GetProcess",
+            Some(PROJECT_A),
+            json!({"process_id": proc_id.to_string()}),
+        )
+        .await;
+    assert_eq!(
+        after_proc.state, "exited",
+        "A06-214: GetProcess doit refléter state='exited' après observation de StopProcess"
+    );
+    assert!(
+        after_proc.exit_signal.is_some() || after_proc.exit_code.is_some(),
+        "A06-214: GetProcess doit porter le code ou signal de sortie observé"
+    );
+
+    let (_, disc_excl): (_, DiscoverTerminalsResponse) = h
+        .query_ok(
+            true,
+            "DiscoverTerminals",
+            Some(PROJECT_A),
+            json!({"include_exited": false}),
+        )
+        .await;
+    assert!(
+        !disc_excl
+            .items
+            .iter()
+            .any(|t| t.terminal_id == term_id.to_string()),
+        "A06-214: DiscoverTerminals(include_exited=false) ne doit plus exposer un terminal arrêté"
+    );
+
+    let (_, alerts): (_, ListAlertsResponse) = h
+        .query_ok(
+            true,
+            "ListAlerts",
+            Some(PROJECT_A),
+            json!({"state": "active"}),
+        )
+        .await;
+    assert!(
+        alerts.items.iter().any(|a| {
+            a.alert_id == format!("stop-process-partial:{proc_id}")
+                && a.message.contains(&det_pid.to_string())
+        }),
+        "A06-214: alerte visible attendue signalant le descendant détaché {det_pid}, alerts={:?}",
+        alerts.items
+    );
+
+    let (_, events): (_, SearchEventsResponse) = h
+        .query_ok(
+            true,
+            "SearchEvents",
+            Some(PROJECT_A),
+            json!({
+                "aggregate_id": proc_id.as_uuid(),
+                "event_type": "ProcessStopObserved"
+            }),
+        )
+        .await;
+    assert_eq!(
+        events.items.len(),
+        1,
+        "A06-214: événement ProcessStopObserved attendu pour {proc_id}"
+    );
+    let ev_payload = &events.items[0].payload;
+    assert_eq!(ev_payload["confirmed_group_clear"], json!(false));
+    let detached = ev_payload["detached_or_unknown_descendants"]
+        .as_array()
+        .unwrap();
+    assert!(
+        detached
+            .iter()
+            .any(|v| v.as_u64() == Some(u64::from(det_pid))),
+        "A06-214: descendant détaché {det_pid} absent de l'observation : {ev_payload:?}"
+    );
+
+    h.handle.shutdown_graceful("a06-214 done").await.unwrap();
+}

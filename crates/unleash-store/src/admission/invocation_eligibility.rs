@@ -201,6 +201,13 @@ impl UnleashStore {
             return Ok(None);
         };
         let snapshot = self.execution_admission_snapshot(self.global_execution_pool_id()?)?;
+        if snapshot.source_revision != published.source {
+            return Err(StoreError::RevisionConflict {
+                current_revision: snapshot.source_revision,
+                expected_revision: published.source,
+                command_id: None,
+            });
+        }
         Ok(snapshot
             .queued
             .iter()

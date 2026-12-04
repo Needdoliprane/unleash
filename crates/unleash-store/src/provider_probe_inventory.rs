@@ -358,6 +358,25 @@ impl UnleashStore {
         )
     }
 
+    /// Libère proprement une sonde d'inventaire fraîchement revendiquée dont
+    /// l'orchestration s'est interrompue avant tout dispatch réseau.
+    ///
+    /// # Errors
+    /// Refuse une sonde sans claim fraîche originale ou déjà dispatchée/observée.
+    pub fn dispose_aborted_provider_probe_inventory_without_dispatch(
+        &self,
+        claim: &ProviderProbeInventoryClaim,
+        continuation: Option<&crate::ExecutionContinuation>,
+        reason_hint: &str,
+    ) -> Result<Option<unleash_protocol::EventCursor>, StoreError> {
+        self.dispose_aborted_provider_probe_transport_without_dispatch(
+            claim.inner.permission(),
+            continuation,
+            TransportPhase::Inventory,
+            reason_hint,
+        )
+    }
+
     /// Append only for the orchestrator retaining its original inventory claim.
     /// The generic journal never grants this access, including on exact replay.
     ///

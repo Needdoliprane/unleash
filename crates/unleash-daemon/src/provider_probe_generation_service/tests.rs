@@ -728,13 +728,15 @@ fn run_fixture_generation_job(
     response: FixtureGenerationResponse,
 ) -> TestResult<FixtureGenerationJob> {
     let activity = GenerationActivity {
-        _broker_activity: Arc::new(
+        broker_activity: Arc::new(
             state
                 .broker_activity
                 .admit()
                 .ok_or("fixture broker closed")?,
         ),
-        _mutation_permit: Arc::new(Arc::clone(&state.in_flight_mutations).try_acquire_owned()?),
+        mutation_permit: Some(Arc::new(
+            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+        )),
     };
     let probe = ProviderProbeId::from_uuid(command.aggregate_id);
     let transport_store = Arc::clone(&fixture.store);
@@ -1074,6 +1076,7 @@ fn fixture_generation_transport(
                 response_digest: Sha256Digest::from_bytes(b"synthetic generation response"),
                 outcome_digest: Sha256Digest::from_bytes(b"synthetic generation outcome"),
                 usage: None,
+                durations: None,
                 terminal_kind: None,
                 reported_model: None,
                 observed_at_ms: store.config().clock.now_ms(),
@@ -1099,6 +1102,23 @@ impl GenerationEnvironment {
         clock: ManualClock,
         cutpoints: Arc<dyn CutpointObserver>,
     ) -> TestResult<Self> {
+        Self::with_store_config(clock, cutpoints, |_| {})
+    }
+
+    fn with_store_config(
+        clock: ManualClock,
+        cutpoints: Arc<dyn CutpointObserver>,
+        customize: impl FnOnce(&mut StoreConfig),
+    ) -> TestResult<Self> {
+        Self::with_endpoint_and_store_config(clock, cutpoints, "http://127.0.0.1:11434", customize)
+    }
+
+    fn with_endpoint_and_store_config(
+        clock: ManualClock,
+        cutpoints: Arc<dyn CutpointObserver>,
+        endpoint: &str,
+        customize: impl FnOnce(&mut StoreConfig),
+    ) -> TestResult<Self> {
         // The writer's synchronous calls, including Drop, must run outside Tokio.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1107,12 +1127,13 @@ impl GenerationEnvironment {
         let mut config = StoreConfig::new(directory.path());
         config.clock = Arc::new(clock.clone());
         config.cutpoints = cutpoints;
+        customize(&mut config);
         let store = Arc::new(UnleashStore::open(config)?);
         let caller = CallerAuthority {
             actor_id: ActorId::new("user:generation-decision-fixture")?,
             role: CallerRole::HumanOperator,
         };
-        configure_profile(&runtime, &store, &caller)?;
+        configure_profile_with_endpoint(&runtime, &store, &caller, endpoint)?;
         Ok(Self {
             runtime,
             store,
@@ -1165,10 +1186,11 @@ impl GenerationEnvironment {
     }
 }
 
-fn configure_profile(
+fn configure_profile_with_endpoint(
     runtime: &tokio::runtime::Runtime,
     store: &Arc<UnleashStore>,
     caller: &CallerAuthority,
+    endpoint: &str,
 ) -> TestResult {
     let session = AuthenticatedSession {
         peer_creds: unleash_platform::PeerCredentials {
@@ -1190,7 +1212,7 @@ fn configure_profile(
         "SetProviderProfile",
         json!({
             "provider_kind":"ollama", "dialect":{"kind":"ollama_chat","version":1},
-            "endpoint":"http://127.0.0.1:11434", "model":"inert-fixture", "locality":"local_only",
+            "endpoint":endpoint, "model":"inert-fixture", "locality":"local_only",
             "server_management":"unleash_managed", "auth":{"kind":"none"},
             "declared_capabilities":["text"],
             "limits":{"max_inflight":1,"connect_timeout_ms":1000,"queue_timeout_ms":1000,
@@ -1305,8 +1327,17 @@ fn recorded_service(
     store: &UnleashStore,
     caller: &CallerAuthority,
 ) -> TestResult<ManagedProviderListener> {
-    // As in the Store placement fixture, journal a separate service launch with synthetic evidence.
-    let id = 0xf012_0520;
+    recorded_service_with_identity(store, caller, None)
+}
+
+fn fixture_launch_dispatch_permit(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    id: u128,
+) -> TestResult<(
+    unleash_store::ProviderServiceLaunchContext,
+    unleash_store::ProviderServiceLaunchPermit,
+)> {
     let command = envelope(
         store,
         caller,
@@ -1387,7 +1418,24 @@ fn recorded_service(
             confinement_digest: context.plan.confinement_digest,
         },
     )?;
-    let proof = fixture_service_attestation(store, &context)?;
+    Ok((context, permit))
+}
+
+fn recorded_service_with_identity(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    custom_child: Option<ProviderServiceProcessIdentity>,
+) -> TestResult<ManagedProviderListener> {
+    // As in the Store placement fixture, journal a separate service launch with synthetic evidence.
+    let (context, permit) = fixture_launch_dispatch_permit(store, caller, 0xf012_0520)?;
+    let mut proof = fixture_service_attestation(store, &context)?;
+    if let Some(override_child) = custom_child {
+        if proof.host.pid == override_child.pid {
+            proof.host.pid = override_child.pid.wrapping_add(1).max(1);
+            proof.host.pgid = proof.host.pid;
+        }
+        proof.child = override_child;
+    }
     let child = proof.child.clone();
     let dispatch_id = permit.dispatch_id();
     store.commit_provider_service_launch_observation(
@@ -1478,4 +1526,252 @@ fn fixture_commit(
         })?
         .receipt()
         .receipt_id)
+}
+
+fn spawn_mock_ollama_metrics_server(
+    body: String,
+) -> TestResult<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = std_listener.local_addr()?;
+    let srv = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async move {
+            std_listener.set_nonblocking(true).expect("nonblocking");
+            let listener = TcpListener::from_std(std_listener).expect("tokio listener");
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+    });
+    Ok((addr, srv))
+}
+
+fn run_ollama_metrics_trial(body: String) -> TestResult<(Value, Value)> {
+    let (addr, srv) = spawn_mock_ollama_metrics_server(body)?;
+    let endpoint = format!("http://{addr}");
+    let fixture = GenerationEnvironment::with_endpoint_and_store_config(
+        ManualClock::new(10_000),
+        Arc::new(NoopCutpointObserver),
+        &endpoint,
+        |_| {},
+    )?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = ManagedProviderListener {
+        endpoint: addr,
+        ..recorded_service(store, caller)?
+    };
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    let cursor = accepted.event_cursor;
+    let state = fixture.runtime_state(cursor)?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+
+    fixture.clock.advance_ms(1);
+    let activity = GenerationActivity {
+        broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+        mutation_permit: Some(Arc::new(
+            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+        )),
+    };
+    let listener_clone = listener.clone();
+    fixture.runtime.block_on(run_start_job(
+        &state,
+        &command,
+        caller,
+        activity,
+        move |store, target| match target {
+            GenerationListenerTarget::Waiting(_) => {
+                let current = ManagedProviderListener {
+                    observed_at: store.config().clock.now_ms(),
+                    ..listener_clone
+                };
+                Ok(Some((current.clone(), current)))
+            }
+            GenerationListenerTarget::AttestedLaunch(_) => unreachable!(),
+        },
+        move |_, _, obs| {
+            let endpoint = obs.endpoint;
+            let peer = fixture_owned_peer(obs)?;
+            Ok(GenerationTransport {
+                peer: Some(peer),
+                route: GenerationRoute::NativeStream(endpoint),
+            })
+        },
+    ))?;
+    srv.join().map_err(|_| "mock ollama server panicked")?;
+
+    let completed = store
+        .inspect_broker_action(action)?
+        .ok_or("action missing")?;
+    assert_eq!(completed.state, ActionState::ObservedSuccess);
+    let events = generation_start_events(store, cursor)?;
+    let (_, observed_ev) = generation_admission_and_observation(&events, probe, &completed)?;
+    let obs_json = observed_ev
+        .payload
+        .get("managed_generation_observation")
+        .cloned()
+        .ok_or("managed_generation_observation absent")?;
+
+    drop(state);
+    let store_cfg = fixture.store.config().clone();
+    drop(fixture.runtime);
+    Arc::try_unwrap(fixture.store)
+        .map_err(|_| "store still referenced")?
+        .shutdown()?;
+    let reopened = UnleashStore::open(store_cfg)?;
+    let profile_after_restart = reopened
+        .get_provider_profile_snapshot(PROFILE_ID, 1, command.project_id)?
+        .value
+        .ok_or("profile absent après redémarrage")?;
+    let profile_json = serde_json::to_value(&profile_after_restart)?;
+    let gen_view = profile_json
+        .get("observations")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|o| o.get("phase") == Some(&json!("generation_probe")))
+        })
+        .and_then(|o| o.get("generation"))
+        .cloned()
+        .ok_or("observation generation absente")?;
+    reopened.shutdown()?;
+    drop(fixture.directory);
+    Ok((obs_json, gen_view))
+}
+
+// B8-A5-02 : une génération Ollama managée conserve les 4 durées (y compris 0 explicite) et l'usage
+// dans ActionObserved + GetProviderProfile / snapshot après redémarrage du Store, et garde
+// l'absence explicite quand les compteurs sont omis.
+#[test]
+fn t_b8_a5_02_ollama_managed_generation_persists_durations_and_usage_across_restart() -> TestResult
+{
+    // Essai 1 : 4 durées présentes (dont load_duration=0) et usage (dont eval_count=0).
+    let body_with_metrics = concat!(
+        r#"{"model":"inert-fixture","created_at":"2026-11-20T00:00:01Z","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":0,"total_duration":45000000,"load_duration":0,"prompt_eval_duration":12000000,"eval_duration":33000000}"#,
+        "\n"
+    )
+    .to_owned();
+    let (obs1, gen1) = run_ollama_metrics_trial(body_with_metrics)?;
+    assert_eq!(obs1.pointer("/usage/input"), Some(&json!(10)));
+    assert_eq!(obs1.pointer("/usage/output"), Some(&json!(0)));
+    assert_eq!(obs1.pointer("/durations/unit"), Some(&json!("nanoseconds")));
+    assert_eq!(
+        obs1.pointer("/durations/total_duration"),
+        Some(&json!(45_000_000_u64))
+    );
+    assert_eq!(
+        obs1.pointer("/durations/load_duration"),
+        Some(&json!(0_u64))
+    );
+    assert_eq!(
+        obs1.pointer("/durations/prompt_eval_duration"),
+        Some(&json!(12_000_000_u64))
+    );
+    assert_eq!(
+        obs1.pointer("/durations/eval_duration"),
+        Some(&json!(33_000_000_u64))
+    );
+    assert_eq!(gen1.pointer("/usage/input"), Some(&json!(10)));
+    assert_eq!(gen1.pointer("/usage/output"), Some(&json!(0)));
+    assert_eq!(
+        gen1.pointer("/durations/load_duration"),
+        Some(&json!(0_u64))
+    );
+    assert_eq!(
+        gen1.pointer("/durations/eval_duration"),
+        Some(&json!(33_000_000_u64))
+    );
+
+    // Essai 2 : compteurs et durées omis -> absence explicite après redémarrage.
+    let body_without_metrics = concat!(
+        r#"{"model":"inert-fixture","created_at":"2026-11-20T00:00:02Z","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"#,
+        "\n"
+    )
+    .to_owned();
+    let (obs2, gen2) = run_ollama_metrics_trial(body_without_metrics)?;
+    assert_eq!(obs2.get("usage"), None);
+    assert_eq!(obs2.get("durations"), None);
+    assert_eq!(gen2.get("usage"), None);
+    assert_eq!(gen2.get("durations"), None);
+    Ok(())
+}
+
+#[test]
+fn t_g0011_remote_probe_zero_remaining_ms_fails_without_leaving_queued() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    store
+        .commit_provider_generation_authorizing(&command, caller, |record, isolation| {
+            super::authorizing(store, record, isolation)
+        })?
+        .ok_or("no generation authorization request")?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("probe context missing")?
+        .context
+        .action_id;
+    let state = fixture.runtime_state(accepted.event_cursor)?;
+
+    // Advance past the 5_000 ms deadline so compute_probe_remaining_ms returns 0 on entry.
+    fixture.clock.advance_ms(6_000);
+    let mut activity = GenerationActivity {
+        broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+        mutation_permit: Some(Arc::new(
+            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+        )),
+    };
+    let admitted = fixture.runtime.block_on(
+        super::decision::try_acquire_remote_admission_waiting_if_needed(
+            &state,
+            &command,
+            caller,
+            &mut activity,
+        ),
+    )?;
+    assert!(!admitted);
+
+    let probe_state: String = store.read_snapshot(|conn, _| {
+        conn.query_row(
+            "SELECT state FROM provider_probes WHERE probe_id=?1",
+            [probe.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)
+    })?;
+    assert_eq!(probe_state, "ended");
+    let action_after = store
+        .inspect_broker_action(action)?
+        .ok_or("action missing after deadline fail")?;
+    assert_eq!(action_after.state, ActionState::Denied);
+    Ok(())
 }

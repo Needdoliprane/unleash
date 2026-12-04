@@ -423,7 +423,10 @@ pub(crate) fn validate_command(
     Ok(())
 }
 
-fn profile(conn: &Connection, reference: &str) -> Result<ProbeProfileSnapshot, StoreError> {
+pub(crate) fn profile(
+    conn: &Connection,
+    reference: &str,
+) -> Result<ProbeProfileSnapshot, StoreError> {
     let (provider,locality,pricing,until):(String,String,String,Option<i64>)=conn.query_row("SELECT provider_id,locality,pricing_version,price_valid_until_ms FROM provider_profiles WHERE profile_version_ref=?1",[reference],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?.ok_or_else(||invalid("profil durable exact absent"))?;
     let declared_locality = match locality.as_str() {
         "local_only" => DataLocality::LocalOnly,
@@ -1235,4 +1238,207 @@ pub(crate) fn validate_admission_budgets(
         ));
     }
     Ok(())
+}
+
+/// Vérifie avant préparation IPC d'une sonde distante que les comptes USD obligatoires existent
+/// et qu'aucun dépassement permanent (`spent_micros + worst_case > limit_micros`, ou compte vide
+/// sans réservation relâchable) ne rend la sonde irréalisable.
+pub(crate) fn ensure_remote_probe_budget_available_tx(
+    tx: &Transaction<'_>,
+    provider_id: &str,
+    project: Option<ProjectId>,
+    worst_case: MicrosAmount,
+) -> Result<(), StoreError> {
+    let mut statement = tx.prepare(
+        "SELECT account_id, scope_type, limit_micros, spent_micros, reserved_micros
+         FROM budget_accounts
+         WHERE currency='USD'
+           AND (scope_type='global' OR scope_type='project' AND scope_id=?1 OR scope_type='provider' AND scope_id=?2)
+         ORDER BY account_id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![project.map(|id| id.to_string()), provider_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !rows.iter().any(|(_, scope, ..)| scope == "global") {
+        return Err(StoreError::BudgetExhausted {
+            account_id: "global".to_owned(),
+        });
+    }
+    if let Some(proj) = project
+        && !rows.iter().any(|(_, scope, ..)| scope == "project")
+    {
+        return Err(StoreError::BudgetExhausted {
+            account_id: format!("project:{proj}"),
+        });
+    }
+    let worst_i64 = i64::try_from(worst_case.as_u64()).unwrap_or(i64::MAX);
+    for (account_id, _, limit, spent, reserved) in rows {
+        let permanently_exhausted = spent.saturating_add(worst_i64) > limit
+            || (reserved == 0 && limit.saturating_sub(spent) < worst_i64);
+        if permanently_exhausted {
+            return Err(StoreError::BudgetExhausted { account_id });
+        }
+    }
+    Ok(())
+}
+
+impl crate::UnleashStore {
+    /// Renseigne explicitement le motif d'attente budgétaire d'une sonde en file et émet un événement
+    /// `ProviderProbeWaitingBudget` afin d'éviter toute attente silencieuse sans motif.
+    ///
+    /// # Errors
+    /// Propage les erreurs `SQLite` du writer.
+    pub fn mark_queued_probe_waiting_budget(
+        &self,
+        probe_id: ProviderProbeId,
+        wait_reason: &str,
+    ) -> Result<Option<unleash_protocol::EventCursor>, StoreError> {
+        let config = self.config().clone();
+        let reason = wait_reason.to_owned();
+        self.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_conn(tx)?;
+            let row: Option<(String, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT state, wait_reason, revision FROM provider_probes WHERE probe_id=?1",
+                    [probe_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((state, current_wait, rev)) = row else {
+                return Ok(None);
+            };
+            if state != "queued" || current_wait.as_deref() == Some(reason.as_str()) {
+                return Ok(None);
+            }
+            let Some(record) = read_context(tx, probe_id)? else {
+                return Ok(None);
+            };
+            let next_rev = u64::try_from(rev).unwrap_or(0).saturating_add(1);
+            let changed = tx.execute(
+                "UPDATE provider_probes
+                 SET wait_reason=?1, revision=?2
+                 WHERE probe_id=?3 AND state='queued' AND revision=?4",
+                params![reason, integer(next_rev)?, probe_id.to_string(), rev],
+            )?;
+            if changed != 1 {
+                return Ok(None);
+            }
+            let payload = json!({
+                "probe_id": probe_id,
+                "action_id": record.context.action_id,
+                "wait_reason": reason,
+            });
+            let cursor = crate::admission::append_event(
+                tx,
+                &config,
+                &daemon,
+                now,
+                crate::AdmissionUnit::Probe(probe_id),
+                Revision::new(next_rev),
+                record.context.project_id,
+                "ProviderProbeWaitingBudget",
+                &payload,
+            )?;
+            Ok(Some(cursor))
+        })
+    }
+
+    /// Clôt proprement une sonde restée `queued` sans jamais avoir reçu d'admission ni d'envoi réseau
+    /// (ex. expiration d'échéance ou budget bloqué), en passant l'action à `denied` et la sonde à `ended`.
+    ///
+    /// # Errors
+    /// Refuse toute sonde déjà dispatchée ou hors état `queued`/`authorizing`.
+    pub fn fail_queued_probe_without_admission(
+        &self,
+        probe_id: ProviderProbeId,
+        reason: &str,
+    ) -> Result<Option<unleash_protocol::EventCursor>, StoreError> {
+        let config = self.config().clone();
+        let reason = reason.to_owned();
+        self.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_conn(tx)?;
+            let row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT state, revision FROM provider_probes WHERE probe_id=?1",
+                    [probe_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((probe_state, probe_rev)) = row else {
+                return Ok(None);
+            };
+            if probe_state != "queued" {
+                return Ok(None);
+            }
+            let Some(record) = read_context(tx, probe_id)? else {
+                return Ok(None);
+            };
+            let action_id = record.context.action_id;
+            crate::provider_probe_connect_disposition::no_dispatch(tx, action_id)?;
+            let action_row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT state, revision FROM actions WHERE action_id=?1",
+                    [action_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((action_state, action_rev)) = action_row else {
+                return Ok(None);
+            };
+            if action_state != "authorizing" {
+                return Ok(None);
+            }
+            let next_probe_rev = u64::try_from(probe_rev).unwrap_or(0).saturating_add(1);
+            let next_action_rev = u64::try_from(action_rev).unwrap_or(0).saturating_add(1);
+            tx.execute(
+                "UPDATE provider_probes
+                 SET state='ended', wait_reason=NULL, admission_class=NULL, revision=?1
+                 WHERE probe_id=?2 AND state='queued' AND revision=?3",
+                params![integer(next_probe_rev)?, probe_id.to_string(), probe_rev],
+            )?;
+            tx.execute(
+                "UPDATE actions SET state='denied', revision=?1, updated_at_ms=?2
+                 WHERE action_id=?3 AND state='authorizing' AND revision=?4",
+                params![
+                    integer(next_action_rev)?,
+                    now.as_i64(),
+                    action_id.to_string(),
+                    action_rev
+                ],
+            )?;
+            tx.execute(
+                "UPDATE model_calls SET state='failed', revision=revision+1
+                 WHERE provider_probe_id=?1 AND state='prepared'",
+                [probe_id.to_string()],
+            )?;
+            let payload = json!({
+                "probe_id": probe_id,
+                "action_id": action_id,
+                "reason": reason,
+            });
+            let cursor = crate::admission::append_event(
+                tx,
+                &config,
+                &daemon,
+                now,
+                crate::AdmissionUnit::Probe(probe_id),
+                Revision::new(next_probe_rev),
+                record.context.project_id,
+                "ProviderProbeQueuedRefused",
+                &payload,
+            )?;
+            Ok(Some(cursor))
+        })
+    }
 }

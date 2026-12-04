@@ -288,6 +288,23 @@ impl UnleashStore {
         if next_mode == DaemonMode::Ready {
             events = recover_undispatched_terminal_releases_tx(tx, config, now_ms)?;
             ensure_global_execution_pool_tx(tx, config.id_generator.as_ref())?;
+            let ready_daemon = DaemonStateRow {
+                mode: next_mode,
+                ..row.clone()
+            };
+            events.extend(recover_prior_epoch_provider_probes_tx(
+                tx,
+                config,
+                &ready_daemon,
+                started_event_id,
+                now_ms,
+            )?);
+            crate::mechanical_replay::recover_stuck_paused_or_cancelling_runs_tx(
+                tx,
+                config,
+                &ready_daemon,
+                now_ms,
+            )?;
         }
 
         tx.execute(
@@ -309,6 +326,241 @@ impl UnleashStore {
         )?);
         Ok((row, events))
     }
+}
+
+fn release_probe_capacity_and_leases_tx(
+    tx: &Transaction<'_>,
+    probe_id_str: &str,
+    now_ms: TimestampMs,
+) -> Result<(), StoreError> {
+    let res_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT reservation_id FROM capacity_reservations
+             WHERE owner_type = 'provider_probe' AND owner_id = ?1
+               AND state IN ('held', 'reconciling')",
+        )?;
+        let iter = stmt.query_map([probe_id_str], |r| r.get(0))?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+    for res_str in res_ids {
+        let res_id: unleash_domain::ReservationId = res_str.parse()?;
+        crate::budgets::tx_release_capacity_reservation_verified(tx, now_ms, res_id)?;
+    }
+
+    let lease_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT lease_id FROM resource_leases
+             WHERE owner_type = 'provider_probe' AND owner_id = ?1
+               AND state IN ('held', 'suspect', 'reconciling')",
+        )?;
+        let iter = stmt.query_map([probe_id_str], |r| r.get(0))?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+    for lease_str in lease_ids {
+        let lease_id: unleash_domain::LeaseId = lease_str.parse()?;
+        crate::leases::tx_release_lease(tx, lease_id)?;
+    }
+    Ok(())
+}
+
+struct PriorEpochProbeRow {
+    probe_id: String,
+    probe_rev: i64,
+    action_id: Option<String>,
+    project_id: Option<String>,
+    deadline_ms: Option<i64>,
+}
+
+fn finalize_undispatched_prior_epoch_probe_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    ready_daemon: &DaemonStateRow,
+    started_event_id: Uuid,
+    now_ms: TimestampMs,
+    probe: &PriorEpochProbeRow,
+) -> Result<Option<EventEnvelope>, StoreError> {
+    release_probe_capacity_and_leases_tx(tx, &probe.probe_id, now_ms)?;
+    if let Some(ref aid_str) = probe.action_id {
+        tx.execute(
+            "UPDATE actions
+             SET state = 'cancelled', revision = revision + 1, updated_at_ms = ?1
+             WHERE action_id = ?2
+               AND state IN ('prepared', 'authorizing', 'authorized', 'approval_required')",
+            params![now_ms.as_i64(), aid_str],
+        )?;
+        let action_id: unleash_domain::ActionId = aid_str.parse()?;
+        crate::budgets::tx_release_action_budget_if_open(tx, action_id)?;
+    }
+    tx.execute(
+        "UPDATE model_calls SET state = 'failed', revision = revision + 1
+         WHERE provider_probe_id = ?1 AND state = 'prepared'",
+        [&probe.probe_id],
+    )?;
+    let reason = if probe.deadline_ms.is_some_and(|d| d <= now_ms.as_i64()) {
+        "deadline_expired"
+    } else {
+        "prior_epoch_aborted"
+    };
+    let next_probe_rev = u64::try_from(probe.probe_rev)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let next_rev_i64 = i64::try_from(next_probe_rev).unwrap_or(1);
+    tx.execute(
+        "UPDATE provider_probes
+         SET state = 'failed', wait_reason = ?1, admission_class = NULL, revision = ?2
+         WHERE probe_id = ?3 AND revision = ?4",
+        params![reason, next_rev_i64, &probe.probe_id, probe.probe_rev],
+    )?;
+    let Ok(probe_uuid) = probe.probe_id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let project_id = probe
+        .project_id
+        .as_deref()
+        .and_then(|s| s.parse::<unleash_domain::ProjectId>().ok());
+    let event_id = config.id_generator.new_uuid();
+    let mut payload = Map::new();
+    payload.insert("probe_id".to_owned(), Value::String(probe.probe_id.clone()));
+    if let Some(ref aid_str) = probe.action_id {
+        payload.insert("action_id".to_owned(), Value::String(aid_str.clone()));
+    }
+    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    let env = insert_system_event_tx(
+        tx,
+        event_id,
+        ready_daemon.stream_id,
+        "provider_probe",
+        probe_uuid,
+        Revision::new(next_probe_rev),
+        0,
+        "ProviderProbeQueuedRefused",
+        project_id,
+        "system:scheduler",
+        probe_uuid,
+        EventCausationKind::Event,
+        &started_event_id.to_string(),
+        payload,
+        Sensitivity::Restricted,
+        now_ms,
+    )?;
+    for destination in ["clients", "harness"] {
+        tx.execute(
+            "INSERT INTO outbox(event_id,destination,state,next_attempt_at_ms,authority_generation,consumer_version,delivery_key)
+             VALUES(?1,?2,'pending',?3,?4,?5,?6)",
+            params![
+                event_id.to_string(),
+                destination,
+                now_ms.as_i64(),
+                ready_daemon.authority_generation.to_string(),
+                config.consumer_version,
+                format!("{event_id}:{destination}")
+            ],
+        )?;
+    }
+    Ok(Some(env))
+}
+
+fn recover_prior_epoch_provider_probes_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    ready_daemon: &DaemonStateRow,
+    started_event_id: Uuid,
+    now_ms: TimestampMs,
+) -> Result<Vec<EventEnvelope>, StoreError> {
+    use rusqlite::OptionalExtension;
+
+    let cur_epoch = i64::try_from(ready_daemon.daemon_epoch.as_u64()).unwrap_or(i64::MAX);
+    let auth_str = ready_daemon.authority_generation.to_string();
+
+    let rows: Vec<PriorEpochProbeRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT p.probe_id,
+                    p.revision,
+                    COALESCE(tc.action_id, gc.action_id),
+                    COALESCE(tc.project_id, gc.project_id),
+                    COALESCE(
+                        json_extract(tc.context_json, '$.deadline'),
+                        json_extract(gc.context_json, '$.deadline')
+                    )
+             FROM provider_probes p
+             LEFT JOIN provider_probe_transport_contexts tc ON tc.probe_id = p.probe_id
+             LEFT JOIN provider_probe_contexts gc ON gc.probe_id = p.probe_id
+             WHERE p.authority_generation = ?1
+               AND p.daemon_epoch < ?2
+               AND p.state IN ('queued', 'admitted', 'running', 'reconciling')
+             ORDER BY p.queued_at_ms ASC, p.probe_id ASC",
+        )?;
+        let iter = stmt.query_map(params![auth_str, cur_epoch], |r| {
+            Ok(PriorEpochProbeRow {
+                probe_id: r.get(0)?,
+                probe_rev: r.get(1)?,
+                action_id: r.get(2)?,
+                project_id: r.get(3)?,
+                deadline_ms: r.get(4)?,
+            })
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut emitted = Vec::new();
+    for probe in rows {
+        let has_dispatch: bool = if let Some(ref aid_str) = probe.action_id {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id = ?1)
+                     OR EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id = ?1)
+                     OR EXISTS(
+                         SELECT 1 FROM broker_phase_records
+                         WHERE action_id = ?1
+                           AND (phase_key = 'dispatch' OR phase_key LIKE 'observation:%')
+                     )",
+                [aid_str],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
+
+        if !has_dispatch {
+            if let Some(ev) = finalize_undispatched_prior_epoch_probe_tx(
+                tx,
+                config,
+                ready_daemon,
+                started_event_id,
+                now_ms,
+                &probe,
+            )? {
+                emitted.push(ev);
+            }
+            continue;
+        }
+
+        let action_state: Option<String> = if let Some(ref aid_str) = probe.action_id {
+            tx.query_row(
+                "SELECT state FROM actions WHERE action_id = ?1",
+                [aid_str],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        if matches!(
+            action_state.as_deref(),
+            Some("observed_success" | "observed_failure" | "denied" | "cancelled")
+        ) {
+            release_probe_capacity_and_leases_tx(tx, &probe.probe_id, now_ms)?;
+            let next_rev_i64 = probe.probe_rev.saturating_add(1);
+            tx.execute(
+                "UPDATE provider_probes
+                 SET state = 'ended', wait_reason = NULL, admission_class = NULL, revision = ?1
+                 WHERE probe_id = ?2 AND revision = ?3",
+                params![next_rev_i64, &probe.probe_id, probe.probe_rev],
+            )?;
+        }
+        // Any dispatched probe whose action is `outcome_unknown` (or still un-reconciled) keeps its conservative slot/lease lock.
+    }
+    Ok(emitted)
 }
 
 fn reconcile_interrupted_restore_barrier_tx(

@@ -20,7 +20,8 @@ use unleash_store::{
     AdmissionUnit, AdmissionUrgency, AggregateKind, CommandMutation, CommitCommandRequest,
     EventAppendSpec, ExecutionCheckpointObservation, ExecutionPoolParams, FenceAssertion,
     PrepareObjectRequest, PublishObjectReferenceRequest, ReadEventsOutcome, StoreConfig,
-    StoreError, UnleashStore, WorkerProcessObservation, WriteCriticality,
+    StoreError, UnleashStore, VerifiedWorkerNeutralization, WorkerNeutralizationOutcome,
+    WorkerProcessObservation, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -2770,4 +2771,156 @@ fn t_f003_004_restart_preserves_durable_occupation_until_neutralized_checkpoint(
         Err(StoreError::StaleFence { .. })
     ));
     assert_eq!(pool_occ(&reopened), 5);
+}
+
+fn prepare_two_reconciling_seats(store: &UnleashStore) -> (AdmissionCommit, AdmissionCommit) {
+    let object = seed(store, false);
+    let seat_one = admit(store, object, 1);
+    let seat_two = admit(store, object, 2);
+    let _rev1 = mark_unit_running(store, &seat_one);
+    let _rev2 = mark_unit_running(store, &seat_two);
+    let inv1 = InvocationId::from_u128(1);
+    let inv2 = InvocationId::from_u128(2);
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            for inv in [inv1, inv2] {
+                tx.execute(
+                    "UPDATE invocations SET state = 'reconciling', revision = revision + 1
+                     WHERE invocation_id = ?1",
+                    [inv.to_string()],
+                )?;
+                tx.execute(
+                    "UPDATE invocation_attempts SET state = 'reconciling'
+                     WHERE invocation_id = ?1",
+                    [inv.to_string()],
+                )?;
+            }
+            for res in [seat_one.reservation_id, seat_two.reservation_id] {
+                tx.execute(
+                    "UPDATE capacity_reservations SET state = 'reconciling'
+                     WHERE reservation_id = ?1",
+                    [res.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (seat_one, seat_two)
+}
+
+fn insert_existing_checkpoint_observation(store: &UnleashStore, reservation_id: ReservationId) {
+    let res_str = reservation_id.to_string();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx.execute(
+                "INSERT INTO execution_checkpoint_observations(reservation_id, observation_json, recorded_at_ms)
+                 VALUES(?1, '{}', ?2)",
+                rusqlite::params![res_str, now.as_i64()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn t_g0011_neutralization_skipped_or_replayed_never_leaks_cas_pin_or_orphan_ref() {
+    let dir = local_test_dir("g0011-neutralize-cas-leak").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let (seat_one, seat_two) = prepare_two_reconciling_seats(&store);
+    let inv1 = InvocationId::from_u128(1);
+    let inv2 = InvocationId::from_u128(2);
+    let mk_input = |invocation_id, reservation_id, verification: &str, reason: &str| {
+        VerifiedWorkerNeutralization {
+            invocation_id,
+            reservation_id: Some(reservation_id),
+            process_exit_observed: true,
+            exit_code: None,
+            exit_signal: Some(9),
+            verification: verification.to_owned(),
+            reason: reason.to_owned(),
+        }
+    };
+
+    // Case 1: same-epoch invocation with already_recorded observation -> must NOT leak pin or add orphan ref.
+    insert_existing_checkpoint_observation(&store, seat_two.reservation_id);
+    let out_same = store
+        .record_verified_worker_neutralization(
+            mk_input(
+                inv2,
+                seat_two.reservation_id,
+                "os_process_exited",
+                "already recorded same epoch",
+            ),
+            WaitReason::WaitingOwner,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(
+        out_same,
+        WorkerNeutralizationOutcome::ProofsRecordedSameEpoch { .. }
+    ));
+
+    // Advance daemon epoch to trigger prior-epoch Skipped branches on seat_one.
+    let reopened = store.restart_same_lineage().unwrap();
+
+    // Case 2: prior epoch with allow_prior_epoch=false -> returns Skipped without leaking CAS pin.
+    let out_disallowed = reopened
+        .record_verified_worker_neutralization(
+            mk_input(
+                inv1,
+                seat_one.reservation_id,
+                "os_process_not_found",
+                "prior epoch disallowed",
+            ),
+            WaitReason::WaitingOwner,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(
+        out_disallowed,
+        WorkerNeutralizationOutcome::Skipped
+    ));
+
+    // Case 3: prior epoch with allow_prior_epoch=true AND already_recorded=true -> Skipped, zero orphan ref/pin.
+    insert_existing_checkpoint_observation(&reopened, seat_one.reservation_id);
+    let out_prior_dup = reopened
+        .record_verified_worker_neutralization(
+            mk_input(
+                inv1,
+                seat_one.reservation_id,
+                "os_process_not_found",
+                "already recorded prior epoch",
+            ),
+            WaitReason::WaitingOwner,
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        out_prior_dup,
+        WorkerNeutralizationOutcome::Skipped
+    ));
+
+    let (held_pins, orphan_refs): (i64, i64) = reopened
+        .read_snapshot(|conn, _| {
+            let held: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM object_pins WHERE state IN ('held', 'reconciling')",
+                [],
+                |r| r.get(0),
+            )?;
+            let refs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM object_references WHERE owner_kind = 'evidence' AND source_field = 'neutralization'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((held, refs))
+        })
+        .unwrap();
+    assert_eq!(
+        held_pins, 0,
+        "CAS pins must be released on Skipped and already_recorded outcomes"
+    );
+    assert_eq!(
+        orphan_refs, 0,
+        "no orphan object_references row may be published when already_recorded"
+    );
 }

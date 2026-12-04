@@ -519,3 +519,102 @@ fn t_f006_009_publishes_validated_workflow_and_rejects_stale_previous_version() 
     ));
     store.shutdown().unwrap();
 }
+
+// R7-009 / ADR-23 : PublishWorkflowVersion ignore les versions workflow_versions sans index
+// de publication et calcule le CAS exclusivement sur workflow_publication_versions.
+#[test]
+fn t_r7_009_publish_workflow_version_ignores_unindexed_workflow_versions() {
+    let dir = local_test_dir("r7-009-no-legacy-history").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let actor = ActorId::new(OWNER).unwrap();
+    store.register_principal(OWNER, "user", OWNER).unwrap();
+    let _ = create_project(&store);
+    let (_normalized, normalized_digest) = seed_validated_v1_1_draft(&store, &actor);
+
+    // Présence de lignes non indexées dans workflow_versions (ex. cibles d'automatisation
+    // sans entrée workflow_publication_versions, ou objets absents du CAS).
+    store
+        .register_workflow_version(
+            "wv-auto-replay-same-id",
+            "published",
+            Sha256Digest::from_bytes(
+                b"{\"workflow_id\":\"workflow.store-publication-fixture\",\"version\":1}",
+            ),
+        )
+        .unwrap();
+    store
+        .register_workflow_version(
+            "wv-auto-supervised-same-id",
+            "published",
+            Sha256Digest::from_bytes(b"unindexed-missing-cas-blob"),
+        )
+        .unwrap();
+
+    let caller = CallerAuthority {
+        actor_id: actor,
+        role: CallerRole::HumanOperator,
+    };
+    let projects = HashSet::from([PROJECT]);
+    let publish_env = fixture_command(
+        &store,
+        0x6690,
+        DRAFT.as_uuid(),
+        Revision::new(1),
+        "PublishWorkflowVersion",
+        json!({
+            "draft_id": DRAFT,
+            "draft_revision": Revision::new(1),
+            "validation_report_id": REPORT,
+            "normalized_digest": normalized_digest,
+            "workflow_id": WORKFLOW_ID,
+            "expected_previous_version": 0
+        }),
+    );
+
+    let outcome = store
+        .publish_workflow_version(publish_env, caller.clone(), Some(&projects))
+        .expect("PublishWorkflowVersion doit ignorer les lignes non indexées (ADR-23)");
+    let receipt = outcome.receipt();
+    let version_id = receipt
+        .result_ref
+        .as_deref()
+        .and_then(|v| v.strip_prefix("workflow-version:"))
+        .unwrap();
+
+    let indexed_ver: u32 = store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT version FROM workflow_publication_versions WHERE workflow_version_id = ?1",
+                [version_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap();
+    assert_eq!(indexed_ver, 1);
+
+    // Vérifier qu'une tentative avec un mauvais expected_previous_version échoue toujours en CAS.
+    let stale_env = fixture_command(
+        &store,
+        0x6691,
+        DRAFT.as_uuid(),
+        Revision::new(1),
+        "PublishWorkflowVersion",
+        json!({
+            "draft_id": DRAFT,
+            "draft_revision": Revision::new(1),
+            "validation_report_id": REPORT,
+            "normalized_digest": normalized_digest,
+            "workflow_id": WORKFLOW_ID,
+            "expected_previous_version": 0
+        }),
+    );
+    let conflict = store
+        .publish_workflow_version(stale_env, caller, Some(&projects))
+        .unwrap_err();
+    assert_eq!(
+        conflict.reason_code(),
+        Some(ReasonCode::PublicationConflict)
+    );
+    store.shutdown().unwrap();
+}

@@ -24,8 +24,8 @@ pub use unleash_protocol::provider_inventory::{
 use unleash_protocol::{canonical_sha256, canonicalize_to_vec};
 
 use crate::connect_transport::{
-    CertificateValidation, ConnectError, FrozenConnectRequest, OwnedLoopbackPeer, SystemResolver,
-    TlsValidation, resolve_loopback_peer, system_tls_validation,
+    CertificateValidation, ConnectError, FrozenConnectRequest, OpenSocketError, OwnedLoopbackPeer,
+    SystemResolver, TlsValidation, resolve_loopback_peer, system_tls_validation,
 };
 use crate::transport::{BrokerDispatch, ProfileRef};
 
@@ -315,6 +315,20 @@ struct InventoryExecutor {
     observation_port: Option<Arc<dyn InventoryObservationPort>>,
 }
 
+struct InventoryAttemptError {
+    public: InventoryError,
+    no_effect_reason: Option<&'static str>,
+}
+
+impl From<InventoryError> for InventoryAttemptError {
+    fn from(public: InventoryError) -> Self {
+        Self {
+            public,
+            no_effect_reason: None,
+        }
+    }
+}
+
 impl InventoryExecutor {
     fn live(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> bool {
         let now = self.clock.now_ms();
@@ -379,17 +393,23 @@ impl InventoryExecutor {
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
         total_deadline: Instant,
-    ) -> Result<(Box<dyn Channel>, SocketAddr, CertificateValidation), InventoryError> {
+    ) -> Result<(Box<dyn Channel>, SocketAddr, CertificateValidation), InventoryAttemptError> {
         let tls = if self.request.target.endpoint().scheme() == "https" {
-            Some(self.tls().await?)
+            Some(self.tls().await.map_err(|public| InventoryAttemptError {
+                public,
+                no_effect_reason: Some("inventory_trust_unavailable"),
+            })?)
         } else {
             None
         };
         let peer = resolve_loopback_peer(&self.request.target, &SystemResolver)
             .await
-            .map_err(|_| InventoryError::InvalidRequest)?;
+            .map_err(|_| InventoryAttemptError {
+                public: InventoryError::InvalidRequest,
+                no_effect_reason: Some("inventory_resolution_rejected"),
+            })?;
         if !self.live(intent, decision) {
-            return Err(InventoryError::DeadlineExpired);
+            return Err(InventoryAttemptError::from(InventoryError::DeadlineExpired));
         }
         let deadline = if let Some(bound) = self.request.connect_timeout_ms {
             let window = bound.min(self.remaining(intent, decision)?);
@@ -402,9 +422,9 @@ impl InventoryExecutor {
             self.connect_channel(peer, tls, deadline, intent, decision),
         )
         .await
-        .map_err(|_| InventoryError::DeadlineExpired)??;
+        .map_err(|_| InventoryAttemptError::from(InventoryError::DeadlineExpired))??;
         if !self.live(intent, decision) || Instant::now() >= deadline {
-            return Err(InventoryError::DeadlineExpired);
+            return Err(InventoryAttemptError::from(InventoryError::DeadlineExpired));
         }
         Ok((channel, peer, source))
     }
@@ -416,29 +436,50 @@ impl InventoryExecutor {
         deadline: Instant,
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
-    ) -> Result<(Box<dyn Channel>, CertificateValidation), InventoryError> {
+    ) -> Result<(Box<dyn Channel>, CertificateValidation), InventoryAttemptError> {
         let socket = self
             .request
             .target
-            .open_socket(peer, deadline, || self.live(intent, decision))
+            .open_socket_checked(peer, deadline, || self.live(intent, decision))
             .await
             .map_err(|error| match error {
-                ConnectError::OwnershipUnavailable => InventoryError::OwnershipUnavailable,
-                ConnectError::DestinationRejected => InventoryError::InvalidRequest,
-                ConnectError::DeadlineExpired => InventoryError::DeadlineExpired,
-                _ => InventoryError::Unavailable,
+                OpenSocketError::ConnectionRefused => InventoryAttemptError {
+                    public: InventoryError::Unavailable,
+                    no_effect_reason: Some("inventory_connection_refused"),
+                },
+                OpenSocketError::PreConnect(ConnectError::OwnershipUnavailable) => {
+                    InventoryAttemptError {
+                        public: InventoryError::OwnershipUnavailable,
+                        no_effect_reason: Some("inventory_ownership_unavailable"),
+                    }
+                }
+                OpenSocketError::PreConnect(ConnectError::DestinationRejected) => {
+                    InventoryAttemptError {
+                        public: InventoryError::InvalidRequest,
+                        no_effect_reason: Some("inventory_destination_rejected"),
+                    }
+                }
+                OpenSocketError::PreConnect(other) | OpenSocketError::DuringOrAfter(other) => {
+                    let public = match other {
+                        ConnectError::OwnershipUnavailable => InventoryError::OwnershipUnavailable,
+                        ConnectError::DestinationRejected => InventoryError::InvalidRequest,
+                        ConnectError::DeadlineExpired => InventoryError::DeadlineExpired,
+                        _ => InventoryError::Unavailable,
+                    };
+                    InventoryAttemptError::from(public)
+                }
             })?;
         if !self.live(intent, decision) || Instant::now() >= deadline {
-            return Err(InventoryError::DeadlineExpired);
+            return Err(InventoryAttemptError::from(InventoryError::DeadlineExpired));
         }
         let (channel, source): (Box<dyn Channel>, _) = if let Some(tls) = tls {
             let name =
                 rustls::pki_types::ServerName::try_from(self.request.target.host().to_owned())
-                    .map_err(|_| InventoryError::InvalidRequest)?;
+                    .map_err(|_| InventoryAttemptError::from(InventoryError::InvalidRequest))?;
             let stream = TlsConnector::from(tls.config)
                 .connect(name, socket)
                 .await
-                .map_err(|_| InventoryError::Unavailable)?;
+                .map_err(|_| InventoryAttemptError::from(InventoryError::Unavailable))?;
             (Box::new(stream), tls.source)
         } else {
             (Box::new(socket), CertificateValidation::NotTls)
@@ -452,11 +493,11 @@ impl InventoryExecutor {
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
         deadline: Instant,
-    ) -> Result<ObservedInventory, InventoryError> {
+    ) -> Result<ObservedInventory, InventoryAttemptError> {
         let (mut channel, peer, certificate_validation) =
             self.channel(intent, decision, deadline).await?;
         if !self.live(intent, decision) || Instant::now() >= deadline {
-            return Err(InventoryError::DeadlineExpired);
+            return Err(InventoryAttemptError::from(InventoryError::DeadlineExpired));
         }
         let authority = self.request.target.http_authority();
         let request = format!(
@@ -465,16 +506,17 @@ impl InventoryExecutor {
         channel
             .write_all(request.as_bytes())
             .await
-            .map_err(|_| InventoryError::Unavailable)?;
-        let response =
-            http::read_response(channel.as_mut(), self.request.max_response_bytes).await?;
+            .map_err(|_| InventoryAttemptError::from(InventoryError::Unavailable))?;
+        let response = http::read_response(channel.as_mut(), self.request.max_response_bytes)
+            .await
+            .map_err(InventoryAttemptError::from)?;
         channel
             .shutdown()
             .await
-            .map_err(|_| InventoryError::Unavailable)?;
+            .map_err(|_| InventoryAttemptError::from(InventoryError::Unavailable))?;
         drop(channel);
-        let inventory: OllamaInventory =
-            serde_json::from_slice(&response.body).map_err(|_| InventoryError::InvalidResponse)?;
+        let inventory: OllamaInventory = serde_json::from_slice(&response.body)
+            .map_err(|_| InventoryAttemptError::from(InventoryError::InvalidResponse))?;
         let observation = InventoryObservation {
             schema_version: 1,
             action_id: self.action,
@@ -540,20 +582,22 @@ impl ActionExecutorPort for InventoryExecutor {
                     .await?;
                 if let Some(port) = &self.observation_port {
                     if !self.live(intent, decision) || Instant::now() >= deadline {
-                        return Err(InventoryError::DeadlineExpired);
+                        return Err(InventoryAttemptError::from(InventoryError::DeadlineExpired));
                     }
                     port.persist(&observed.observation, &observed.inventory)
                         .await
-                        .map_err(|_| InventoryError::ObservationUnavailable)?;
+                        .map_err(|_| {
+                            InventoryAttemptError::from(InventoryError::ObservationUnavailable)
+                        })?;
                 }
                 Ok(observed)
             })
             .await
-            .unwrap_or(Err(InventoryError::DeadlineExpired));
+            .unwrap_or_else(|_| Err(InventoryAttemptError::from(InventoryError::DeadlineExpired)));
             let observed = if self.live(intent, decision) && Instant::now() < deadline {
                 observed
             } else {
-                Err(InventoryError::DeadlineExpired)
+                Err(InventoryAttemptError::from(InventoryError::DeadlineExpired))
             };
             let mut stage = self.stage.lock().map_err(|_| unknown())?;
             match observed {
@@ -567,9 +611,16 @@ impl ActionExecutorPort for InventoryExecutor {
                     *stage = Some(Ok(observed));
                     Ok(result)
                 }
-                Err(error) => {
-                    *stage = Some(Err(error));
-                    Err(unknown())
+                Err(attempt) => {
+                    *stage = Some(Err(attempt.public));
+                    if let Some(reason) = attempt.no_effect_reason {
+                        Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                            dispatch_id,
+                            reason: reason.to_owned(),
+                        })
+                    } else {
+                        Err(unknown())
+                    }
                 }
             }
         })

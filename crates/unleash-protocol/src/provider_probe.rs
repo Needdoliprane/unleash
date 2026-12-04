@@ -122,6 +122,9 @@ pub const REMOTE_PROBE_PERMIT_UNAVAILABLE: &str = "remote_probe_permit_unavailab
 /// aucune reprise implicite n'est effectuée ici et l'issue reste à réconcilier.
 pub const REMOTE_PROBE_RATE_LIMITED_UNMAPPED: &str = "provider_rate_limited_unmapped";
 
+/// Motif terminal d'une limitation HTTP 429 après épuisement des reprises bornées ou délai > 300 s.
+pub const REMOTE_PROBE_RATE_LIMITED: &str = "provider_rate_limited";
+
 /// Motifs fermés de refus fournisseur avant génération (`401`/`403`/`404`/`400`/`413`/`415`/`422`).
 pub const REMOTE_PROBE_REFUSAL_REASONS: [&str; 4] = [
     "provider_authentication_refused",
@@ -134,6 +137,12 @@ pub const REMOTE_PROBE_REFUSAL_REASONS: [&str; 4] = [
 #[must_use]
 pub fn is_remote_probe_refusal_reason(reason: &str) -> bool {
     REMOTE_PROBE_REFUSAL_REASONS.contains(&reason)
+}
+
+/// Indique si un motif ferme un échec terminal sans effet d'une sonde distante (refus ou 429 épuisé).
+#[must_use]
+pub fn is_remote_probe_terminal_failure_reason(reason: &str) -> bool {
+    is_remote_probe_refusal_reason(reason) || reason == REMOTE_PROBE_RATE_LIMITED
 }
 
 /// Issue sémantique terminale fermée d'une sonde de génération achevée (F012-R04).
@@ -245,6 +254,32 @@ pub struct ProbeUsage {
     pub output: Option<u64>,
     /// Jetons de sortie consacrés au raisonnement, quand le dialecte les rapporte.
     pub reasoning: Option<u64>,
+}
+
+/// Unité temporelle des durées natives rapportées par un fournisseur (F012-R05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeDurationUnit {
+    /// Nanosecondes telles que rapportées par Ollama `/api/chat`.
+    Nanoseconds,
+}
+
+/// Compteurs temporels natifs optionnels rapportés par un fournisseur lors d'une sonde (F012-R05).
+///
+/// Une durée absente reste `None` ; un zéro explicite reste `Some(0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeNativeDurations {
+    /// Unité des compteurs présents.
+    pub unit: ProbeDurationUnit,
+    /// Durée totale de génération (`total_duration`).
+    pub total_duration: Option<u64>,
+    /// Temps de chargement du modèle (`load_duration`).
+    pub load_duration: Option<u64>,
+    /// Temps d'évaluation du prompt (`prompt_eval_duration`).
+    pub prompt_eval_duration: Option<u64>,
+    /// Temps de génération des jetons (`eval_duration`).
+    pub eval_duration: Option<u64>,
 }
 
 /// Coordonnées internes du placement distant retenu par le writer pour une admission.

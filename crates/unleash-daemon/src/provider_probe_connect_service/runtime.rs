@@ -47,82 +47,121 @@ pub(super) fn start(
     });
 }
 
+async fn wait_for_connect_gate(
+    state: &Arc<DaemonRuntimeState>,
+    claim: &TransportOwner,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    let mut draining = state.drain_started_tx.subscribe();
+    if *draining.borrow() {
+        return Err("daemon_draining");
+    }
+    let remaining_ms = claim
+        .context()
+        .deadline
+        .as_i64()
+        .checked_sub(state.store.config().clock.now_ms().as_i64())
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or("deadline_expired")?;
+    let gate = Arc::clone(state.broker_activity.connect_transport_gate());
+    tokio::select! {
+        biased;
+        _ = draining.changed() => Err("daemon_draining"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(remaining_ms)) => Err("deadline_expired"),
+        permit = gate.acquire_owned() => permit.map_err(|_| "daemon_draining"),
+    }
+}
+
 async fn run(
     state: &Arc<DaemonRuntimeState>,
     claim: Arc<TransportOwner>,
     activity: Arc<BrokerActivityGuard>,
 ) -> Result<(), ()> {
-    let c = claim.context();
-    let frozen = freeze_request(&claim)?;
-    let store = Arc::clone(&state.store);
-    let policy_claim = Arc::clone(&claim);
-    let policy = tokio::task::spawn_blocking(move || policy_claim.policy(&store))
-        .await
-        .map_err(|_| failed("policy_reader_task"))?
-        .map_err(|error| {tracing::warn!(stage="policy_reader",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
-    validate_connect_policy_snapshot(c, &policy)?;
-    let authority = claim_authority(&claim);
-    let control_fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::ZERO);
-    let intent = claim_intent(&claim, &authority, control_fence)?;
+    let _gate_permit = match wait_for_connect_gate(state, &claim).await {
+        Ok(permit) => permit,
+        Err(reason_hint) => {
+            super::admission::dispose_pre_dispatch_abort(
+                state,
+                &claim,
+                &activity,
+                None,
+                reason_hint,
+            )
+            .await;
+            return Err(());
+        }
+    };
     let journal = Arc::new(super::admission::ConnectJournal::new(
         state,
         Arc::clone(&claim),
         Arc::clone(&activity),
     ));
     let outcome = async {
-    let broker = crate::guard_runtime::build_action_broker_for_executor(
-        crate::guard_runtime::ExecutorBrokerSpec {
-            state,
-            project_id: policy.project_id,
-            policy_revision: policy.policy_revision,
-            scope_revision: policy.scope_revision,
-            policy_digest: policy.policy_digest,
-            isolation_mode: IsolationMode::Standard,
-            fence: control_fence,
-            guard_config: policy.guard_config.as_ref(),
-            isolation_probe: Arc::new(HostIsolationProbe),
-            journal: journal.clone(),
-            canaries_to_redact: Vec::new(),
-            allow_async_approval: false,
-        },
-    )
-    .await
-    .map_err(|error| {tracing::warn!(stage="policy_initialization",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
-    let AuthorizationOutcome::Authorized(decision) = broker
-        .authorize_action(intent, &authority)
+        let c = claim.context();
+        let frozen = freeze_request(&claim)?;
+        let store = Arc::clone(&state.store);
+        let policy_claim = Arc::clone(&claim);
+        let policy = tokio::task::spawn_blocking(move || policy_claim.policy(&store))
+            .await
+            .map_err(|_| failed("policy_reader_task"))?
+            .map_err(|error| {tracing::warn!(stage="policy_reader",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
+        validate_connect_policy_snapshot(c, &policy)?;
+        let authority = claim_authority(&claim);
+        let control_fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::ZERO);
+        let intent = claim_intent(&claim, &authority, control_fence)?;
+        let broker = crate::guard_runtime::build_action_broker_for_executor(
+            crate::guard_runtime::ExecutorBrokerSpec {
+                state,
+                project_id: policy.project_id,
+                policy_revision: policy.policy_revision,
+                scope_revision: policy.scope_revision,
+                policy_digest: policy.policy_digest,
+                isolation_mode: IsolationMode::Standard,
+                fence: control_fence,
+                guard_config: policy.guard_config.as_ref(),
+                isolation_probe: Arc::new(HostIsolationProbe),
+                journal: journal.clone(),
+                canaries_to_redact: Vec::new(),
+                allow_async_approval: false,
+            },
+        )
         .await
-        .map_err(|error| {tracing::warn!(stage="authorization",code=%error.error_code(),reason=?error.reason_code(),"Connect authorization refused");})?
-    else {
-        failed("human_approval_unsupported");
-        return Err(());
-    };
-    let observation = Arc::new(super::observation::ObservationAdapter {
-        store: Arc::clone(&state.store),
-        claim: Arc::clone(&claim),
-        continuation: Arc::clone(&journal.continuation),
-        fact: Arc::clone(&journal.fact),
-        activity,
-    });
-    let secrets = PlatformKeyringSecretStore::new(Arc::new(
-        unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour connect"),
-    ));
-    let dispatch = BrokerDispatch {
-        broker: &broker,
-        action: c.action_id,
-        decision: &decision.decision_ref,
-        fence: control_fence,
-        authority: &authority,
-        clock: state.store.config().clock.clone(),
-        secrets: &secrets,
-    };
-    let receipt = match frozen {
-        FrozenTransport::Connect(frozen) => connect_transport::execute(frozen, dispatch, observation)
-            .await.map_err(|_| ())?.receipt,
-        FrozenTransport::Inventory(frozen) => inventory_transport::execute_ollama_inventory_with_observation(
-            frozen, dispatch, observation,
-        ).await.map_err(|_| ())?.receipt,
-    };
-    receipt.map_err(|_| ())?;
+        .map_err(|error| {tracing::warn!(stage="policy_initialization",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
+        let AuthorizationOutcome::Authorized(decision) = broker
+            .authorize_action(intent, &authority)
+            .await
+            .map_err(|error| {tracing::warn!(stage="authorization",code=%error.error_code(),reason=?error.reason_code(),"Connect authorization refused");})?
+        else {
+            failed("human_approval_unsupported");
+            return Err(());
+        };
+        let observation = Arc::new(super::observation::ObservationAdapter {
+            store: Arc::clone(&state.store),
+            claim: Arc::clone(&claim),
+            continuation: Arc::clone(&journal.continuation),
+            fact: Arc::clone(&journal.fact),
+            activity,
+        });
+        let secrets = PlatformKeyringSecretStore::new(Arc::new(
+            unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour connect"),
+        ));
+        let dispatch = BrokerDispatch {
+            broker: &broker,
+            action: c.action_id,
+            decision: &decision.decision_ref,
+            fence: control_fence,
+            authority: &authority,
+            clock: state.store.config().clock.clone(),
+            secrets: &secrets,
+        };
+        let receipt = match frozen {
+            FrozenTransport::Connect(frozen) => connect_transport::execute(frozen, dispatch, observation)
+                .await.map_err(|_| ())?.receipt,
+            FrozenTransport::Inventory(frozen) => inventory_transport::execute_ollama_inventory_with_observation(
+                frozen, dispatch, observation,
+            ).await.map_err(|_| ())?.receipt,
+        };
+        receipt.map_err(|_| ())?;
         Ok(())
     }.await;
     if outcome.is_err() {

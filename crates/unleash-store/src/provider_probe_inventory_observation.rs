@@ -224,6 +224,22 @@ pub(crate) fn read_projection(
     {
         return Ok(None);
     }
+    let has_native_success: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM provider_probe_transport_contexts c
+             JOIN actions a ON a.action_id = c.action_id AND a.state = 'observed_success'
+             JOIN broker_phase_records b ON b.action_id = a.action_id AND b.phase_key = 'observation:1'
+             JOIN events v ON v.event_id = b.event_id AND v.event_type = 'ActionObserved'
+             WHERE c.probe_id = ?1
+               AND json_extract(v.payload_json, '$.state') = 'observed_success'
+         )",
+        [probe.to_string()],
+        |r| r.get(0),
+    )?;
+    if !has_native_success {
+        return Ok(None);
+    }
     let mut statement = conn.prepare(
         "SELECT c.action_id,d.dispatch_id,json_extract(c.context_json,'$.request_digest'),
                 f.evidence_id,f.object_hash,l.object_hash,f.observed_at_ms
@@ -560,7 +576,7 @@ pub(crate) fn validate_completion(
                 fact,
             )?)
         }
-        ActionState::OutcomeUnknown
+        ActionState::OutcomeUnknown | ActionState::ObservedFailure
             if receipt.output_digest.is_none() && permission.fact.is_none() =>
         {
             validate_continuation(tx, daemon, now, &record, continuation, false)?;
@@ -572,6 +588,7 @@ pub(crate) fn validate_completion(
         TransportPhase::Inventory,
         record.context,
         continuation,
+        receipt.state,
         fact,
         request,
         receipt.observed_at_ms,

@@ -111,13 +111,15 @@ enum GenerationRoute {
     Remote,
     #[cfg(test)]
     Fixture(GenerationExchange),
+    #[cfg(test)]
+    NativeStream(std::net::SocketAddr),
 }
 
 /// Clones in queued writer operations keep both original guards through cancellation.
 #[derive(Clone)]
 struct GenerationActivity {
-    _broker_activity: Arc<BrokerActivityGuard>,
-    _mutation_permit: Arc<OwnedSemaphorePermit>,
+    broker_activity: Arc<BrokerActivityGuard>,
+    mutation_permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 enum GenerationListenerTarget<'a> {
@@ -261,8 +263,8 @@ pub(crate) fn start(
     };
     let state = Arc::clone(state);
     let activity = GenerationActivity {
-        _broker_activity: Arc::new(activity),
-        _mutation_permit: mutation_permit,
+        broker_activity: Arc::new(activity),
+        mutation_permit: Some(mutation_permit),
     };
     let command = command.clone();
     tokio::spawn(async move {

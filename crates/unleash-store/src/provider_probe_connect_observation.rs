@@ -120,6 +120,7 @@ pub(crate) struct TransportCompletion {
     phase: TransportPhase,
     context: crate::ProviderProbeConnectContext,
     continuation: ExecutionContinuation,
+    outcome: ActionState,
     fact: Option<CompletionEvidence>,
     phase_digest: Sha256Digest,
     observed_at: TimestampMs,
@@ -136,6 +137,7 @@ impl TransportCompletion {
         phase: TransportPhase,
         context: crate::ProviderProbeConnectContext,
         continuation: &ExecutionContinuation,
+        outcome: ActionState,
         fact: Option<CompletionEvidence>,
         request: &crate::BrokerPhaseRequest,
         observed_at: TimestampMs,
@@ -148,6 +150,7 @@ impl TransportCompletion {
             phase,
             context,
             continuation: continuation.clone(),
+            outcome,
             fact,
             phase_digest: canonical_sha256(&exact)?,
             observed_at,
@@ -634,7 +637,9 @@ pub(crate) fn validate_completion(
                 hash: fact.binding.content_hash,
             })
         }
-        ActionState::OutcomeUnknown if receipt.output_digest.is_none() => {
+        ActionState::OutcomeUnknown | ActionState::ObservedFailure
+            if receipt.output_digest.is_none() && permission.fact.is_none() =>
+        {
             validate_continuation(tx, daemon, now, &record, &permission.continuation, false)?;
             None
         }
@@ -644,6 +649,7 @@ pub(crate) fn validate_completion(
         TransportPhase::Connect,
         record.context,
         &permission.continuation,
+        receipt.state,
         fact,
         request,
         receipt.observed_at_ms,
@@ -742,6 +748,15 @@ pub(crate) fn finish_completion(
             context.daemon_epoch,
             continuation,
         )?;
+    } else if completion.outcome == ActionState::ObservedFailure {
+        finish_probe_execution(
+            tx,
+            now,
+            context.probe_id,
+            context.authority_generation,
+            context.daemon_epoch,
+            continuation,
+        )?;
     } else {
         // An uncertain outcome is recorded but never treated as physical stop.
         transition_probe(tx, context, continuation, "reconciling")?;
@@ -793,7 +808,11 @@ fn transition_probe_row(
     state: &str,
 ) -> Result<(), StoreError> {
     let changed = tx.execute(
-        "UPDATE provider_probes SET state=?2,wait_reason=NULL,revision=revision+1
+        "UPDATE provider_probes
+         SET state=?2,
+             wait_reason=NULL,
+             admission_class=CASE WHEN ?2 IN ('ended','failed','cancelled') THEN NULL ELSE admission_class END,
+             revision=revision+1
          WHERE probe_id=?1 AND revision=?3 AND authority_generation=?4 AND daemon_epoch=?5
            AND fence=?6 AND state IN ('admitted','running')",
         params![
@@ -837,6 +856,22 @@ pub(crate) fn read_projection(
         return Ok(None);
     }
     if crate::provider_probe_connect_disposition::has_closed_refusal(conn, probe.parse()?)? {
+        return Ok(None);
+    }
+    let has_native_success: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM provider_probe_transport_contexts c
+             JOIN actions a ON a.action_id = c.action_id AND a.state = 'observed_success'
+             JOIN broker_phase_records b ON b.action_id = a.action_id AND b.phase_key = 'observation:1'
+             JOIN events v ON v.event_id = b.event_id AND v.event_type = 'ActionObserved'
+             WHERE c.probe_id = ?1
+               AND json_extract(v.payload_json, '$.state') = 'observed_success'
+         )",
+        [&probe],
+        |r| r.get(0),
+    )?;
+    if !has_native_success {
         return Ok(None);
     }
     let proof=conn.query_row(

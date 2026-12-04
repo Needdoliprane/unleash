@@ -34,14 +34,13 @@ mod remote;
 pub use admission_handoff::{ManagedGenerationAdmission, StagedManagedGenerationPlacement};
 pub use managed::ManagedProviderListener;
 pub(crate) use remote::qualification;
+pub(crate) use remote::refresh_waiting_remote_probes;
 pub use remote::{
     AdmittedRemoteProbeInputs, InferencePlacementEvidence, PlacementLimit, PlacementMethod,
     PlacementState, PlacementVerification, RemoteGenerationAdmission, RemotePlacementDecision,
     RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
 };
-pub(super) use remote::{
-    admitted_generation_at_state, admitted_remote_inputs_at_state, refresh_waiting_remote_probes,
-};
+pub(super) use remote::{admitted_generation_at_state, admitted_remote_inputs_at_state};
 
 use super::authorizing::{read_bound_record, verify_live_generation};
 use super::{FIXTURE_PROMPT, unavailable};

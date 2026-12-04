@@ -3826,8 +3826,8 @@ fn t_auto02_parallel_any_success_and_quorum_block_on_post_mutation_unknown_and_c
             "kind": "parallel",
             "join": join_mode,
             "branches": [
-                action_json("branch-ok", "fixture.observe-row", "scope-ok"),
                 action_json("branch-bad", "fixture.observe-row", "scope-bad"),
+                action_json("branch-ok", "fixture.observe-row", "scope-ok"),
             ]
         });
         if let Some(n) = req_succ {
@@ -3984,5 +3984,466 @@ fn t_auto02_parallel_any_success_and_quorum_block_on_post_mutation_unknown_and_c
             ("rows".to_owned(), 0, 2, false),
             ("rows".to_owned(), 2, 3, true),
         ]
+    );
+}
+
+#[test]
+fn t_func_auto_join_01_short_circuits_on_threshold_and_impossibility() {
+    let budget = ReplayExecutionBudget::default();
+    let caps = builtin_replay_capabilities();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    // 1. AnySuccess: 3 branches [b1, b2, b3], b1 succeeds -> b2 and b3 MUST NEVER run.
+    let any_doc = replay_v1_2_workflow(
+        "fixture.join01-any",
+        20,
+        &json!({
+            "id": "par-any",
+            "kind": "parallel",
+            "join": "any_success",
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+                action_json("b3", "fixture.observe-row", "s3"),
+            ]
+        }),
+        "/results/par-any/outputs",
+    );
+    let any_def = decode(&serde_json::to_vec(&any_doc).unwrap()).unwrap();
+    let mut port_any = RecordingReplayPort::default();
+    let mut barrier_any = EffectBarrierRegistry::default();
+    let ok_any = execute_mechanical_replay_with_capabilities(
+        &any_def,
+        &[],
+        &budget,
+        &mut port_any,
+        &mut gate,
+        &mut barrier_any,
+        &caps,
+    )
+    .expect("AnySuccess satisfies on b1");
+    assert!(ok_any.all_items_completed);
+    let called_any: Vec<&str> = port_any.calls.iter().map(|(s, _, _)| s.as_str()).collect();
+    assert_eq!(
+        called_any,
+        vec!["b1"],
+        "no branches after AnySuccess threshold"
+    );
+
+    // 2. Quorum(2): 3 branches [b1, b2, b3], b1 and b2 succeed -> b3 MUST NEVER run.
+    let q2_doc = replay_v1_2_workflow(
+        "fixture.join01-q2",
+        20,
+        &json!({
+            "id": "par-q2",
+            "kind": "parallel",
+            "join": "quorum",
+            "required_successes": 2,
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+                action_json("b3", "fixture.observe-row", "s3"),
+            ]
+        }),
+        "/results/par-q2/outputs",
+    );
+    let q2_def = decode(&serde_json::to_vec(&q2_doc).unwrap()).unwrap();
+    let mut port_q2 = RecordingReplayPort::default();
+    let mut barrier_q2 = EffectBarrierRegistry::default();
+    let ok_q2 = execute_mechanical_replay_with_capabilities(
+        &q2_def,
+        &[],
+        &budget,
+        &mut port_q2,
+        &mut gate,
+        &mut barrier_q2,
+        &caps,
+    )
+    .expect("Quorum(2) satisfies on b1, b2");
+    assert!(ok_q2.all_items_completed);
+    let called_q2: Vec<&str> = port_q2.calls.iter().map(|(s, _, _)| s.as_str()).collect();
+    assert_eq!(
+        called_q2,
+        vec!["b1", "b2"],
+        "no branches after Quorum(2) threshold"
+    );
+
+    // 3. Quorum(2) early impossibility: b1 and b2 fail cleanly -> b3 MUST NEVER run (0 + 1 < 2).
+    let mut port_imp = RecordingReplayPort {
+        missing_clean_on_step: Some("b1".to_owned()),
+        ..Default::default()
+    };
+    let q2_imp_doc = replay_v1_2_workflow(
+        "fixture.join01-q2-imp",
+        20,
+        &json!({
+            "id": "par-q2-imp",
+            "kind": "parallel",
+            "join": "quorum",
+            "required_successes": 2,
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b3", "fixture.observe-row", "s3"),
+            ]
+        }),
+        "/results/par-q2-imp/outputs",
+    );
+    let q2_imp_def = decode(&serde_json::to_vec(&q2_imp_doc).unwrap()).unwrap();
+    let mut barrier_imp = EffectBarrierRegistry::default();
+    let err_imp = execute_mechanical_replay_with_capabilities(
+        &q2_imp_def,
+        &[],
+        &budget,
+        &mut port_imp,
+        &mut gate,
+        &mut barrier_imp,
+        &caps,
+    )
+    .expect_err("Quorum(2) fails once threshold unreachable");
+    assert_eq!(err_imp.reason_code(), "AUTOMATION_TARGET_MISSING");
+    assert_eq!(
+        port_imp.calls.len(),
+        2,
+        "b3 must not run after Quorum(2) becomes mathematically unreachable"
+    );
+}
+
+#[test]
+fn t_func_auto_join_01_stops_immediately_on_activation_budget_exhausted() {
+    #[derive(Default)]
+    struct BudgetExhaustedPort {
+        calls: Vec<String>,
+        exhaust_on: &'static str,
+    }
+    impl ReplayActionPort for BudgetExhaustedPort {
+        fn execute_item(
+            &mut self,
+            step_id: &str,
+            _index: usize,
+            _item: &Value,
+            _scope_key: &str,
+        ) -> Result<ActionInvocationOutcome, AutomationError> {
+            self.calls.push(step_id.to_owned());
+            if step_id == self.exhaust_on {
+                return Err(AutomationError::ActivationBudgetExhausted {
+                    reason: "plafond durable atteint".to_owned(),
+                });
+            }
+            Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("t-{step_id}"),
+                    business_identity: format!("b-{step_id}"),
+                },
+                effect: EffectStatus::Succeeded,
+                mutation_count: 1,
+            })
+        }
+
+        fn execute_batch_hook(
+            &mut self,
+            _step_id: &str,
+            _batch: &unleash_harness::engine::automation::replay::BatchSummary,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+    }
+
+    let budget = ReplayExecutionBudget::default();
+    let caps = builtin_replay_capabilities();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    // 1. AnySuccess: b1 returns ActivationBudgetExhausted -> b2 MUST NOT run and error surfaces.
+    let any_doc = replay_v1_2_workflow(
+        "fixture.join01-any-budget",
+        20,
+        &json!({
+            "id": "par-any",
+            "kind": "parallel",
+            "join": "any_success",
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+            ]
+        }),
+        "/results/par-any/outputs",
+    );
+    let any_def = decode(&serde_json::to_vec(&any_doc).unwrap()).unwrap();
+    let mut port_any = BudgetExhaustedPort {
+        calls: Vec::new(),
+        exhaust_on: "b1",
+    };
+    let mut barrier_any = EffectBarrierRegistry::default();
+    let err_any = execute_mechanical_replay_with_capabilities(
+        &any_def,
+        &[],
+        &budget,
+        &mut port_any,
+        &mut gate,
+        &mut barrier_any,
+        &caps,
+    )
+    .expect_err("ActivationBudgetExhausted must stop AnySuccess immediately");
+    assert!(matches!(
+        err_any,
+        AutomationError::ActivationBudgetExhausted { .. }
+    ));
+    assert_eq!(port_any.calls, vec!["b1"]);
+
+    // 2. Quorum(2): b1 succeeds, b2 returns ActivationBudgetExhausted -> b3 MUST NOT run.
+    let q2_doc = replay_v1_2_workflow(
+        "fixture.join01-q2-budget",
+        20,
+        &json!({
+            "id": "par-q2",
+            "kind": "parallel",
+            "join": "quorum",
+            "required_successes": 2,
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+                action_json("b3", "fixture.observe-row", "s3"),
+            ]
+        }),
+        "/results/par-q2/outputs",
+    );
+    let q2_def = decode(&serde_json::to_vec(&q2_doc).unwrap()).unwrap();
+    let mut port_q2 = BudgetExhaustedPort {
+        calls: Vec::new(),
+        exhaust_on: "b2",
+    };
+    let mut barrier_q2 = EffectBarrierRegistry::default();
+    let err_q2 = execute_mechanical_replay_with_capabilities(
+        &q2_def,
+        &[],
+        &budget,
+        &mut port_q2,
+        &mut gate,
+        &mut barrier_q2,
+        &caps,
+    )
+    .expect_err("ActivationBudgetExhausted must stop Quorum immediately");
+    assert!(matches!(
+        err_q2,
+        AutomationError::ActivationBudgetExhausted { .. }
+    ));
+    assert_eq!(port_q2.calls, vec!["b1", "b2"]);
+}
+
+#[test]
+fn t_func_auto_done_02_evaluates_success_when_guard_at_replay_completion() {
+    let budget = ReplayExecutionBudget::default();
+    let caps = builtin_replay_capabilities();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    // 1. Sequence runs 1 mutation on a1, completion requires mutation_count == 2 -> DONE_NOT_MET.
+    let done_false_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.done02-false",
+        "version": 1,
+        "name": "Done guard false",
+        "description": "Tests FUNC-AUTO-DONE-02",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "seq",
+            "kind": "sequence",
+            "steps": [
+                action_json("a1", "fixture.observe-row", "scope-1")
+            ]
+        },
+        "completion": {
+            "success_when": {
+                "op": "eq",
+                "path": "/results/a1/outputs/mutation_count",
+                "value": 2
+            }
+        }
+    });
+    let done_false_def = decode(&serde_json::to_vec(&done_false_doc).unwrap()).unwrap();
+    let mut port = RecordingReplayPort::default();
+    let mut barrier = EffectBarrierRegistry::default();
+    let err_false = execute_mechanical_replay_with_capabilities(
+        &done_false_def,
+        &[],
+        &budget,
+        &mut port,
+        &mut gate,
+        &mut barrier,
+        &caps,
+    )
+    .expect_err("false done guard must never return Ok");
+    assert_eq!(err_false.reason_code(), "DONE_NOT_MET");
+
+    // 2. Empty root for_each with success_when requiring completed_count >= 1 -> DONE_NOT_MET.
+    let empty_for_each_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.done02-empty-fe",
+        "version": 1,
+        "name": "Done guard empty for_each",
+        "description": "Tests FUNC-AUTO-DONE-02 on empty for_each",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 10,
+            "batch_size": 2,
+            "body": action_json("row-act", "fixture.observe-row", "scope-row")
+        },
+        "completion": {
+            "success_when": {
+                "op": "gte",
+                "path": "/results/rows/outputs/completed_count",
+                "value": 1
+            }
+        }
+    });
+    let empty_fe_def = decode(&serde_json::to_vec(&empty_for_each_doc).unwrap()).unwrap();
+    let mut empty_port = RecordingReplayPort::default();
+    let mut empty_barrier = EffectBarrierRegistry::default();
+    let err_empty = execute_mechanical_replay_with_capabilities(
+        &empty_fe_def,
+        &[],
+        &budget,
+        &mut empty_port,
+        &mut gate,
+        &mut empty_barrier,
+        &caps,
+    )
+    .expect_err("empty for_each with completed_count >= 1 must fail DONE_NOT_MET");
+    assert_eq!(err_empty.reason_code(), "DONE_NOT_MET");
+
+    // 3. Guard referencing /facts/... unavailable in replay -> GUARD_UNKNOWN.
+    let facts_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.done02-unknown",
+        "version": 1,
+        "name": "Done guard unknown fact",
+        "description": "Tests FUNC-AUTO-DONE-02 guard unknown",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": action_json("a1", "fixture.observe-row", "scope-1"),
+        "completion": {
+            "success_when": {
+                "op": "exists",
+                "path": "/facts/external_confirmation"
+            }
+        }
+    });
+    let facts_def = decode(&serde_json::to_vec(&facts_doc).unwrap()).unwrap();
+    let mut facts_port = RecordingReplayPort::default();
+    let mut facts_barrier = EffectBarrierRegistry::default();
+    let err_unknown = execute_mechanical_replay_with_capabilities(
+        &facts_def,
+        &[],
+        &budget,
+        &mut facts_port,
+        &mut gate,
+        &mut facts_barrier,
+        &caps,
+    )
+    .expect_err("unavailable /facts path in done guard must produce GUARD_UNKNOWN");
+    assert_eq!(err_unknown.reason_code(), "GUARD_UNKNOWN");
+
+    // 4. Positive control: matching mutation_count == 1 -> Ok.
+    let done_true_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.done02-true",
+        "version": 1,
+        "name": "Done guard true",
+        "description": "Positive control",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "seq",
+            "kind": "sequence",
+            "steps": [
+                action_json("a1", "fixture.observe-row", "scope-1")
+            ]
+        },
+        "completion": {
+            "success_when": {
+                "op": "eq",
+                "path": "/results/a1/outputs/mutation_count",
+                "value": 1
+            }
+        }
+    });
+    let done_true_def = decode(&serde_json::to_vec(&done_true_doc).unwrap()).unwrap();
+    let mut ok_port = RecordingReplayPort::default();
+    let mut ok_barrier = EffectBarrierRegistry::default();
+    let ok_res = execute_mechanical_replay_with_capabilities(
+        &done_true_def,
+        &[],
+        &budget,
+        &mut ok_port,
+        &mut gate,
+        &mut ok_barrier,
+        &caps,
+    )
+    .expect("matching done guard succeeds");
+    assert!(ok_res.all_items_completed);
+}
+
+#[test]
+fn t_a01_101_replay_rows_template_reserves_bounded_retry_margin() {
+    let compiled = compile_template_from_value(
+        GuidedTemplateId::ReplayRows,
+        &json!({
+            "procedure_id": "fixture.observe-row",
+            "procedure_version": 1,
+            "data_source": "exports/rows.csv",
+            "target_scope": "fixture-records",
+            "max_items": 40,
+            "batch_size": 1
+        }),
+    )
+    .expect("compile replay-rows 40:1");
+    assert_eq!(compiled.activation_upper_bound, 81);
+    assert!(
+        compiled.definition.budget().max_step_activations().get() > 81,
+        "template.replay-rows must include bounded recovery retry headroom above static bound 81 (got {})",
+        compiled.definition.budget().max_step_activations().get()
     );
 }
