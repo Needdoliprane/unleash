@@ -1581,3 +1581,41 @@ fn t_f017_guard_adapter_manifest_has_no_store_or_daemon_deps() -> TestResult {
 
     Ok(())
 }
+
+// Native AI-Guard 0.1.0 healthz body, cf. agentsandbox c4c4d2a, src/api.rs.
+// A generic health indicator cannot establish an Unleash GuardPort policy revision.
+#[tokio::test]
+async fn native_gateway_liveness_alone_does_not_qualify_the_guard_mapping() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let config = GuardAdapterConfig::builder(&server.base_url())
+        .allow_loopback_http(true)
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let adapter = HttpGuardAdapter::new(config)?;
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "200 OK",
+        r#"{"status":"ok","service":"gateway","version":"0.1.0"}"#,
+    )));
+    let health = adapter.check_health().await?;
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(health.status, GuardHealthStatus::Unavailable);
+    assert_eq!(health.policy_revision, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn throttled_guard_does_not_repeat_the_same_evaluation() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 4096);
+    server.push_reply(ScriptedHttpReply::RawBytes(http_raw_response(
+        "429 Too Many Requests",
+        "Retry-After: 0\r\nContent-Type: application/json\r\n",
+        r#"{"error":"rate_limited"}"#,
+    )));
+    let result = adapter
+        .evaluate_action(&sample_broker_eval_request(420))
+        .await;
+    assert!(matches!(result, Err(GuardPortError::Unavailable { .. })));
+    assert_eq!(server.request_count(), 1);
+    Ok(())
+}
