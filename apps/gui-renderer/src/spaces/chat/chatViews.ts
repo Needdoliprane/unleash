@@ -15,6 +15,7 @@ export type ChatReference = {
   label: string;
   description: string;
   attachment: ChatAttachment;
+  keywords?: readonly string[];
 };
 
 export function referenceKey(ref: ChatAttachment) {
@@ -43,6 +44,7 @@ function readConversation(value: unknown) {
     id: text(fields.conversation_id),
     title: optionalText(fields.title),
     projectId: optionalText(fields.project_id),
+    missionId: optionalText(fields.mission_id),
     state: text(fields.state),
     revision: number(fields.revision),
     createdAt: number(fields.created_at_ms),
@@ -110,7 +112,9 @@ export function messageCommit(value: unknown, command: GuiCommandInput): Message
     receipt.state !== "completed" ||
     receipt.command_id !== command.command_id ||
     receipt.aggregate_id !== command.aggregate_id ||
-    receipt.new_revision !== command.expected_revision + 1
+    typeof receipt.new_revision !== "number" ||
+    !Number.isSafeInteger(receipt.new_revision) ||
+    receipt.new_revision <= command.expected_revision
   ) {
     return null;
   }

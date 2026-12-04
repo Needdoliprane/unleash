@@ -7,6 +7,7 @@ import { SmartField } from "../../components/SmartField";
 import {
   profileDetail,
   profilePage,
+  type ProviderDataLocality,
   type ProviderProfileRow,
 } from "../../ipc/providerProfileViews";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
@@ -24,6 +25,17 @@ const PROVIDERS = new Map([
 
 function qualificationLabel(value: string) {
   return value === "required" ? "Qualification requise" : value;
+}
+
+function localityLabel(value: ProviderDataLocality | null) {
+  switch (value) {
+    case "local_only":
+      return "Local uniquement";
+    case "approved_remote":
+      return "Distant autorisé (cloud possible)";
+    case null:
+      return "Localité inconnue";
+  }
 }
 
 type ScopedProfile = ProviderProfileRow & { projectId: string | null };
@@ -139,7 +151,7 @@ export function ChatModelPicker({
             options={choices.map((profile) => ({
               value: profile.reference,
               label: profile.model,
-              description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${profile.projectId === null ? "Personnel" : "Projet"} · ${qualificationLabel(profile.qualification)}`,
+              description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${profile.projectId === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)} · ${qualificationLabel(profile.qualification)}`,
             }))}
             value={selected?.reference ?? ""}
             onValueChange={(reference) => {
@@ -160,6 +172,7 @@ export function ChatModelPicker({
         <div className="chat-inline">
           <Button
             className="chat-text-button"
+            isDisabled={writeLocked}
             onPress={() => {
               setConfiguring(true);
             }}
@@ -177,7 +190,7 @@ export function ChatModelPicker({
         <div className="chat-model-detail">
           <span>
             {PROVIDERS.get(selected.provider) ?? selected.provider} ·{" "}
-            {qualificationLabel(exact.qualification)}
+            {localityLabel(exact.dataLocality)} · {qualificationLabel(exact.qualification)}
           </span>
           {exact.configurationDigest === null ? null : (
             <Button
@@ -208,8 +221,10 @@ export function ChatModelPicker({
               <dd>{exact.reference}</dd>
               <dt>Empreinte</dt>
               <dd>{exact.configurationDigest ?? "Indisponible"}</dd>
-              <dt>Localité d’inférence</dt>
-              <dd>Information absente de cette projection.</dd>
+              <dt>Politique de localité</dt>
+              <dd>{localityLabel(exact.dataLocality)}</dd>
+              <dt>Lieu d’inférence observé</dt>
+              <dd>Aucune observation pour ce fil.</dd>
             </dl>
           </details>
         </div>

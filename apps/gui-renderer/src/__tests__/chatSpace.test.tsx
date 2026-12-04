@@ -14,17 +14,19 @@ const digest = "sha256:dcef826168347ba9ece5e47f0dc93a910256a87cf48fd79d900999635
 const stream = "c50acd00-0000-4000-8000-000000000004";
 const profileId = "c50acd00-0000-4000-8000-000000000005";
 const profileRef = "configured-profile:exact-version";
+const personalId = "c50acd00-0000-4000-8000-000000000006";
 const at = 1_767_221_280_000;
 
 function ok(result: unknown): QueryResponse {
   return { request_id: "fixture-chat", watermark: { stream_id: stream, sequence: 10 }, result };
 }
 
-function conversation(id: string, projectId: string, revision = 1, title = "") {
+function conversation(id: string, projectId: string, revision = 1, title = "", missionId?: string) {
   return {
     conversation_id: id,
     project_id: projectId,
     title,
+    ...(missionId ? { mission_id: missionId } : {}),
     state: "open",
     revision,
     created_at_ms: at,
@@ -46,7 +48,7 @@ function completed(input: GuiCommandInput): CommandReceipt {
   };
 }
 
-function chatFixture() {
+function chatFixture(missionId?: string) {
   const submitted: GuiCommandInput[] = [];
   const profile = {
     profile_id: profileId,
@@ -54,12 +56,24 @@ function chatFixture() {
     profile_version_ref: profileRef,
     provider_kind: "ollama",
     model: "modèle de test",
+    data_locality: "local_only",
     qualification: "required",
+  };
+  const personalProfile = {
+    ...profile,
+    profile_id: personalId,
+    profile_version: 2,
+    profile_version_ref: "personal-profile:exact-version",
+    model: "modèle personnel",
+    provider_kind: "lmstudio",
+    data_locality: "approved_remote",
   };
   const transport = new FixtureTransport({
     queries: {
       ListConversations: ok({ items: [] }),
-      SearchConversations: ok({ items: [conversation(thread, beta, 7, "Mission de recette")] }),
+      SearchConversations: ok({
+        items: [conversation(thread, beta, 7, "Mission de recette", missionId)],
+      }),
       GetConversation: ({ project_id, payload }) => {
         const aggregateId = String(payload.conversation_id);
         const messages = submitted.filter((command) => command.aggregate_id === aggregateId);
@@ -69,6 +83,7 @@ function chatFixture() {
             project_id ?? alpha,
             messages.length || 7,
             messages.length ? "" : "Mission de recette",
+            missionId,
           ),
           messages: messages.map(({ command_id, payload }) => ({
             message_id: command_id,
@@ -81,13 +96,17 @@ function chatFixture() {
         });
       },
       ListProviderProfiles: ({ project_id }) =>
-        ok({ profiles: project_id === alpha ? [profile] : [], next_after_profile_id: null }),
-      GetProviderProfile: ok({
-        ...profile,
-        configuration_digest: digest,
-        configuration_receipt_id: "receipt-profile",
-        observations: [],
-      }),
+        ok({
+          profiles: project_id === alpha ? [profile] : project_id === null ? [personalProfile] : [],
+          next_after_profile_id: null,
+        }),
+      GetProviderProfile: ({ project_id }) =>
+        ok({
+          ...(project_id === null ? personalProfile : profile),
+          configuration_digest: digest,
+          configuration_receipt_id: "receipt-profile",
+          observations: [],
+        }),
       ListProjects: ok([
         { project_id: alpha, name: "Alpha" },
         { project_id: beta, name: "Bêta" },
@@ -128,7 +147,10 @@ describe("ChatSpace", () => {
     expect(first).toMatchObject({
       project_id: alpha,
       expected_revision: 0,
-      payload: { body: "Quel est le prochain jalon ?\nJe termine la préparation." },
+      payload: {
+        body: "Quel est le prochain jalon ?\nJe termine la préparation.",
+        audience: "project",
+      },
     });
     expect(transport.queries("GetConversation").at(-1)?.request).toMatchObject({
       project_id: alpha,
@@ -176,6 +198,32 @@ describe("ChatSpace", () => {
     expect(screen.getByText("Réponse automatique indisponible pour ce fil.")).toBeVisible();
   });
 
+  it("relit la version personnelle exacte quand le choix change", async () => {
+    const { transport } = chatFixture();
+    const user = userEvent.setup();
+    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const field = await screen.findByRole("combobox", { name: "Profil de modèle" });
+    await screen.findByRole("button", { name: "Citer ce profil" });
+    expect(field).toHaveValue("modèle de test");
+    expect(
+      screen.getByText("Ollama · serveur · Local uniquement · Qualification requise"),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Afficher les choix Profil de modèle" }));
+    await user.click(await screen.findByRole("option", { name: /modèle personnel/ }));
+    expect(field).toHaveValue("modèle personnel");
+    expect(
+      await screen.findByText(
+        "LM Studio · serveur · Distant autorisé (cloud possible) · Qualification requise",
+      ),
+    ).toBeVisible();
+    expect(transport.queries("GetProviderProfile").at(-1)?.request).toMatchObject({
+      project_id: null,
+      payload: { profile_id: personalId, profile_version: 2 },
+    });
+    expect(transport.commands("SendHumanMessage")).toHaveLength(0);
+    expect(transport.commands("SetSettings")).toHaveLength(0);
+  });
+
   it("recherche l’historique dans le projet choisi et protège le brouillon lors d’un changement", async () => {
     const { transport } = chatFixture();
     const user = userEvent.setup();
@@ -205,6 +253,22 @@ describe("ChatSpace", () => {
     });
   });
 
+  it("affiche un fil de mission dans l’historique sans ouvrir son canal d’envoi", async () => {
+    const { transport } = chatFixture("c50acd00-0000-4000-8000-000000000007");
+    const user = userEvent.setup();
+    render(<ChatSpace transport={transport} projectId={beta} onConfigureModel={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Historique" }));
+    await user.type(
+      screen.getByRole("searchbox", { name: "Rechercher une conversation" }),
+      "recette",
+    );
+    await user.click(await screen.findByRole("button", { name: /Mission de recette/ }));
+    expect(await screen.findByRole("heading", { name: "Mission de recette" })).toBeVisible();
+    expect(screen.getByText("Poursuivez ce fil depuis Missions.")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Votre question" })).toBeNull();
+    expect(transport.commands("SendHumanMessage")).toHaveLength(0);
+  });
+
   it("ouvre les suggestions @ au clavier et transmet la référence typée choisie", async () => {
     const { transport, submitted } = chatFixture();
     const user = userEvent.setup();
@@ -228,9 +292,10 @@ describe("ChatSpace", () => {
     });
   });
 
-  it("relit le reçu d’un envoi incertain et ne réémet pas la commande", async () => {
+  it("conserve l’envoi incertain pendant la navigation et vérifie le reçu exact", async () => {
     const user = userEvent.setup();
     let submission: GuiCommandInput | undefined;
+    let readback: "historical" | "expired" | "current" = "historical";
     const transport = new FixtureTransport({
       queries: {
         ListConversations: ok({ items: [] }),
@@ -239,14 +304,19 @@ describe("ChatSpace", () => {
           if (!submission || payload.command_id !== submission.command_id) {
             throw new Error("Reçu absent");
           }
-          return ok({ receipt: completed(submission), lineage_status: "current" });
+          if (readback === "expired") {
+            throw Object.assign(new Error("Reçu expiré"), {
+              reason_code: "IDEMPOTENCY_WINDOW_EXPIRED",
+            });
+          }
+          return ok({ receipt: completed(submission), lineage_status: readback });
         },
         GetConversation: ({ payload }) =>
           ok({
             conversation: conversation(String(payload.conversation_id), alpha),
             messages: [
               {
-                message_id: "saved",
+                message_id: submission?.command_id ?? thread,
                 author: "operator",
                 body: "Un message à relire",
                 command_receipt_id: submission?.command_id,
@@ -263,15 +333,55 @@ describe("ChatSpace", () => {
         },
       },
     });
-    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const configure = vi.fn();
+    const { rerender } = render(
+      <ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />,
+    );
     const textbox = screen.getByRole("textbox", { name: "Votre question" });
     await user.type(textbox, "Un message à relire");
     await user.keyboard("{Enter}");
     await screen.findByText("Envoi à vérifier.");
     expect(textbox).toHaveValue("Un message à relire");
     expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Vérifier l’envoi" }));
+    expect(screen.getByRole("button", { name: "Configurer un modèle" })).toBeDisabled();
+    const callsBeforeHiding = transport.calls.length;
+    rerender(
+      <ChatSpace
+        transport={transport}
+        projectId={alpha}
+        active={false}
+        onConfigureModel={configure}
+      />,
+    );
+    expect(screen.queryByRole("textbox", { name: "Votre question" })).toBeNull();
+    expect(transport.calls).toHaveLength(callsBeforeHiding);
+    rerender(<ChatSpace transport={transport} projectId={beta} onConfigureModel={configure} />);
+    expect(screen.getByRole("textbox", { name: "Votre question" })).toHaveValue("");
+    rerender(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />);
+    expect(screen.getByRole("textbox", { name: "Votre question" })).toHaveValue(
+      "Un message à relire",
+    );
+    const verify = screen.getByRole("button", { name: "Vérifier l’envoi" });
+    await user.click(verify);
+    expect(
+      await screen.findByText(
+        "Le reçu appartient à une lignée précédente. Le brouillon est conservé.",
+      ),
+    ).toBeVisible();
+    readback = "expired";
+    await user.click(verify);
+    expect(
+      await screen.findByText("Le reçu complet a expiré. Le brouillon est conservé."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
+    expect(transport.commands("SendHumanMessage")).toHaveLength(1);
+    readback = "current";
+    await user.click(verify);
     await screen.findByText("Un message à relire");
+    expect(transport.queries("GetCommandReceipt").at(-1)?.request).toMatchObject({
+      project_id: alpha,
+      payload: { command_id: submission?.command_id },
+    });
     expect(transport.commands("SendHumanMessage")).toHaveLength(1);
     expect(textbox).toHaveValue("");
   });

@@ -14,6 +14,7 @@ export function ChatHistory({
   projectId,
   activeId,
   enabled,
+  selectionLocked,
   refresh,
   onSelect,
 }: {
@@ -22,6 +23,7 @@ export function ChatHistory({
   projectId: string | null;
   activeId: string | null;
   enabled: boolean;
+  selectionLocked: boolean;
   refresh: number;
   onSelect: (id: string) => void;
 }) {
@@ -84,6 +86,7 @@ export function ChatHistory({
                       <Button
                         className="chat-history-row"
                         aria-pressed={row.id === activeId}
+                        isDisabled={selectionLocked}
                         onPress={() => {
                           onSelect(row.id);
                         }}

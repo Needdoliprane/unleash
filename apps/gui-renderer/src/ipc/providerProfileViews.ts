@@ -1,5 +1,11 @@
 import { list, number, record, text } from "./projections";
 
+export type ProviderDataLocality = "local_only" | "approved_remote";
+
+function dataLocality(value: unknown): ProviderDataLocality | null {
+  return value === "local_only" || value === "approved_remote" ? value : null;
+}
+
 function profileIdentity(fields: Record<string, unknown>) {
   const version = number(fields.profile_version);
   if (version === 0) {
@@ -21,6 +27,7 @@ export function profilePage(value: unknown) {
         ...profileIdentity(profile),
         model: text(profile.model),
         provider: text(profile.provider_kind),
+        dataLocality: dataLocality(profile.data_locality),
         qualification: text(profile.qualification),
       };
     }),
@@ -84,13 +91,23 @@ function inventoryModels(value: unknown) {
 
 export type InventoryModel = ReturnType<typeof inventoryModels>[number];
 
+function outcomeLabel(value: unknown): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value !== "object" || value === null) return null;
+  const outcome = record(value);
+  const status = outcome.terminal_kind ?? outcome.status;
+  return typeof status === "string" ? status.trim() || null : null;
+}
+
 export function profileDetail(value: unknown) {
   const fields = record(value);
   return {
     ...profileIdentity(fields),
     configurationDigest: observedText(fields.configuration_digest),
     configurationReceiptId: text(fields.configuration_receipt_id),
+    dataLocality: dataLocality(fields.data_locality),
     qualification: text(fields.qualification),
+    latestProbeOutcome: outcomeLabel(fields.latest_probe_outcome),
     observations: list(fields.observations).map((item) => {
       const observation = record(item);
       const phase = text(observation.phase);
@@ -100,6 +117,7 @@ export function profileDetail(value: unknown) {
         phase,
         status,
         resultRef: text(observation.result_ref),
+        generationOutcome: outcomeLabel(observation.generation),
         observedAt: new Date(number(observation.observed_at_ms)).toISOString(),
         models:
           phase === "inventory" && status === "inventory_observed"

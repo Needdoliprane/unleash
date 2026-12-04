@@ -3,9 +3,11 @@
 import { useMemo, useState } from "react";
 import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { SmartField } from "../../components/SmartField";
+import { workflowLabel } from "../../components/workflows/workflowGraphModel";
 import { list, projectChoices, record, text } from "../../ipc/projections";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
+import { isValidUuid } from "../shared";
 import { optionalText, referenceKey, type ChatReference } from "./chatViews";
 import { useSearchTerm } from "./useSearchTerm";
 
@@ -20,10 +22,12 @@ function projectReferences(value: unknown): ChatReference[] {
 function workflowReferences(value: unknown): ChatReference[] {
   return list(record(value).items).map((item) => {
     const fields = record(item);
+    const workflowId = text(fields.workflow_id);
     const digest = optionalText(fields.digest);
     return {
-      label: text(fields.workflow_id),
+      label: isValidUuid(workflowId) ? "Workflow sans titre" : workflowLabel(workflowId),
       description: `Workflow · version ${String(fields.version)}`,
+      keywords: [workflowId],
       attachment: {
         kind: "workflow_version",
         id: text(fields.workflow_version_id),
@@ -120,6 +124,7 @@ export function ChatReferencePicker({
               value,
               label: reference.label,
               description: reference.description,
+              keywords: [reference.attachment.id, ...(reference.keywords ?? [])],
             }))}
             value=""
             loading={directories.some((reading) => reading.state === "loading")}

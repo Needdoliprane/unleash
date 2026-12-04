@@ -12,7 +12,12 @@ type SendState =
   | { kind: "committed"; data: MessageCommit }
   | { kind: "refused"; code: string; details: string }
   | { kind: "retryable"; command: GuiCommandInput; details: string }
-  | { kind: "unknown"; command: GuiCommandInput; checked: boolean; details: string };
+  | {
+      kind: "unknown";
+      command: GuiCommandInput;
+      check: "unconfirmed" | "historical" | "expired" | "unavailable" | null;
+      details: string;
+    };
 
 export function useChatSend(
   transport: TransportAdapter,
@@ -48,14 +53,14 @@ export function useChatSend(
         setState({
           kind: "unknown",
           command,
-          checked: false,
+          check: null,
           details: "Le reçu ne confirme pas l’enregistrement de cette commande.",
         });
       }
     } catch (error) {
       const details = extractErrorDetails(error);
       if (isOutcomeUnknownError(details)) {
-        setState({ kind: "unknown", command, checked: false, details: details.message });
+        setState({ kind: "unknown", command, check: null, details: details.message });
       } else if (details.retryClass === "after_backoff") {
         setState({ kind: "retryable", command, details: details.message });
       } else {
@@ -86,7 +91,7 @@ export function useChatSend(
       aggregate_id: conversationId,
       project_id: projectId,
       expected_revision: revision,
-      payload: { body, ...(attachments.length ? { attachments } : {}) },
+      payload: { body, audience: "project", ...(attachments.length ? { attachments } : {}) },
     });
   }
 
@@ -106,12 +111,24 @@ export function useChatSend(
           ? messageCommit(inspection.receipt, command)
           : null;
       if (committed === null) {
-        setState({ ...state, checked: true });
+        setState({
+          ...state,
+          check: inspection?.lineage_status === "historical" ? "historical" : "unconfirmed",
+        });
       } else {
         accept(committed);
       }
-    } catch {
-      setState({ ...state, checked: true });
+    } catch (error) {
+      const { code, reasonCode } = extractErrorDetails(error);
+      setState({
+        ...state,
+        check:
+          reasonCode === "IDEMPOTENCY_WINDOW_EXPIRED"
+            ? "expired"
+            : code === "NotFoundOrHidden"
+              ? "unconfirmed"
+              : "unavailable",
+      });
     } finally {
       inFlight.current = false;
       setChecking(false);

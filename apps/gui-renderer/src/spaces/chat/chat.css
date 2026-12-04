@@ -9,6 +9,11 @@
   overflow-wrap: anywhere;
 }
 
+.chat-space[hidden],
+.chat-compose[hidden] {
+  display: none;
+}
+
 .chat-space[data-history="true"] {
   grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr);
 }
@@ -148,6 +153,11 @@
   overflow-wrap: anywhere;
 }
 
+.chat-history-row[data-disabled] {
+  cursor: default;
+  color: var(--color-text-secondary);
+}
+
 .chat-history-row[aria-pressed="true"] {
   border-inline-start-color: var(--color-accent-border);
   background: var(--color-surface-subtle);
@@ -272,6 +282,10 @@
 
 .chat-models {
   border-block-start: 1px solid var(--color-border);
+}
+
+.chat-model-control:has(.smart-field) {
+  align-items: end;
 }
 
 .chat-model-control .smart-field {

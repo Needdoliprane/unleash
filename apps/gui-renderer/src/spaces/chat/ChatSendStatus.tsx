@@ -3,7 +3,14 @@
 import { Button } from "react-aria-components";
 import type { ChatSender } from "./useChatSend";
 
-export function ChatSendStatus({ sender }: { sender: ChatSender }) {
+const CHECK_MESSAGES = {
+  unconfirmed: "Le daemon ne confirme pas encore cet envoi. Le brouillon est conservé.",
+  historical: "Le reçu appartient à une lignée précédente. Le brouillon est conservé.",
+  expired: "Le reçu complet a expiré. Le brouillon est conservé.",
+  unavailable: "Le reçu est indisponible pour le moment. Le brouillon est conservé.",
+};
+
+export function ChatSendStatus({ sender, active }: { sender: ChatSender; active: boolean }) {
   const { state, checking } = sender;
   if (state.kind === "idle") return null;
   if (state.kind === "pending")
@@ -38,6 +45,7 @@ export function ChatSendStatus({ sender }: { sender: ChatSender }) {
         <strong>Service temporairement indisponible.</strong>
         <Button
           className="control-button"
+          isDisabled={!active}
           onPress={() => {
             sender.retry();
           }}
@@ -54,12 +62,14 @@ export function ChatSendStatus({ sender }: { sender: ChatSender }) {
   return (
     <div className="chat-feedback" role="alert">
       <strong>Envoi à vérifier.</strong>
-      <Button className="control-button" isDisabled={checking} onPress={() => void sender.verify()}>
+      <Button
+        className="control-button"
+        isDisabled={checking || !active}
+        onPress={() => void sender.verify()}
+      >
         {checking ? "Vérification en cours…" : "Vérifier l’envoi"}
       </Button>
-      {state.checked ? (
-        <p>Le daemon ne confirme pas encore cet envoi. Le brouillon est conservé.</p>
-      ) : null}
+      {state.check ? <p>{CHECK_MESSAGES[state.check]}</p> : null}
       <details className="chat-technical">
         <summary>Détails techniques</summary>
         <p>{state.details}</p>
