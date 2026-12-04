@@ -40,7 +40,12 @@ const prepared = {
 function invokedWorkflowCommands(calls: ReadonlyArray<readonly unknown[]>): string[] {
   return calls
     .map(([command]) => String(command))
-    .filter((command, index) => index === 0 || command !== "op_get_daemon_status");
+    .filter((command, index, list) => {
+      if (command === "op_get_daemon_status" || command === "op_list_projects") {
+        return index === list.indexOf(command);
+      }
+      return command === "op_get_run" || command === "op_create_run" || command === "op_start_run";
+    });
 }
 
 function response(result: unknown): QueryResponse {
@@ -67,24 +72,44 @@ function runListPage(project: string, rows: (typeof run)[], nextCursor: string |
   });
 }
 
+async function chooseProject(user: ReturnType<typeof userEvent.setup>, name: string) {
+  const selector = screen.getByRole("combobox", {
+    name: "Projet ou espace de travail",
+  });
+  await waitFor(() => {
+    expect(selector).not.toHaveValue("");
+  });
+  if ((selector as HTMLInputElement).value !== name) {
+    await user.clear(selector);
+    await user.type(selector, name);
+    await user.click(await screen.findByRole("option", { name: new RegExp(name, "u") }));
+  }
+  expect(selector).toHaveValue(name);
+}
+
 async function browseRuns(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  await screen.findByRole("option", { name: /^Atlas · /u });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), projectId);
-  await user.click(screen.getByRole("button", { name: "Parcourir les runs" }));
+  await chooseProject(user, "Atlas");
   return within(await screen.findByRole("region", { name: "Runs du projet" }));
 }
 
 async function consultRun(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  await screen.findByRole("option", { name: /^Atlas · /u });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), projectId);
+  await chooseProject(user, "Atlas");
+  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
   await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
 }
 
+async function openTechnicalRunDetails(user: ReturnType<typeof userEvent.setup>) {
+  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+  await user.click(detail.getByText("Informations techniques du run", { exact: true }));
+  return detail;
+}
+
 async function fillRunPreparation(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByText("Préparer un run", { exact: true }));
+  await user.click(screen.getByText("Préparer une exécution", { exact: true }));
+  await user.click(await screen.findByRole("button", { name: "Mode avancé" }));
   await user.type(
     screen.getByRole("textbox", { name: "Identifiant du workflow" }),
     "workflow.feature",
@@ -106,6 +131,9 @@ afterEach(() => {
 it("T-F005-001 (renderer) — prépare une version publiée et relit le run créé", async () => {
   let submittedRun: string | undefined;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -163,17 +191,17 @@ it("T-F005-001 (renderer) — prépare une version publiée et relit le run cré
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  await screen.findByRole("option", { name: /^Atlas · /u });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), projectId);
+  await chooseProject(user, "Atlas");
   await fillRunPreparation(user);
   await user.click(screen.getByRole("button", { name: "Préparer le run" }));
 
   const observed = within(await screen.findByRole("region", { name: "Run créé" }));
-  expect(observed.getByText(submittedRun ?? "Identifiant absent")).toBeVisible();
-  expect(observed.getByText("workflow.feature@1")).toBeVisible();
   expect(screen.getByRole("group", { name: "Suivi de la préparation" })).toHaveFocus();
   await user.tab();
   expect(screen.getByRole("button", { name: "Consulter le run créé" })).toHaveFocus();
+  await user.click(observed.getByText("Informations techniques de la préparation"));
+  expect(observed.getByText(submittedRun ?? "Identifiant absent")).toBeVisible();
+  expect(observed.getByText("workflow.feature@1")).toBeVisible();
   expect(invokedWorkflowCommands(invoke.mock.calls)).toEqual([
     "op_get_daemon_status",
     "op_list_projects",
@@ -187,6 +215,9 @@ it("T-F005-009 (renderer) — isole une préparation incertaine et relit le mêm
   let requestedId: string | undefined;
   let committed = false;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(
@@ -225,26 +256,31 @@ it("T-F005-009 (renderer) — isole une préparation incertaine et relit le mêm
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  const project = await screen.findByRole("combobox", { name: "Projet" });
-  await user.selectOptions(project, projectId);
+  await chooseProject(user, "Atlas");
   await fillRunPreparation(user);
   await user.click(screen.getByRole("button", { name: "Préparer le run" }));
 
-  const unknown = await screen.findByRole("alert");
+  const preparation = within(screen.getByRole("group", { name: "Suivi de la préparation" }));
+  const unknown = await preparation.findByRole("alert");
   expect(unknown).toHaveTextContent("Préparation non confirmée.");
-  expect(unknown).toHaveTextContent(requestedId ?? "Identifiant absent");
+  await user.click(screen.getByText("Référence de l’exécution"));
+  expect(screen.getByText(requestedId ?? "Identifiant absent")).toBeVisible();
   expect(screen.queryByRole("region", { name: "Run créé" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Préparer le run" })).not.toBeInTheDocument();
 
-  await user.selectOptions(project, otherProject);
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await chooseProject(user, "Nova");
+  expect(
+    screen.queryByText("Préparation non confirmée.", { exact: false }),
+  ).not.toBeInTheDocument();
+  await user.click(await screen.findByRole("button", { name: "Mode avancé" }));
   expect(screen.getByRole("textbox", { name: "Identifiant du workflow" })).toHaveValue("");
-  await user.selectOptions(project, projectId);
+  await chooseProject(user, "Atlas");
   const reread = await screen.findByRole("button", { name: "Relire le run demandé" });
   committed = true;
   await user.click(reread);
 
   const observed = within(await screen.findByRole("region", { name: "Run créé" }));
+  await user.click(observed.getByText("Informations techniques de la préparation"));
   expect(observed.getByText(requestedId ?? "Identifiant absent")).toBeVisible();
   expect(invokedWorkflowCommands(invoke.mock.calls)).toEqual([
     "op_get_daemon_status",
@@ -258,6 +294,9 @@ it("T-F005-009 (renderer) — isole une préparation incertaine et relit le mêm
 
 it("T-F005-008 (renderer) — transmet le prédécesseur et rend le refus explicite", async () => {
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -279,8 +318,7 @@ it("T-F005-008 (renderer) — transmet le prédécesseur et rend le refus explic
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  const project = await screen.findByRole("combobox", { name: "Projet" });
-  await user.selectOptions(project, projectId);
+  await chooseProject(user, "Atlas");
   await fillRunPreparation(user);
   const predecessor = screen.getByRole("textbox", { name: "Run prédécesseur (facultatif)" });
   await user.type(predecessor, runId);
@@ -301,6 +339,9 @@ it("T-F005-008 (renderer) — transmet le prédécesseur et rend le refus explic
 
 it("T-F005-001 (renderer) — lit la version engagée et l’état du run demandé", async () => {
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     if (command === "op_list_projects") {
       return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
     }
@@ -316,12 +357,12 @@ it("T-F005-001 (renderer) — lit la version engagée et l’état du run demand
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
   expect(invoke.mock.calls.some(([command]) => command === "op_get_run")).toBe(false);
-  await screen.findByRole("option", { name: /^Atlas · /u });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), projectId);
+  await chooseProject(user, "Atlas");
+  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
   await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
 
-  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+  const detail = await openTechnicalRunDetails(user);
   expect(detail.getByText(runId)).toBeVisible();
   expect(detail.getByText("Préparé")).toBeVisible();
   expect(detail.getByText("workflow.feature@1")).toBeVisible();
@@ -343,6 +384,9 @@ it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de
     resolveFirst = resolve;
   });
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     if (command === "op_list_projects") {
       return Promise.resolve(
         response([
@@ -372,18 +416,19 @@ it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  const project = await screen.findByRole("combobox", { name: "Projet" });
-  const runInput = screen.getByRole("textbox", { name: "Identifiant du run" });
-  await user.selectOptions(project, projectId);
-  await user.type(runInput, runId);
+  await chooseProject(user, "Atlas");
+  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
   expect(await screen.findByText("Lecture du run…")).toBeVisible();
 
-  await user.selectOptions(project, otherProject);
+  await chooseProject(user, "Nova");
+  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  const runInput = screen.getByRole("textbox", { name: "Identifiant du run" });
   expect(runInput).toHaveValue("");
   await user.type(runInput, otherRun);
   await user.keyboard("{Enter}");
-  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+  const detail = await openTechnicalRunDetails(user);
   expect(detail.getByText("workflow.feature@2")).toBeVisible();
 
   await act(async () => {
@@ -392,7 +437,7 @@ it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de
     await delayed;
   });
   expect(detail.getByText(otherRun)).toBeVisible();
-  expect(detail.getByText("En cours")).toBeVisible();
+  expect(detail.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
   expect(detail.queryByText("workflow.feature@1")).not.toBeInTheDocument();
   expect(invoke.mock.calls.filter(([command]) => command === "op_get_run")).toEqual([
     ["op_get_run", { input: { project_id: projectId, payload: { run_id: runId } } }],
@@ -412,6 +457,7 @@ it("T-F005-001 (renderer) — ouvre un run depuis la liste paginée de son proje
   const listReads: GuiQueryInput[] = [];
   const detailReads: GuiQueryInput[] = [];
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -434,19 +480,19 @@ it("T-F005-001 (renderer) — ouvre un run depuis la liste paginée de son proje
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   const listing = await browseRuns(user);
-  expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+  expect(await listing.findByText("Workflow feature@1")).toBeVisible();
   expect(listing.getByText("Préparé")).toBeVisible();
   expect(detailReads).toHaveLength(0);
 
   await user.click(listing.getByRole("button", { name: "Page suivante" }));
-  expect(await listing.findByText("workflow.feature@2")).toBeVisible();
-  expect(listing.queryByText("workflow.feature@1")).not.toBeInTheDocument();
+  expect(await listing.findByText("Workflow feature@2")).toBeVisible();
+  expect(listing.queryByText("Workflow feature@1")).not.toBeInTheDocument();
   expect(listing.getByRole("button", { name: "Page suivante" })).toBeDisabled();
   await user.click(listing.getByRole("button", { name: `Ouvrir le run ${selected.run_id}` }));
 
-  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+  const detail = await openTechnicalRunDetails(user);
   expect(detail.getByText(selected.run_id)).toBeVisible();
-  expect(detail.getByText("En cours")).toBeVisible();
+  expect(detail.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
   expect(detail.getByText("workflow.feature@2")).toBeVisible();
   expect(listReads).toEqual([
     { project_id: projectId, payload: { page_size: 20 } },
@@ -465,6 +511,7 @@ it("T-F005-001 (renderer) — reprend depuis la première page après expiration
     message: "Le curseur n’est plus servi.",
   };
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
     if (command === "op_list_projects") {
       return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
     }
@@ -480,14 +527,14 @@ it("T-F005-001 (renderer) — reprend depuis la première page après expiration
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   const listing = await browseRuns(user);
-  expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+  expect(await listing.findByText("Workflow feature@1")).toBeVisible();
   await user.click(listing.getByRole("button", { name: "Page suivante" }));
 
   expect(await listing.findByRole("alert")).toHaveTextContent("relue depuis le début");
   expect(listing.queryByRole("button", { name: "Relire la page" })).not.toBeInTheDocument();
   expect(reads).toHaveLength(2);
   await user.click(listing.getByRole("button", { name: "Première page" }));
-  expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+  expect(await listing.findByText("Workflow feature@1")).toBeVisible();
   expect(reads).toEqual([
     { project_id: projectId, payload: { page_size: 20 } },
     { project_id: projectId, payload: { page_size: 20, opaque_cursor: cursor } },
@@ -504,6 +551,7 @@ it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet",
     finishAtlas = resolve;
   });
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
     if (command === "op_list_projects") {
       return Promise.resolve(
         response([
@@ -526,10 +574,10 @@ it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet",
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   const atlas = await browseRuns(user);
-  expect(await atlas.findByText("workflow.feature@1")).toBeVisible();
+  expect(await atlas.findByText("Workflow feature@1")).toBeVisible();
   await user.click(atlas.getByRole("button", { name: "Page suivante" }));
   expect(await atlas.findByRole("status")).toHaveTextContent("Lecture des runs");
-  await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), otherProject);
+  await chooseProject(user, "Nova");
   const nova = within(await screen.findByRole("region", { name: "Runs du projet" }));
   expect(await nova.findByText("Aucun run sur cette page.")).toBeVisible();
 
@@ -539,7 +587,7 @@ it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet",
     await pendingAtlas;
   });
   expect(nova.getByText("Aucun run sur cette page.")).toBeVisible();
-  expect(nova.queryByText("workflow.feature@1")).not.toBeInTheDocument();
+  expect(nova.queryByText("Workflow feature@1")).not.toBeInTheDocument();
   expect(reads).toEqual([
     { project_id: projectId, payload: { page_size: 20 } },
     { project_id: projectId, payload: { page_size: 20, opaque_cursor: cursor } },
@@ -550,6 +598,9 @@ it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet",
 it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé", async () => {
   let started = false;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -600,11 +651,14 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
 
   await user.tab();
   await user.tab();
+  await user.tab();
   expect(screen.getByRole("button", { name: "Démarrer le run" })).toHaveFocus();
   await user.keyboard("{Enter}");
 
-  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
-  expect(await detail.findByText("En cours")).toBeVisible();
+  const detail = await openTechnicalRunDetails(user);
+  await waitFor(() => {
+    expect(detail.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
+  });
   expect(detail.getByText("workflow.feature@1")).toBeVisible();
   expect(detail.queryByRole("button", { name: "Démarrer le run" })).not.toBeInTheDocument();
   expect(invokedWorkflowCommands(invoke.mock.calls)).toEqual([
@@ -619,6 +673,9 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
 it("T-F005-009 (renderer) — relit un démarrage incertain sans renvoyer de commande", async () => {
   let committed = false;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -651,7 +708,9 @@ it("T-F005-009 (renderer) — relit un démarrage incertain sans renvoyer de com
   committed = true;
   await user.click(screen.getByRole("button", { name: "Relire le résultat du démarrage" }));
 
-  expect(await screen.findByText("En cours")).toBeVisible();
+  await waitFor(() => {
+    expect(screen.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
+  });
   expect(screen.queryByText("Démarrage non confirmé.")).not.toBeInTheDocument();
   expect(invokedWorkflowCommands(invoke.mock.calls)).toEqual([
     "op_get_daemon_status",
@@ -666,6 +725,9 @@ it("T-F005-009 (renderer) — relit un démarrage incertain sans renvoyer de com
 it("T-F005-001 (renderer) — relit la révision après un conflit de démarrage", async () => {
   let revision = 1;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -691,7 +753,7 @@ it("T-F005-001 (renderer) — relit la révision après un conflit de démarrage
   await consultRun(user);
   await user.click(await screen.findByRole("button", { name: "Démarrer le run" }));
 
-  const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+  const detail = await openTechnicalRunDetails(user);
   expect(await detail.findByText("2")).toBeVisible();
   expect(detail.getByText("Préparé")).toBeVisible();
   expect(detail.getByRole("alert")).toHaveTextContent("Les données du run ont changé.");
@@ -707,6 +769,9 @@ it("T-F005-001 (renderer) — relit la révision après un conflit de démarrage
 it("T-F005-009 (renderer) — conserve l’identité d’une reprise autorisée et affiche le refus", async () => {
   const starts: GuiCommandInput[] = [];
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -759,6 +824,8 @@ it("T-F005-004 (renderer) — affiche le budget épuisé comme un refus de déma
     message: "Budget réservé au run insuffisant pour l’activation initiale.",
   };
   const invoke = vi.fn((command: string) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs") return Promise.resolve(runListPage(projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -812,6 +879,7 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     finishStart = resolve;
   });
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -934,10 +1002,13 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     await creationRead;
   });
   const created = within(await screen.findByRole("region", { name: "Run créé" }));
+  await user.click(created.getByText("Informations techniques de la préparation"));
   expect(created.getByText(createdRun)).toBeVisible();
   const currentList = () => within(screen.getByRole("region", { name: "Runs du projet" }));
   await waitFor(() => {
-    expect(currentList().getByText(createdRun)).toBeVisible();
+    expect(
+      currentList().getByRole("button", { name: `Ouvrir le run ${createdRun}` }),
+    ).toBeVisible();
   });
   expect(currentList().getByText("Préparé")).toBeVisible();
   expect(listPhases).toContain("prepared");
@@ -962,11 +1033,13 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
   expect(listPhases).toHaveLength(beforeStartReadCount);
   expect(detail.getByText("Préparé")).toBeVisible();
   await user.click(detail.getByRole("button", { name: "Relire le résultat du démarrage" }));
-  expect(await detail.findByText("En cours")).toBeVisible();
+  await waitFor(() => {
+    expect(detail.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
+  });
   await waitFor(() => {
     expect(currentList().getByText("En cours")).toBeVisible();
   });
-  expect(currentList().getByText(createdRun)).toBeVisible();
+  expect(currentList().getByRole("button", { name: `Ouvrir le run ${createdRun}` })).toBeVisible();
   expect(listPhases.slice(beforeStartReadCount)).toContain("running");
   expect(invoke.mock.calls.filter(([command]) => command === "op_create_run")).toHaveLength(1);
   expect(invoke.mock.calls.filter(([command]) => command === "op_start_run")).toHaveLength(1);

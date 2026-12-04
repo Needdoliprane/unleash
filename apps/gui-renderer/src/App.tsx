@@ -280,6 +280,14 @@ export function App({
   }, [baseTransport, effectiveDemoMode, scheduleHealthProbe]);
 
   useLayoutEffect(() => {
+    const viewport = document.scrollingElement;
+    if (viewport) {
+      viewport.scrollTop = 0;
+      viewport.scrollLeft = 0;
+    }
+  }, [activeSpace]);
+
+  useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
