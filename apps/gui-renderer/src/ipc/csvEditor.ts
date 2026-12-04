@@ -49,6 +49,7 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
   let currentRow: string[] = [];
   let currentField = "";
   let inQuotes = false;
+  let afterClosingQuote = false;
 
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw.charAt(i);
@@ -59,6 +60,7 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
           i += 1;
         } else {
           inQuotes = false;
+          afterClosingQuote = true;
         }
       } else {
         currentField += ch;
@@ -66,11 +68,18 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
       continue;
     }
 
-    if (ch === '"' && currentField.length === 0) {
+    if (afterClosingQuote && ch !== separator && ch !== "\r" && ch !== "\n") {
+      throw new Error("Guillemet CSV suivi de caractères inattendus.");
+    }
+    if (ch === '"') {
+      if (currentField.length > 0) {
+        throw new Error("Guillemet CSV inattendu dans une cellule non citée.");
+      }
       inQuotes = true;
     } else if (ch === separator) {
       currentRow.push(currentField);
       currentField = "";
+      afterClosingQuote = false;
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && raw[i + 1] === "\n") {
         i += 1;
@@ -81,6 +90,7 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
         records.push(currentRow);
       }
       currentRow = [];
+      afterClosingQuote = false;
     } else {
       currentField += ch;
     }
@@ -109,12 +119,14 @@ export function parseCsvText(raw: string, separator: "," | ";" = ","): ParsedCsv
   if (headers.length === 0 || headers.some((h) => h.length === 0)) {
     throw new Error("En-tête CSV invalide : nom de colonne vide.");
   }
-  const rows = dataRows.map((row) =>
-    headers.map((_, idx) => {
-      const cell = row[idx];
-      return cell ?? "";
-    }),
-  );
+  const rows = dataRows.map((row, index) => {
+    if (row.length !== headers.length) {
+      throw new Error(
+        `Nombre de colonnes incohérent à la ligne ${String(index + 2)} : attendu ${String(headers.length)}, observé ${String(row.length)}.`,
+      );
+    }
+    return row;
+  });
   return { headers, rows };
 }
 
