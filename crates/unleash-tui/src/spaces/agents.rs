@@ -20,9 +20,9 @@ use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, restore_selection_by_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -277,6 +277,22 @@ impl AgentsState {
                 move_agents_selection(ag, visible_len, false);
                 KeyFlow::Handled
             }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                match ag.pane {
+                    AgentsPane::Tree => {
+                        let _ = step_list_navigation(&mut ag.selected_agent, visible_len, key.code);
+                    }
+                    AgentsPane::Invocations => {
+                        let _ = step_list_navigation(
+                            &mut ag.selected_invocation,
+                            ag.invocations.len(),
+                            key.code,
+                        );
+                    }
+                    AgentsPane::Context => {}
+                }
+                KeyFlow::Handled
+            }
             KeyCode::Enter => {
                 toggle_selected_tree_node(ag, &state.filter_query);
                 KeyFlow::Handled
@@ -374,9 +390,19 @@ impl AgentsState {
         None
     }
 
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.entries.is_empty() && self.invocations.is_empty() && self.context_manifest.is_none()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        }
+    }
+
     fn project_agents(&mut self, result: &Value) {
         let Some(arr) = result
             .get("agents")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
@@ -397,11 +423,7 @@ impl AgentsState {
             &mut self.selected_agent,
             |a| a.agent_id.as_str(),
         );
-        self.load_state = if self.entries.is_empty() {
-            SpaceLoadState::Empty
-        } else {
-            SpaceLoadState::Ready
-        };
+        self.load_state = self.compute_load_state();
     }
 
     fn project_single_agent(&mut self, result: &Value) {
@@ -418,12 +440,13 @@ impl AgentsState {
         } else {
             self.entries.push(parsed);
         }
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
     }
 
     fn project_invocations(&mut self, result: &Value) {
         let Some(arr) = result
             .get("invocations")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
@@ -468,6 +491,7 @@ impl AgentsState {
             &mut self.selected_invocation,
             |i| i.invocation_id.as_str(),
         );
+        self.load_state = self.compute_load_state();
     }
 
     fn project_single_invocation(&mut self, result: &Value) {
@@ -808,9 +832,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 
     let visible = ag.visible_entries(&state.filter_query);
-    let tree_rows = build_tree_rows(&visible);
-    let inv_rows = build_invocation_rows(ag);
-    let ctx_lines = context_lines(ag, &visible);
+    let tree_rows = build_tree_rows(&visible, caps.ascii_only);
+    let inv_rows = build_invocation_rows(ag, caps.ascii_only);
+    let ctx_lines = context_lines(ag, &visible, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &tree_rows, &inv_rows, ctx_lines);
@@ -826,25 +850,31 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn build_tree_rows(visible: &[&AgentProjection]) -> Vec<String> {
+fn build_tree_rows(visible: &[&AgentProjection], ascii: bool) -> Vec<String> {
     visible
         .iter()
         .map(|a| {
             let indent = "  ".repeat(usize::from(a.depth));
+            let model = if a.model == "non défini" {
+                ascii_fold_opt(ascii, &a.model)
+            } else {
+                a.model.clone()
+            };
             format!(
-                "{indent}{} {} [{}|inv:{}] {}",
-                a.level, a.name, a.logical_state, a.invocation_state, a.model
+                "{indent}{} {} [{}|inv:{}] {model}",
+                a.level, a.name, a.logical_state, a.invocation_state
             )
         })
         .collect()
 }
 
-fn build_invocation_rows(ag: &AgentsState) -> Vec<String> {
+fn build_invocation_rows(ag: &AgentsState, ascii: bool) -> Vec<String> {
+    let sep = if ascii { "|" } else { "·" };
     ag.invocations
         .iter()
         .map(|inv| {
             format!(
-                "{} · agent {} · tent.#{} [{}] {}",
+                "{} {sep} agent {} {sep} tent.#{} [{}] {}",
                 inv.invocation_id, inv.agent_id, inv.attempt_ordinal, inv.state, inv.detail
             )
         })
@@ -944,11 +974,17 @@ fn draw_narrow(
     }
 }
 
-fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'static>> {
+fn context_lines(
+    ag: &AgentsState,
+    visible: &[&AgentProjection],
+    ascii: bool,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    let sep = if ascii { "|" } else { "·" };
     if let Some(agent) = visible.get(ag.selected_agent) {
+        let role_lbl = ascii_fold_opt(ascii, "rôle");
         lines.push(Line::from(format!(
-            "Agent : {} ({}) · rôle {}",
+            "Agent : {} ({}) {sep} {role_lbl} {}",
             agent.name, agent.agent_id, agent.role
         )));
         lines.push(Line::from(format!(
@@ -959,8 +995,10 @@ fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'st
         )));
     }
     if let Some(ctx) = &ag.context_manifest {
+        let auth_lbl = ascii_fold_opt(ascii, "autorisé");
+        let sel_lbl = ascii_fold_opt(ascii, "sélectionné");
         lines.push(Line::from(format!(
-            "Manifest : autorisé {} / sélectionné {} / transmis {} / inconnu {}",
+            "Manifest : {auth_lbl} {} / {sel_lbl} {} / transmis {} / inconnu {}",
             ctx.authorized_count,
             ctx.selected_count,
             ctx.transmitted_count,
@@ -974,13 +1012,16 @@ fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'st
             lines.push(Line::from(format!("  - {note}")));
         }
     } else {
-        lines.push(Line::from("Manifeste contexte : aucune lecture chargée"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Manifeste contexte : aucune lecture chargée",
+        )));
     }
     if let Some(confirm) = &ag.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &ag.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }
@@ -988,11 +1029,14 @@ fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'st
 /// Lignes de `Agents` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let ag = &state.spaces.agents;
+    let ascii = state.capabilities.ascii_only;
     let visible = ag.visible_entries(&state.filter_query);
+    let etat_lbl = ascii_fold_opt(ascii, "État Agents");
+    let loaded_lbl = ascii_fold_opt(ascii, "Agents chargés");
     let mut lines = vec![
-        Line::from(format!("État Agents : {}", ag.load_state.summary())),
+        Line::from(format!("{etat_lbl} : {}", ag.load_state.summary_for(ascii))),
         Line::from(format!(
-            "Agents chargés : {} ({} visibles) | Invocations : {}",
+            "{loaded_lbl} : {} ({} visibles) | Invocations : {}",
             ag.entries.len(),
             visible.len(),
             ag.invocations.len()
@@ -1000,11 +1044,16 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     ];
     for (idx, a) in visible.iter().enumerate() {
         let mark = if idx == ag.selected_agent { "> " } else { "  " };
+        let model = if a.model == "non défini" {
+            ascii_fold_opt(ascii, &a.model)
+        } else {
+            a.model.clone()
+        };
         lines.push(Line::from(format!(
-            "{mark}{} {} [{}|inv:{}] {}",
-            a.level, a.name, a.logical_state, a.invocation_state, a.model
+            "{mark}{} {} [{}|inv:{}] {model}",
+            a.level, a.name, a.logical_state, a.invocation_state
         )));
     }
-    lines.extend(context_lines(ag, &visible));
+    lines.extend(context_lines(ag, &visible, ascii));
     lines
 }

@@ -12,17 +12,21 @@
 //!   retry automatique. Une mutation n'est jamais émise sur une connexion fermée.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
-use unleash_client::{ClientConfig, ClientError, RunPageRequest, UnleashClient};
+use unleash_client::{
+    ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, RunPageRequest,
+    UnleashClient,
+};
 use unleash_domain::{
-    AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, RunId,
+    AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, RunId, Sequence,
 };
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, EventCursor, IpcError, OperationName, ProtocolVersion,
-    QueryEnvelope, QueryResponse, RunPage,
+    CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, OperationName,
+    ProtocolVersion, QueryEnvelope, QueryResponse, RunPage, SubscribeEventsFrame,
+    SubscribeEventsRequest,
 };
 use uuid::Uuid;
 
@@ -42,6 +46,13 @@ pub enum BackendCommand {
         project_id: Option<ProjectId>,
         /// Paramètres typés de la lecture.
         payload: Map<String, Value>,
+    },
+    /// Abonnement explicite ou ponctuel au flux d'événements `SubscribeEvents` (`A05-009`).
+    SubscribeEvents {
+        /// Filtre projet optionnel.
+        project_id: Option<ProjectId>,
+        /// Filtre agrégat optionnel.
+        aggregate_id: Option<Uuid>,
     },
     /// Lecture d'une page des runs d'un projet.
     ListRuns {
@@ -65,6 +76,13 @@ pub enum BackendCommand {
     SendCommand {
         /// Enveloppe construite par le contrôleur à la création de l'intention.
         envelope: CommandEnvelope,
+    },
+    /// Mutation avec transfert préalable segmenté `ClientUploadSegment` + soumission (`UX-CSV-001`).
+    UploadAndSendCommand {
+        /// Enveloppe construite par le contrôleur référençant `ClientUpload`.
+        envelope: CommandEnvelope,
+        /// Octets bruts transférés par segments avant soumission de l'enveloppe.
+        payload_bytes: Vec<u8>,
     },
 }
 
@@ -153,6 +171,15 @@ pub enum BackendUpdate {
         command_id: CommandId,
         /// Raison de la coupure.
         reason: String,
+    },
+    /// Lot d'événements poussés par le flux `SubscribeEvents` (`A05-002`).
+    EventsBatch {
+        /// Nombre d'événements reçus dans le lot.
+        count: usize,
+        /// Noms d'événements du lot (pour cibler les rafraîchissements).
+        event_types: Vec<String>,
+        /// Curseur atteint après ce lot.
+        cursor: EventCursor,
     },
 }
 
@@ -334,6 +361,12 @@ async fn execute_query(
     })
 }
 
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// Émet une mutation sur la session ouverte ; sur session fermée, elle n'est jamais émise.
 async fn run_command(
     session: &mut Session,
@@ -377,7 +410,73 @@ async fn run_command(
     }
 }
 
+/// Transfère des octets par segments (`ClientUploadSegment`) puis soumet l'enveloppe liée (`UX-CSV-001`).
+async fn run_upload_and_command(
+    session: &mut Session,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    mut envelope: CommandEnvelope,
+    payload_bytes: Vec<u8>,
+) {
+    let Some(client) = session.client.as_mut() else {
+        announce(
+            upd_tx,
+            BackendUpdate::CommandNotSent {
+                command_id: envelope.command_id,
+                reason: String::from("Transport daemon fermé : upload et commande jamais émis"),
+            },
+        )
+        .await;
+        return;
+    };
+    if envelope.authority_generation == AuthorityGeneration::from_u128(0) {
+        envelope.authority_generation = client.hello().authority_generation;
+    }
+    let cmd_id = envelope.command_id;
+    let req_id = envelope.request_id;
+    let now_ms = current_unix_ms();
+    let mut queue = CommandCorrelationQueue::in_memory();
+    if let Err(err) = queue.enqueue(envelope, now_ms) {
+        announce(
+            upd_tx,
+            BackendUpdate::CommandNotSent {
+                command_id: cmd_id,
+                reason: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    match client
+        .upload_and_submit(&mut queue, cmd_id, req_id, &payload_bytes, now_ms)
+        .await
+    {
+        Ok((_summary, receipt)) => announce(upd_tx, BackendUpdate::Receipt { receipt }).await,
+        Err(ClientError::Remote(error)) => {
+            announce(
+                upd_tx,
+                BackendUpdate::CommandRefused {
+                    command_id: cmd_id,
+                    error,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            announce(
+                upd_tx,
+                BackendUpdate::CommandOutcomeUnknown {
+                    command_id: cmd_id,
+                    reason: err.to_string(),
+                },
+            )
+            .await;
+            cut(session, upd_tx, &err).await;
+        }
+    }
+}
+
 async fn dispatch(
+    config: Option<&ClientConfig>,
     session: &mut Session,
     upd_tx: &mpsc::Sender<BackendUpdate>,
     command: BackendCommand,
@@ -387,7 +486,24 @@ async fn dispatch(
             run_command(session, upd_tx, envelope).await;
             return;
         }
+        (
+            BackendCommand::UploadAndSendCommand {
+                envelope,
+                payload_bytes,
+            },
+            _,
+        ) => {
+            run_upload_and_command(session, upd_tx, envelope, payload_bytes).await;
+            return;
+        }
         (_, None) => return,
+        (
+            BackendCommand::SubscribeEvents {
+                project_id,
+                aggregate_id,
+            },
+            Some(client),
+        ) => dispatch_subscribe_events(config, client, project_id, aggregate_id).await,
         (BackendCommand::ExecuteQuery { operation }, Some(client)) => {
             if operation == OperationName::GetStateSnapshot {
                 if session.initial_snapshot_attempted {
@@ -438,40 +554,81 @@ async fn dispatch(
                 ticket,
             },
             Some(client),
-        ) => {
-            let request_id = RequestId::from_uuid(fresh_uuid());
-            match client.get_run(request_id, project_id, run_id).await {
-                Err(error @ ClientError::Disconnected { .. }) => Err(error),
-                Ok(detail) => {
-                    announce(
-                        upd_tx,
-                        BackendUpdate::QueryAnswered {
-                            operation: OperationName::GetRun,
-                            result: detail.result.clone(),
-                            watermark: Some(detail.watermark),
-                        },
-                    )
-                    .await;
-                    let summary = detail
-                        .workflow_version_id()
-                        .filter(|version| !version.is_empty())
-                        .map(|version| (version.to_owned(), detail.watermark))
-                        .ok_or_else(|| String::from("Version engagée absente du détail du run"));
-                    Ok(BackendUpdate::WorkflowDetail {
-                        ticket,
-                        result: summary,
-                    })
-                }
-                Err(error) => Ok(BackendUpdate::WorkflowDetail {
-                    ticket,
-                    result: Err(error.to_string()),
-                }),
-            }
-        }
+        ) => dispatch_get_run(client, upd_tx, project_id, run_id, ticket).await,
     };
     match result {
         Ok(update) => announce(upd_tx, update).await,
         Err(error) => cut(session, upd_tx, &error).await,
+    }
+}
+
+async fn dispatch_get_run(
+    client: &mut UnleashClient,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    project_id: ProjectId,
+    run_id: RunId,
+    ticket: u64,
+) -> Result<BackendUpdate, ClientError> {
+    let request_id = RequestId::from_uuid(fresh_uuid());
+    match client.get_run(request_id, project_id, run_id).await {
+        Err(error @ ClientError::Disconnected { .. }) => Err(error),
+        Ok(detail) => {
+            announce(
+                upd_tx,
+                BackendUpdate::QueryAnswered {
+                    operation: OperationName::GetRun,
+                    result: detail.result.clone(),
+                    watermark: Some(detail.watermark),
+                },
+            )
+            .await;
+            let summary = detail
+                .workflow_version_id()
+                .filter(|version| !version.is_empty())
+                .map(|version| (version.to_owned(), detail.watermark))
+                .ok_or_else(|| String::from("Version engagée absente du détail du run"));
+            Ok(BackendUpdate::WorkflowDetail {
+                ticket,
+                result: summary,
+            })
+        }
+        Err(error) => Ok(BackendUpdate::WorkflowDetail {
+            ticket,
+            result: Err(error.to_string()),
+        }),
+    }
+}
+
+async fn dispatch_subscribe_events(
+    config: Option<&ClientConfig>,
+    client: &mut UnleashClient,
+    project_id: Option<ProjectId>,
+    aggregate_id: Option<Uuid>,
+) -> Result<BackendUpdate, ClientError> {
+    let stream_id = client.hello().stream_id;
+    let Some(cfg) = config else {
+        return Ok(BackendUpdate::QueryResult {
+            operation: OperationName::SubscribeEvents,
+            summary: String::from("Configuration daemon absente pour SubscribeEvents"),
+        });
+    };
+    let req = SubscribeEventsRequest {
+        stream_id,
+        after_sequence: Sequence::new(0),
+        project_id,
+        aggregate_id,
+        batch_limit: 64,
+    };
+    match EventStreamReader::subscribe(cfg, &req).await {
+        Ok(_) => Ok(BackendUpdate::QueryResult {
+            operation: OperationName::SubscribeEvents,
+            summary: format!("Flux SubscribeEvents prêt sur stream {stream_id}"),
+        }),
+        Err(ClientError::Remote(error)) => Ok(BackendUpdate::QueryRefused {
+            operation: OperationName::SubscribeEvents,
+            error,
+        }),
+        Err(err) => Err(err),
     }
 }
 
@@ -506,6 +663,7 @@ pub async fn run_backend_io_worker(
             && !matches!(
                 cmd,
                 BackendCommand::SendCommand { .. }
+                    | BackendCommand::UploadAndSendCommand { .. }
                     | BackendCommand::ExecuteQuery {
                         operation: OperationName::GetStateSnapshot,
                     }
@@ -513,6 +671,416 @@ pub async fn run_backend_io_worker(
         {
             session = connect(&config, &upd_tx).await;
         }
-        dispatch(&mut session, &upd_tx, cmd).await;
+        dispatch(Some(&config), &mut session, &upd_tx, cmd).await;
+    }
+}
+
+async fn open_live_subscription(
+    config: &ClientConfig,
+    client: &mut UnleashClient,
+    last_cursor: &mut Option<EventCursor>,
+) -> Option<EventStreamReader> {
+    let stream_id = client.hello().stream_id;
+    let after_sequence = last_cursor
+        .filter(|c| c.stream_id == stream_id)
+        .map_or_else(|| Sequence::new(0), |c| c.sequence);
+    let req = SubscribeEventsRequest {
+        stream_id,
+        after_sequence,
+        project_id: None,
+        aggregate_id: None,
+        batch_limit: 128,
+    };
+    match EventStreamReader::subscribe(config, &req).await {
+        Ok(reader) => Some(reader),
+        Err(ClientError::Remote(ipc_err)) if ipc_err.code == ErrorCode::ResyncRequired => {
+            if let Ok((_snap, wm)) = client
+                .get_state_snapshot(RequestId::from_uuid(fresh_uuid()), None, Map::new())
+                .await
+            {
+                *last_cursor = Some(wm);
+                let retry_req = SubscribeEventsRequest {
+                    stream_id: wm.stream_id,
+                    after_sequence: wm.sequence,
+                    project_id: None,
+                    aggregate_id: None,
+                    batch_limit: 128,
+                };
+                return EventStreamReader::subscribe(config, &retry_req).await.ok();
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+type LiveReaderFrame = (u64, Result<Option<SubscribeEventsFrame>, ClientError>);
+
+struct LiveReaderSlot {
+    task: Option<tokio::task::JoinHandle<()>>,
+    tx: mpsc::Sender<LiveReaderFrame>,
+    rx: mpsc::Receiver<LiveReaderFrame>,
+    epoch: u64,
+    sub_backoff_ms: u64,
+    next_retry_at: Option<tokio::time::Instant>,
+}
+
+impl Drop for LiveReaderSlot {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl LiveReaderSlot {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        Self {
+            task: None,
+            tx,
+            rx,
+            epoch: 0,
+            sub_backoff_ms: 200,
+            next_retry_at: None,
+        }
+    }
+
+    const fn is_active(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn reset_backoff(&mut self) {
+        self.sub_backoff_ms = 200;
+        self.next_retry_at = None;
+    }
+
+    fn schedule_retry(&mut self) {
+        self.next_retry_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(self.sub_backoff_ms));
+        self.sub_backoff_ms = (self.sub_backoff_ms.saturating_mul(2)).min(2_000);
+    }
+
+    fn attach(&mut self, mut reader: EventStreamReader) {
+        self.abort();
+        self.reset_backoff();
+        let tx = self.tx.clone();
+        let epoch = self.epoch;
+        // Tâche dédiée propriétaire de `EventStreamReader` : `next_frame()` n'est JAMAIS annulée
+        // à mi-trame par un autre bras du `tokio::select!` (`mpsc::Receiver::recv()` est cancel-safe).
+        self.task = Some(tokio::spawn(async move {
+            loop {
+                let res = reader.next_frame().await;
+                let keep_reading = matches!(&res, Ok(Some(SubscribeEventsFrame::Events { .. })));
+                if tx.send((epoch, res)).await.is_err() || !keep_reading {
+                    break;
+                }
+            }
+        }));
+    }
+
+    async fn try_open(
+        &mut self,
+        config: &ClientConfig,
+        session: &mut Session,
+        last_cursor: &mut Option<EventCursor>,
+        respect_backoff: bool,
+    ) {
+        if self.is_active() {
+            return;
+        }
+        if respect_backoff
+            && self
+                .next_retry_at
+                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+        {
+            return;
+        }
+        let Some(client) = session.client.as_mut() else {
+            return;
+        };
+        if let Some(reader) = open_live_subscription(config, client, last_cursor).await {
+            self.attach(reader);
+        } else {
+            self.schedule_retry();
+        }
+    }
+
+    async fn recv_active(&mut self) -> Result<Option<SubscribeEventsFrame>, ClientError> {
+        if self.task.is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            match self.rx.recv().await {
+                Some((frame_epoch, res)) if frame_epoch == self.epoch => {
+                    if !matches!(&res, Ok(Some(SubscribeEventsFrame::Events { .. }))) {
+                        self.task = None;
+                    }
+                    return res;
+                }
+                Some(_) => {}
+                None => {
+                    self.task = None;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Worker I/O temps réel pour `unleash tui` : détection passive immédiate de perte du daemon
+/// (EOF sur `SubscribeEvents` ou battement de cœur), reconnexion automatique bornée et flux
+/// d'événements poussés (`A05-001`, `A05-002`, `TUI-008`).
+///
+/// # Sûreté à l'annulation
+/// `EventStreamReader::next_frame()` s'exécute dans une tâche dédiée communicant via canal borné ;
+/// l'annulation d'autres bras du `tokio::select!` ne corrompt jamais le cadrage des trames.
+pub async fn run_live_backend_io_worker(
+    client_config: Option<ClientConfig>,
+    mut cmd_rx: mpsc::Receiver<BackendCommand>,
+    upd_tx: mpsc::Sender<BackendUpdate>,
+) {
+    let Some(config) = client_config else {
+        run_offline_live_worker(cmd_rx, upd_tx).await;
+        return;
+    };
+
+    let mut session = connect(&config, &upd_tx).await;
+    let mut last_cursor: Option<EventCursor> = None;
+    let mut reader_slot = LiveReaderSlot::new();
+    reader_slot
+        .try_open(&config, &mut session, &mut last_cursor, false)
+        .await;
+    let mut backoff_ms: u64 = 200;
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if upd_tx.is_closed() {
+            break;
+        }
+        if !session.is_open() {
+            reader_slot.abort();
+            let sleep_fut = tokio::time::sleep(Duration::from_millis(backoff_ms));
+            tokio::select! {
+                biased;
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        break;
+                    };
+                    dispatch(Some(&config), &mut session, &upd_tx, cmd).await;
+                }
+                () = sleep_fut => {
+                    session = connect(&config, &upd_tx).await;
+                    if session.is_open() {
+                        backoff_ms = 200;
+                        reader_slot.reset_backoff();
+                        reader_slot
+                            .try_open(&config, &mut session, &mut last_cursor, false)
+                            .await;
+                    } else {
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+                    }
+                }
+            }
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                dispatch(Some(&config), &mut session, &upd_tx, cmd).await;
+                if !session.is_open() {
+                    reader_slot.abort();
+                }
+            }
+            frame_res = reader_slot.recv_active() => {
+                handle_live_event_frame(
+                    &config,
+                    &mut session,
+                    &upd_tx,
+                    &mut reader_slot,
+                    &mut last_cursor,
+                    frame_res,
+                )
+                .await;
+            }
+            _ = heartbeat.tick() => {
+                if !reader_slot.is_active() {
+                    poll_heartbeat(&mut session, &upd_tx).await;
+                    if session.is_open() {
+                        reader_slot
+                            .try_open(&config, &mut session, &mut last_cursor, true)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_offline_live_worker(
+    mut cmd_rx: mpsc::Receiver<BackendCommand>,
+    upd_tx: mpsc::Sender<BackendUpdate>,
+) {
+    tracing::debug!("Worker live TUI démarré sans socket daemon configurée");
+    announce(
+        &upd_tx,
+        BackendUpdate::Disconnected {
+            reason: String::from("Socket daemon non configuré"),
+        },
+    )
+    .await;
+    while let Some(cmd) = cmd_rx.recv().await {
+        if upd_tx.is_closed() {
+            break;
+        }
+        match cmd {
+            BackendCommand::SendCommand { envelope }
+            | BackendCommand::UploadAndSendCommand { envelope, .. } => {
+                announce(
+                    &upd_tx,
+                    BackendUpdate::CommandNotSent {
+                        command_id: envelope.command_id,
+                        reason: String::from("Socket daemon non configuré"),
+                    },
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn poll_heartbeat(session: &mut Session, upd_tx: &mpsc::Sender<BackendUpdate>) {
+    let Some(client) = session.client.as_mut() else {
+        return;
+    };
+    match query(client, OperationName::GetDaemonStatus, None, Map::new()).await {
+        Ok(resp) => {
+            announce(
+                upd_tx,
+                BackendUpdate::QueryAnswered {
+                    operation: OperationName::GetDaemonStatus,
+                    result: resp.result,
+                    watermark: resp.watermark,
+                },
+            )
+            .await;
+        }
+        Err(ClientError::Remote(_)) => {}
+        Err(err) => {
+            cut(session, upd_tx, &err).await;
+        }
+    }
+}
+
+async fn handle_live_event_frame(
+    config: &ClientConfig,
+    session: &mut Session,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    reader_slot: &mut LiveReaderSlot,
+    last_cursor: &mut Option<EventCursor>,
+    frame_res: Result<Option<SubscribeEventsFrame>, ClientError>,
+) {
+    match frame_res {
+        Ok(Some(SubscribeEventsFrame::Events { events, cursor })) => {
+            *last_cursor = Some(cursor);
+            let event_types = events.iter().map(|e| e.event_type.clone()).collect();
+            announce(
+                upd_tx,
+                BackendUpdate::EventsBatch {
+                    count: events.len(),
+                    event_types,
+                    cursor,
+                },
+            )
+            .await;
+        }
+        Ok(Some(SubscribeEventsFrame::ResyncRequired {
+            current_watermark,
+            reason,
+            ..
+        })) => {
+            *last_cursor = Some(current_watermark);
+            reader_slot.abort();
+            resync_live_subscription(config, session, upd_tx, reader_slot, last_cursor, &reason)
+                .await;
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            reader_slot.abort();
+            let eof_err = ClientError::Disconnected {
+                operation: "SubscribeEvents",
+            };
+            cut(session, upd_tx, &eof_err).await;
+        }
+        Err(ClientError::Remote(ipc_err)) if ipc_err.code == ErrorCode::ResyncRequired => {
+            reader_slot.abort();
+            resync_live_subscription(
+                config,
+                session,
+                upd_tx,
+                reader_slot,
+                last_cursor,
+                &ipc_err.message,
+            )
+            .await;
+        }
+        Err(ClientError::Remote(_)) => {
+            // Rejet transitoire du flux SubscribeEvents sans coupure du transport principal :
+            // réessayer l'abonnement sur backoff borné tout en vérifiant la santé via heartbeat.
+            reader_slot.abort();
+            reader_slot.schedule_retry();
+        }
+        Err(err) => {
+            reader_slot.abort();
+            cut(session, upd_tx, &err).await;
+        }
+    }
+}
+
+async fn resync_live_subscription(
+    config: &ClientConfig,
+    session: &mut Session,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    reader_slot: &mut LiveReaderSlot,
+    last_cursor: &mut Option<EventCursor>,
+    _reason: &str,
+) {
+    let Some(client) = session.client.as_mut() else {
+        return;
+    };
+    match client
+        .get_state_snapshot(RequestId::from_uuid(fresh_uuid()), None, Map::new())
+        .await
+    {
+        Ok((snap, wm)) => {
+            *last_cursor = Some(wm);
+            announce(
+                upd_tx,
+                BackendUpdate::QueryAnswered {
+                    operation: OperationName::GetStateSnapshot,
+                    result: snap,
+                    watermark: Some(wm),
+                },
+            )
+            .await;
+            reader_slot.reset_backoff();
+            reader_slot
+                .try_open(config, session, last_cursor, false)
+                .await;
+        }
+        Err(err) => cut(session, upd_tx, &err).await,
     }
 }

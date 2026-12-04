@@ -16,12 +16,12 @@ use crate::editor::TuiEditor;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, split_space_frame,
+    split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
-use crate::state::{FocusPane, InputMode, TuiState};
+use crate::state::{FocusPane, InputMode, Space, TuiState};
 
 /// Panneau actif dans `Skills Studio`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +67,14 @@ impl ArtifactKind {
         match self {
             Self::Skill => "Skill",
             Self::Role => "Rôle",
+        }
+    }
+
+    const fn label_for(self, ascii: bool) -> &'static str {
+        match (self, ascii) {
+            (Self::Skill, _) => "Skill",
+            (Self::Role, false) => "Rôle",
+            (Self::Role, true) => "Role",
         }
     }
 }
@@ -131,6 +139,8 @@ pub struct StudioEntry {
     pub evaluation_summary: String,
     /// Contenu textuel source (éditable dans `TuiEditor`).
     pub draft_content: String,
+    /// Empreinte SHA-256 observée depuis le registre daemon (`SearchSkills` / `GetSkillDraft`).
+    pub content_digest: Option<String>,
 }
 
 /// Action de cycle de vie demandée dans `Studio`.
@@ -187,6 +197,8 @@ pub struct StudioState {
     pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
+    /// Brouillon local isolé lorsque aucun artefact du registre n'est encore sélectionné (`A05-016`).
+    pub scratch_draft: String,
 }
 
 impl StudioState {
@@ -234,45 +246,16 @@ impl StudioState {
                 move_index(&mut studio.selected, studio.entries.len(), false);
                 KeyFlow::Handled
             }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                let _ = step_list_navigation(&mut studio.selected, studio.entries.len(), key.code);
+                KeyFlow::Handled
+            }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
-                let sent = request_query(
-                    transport,
-                    OperationName::SearchSkills,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(
-                    transport,
-                    OperationName::SearchRoles,
-                    project_id,
-                    Map::new(),
-                );
-                if sent {
-                    state.spaces.studio.load_state = SpaceLoadState::Loading;
-                    state.status_line =
-                        String::from("Studio : lecture du registre Skills & Rôles…");
-                } else {
-                    state.status_line =
-                        String::from("Transport indisponible : lecture Studio non émise");
-                }
+                refresh_studio(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('e') => {
-                if let Some(entry) = state
-                    .spaces
-                    .studio
-                    .entries
-                    .get(state.spaces.studio.selected)
-                {
-                    state.editor = TuiEditor::new(&entry.draft_content);
-                }
-                state.spaces.studio.pane = StudioPane::Editor;
-                state.focus = FocusPane::Editor;
-                state.mode = InputMode::Editing;
-                state.status_line = String::from(
-                    "Studio : édition inline du brouillon (Esc: retour, brouillon conservé)",
-                );
+                open_studio_editor(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('v') => {
@@ -299,6 +282,8 @@ impl StudioState {
     pub(crate) fn sync_draft_from_editor(&mut self, text: String) {
         if let Some(entry) = self.entries.get_mut(self.selected) {
             entry.draft_content = text;
+        } else {
+            self.scratch_draft = text;
         }
     }
 
@@ -385,13 +370,21 @@ impl StudioState {
                 None
             }
             OperationName::GetVersionDiff => {
-                if let Some(arr) = result.get("lines").and_then(Value::as_array) {
+                if let Some(arr) = result
+                    .get("lines")
+                    .or_else(|| result.get("items"))
+                    .and_then(Value::as_array)
+                {
                     self.diff_lines = arr
                         .iter()
                         .filter_map(Value::as_str)
                         .map(sanitize_single_line)
                         .collect();
-                    self.load_state = SpaceLoadState::Ready;
+                    self.load_state = if self.entries.is_empty() && self.diff_lines.is_empty() {
+                        SpaceLoadState::Empty
+                    } else {
+                        SpaceLoadState::Ready
+                    };
                 }
                 None
             }
@@ -441,6 +434,11 @@ fn parse_studio_entry(kind: ArtifactKind, idx: usize, item: &Value) -> StudioEnt
             .get("content")
             .and_then(Value::as_str)
             .map_or_else(String::new, str::to_owned),
+        content_digest: item
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -479,6 +477,47 @@ fn queue_lifecycle(state: &mut TuiState, action: StudioLifecycleAction) {
     state.spaces.studio.pending_confirm = Some(confirm);
 }
 
+fn refresh_studio(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let sent = request_query(
+        transport,
+        OperationName::SearchSkills,
+        project_id,
+        Map::new(),
+    );
+    let _ = request_query(
+        transport,
+        OperationName::SearchRoles,
+        project_id,
+        Map::new(),
+    );
+    if sent {
+        state.spaces.studio.load_state = SpaceLoadState::Loading;
+        state.status_line = String::from("Studio : lecture du registre Skills & Rôles…");
+    } else {
+        state.status_line = String::from("Transport indisponible : lecture Studio non émise");
+    }
+}
+
+fn open_studio_editor(state: &mut TuiState) {
+    let initial = state
+        .spaces
+        .studio
+        .entries
+        .get(state.spaces.studio.selected)
+        .map_or(state.spaces.studio.scratch_draft.as_str(), |e| {
+            e.draft_content.as_str()
+        });
+    let mut ed = TuiEditor::new(initial);
+    ed.move_to_end();
+    state.editor = ed;
+    state.spaces.studio.pane = StudioPane::Editor;
+    state.focus = FocusPane::Editor;
+    state.mode = InputMode::Editing;
+    state.status_line =
+        String::from("Studio : édition inline du brouillon (Esc: retour, brouillon conservé)");
+}
+
 /// Dessine l'espace `Skills Studio` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -506,12 +545,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
                 e.lifecycle.badge(),
                 e.id,
                 e.version,
-                e.kind.label(),
+                e.kind.label_for(caps.ascii_only),
                 e.namespace
             )
         })
         .collect();
-    let contract_lines = contracts_lines(&state.spaces.studio);
+    let contract_lines = contracts_lines(&state.spaces.studio, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &reg_rows, contract_lines);
@@ -605,32 +644,51 @@ fn draw_narrow(
 }
 
 fn draw_studio_editor(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, focused: bool) {
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_set(crate::ui::border_set(state.capabilities.ascii_only))
-        .border_style(crate::ui::focus_style(
-            focused || state.mode == InputMode::Editing,
-            state.capabilities.no_color,
-        ))
-        .title(format!(
-            " Éditeur SKILL/Rôle ({} lignes) [e: éditer] ",
-            state.editor.line_count()
-        ));
-    state.editor.render_into_with_ascii(
-        area,
-        frame.buffer_mut(),
-        block,
-        state.capabilities.ascii_only,
-        state.capabilities.no_color,
-    );
+    let ascii = state.capabilities.ascii_only;
+    let no_color = state.capabilities.no_color;
+    let editing_studio = state.mode == InputMode::Editing && state.active_space == Space::Skills;
+    let ed_lbl = ascii_fold_opt(ascii, "Éditeur SKILL/Rôle");
+    if editing_studio {
+        let block = ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .border_set(crate::ui::border_set(ascii))
+            .border_style(crate::ui::focus_style(true, no_color))
+            .title(format!(
+                " {ed_lbl} ({} lignes) [EDITION] ",
+                state.editor.line_count()
+            ));
+        state
+            .editor
+            .render_into_with_ascii(area, frame.buffer_mut(), block, ascii, no_color);
+    } else {
+        let content = state
+            .spaces
+            .studio
+            .entries
+            .get(state.spaces.studio.selected)
+            .map_or(state.spaces.studio.scratch_draft.as_str(), |e| {
+                e.draft_content.as_str()
+            });
+        let mut preview = TuiEditor::new(content);
+        let edit_hint = ascii_fold_opt(ascii, "éditer");
+        let block = ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .border_set(crate::ui::border_set(ascii))
+            .border_style(crate::ui::focus_style(focused, no_color))
+            .title(format!(
+                " {ed_lbl} ({} lignes) [e: {edit_hint}] ",
+                preview.line_count()
+            ));
+        preview.render_into_with_ascii(area, frame.buffer_mut(), block, ascii, no_color);
+    }
 }
 
-fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
+fn contracts_lines(studio: &StudioState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(entry) = studio.entries.get(studio.selected) {
         lines.push(Line::from(format!(
             "{} {}@{} ({})",
-            entry.kind.label(),
+            entry.kind.label_for(ascii),
             entry.id,
             entry.version,
             entry.namespace
@@ -640,21 +698,27 @@ fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
             "Contrats : {}",
             entry.contracts_summary
         )));
-        lines.push(Line::from(format!(
-            "Évaluation : {}",
-            entry.evaluation_summary
-        )));
+        let eval_lbl = ascii_fold_opt(ascii, "Évaluation");
+        let eval_val = if entry.evaluation_summary == "non évalué" {
+            ascii_fold_opt(ascii, "non évalué")
+        } else {
+            entry.evaluation_summary.clone()
+        };
+        lines.push(Line::from(format!("{eval_lbl} : {eval_val}")));
     } else {
-        lines.push(Line::from("Aucune version sélectionnée"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Aucune version sélectionnée",
+        )));
     }
     if let Some(confirm) = &studio.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &studio.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     if !studio.diff_lines.is_empty() {
-        lines.push(Line::from("--- Diff versionné ---"));
+        lines.push(Line::from(ascii_fold_opt(ascii, "--- Diff versionné ---")));
         for line in studio.diff_lines.iter().take(6) {
             lines.push(Line::from(line.clone()));
         }
@@ -665,9 +729,15 @@ fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
 /// Lignes de `Skills Studio` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let studio = &state.spaces.studio;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Studio");
+    let art_lbl = ascii_fold_opt(ascii, "Artefacts versionnés");
     let mut lines = vec![
-        Line::from(format!("État Studio : {}", studio.load_state.summary())),
-        Line::from(format!("Artefacts versionnés : {}", studio.entries.len())),
+        Line::from(format!(
+            "{etat_lbl} : {}",
+            studio.load_state.summary_for(ascii)
+        )),
+        Line::from(format!("{art_lbl} : {}", studio.entries.len())),
     ];
     for (idx, e) in studio.entries.iter().enumerate() {
         let mark = if idx == studio.selected { "> " } else { "  " };
@@ -676,10 +746,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             e.lifecycle.badge(),
             e.id,
             e.version,
-            e.kind.label(),
+            e.kind.label_for(ascii),
             e.namespace
         )));
     }
-    lines.extend(contracts_lines(studio));
+    lines.extend(contracts_lines(studio, ascii));
     lines
 }

@@ -18,11 +18,12 @@ use uuid::Uuid;
 use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
 use crate::sanitize::sanitize_single_line;
+use crate::spaces::csv_repair::CsvRepairModalState;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, split_space_frame,
+    split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -82,6 +83,16 @@ impl AutomationModelPolicy {
         match self {
             Self::Forbidden => "Replay sans modèle (model_policy=forbidden)",
             Self::AllowedBounded => "Supervision par blocs (model_policy=allowed_bounded)",
+        }
+    }
+
+    /// Variante adaptée à `--ascii`.
+    #[must_use]
+    pub const fn label_for(self, ascii: bool) -> &'static str {
+        match (self, ascii) {
+            (Self::Forbidden, false) => "Replay sans modèle (model_policy=forbidden)",
+            (Self::Forbidden, true) => "Replay sans modele (model_policy=forbidden)",
+            (Self::AllowedBounded, _) => "Supervision par blocs (model_policy=allowed_bounded)",
         }
     }
 }
@@ -361,7 +372,9 @@ pub struct AutomationsState {
     pub selected_template: usize,
     /// Procédures publiées lues par `SearchAutomations`.
     pub published_automations: Vec<String>,
-    /// Résumé de révision de données `CSV` (`GetAutomationDataRevision`).
+    /// Identifiant immuable de la dernière révision de données `CSV` (`data_revision_id`, `GetAutomationDataRevision`).
+    pub csv_revision_id: Option<String>,
+    /// Résumé/empreinte de contenu de la révision de données `CSV` (`content_hash`).
     pub csv_revision_digest: Option<String>,
     /// Diagnostics de lignes/colonnes `CSV` (sans correction LLM cachée).
     pub csv_diagnostics: Vec<String>,
@@ -383,6 +396,7 @@ impl Default for AutomationsState {
             templates: default_q20_templates(),
             selected_template: 0,
             published_automations: Vec::new(),
+            csv_revision_id: None,
             csv_revision_digest: None,
             csv_diagnostics: Vec::new(),
             dry_run: None,
@@ -467,18 +481,20 @@ impl AutomationsState {
                 move_index(&mut auto.selected_template, auto.templates.len(), false);
                 KeyFlow::Handled
             }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                let _ = step_list_navigation(
+                    &mut auto.selected_template,
+                    auto.templates.len(),
+                    key.code,
+                );
+                KeyFlow::Handled
+            }
             KeyCode::Char('r') => {
                 refresh_automations(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('e') => {
-                state.editor = TuiEditor::new(&state.spaces.automations.workflow_draft.draft_text);
-                state.spaces.automations.pane = AutomationsPane::DraftsAndCsv;
-                state.focus = FocusPane::Editor;
-                state.mode = InputMode::Editing;
-                state.status_line = String::from(
-                    "Workflows : édition brouillon (Esc: retour, brouillon conservé sans envoi)",
-                );
+                open_workflow_draft_editor(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('n') => {
@@ -505,6 +521,10 @@ impl AutomationsState {
                 queue_accept_human_checkpoint(state);
                 KeyFlow::Handled
             }
+            KeyCode::Char('C') => {
+                open_csv_repair_modal(state);
+                KeyFlow::Handled
+            }
             _ => KeyFlow::Unhandled,
         }
     }
@@ -514,12 +534,24 @@ impl AutomationsState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
-            if let BackendUpdate::Receipt { receipt } = update
-                && (tracked.operation == OperationName::CreateWorkflowDraft.as_str()
-                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str())
-            {
-                self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
-                self.workflow_draft.draft_revision = receipt.new_revision;
+            if let BackendUpdate::Receipt { receipt } = update {
+                if tracked.operation == OperationName::CreateWorkflowDraft.as_str()
+                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str()
+                {
+                    self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
+                    self.workflow_draft.draft_revision = receipt.new_revision;
+                } else if tracked.operation == OperationName::ImportAutomationData.as_str()
+                    && receipt.state == unleash_protocol::ReceiptState::Completed
+                    && let Some(dr_id) = receipt
+                        .result_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("automation-data:"))
+                        .filter(|s| !s.is_empty())
+                {
+                    let clean_dr = sanitize_single_line(dr_id);
+                    self.csv_revision_id = Some(clean_dr.clone());
+                    self.csv_revision_digest = Some(clean_dr);
+                }
             }
             return Some(tracked.status_line());
         }
@@ -580,6 +612,7 @@ impl AutomationsState {
     fn project_search_automations(&mut self, result: &Value) {
         if let Some(arr) = result
             .get("items")
+            .or_else(|| result.get("automations"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         {
@@ -588,13 +621,23 @@ impl AutomationsState {
                 .filter_map(|item| item.get("automation_id").and_then(Value::as_str))
                 .map(sanitize_single_line)
                 .collect();
-            self.load_state = SpaceLoadState::Ready;
+            self.load_state = if self.templates.is_empty() && self.published_automations.is_empty()
+            {
+                SpaceLoadState::Empty
+            } else {
+                SpaceLoadState::Ready
+            };
         }
     }
 
     fn project_data_revision(&mut self, result: &Value) {
+        self.csv_revision_id = result
+            .get("data_revision_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
         self.csv_revision_digest = result
-            .get("digest")
+            .get("content_hash")
+            .or_else(|| result.get("data_revision_id"))
             .and_then(Value::as_str)
             .map(sanitize_single_line);
         if let Some(errs) = result.get("errors").and_then(Value::as_array) {
@@ -926,6 +969,30 @@ fn queue_accept_human_checkpoint(state: &mut TuiState) {
     state.spaces.automations.pending_confirm = Some(confirm);
 }
 
+fn open_workflow_draft_editor(state: &mut TuiState) {
+    let mut ed = TuiEditor::new(&state.spaces.automations.workflow_draft.draft_text);
+    ed.move_to_end();
+    state.editor = ed;
+    state.spaces.automations.pane = AutomationsPane::DraftsAndCsv;
+    state.focus = FocusPane::Editor;
+    state.mode = InputMode::Editing;
+    state.status_line =
+        String::from("Workflows : édition brouillon (Esc: retour, brouillon conservé sans envoi)");
+}
+
+fn open_csv_repair_modal(state: &mut TuiState) {
+    state.csv_repair_modal = Some(CsvRepairModalState::open_path_prompt(
+        state.spaces.overview.selected_project,
+        "",
+        state.spaces.automations.csv_revision_id.clone(),
+    ));
+    state.mode = InputMode::CsvRepair;
+    state.status_line = ascii_fold_opt(
+        state.capabilities.ascii_only,
+        "Réparation CSV locale (saisir le chemin du fichier CSV puis Entrée, sans LLM)",
+    );
+}
+
 /// Dessine la sous-vue `Automations` (Q-20, Replay `forbidden` vs Supervision `allowed_bounded`, `CSV`).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -955,8 +1022,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             format!("{rec}{} [{}]", tpl.id, tpl.model_policy)
         })
         .collect();
-    let csv_lines = draft_csv_lines(auto);
-    let eval_lines = dry_run_lines(auto);
+    let csv_lines = draft_csv_lines(auto, caps.ascii_only);
+    let eval_lines = dry_run_lines(auto, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &tpl_rows, csv_lines, eval_lines);
@@ -967,7 +1034,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "v/Esc: Runs · h/l/Tab: panneau · e: éditer · n/w/b/p: Draft/Save/Val/Pub · d: dry-run · c: AcceptStep",
+        "v/Esc: Runs · h/l/Tab: panneau · e: éditer · n/w/b/p: Draft/Save/Val/Pub · d: dry-run · c: AcceptStep · C: Corriger CSV",
         caps,
     );
 }
@@ -1066,67 +1133,102 @@ fn draw_narrow(
     }
 }
 
-fn draft_csv_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
+fn format_q20_template_text(tpl: &GuidedTemplateEntry, ascii: bool) -> (String, String) {
+    let builtin_title = Q20_CATALOG
+        .iter()
+        .any(|c| c.id == tpl.id && c.summary == tpl.title);
+    let builtin_details = Q20_CATALOG
+        .iter()
+        .any(|c| c.id == tpl.id && c.details == tpl.details);
+    let title = if builtin_title {
+        ascii_fold_opt(ascii, &tpl.title)
+    } else {
+        tpl.title.clone()
+    };
+    let details = if builtin_details {
+        ascii_fold_opt(ascii, &tpl.details)
+    } else {
+        tpl.details.clone()
+    };
+    (title, details)
+}
+
+fn draft_csv_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(tpl) = auto.current_template() {
         let policy_desc = if tpl.model_policy == AutomationModelPolicy::Forbidden.as_str() {
-            AutomationModelPolicy::Forbidden.label()
+            AutomationModelPolicy::Forbidden.label_for(ascii)
         } else {
-            AutomationModelPolicy::AllowedBounded.label()
+            AutomationModelPolicy::AllowedBounded.label_for(ascii)
         };
-        lines.push(Line::from(format!("Modèle : {}", tpl.id)));
-        lines.push(Line::from(tpl.title.clone()));
+        let (title, details) = format_q20_template_text(tpl, ascii);
+        let mod_lbl = ascii_fold_opt(ascii, "Modèle");
+        lines.push(Line::from(format!("{mod_lbl} : {}", tpl.id)));
+        lines.push(Line::from(title));
         lines.push(Line::from(format!("Politique : {policy_desc}")));
-        lines.push(Line::from(tpl.details.clone()));
+        lines.push(Line::from(details));
     } else {
         lines.push(Line::from("Catalogue Q-20 vide"));
     }
+    let val_status = if auto.workflow_draft.validation_status == "non validé" {
+        ascii_fold_opt(ascii, "non validé")
+    } else {
+        auto.workflow_draft.validation_status.clone()
+    };
+    let not_created = ascii_fold_opt(ascii, "non créé");
     lines.push(Line::from(format!(
-        "Draft F006 : {} (rev {}, validation: {})",
+        "Draft F006 : {} (rev {}, validation: {val_status})",
         auto.workflow_draft
             .draft_id
             .as_deref()
-            .unwrap_or("non créé"),
+            .unwrap_or(&not_created),
         auto.workflow_draft.draft_revision.as_u64(),
-        auto.workflow_draft.validation_status
     )));
+    let csv_lbl = ascii_fold_opt(ascii, "Révision CSV");
+    let no_csv = ascii_fold_opt(ascii, "aucune donnée importée (zéro conversion LLM cachée)");
     lines.push(Line::from(format!(
-        "Révision CSV : {}",
-        auto.csv_revision_digest
-            .as_deref()
-            .unwrap_or("aucune donnée importée (zéro conversion LLM cachée)")
+        "{csv_lbl} : {}",
+        auto.csv_revision_digest.as_deref().unwrap_or(&no_csv)
     )));
     for err in auto.csv_diagnostics.iter().take(4) {
         lines.push(Line::from(format!("  CSV err: {err}")));
     }
+    let pub_lbl = ascii_fold_opt(ascii, "Procédures publiées lues");
     lines.push(Line::from(format!(
-        "Procédures publiées lues : {}",
+        "{pub_lbl} : {}",
         auto.published_automations.len()
     )));
     lines
 }
 
-fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
+fn dry_run_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(tpl) = auto.current_template() {
         let is_forbidden = tpl.model_policy == AutomationModelPolicy::Forbidden.as_str();
         lines.push(Line::from(format!(
             "Mode : {}",
             if is_forbidden {
-                AutomationModelPolicy::Forbidden.label()
+                AutomationModelPolicy::Forbidden.label_for(ascii)
             } else {
-                AutomationModelPolicy::AllowedBounded.label()
+                AutomationModelPolicy::AllowedBounded.label_for(ascii)
             }
         )));
         lines.push(Line::from(if is_forbidden {
-            "Replay : 0 appel modèle, 0 agent requis, pool partagé 5/50"
+            ascii_fold_opt(
+                ascii,
+                "Replay : 0 appel modèle, 0 agent requis, pool partagé 5/50",
+            )
         } else {
-            "Supervision : blocs bornés + ObservationReport + leader_decision + AcceptStep"
+            ascii_fold_opt(
+                ascii,
+                "Supervision : blocs bornés + ObservationReport + leader_decision + AcceptStep",
+            )
         }));
     }
+    let dash = if ascii { "--" } else { "—" };
     if let Some(eval) = &auto.dry_run {
         lines.push(Line::from(format!(
-            "Dry-run {} (cible {}, step {}) : {} — {}",
+            "Dry-run {} (cible {}, step {}) : {} {dash} {}",
             eval.draft_id,
             eval.target,
             eval.step_id.as_deref().unwrap_or("-"),
@@ -1134,15 +1236,16 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
             eval.detail
         )));
     } else {
-        lines.push(Line::from(
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
             "Dry-run : aucun résultat (d: EvaluateAutomationDraft)",
-        ));
+        )));
     }
     if let Some(confirm) = &auto.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &auto.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }
@@ -1150,6 +1253,8 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
 /// Lignes de `Automations` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let auto = &state.spaces.automations;
+    let ascii = state.capabilities.ascii_only;
+    let dash = if ascii { "--" } else { "—" };
     let mut lines = vec![Line::from(format!(
         "Catalogue Q-20 : {} templates",
         auto.templates.len()
@@ -1160,12 +1265,13 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         } else {
             "  "
         };
+        let (title, _) = format_q20_template_text(tpl, ascii);
         lines.push(Line::from(format!(
-            "{mark}{} [{}] — {}",
-            tpl.id, tpl.model_policy, tpl.title
+            "{mark}{} [{}] {dash} {title}",
+            tpl.id, tpl.model_policy
         )));
     }
-    lines.extend(draft_csv_lines(auto));
-    lines.extend(dry_run_lines(auto));
+    lines.extend(draft_csv_lines(auto, ascii));
+    lines.extend(dry_run_lines(auto, ascii));
     lines
 }

@@ -279,7 +279,10 @@ fn v1_05_ascii_mode_zero_unicode_box_drawing_preserving_french_business_text() {
         let transport = Some(&cmd_tx);
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
 
-        // 1. Overview Q-20 + texte métier accentué
+        // 1. Overview Q-20 + texte métier accentué (nom projet utilisateur conservé en UTF-8 même sous --ascii)
+        if let Some(proj) = state.spaces.overview.projects.first_mut() {
+            proj.name = String::from("Données métier éàç");
+        }
         handle_terminal_event(&mut state, key(KeyCode::Char('g')), transport);
         render_once(&mut term, &mut state).unwrap();
         let q20_screen = buffer_text(&term);
@@ -351,7 +354,11 @@ fn v1_05_ascii_mode_zero_unicode_box_drawing_preserving_french_business_text() {
             );
         }
         assert!(
-            q20_screen.contains("Étape") || q20_screen.contains("Préparer"),
+            q20_screen.contains("Etape") && q20_screen.contains("Preparer"),
+            "TUI-005/A05-006 : chrome Q-20 STRICTEMENT ASCII sous --ascii :\n{q20_screen}"
+        );
+        assert!(
+            q20_screen.contains("Données métier éàç"),
             "texte métier français accentué conservé en --ascii :\n{q20_screen}"
         );
     }

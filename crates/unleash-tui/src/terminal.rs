@@ -57,9 +57,19 @@ impl TerminalCapabilities {
     /// Détecte les préférences passives depuis l'environnement (`NO_COLOR`, `TERM`).
     #[must_use]
     pub fn detect_from_env() -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let term = std::env::var("TERM").unwrap_or_default();
-        let ascii_only = term == "dumb";
+        let no_color_env = std::env::var("NO_COLOR").ok();
+        let term = std::env::var("TERM").ok();
+        Self::from_env_vars(no_color_env.as_deref(), term.as_deref())
+    }
+
+    /// Construit les capacités à partir des variables d'environnement explicites (`NO_COLOR`, `TERM`).
+    ///
+    /// Lorsque `TERM=dumb`, le mode monochrome (`no_color`) et le rendu ASCII strict sont tous
+    /// deux activés (`A05-018`).
+    #[must_use]
+    pub fn from_env_vars(no_color_env: Option<&str>, term: Option<&str>) -> Self {
+        let ascii_only = term == Some("dumb");
+        let no_color = ascii_only || no_color_env.is_some_and(|v| !v.is_empty());
         Self {
             no_color,
             ascii_only,
@@ -195,6 +205,12 @@ impl TerminalGuard {
             terminal,
             restore_state,
         })
+    }
+
+    /// Accès au drapeau partagé de restauration pour les gestionnaires de signaux (`A05-005`).
+    #[must_use]
+    pub fn restore_state(&self) -> Arc<RestoreState> {
+        Arc::clone(&self.restore_state)
     }
 
     /// Accès mutable au [`Terminal`] Ratatui pour le rendu des frames.

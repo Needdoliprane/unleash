@@ -16,9 +16,9 @@ use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, restore_selection_by_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -165,6 +165,10 @@ impl KnowledgeState {
                 move_index(&mut kn.selected, kn.items.len(), false);
                 KeyFlow::Handled
             }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                let _ = step_list_navigation(&mut kn.selected, kn.items.len(), key.code);
+                KeyFlow::Handled
+            }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
                 let mut payload = Map::new();
@@ -274,6 +278,7 @@ impl KnowledgeState {
             OperationName::ListAssignments => {
                 if let Some(arr) = result
                     .get("assignments")
+                    .or_else(|| result.get("items"))
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
@@ -282,12 +287,14 @@ impl KnowledgeState {
                         .filter_map(|v| v.get("summary").and_then(Value::as_str))
                         .map(sanitize_single_line)
                         .collect();
+                    self.load_state = self.compute_load_state();
                 }
                 None
             }
             OperationName::GetDiscoveryReceipt => {
                 if let Some(summary) = result.get("decision").and_then(Value::as_str) {
                     self.discovery_receipts.push(sanitize_single_line(summary));
+                    self.load_state = self.compute_load_state();
                 }
                 if let Some(rev) = result
                     .get("expected_catalog_revision")
@@ -298,6 +305,17 @@ impl KnowledgeState {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.items.is_empty()
+            && self.assignments.is_empty()
+            && self.discovery_receipts.is_empty()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
         }
     }
 
@@ -363,11 +381,7 @@ impl KnowledgeState {
                 &mut self.selected,
                 |k| k.id.as_str(),
             );
-            self.load_state = if self.items.is_empty() {
-                SpaceLoadState::Empty
-            } else {
-                SpaceLoadState::Ready
-            };
+            self.load_state = self.compute_load_state();
         }
     }
 }
@@ -569,8 +583,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             )
         })
         .collect();
-    let preview = preview_lines(kn);
-    let scopes = scope_lines(kn);
+    let preview = preview_lines(kn, caps.ascii_only);
+    let scopes = scope_lines(kn, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &item_rows, preview, scopes);
@@ -673,14 +687,15 @@ fn draw_narrow(
     }
 }
 
-fn preview_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
+fn preview_lines(kn: &KnowledgeState, ascii: bool) -> Vec<Line<'static>> {
     let idx_status = if kn.index_status.status.is_empty() {
         "unknown"
     } else {
         &kn.index_status.status
     };
+    let entries_lbl = ascii_fold_opt(ascii, "entrées");
     let mut lines = vec![Line::from(format!(
-        "Index : {idx_status} ({} entrées, couverture {})",
+        "Index : {idx_status} ({} {entries_lbl}, couverture {})",
         kn.index_status.indexed_items,
         if kn.index_status.coverage.is_empty() {
             "inconnue"
@@ -689,21 +704,25 @@ fn preview_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
         }
     ))];
     if let Some(item) = kn.items.get(kn.selected) {
+        let fresh_lbl = ascii_fold_opt(ascii, "Fraîcheur");
         lines.push(Line::from(format!("ID : {} ({})", item.id, item.kind)));
         lines.push(Line::from(format!("Provenance : {}", item.provenance)));
-        lines.push(Line::from(format!("Fraîcheur : {}", item.freshness)));
+        lines.push(Line::from(format!("{fresh_lbl} : {}", item.freshness)));
         lines.push(Line::from(if item.preview.is_empty() {
-            String::from("Aperçu : (ouvrir/exporter la source selon droits)")
+            ascii_fold_opt(ascii, "Aperçu : (ouvrir/exporter la source selon droits)")
         } else {
             item.preview.clone()
         }));
     } else {
-        lines.push(Line::from("Aucune ressource sélectionnée"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Aucune ressource sélectionnée",
+        )));
     }
     lines
 }
 
-fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
+fn scope_lines(kn: &KnowledgeState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(format!(
         "Affectations Pin/Scope/Watch : {}",
         kn.assignments.len()
@@ -723,10 +742,10 @@ fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
         lines.push(Line::from(format!("Recherche : {qid}")));
     }
     if let Some(confirm) = &kn.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &kn.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }
@@ -734,9 +753,11 @@ fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
 /// Lignes de `Knowledge` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let kn = &state.spaces.knowledge;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Knowledge");
     let mut lines = vec![Line::from(format!(
-        "État Knowledge : {}",
-        kn.load_state.summary()
+        "{etat_lbl} : {}",
+        kn.load_state.summary_for(ascii)
     ))];
     for (idx, it) in kn.items.iter().enumerate() {
         let mark = if idx == kn.selected { "> " } else { "  " };
@@ -745,7 +766,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             it.kind, it.freshness, it.title, it.provenance
         )));
     }
-    lines.extend(preview_lines(kn));
-    lines.extend(scope_lines(kn));
+    lines.extend(preview_lines(kn, ascii));
+    lines.extend(scope_lines(kn, ascii));
     lines
 }

@@ -315,12 +315,19 @@ fn t_f005_001_workflows_paginates_and_opens_the_engaged_version() {
     }
     state.capabilities.linear_reader_mode = true;
     state.capabilities.no_color = true;
+    state.capabilities.ascii_only = false;
+    render_once(&mut compact, &mut state).expect("rendu linéaire standard");
+    let screen_std = buffer_text(&compact);
+    assert!(screen_std.contains("Mode lecture linéaire"));
+    assert!(screen_std.contains(&run_label));
+    assert!(screen_std.contains(&version_label));
+
     state.capabilities.ascii_only = true;
-    render_once(&mut compact, &mut state).expect("rendu linéaire");
+    render_once(&mut compact, &mut state).expect("rendu linéaire ASCII");
     let screen = buffer_text(&compact);
-    assert!(screen.contains("Mode lecture linéaire"));
+    assert!(screen.contains("Mode lecture lineaire"));
     assert!(screen.contains(&run_label));
-    assert!(screen.contains(&version_label));
+    assert!(screen.contains(&format!("Version engagee : {VERSION_B}")));
 }
 
 // T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
@@ -519,7 +526,10 @@ fn t_f015_006_009_013_keyboard_10_spaces_palette_resize_and_accessible_modes() {
         linear_reader_mode: true,
     });
     let mut term_80 = Terminal::new(TestBackend::new(80, 24)).expect("TestBackend 80x24");
-    render_once(&mut term_80, &mut linear_state).expect("render linéaire");
+    render_once(&mut term_80, &mut linear_state).expect("render linéaire ASCII");
+    assert!(buffer_text(&term_80).contains("Mode lecture lineaire"));
+    linear_state.capabilities.ascii_only = false;
+    render_once(&mut term_80, &mut linear_state).expect("render linéaire standard");
     assert!(buffer_text(&term_80).contains("Mode lecture linéaire"));
 }
 

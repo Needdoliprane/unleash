@@ -25,6 +25,7 @@ pub mod backend;
 pub mod editor;
 pub mod pty_view;
 pub mod sanitize;
+pub mod secret_vault;
 pub mod spaces;
 pub mod state;
 pub mod terminal;
@@ -35,10 +36,20 @@ pub use app::{
     apply_backend_update, apply_backend_update_with_transport, handle_terminal_event, render_once,
     run_tui, run_tui_loop,
 };
-pub use backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
+pub use backend::{
+    BackendCommand, BackendUpdate, run_backend_io_worker, run_live_backend_io_worker,
+};
 pub use editor::TuiEditor;
 pub use pty_view::{PtyAttachState, PtyPanel};
 pub use sanitize::{sanitize_single_line, sanitize_terminal_text};
+pub use secret_vault::{
+    InMemorySecretVault, OsSecretVault, RedactedSecretBuffer, SecretVaultBackend, SecretVaultError,
+    UnavailableSecretVault,
+};
+pub use spaces::csv_repair::{
+    CsvCellIssue, CsvModalAction, CsvRepairModalState, ParsedCsvDocument, parse_and_validate_csv,
+    parse_rfc4180_csv, serialize_rfc4180_csv, validate_csv_cells,
+};
 pub use spaces::overview::{
     CommandOutcome, FollowedCommand, MissionAction, MissionEntry, OverviewPane, OverviewRead,
     OverviewState, ProjectEntry, UnreadableResponse,

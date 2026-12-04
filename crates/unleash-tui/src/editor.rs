@@ -237,6 +237,13 @@ impl TuiEditor {
         true
     }
 
+    /// Place le curseur à la fin de la dernière ligne du tampon (`A05-004`).
+    pub fn move_to_end(&mut self) {
+        self.cursor_line = self.rope.len_lines().saturating_sub(1);
+        self.cursor_grapheme_col = self.grapheme_count_on_line(self.cursor_line);
+        self.clamp_cursor();
+    }
+
     /// Déplace le curseur vers le haut.
     pub fn move_up(&mut self) {
         self.cursor_line = self.cursor_line.saturating_sub(1);

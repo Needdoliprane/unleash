@@ -20,14 +20,14 @@ use crate::state::{ConnectionBanner, InputMode, Space, TuiState};
 pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     let area = frame.area();
     draw_inner(frame, state, area);
-    if state.capabilities.ascii_only {
-        scrub_ascii_buffer(frame.buffer_mut());
-    }
 }
 
 fn draw_inner(frame: &mut Frame<'_>, state: &mut TuiState, area: Rect) {
     if area.width < 20 || area.height < 10 {
-        let msg = Paragraph::new("Terminal trop étroit (minimum 20x10)");
+        let msg = Paragraph::new(spaces::theme::ascii_fold_opt(
+            state.capabilities.ascii_only,
+            "Terminal trop étroit (minimum 20x10)",
+        ));
         frame.render_widget(msg, area);
         return;
     }
@@ -75,8 +75,17 @@ fn draw_inner(frame: &mut Frame<'_>, state: &mut TuiState, area: Rect) {
 
     draw_footer(frame, footer_area, state);
 
-    if state.mode == InputMode::Navigation && state.command_drawer.is_some() {
+    if state.mode == InputMode::CsvRepair {
+        if let Some(modal) = &state.csv_repair_modal {
+            let palette = crate::spaces::theme::Palette::from_caps(&state.capabilities);
+            modal.render(frame, area, &state.capabilities, &palette);
+        }
+    } else if state.mode == InputMode::Navigation && state.command_drawer.is_some() {
         spaces::command_form::CommandFormState::draw(frame, area, state);
+    } else if state.mode == InputMode::Navigation
+        && let Some((op, lines)) = &state.query_inspector
+    {
+        draw_query_inspector_overlay(frame, area, *op, lines, state);
     } else if state.mode == InputMode::Palette {
         draw_palette_overlay(frame, area, state);
     } else if state.mode == InputMode::Help {
@@ -95,34 +104,6 @@ const ASCII_BORDER_SET: ratatui::symbols::border::Set<'static> = ratatui::symbol
     horizontal_top: "-",
     horizontal_bottom: "-",
 };
-
-fn scrub_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
-    let area = buf.area;
-    for y in area.y..area.y.saturating_add(area.height) {
-        for x in area.x..area.x.saturating_add(area.width) {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                let sym = cell.symbol();
-                let replacement = match sym {
-                    "·" | "│" | "┃" | "┆" | "┇" | "┊" | "┋" | "║" => Some("|"),
-                    "…" => Some("~"),
-                    "•" | "–" | "—" | "─" | "━" | "┄" | "┅" | "┈" | "┉" | "═" => {
-                        Some("-")
-                    }
-                    _ => sym
-                        .chars()
-                        .next()
-                        .filter(|ch| {
-                            sym.len() == ch.len_utf8() && ('\u{2500}'..='\u{257F}').contains(ch)
-                        })
-                        .map(|_| "+"),
-                };
-                if let Some(ascii) = replacement {
-                    cell.set_symbol(ascii);
-                }
-            }
-        }
-    }
-}
 
 /// Jeu de bordures : ASCII pur sur demande, arrondies sinon.
 pub(crate) fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
@@ -151,36 +132,90 @@ pub(crate) fn focus_style(focused: bool, no_color: bool) -> Style {
 }
 
 fn connection_label(state: &TuiState) -> String {
+    let ascii = state.capabilities.ascii_only;
     match &state.connection {
-        ConnectionBanner::Connecting => String::from("Connexion au daemon en cours"),
+        ConnectionBanner::Connecting => {
+            spaces::theme::ascii_fold_opt(ascii, "Connexion au daemon en cours")
+        }
         ConnectionBanner::Connected { cursor } => cursor.map_or_else(
-            || String::from("IPC v2: connecté"),
+            || spaces::theme::ascii_fold_opt(ascii, "IPC v2: connecté"),
             |c| format!("IPC v2: seq {}", c.sequence.as_u64()),
         ),
         ConnectionBanner::Disconnected { reason } => {
-            format!("DECONNECTE: {}", sanitize_single_line(reason))
+            format!(
+                "DECONNECTE: {}",
+                spaces::theme::ascii_fold_opt(ascii, reason)
+            )
         }
         ConnectionBanner::ResyncRequired { reason } => {
-            format!("RESYNC: {}", sanitize_single_line(reason))
+            format!("RESYNC: {}", spaces::theme::ascii_fold_opt(ascii, reason))
         }
     }
 }
 
+fn in_flight_operation(state: &TuiState) -> Option<&str> {
+    if let Some(followed) = &state.spaces.overview.followed
+        && matches!(
+            followed.outcome,
+            crate::spaces::overview::CommandOutcome::AwaitingReceipt
+        )
+    {
+        return Some(followed.action.command_type());
+    }
+    let candidates = [
+        state.spaces.overview_meta.tracked_command.as_ref(),
+        state.spaces.agents.tracked_command.as_ref(),
+        state.spaces.conversations.tracked_command.as_ref(),
+        state.spaces.automations.tracked_command.as_ref(),
+        state.spaces.studio.tracked_command.as_ref(),
+        state.spaces.workspaces.tracked_command.as_ref(),
+        state.spaces.knowledge.tracked_command.as_ref(),
+        state.spaces.terminals.tracked_command.as_ref(),
+        state.spaces.reports.tracked_command.as_ref(),
+        state.spaces.settings.tracked_command.as_ref(),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|t| t.is_awaiting_receipt())
+        .map(|t| t.operation.as_str())
+}
+
 fn draw_context_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let sep = if state.capabilities.ascii_only {
-        "|"
-    } else {
-        "·"
-    };
+    let caps = &state.capabilities;
+    let sep = if caps.ascii_only { "|" } else { "·" };
+    let mut parts = vec![connection_label(state)];
+    if let Some(proj) = state.spaces.overview.selected_project.and_then(|pid| {
+        state
+            .spaces
+            .overview
+            .projects
+            .iter()
+            .find(|p| p.project_id == pid)
+    }) {
+        parts.push(format!("Proj:{}", sanitize_single_line(&proj.name)));
+    }
+    if let Some(prof) = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider)
+    {
+        parts.push(format!("Prof:{}", sanitize_single_line(&prof.profile_id)));
+    }
+    if let Some(op) = in_flight_operation(state) {
+        parts.push(format!("Vol:{}", sanitize_single_line(op)));
+    }
+    parts.push(format!("Fil:{}", state.active_space.label()));
+    let right_raw = parts.join(&format!(" {sep} "));
+    let avail = area.width.saturating_sub(15);
+    let right = crate::spaces::fit(&right_raw, avail, caps);
     let header_line = Line::from(vec![
         Span::styled(
             " OVPT Unleash ",
-            crate::spaces::theme::ovpt_accent_style(state.capabilities.no_color),
+            crate::spaces::theme::ovpt_accent_style(caps.no_color),
         ),
-        Span::raw(format!(
-            " {sep} {}",
-            spaces::theme::format_ui_text(&connection_label(state), state.capabilities.ascii_only)
-        )),
+        Span::raw(format!(" {sep} {right}")),
     ]);
     let p = Paragraph::new(header_line);
     frame.render_widget(p, area);
@@ -193,7 +228,8 @@ fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .enumerate()
         .map(|(i, s)| {
             let label = if compact { s.short_label() } else { s.label() };
-            Line::from(format!("{}:{}", (i + 1) % 10, label))
+            let clean = spaces::theme::ascii_fold_opt(state.capabilities.ascii_only, label);
+            Line::from(format!("{}:{}", (i + 1) % 10, clean))
         })
         .collect();
     let selected = Space::ALL
@@ -221,10 +257,17 @@ fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let ascii = state.capabilities.ascii_only;
     let mut lines = vec![
-        Line::from("OVPT Unleash (Mode lecture linéaire)"),
+        Line::from(spaces::theme::ascii_fold_opt(
+            ascii,
+            "OVPT Unleash (Mode lecture linéaire)",
+        )),
         Line::from(connection_label(state)),
-        Line::from(format!("Espace: {}", state.active_space.label())),
+        Line::from(format!(
+            "Espace: {}",
+            spaces::theme::ascii_fold_opt(ascii, state.active_space.label())
+        )),
     ];
     if state.mode == InputMode::Help {
         lines.extend(help_text().lines().map(|l| Line::from(l.to_owned())));
@@ -235,19 +278,20 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         if state.mode == InputMode::Navigation
             && let Some(drawer) = &state.command_drawer
         {
-            lines.extend(drawer.linear_lines());
+            lines.extend(drawer.linear_lines_for(ascii));
         }
     }
     lines.push(Line::from(format!(
         "Statut: {}",
-        sanitize_single_line(&state.status_line)
+        spaces::theme::ascii_fold_opt(ascii, &state.status_line)
     )));
-    let clean = spaces::theme::sanitize_lines(lines, state.capabilities.ascii_only);
+    let clean = spaces::theme::sanitize_lines(lines, ascii);
     let p = Paragraph::new(clean).wrap(Wrap { trim: false });
     frame.render_widget(p, area);
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let caps = &state.capabilities;
     let mode_label = match state.mode {
         InputMode::Navigation => "NAV",
         InputMode::Search => "FILTRE",
@@ -255,21 +299,69 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         InputMode::Editing => "EDITION",
         InputMode::PtyAttached => "PTY-ATTACHE",
         InputMode::SecretEntry => "SECRET-MASQUE",
+        InputMode::CsvRepair => "REPAIR-CSV",
         InputMode::Help => "AIDE",
     };
-    let line1 = format!(
-        " Mode:{mode_label} | Filtre:\"{}\" | Notifications:{}/{} (drop:{}) ",
-        spaces::theme::format_ui_text(&state.filter_query, state.capabilities.ascii_only),
-        state.notification_queue.len(),
-        crate::state::MAX_NOTIFICATION_QUEUE,
-        state.dropped_notifications
-    );
+    let line1_raw = if area.width >= 96 {
+        format!(
+            " Mode:{mode_label} | Filtre:\"{}\" | Notifications:{}/{} (drop:{}) ",
+            sanitize_single_line(&state.filter_query),
+            state.notification_queue.len(),
+            crate::state::MAX_NOTIFICATION_QUEUE,
+            state.dropped_notifications
+        )
+    } else {
+        format!(
+            " Mode:{mode_label} | Espace:{} | Notif:{}/{} ",
+            state.active_space.short_label(),
+            state.notification_queue.len(),
+            crate::state::MAX_NOTIFICATION_QUEUE
+        )
+    };
+    let line1 = crate::spaces::fit(&line1_raw, area.width, caps);
     let line2 = format!(
         " {} ",
-        spaces::theme::format_ui_text(&state.status_line, state.capabilities.ascii_only)
+        crate::spaces::fit(
+            &spaces::theme::ascii_fold_opt(caps.ascii_only, &state.status_line),
+            area.width.saturating_sub(2),
+            caps
+        )
     );
     let p = Paragraph::new(vec![Line::from(line1), Line::from(line2)]);
     frame.render_widget(p, area);
+}
+
+fn draw_query_inspector_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    op: unleash_protocol::OperationName,
+    lines: &[String],
+    state: &TuiState,
+) {
+    let caps = &state.capabilities;
+    let width = area.width.min(92);
+    let height = area.height.min(20);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let title = format!(" Lecture {} (Esc: fermer) ", op.as_str());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set(caps.ascii_only))
+        .border_style(focus_style(true, caps.no_color))
+        .title(title);
+    let rendered: Vec<Line<'static>> = lines
+        .iter()
+        .map(|l| Line::from(sanitize_single_line(l)))
+        .collect();
+    let para = Paragraph::new(rendered)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(para, popup);
 }
 
 fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -308,10 +400,10 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         let par_suffix = cmd
             .par_group
             .map_or_else(String::new, |par| format!(" [{par}]"));
+        let label_clean = spaces::theme::ascii_fold_opt(state.capabilities.ascii_only, cmd.label);
         items.push(ListItem::new(format!(
-            "{marker} [{}] {} ({}){par_suffix}",
+            "{marker} [{}] {label_clean} ({}){par_suffix}",
             cmd.shortcut,
-            cmd.label,
             cmd.operation.as_str()
         )));
     }
@@ -358,9 +450,9 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let help_lines: Vec<Line<'static>> = help_text()
         .lines()
         .map(|line| {
-            Line::from(spaces::theme::format_ui_text(
-                line,
+            Line::from(spaces::theme::ascii_fold_opt(
                 state.capabilities.ascii_only,
+                line,
             ))
         })
         .collect();

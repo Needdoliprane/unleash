@@ -6,7 +6,7 @@
 //! du daemon. Un reçu accepté n'est jamais présenté comme un état atteint ; seul un nouvel état lu
 //! l'établit. Les réponses sont projetées ici, quel que soit l'espace actif.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -14,7 +14,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unleash_domain::{CommandId, MissionId, ProjectId, Revision};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCursor, IpcError, OperationName, ReceiptState,
@@ -23,7 +23,10 @@ use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendUpdate, mission_transition_envelope};
 use crate::sanitize::sanitize_single_line;
-use crate::spaces::theme::{format_ui_text, ovpt_accent_style, ovpt_muted_style, sanitize_lines};
+use crate::spaces::theme::{
+    ascii_fold_opt, ovpt_accent_style, ovpt_muted_style, request_query, sanitize_lines,
+    step_list_navigation,
+};
 use crate::spaces::{Emission, KeyFlow, Transport, emit, fit};
 use crate::state::{ConnectionBanner, TuiState};
 use crate::terminal::TerminalCapabilities;
@@ -637,7 +640,8 @@ fn settle(
 }
 
 /// Projette une réponse du daemon dans l'état de l'Overview, quel que soit l'espace actif.
-pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transport: Transport<'_>) {
+pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, transport: Transport<'_>) {
+    let mut should_refresh_missions = false;
     let message = match update {
         BackendUpdate::QueryAnswered {
             operation,
@@ -655,12 +659,20 @@ pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transpo
         }
         BackendUpdate::Receipt { receipt } => {
             let state_text = receipt_state(receipt.state);
-            settle(
+            let receipt_action = settle(
                 &mut state.spaces.overview,
                 receipt.command_id,
-                CommandOutcome::Receipted(receipt),
-            )
-            .map(|label| format!("{label} · reçu {state_text}"))
+                CommandOutcome::Receipted(receipt.clone()),
+            );
+            if receipt_action.is_some()
+                && matches!(
+                    receipt.state,
+                    ReceiptState::Accepted | ReceiptState::Completed
+                )
+            {
+                should_refresh_missions = true;
+            }
+            receipt_action.map(|label| format!("{label} · reçu {state_text}"))
         }
         BackendUpdate::CommandRefused { command_id, error } => {
             let detail = refusal_text(&error);
@@ -689,6 +701,17 @@ pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transpo
         .map(|label| format!("{label} · issue incertaine : {reason}")),
         _ => None,
     };
+    if should_refresh_missions && matches!(state.connection, ConnectionBanner::Connected { .. }) {
+        let project_id = state.spaces.overview.selected_project;
+        let _ = request_query(transport, OperationName::GetStateSnapshot, None, Map::new());
+        let _ = request_query(
+            transport,
+            OperationName::GetOverview,
+            project_id,
+            Map::new(),
+        );
+        let _ = request_query(transport, OperationName::ListGoals, project_id, Map::new());
+    }
     if let Some(message) = message {
         state.push_notification(&message);
     }
@@ -696,6 +719,29 @@ pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transpo
 
 fn short_id(id: Uuid) -> String {
     id.simple().to_string().chars().take(8).collect()
+}
+
+fn colliding_short_prefixes(ids: impl Iterator<Item = Uuid>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut collisions = BTreeSet::new();
+    for id in ids {
+        let prefix = short_id(id);
+        if !seen.insert(prefix.clone()) {
+            collisions.insert(prefix);
+        }
+    }
+    collisions
+}
+
+fn display_short_id(id: Uuid, collisions: &BTreeSet<String>) -> String {
+    let hex = id.simple().to_string();
+    let prefix: String = hex.chars().take(8).collect();
+    if collisions.contains(&prefix) {
+        let suffix: String = hex.chars().skip(28).take(4).collect();
+        format!("{prefix}..{suffix}")
+    } else {
+        prefix
+    }
 }
 
 fn receipt_state(state: ReceiptState) -> &'static str {
@@ -723,61 +769,106 @@ fn refusal_text(error: &IpcError) -> String {
     )
 }
 
-fn project_row(project: &ProjectEntry) -> String {
+fn project_row(project: &ProjectEntry, id_label: &str) -> String {
     format!(
-        "{} {}  {}  rev {}",
-        short_id(project.project_id.as_uuid()),
+        "{id_label} {}  {}  rev {}",
         project.name,
         project.state,
         project.revision.as_u64()
     )
 }
 
-fn mission_row(mission: &MissionEntry, followed: Option<&FollowedCommand>) -> String {
+fn mission_row(
+    mission: &MissionEntry,
+    id_label: &str,
+    followed: Option<&FollowedCommand>,
+) -> String {
     let pending = followed
         .filter(|followed| followed.mission_id == mission.mission_id)
         .map_or_else(String::new, |followed| {
             format!("  [{}]", followed.request_marker())
         });
     format!(
-        "{} {}  rev {}{pending}",
-        short_id(mission.mission_id.as_uuid()),
+        "{id_label} {}  rev {}{pending}",
         mission.state,
         mission.revision.as_u64()
     )
 }
 
-fn command_line(followed: Option<&FollowedCommand>) -> String {
+fn command_line(followed: Option<&FollowedCommand>, ascii: bool) -> String {
+    let sep = if ascii { "|" } else { "·" };
     let Some(followed) = followed else {
-        return String::from("Commande : aucune demande de cette TUI pour cette mission");
+        return ascii_fold_opt(
+            ascii,
+            "Commande : aucune demande de cette TUI pour cette mission",
+        );
     };
+    let label = ascii_fold_opt(ascii, &followed.outcome.label(followed.action));
     format!(
-        "Commande : {} · {}",
-        followed.action.command_type(),
-        followed.outcome.label(followed.action)
+        "Commande : {} {sep} {label}",
+        followed.action.command_type()
     )
 }
 
 fn read_line(state: &TuiState) -> String {
     let ov = &state.spaces.overview;
-    let base = match &ov.read {
-        OverviewRead::Unread => String::from("[ATTENTE] Overview : aucune lecture du daemon"),
-        OverviewRead::Loaded => format!(
-            "[OK] À jour : {} projets · {} missions · lecture {}",
-            ov.projects.len(),
-            ov.missions.len(),
-            last_read(ov)
-        ),
-        OverviewRead::Failed { detail } => {
-            format!(
-                "[BLOQUE] Lecture en échec : {detail} · affichage : {}",
+    let ascii = state.capabilities.ascii_only;
+    let sep = if ascii { "|" } else { "·" };
+    let base = match &state.connection {
+        ConnectionBanner::Disconnected { reason } => ascii_fold_opt(
+            ascii,
+            &format!(
+                "[PERIME] Hors connexion ({reason}) : {} projets {sep} {} missions {sep} dernière lecture {}",
+                ov.projects.len(),
+                ov.missions.len(),
                 last_read(ov)
-            )
-        }
+            ),
+        ),
+        ConnectionBanner::ResyncRequired { reason } => ascii_fold_opt(
+            ascii,
+            &format!(
+                "[RESYNC] Resynchronisation requise ({reason}) : {} projets {sep} {} missions {sep} dernière lecture {}",
+                ov.projects.len(),
+                ov.missions.len(),
+                last_read(ov)
+            ),
+        ),
+        ConnectionBanner::Connecting if matches!(ov.read, OverviewRead::Loaded) => ascii_fold_opt(
+            ascii,
+            &format!(
+                "[PERIME] Reconnexion en cours : {} projets {sep} {} missions {sep} dernière lecture {}",
+                ov.projects.len(),
+                ov.missions.len(),
+                last_read(ov)
+            ),
+        ),
+        _ => match &ov.read {
+            OverviewRead::Unread => {
+                ascii_fold_opt(ascii, "[ATTENTE] Overview : aucune lecture du daemon")
+            }
+            OverviewRead::Loaded => ascii_fold_opt(
+                ascii,
+                &format!(
+                    "[OK] À jour : {} projets {sep} {} missions {sep} lecture {}",
+                    ov.projects.len(),
+                    ov.missions.len(),
+                    last_read(ov)
+                ),
+            ),
+            OverviewRead::Failed { detail } => format!(
+                "{} : {} {sep} {} : {}",
+                ascii_fold_opt(ascii, "[BLOQUE] Lecture en échec"),
+                ascii_fold_opt(ascii, detail),
+                ascii_fold_opt(ascii, "affichage"),
+                ascii_fold_opt(ascii, &last_read(ov))
+            ),
+        },
     };
     let filter = state.filter_query.trim();
     if filter.is_empty() {
         base
+    } else if ascii {
+        format!("{base} | filtre \"{filter}\"")
     } else {
         format!("{base} · filtre « {filter} »")
     }
@@ -791,15 +882,17 @@ fn last_read(ov: &OverviewState) -> String {
 }
 
 fn read_style(state: &TuiState) -> Style {
-    match state.spaces.overview.read {
-        OverviewRead::Failed { .. } => Style::default().add_modifier(Modifier::REVERSED),
+    match (&state.connection, &state.spaces.overview.read) {
+        (ConnectionBanner::Disconnected { .. } | ConnectionBanner::ResyncRequired { .. }, _)
+        | (_, OverviewRead::Failed { .. }) => Style::default().add_modifier(Modifier::REVERSED),
         _ => Style::default(),
     }
 }
 
-fn hints_line() -> String {
-    String::from(
-        "h/l/Tab: panneau · j/k: choisir · e: réviser · c: créer projet · G: créer goal · p: pause · g: Q-20 · i: détail",
+fn hints_line(ascii: bool) -> String {
+    ascii_fold_opt(
+        ascii,
+        "h/l/Tab: panneau · j/k: choisir · r: rafraîchir · e: réviser · c: créer projet · G: créer goal · p: pause · g: Q-20 · i: détail",
     )
 }
 
@@ -812,6 +905,8 @@ fn detail_lines(state: &TuiState) -> Vec<Line<'static>> {
 
 fn project_detail(state: &TuiState) -> Vec<Line<'static>> {
     let ov = &state.spaces.overview;
+    let ascii = state.capabilities.ascii_only;
+    let sep = if ascii { "|" } else { "·" };
     let Some(project) = selected_project(ov, state.filter_query.as_str()) else {
         return vec![Line::from(String::from("Aucun projet lu"))];
     };
@@ -821,32 +916,79 @@ fn project_detail(state: &TuiState) -> Vec<Line<'static>> {
         .filter(|mission| mission.project_id == project.project_id)
         .count();
     let meta = ov.project_details.get(&project.project_id);
-    let weight = meta.map_or(5, |m| m.weight);
+    let hydrated = meta.is_some_and(|m| m.hydrated_from_get_project);
+    let weight_txt = meta.map_or_else(
+        || ascii_fold_opt(ascii, "non lu (GetProject)"),
+        |m| {
+            if hydrated {
+                m.weight.to_string()
+            } else {
+                format!("{} (snapshot)", m.weight)
+            }
+        },
+    );
     let desc = meta
         .map(|m| m.description.as_str())
         .filter(|d| !d.is_empty())
-        .unwrap_or("non renseignée");
+        .map_or_else(
+            || {
+                ascii_fold_opt(
+                    ascii,
+                    if hydrated {
+                        "non renseignée"
+                    } else {
+                        "non lue (GetProject)"
+                    },
+                )
+            },
+            str::to_owned,
+        );
     let root = meta
         .and_then(|m| m.primary_root_path.as_deref())
-        .unwrap_or("aucune");
+        .map_or_else(
+            || {
+                ascii_fold_opt(
+                    ascii,
+                    if hydrated {
+                        "aucune"
+                    } else {
+                        "non lue (GetProject)"
+                    },
+                )
+            },
+            str::to_owned,
+        );
+    let hydration_info = if hydrated {
+        let m = meta;
+        let srcs = m.map_or(0, |d| d.sources.len());
+        let repos = m.map_or(0, |d| d.repositories.len());
+        ascii_fold_opt(ascii, &format!("sources {srcs} {sep} dépôts {repos}"))
+    } else {
+        ascii_fold_opt(ascii, "sources/dépôts : non lus (GetProject)")
+    };
     vec![
         Line::from(format!("Projet {}", project.project_id.as_uuid())),
         Line::from(format!(
-            "Nom : {} · état lu : {} · poids {} · révision {}",
+            "Nom : {} {sep} {} : {} {sep} poids {} {sep} {} {}",
             project.name,
+            ascii_fold_opt(ascii, "état lu"),
             project.state,
-            weight,
+            weight_txt,
+            ascii_fold_opt(ascii, "révision"),
             project.revision.as_u64()
         )),
-        Line::from(format!("Description : {desc} · Racine : {root}")),
+        Line::from(format!("Description : {desc} {sep} Racine : {root}")),
         Line::from(format!(
-            "Missions de ce projet : {count} · [e] Réviser nom/mandat/poids"
+            "Missions de ce projet : {count} {sep} {hydration_info} {sep} {}",
+            ascii_fold_opt(ascii, "[e] Réviser nom/mandat/poids")
         )),
     ]
 }
 
 fn mission_detail(state: &TuiState) -> Vec<Line<'static>> {
     let ov = &state.spaces.overview;
+    let ascii = state.capabilities.ascii_only;
+    let sep = if ascii { "|" } else { "·" };
     let Some(mission) = selected_mission(ov, state.filter_query.as_str()) else {
         return vec![Line::from(String::from("Aucune mission lue"))];
     };
@@ -870,17 +1012,20 @@ fn mission_detail(state: &TuiState) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(format!("Mission {}", mission.mission_id.as_uuid())),
         Line::from(format!(
-            "État lu : {} · révision {} · projet {} · goal : {} · [e] Réviser goal",
+            "{} : {} {sep} {} {} {sep} projet {} {sep} goal : {} {sep} {}",
+            ascii_fold_opt(ascii, "État lu"),
             mission.state,
+            ascii_fold_opt(ascii, "révision"),
             mission.revision.as_u64(),
             short_id(mission.project_id.as_uuid()),
-            goal_hint
+            goal_hint,
+            ascii_fold_opt(ascii, "[e] Réviser goal")
         )),
-        Line::from(command_line(followed)),
+        Line::from(command_line(followed, ascii)),
     ];
     if let Some(followed) = followed {
         lines.push(Line::from(format!(
-            "command_id {} · expected_revision {}",
+            "command_id {} {sep} expected_revision {}",
             followed.envelope.command_id,
             followed.envelope.expected_revision.as_u64()
         )));
@@ -1030,11 +1175,35 @@ pub(super) fn handle_navigation_key(
             KeyFlow::Handled
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            step_overview_selection(state, true, transport);
+            step_overview_selection(state, KeyCode::Down, transport);
             KeyFlow::Handled
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            step_overview_selection(state, false, transport);
+            step_overview_selection(state, KeyCode::Up, transport);
+            KeyFlow::Handled
+        }
+        KeyCode::Home | KeyCode::End | KeyCode::PageDown | KeyCode::PageUp => {
+            step_overview_selection(state, key.code, transport);
+            KeyFlow::Handled
+        }
+        KeyCode::Char('r') => {
+            let project_id = state.spaces.overview.selected_project;
+            let sent = request_query(transport, OperationName::GetStateSnapshot, None, Map::new());
+            let _ = request_query(
+                transport,
+                OperationName::GetOverview,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(transport, OperationName::ListGoals, project_id, Map::new());
+            state.status_line = ascii_fold_opt(
+                state.capabilities.ascii_only,
+                if sent {
+                    "Overview : rafraîchissement complet demandé au daemon..."
+                } else {
+                    "Transport indisponible : rafraîchissement Overview non émis"
+                },
+            );
             KeyFlow::Handled
         }
         KeyCode::Char('p') => request(state, MissionAction::Pause, transport),
@@ -1045,7 +1214,7 @@ pub(super) fn handle_navigation_key(
     }
 }
 
-fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transport<'_>) {
+fn step_overview_selection(state: &mut TuiState, code: KeyCode, transport: Transport<'_>) {
     let filter = state.filter_query.as_str();
     let ov = &mut state.spaces.overview;
     match ov.pane {
@@ -1058,14 +1227,10 @@ fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transpor
                 return;
             }
             let prev = ov.selected_project;
-            let cur = prev
+            let mut next = prev
                 .and_then(|id| ids.iter().position(|x| *x == id))
                 .unwrap_or(0);
-            let next = if down {
-                (cur + 1).min(ids.len().saturating_sub(1))
-            } else {
-                cur.saturating_sub(1)
-            };
+            let _ = step_list_navigation(&mut next, ids.len(), code);
             ov.selected_project = ids.get(next).copied();
             reconcile_selections(ov);
             if let Some(pid) = ov.selected_project
@@ -1076,12 +1241,7 @@ fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transpor
                         .get(&pid)
                         .is_some_and(|m| m.hydrated_from_get_project))
             {
-                let _ = crate::spaces::theme::request_query(
-                    transport,
-                    OperationName::GetProject,
-                    Some(pid),
-                    serde_json::Map::new(),
-                );
+                let _ = request_query(transport, OperationName::GetProject, Some(pid), Map::new());
             }
         }
         OverviewPane::Missions => {
@@ -1092,15 +1252,11 @@ fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transpor
             if ids.is_empty() {
                 return;
             }
-            let cur = ov
+            let mut next = ov
                 .selected_mission
                 .and_then(|id| ids.iter().position(|x| *x == id))
                 .unwrap_or(0);
-            let next = if down {
-                (cur + 1).min(ids.len().saturating_sub(1))
-            } else {
-                cur.saturating_sub(1)
-            };
+            let _ = step_list_navigation(&mut next, ids.len(), code);
             ov.selected_mission = ids.get(next).copied();
         }
     }
@@ -1194,7 +1350,7 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
                     Style::default()
                 };
                 ListItem::new(fit(
-                    &format_ui_text(&format!("{prefix}{row}"), caps.ascii_only),
+                    &sanitize_single_line(&format!("{prefix}{row}")),
                     inner.width,
                     caps,
                 ))
@@ -1207,14 +1363,27 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
 
 fn draw_projects(frame: &mut Frame<'_>, area: Rect, state: &TuiState, projects: &[&ProjectEntry]) {
     let ov = &state.spaces.overview;
+    let collisions = colliding_short_prefixes(projects.iter().map(|p| p.project_id.as_uuid()));
     let selected = projects
         .iter()
         .position(|project| Some(project.project_id) == ov.selected_project);
     let rows: Vec<String> = projects
         .iter()
-        .map(|project| project_row(project))
+        .map(|project| {
+            let id_lbl = display_short_id(project.project_id.as_uuid(), &collisions);
+            project_row(project, &id_lbl)
+        })
         .collect();
-    let title = format!(" Projets ({}/{}) ", projects.len(), ov.projects.len());
+    let title = if projects.is_empty() {
+        format!(" Projets (0/{}) ", ov.projects.len())
+    } else {
+        let rank = selected.map_or(0, |i| i + 1);
+        format!(
+            " Projets ({rank}/{}/{}) ",
+            projects.len(),
+            ov.projects.len()
+        )
+    };
     draw_rows(
         frame,
         area,
@@ -1231,12 +1400,17 @@ fn draw_projects(frame: &mut Frame<'_>, area: Rect, state: &TuiState, projects: 
 fn draw_missions(frame: &mut Frame<'_>, area: Rect, state: &TuiState, missions: &[&MissionEntry]) {
     let ov = &state.spaces.overview;
     let caps = &state.capabilities;
+    let sep = if caps.ascii_only { "|" } else { "·" };
+    let collisions = colliding_short_prefixes(missions.iter().map(|m| m.mission_id.as_uuid()));
     let selected = missions
         .iter()
         .position(|mission| Some(mission.mission_id) == ov.selected_mission);
     let rows: Vec<String> = missions
         .iter()
-        .map(|mission| mission_row(mission, ov.followed.as_ref()))
+        .map(|mission| {
+            let id_lbl = display_short_id(mission.mission_id.as_uuid(), &collisions);
+            mission_row(mission, &id_lbl, ov.followed.as_ref())
+        })
         .collect();
     let total = ov
         .missions
@@ -1247,7 +1421,15 @@ fn draw_missions(frame: &mut Frame<'_>, area: Rect, state: &TuiState, missions: 
         || String::from("tous projets"),
         |project| fit(&project.name, 28, caps),
     );
-    let title = format!(" Missions · {scope} ({}/{total}) ", missions.len());
+    let title = if missions.is_empty() {
+        format!(" Missions {sep} {scope} (0/{total}) ")
+    } else {
+        let rank = selected.map_or(0, |i| i + 1);
+        format!(
+            " Missions {sep} {scope} ({rank}/{}/{total}) ",
+            missions.len()
+        )
+    };
     draw_rows(
         frame,
         area,
@@ -1338,12 +1520,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let caps = &state.capabilities;
     frame.render_widget(
-        Paragraph::new(fit(
-            &format_ui_text(&read_line(state), caps.ascii_only),
-            read_area.width,
-            caps,
-        ))
-        .style(read_style(state)),
+        Paragraph::new(fit(&read_line(state), read_area.width, caps)).style(read_style(state)),
         read_area,
     );
     draw_lists(frame, lists_area, state, compact);
@@ -1352,11 +1529,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     }
     frame.render_widget(
         Paragraph::new(ratatui::text::Span::styled(
-            fit(
-                &format_ui_text(&hints_line(), caps.ascii_only),
-                hints_area.width,
-                caps,
-            ),
+            fit(&hints_line(caps.ascii_only), hints_area.width, caps),
             ovpt_muted_style(caps.no_color),
         )),
         hints_area,
@@ -1366,32 +1539,40 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 /// Même contenu que les panneaux, en lecture linéaire.
 pub(super) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let ov = &state.spaces.overview;
+    let ascii = state.capabilities.ascii_only;
     let filter = state.filter_query.as_str();
     let marker = |selected: bool| if selected { "> " } else { "  " };
     let mut lines = vec![Line::from(read_line(state))];
     let projects = visible_projects(ov, filter);
-    lines.push(Line::from(format!(
-        "Projets lus : {} ({} affichés)",
-        ov.projects.len(),
-        projects.len()
+    let proj_collisions = colliding_short_prefixes(projects.iter().map(|p| p.project_id.as_uuid()));
+    lines.push(Line::from(ascii_fold_opt(
+        ascii,
+        &format!(
+            "Projets lus : {} ({} affichés)",
+            ov.projects.len(),
+            projects.len()
+        ),
     )));
     for project in &projects {
+        let id_lbl = display_short_id(project.project_id.as_uuid(), &proj_collisions);
         lines.push(Line::from(format!(
             "{}{}",
             marker(Some(project.project_id) == ov.selected_project),
-            project_row(project)
+            project_row(project, &id_lbl)
         )));
     }
     let missions = visible_missions(ov, filter);
-    lines.push(Line::from(format!(
-        "Missions affichées : {}",
-        missions.len()
+    let mis_collisions = colliding_short_prefixes(missions.iter().map(|m| m.mission_id.as_uuid()));
+    lines.push(Line::from(ascii_fold_opt(
+        ascii,
+        &format!("Missions affichées : {}", missions.len()),
     )));
     for mission in &missions {
+        let id_lbl = display_short_id(mission.mission_id.as_uuid(), &mis_collisions);
         lines.push(Line::from(format!(
             "{}{}",
             marker(Some(mission.mission_id) == ov.selected_mission),
-            mission_row(mission, ov.followed.as_ref())
+            mission_row(mission, &id_lbl, ov.followed.as_ref())
         )));
     }
     lines.extend(detail_lines(state));

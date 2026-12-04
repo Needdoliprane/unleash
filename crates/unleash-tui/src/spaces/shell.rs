@@ -162,6 +162,8 @@ fn draw_agent_tree(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
                 } else {
                     "[-]"
                 }
+            } else if state.capabilities.ascii_only {
+                " - "
             } else {
                 " · "
             };
@@ -245,15 +247,20 @@ fn draw_timeline(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn draw_diff_viewer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let focused = state.focus == FocusPane::DiffViewer;
+    let sep = if state.capabilities.ascii_only {
+        "|"
+    } else {
+        "·"
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
         .border_style(focus_style(focused, state.capabilities.no_color))
         .title(if state.diff_window_cache.is_empty() {
-            String::from(" Diff · aucun fichier chargé ")
+            format!(" Diff {sep} aucun fichier chargé ")
         } else {
             format!(
-                " Diff ({} lignes · ligne {}) ",
+                " Diff ({} lignes {sep} ligne {}) ",
                 state.total_diff_lines,
                 state.diff_scroll_line + 1
             )
