@@ -253,10 +253,11 @@ describe("ChatSpace", () => {
     });
   });
 
-  it("affiche un fil de mission dans l’historique sans ouvrir son canal d’envoi", async () => {
+  it("garde un fil de mission en lecture seule et focalise un nouveau brouillon sur demande", async () => {
     const { transport } = chatFixture("c50acd00-0000-4000-8000-000000000007");
     const user = userEvent.setup();
-    render(<ChatSpace transport={transport} projectId={beta} onConfigureModel={vi.fn()} />);
+    const props = { transport, projectId: beta, onConfigureModel: vi.fn() };
+    const { rerender } = render(<ChatSpace {...props} />);
     await user.click(screen.getByRole("button", { name: "Historique" }));
     await user.type(
       screen.getByRole("searchbox", { name: "Rechercher une conversation" }),
@@ -267,6 +268,18 @@ describe("ChatSpace", () => {
     expect(screen.getByText("Poursuivez ce fil depuis Missions.")).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Votre question" })).toBeNull();
     expect(transport.commands("SendHumanMessage")).toHaveLength(0);
+
+    rerender(<ChatSpace {...props} active={false} />);
+    rerender(<ChatSpace {...props} composeRequest={1} />);
+    expect(await screen.findByRole("heading", { name: "Poser une question" })).toBeVisible();
+    const textbox = screen.getByRole("textbox", { name: "Votre question" });
+    expect(textbox).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Historique" }));
+    rerender(<ChatSpace {...props} composeRequest={1} active={false} />);
+    rerender(<ChatSpace {...props} composeRequest={1} />);
+    expect(textbox).not.toHaveFocus();
+    rerender(<ChatSpace {...props} projectId={alpha} composeRequest={1} />);
+    expect(screen.getByRole("textbox", { name: "Votre question" })).not.toHaveFocus();
   });
 
   it("ouvre les suggestions @ au clavier et transmet la référence typée choisie", async () => {
@@ -357,7 +370,14 @@ describe("ChatSpace", () => {
     expect(transport.calls).toHaveLength(callsBeforeHiding);
     rerender(<ChatSpace transport={transport} projectId={beta} onConfigureModel={configure} />);
     expect(screen.getByRole("textbox", { name: "Votre question" })).toHaveValue("");
-    rerender(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />);
+    rerender(
+      <ChatSpace
+        transport={transport}
+        projectId={alpha}
+        composeRequest={1}
+        onConfigureModel={configure}
+      />,
+    );
     expect(screen.getByRole("textbox", { name: "Votre question" })).toHaveValue(
       "Un message à relire",
     );
@@ -396,5 +416,25 @@ describe("ChatSpace", () => {
     expect(screen.getByRole("textbox", { name: "Votre question" })).not.toHaveValue("");
     expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
     expect(transport.calls).toHaveLength(0);
+  });
+
+  it("ouvre les vrais parcours de workflow et de mission et conserve la question", async () => {
+    const { transport } = chatFixture();
+    const user = userEvent.setup();
+    const onOpenJourney = vi.fn();
+    const props = { transport, projectId: alpha, onConfigureModel: vi.fn(), onOpenJourney };
+    const { rerender } = render(<ChatSpace {...props} />);
+    const textbox = screen.getByRole("textbox", { name: "Votre question" });
+    await user.click(screen.getByRole("button", { name: /Faire le point/ }));
+    expect(textbox).toHaveValue("Résume l’état de mon projet et les prochaines étapes.");
+    await user.click(screen.getByRole("button", { name: "Créer un workflow" }));
+    expect(onOpenJourney).toHaveBeenLastCalledWith("workflows");
+    rerender(<ChatSpace {...props} active={false} />);
+    rerender(<ChatSpace {...props} />);
+    expect(textbox).toHaveValue("Résume l’état de mon projet et les prochaines étapes.");
+    await user.click(screen.getByRole("button", { name: "Organiser une mission" }));
+    expect(onOpenJourney).toHaveBeenLastCalledWith("conversations");
+    expect(transport.commands("SendHumanMessage")).toHaveLength(0);
+    expect(transport.commands("CreateWorkflowDraft")).toHaveLength(0);
   });
 });

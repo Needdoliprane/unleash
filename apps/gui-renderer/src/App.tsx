@@ -161,6 +161,7 @@ export function App({
   const [shortcutMode, setShortcutMode] = useState<SpaceShortcutMode>(() =>
     readShortcutModePreference(),
   );
+  const [composeRequest, setComposeRequest] = useState(0);
   const [activeSpace, setActiveSpace] = useState<Destination>("overview");
   const [connectedAttempt, setConnectedAttempt] = useState(0);
   const [healthProbeAttempt, setHealthProbeAttempt] = useState(0);
@@ -373,14 +374,15 @@ export function App({
 
   // Projections réelles du daemon en mode connecté (désactivées si demoMode=true ou avant mode ready)
   const shouldFetchConnectedHome = !effectiveDemoMode && daemonReady;
+  const contextCatalogueEnabled = effectiveDemoMode || daemonReady;
   const connectedProjectsDir = useProjectDirectory(
     transport,
     null,
     connectedAttempt,
-    shouldFetchConnectedHome,
+    contextCatalogueEnabled,
   );
   const selectedProjectId = connectedProjectsDir.selectedProjectId;
-  const catalog = useWorkspaceCatalog(transport, shouldFetchConnectedHome, connectedAttempt);
+  const catalog = useWorkspaceCatalog(transport, contextCatalogueEnabled, connectedAttempt);
   const [workspaceSelection, setWorkspaceSelection] = useState<{
     choice: WorkspaceChoice;
     source: TransportAdapter;
@@ -710,7 +712,7 @@ export function App({
               return (
                 <div
                   key={
-                    id === "overview" || id === "chat" || id === "workflows"
+                    id === "overview" || id === "chat" || id === "workflows" || id === "settings"
                       ? id
                       : id + "/" + (selectedProjectId ?? "") + "/" + (choice?.id ?? "")
                   }
@@ -724,6 +726,8 @@ export function App({
                   {id === "chat" ? (
                     <ChatSpace
                       active={isActive}
+                      {...(composeRequest > 0 ? { composeRequest } : {})}
+                      onOpenJourney={selectSpace}
                       transport={transport}
                       projectId={selectedProjectId}
                       daemonReady={daemonReady}
@@ -740,7 +744,10 @@ export function App({
                       <OverviewSpace
                         transport={transport}
                         daemonStatus={daemonStatus}
-                        onNavigateSpace={selectSpace}
+                        onNavigateSpace={(id) => {
+                          if (id === "chat") setComposeRequest((n) => n + 1);
+                          selectSpace(id);
+                        }}
                         onOpenApprovals={() => {
                           setSettingsSubView("guard_isolation");
                           selectSpace("settings");

@@ -26,29 +26,42 @@ type ChatSpaceProps = {
   transport: TransportAdapter;
   projectId: string | null;
   onConfigureModel: () => void;
+  onOpenJourney?: (id: "workflows" | "conversations") => void;
+  composeRequest?: number;
   active?: boolean;
   daemonReady?: boolean;
   demoMode?: boolean;
 };
 
 const INTENTIONS = [
-  ["Faire le point", "Résume l’état de mon projet et les prochaines étapes."],
-  ["Créer un workflow", "Aide-moi à préparer un workflow étape par étape."],
-  [
-    "Organiser une mission",
-    "Aide-moi à définir le résultat attendu et les rôles pour une mission.",
-  ],
+  { label: "Faire le point", body: "Résume l’état de mon projet et les prochaines étapes." },
+  {
+    label: "Créer un workflow",
+    body: "Aide-moi à préparer un workflow étape par étape.",
+    journey: "workflows",
+  },
+  {
+    label: "Organiser une mission",
+    body: "Aide-moi à définir le résultat attendu et les rôles pour une mission.",
+    journey: "conversations",
+  },
 ] as const;
 
 type Draft = { body: string; references: ChatReference[] };
 const EMPTY_DRAFT: Draft = { body: "", references: [] };
 
-export function ChatSpace({ active = true, ...props }: ChatSpaceProps) {
+export function ChatSpace({ active = true, composeRequest, ...props }: ChatSpaceProps) {
   const [openedProjects, setOpenedProjects] = useState<(string | null)[]>(() =>
     active ? [props.projectId] : [],
   );
+  const [requestScope, setRequestScope] = useState<{ id: number; projectId: string | null } | null>(
+    null,
+  );
   if (active && !openedProjects.includes(props.projectId)) {
     setOpenedProjects([...openedProjects, props.projectId]);
+  }
+  if (active && composeRequest !== undefined && requestScope?.id !== composeRequest) {
+    setRequestScope({ id: composeRequest, projectId: props.projectId });
   }
   return openedProjects.map((projectId) => (
     <ScopedChat
@@ -56,6 +69,7 @@ export function ChatSpace({ active = true, ...props }: ChatSpaceProps) {
       key={projectId ?? "personal"}
       projectId={projectId}
       active={active && projectId === props.projectId}
+      {...(requestScope?.projectId === projectId ? { composeRequest: requestScope.id } : {})}
     />
   ));
 }
@@ -64,6 +78,8 @@ function ScopedChat({
   transport,
   projectId,
   onConfigureModel,
+  onOpenJourney,
+  composeRequest,
   active = true,
   daemonReady = true,
   demoMode = false,
@@ -76,10 +92,12 @@ function ScopedChat({
   const [attempt, setAttempt] = useState(0);
   const [lastCommit, setLastCommit] = useState<MessageCommit | null>(null);
   const [sentReceipts, setSentReceipts] = useState<Set<string>>(() => new Set());
+  const [appliedComposeRequest, setAppliedComposeRequest] = useState<number>();
   const titleId = useId();
   const historyId = useId();
   const noticeId = useId();
   const textbox = useRef<HTMLTextAreaElement>(null);
+  const focusedComposeRequest = useRef<number | undefined>(undefined);
   const modelControls = useRef<HTMLDivElement>(null);
   const recentMessage = useRef<HTMLElement>(null);
 
@@ -176,11 +194,31 @@ function ScopedChat({
 
   function selectThread(next: string | null) {
     if (sender.locked) return;
+    changeThread(next);
+    if (next === null) textbox.current?.focus();
+  }
+
+  function changeThread(next: string | null) {
     setThreadId(next);
     setCursor(null);
     sender.reset();
-    if (next === null) textbox.current?.focus();
   }
+
+  if (
+    active &&
+    composeRequest !== undefined &&
+    composeRequest !== appliedComposeRequest &&
+    (threadId === null || !enabled || reading.state !== "loading" || sender.locked)
+  ) {
+    if (readOnlyThread && !sender.locked) changeThread(null);
+    setAppliedComposeRequest(composeRequest);
+  }
+
+  useEffect(() => {
+    if (!active || appliedComposeRequest === focusedComposeRequest.current) return;
+    focusedComposeRequest.current = appliedComposeRequest;
+    textbox.current?.focus();
+  }, [active, appliedComposeRequest]);
 
   function startWith(body: string) {
     setDraft((previous) => ({ ...previous, body }));
@@ -274,16 +312,17 @@ function ScopedChat({
           <div className="chat-welcome">
             <h1 id={titleId}>Poser une question</h1>
             <div className="chat-intentions" role="group" aria-label="Suggestions de questions">
-              {INTENTIONS.map(([label, question]) => (
+              {INTENTIONS.map((intention) => (
                 <Button
-                  key={label}
+                  key={intention.label}
                   className="chat-intention"
                   isDisabled={sender.locked}
                   onPress={() => {
-                    startWith(question);
+                    if ("journey" in intention && onOpenJourney) onOpenJourney(intention.journey);
+                    else startWith(intention.body);
                   }}
                 >
-                  <span>{label}</span>
+                  <span>{intention.label}</span>
                   <span aria-hidden="true">↗</span>
                 </Button>
               ))}

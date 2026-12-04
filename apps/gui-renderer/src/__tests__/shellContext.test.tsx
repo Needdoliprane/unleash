@@ -51,4 +51,57 @@ describe("REQ-UI-001 — contexte partagé entre destinations", () => {
     });
     expect(transport.calls.filter((call) => call.method === "submitCommand")).toHaveLength(0);
   });
+
+  it("conserve la portée des modèles quand Paramètres sélectionne un autre projet dans le bandeau", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: ok({ mode: "ready" }),
+        ListProjects: ok([
+          { project_id: alpha, name: "Alpha" },
+          { project_id: beta, name: "Bêta" },
+        ]),
+        ListProviderProfiles: ok({ profiles: [], next_after_profile_id: null }),
+      },
+    });
+    const user = userEvent.setup();
+    render(<App transport={transport} />);
+    await user.click(screen.getByRole("tab", { name: "Paramètres" }));
+    const scope = screen.getByRole("combobox", { name: "Portée" });
+    await user.click(scope);
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "Bêta" }));
+    await waitFor(() => {
+      expect(screen.getByRole("combobox", { name: "Projet ou espace de travail" })).toHaveValue(
+        "Bêta",
+      );
+      expect(screen.getByRole("combobox", { name: "Portée" })).toHaveValue("Bêta");
+      expect(transport.queries("ListProviderProfiles").at(-1)?.request.project_id).toBe(beta);
+    });
+  });
+
+  it("place la saisie dans la question dès le clic depuis l’accueil", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: ok({ mode: "ready" }),
+        ListProjects: ok([{ project_id: alpha, name: "Alpha" }]),
+      },
+    });
+    const user = userEvent.setup();
+    render(<App transport={transport} />);
+    await user.click(await screen.findByRole("button", { name: "Poser une question" }));
+    const question = await screen.findByRole("textbox", { name: "Votre question" });
+    await waitFor(() => {
+      expect(question).toHaveFocus();
+    });
+    await user.keyboard("Comment va mon projet ?");
+    expect(question).toHaveValue("Comment va mon projet ?");
+  });
+
+  it("affiche le projet de la démonstration autonome dans le sélecteur commun", async () => {
+    render(<App demoMode agentCount={3} eventTotalCount={10} />);
+    const context = screen.getByRole("combobox", { name: "Projet ou espace de travail" });
+    await waitFor(() => {
+      expect(context).toHaveValue("Qualification M0");
+    });
+  });
 });
