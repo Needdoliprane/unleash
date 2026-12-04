@@ -1306,6 +1306,46 @@ fn precheck_broker_request(
             });
         }
     }
+    if let Some(prev_eval) = &request.previous_evaluation_id {
+        check_no_sensitive_text("previous_evaluation_id", prev_eval)?;
+        if config.contains_secret_material(prev_eval) {
+            return Err(GuardAdapterError::SensitiveAttributeRejected {
+                field: String::from("previous_evaluation_id"),
+                reason: String::from(
+                    "secret d'authentification détecté dans previous_evaluation_id",
+                ),
+            });
+        }
+    }
+    if let Some(approval) = &request.approval_resolution {
+        for (field, raw) in [
+            (
+                "previous_evaluation_id",
+                approval.previous_evaluation_id.as_str(),
+            ),
+            ("approval_id", approval.approval_id.as_str()),
+            ("approval_actor_id", approval.actor_id.as_str()),
+        ] {
+            check_no_sensitive_text(field, raw)?;
+            if config.contains_secret_material(raw) {
+                return Err(GuardAdapterError::SensitiveAttributeRejected {
+                    field: String::from(field),
+                    reason: String::from(
+                        "secret d'authentification détecté dans approval_resolution",
+                    ),
+                });
+            }
+        }
+        if let Some(note) = &approval.note {
+            check_no_sensitive_text("approval_note", note)?;
+            if config.contains_secret_material(note) {
+                return Err(GuardAdapterError::SensitiveAttributeRejected {
+                    field: String::from("approval_note"),
+                    reason: String::from("secret d'authentification détecté dans approval_note"),
+                });
+            }
+        }
+    }
     Ok(())
 }
 

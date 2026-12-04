@@ -455,12 +455,57 @@ pub struct GuardSubjectSnapshot {
     pub mission_id: Option<MissionId>,
 }
 
+/// Décision humaine d'approbation (`ResolveActionApproval`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Autorise l'exécution de l'action sur le digest et le périmètre exacts.
+    Approve,
+    /// Refuse définitivement l'action.
+    Deny,
+}
+
+impl ApprovalDecision {
+    /// Chaîne wire exacte attendue par AI-Guard pour l'attribut `approval_decision`.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approved",
+            Self::Deny => "denied",
+        }
+    }
+}
+
+/// Résolution humaine d'approbation transmise à AI-Guard lors de la Phase 2 (`F017`, `ai-guard.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardApprovalResolution {
+    /// Identifiant d'évaluation renvoyé par AI-Guard lors de la Phase 1 (`RequireApproval`).
+    pub previous_evaluation_id: String,
+    /// Identifiant unique de la résolution humaine (`decision_receipt_id`).
+    pub approval_id: String,
+    /// Décision humaine fermée (`Approve` ou `Deny`).
+    pub decision: ApprovalDecision,
+    /// Acteur humain ayant décidé.
+    pub actor_id: ActorId,
+    /// Horodatage UTC (> 0) de la décision en millisecondes.
+    pub decided_at_ms: TimestampMs,
+    /// Motif optionnel non sensible (omise sur le fil si absente ou blanche).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Empreinte canonique RFC 8785 (`sha256:...`) de la décision d'approbation.
+    pub approval_digest: Sha256Digest,
+}
+
 /// Requête complète d'évaluation d'une action transmise à [`GuardPort::evaluate_action`] (`ai-guard.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardEvaluateRequest {
     /// Internal durable evaluation identity; no external idempotency contract is implied.
     pub evaluation_id: unleash_domain::AuthorizationEvaluationId,
+    /// Identifiant d'évaluation AI-Guard prédécesseur (Phase 2 ou retry qualifié).
+    #[serde(default)]
+    pub previous_evaluation_id: Option<String>,
     /// Identifiant unique de l'action.
     pub action_id: ActionId,
     /// Sujet typé et authentifié.
@@ -483,6 +528,9 @@ pub struct GuardEvaluateRequest {
     pub action_deadline: TimestampMs,
     /// Exigences d'isolation dérivées de l'autorité effective.
     pub isolation_requirements: IsolationRequirements,
+    /// Résolution humaine d'approbation soumise en Phase 2 (`Option::None` en Phase 1).
+    #[serde(default)]
+    pub approval_resolution: Option<GuardApprovalResolution>,
 }
 
 impl GuardEvaluateRequest {
@@ -496,6 +544,7 @@ impl GuardEvaluateRequest {
         let is_replay = intent.subject.kind() == SubjectKind::Replay;
         Self {
             evaluation_id,
+            previous_evaluation_id: None,
             action_id: intent.action_id,
             subject: GuardSubjectSnapshot {
                 kind: intent.subject.kind(),
@@ -526,6 +575,7 @@ impl GuardEvaluateRequest {
             policy_revision: intent.policy_revision,
             action_deadline: intent.action_deadline,
             isolation_requirements: intent.isolation_requirements.clone(),
+            approval_resolution: None,
         }
     }
 }

@@ -912,7 +912,7 @@ async fn t_f017_008_human_resolution_is_distinct_and_its_uncertain_commit_replay
         .resolve_action_approval(&caller, command)
         .await
         .unwrap();
-    assert_eq!(decision.evaluation_id, evaluation_id);
+    assert_ne!(decision.evaluation_id, evaluation_id);
     let attempts = journal.attempts.lock().unwrap();
     let approvals: Vec<_> = attempts
         .iter()
@@ -928,7 +928,13 @@ async fn t_f017_008_human_resolution_is_distinct_and_its_uncertain_commit_replay
         .collect();
     assert_eq!(approvals.len(), 2);
     assert_eq!(approvals.first().unwrap(), approvals.get(1).unwrap());
-    assert_eq!(guard.evaluate_call_count(), 1);
+    assert!(matches!(
+        approvals.first().unwrap(),
+        BrokerJournalEntry::Authorization { evaluation, .. }
+            if evaluation.evaluation_id == decision.evaluation_id
+                && evaluation.previous_evaluation_id == Some(evaluation_id)
+    ));
+    assert_eq!(guard.evaluate_call_count(), 2);
 }
 
 #[tokio::test]

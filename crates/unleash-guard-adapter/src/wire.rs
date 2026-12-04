@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use unleash_action_broker::{
-    GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardSubjectActionRequest,
+    GuardApprovalResolution, GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
+    GuardSubjectActionRequest,
 };
 use unleash_domain::ActionId;
 use unleash_protocol::{canonical_sha256, from_json_str_strict};
@@ -186,6 +187,11 @@ impl GuardEvaluateRequest {
             req.resource_refs.len().to_string(),
         );
         project_subject_attributes(&req.subject, &mut attributes)?;
+        project_approval_resolution_attributes(
+            req.previous_evaluation_id.as_deref(),
+            req.approval_resolution.as_ref(),
+            &mut attributes,
+        )?;
 
         // Vérifier toutes les références de ressource contre les marqueurs sensibles avant sérialisation.
         for (idx, resource) in req.resource_refs.iter().enumerate() {
@@ -1210,6 +1216,70 @@ fn project_subject_attributes(
         }
         attributes.insert(String::from("skill_id"), skill.skill_id.clone());
         attributes.insert(String::from("skill_version"), skill.version.to_string());
+    }
+    Ok(())
+}
+
+fn project_approval_resolution_attributes(
+    request_previous_eval_id: Option<&str>,
+    approval_opt: Option<&GuardApprovalResolution>,
+    attributes: &mut BTreeMap<String, String>,
+) -> Result<(), GuardAdapterError> {
+    let Some(approval) = approval_opt else {
+        return Ok(());
+    };
+    if let Some(req_prev) = request_previous_eval_id
+        && req_prev != approval.previous_evaluation_id
+    {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: String::from(
+                "previous_evaluation_id discordant entre GuardEvaluateRequest et approval_resolution",
+            ),
+        });
+    }
+    validate_non_empty_wire_field(
+        "previous_evaluation_id",
+        &approval.previous_evaluation_id,
+        MAX_WIRE_STR_LEN,
+    )?;
+    validate_non_empty_wire_field("approval_id", &approval.approval_id, MAX_WIRE_STR_LEN)?;
+    validate_non_empty_wire_field(
+        "approval_actor_id",
+        approval.actor_id.as_str(),
+        MAX_WIRE_STR_LEN,
+    )?;
+    if approval.decided_at_ms.as_i64() <= 0 {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: String::from("approval_decided_at_ms doit être > 0"),
+        });
+    }
+    let approval_digest = approval.approval_digest.as_prefixed_str();
+    validate_non_empty_wire_field("approval_digest", &approval_digest, MAX_WIRE_STR_LEN)?;
+
+    attributes.insert(
+        String::from("previous_evaluation_id"),
+        approval.previous_evaluation_id.clone(),
+    );
+    attributes.insert(String::from("approval_id"), approval.approval_id.clone());
+    attributes.insert(
+        String::from("approval_decision"),
+        approval.decision.as_wire_str().to_owned(),
+    );
+    attributes.insert(
+        String::from("approval_actor_id"),
+        approval.actor_id.as_str().to_owned(),
+    );
+    attributes.insert(String::from("approval_digest"), approval_digest);
+    attributes.insert(
+        String::from("approval_decided_at_ms"),
+        approval.decided_at_ms.as_i64().to_string(),
+    );
+    if let Some(note) = &approval.note {
+        check_no_sensitive_text("approval_note", note)?;
+        if !note.trim().is_empty() {
+            validate_non_empty_wire_field("approval_note", note, MAX_ATTRIBUTE_VALUE_LEN)?;
+            attributes.insert(String::from("approval_note"), note.clone());
+        }
     }
     Ok(())
 }

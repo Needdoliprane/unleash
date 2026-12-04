@@ -25,9 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationOutcome, BrokerConfig, CallerIdentity, ConfigureGuardCommand, EffectsClass,
-    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardConstraint, GuardDecisionRef,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionSubject,
+    ApprovalDecision, AuthorityLayer, AuthorizationOutcome, BrokerConfig, CallerIdentity,
+    ConfigureGuardCommand, EffectsClass, ExecutorKind, GUARD_PORT_PROTOCOL_VERSION,
+    GuardApprovalResolution, GuardConstraint, GuardDecisionRef,
     GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse, GuardHealthStatus,
     GuardMappingProfile, GuardMode, GuardPort, GuardPortError, GuardSubjectActionRequest,
     GuardSubjectSnapshot, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
@@ -415,6 +416,7 @@ fn sign_raw_health_payload(
 fn sample_broker_eval_request(seed: u128) -> BrokerGuardEvaluateRequest {
     BrokerGuardEvaluateRequest {
         evaluation_id: AuthorizationEvaluationId::from_u128(seed + 1),
+        previous_evaluation_id: None,
         action_id: ActionId::from_u128(seed + 2),
         subject: GuardSubjectSnapshot {
             kind: SubjectKind::ControlPlane,
@@ -437,6 +439,7 @@ fn sample_broker_eval_request(seed: u128) -> BrokerGuardEvaluateRequest {
         policy_revision: Revision::new(7),
         action_deadline: TimestampMs::new(1_767_225_900_000),
         isolation_requirements: IsolationRequirements::standard_unconfined(),
+        approval_resolution: None,
     }
 }
 
@@ -2311,6 +2314,143 @@ async fn t_lot2_read_audit_reference_prefixes_percent_encoding_and_hmac() -> Tes
         Err(GuardPortError::Unavailable { .. })
     ));
     assert_eq!(server.request_count(), before_none);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot3_phase2_approval_resolution_projection_priority_secret_and_conflict() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+    let approval_digest = Sha256Digest::from_bytes(b"approval-decision-canonical");
+
+    // 1. Avec 60 ressources, les 7 attributs Phase 2 sont projetés AVANT `resource_ref_*`
+    //    et ne sont jamais tronqués par `MAX_ATTRIBUTE_COUNT = 64`.
+    let mut req = sample_broker_eval_request(700);
+    req.resource_refs = (0..60)
+        .map(|i| format!("path:/workspace/file-{i}.txt"))
+        .collect();
+    req.previous_evaluation_id = Some(String::from("eval-phase1-001"));
+    req.approval_resolution = Some(GuardApprovalResolution {
+        previous_evaluation_id: String::from("eval-phase1-001"),
+        approval_id: String::from("receipt-999"),
+        decision: ApprovalDecision::Approve,
+        actor_id: ActorId::new("human:ops")?,
+        decided_at_ms: TimestampMs::new(1_767_225_650_000),
+        note: Some(String::from("approuvé pour build")),
+        approval_digest,
+    });
+
+    let wire = WireEvaluateRequest::from_broker_request(
+        &req,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-phase2-1"),
+        NONE_ACCEPTED_PROFILE_ID,
+    )?;
+    assert_eq!(wire.attributes.len(), 64);
+    assert_eq!(
+        wire.attributes
+            .get("previous_evaluation_id")
+            .map(String::as_str),
+        Some("eval-phase1-001")
+    );
+    assert_eq!(
+        wire.attributes.get("approval_id").map(String::as_str),
+        Some("receipt-999")
+    );
+    assert_eq!(
+        wire.attributes.get("approval_decision").map(String::as_str),
+        Some("approved")
+    );
+    assert_eq!(
+        wire.attributes.get("approval_actor_id").map(String::as_str),
+        Some("human:ops")
+    );
+    assert_eq!(
+        wire.attributes.get("approval_digest").map(String::as_str),
+        Some(approval_digest.as_prefixed_str().as_str())
+    );
+    assert_eq!(
+        wire.attributes
+            .get("approval_decided_at_ms")
+            .map(String::as_str),
+        Some("1767225650000")
+    );
+    assert_eq!(
+        wire.attributes.get("approval_note").map(String::as_str),
+        Some("approuvé pour build")
+    );
+
+    // 2. Décision Deny -> `"denied"` et note blanche/None -> clé `approval_note` omise.
+    req.approval_resolution = Some(GuardApprovalResolution {
+        previous_evaluation_id: String::from("eval-phase1-001"),
+        approval_id: String::from("receipt-999"),
+        decision: ApprovalDecision::Deny,
+        actor_id: ActorId::new("human:ops")?,
+        decided_at_ms: TimestampMs::new(1_767_225_650_000),
+        note: Some(String::from("   ")),
+        approval_digest,
+    });
+    let wire_deny = WireEvaluateRequest::from_broker_request(
+        &req,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-phase2-2"),
+        NONE_ACCEPTED_PROFILE_ID,
+    )?;
+    assert_eq!(
+        wire_deny
+            .attributes
+            .get("approval_decision")
+            .map(String::as_str),
+        Some("denied")
+    );
+    assert!(!wire_deny.attributes.contains_key("approval_note"));
+
+    // 3. Canari secret dans approval_note refusé AVANT tout appel réseau.
+    let mut req_secret = sample_broker_eval_request(701);
+    req_secret.previous_evaluation_id = Some(String::from("eval-phase1-001"));
+    req_secret.approval_resolution = Some(GuardApprovalResolution {
+        previous_evaluation_id: String::from("eval-phase1-001"),
+        approval_id: String::from("receipt-999"),
+        decision: ApprovalDecision::Approve,
+        actor_id: ActorId::new("human:ops")?,
+        decided_at_ms: TimestampMs::new(1_767_225_650_000),
+        note: Some(format!("leak {CANARY_BEARER_TOKEN}")),
+        approval_digest,
+    });
+    let count_before_secret = server.request_count();
+    let secret_out = adapter.evaluate_action(&req_secret).await?;
+    assert!(matches!(
+        secret_out,
+        GuardEvaluationResponse::Deny { ref reason_code, .. } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
+    assert_eq!(server.request_count(), count_before_secret);
+
+    // 4. Réponse HTTP 409 APPROVAL_STATE_CONFLICT -> GuardPortError::Conflict sans retry.
+    req_secret.approval_resolution = Some(GuardApprovalResolution {
+        previous_evaluation_id: String::from("eval-phase1-001"),
+        approval_id: String::from("receipt-999"),
+        decision: ApprovalDecision::Approve,
+        actor_id: ActorId::new("human:ops")?,
+        decided_at_ms: TimestampMs::new(1_767_225_650_000),
+        note: Some(String::from("divergence contexte")),
+        approval_digest,
+    });
+    let before_409 = server.request_count();
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "409 Conflict",
+        &closed_error_body(
+            "APPROVAL_STATE_CONFLICT",
+            "context hash mismatch between phase 1 and phase 2",
+            None,
+        ),
+    )));
+    let err_409 = adapter.evaluate_action(&req_secret).await.unwrap_err();
+    assert!(matches!(
+        err_409,
+        GuardPortError::Conflict { ref code, .. } if code == "APPROVAL_STATE_CONFLICT"
+    ));
+    assert_eq!(server.request_count() - before_409, 1);
 
     Ok(())
 }

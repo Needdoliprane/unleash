@@ -16,7 +16,7 @@ use unleash_domain::{
     ClockPort, DispatchId, GuardMode as DomainGuardMode, IdGeneratorPort, LineageFence, ProjectId,
     ReceiptId, ReconcileOutcome, Revision, Sha256Digest, TimestampMs, transition_action,
 };
-use unleash_protocol::ClientKind;
+use unleash_protocol::{ClientKind, canonical_sha256};
 
 use crate::authority::{
     EffectiveAuthority, validate_authority_mutation_provenance, validate_path_within_roots,
@@ -27,12 +27,13 @@ use crate::effects::{
     ActionIntent, ActionProvenance, EffectsClass, TypedSubjectRef, UnvalidatedActionIntent,
 };
 use crate::error::{ActionBrokerError, GuardPortError};
+pub use crate::guard_port::ApprovalDecision;
 use crate::guard_port::{
     BoxFuture, DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS, ExecutorKind,
-    GuardCapabilities, GuardDecisionRef, GuardEvaluateRequest, GuardEvaluationResponse,
-    GuardExecuteRequest, GuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort,
-    GuardSubjectActionRequest, InternalObligation, MonotonicClockPort,
-    NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
+    GuardApprovalResolution, GuardCapabilities, GuardConstraint, GuardDecisionRef,
+    GuardEvaluateRequest, GuardEvaluationResponse, GuardExecuteRequest, GuardHealthStatus,
+    GuardMappingProfile, GuardMode, GuardPort, GuardSubjectActionRequest, InternalObligation,
+    MonotonicClockPort, NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
     map_and_validate_obligations, revalidate_obligations,
 };
 use crate::isolation::{IsolationMode, IsolationProbePort, verify_isolation_requirements};
@@ -209,16 +210,6 @@ impl FallbackPolicyPort for LocalAuthorityFallbackPolicy {
             ))
         }
     }
-}
-
-/// Décision humaine d'approbation (`ResolveActionApproval`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    /// Autorise l'exécution de l'action sur le digest et le périmètre exacts.
-    Approve,
-    /// Refuse définitivement l'action.
-    Deny,
 }
 
 /// Statut de propagation distante d'une suspension ou révocation vers AI-Guard.
@@ -715,6 +706,7 @@ struct ActionRecord {
     revision: Revision,
     decision: Option<AuthorizationDecision>,
     pending_approval_scope: Option<ApprovalScopeId>,
+    pending_approval_decision_ref: Option<GuardDecisionRef>,
     verified_paths: Vec<(PathBuf, PathBuf)>,
     dispatches: Vec<(DispatchId, LineageFence)>,
     enforcement_refs: Vec<String>,
@@ -1124,6 +1116,7 @@ impl ActionBroker {
                 revision: Revision::new(3),
                 decision: Some(decision.clone()),
                 pending_approval_scope: None,
+                pending_approval_decision_ref: None,
                 verified_paths,
                 dispatches: Vec::new(),
                 enforcement_refs: Vec::new(),
@@ -1876,13 +1869,15 @@ impl ActionBroker {
     /// Enregistre la décision humaine d'approbation (`ResolveActionApproval`) sur le périmètre
     /// et le `payload_digest` exacts d'une action `approval_required`.
     ///
+    /// Lorsque le mode actif implique AI-Guard (`GuardRequired`/`GuardOptional`) et qu'une
+    /// approbation distante a été négociée, émet l'évaluation Phase 2 vers [`GuardPort`] avec
+    /// `previous_evaluation_id` et `approval_resolution` avant tout engagement. En `BrokerOnly`
+    /// (ou sans support distant), applique le circuit local sans appel réseau.
+    ///
     /// # Errors
     /// Retourne `OperationNotAuthorized`, `NotFound`, `RevisionConflict`, `ContractViolation`,
-    /// `SubjectSuspended`, `SubjectRevoked` ou `DomainTransitionError` projetée.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Exact pending human-decision replay with receipt-bound provenance"
-    )]
+    /// `SubjectSuspended`, `SubjectRevoked`, `GuardDenied`, `GuardUnavailable` ou
+    /// `DomainTransitionError` projetée.
     pub async fn resolve_action_approval(
         &self,
         caller: &CallerIdentity,
@@ -1907,76 +1902,21 @@ impl ActionBroker {
             decision_command_digest: cmd.decision_command_digest,
             approval_scope: cmd.approval_scope,
         };
-        let pending = {
-            let mut st = self.lock_state();
-            if st.authorizations_in_progress.contains(&id) {
-                return Err(ActionBrokerError::ContractViolation {
-                    reason: "Authorization commit in progress".into(),
-                    terminal_immutable: false,
-                });
-            }
-            let rec = st
-                .actions
-                .get(&id)
-                .ok_or_else(|| ActionBrokerError::NotFound {
-                    resource: id.to_string(),
-                })?;
-            let pending = rec.pending_approval.clone();
-            if let Some(pending) = &pending {
-                let matches = matches!(&pending.entry, BrokerJournalEntry::Authorization { cause: recorded, intent, .. }
-                    if recorded == &cause && intent.payload_digest == cmd.payload_digest);
-                if !matches
-                    || pending.decision != cmd.decision
-                    || pending.expected_revision != cmd.expected_revision
-                {
-                    return Err(ActionBrokerError::ContractViolation {
-                        reason: "Human decision differs from uncertain commit".into(),
-                        terminal_immutable: false,
-                    });
-                }
-            }
-            st.authorizations_in_progress.insert(id);
-            pending
-        };
+        let pending = self.claim_pending_approval_locked(&cmd, &cause)?;
         let _pending = PendingJournal {
             broker: self,
             action_id: id,
             phase: PendingJournalPhase::Authorization,
         };
-        let entry = if let Some(pending) = pending {
-            pending.entry
-        } else {
-            let decision = self.resolve_action_approval_inner(caller, &cmd)?;
-            let outcome = if cmd.decision == ApprovalDecision::Deny {
-                Err(ActionBrokerError::GuardDenied {
-                    reason_code: "HUMAN_DENIED".into(),
-                    detail: "Human approval denied".into(),
-                    decision_ref: Some(decision.decision_ref.to_string()),
-                })
-            } else {
-                Ok(AuthorizationOutcome::Authorized(decision))
-            };
-            let mut st = self.lock_state();
-            let rec = st
-                .actions
-                .get_mut(&id)
-                .ok_or_else(|| ActionBrokerError::NotFound {
-                    resource: id.to_string(),
-                })?;
-            let entry = BrokerJournalEntry::Authorization {
-                evaluation: rec.evaluation.clone(),
-                cause,
-                intent: rec.intent.clone(),
-                outcome,
-                retry_not_before_ms: None,
-            };
-            rec.pending_approval = Some(PendingApproval {
-                entry: entry.clone(),
-                decision: cmd.decision,
-                expected_revision: cmd.expected_revision,
-            });
-            entry
+
+        let entry = match pending {
+            Some(pending) => pending.entry,
+            None => {
+                self.prepare_and_resolve_approval(caller, &cmd, &cause)
+                    .await?
+            }
         };
+
         self.journal
             .append(&entry)
             .await
@@ -1984,6 +1924,105 @@ impl ActionBroker {
                 reason: "Approval journal commit uncertain; retain receipt-bound decision".into(),
                 terminal_immutable: false,
             })?;
+        self.finalize_approval_commit(id, entry)
+    }
+
+    fn claim_pending_approval_locked(
+        &self,
+        cmd: &ResolveActionApprovalCommand,
+        cause: &AuthorizationCause,
+    ) -> Result<Option<PendingApproval>, ActionBrokerError> {
+        let id = cmd.action_id;
+        let mut st = self.lock_state();
+        if st.authorizations_in_progress.contains(&id) {
+            return Err(ActionBrokerError::ContractViolation {
+                reason: "Authorization commit in progress".into(),
+                terminal_immutable: false,
+            });
+        }
+        let rec = st
+            .actions
+            .get(&id)
+            .ok_or_else(|| ActionBrokerError::NotFound {
+                resource: id.to_string(),
+            })?;
+        let pending = rec.pending_approval.clone();
+        if let Some(pending) = &pending {
+            let matches = matches!(
+                &pending.entry,
+                BrokerJournalEntry::Authorization {
+                    cause: recorded,
+                    intent,
+                    ..
+                } if recorded == cause && intent.payload_digest == cmd.payload_digest
+            );
+            if !matches
+                || pending.decision != cmd.decision
+                || pending.expected_revision != cmd.expected_revision
+            {
+                return Err(ActionBrokerError::ContractViolation {
+                    reason: "Human decision differs from uncertain commit".into(),
+                    terminal_immutable: false,
+                });
+            }
+        }
+        st.authorizations_in_progress.insert(id);
+        Ok(pending)
+    }
+
+    async fn prepare_and_resolve_approval(
+        &self,
+        caller: &CallerIdentity,
+        cmd: &ResolveActionApprovalCommand,
+        cause: &AuthorizationCause,
+    ) -> Result<BrokerJournalEntry, ActionBrokerError> {
+        let id = cmd.action_id;
+        let snapshot = self.prepare_approval_snapshot(cmd)?;
+        let subject_keys = subject_keys_for_intent(&snapshot.intent);
+        let pre_gov = self
+            .journal
+            .read_governance_state(&subject_keys, snapshot.intent.project_id)
+            .await
+            .map_err(|_| ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal read unavailable"),
+                terminal_immutable: false,
+            })?;
+        {
+            let mut st = self.lock_state();
+            st.cache.invalidate_stale_epochs(pre_gov.revocation_epoch);
+            let subject_refs = snapshot.intent.subject.matching_subject_refs();
+            if let Err(err) = check_subject_governance_locked(&st.subjects, &subject_refs)
+                .and_then(|()| check_shared_governance(&pre_gov))
+            {
+                if matches!(err, ActionBrokerError::SubjectRevoked { .. }) {
+                    mark_approval_denied_locked(&mut st, id, &self.sanitize(&err.to_string()));
+                }
+                return Err(err);
+            }
+        }
+
+        let entry = if snapshot.remote_capable {
+            self.resolve_action_approval_remote(caller, cmd, cause, snapshot)
+                .await?
+        } else {
+            self.resolve_action_approval_local(cmd, cause)?
+        };
+        let mut st = self.lock_state();
+        if let Some(rec) = st.actions.get_mut(&id) {
+            rec.pending_approval = Some(PendingApproval {
+                entry: entry.clone(),
+                decision: cmd.decision,
+                expected_revision: cmd.expected_revision,
+            });
+        }
+        Ok(entry)
+    }
+
+    fn finalize_approval_commit(
+        &self,
+        id: ActionId,
+        entry: BrokerJournalEntry,
+    ) -> Result<AuthorizationDecision, ActionBrokerError> {
         let BrokerJournalEntry::Authorization { outcome, .. } = entry else {
             return Err(ActionBrokerError::ContractViolation {
                 reason: "Expected retained approval".into(),
@@ -2009,126 +2048,75 @@ impl ActionBroker {
         Ok(decision)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Approval validates exact scope, digest and revision before its single state transition"
-    )]
-    fn resolve_action_approval_inner(
+    fn prepare_approval_snapshot(
         &self,
-        caller: &CallerIdentity,
         cmd: &ResolveActionApprovalCommand,
-    ) -> Result<AuthorizationDecision, ActionBrokerError> {
-        if let Err(err) = caller.require_admin(
-            BrokerAdminCapability::ResolveActionApproval,
-            "ResolveActionApproval",
-        ) {
-            let mut st = self.lock_state();
-            st.events.push(BrokerAuditEvent::IncidentOpened {
-                category: String::from("unauthorized_approval_attempt"),
-                detail: self.sanitize(&err.to_string()),
-            });
-            return Err(err);
-        }
-
-        let mut st = self.lock_state();
-        let evaluation_id = st
+    ) -> Result<ApprovalSnapshot, ActionBrokerError> {
+        let st = self.lock_state();
+        let rec = st
             .actions
             .get(&cmd.action_id)
-            .map(|r| r.evaluation.evaluation_id)
             .ok_or_else(|| ActionBrokerError::NotFound {
                 resource: cmd.action_id.to_string(),
             })?;
+        validate_approval_record_preconditions(rec, cmd)?;
+        let remote_capable = !matches!(st.guard_mode, GuardMode::BrokerOnly)
+            && st.mapping_profile.supports_remote_approval()
+            && st
+                .guard_capabilities
+                .as_ref()
+                .is_none_or(|c| c.supports_remote_approval);
+        Ok(ApprovalSnapshot {
+            intent: rec.intent.clone(),
+            phase1_eval_id: rec.evaluation.evaluation_id,
+            phase1_decision_ref: rec.pending_approval_decision_ref.clone(),
+            guard_port: st.guard_port.clone(),
+            mapping_profile: st.mapping_profile.clone(),
+            active_executor: st.active_executor,
+            guard_revision: st.guard_revision,
+            remote_capable,
+        })
+    }
+
+    fn resolve_action_approval_local(
+        &self,
+        cmd: &ResolveActionApprovalCommand,
+        cause: &AuthorizationCause,
+    ) -> Result<BrokerJournalEntry, ActionBrokerError> {
+        let mut st = self.lock_state();
         let active_profile = st.mapping_profile.profile_id().to_owned();
         let active_executor = st.active_executor;
+        let sanitized_reason = self.sanitize(&cmd.reason);
 
-        let subject_check = {
-            let rec =
-                st.actions
-                    .get(&cmd.action_id)
-                    .ok_or_else(|| ActionBrokerError::NotFound {
-                        resource: format!("action:{}", cmd.action_id),
-                    })?;
-            rec.intent.subject.matching_subject_refs()
-        };
-        check_subject_governance_locked(&st.subjects, &subject_check)?;
-
-        let (action_id, policy_revision, scope_revision, payload_digest) = {
+        let (evaluation, intent) = {
             let rec =
                 st.actions
                     .get_mut(&cmd.action_id)
                     .ok_or_else(|| ActionBrokerError::NotFound {
-                        resource: format!("action:{}", cmd.action_id),
+                        resource: cmd.action_id.to_string(),
                     })?;
-
-            if rec.revision != cmd.expected_revision {
-                return Err(ActionBrokerError::RevisionConflict {
-                    current_revision: rec.revision,
-                    expected_revision: cmd.expected_revision,
-                });
-            }
-
-            if rec.state != ActionState::ApprovalRequired {
-                return Err(ActionBrokerError::ContractViolation {
-                    reason: format!(
-                        "Action {} n'est pas en attente d'approbation (état={})",
-                        cmd.action_id, rec.state
-                    ),
-                    terminal_immutable: rec.state.is_terminal(),
-                });
-            }
-            if rec.journal_authorization_pending {
-                return Err(ActionBrokerError::ContractViolation {
-                    reason: "Authorization journal commit pending".into(),
-                    terminal_immutable: false,
-                });
-            }
-
-            if rec.pending_approval_scope != Some(cmd.approval_scope) {
-                return Err(ActionBrokerError::ContractViolation {
-                    reason: format!(
-                        "Incohérence d'approval_scope pour {} (attendu {:?}, reçu {})",
-                        cmd.action_id, rec.pending_approval_scope, cmd.approval_scope
-                    ),
-                    terminal_immutable: false,
-                });
-            }
-
-            if rec.intent.payload_digest != cmd.payload_digest {
-                return Err(ActionBrokerError::ContractViolation {
-                    reason: format!(
-                        "Incohérence de payload_digest pour l'approbation de {}",
-                        cmd.action_id
-                    ),
-                    terminal_immutable: false,
-                });
-            }
-
+            validate_approval_record_preconditions(rec, cmd)?;
             let approved = matches!(cmd.decision, ApprovalDecision::Approve);
             let next_state =
                 transition_action(rec.state, ActionEvent::HumanApprovalDecision { approved })?;
             rec.state = next_state;
             rec.revision = rec.revision.next();
             rec.pending_approval_scope = None;
+            rec.pending_approval_decision_ref = None;
             rec.journal_authorization_pending = true;
-            (
-                rec.intent.action_id,
-                rec.intent.policy_revision,
-                rec.intent.scope_revision,
-                rec.intent.payload_digest,
-            )
+            (rec.evaluation.clone(), rec.intent.clone())
         };
 
-        let approved = matches!(cmd.decision, ApprovalDecision::Approve);
-        if approved {
+        let outcome = if matches!(cmd.decision, ApprovalDecision::Approve) {
             let dref = GuardDecisionRef::new(format!("approval:{}", self.ids.new_uuid()))?;
             let decision = AuthorizationDecision {
-                evaluation_id,
+                evaluation_id: evaluation.evaluation_id,
                 source_evaluation_id: None,
-                action_id,
-                decision_ref: dref.clone(),
-                policy_revision,
-                scope_revision,
-                payload_digest,
+                action_id: intent.action_id,
+                decision_ref: dref,
+                policy_revision: intent.policy_revision,
+                scope_revision: intent.scope_revision,
+                payload_digest: intent.payload_digest,
                 expiry: None,
                 applied_obligations: Vec::new(),
                 fallback_policy_ref: None,
@@ -2139,31 +2127,364 @@ impl ActionBroker {
                 rec.decision = Some(decision.clone());
                 rec.mapping_profile_id = active_profile;
             }
-            Ok(decision)
+            Ok(AuthorizationOutcome::Authorized(decision))
         } else {
-            let reason = self.sanitize(&cmd.reason);
+            let dref = GuardDecisionRef::new("denied_by_human")?;
             if let Some(rec) = st.actions.get_mut(&cmd.action_id) {
-                rec.denial_or_unknown_reason = Some(reason.clone());
+                rec.denial_or_unknown_reason = Some(sanitized_reason.clone());
             }
             st.events.push(BrokerAuditEvent::ActionDenied {
                 action_id: cmd.action_id,
-                reason,
+                reason: sanitized_reason,
             });
-            Ok(AuthorizationDecision {
-                evaluation_id,
-                source_evaluation_id: None,
-                action_id: cmd.action_id,
-                decision_ref: GuardDecisionRef::new("denied_by_human")?,
-                policy_revision,
-                scope_revision,
-                payload_digest,
-                expiry: None,
-                applied_obligations: Vec::new(),
-                fallback_policy_ref: None,
-                from_cache: false,
-                executor: active_executor,
+            Err(ActionBrokerError::GuardDenied {
+                reason_code: String::from("HUMAN_DENIED"),
+                detail: String::from("Human approval denied"),
+                decision_ref: Some(dref.to_string()),
             })
+        };
+
+        Ok(BrokerJournalEntry::Authorization {
+            evaluation,
+            cause: cause.clone(),
+            intent,
+            outcome,
+            retry_not_before_ms: None,
+        })
+    }
+
+    async fn resolve_action_approval_remote(
+        &self,
+        caller: &CallerIdentity,
+        cmd: &ResolveActionApprovalCommand,
+        cause: &AuthorizationCause,
+        snapshot: ApprovalSnapshot,
+    ) -> Result<BrokerJournalEntry, ActionBrokerError> {
+        let Some(ref port) = snapshot.guard_port else {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: String::from(
+                    "Aucun adaptateur GuardPort connecté pour la résolution Phase 2",
+                ),
+            });
+        };
+        let phase2_eval_id = AuthorizationEvaluationId::from_uuid(self.ids.new_uuid());
+        let phase2_evaluation = AuthorizationEvaluation {
+            evaluation_id: phase2_eval_id,
+            previous_evaluation_id: Some(snapshot.phase1_eval_id),
+        };
+        let phase2_req =
+            self.build_phase2_evaluate_request(caller, cmd, &snapshot, phase2_eval_id)?;
+        let guard_result = self
+            .dispatch_phase2_guard_evaluation(port.as_ref(), &phase2_req)
+            .await;
+
+        let subject_keys = subject_keys_for_intent(&snapshot.intent);
+        let post_gov = self
+            .journal
+            .read_governance_state(&subject_keys, snapshot.intent.project_id)
+            .await
+            .map_err(|_| ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal read unavailable"),
+                terminal_immutable: false,
+            })?;
+        let post_now_utc = self.clock.now_ms();
+
+        let mut st = self.lock_state();
+        self.check_post_phase2_governance_locked(&mut st, cmd, &snapshot, &post_gov)?;
+        let outcome = {
+            let rec =
+                st.actions
+                    .get(&cmd.action_id)
+                    .ok_or_else(|| ActionBrokerError::NotFound {
+                        resource: cmd.action_id.to_string(),
+                    })?;
+            validate_approval_record_preconditions(rec, cmd)?;
+            self.interpret_phase2_guard_result(
+                cmd,
+                &snapshot,
+                &phase2_evaluation,
+                guard_result,
+                post_now_utc,
+            )?
+        };
+        self.apply_phase2_outcome_locked(&mut st, cmd.action_id, &phase2_evaluation, &outcome)?;
+
+        Ok(BrokerJournalEntry::Authorization {
+            evaluation: phase2_evaluation,
+            cause: cause.clone(),
+            intent: snapshot.intent,
+            outcome,
+            retry_not_before_ms: None,
+        })
+    }
+
+    fn build_phase2_evaluate_request(
+        &self,
+        caller: &CallerIdentity,
+        cmd: &ResolveActionApprovalCommand,
+        snapshot: &ApprovalSnapshot,
+        phase2_eval_id: AuthorizationEvaluationId,
+    ) -> Result<GuardEvaluateRequest, ActionBrokerError> {
+        let Some(ref phase1_dref) = snapshot.phase1_decision_ref else {
+            return Err(ActionBrokerError::ContractViolation {
+                reason: String::from(
+                    "Référence de décision Phase 1 absente pour la résolution distante",
+                ),
+                terminal_immutable: false,
+            });
+        };
+        let approval_digest = build_approval_digest(cmd, caller, phase1_dref.as_str())?;
+        let decided_at_ms = TimestampMs::new(self.clock.now_ms().as_i64().max(1));
+        let sanitized_note = (!cmd.reason.trim().is_empty()).then(|| self.sanitize(&cmd.reason));
+
+        let mut req = GuardEvaluateRequest::from_intent(&snapshot.intent, phase2_eval_id);
+        req.previous_evaluation_id = Some(phase1_dref.as_str().to_owned());
+        req.approval_resolution = Some(GuardApprovalResolution {
+            previous_evaluation_id: phase1_dref.as_str().to_owned(),
+            approval_id: cmd.decision_receipt_id.to_string(),
+            decision: cmd.decision,
+            actor_id: caller.actor_id.clone(),
+            decided_at_ms,
+            note: sanitized_note,
+            approval_digest,
+        });
+        Ok(req)
+    }
+
+    async fn dispatch_phase2_guard_evaluation(
+        &self,
+        port: &dyn GuardPort,
+        phase2_req: &GuardEvaluateRequest,
+    ) -> Result<GuardEvaluationResponse, GuardPortError> {
+        match self.call_guard(port.evaluate_action(phase2_req)).await {
+            Ok(
+                response @ (GuardEvaluationResponse::Allow { .. }
+                | GuardEvaluationResponse::Deny { .. }
+                | GuardEvaluationResponse::RequireApproval { .. }),
+            ) => {
+                let Ok(wire) = serde_json::to_value(&response) else {
+                    return Err(GuardPortError::Unavailable {
+                        reason: String::from("Invalid guard response"),
+                    });
+                };
+                if self.contains_sensitive_value(&wire) {
+                    let Ok(decision_ref) = GuardDecisionRef::new("sensitive-response-refused")
+                    else {
+                        return Err(GuardPortError::MalformedResponse {
+                            detail: String::from("Invalid fallback decision ref"),
+                        });
+                    };
+                    Ok(GuardEvaluationResponse::Deny {
+                        reason_code: String::from("SENSITIVE_GUARD_RESPONSE"),
+                        reason_detail: String::from("Sensitive guard metadata rejected"),
+                        decision_ref,
+                    })
+                } else {
+                    Ok(response)
+                }
+            }
+            other => other,
         }
+    }
+
+    fn check_post_phase2_governance_locked(
+        &self,
+        st: &mut BrokerState,
+        cmd: &ResolveActionApprovalCommand,
+        snapshot: &ApprovalSnapshot,
+        post_gov: &SharedGovernanceSnapshot,
+    ) -> Result<(), ActionBrokerError> {
+        st.cache.invalidate_stale_epochs(post_gov.revocation_epoch);
+        if st.actions.get(&cmd.action_id).is_none_or(|r| {
+            r.guard_revision != snapshot.guard_revision || r.guard_revision != st.guard_revision
+        }) {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: String::from(
+                    "Configuration AI-Guard modifiée pendant la résolution Phase 2",
+                ),
+            });
+        }
+        if let Err(err) = check_subject_governance_locked(
+            &st.subjects,
+            &snapshot.intent.subject.matching_subject_refs(),
+        )
+        .and_then(|()| check_shared_governance(post_gov))
+        {
+            if matches!(err, ActionBrokerError::SubjectRevoked { .. }) {
+                mark_approval_denied_locked(st, cmd.action_id, &self.sanitize(&err.to_string()));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn apply_phase2_outcome_locked(
+        &self,
+        st: &mut BrokerState,
+        action_id: ActionId,
+        phase2_evaluation: &AuthorizationEvaluation,
+        outcome: &Result<AuthorizationOutcome, ActionBrokerError>,
+    ) -> Result<(), ActionBrokerError> {
+        let active_profile = st.mapping_profile.profile_id().to_owned();
+        match outcome {
+            Ok(AuthorizationOutcome::Authorized(decision)) => {
+                let next_state = transition_action(
+                    ActionState::ApprovalRequired,
+                    ActionEvent::HumanApprovalDecision { approved: true },
+                )?;
+                if let Some(rec) = st.actions.get_mut(&action_id) {
+                    rec.evaluation = phase2_evaluation.clone();
+                    rec.state = next_state;
+                    rec.revision = rec.revision.next();
+                    rec.pending_approval_scope = None;
+                    rec.pending_approval_decision_ref = None;
+                    rec.journal_authorization_pending = true;
+                    rec.decision = Some(decision.clone());
+                    rec.mapping_profile_id = active_profile;
+                }
+                Ok(())
+            }
+            Ok(AuthorizationOutcome::ApprovalRequired { .. }) => {
+                Err(ActionBrokerError::ContractViolation {
+                    reason: String::from("Résultat Phase 2 inattendu"),
+                    terminal_immutable: false,
+                })
+            }
+            Err(err) => {
+                let clean = self.sanitize(&err.to_string());
+                mark_approval_denied_locked(st, action_id, &clean);
+                if let Some(rec) = st.actions.get_mut(&action_id) {
+                    rec.evaluation = phase2_evaluation.clone();
+                    rec.journal_authorization_pending = true;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn interpret_phase2_guard_result(
+        &self,
+        cmd: &ResolveActionApprovalCommand,
+        snapshot: &ApprovalSnapshot,
+        phase2_evaluation: &AuthorizationEvaluation,
+        guard_result: Result<GuardEvaluationResponse, GuardPortError>,
+        post_now_utc: TimestampMs,
+    ) -> Result<Result<AuthorizationOutcome, ActionBrokerError>, ActionBrokerError> {
+        match guard_result {
+            Ok(GuardEvaluationResponse::Allow {
+                decision_ref,
+                constraints,
+                expiry,
+            }) => Ok(self.interpret_phase2_allow(
+                cmd,
+                snapshot,
+                phase2_evaluation,
+                Phase2AllowOutcome {
+                    decision_ref,
+                    constraints,
+                    expiry,
+                },
+                post_now_utc,
+            )),
+            Ok(GuardEvaluationResponse::Deny {
+                reason_code,
+                reason_detail,
+                decision_ref,
+            }) => Ok(Err(ActionBrokerError::GuardDenied {
+                reason_code,
+                detail: self.sanitize(&reason_detail),
+                decision_ref: Some(decision_ref.to_string()),
+            })),
+            Err(GuardPortError::Conflict { code, detail }) => {
+                Ok(Err(ActionBrokerError::ContractViolation {
+                    reason: self.sanitize(&format!("Conflit approbation AI-Guard ({code}) : {detail}")),
+                    terminal_immutable: false,
+                }))
+            }
+            Ok(GuardEvaluationResponse::RequireApproval { .. }) => {
+                Ok(Err(ActionBrokerError::GuardApprovalUnsupported {
+                    reason: String::from("AI-Guard a renvoyé RequireApproval lors de la Phase 2"),
+                }))
+            }
+            Ok(GuardEvaluationResponse::Unavailable { reason })
+            | Err(
+                GuardPortError::Unavailable { reason }
+                | GuardPortError::Transport { detail: reason }
+                | GuardPortError::Unauthorized { reason },
+            ) => Err(ActionBrokerError::GuardUnavailable {
+                reason: self.sanitize(&reason),
+            }),
+            Err(GuardPortError::Timeout { timeout_ms }) => Err(ActionBrokerError::GuardUnavailable {
+                reason: format!("Résolution Phase 2 expirée après {timeout_ms} ms"),
+            }),
+            Err(GuardPortError::MalformedResponse { detail }) => {
+                Err(ActionBrokerError::GuardUnavailable {
+                    reason: self.sanitize(&format!("Réponse Phase 2 malformée : {detail}")),
+                })
+            }
+            Ok(GuardEvaluationResponse::UnsupportedCapability { capability, detail }) => {
+                Err(ActionBrokerError::GuardProtocolUnsupported {
+                    reason: self.sanitize(&format!("{capability}: {detail}")),
+                })
+            }
+            Err(GuardPortError::IncompatibleProtocol { expected, observed }) => {
+                Err(ActionBrokerError::GuardProtocolUnsupported {
+                    reason: self.sanitize(&format!(
+                        "protocole incompatible Phase 2 (attendu '{expected}', observé '{observed}')"
+                    )),
+                })
+            }
+            Err(GuardPortError::UnsupportedCapability { capability, .. }) => {
+                Err(ActionBrokerError::GuardProtocolUnsupported {
+                    reason: self.sanitize(&format!("capacité Phase 2 non supportée '{capability}'")),
+                })
+            }
+        }
+    }
+
+    fn interpret_phase2_allow(
+        &self,
+        cmd: &ResolveActionApprovalCommand,
+        snapshot: &ApprovalSnapshot,
+        phase2_evaluation: &AuthorizationEvaluation,
+        payload: Phase2AllowOutcome,
+        post_now_utc: TimestampMs,
+    ) -> Result<AuthorizationOutcome, ActionBrokerError> {
+        if cmd.decision == ApprovalDecision::Deny {
+            return Err(ActionBrokerError::GuardDenied {
+                reason_code: String::from("APPROVAL_DENIED"),
+                detail: String::from(
+                    "Décision humaine Deny maintenue malgré Allow distant inattendu",
+                ),
+                decision_ref: Some(payload.decision_ref.to_string()),
+            });
+        }
+        if payload.expiry.is_some_and(|exp| exp <= post_now_utc) {
+            return Err(ActionBrokerError::GuardDenied {
+                reason_code: String::from("DECISION_EXPIRED"),
+                detail: String::from("Décision Phase 2 Allow déjà expirée à réception"),
+                decision_ref: Some(payload.decision_ref.to_string()),
+            });
+        }
+        let obligations = map_and_validate_obligations(
+            &payload.constraints,
+            &snapshot.mapping_profile,
+            self.obligation_checker.as_ref(),
+        )?;
+        Ok(AuthorizationOutcome::Authorized(AuthorizationDecision {
+            evaluation_id: phase2_evaluation.evaluation_id,
+            source_evaluation_id: None,
+            action_id: snapshot.intent.action_id,
+            decision_ref: payload.decision_ref,
+            policy_revision: snapshot.intent.policy_revision,
+            scope_revision: snapshot.intent.scope_revision,
+            payload_digest: snapshot.intent.payload_digest,
+            expiry: payload.expiry,
+            applied_obligations: obligations,
+            fallback_policy_ref: None,
+            from_cache: false,
+            executor: snapshot.active_executor,
+        }))
     }
 
     /// Soumet une intention brute et valide d'abord sa classe d'effet avant tout appel [`GuardPort`].
@@ -2357,6 +2678,7 @@ impl ActionBroker {
                                 revision,
                                 decision: None,
                                 pending_approval_scope: None,
+                                pending_approval_decision_ref: None,
                                 verified_paths: Vec::new(),
                                 dispatches: Vec::new(),
                                 enforcement_refs: Vec::new(),
@@ -2630,6 +2952,7 @@ impl ActionBroker {
                     revision,
                     decision: None,
                     pending_approval_scope: None,
+                    pending_approval_decision_ref: None,
                     verified_paths: Vec::new(),
                     dispatches: Vec::new(),
                     enforcement_refs: Vec::new(),
@@ -2941,6 +3264,7 @@ impl ActionBroker {
                     rec.state = next;
                     rec.revision = rec.revision.next();
                     rec.pending_approval_scope = Some(approval_scope);
+                    rec.pending_approval_decision_ref = Some(decision_ref.clone());
                     rec.denial_or_unknown_reason = Some(self.sanitize(&reason));
                     rec.revision
                 };
@@ -4037,6 +4361,110 @@ fn mark_action_authorized_locked(
         rec.decision = Some(decision);
     }
     Ok(())
+}
+
+struct ApprovalSnapshot {
+    intent: ActionIntent,
+    phase1_eval_id: AuthorizationEvaluationId,
+    phase1_decision_ref: Option<GuardDecisionRef>,
+    guard_port: Option<Arc<dyn GuardPort>>,
+    mapping_profile: GuardMappingProfile,
+    active_executor: ExecutorKind,
+    guard_revision: Revision,
+    remote_capable: bool,
+}
+
+struct Phase2AllowOutcome {
+    decision_ref: GuardDecisionRef,
+    constraints: Vec<GuardConstraint>,
+    expiry: Option<TimestampMs>,
+}
+
+fn validate_approval_record_preconditions(
+    rec: &ActionRecord,
+    cmd: &ResolveActionApprovalCommand,
+) -> Result<(), ActionBrokerError> {
+    if rec.revision != cmd.expected_revision {
+        return Err(ActionBrokerError::RevisionConflict {
+            current_revision: rec.revision,
+            expected_revision: cmd.expected_revision,
+        });
+    }
+    if rec.state != ActionState::ApprovalRequired {
+        return Err(ActionBrokerError::ContractViolation {
+            reason: format!(
+                "Action {} n'est pas en attente d'approbation (état={})",
+                cmd.action_id, rec.state
+            ),
+            terminal_immutable: rec.state.is_terminal(),
+        });
+    }
+    if rec.journal_authorization_pending {
+        return Err(ActionBrokerError::ContractViolation {
+            reason: "Authorization journal commit pending".into(),
+            terminal_immutable: false,
+        });
+    }
+    if rec.pending_approval_scope != Some(cmd.approval_scope) {
+        return Err(ActionBrokerError::ContractViolation {
+            reason: format!(
+                "Incohérence d'approval_scope pour {} (attendu {:?}, reçu {})",
+                cmd.action_id, rec.pending_approval_scope, cmd.approval_scope
+            ),
+            terminal_immutable: false,
+        });
+    }
+    if rec.intent.payload_digest != cmd.payload_digest {
+        return Err(ActionBrokerError::ContractViolation {
+            reason: format!(
+                "Incohérence de payload_digest pour l'approbation de {}",
+                cmd.action_id
+            ),
+            terminal_immutable: false,
+        });
+    }
+    Ok(())
+}
+
+fn build_approval_digest(
+    cmd: &ResolveActionApprovalCommand,
+    caller: &CallerIdentity,
+    previous_evaluation_id: &str,
+) -> Result<Sha256Digest, ActionBrokerError> {
+    let payload = serde_json::json!({
+        "action_id": cmd.action_id,
+        "approval_scope": cmd.approval_scope,
+        "payload_digest": cmd.payload_digest,
+        "decision": cmd.decision.as_wire_str(),
+        "actor_id": caller.actor_id,
+        "decision_receipt_id": cmd.decision_receipt_id,
+        "decision_command_digest": cmd.decision_command_digest,
+        "previous_evaluation_id": previous_evaluation_id,
+    });
+    canonical_sha256(&payload).map_err(|e| ActionBrokerError::ContractViolation {
+        reason: format!("Échec canonisation approval_digest : {e}"),
+        terminal_immutable: false,
+    })
+}
+
+fn mark_approval_denied_locked(st: &mut BrokerState, action_id: ActionId, reason: &str) {
+    if let Some(rec) = st.actions.get_mut(&action_id) {
+        if let Ok(next) = transition_action(
+            rec.state,
+            ActionEvent::HumanApprovalDecision { approved: false },
+        ) {
+            rec.state = next;
+            rec.revision = rec.revision.next();
+            rec.decision = None;
+        }
+        rec.pending_approval_scope = None;
+        rec.pending_approval_decision_ref = None;
+        rec.denial_or_unknown_reason = Some(reason.to_owned());
+    }
+    st.events.push(BrokerAuditEvent::ActionDenied {
+        action_id,
+        reason: reason.to_owned(),
+    });
 }
 
 fn mark_action_denied_locked(st: &mut BrokerState, action_id: ActionId, reason: &str) {

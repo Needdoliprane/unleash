@@ -52,10 +52,10 @@ pub use authority::{
 };
 pub use broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionReceipt,
-    ApprovalDecision, AuthorizationDecision, AuthorizationOutcome, BrokerAdminCapability,
-    BrokerAuditEvent, BrokerAuditRecord, BrokerConfig, CallerIdentity, ConfigureGuardCommand,
-    FallbackPolicyPort, GuardHealthSnapshot, InitialEffectivePolicy, LocalAuthorityFallbackPolicy,
-    PolicySummary, RemotePropagationStatus, ResolveActionApprovalCommand, ResumeSubjectCommand,
+    AuthorizationDecision, AuthorizationOutcome, BrokerAdminCapability, BrokerAuditEvent,
+    BrokerAuditRecord, BrokerConfig, CallerIdentity, ConfigureGuardCommand, FallbackPolicyPort,
+    GuardHealthSnapshot, InitialEffectivePolicy, LocalAuthorityFallbackPolicy, PolicySummary,
+    RemotePropagationStatus, ResolveActionApprovalCommand, ResumeSubjectCommand,
     RevokeSubjectCommand, SetPolicyCommand, SubjectRevocationReceipt, SubjectSuspensionReceipt,
     SuspendSubjectCommand,
 };
@@ -67,13 +67,14 @@ pub use effects::{
 };
 pub use error::{ActionBrokerError, GuardPortError, SecretStoreError};
 pub use guard_port::{
-    BoxFuture, DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS, ExecutorKind,
-    GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities, GuardConstraint,
-    GuardDecisionRef, GuardEvaluateRequest, GuardEvaluationResponse, GuardExecuteRequest,
-    GuardExecutionOutcome, GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardMode,
-    GuardPort, GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
-    GuardSubjectSnapshot, GuardSuspensionReceipt, InternalObligation, MonotonicClockPort,
-    NONE_ACCEPTED_PROFILE_ID, NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
+    ApprovalDecision, BoxFuture, DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardApprovalResolution, GuardAuditReference,
+    GuardCapabilities, GuardConstraint, GuardDecisionRef, GuardEvaluateRequest,
+    GuardEvaluationResponse, GuardExecuteRequest, GuardExecutionOutcome, GuardHealthReport,
+    GuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort, GuardRemotePolicySummary,
+    GuardRevocationReceipt, GuardSubjectActionRequest, GuardSubjectSnapshot,
+    GuardSuspensionReceipt, InternalObligation, MonotonicClockPort, NONE_ACCEPTED_PROFILE_ID,
+    NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, map_and_validate_obligations,
     revalidate_obligations,
 };

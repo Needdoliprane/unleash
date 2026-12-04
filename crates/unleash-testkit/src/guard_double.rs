@@ -14,15 +14,15 @@ use std::time::Duration;
 use secrecy::SecretString;
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
-    ActionIntent, AuthorizationDecision, AuthorizedSecretAccess, BoxFuture, EffectsClass,
-    GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities, GuardConstraint,
-    GuardDecisionRef, GuardEvaluateRequest, GuardEvaluationResponse, GuardExecuteRequest,
-    GuardExecutionOutcome, GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardPort,
-    GuardPortError, GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
-    GuardSuspensionReceipt, InternalObligation, IsolationBackendStatus, IsolationCapability,
-    IsolationMode, IsolationProbePort, IsolationRequirements, MonotonicClockPort,
-    NegotiateCapabilitiesRequest, ObligationCapabilityPort, ResolvedSecret, SecretStore,
-    SecretStoreError, SleepPort,
+    ActionIntent, ApprovalDecision, AuthorizationDecision, AuthorizedSecretAccess, BoxFuture,
+    EffectsClass, GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities,
+    GuardConstraint, GuardDecisionRef, GuardEvaluateRequest, GuardEvaluationResponse,
+    GuardExecuteRequest, GuardExecutionOutcome, GuardHealthReport, GuardHealthStatus,
+    GuardMappingProfile, GuardPort, GuardPortError, GuardRemotePolicySummary,
+    GuardRevocationReceipt, GuardSubjectActionRequest, GuardSuspensionReceipt, InternalObligation,
+    IsolationBackendStatus, IsolationCapability, IsolationMode, IsolationProbePort,
+    IsolationRequirements, MonotonicClockPort, NegotiateCapabilitiesRequest,
+    ObligationCapabilityPort, ResolvedSecret, SecretStore, SecretStoreError, SleepPort,
 };
 use unleash_domain::{
     ActionId, ApprovalScopeId, ClockPort, DispatchId, ProjectId, Revision, SecretRef, Sha256Digest,
@@ -139,6 +139,13 @@ pub enum ScriptedGuardOutcome {
         expected: String,
         /// Version observée.
         observed: String,
+    },
+    /// Retourne `GuardPortError::Conflict` (ex. HTTP `409 APPROVAL_STATE_CONFLICT`).
+    Conflict {
+        /// Code de conflit fermé.
+        code: String,
+        /// Détail diagnostique sans secret.
+        detail: String,
     },
 }
 
@@ -348,6 +355,88 @@ impl DeterministicGuardDouble {
     }
 }
 
+async fn resolve_scripted_outcome(
+    outcome: ScriptedGuardOutcome,
+    seq: u64,
+    now: TimestampMs,
+    hang_notify: Arc<tokio::sync::Notify>,
+) -> Result<GuardEvaluationResponse, GuardPortError> {
+    match outcome {
+        ScriptedGuardOutcome::Allow {
+            expiry_offset_ms,
+            constraints,
+        } => {
+            let decision_ref = GuardDecisionRef::new(format!("guard-dec-{seq}")).map_err(|e| {
+                GuardPortError::MalformedResponse {
+                    detail: e.to_string(),
+                }
+            })?;
+            let expiry =
+                expiry_offset_ms.map(|off| TimestampMs::new(now.as_i64().saturating_add(off)));
+            Ok(GuardEvaluationResponse::Allow {
+                decision_ref,
+                constraints,
+                expiry,
+            })
+        }
+        ScriptedGuardOutcome::Deny {
+            reason_code,
+            detail,
+        } => {
+            let decision_ref = GuardDecisionRef::new(format!("guard-deny-{seq}")).map_err(|e| {
+                GuardPortError::MalformedResponse {
+                    detail: e.to_string(),
+                }
+            })?;
+            Ok(GuardEvaluationResponse::Deny {
+                reason_code,
+                reason_detail: detail,
+                decision_ref,
+            })
+        }
+        ScriptedGuardOutcome::RequireApproval {
+            approval_scope,
+            reason,
+        } => {
+            let decision_ref = GuardDecisionRef::new(format!("guard-app-{seq}")).map_err(|e| {
+                GuardPortError::MalformedResponse {
+                    detail: e.to_string(),
+                }
+            })?;
+            Ok(GuardEvaluationResponse::RequireApproval {
+                approval_scope,
+                decision_ref,
+                reason,
+            })
+        }
+        ScriptedGuardOutcome::Unavailable { reason } => {
+            Ok(GuardEvaluationResponse::Unavailable { reason })
+        }
+        ScriptedGuardOutcome::TimeoutError => Err(GuardPortError::Timeout { timeout_ms: 2_000 }),
+        ScriptedGuardOutcome::HangUntilCancelled => {
+            hang_notify.notified().await;
+            Err(GuardPortError::Unavailable {
+                reason: String::from("interrupted"),
+            })
+        }
+        ScriptedGuardOutcome::Malformed { detail } => {
+            Err(GuardPortError::MalformedResponse { detail })
+        }
+        ScriptedGuardOutcome::UnsupportedCapability { capability } => {
+            Ok(GuardEvaluationResponse::UnsupportedCapability {
+                capability,
+                detail: String::from("capacité non prise en charge par le double"),
+            })
+        }
+        ScriptedGuardOutcome::IncompatibleProtocol { expected, observed } => {
+            Err(GuardPortError::IncompatibleProtocol { expected, observed })
+        }
+        ScriptedGuardOutcome::Conflict { code, detail } => {
+            Err(GuardPortError::Conflict { code, detail })
+        }
+    }
+}
+
 impl GuardPort for DeterministicGuardDouble {
     fn protocol_version(&self) -> &'static str {
         GUARD_PORT_PROTOCOL_VERSION
@@ -393,6 +482,15 @@ impl GuardPort for DeterministicGuardDouble {
                 q
             } else if let Some(v) = st.verb_outcomes.get(&request.verb).cloned() {
                 v
+            } else if request
+                .approval_resolution
+                .as_ref()
+                .is_some_and(|res| res.decision == ApprovalDecision::Deny)
+            {
+                ScriptedGuardOutcome::Deny {
+                    reason_code: String::from("APPROVAL_DENIED"),
+                    detail: String::from("Action refusée par l'approbateur humain"),
+                }
             } else {
                 st.default_outcome.clone()
             };
@@ -401,84 +499,7 @@ impl GuardPort for DeterministicGuardDouble {
         let now = self.clock.now_ms();
         let hang_notify = Arc::clone(&self.hang_notify);
 
-        Box::pin(async move {
-            match outcome {
-                ScriptedGuardOutcome::Allow {
-                    expiry_offset_ms,
-                    constraints,
-                } => {
-                    let decision_ref =
-                        GuardDecisionRef::new(format!("guard-dec-{seq}")).map_err(|e| {
-                            GuardPortError::MalformedResponse {
-                                detail: e.to_string(),
-                            }
-                        })?;
-                    let expiry = expiry_offset_ms
-                        .map(|off| TimestampMs::new(now.as_i64().saturating_add(off)));
-                    Ok(GuardEvaluationResponse::Allow {
-                        decision_ref,
-                        constraints,
-                        expiry,
-                    })
-                }
-                ScriptedGuardOutcome::Deny {
-                    reason_code,
-                    detail,
-                } => {
-                    let decision_ref =
-                        GuardDecisionRef::new(format!("guard-deny-{seq}")).map_err(|e| {
-                            GuardPortError::MalformedResponse {
-                                detail: e.to_string(),
-                            }
-                        })?;
-                    Ok(GuardEvaluationResponse::Deny {
-                        reason_code,
-                        reason_detail: detail,
-                        decision_ref,
-                    })
-                }
-                ScriptedGuardOutcome::RequireApproval {
-                    approval_scope,
-                    reason,
-                } => {
-                    let decision_ref =
-                        GuardDecisionRef::new(format!("guard-app-{seq}")).map_err(|e| {
-                            GuardPortError::MalformedResponse {
-                                detail: e.to_string(),
-                            }
-                        })?;
-                    Ok(GuardEvaluationResponse::RequireApproval {
-                        approval_scope,
-                        decision_ref,
-                        reason,
-                    })
-                }
-                ScriptedGuardOutcome::Unavailable { reason } => {
-                    Ok(GuardEvaluationResponse::Unavailable { reason })
-                }
-                ScriptedGuardOutcome::TimeoutError => {
-                    Err(GuardPortError::Timeout { timeout_ms: 2_000 })
-                }
-                ScriptedGuardOutcome::HangUntilCancelled => {
-                    hang_notify.notified().await;
-                    Err(GuardPortError::Unavailable {
-                        reason: String::from("interrupted"),
-                    })
-                }
-                ScriptedGuardOutcome::Malformed { detail } => {
-                    Err(GuardPortError::MalformedResponse { detail })
-                }
-                ScriptedGuardOutcome::UnsupportedCapability { capability } => {
-                    Ok(GuardEvaluationResponse::UnsupportedCapability {
-                        capability,
-                        detail: String::from("capacité non prise en charge par le double"),
-                    })
-                }
-                ScriptedGuardOutcome::IncompatibleProtocol { expected, observed } => {
-                    Err(GuardPortError::IncompatibleProtocol { expected, observed })
-                }
-            }
-        })
+        Box::pin(resolve_scripted_outcome(outcome, seq, now, hang_notify))
     }
 
     fn revoke_subject<'a>(
