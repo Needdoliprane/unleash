@@ -340,8 +340,9 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     },
   );
 
-  it("ouvre la session en cours et conserve le journal propre à chaque session", async () => {
+  it("privilégie la session active attestée et conserve le journal de chaque session", async () => {
     const user = userEvent.setup();
+    const unknownId = "00000000-0000-4000-8000-000000000234";
     const runningId = "00000000-0000-4000-8000-000000000230";
     const closedId = "00000000-0000-4000-8000-000000000231";
     const transport = new FixtureTransport({
@@ -349,6 +350,12 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
         ListProjects: query([{ project_id: GENERATION, name: "Atlas" }]),
         ListProcesses: query({
           items: [
+            {
+              terminal_id: unknownId,
+              process_run_uuid: "00000000-0000-4000-8000-000000000235",
+              cwd_canonical: "/projets/atlas/atelier-sans-statut",
+              lease_id: GENERATION,
+            },
             {
               terminal_id: closedId,
               process_run_uuid: "00000000-0000-4000-8000-000000000232",
@@ -361,7 +368,8 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
               process_run_uuid: "00000000-0000-4000-8000-000000000233",
               cwd_canonical: "/projets/atlas/atelier-actif",
               worktree: GENERATION,
-              state: "running",
+              lease_id: GENERATION,
+              state: "live",
             },
           ],
         }),
@@ -377,6 +385,9 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     render(<TerminalsSpace transport={transport} />);
     const sessions = await screen.findByRole("combobox", { name: "Session" });
     expect(sessions).toHaveValue("atelier-actif");
+    expect(screen.getByText("En cours", { exact: true })).toBeVisible();
+    expect(screen.getByTestId("terminals-pty-input")).toBeEnabled();
+    expect(screen.queryByText("Lecture seule", { exact: true })).not.toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Vue émulateur terminal" })).toBeVisible();
     await user.click(screen.getByText("Sortie en texte", { selector: "summary" }));
     const mirror = screen.getByLabelText("Journal textuel borné du terminal");
@@ -400,6 +411,15 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     await waitFor(() => {
       expect(mirror).toHaveTextContent("Sortie session fermée");
     });
+    expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
+
+    sessions.focus();
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: /atelier-sans-statut/ }));
+    expect(sessions).toHaveValue("atelier-sans-statut");
+    expect(screen.getByText("État inconnu", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Prendre le contrôle" })).toBeDisabled();
+    expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
   });
 
   it("présente le terminal en premier et laisse les sauvegardes repliées jusqu’à leur ouverture", async () => {

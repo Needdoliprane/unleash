@@ -4,6 +4,7 @@ import {
   asOptionalRecord,
   asRecord,
   decodeRecordList,
+  formatEnumLabel,
   isValidUuid,
   readNumber,
   readOptionalString,
@@ -46,6 +47,23 @@ export type ReconcileOutcomeChoice =
 export type HumanDispositionChoice =
   "" | "abandon_effect" | "accept_risk_retry" | "external_effect_confirmed_by_evidence";
 
+export function isActiveProcessState(state: string): boolean {
+  return state === "live" || state === "running";
+}
+
+export function formatProcessState(state: string): string {
+  switch (state) {
+    case "live":
+      return formatEnumLabel("running");
+    case "exited":
+      return "Terminé";
+    case "unknown":
+      return "État inconnu";
+    default:
+      return formatEnumLabel(state);
+  }
+}
+
 export function decodeProcesses(value: unknown): ProcessRow[] {
   return decodeRecordList(value, ["processes", "items"]).map((rec, idx) => {
     const terminalId = readOptionalString(rec, "terminal_id");
@@ -69,7 +87,7 @@ export function decodeProcesses(value: unknown): ProcessRow[] {
       fence,
       controlRevision: readNumber(rec, "control_revision", readNumber(rec, "revision", fence)),
       nextInputSeq: readNumber(rec, "next_input_seq", 1),
-      state: readString(rec, "state", "running"),
+      state: readOptionalString(rec, "state") ?? "unknown",
     };
   });
 }

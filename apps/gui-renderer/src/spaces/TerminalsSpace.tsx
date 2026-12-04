@@ -22,6 +22,8 @@ import {
   decodeProcesses,
   decodeRecovery,
   decodeTerminalLog,
+  formatProcessState,
+  isActiveProcessState,
   type HumanDispositionChoice,
   type ReconcileOutcomeChoice,
 } from "./terminals/terminalReads";
@@ -100,7 +102,7 @@ export function TerminalsSpace({
       }
     }
     return (
-      processes.find((process) => process.terminalId && process.state === "running") ??
+      processes.find((process) => process.terminalId && isActiveProcessState(process.state)) ??
       processes.find((process) => process.terminalId) ??
       processes[0] ??
       null
@@ -187,7 +189,7 @@ export function TerminalsSpace({
       fence: selectedProcess.fence,
       controlRevision: selectedProcess.controlRevision,
       nextInputSeq: selectedProcess.nextInputSeq,
-      attached: selectedProcess.leaseId !== null,
+      attached: isActiveProcessState(selectedProcess.state) && selectedProcess.leaseId !== null,
       initialLines: logLines,
     };
   }, [activeProject, logLines, selectedProcess]);
@@ -197,15 +199,18 @@ export function TerminalsSpace({
       : demoMode
         ? M0_TERMINAL_INITIAL
         : liveTerminal;
-  const canControlTerminal = Boolean(
+  const hasTerminalTarget = Boolean(
     activeProject &&
     processesRead.state === "ready" &&
     selectedProcess?.terminalId &&
     isValidUuid(selectedProcess.processRunUuid),
   );
-  const canUseLease = Boolean(canControlTerminal && selectedProcess?.leaseId);
+  const isProcessActive = selectedProcess ? isActiveProcessState(selectedProcess.state) : false;
+  const canControlTerminal = hasTerminalTarget && isProcessActive;
+  const hasControlLease = Boolean(hasTerminalTarget && selectedProcess?.leaseId);
+  const canUseLease = isProcessActive && hasControlLease;
   const canReconcileProcess = Boolean(
-    canControlTerminal &&
+    hasTerminalTarget &&
     selectedRecoveryItem &&
     selectedRecoveryItem.lastDispatchId &&
     isValidUuid(selectedRecoveryItem.lastDispatchId),
@@ -246,7 +251,7 @@ export function TerminalsSpace({
                   value={selectedProcess?.processRunUuid ?? ""}
                   options={items.map((proc, index) => ({
                     label: proc.label ?? `Session ${String(index + 1)}`,
-                    description: formatEnumLabel(proc.state),
+                    description: formatProcessState(proc.state),
                     value: proc.processRunUuid,
                     keywords: [proc.worktree, proc.processRunUuid, proc.directory],
                   }))}
@@ -259,14 +264,12 @@ export function TerminalsSpace({
           ) : null}
           {selectedProcess ? (
             <div className="terminal-path" aria-label="État de la session">
-              <span className="badge">{formatEnumLabel(selectedProcess.state)}</span>
-              <span
-                className={
-                  selectedProcess.leaseId ? "badge badge-success" : "badge badge-attention"
-                }
-              >
-                {selectedProcess.leaseId ? "Contrôle attribué" : "Contrôle requis"}
-              </span>
+              <span className="badge">{formatProcessState(selectedProcess.state)}</span>
+              {isProcessActive ? (
+                <span className={hasControlLease ? "badge badge-success" : "badge badge-attention"}>
+                  {hasControlLease ? "Contrôle attribué" : "Contrôle requis"}
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -309,7 +312,7 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!canUseLease}
+                isDisabled={!hasControlLease}
                 onPress={() => {
                   if (!activeProject || !selectedProcess.terminalId || !selectedProcess.leaseId) {
                     return;
@@ -331,7 +334,7 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!canControlTerminal}
+                isDisabled={!hasTerminalTarget}
                 onPress={() => {
                   if (!activeProject || !selectedProcess.terminalId) {
                     return;
@@ -459,9 +462,7 @@ export function TerminalsSpace({
                   className="control-input mono"
                   data-testid="terminals-pty-input"
                   value={ptyInput}
-                  placeholder={
-                    canUseLease ? "Saisir une commande" : "Prenez le contrôle pour écrire"
-                  }
+                  placeholder={canUseLease ? "Saisir une commande" : undefined}
                   disabled={!canUseLease}
                   onChange={(e) => {
                     const value = e.currentTarget.value;

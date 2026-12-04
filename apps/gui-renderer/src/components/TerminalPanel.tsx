@@ -67,7 +67,7 @@ export function TerminalPanel({
     lines: string[];
   }>({ key: "", lines: [] });
   const [lastReceipt, setLastReceipt] = useState<CommandReceipt | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>("Lecture seule");
+  const [statusMessage, setStatusMessage] = useState<string>("Lecture bornée active");
 
   const terminalKey = terminal
     ? `${terminal.terminalId ?? "proc"}:${terminal.processRunUuid}:${String(terminal.fence)}`
@@ -219,11 +219,13 @@ export function TerminalPanel({
             </p>
           </details>
         </div>
-        <div className="header-meta">
-          <span className="badge" role="status">
-            {statusMessage}
-          </span>
-        </div>
+        {showInput ? (
+          <div className="header-meta">
+            <span className="badge" role="status">
+              {statusMessage}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div
