@@ -144,23 +144,19 @@ impl TuiEditor {
         let idx = self.char_index_at_cursor();
         self.rope.insert(idx, &clean);
 
-        for ch in clean.chars() {
-            if ch == '\n' {
-                self.cursor_line = self.cursor_line.saturating_add(1);
-                self.cursor_grapheme_col = 0;
-            }
-        }
-        if let Some(last_segment) = clean.rsplit('\n').next()
-            && !last_segment.is_empty()
-        {
-            if clean.contains('\n') {
-                self.cursor_grapheme_col = last_segment.graphemes(true).count();
-            } else {
-                self.cursor_grapheme_col = self
-                    .cursor_grapheme_col
-                    .saturating_add(last_segment.graphemes(true).count());
-            }
-        }
+        let insertion_end = idx.saturating_add(clean.chars().count());
+        self.cursor_line = self.rope.char_to_line(insertion_end);
+        let line_start = self.rope.line_to_char(self.cursor_line);
+        let offset = insertion_end.saturating_sub(line_start);
+        let line = self.line_string_without_newline(self.cursor_line);
+        let byte_offset = line
+            .char_indices()
+            .nth(offset)
+            .map_or(line.len(), |(i, _)| i);
+        self.cursor_grapheme_col = line
+            .grapheme_indices(true)
+            .take_while(|(start, _)| *start < byte_offset)
+            .count();
         self.clamp_cursor();
     }
 

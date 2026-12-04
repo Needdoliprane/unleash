@@ -140,9 +140,16 @@ fn byte_index_at_grapheme(s: &str, grapheme_idx: usize) -> usize {
 }
 
 fn insert_graphemes_at(buf: &mut String, cursor: &mut usize, text: &str) {
+    if text.is_empty() {
+        return;
+    }
     let idx = byte_index_at_grapheme(buf, *cursor);
     buf.insert_str(idx, text);
-    *cursor = cursor.saturating_add(grapheme_len(text));
+    let insertion_end = idx.saturating_add(text.len());
+    *cursor = buf
+        .grapheme_indices(true)
+        .take_while(|(start, _)| *start < insertion_end)
+        .count();
 }
 
 fn backspace_grapheme(buf: &mut String, cursor: &mut usize) -> bool {
