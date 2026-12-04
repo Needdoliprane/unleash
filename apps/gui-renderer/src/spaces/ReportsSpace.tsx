@@ -5,11 +5,7 @@ import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
-import {
-  decodeReportSummaryList,
-  reportSnapshotToMarkdownAst,
-  type ReportSummaryProjection,
-} from "../ipc/connectedProjections";
+import { reportSnapshotToMarkdownAst } from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -20,6 +16,16 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import { ReportComparison } from "./ReportComparison";
 import { CatalogDetails, CatalogHeader, CatalogMeta, CatalogStatus } from "./catalogPresentation";
 import {
+  decodeReportChoices,
+  decodeReportSnapshot,
+  reportDate,
+  reportScopeLabel,
+  reportStatusLabel,
+  reportTitle,
+  type ReportChoice,
+  type ReportSection,
+} from "./reportPresentation";
+import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
@@ -27,29 +33,24 @@ import {
   useSpaceCommand,
 } from "./shared";
 
-const reportScopes: Readonly<Record<string, string>> = {
-  project: "Projet",
-  mission: "Mission",
-  run: "Exécution",
-  goal: "Objectif",
-  automation: "Automatisation",
-};
-
 function ReportStatus({ status }: { status: string }) {
-  if (status === "complete") return <CatalogStatus label="Complet" tone="success" />;
-  if (status.includes("unknown"))
-    return <CatalogStatus label="Résultat incertain" tone="attention" />;
-  if (status === "partial") return <CatalogStatus label="Partiel" tone="attention" />;
-  return <CatalogStatus label={status} />;
+  return (
+    <CatalogStatus
+      label={reportStatusLabel(status)}
+      tone={status === "complete" ? "success" : "attention"}
+    />
+  );
 }
 
 function ReportList({
   reports,
   selectedReport,
+  projectName,
   onSelect,
 }: {
-  reports: readonly ReportSummaryProjection[];
-  selectedReport: ReportSummaryProjection | null;
+  reports: readonly ReportChoice[];
+  selectedReport: ReportChoice | null;
+  projectName: string | null;
   onSelect: (id: string | null) => void;
 }) {
   return (
@@ -59,8 +60,8 @@ function ReportList({
           label="Rechercher un rapport"
           options={reports.map((report) => ({
             value: report.reportId,
-            label: report.title,
-            description: reportScopes[report.scope] ?? report.scope,
+            label: reportTitle(report.title, report.scope, report.reportId, projectName),
+            description: reportDate(report.capturedAt) ?? reportScopeLabel(report.scope),
             keywords: [report.reportId],
           }))}
           value={selectedReport?.reportId ?? ""}
@@ -79,16 +80,34 @@ function ReportList({
                 onSelect(item.reportId);
               }}
             >
-              <div className="catalog-row-name">
-                <strong>{item.title === item.reportId ? "Rapport du projet" : item.title}</strong>
-                <span className="catalog-caption">{reportScopes[item.scope] ?? "Rapport"}</span>
-              </div>
+              <span className="catalog-row-name">
+                <strong>{reportTitle(item.title, item.scope, item.reportId, projectName)}</strong>
+                <span className="catalog-caption">
+                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
+                </span>
+              </span>
               <ReportStatus status={item.status} />
             </Button>
           </li>
         ))}
       </ul>
     </>
+  );
+}
+
+function SnapshotSectionView({ section }: { section: ReportSection }) {
+  return (
+    <section className="catalog-pane" aria-label={section.label}>
+      <h3>{section.label}</h3>
+      {section.status && section.status !== "complete" ? (
+        <ReportStatus status={section.status} />
+      ) : null}
+      {section.measures.length > 0 ? (
+        <CatalogMeta rows={section.measures.map((item) => [item.label, item.value])} />
+      ) : (
+        <p className="catalog-caption">Aucune mesure projetée pour cette section.</p>
+      )}
+    </section>
   );
 }
 
@@ -113,11 +132,12 @@ export function ReportsSpace({
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
+  const projectName = projectsDir.selectedProject?.name ?? null;
   const req = useMemo<GuiQueryInput | null>(
     () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
     [activeProject, daemonReady],
   );
-  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportSummaryList, attempt);
+  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportChoices, attempt);
   const refresh = useCallback(() => {
     setAttempt((number) => number + 1);
   }, []);
@@ -142,17 +162,27 @@ export function ReportsSpace({
     transport,
     "GetReportSnapshot",
     snapshotReq,
-    reportSnapshotToMarkdownAst,
+    decodeReportSnapshot,
     attempt,
   );
+  const snapshot = snapshotRead.state === "ready" ? snapshotRead.data : null;
+  const outcome = snapshot?.sections.find((section) => section.key === "outcome");
+  const supportingSections =
+    snapshot?.sections.filter((section) => section.key !== "outcome") ?? [];
+  const snapshotRows = snapshot?.rows.filter((row) => row.evidenceRef !== null) ?? [];
   const effectiveDiff = providedDiff !== undefined ? providedDiff : demoDiff;
   const effectiveAst =
     providedAst !== undefined
       ? providedAst
       : demoMode
         ? demoAst
-        : snapshotRead.state === "ready"
-          ? snapshotRead.data
+        : snapshot
+          ? reportSnapshotToMarkdownAst({
+              title: reportTitle(snapshot.title, snapshot.scope, snapshot.id, projectName),
+              scope: reportScopeLabel(snapshot.scope),
+              status: reportStatusLabel(snapshot.status),
+              rows: snapshot.rows.map((row) => ({ key: row.key, verdict: row.verdict })),
+            })
           : null;
   const busy = cmd.state.kind === "submitting";
   const actionsEnabled = Boolean(
@@ -227,6 +257,7 @@ export function ReportsSpace({
                 <ReportList
                   reports={items}
                   selectedReport={selectedReport}
+                  projectName={projectName}
                   onSelect={setSelectedReportId}
                 />
               )}
@@ -252,6 +283,21 @@ export function ReportsSpace({
                 }
               />
             )}
+            {outcome ? <SnapshotSectionView section={outcome} /> : null}
+            {snapshot?.missing.length ? (
+              <p className="catalog-pane" role="status">
+                {snapshot.missing.length === 1
+                  ? "Une source indisponible pour ce rapport."
+                  : `${String(snapshot.missing.length)} sources indisponibles pour ce rapport.`}
+              </p>
+            ) : null}
+            {supportingSections.length > 0 ? (
+              <CatalogDetails title="Autres sections du rapport">
+                {supportingSections.map((section) => (
+                  <SnapshotSectionView key={section.key} section={section} />
+                ))}
+              </CatalogDetails>
+            ) : null}
             {selectedReport ? (
               <section className="catalog-pane" aria-label="Actions pour le rapport sélectionné">
                 <div className="space-actions">
@@ -288,7 +334,9 @@ export function ReportsSpace({
                     key={selectedReport.reportId}
                     transport={transport}
                     projectId={activeProject}
+                    projectName={projectName}
                     reportId={selectedReport.reportId}
+                    leftSnapshot={snapshot}
                     reports={reports}
                     attempt={attempt}
                   />
@@ -319,6 +367,9 @@ export function ReportsSpace({
                   <CatalogMeta
                     rows={[
                       ["Identifiant", selectedReport.reportId],
+                      ["Sujet", snapshot?.subject],
+                      ["Empreinte", snapshot?.contentHash],
+                      ["Séquence de capture", snapshot?.sequence],
                       ["Portée", selectedReport.scope],
                       ["Révision", selectedReport.revision],
                       ["Format", selectedReport.format],
@@ -327,6 +378,16 @@ export function ReportsSpace({
                       ["Coût rapporté", selectedReport.costSummary],
                     ]}
                   />
+                  {snapshot?.missing.length ? (
+                    <ul>
+                      {snapshot.missing.map((source) => (
+                        <li key={source}>{source}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {snapshotRows.length ? (
+                    <CatalogMeta rows={snapshotRows.map((row) => [row.key, row.evidenceRef])} />
+                  ) : null}
                 </CatalogDetails>
               </section>
             ) : null}

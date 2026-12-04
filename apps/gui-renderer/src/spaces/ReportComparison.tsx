@@ -3,10 +3,17 @@
 import { useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
-import type { ReportSummaryProjection } from "../ipc/connectedProjections";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { CatalogDetails } from "./catalogPresentation";
+import { CatalogDetails, CatalogMeta, CatalogStatus } from "./catalogPresentation";
+import {
+  decodeReportSnapshot,
+  reportDate,
+  reportSectionLabel,
+  reportTitle,
+  type ReportChoice,
+  type ReportSnapshot,
+} from "./reportPresentation";
 import {
   QueryStateView,
   asRecord,
@@ -15,15 +22,33 @@ import {
   readString,
 } from "./shared";
 
+const comparisonLabels = new Map([
+  ["unchanged", "Inchangée"],
+  ["modified", "Modifiée"],
+  ["added", "Ajoutée"],
+  ["removed", "Retirée"],
+  ["unavailable", "Indisponible"],
+]);
+
 function decodeComparison(value: unknown) {
   const page = asRecord(value);
   return {
-    entries: decodeRecordList(value, ["entries"]).map((record) => ({
-      key: readString(record, "key", "Ligne"),
-      summary: readString(record, "summary"),
-      before: readOptionalString(record, "left_verdict"),
-      after: readOptionalString(record, "right_verdict"),
-    })),
+    entries: decodeRecordList(value, ["entries"]).map((record) => {
+      const key = readString(record, "key", "Ligne");
+      const summary = readString(record, "summary");
+      const prefix = `${key} (`;
+      const status =
+        summary.startsWith(prefix) && summary.endsWith(")") ? summary.slice(prefix.length, -1) : "";
+      return {
+        key,
+        label: reportSectionLabel(key),
+        status,
+        statusLabel: comparisonLabels.get(status),
+        summary,
+        before: readOptionalString(record, "left_verdict"),
+        after: readOptionalString(record, "right_verdict"),
+      };
+    }),
     missing: Array.isArray(page.missing_sections)
       ? page.missing_sections.filter((item): item is string => typeof item === "string")
       : [],
@@ -32,17 +57,36 @@ function decodeComparison(value: unknown) {
   };
 }
 
+function changedMeasures(
+  section: string,
+  left: ReportSnapshot | null,
+  right: ReportSnapshot | null,
+) {
+  const before = left?.sections.find((item) => item.key === section)?.measures ?? [];
+  const after = right?.sections.find((item) => item.key === section)?.measures ?? [];
+  return before.flatMap((measure) => {
+    const compared = after.find((item) => item.key === measure.key);
+    return compared && compared.value !== measure.value
+      ? [[measure.label, `${String(measure.value)} → ${String(compared.value)}`] as const]
+      : [];
+  });
+}
+
 export function ReportComparison({
   transport,
   reports,
   reportId,
   projectId,
+  projectName,
+  leftSnapshot,
   attempt,
 }: {
   transport: TransportAdapter;
-  reports: readonly ReportSummaryProjection[];
+  reports: readonly ReportChoice[];
   reportId: string;
   projectId: string;
+  projectName: string | null;
+  leftSnapshot: ReportSnapshot | null;
   attempt: number;
 }) {
   const [selection, setSelection] = useState({ rightId: "", cursor: null as string | null });
@@ -71,6 +115,22 @@ export function ReportComparison({
     decodeComparison,
     attempt + retry,
   );
+  const comparisonSnapshotReq = useMemo<GuiQueryInput | null>(
+    () => (rightSelected ? { project_id: projectId, payload: { report_id: rightId } } : null),
+    [projectId, rightId, rightSelected],
+  );
+  const comparisonSnapshot = useIpcRead(
+    transport,
+    "GetReportSnapshot",
+    comparisonSnapshotReq,
+    decodeReportSnapshot,
+    attempt + retry,
+  );
+  const rightSnapshot =
+    comparisonSnapshot.state === "ready" && comparisonSnapshot.data.id === rightId
+      ? comparisonSnapshot.data
+      : null;
+  const left = leftSnapshot?.id === reportId ? leftSnapshot : null;
 
   return (
     <CatalogDetails title="Comparer avec un autre rapport">
@@ -78,7 +138,8 @@ export function ReportComparison({
         label="Rapport de comparaison"
         options={candidates.map((report) => ({
           value: report.reportId,
-          label: report.title,
+          label: reportTitle(report.title, report.scope, report.reportId, projectName),
+          description: reportDate(report.capturedAt),
           keywords: [report.reportId],
         }))}
         value={rightSelected ? rightId : ""}
@@ -98,24 +159,42 @@ export function ReportComparison({
           }}
         >
           {(page) => (
-            <>
+            <section className="catalog-stack" aria-label="Résultats de la comparaison">
               {page.missing.length > 0 ? (
-                <p role="status">Sections indisponibles · {page.missing.join(", ")}</p>
+                <p role="status">
+                  {page.missing.length === 1
+                    ? "Une source indisponible pour la comparaison."
+                    : `${String(page.missing.length)} sources indisponibles pour la comparaison.`}
+                </p>
               ) : null}
               {page.truncated ? <p role="status">Comparaison partielle.</p> : null}
               {page.entries.length > 0 ? (
                 <ul className="catalog-list">
-                  {page.entries.map((entry, index) => (
-                    <li key={`${entry.key}-${String(index)}`} className="catalog-row">
-                      <div className="catalog-row-name">
-                        <strong>{entry.key}</strong>
-                        <span className="catalog-caption">{entry.summary}</span>
-                      </div>
-                      <span>
-                        {entry.before ?? "Absent"} → {entry.after ?? "Absent"}
-                      </span>
-                    </li>
-                  ))}
+                  {page.entries.map((entry, index) => {
+                    const measures =
+                      entry.status === "modified"
+                        ? changedMeasures(entry.key, left, rightSnapshot)
+                        : [];
+                    return (
+                      <li key={`${entry.key}-${String(index)}`}>
+                        <div className="catalog-row">
+                          <div className="catalog-row-name">
+                            <strong>{entry.label}</strong>
+                            {entry.statusLabel ? null : (
+                              <span className="catalog-caption">{entry.summary}</span>
+                            )}
+                          </div>
+                          {entry.statusLabel ? (
+                            <CatalogStatus
+                              label={entry.statusLabel}
+                              tone={entry.status === "unchanged" ? "neutral" : "attention"}
+                            />
+                          ) : null}
+                        </div>
+                        {measures.length > 0 ? <CatalogMeta rows={measures} /> : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : (
                 <p>Aucun écart observé dans cette page.</p>
@@ -144,7 +223,30 @@ export function ReportComparison({
                   ) : null}
                 </div>
               ) : null}
-            </>
+              {page.missing.length > 0 ||
+              page.entries.some((entry) => entry.before || entry.after) ? (
+                <CatalogDetails title="Détails techniques de la comparaison">
+                  {page.entries.map((entry, index) => (
+                    <div className="catalog-stack" key={`${entry.key}-${String(index)}`}>
+                      <strong>{entry.label}</strong>
+                      <CatalogMeta
+                        rows={[
+                          ["Rapport ouvert", entry.before],
+                          ["Second rapport", entry.after],
+                        ]}
+                      />
+                    </div>
+                  ))}
+                  {page.missing.length > 0 ? (
+                    <ul>
+                      {page.missing.map((source, index) => (
+                        <li key={index}>{source}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </CatalogDetails>
+              ) : null}
+            </section>
           )}
         </QueryStateView>
       ) : null}
