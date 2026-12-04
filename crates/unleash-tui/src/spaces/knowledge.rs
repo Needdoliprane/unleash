@@ -170,7 +170,14 @@ impl KnowledgeState {
                 KeyFlow::Handled
             }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
+                let Some(project_id) = state.spaces.overview.selected_project else {
+                    let _ =
+                        request_query(transport, OperationName::ListAssignments, None, Map::new());
+                    state.status_line = String::from(
+                        "Knowledge : sélectionner un projet dans Overview pour rechercher",
+                    );
+                    return KeyFlow::Handled;
+                };
                 let mut payload = Map::new();
                 if !state.filter_query.trim().is_empty() {
                     payload.insert(
@@ -181,13 +188,13 @@ impl KnowledgeState {
                 let sent = request_query(
                     transport,
                     OperationName::SearchKnowledge,
-                    project_id,
+                    Some(project_id),
                     payload,
                 );
                 let _ = request_query(
                     transport,
                     OperationName::ListAssignments,
-                    project_id,
+                    Some(project_id),
                     Map::new(),
                 );
                 if sent {

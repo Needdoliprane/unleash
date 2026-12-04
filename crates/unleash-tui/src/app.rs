@@ -143,7 +143,13 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::SearchRoles, project_id, Map::new());
         }
         Space::Knowledge => {
-            send_q(OperationName::SearchKnowledge, project_id, Map::new());
+            if project_id.is_some() {
+                send_q(OperationName::SearchKnowledge, project_id, Map::new());
+            } else {
+                state.status_line = String::from(
+                    "Knowledge : sélectionner un projet dans Overview pour rechercher",
+                );
+            }
             send_q(OperationName::ListAssignments, project_id, Map::new());
         }
         Space::Activity => {
