@@ -12,6 +12,15 @@ const MODEL: &str = "smollm2:135m";
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 async fn chat(prompt: &str, limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    let request = json!({
+        "model": MODEL, "stream": true,
+        "messages": [{"role":"user","content":prompt}],
+        "options": {"temperature":0, "num_predict":limit}
+    });
+    Ok(send_request(&request).await?.error_for_status()?)
+}
+
+async fn send_request(request: &Value) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
     let port: u16 = std::env::var("UNLEASH_TEST_OLLAMA_PORT")
         .unwrap_or_else(|_| "11434".to_owned())
         .parse()?;
@@ -20,18 +29,12 @@ async fn chat(prompt: &str, limit: u32) -> Result<reqwest::Response, Box<dyn std
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()?;
-    let request = json!({
-        "model": MODEL, "stream": true,
-        "messages": [{"role":"user","content":prompt}],
-        "options": {"temperature":0, "num_predict":limit}
-    });
     Ok(client
         .post(format!("http://127.0.0.1:{port}/api/chat"))
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&request)?)
+        .body(serde_json::to_vec(request)?)
         .send()
-        .await?
-        .error_for_status()?)
+        .await?)
 }
 
 #[tokio::test]
@@ -138,6 +141,39 @@ async fn local_ollama_e2e_plain_answer_does_not_propose_a_tool() -> TestResult {
         text.len(),
         tools.len(),
         usage.output
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+async fn local_ollama_e2e_unsupported_tool_is_a_request_refusal() -> TestResult {
+    use unleash_model_router::provider_answer::{
+        ProviderAnswer, ProviderRefusal, classify_provider_answer,
+    };
+
+    let response = send_request(&json!({
+        "model": MODEL, "stream": true,
+        "messages": [{"role":"user","content":"Call the synthetic_color tool with color blue."}],
+        "tools": [{"type":"function","function":{
+            "name":"synthetic_color","description":"Synthetic colour label",
+            "parameters":{"type":"object","properties":{"color":{"type":"string"}},"required":["color"]}
+        }}],
+        "options":{"temperature":0,"num_predict":24}
+    })).await?;
+    let status = response.status().as_u16();
+    let body: Value = serde_json::from_slice(&response.bytes().await?)?;
+    assert!(
+        body.get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("does not support tools"))
+    );
+    assert_eq!(
+        classify_provider_answer(status),
+        ProviderAnswer::Refused {
+            refusal: ProviderRefusal::RequestRejected,
+            status: 400,
+        }
     );
     Ok(())
 }
