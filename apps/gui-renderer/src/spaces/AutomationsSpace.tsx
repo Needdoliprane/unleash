@@ -10,6 +10,23 @@ import { setupWorkflowGraph } from "../components/workflows/workflowGraphModel";
 import { profilePage } from "../ipc/providerProfileViews";
 import { AutomationDataTools } from "../components/workflows/AutomationDataTools";
 import { modeBadge } from "../components/workflows/automationLabels";
+import { GuidedTemplatePicker } from "../components/workflows/GuidedTemplatePicker";
+import {
+  decodeGuidedValidationResult,
+  decodeSourceOptions,
+  decodeTemplates,
+  defaultFieldsForTemplate,
+  extractPreviewRevision,
+  extractValidationIdFromReceipt,
+  mapModeToModelPolicy,
+  normalizePolicyChoice,
+  parseOptionalMicros,
+  parseParametersObject,
+  readStringArray,
+  splitNonEmptyLines,
+  stringListField,
+  type ValidationReportSummary,
+} from "../components/workflows/guidedSetupViews";
 import {
   clearLastGuidedDraftId,
   getLastGuidedDraftId,
@@ -26,15 +43,11 @@ import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
-  QueryStateView,
   asOptionalRecord,
   asRecord,
-  decodeProjectList,
-  decodeRecordList,
   extractErrorDetails,
   formatEnumLabel,
   isSuccessReceiptState,
-  readNumber,
   readOptionalNumber,
   readOptionalString,
   readString,
@@ -49,38 +62,11 @@ export type GuidedResumeTarget = {
   readonly nonce: number;
 };
 
-type TemplateRow = {
-  readonly id: string;
-  readonly version: number;
-  readonly mode: string | null;
-  readonly status: string;
-  readonly label: string;
-  readonly summary: string;
-  readonly prerequisites: readonly string[];
-  readonly requiredSources: readonly string[];
-  readonly recommended: boolean;
-};
-
 type SetupPreviewState =
   | { readonly status: "idle" }
   | { readonly status: "loading" }
   | { readonly status: "ready"; readonly data: Record<string, unknown> }
   | { readonly status: "error"; readonly message: string };
-
-type ValidationStatusKind = "valid" | "invalid" | "needs_prerequisites" | "unknown";
-
-type ValidationDiagnosticItem = {
-  readonly code: string;
-  readonly path: string;
-  readonly severity: string;
-  readonly message: string;
-};
-
-type ValidationReportSummary = {
-  readonly status: ValidationStatusKind;
-  readonly diagnostics: readonly ValidationDiagnosticItem[];
-  readonly missingPrerequisites: readonly string[];
-};
 
 type GuidedDraftLifecycleState = "uncreated" | "draft" | "applied";
 
@@ -98,170 +84,6 @@ type GuidedReceiptRejection = {
 };
 
 type StepNumber = 1 | 2 | 3 | 4 | 5;
-
-const Q20_TEMPLATE_META: Readonly<
-  Record<string, { label: string; summary: string; recommended?: boolean }>
-> = {
-  "template.reconcile-csv": {
-    label: "Rapprocher deux fichiers CSV",
-    summary: "Sans dépôt ni agent · complétion mécanique",
-    recommended: true,
-  },
-  "template.replay-rows": {
-    label: "Rejouer une procédure publiée ligne par ligne",
-    summary: "Profil v1.2 for_each · runtime navigateur si requis",
-  },
-  "template.supervised-report": {
-    label: "Rapport avec supervision par blocs",
-    summary: "Max 1 appel / 1 USD · fournisseur actif requis",
-  },
-  "template.learn-browser": {
-    label: "Apprendre une procédure navigateur",
-    summary: "Mandat de conception 2 USD · runtime navigateur requis",
-  },
-  "template.dev-merge-only": {
-    label: "Développer puis intégrer (merge-only)",
-    summary: "Workflow de développement sans test ni audit imposé · dépôt enregistré requis",
-  },
-  "template.dev-feature": {
-    label: "Feature parallèle et intégration décidée",
-    summary: "Workflow de développement parallèle · dépôt enregistré requis",
-  },
-};
-
-const prerequisiteLabels = new Map([
-  ["registered_repository", "Dépôt Git enregistré"],
-  ["active_provider_profile", "Profil de modèle actif"],
-  ["browser_runtime", "Navigateur configuré"],
-  ["published_workflow", "Workflow publié"],
-]);
-
-function prerequisiteLabel(reference: string) {
-  return prerequisiteLabels.get(reference) ?? formatEnumLabel(reference);
-}
-
-function decodeTemplates(value: unknown): TemplateRow[] {
-  const rows = decodeRecordList(value, ["templates", "items"]);
-  return rows.map((row) => {
-    const id = readOptionalString(row, "template_id") ?? readOptionalString(row, "id");
-    if (!id) {
-      throw new Error("template_id absent");
-    }
-    const meta = Q20_TEMPLATE_META[id];
-    const mode = readOptionalString(row, "mode") ?? readOptionalString(row, "model_policy");
-    const prerequisites = Array.isArray(row.prerequisites)
-      ? row.prerequisites.filter((item): item is string => typeof item === "string")
-      : [];
-    return {
-      id,
-      version: readNumber(row, "version", 1),
-      mode,
-      status: readString(row, "status", "ready"),
-      label: readOptionalString(row, "label") ?? meta?.label ?? id,
-      summary: meta?.summary ?? readOptionalString(row, "description") ?? "Préparation guidée",
-      prerequisites,
-      requiredSources: readStringArray(row, "required_sources"),
-      recommended: row.recommended === true || meta?.recommended === true,
-    };
-  });
-}
-
-function splitNonEmptyLines(raw: string): string[] {
-  return raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-}
-
-function parseParametersObject(
-  raw: string,
-): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: true, value: {} };
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { ok: false, error: "Les paramètres doivent être un objet JSON (ex: {})." };
-    }
-    return { ok: true, value: parsed as Record<string, unknown> };
-  } catch {
-    return { ok: false, error: "JSON des paramètres invalide." };
-  }
-}
-
-function parseOptionalMicros(
-  raw: string,
-): { ok: true; value: number | null } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: true, value: null };
-  }
-  const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num < 0) {
-    return { ok: false, error: "Le budget maximal doit être un entier >= 0 (micro-USD)." };
-  }
-  return { ok: true, value: num };
-}
-
-function mapModeToModelPolicy(mode: string | null): "forbidden" | "allowed_bounded" | null {
-  if (mode === "forbidden" || mode === "replay_forbidden" || mode === "replay") {
-    return "forbidden";
-  }
-  if (
-    mode === "supervised" ||
-    mode === "allowed_bounded" ||
-    mode === "dev_workflow" ||
-    mode === "development"
-  ) {
-    return "allowed_bounded";
-  }
-  return null;
-}
-
-function normalizePolicyChoice(raw: string | null): GuidedPolicyModeChoice {
-  if (raw === "forbidden" || raw === "supervised" || raw === "dev_workflow") {
-    return raw;
-  }
-  if (raw === "allowed_bounded") {
-    return "supervised";
-  }
-  return "";
-}
-
-function extractValidationIdFromReceipt(receipt: CommandReceipt | null): string | null {
-  if (!receipt?.result_ref) {
-    return null;
-  }
-  const prefix = "guided-validation:";
-  if (receipt.result_ref.startsWith(prefix)) {
-    const id = receipt.result_ref.slice(prefix.length).trim();
-    return id.length > 0 ? id : null;
-  }
-  return null;
-}
-
-function extractPreviewRevision(data: Record<string, unknown>): number | null {
-  const direct = readOptionalNumber(data, "draft_revision");
-  if (direct !== null && direct > 0) {
-    return direct;
-  }
-  const inputRefs = Array.isArray(data.input_refs) ? data.input_refs : [];
-  for (const entry of inputRefs) {
-    const rec = asOptionalRecord(entry);
-    if (rec && readOptionalString(rec, "kind") === "guided_setup_draft") {
-      const verStr = readOptionalString(rec, "version");
-      if (verStr) {
-        const parsed = Number(verStr);
-        if (Number.isSafeInteger(parsed) && parsed > 0) {
-          return parsed;
-        }
-      }
-    }
-  }
-  return null;
-}
 
 function isGuidedStaleError(details: {
   code: string | null;
@@ -296,126 +118,6 @@ function isGuidedStaleError(details: {
     msgLower.includes("revision") ||
     msgLower.includes("révision")
   );
-}
-
-function stringListField(rec: Record<string, unknown>, key: string): string | null {
-  const val = rec[key];
-  if (!Array.isArray(val)) {
-    return null;
-  }
-  const items = val.filter((entry): entry is string => typeof entry === "string");
-  return items.join("\n");
-}
-
-function readStringArray(rec: Record<string, unknown>, key: string): string[] {
-  const raw = rec[key];
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
-}
-
-type DecodedGuidedValidation = {
-  readonly validationId: string | null;
-  readonly draftRevision: number | null;
-  readonly contentHash: string | null;
-  readonly previewDigest: string | null;
-  readonly report: ValidationReportSummary;
-};
-
-function defaultFieldsForTemplate(templateId: string): {
-  readonly goalText: string;
-  readonly completionCriteriaText: string;
-  readonly sourcesText: string;
-  readonly parametersJson: string;
-  readonly policyMode: GuidedPolicyModeChoice;
-  readonly providerProfileRef: string;
-  readonly budgetMicrosText: string;
-  readonly policyRefsText: string;
-} {
-  if (templateId === "template.reconcile-csv") {
-    return {
-      goalText: "Rapprocher deux fichiers CSV sans appel modèle",
-      completionCriteriaText: "Écarts rapprochés sans anomalie bloquante",
-      sourcesText: "",
-      parametersJson: "{}",
-      policyMode: "",
-      providerProfileRef: "",
-      budgetMicrosText: "",
-      policyRefsText: "",
-    };
-  }
-  return {
-    goalText: "",
-    completionCriteriaText: "",
-    sourcesText: "",
-    parametersJson: "{}",
-    policyMode: "",
-    providerProfileRef: "",
-    budgetMicrosText: "",
-    policyRefsText: "",
-  };
-}
-
-function decodeGuidedValidationResult(
-  result: unknown,
-  fallbackValidationId: string | null = null,
-): DecodedGuidedValidation {
-  const valRec = asRecord(result);
-  const validationId = readOptionalString(valRec, "validation_id") ?? fallbackValidationId;
-  const rawStatus = readOptionalString(valRec, "status");
-  const status: ValidationStatusKind =
-    rawStatus === "valid" || rawStatus === "invalid" || rawStatus === "needs_prerequisites"
-      ? rawStatus
-      : "unknown";
-  const parsedDiagnostics = Array.isArray(valRec.diagnostics)
-    ? valRec.diagnostics.flatMap((entry) => {
-        const d = asOptionalRecord(entry);
-        if (!d) {
-          return [];
-        }
-        return [
-          {
-            code: readString(d, "code", "DIAGNOSTIC"),
-            path: readString(d, "path", ""),
-            severity: readString(d, "severity", "info"),
-            message: readString(d, "message", ""),
-          },
-        ];
-      })
-    : [];
-  const diagnostics =
-    status === "unknown" && parsedDiagnostics.length === 0
-      ? [
-          {
-            code: "VALIDATION_STATUS_UNKNOWN",
-            path: "status",
-            severity: "error",
-            message: `Statut de validation absent ou inconnu (${rawStatus ?? "absent"}) — application bloquée.`,
-          },
-        ]
-      : parsedDiagnostics;
-  const missingPrerequisites = Array.isArray(valRec.missing_prerequisites)
-    ? valRec.missing_prerequisites.filter((p): p is string => typeof p === "string")
-    : [];
-  return {
-    validationId,
-    draftRevision: readOptionalNumber(valRec, "draft_revision"),
-    contentHash: readOptionalString(valRec, "content_hash"),
-    previewDigest: readOptionalString(valRec, "preview_digest"),
-    report: { status, diagnostics, missingPrerequisites },
-  };
-}
-
-function decodeSourceOptions(value: unknown) {
-  const sources = decodeProjectList([value])[0]?.sources ?? [];
-  return sources
-    .filter((source) => Boolean(source.pathOrUri.trim()))
-    .map((source) => ({
-      value: source.pathOrUri,
-      label: source.label || source.pathOrUri,
-      keywords: [source.pathOrUri],
-    }));
 }
 
 export function AutomationsSpace({
@@ -1782,92 +1484,14 @@ export function AutomationsSpace({
       >
         {step === 1 ? (
           <>
-            <h3>Choisir un modèle</h3>
-            {availableTemplates && availableTemplates.length > 2 ? (
-              <label className="space-field workflow-template-search">
-                <span>Rechercher un modèle</span>
-                <input
-                  type="search"
-                  className="control-input"
-                  value={templateSearch}
-                  onChange={(event) => {
-                    setTemplateSearch(event.currentTarget.value);
-                  }}
-                />
-              </label>
-            ) : null}
-            <QueryStateView
+            <GuidedTemplatePicker
               reading={templatesRead}
-              emptyCheck={(items) => items.length === 0}
-              emptyLabel="Aucun gabarit disponible."
+              selectedId={selectedTemplate}
+              templateSearch={templateSearch}
+              onSearch={setTemplateSearch}
+              onSelect={handleSelectTemplate}
               onRetry={refresh}
-            >
-              {(templates) => {
-                const query = templateSearch.trim().toLocaleLowerCase("fr");
-                const matches = query
-                  ? templates.filter((template) =>
-                      `${template.label} ${template.summary}`
-                        .toLocaleLowerCase("fr")
-                        .includes(query),
-                    )
-                  : templates;
-                if (matches.length === 0)
-                  return <p className="space-empty-note">Aucun modèle correspondant.</p>;
-                const mainTemplate =
-                  matches.find((tpl) => tpl.id === selectedTemplate) ?? matches[0];
-                const visiblePrimary = query ? matches : mainTemplate ? [mainTemplate] : [];
-                const primaryIds = new Set(visiblePrimary.map((tpl) => tpl.id));
-                const otherTemplates = matches.filter((tpl) => !primaryIds.has(tpl.id));
-                const renderTemplateRow = (tpl: TemplateRow) => {
-                  const badge = modeBadge(tpl.mode);
-                  return (
-                    <li
-                      key={tpl.id}
-                      className="space-list-row workflow-template-card"
-                      data-selected={selectedTemplateRow?.id === tpl.id}
-                    >
-                      <div className="space-row-main">
-                        <strong>{tpl.label}</strong>
-                        <span className="space-muted">{tpl.summary}</span>
-                        {tpl.prerequisites.length > 0 ? (
-                          <span className="space-muted">
-                            Prérequis · {tpl.prerequisites.map(prerequisiteLabel).join(", ")}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="header-meta">
-                        <span className={badge.className}>{badge.label}</span>
-                        <Button
-                          className="control-button"
-                          aria-pressed={selectedTemplateRow?.id === tpl.id}
-                          aria-label={`Sélectionner (${tpl.label})`}
-                          onPress={() => {
-                            handleSelectTemplate(tpl.id);
-                          }}
-                        >
-                          {selectedTemplateRow?.id === tpl.id ? "Choisi" : "Choisir"}
-                        </Button>
-                      </div>
-                    </li>
-                  );
-                };
-                return (
-                  <>
-                    <ul className="space-list">{visiblePrimary.map(renderTemplateRow)}</ul>
-                    {otherTemplates.length > 0 ? (
-                      <details className="q20-tech-details" data-testid="q20-other-templates">
-                        <summary>
-                          Autres gabarits disponibles ({String(otherTemplates.length)})
-                        </summary>
-                        <ul className="space-list space-mt-2">
-                          {otherTemplates.map(renderTemplateRow)}
-                        </ul>
-                      </details>
-                    ) : null}
-                  </>
-                );
-              }}
-            </QueryStateView>
+            />
 
             <div className="space-form-grid">
               <label className="space-field">
