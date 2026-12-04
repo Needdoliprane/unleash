@@ -23,10 +23,24 @@ type Conversation = {
   id: string;
   revision: number | null;
   title: string;
+  createdAtMs: number | null;
   projectId: string | null;
   missionId: string | null;
   state: string;
 };
+
+const conversationDate = new Intl.DateTimeFormat("fr-FR", {
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+
+function conversationLabel(conversation: Conversation, index: number): string {
+  if (conversation.title) return conversation.title;
+  const date = conversation.createdAtMs === null ? null : new Date(conversation.createdAtMs);
+  return date && Number.isFinite(date.getTime())
+    ? `Fil du ${conversationDate.format(date)}`
+    : `Fil ${String(index + 1)}`;
+}
 
 function decodeConversations(value: unknown): Conversation[] {
   return decodeRecordList(value, ["items", "conversations"]).flatMap((record) => {
@@ -35,7 +49,8 @@ function decodeConversations(value: unknown): Conversation[] {
       ? [
           {
             id,
-            title: readString(record, "title", "Conversation"),
+            title: readString(record, "title").trim(),
+            createdAtMs: readOptionalNumber(record, "created_at_ms"),
             projectId: readOptionalString(record, "project_id"),
             revision: readOptionalNumber(record, "revision"),
             missionId: readOptionalString(record, "mission_id"),
@@ -51,13 +66,20 @@ function decodeConversation(value: unknown) {
   return {
     items: decodeRecordList(overview, ["messages"]).flatMap((record) => {
       const id = readOptionalString(record, "message_id");
-      const author = readString(record, "author", "Participant");
+      const authorRef = readOptionalString(record, "author")?.trim() || null;
+      const author =
+        authorRef && /^uid:[0-9]+$/.test(authorRef)
+          ? "Utilisateur local"
+          : !authorRef || isValidUuid(authorRef)
+            ? "Participant"
+            : authorRef;
       return id
         ? [
             {
               id,
               body: readString(record, "body"),
-              author: isValidUuid(author) ? "Participant" : author,
+              author,
+              technicalAuthor: author === authorRef ? null : authorRef,
               visibleToN2: typeof record.visible_to_n2 === "boolean" ? record.visible_to_n2 : null,
               attachments: decodeRecordList(
                 Array.isArray(record.attachments) ? record.attachments : [],
@@ -136,14 +158,23 @@ function MissionMessageList({
                     </ul>
                   </details>
                 ) : null}
-                {message.visibleToN2 !== null ? (
+                {message.visibleToN2 !== null || message.technicalAuthor ? (
                   <details className="space-muted">
-                    <summary>Visibilité du message</summary>
-                    <span>
-                      {message.visibleToN2
-                        ? "Visible par N+2"
-                        : "Visibilité limitée à l’audience du message"}
-                    </span>
+                    <summary>
+                      {message.technicalAuthor ? "Détails du message" : "Visibilité du message"}
+                    </summary>
+                    {message.visibleToN2 !== null ? (
+                      <p>
+                        {message.visibleToN2
+                          ? "Visible par N+2"
+                          : "Visibilité limitée à l’audience du message"}
+                      </p>
+                    ) : null}
+                    {message.technicalAuthor ? (
+                      <p>
+                        Identifiant de l’auteur <code>{message.technicalAuthor}</code>
+                      </p>
+                    ) : null}
                   </details>
                 ) : null}
               </li>
@@ -323,12 +354,13 @@ export function MissionExchanges({
           {() =>
             newConversation ? null : (
               <SmartField
+                className="mission-thread-field"
                 label="Conversation"
                 placeholder="Rechercher un fil"
                 value={active?.id ?? ""}
-                options={conversations.map((item) => ({
+                options={conversations.map((item, index) => ({
                   value: item.id,
-                  label: item.title,
+                  label: conversationLabel(item, index),
                   description:
                     item.missionId === mission?.id
                       ? "Mission sélectionnée"

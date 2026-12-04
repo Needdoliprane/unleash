@@ -346,7 +346,8 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
                   {
                     conversation_id: conversationId,
                     mission_id: MISSION,
-                    title: "Suivi de mission",
+                    title: "",
+                    created_at_ms: Date.UTC(2026, 11, 4, 19, 33, 45),
                     revision: 1,
                   },
                 ]
@@ -357,7 +358,7 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
             messages: [
               {
                 message_id: "msg-1",
-                author: "Opérateur",
+                author: "uid:0",
                 body: "Point d’avancement",
                 visible_to_n2: true,
               },
@@ -388,6 +389,17 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
     );
     await user.click(screen.getByRole("button", { name: "Envoyer le message" }));
     expect(await screen.findByText("Point d’avancement")).toBeVisible();
+    const conversationField = screen.getByRole("combobox", { name: "Conversation" });
+    expect(conversationField).toHaveProperty("value", expect.stringMatching(/^Fil du .+2026/));
+    await user.click(screen.getByRole("button", { name: /Afficher les choix Conversation/ }));
+    expect(
+      await screen.findByRole("option", { name: /Fil du .+2026/, selected: true }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.getByText("Utilisateur local")).toBeVisible();
+    expect(screen.getByText("uid:0")).not.toBeVisible();
+    await user.click(screen.getByText("Détails du message"));
+    expect(screen.getByText("uid:0")).toBeVisible();
     expect(transport.commands("SendHumanMessage")[0]?.request).toMatchObject({
       project_id: PROJECT,
       expected_revision: 0,

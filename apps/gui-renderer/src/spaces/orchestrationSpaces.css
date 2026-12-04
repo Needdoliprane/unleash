@@ -46,6 +46,10 @@
   border-block: 1px solid var(--color-border);
 }
 
+.smart-field.mission-thread-field {
+  flex: none;
+}
+
 .mission-message-list {
   list-style: none;
   padding: 0;
