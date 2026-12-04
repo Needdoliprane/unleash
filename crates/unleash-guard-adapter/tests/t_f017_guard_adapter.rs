@@ -31,12 +31,14 @@ use unleash_action_broker::{
     GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse, GuardHealthStatus,
     GuardMappingProfile, GuardMode, GuardPort, GuardPortError, GuardSubjectSnapshot, IsolationMode,
     IsolationRequirements, LocalAuthorityFallbackPolicy, NegotiateCapabilitiesRequest,
-    NormalizedResourceRef, RoleVersionRef, ScopeKind, SubjectKind, compute_effective_authority,
+    NormalizedResourceRef, RoleVersionRef, ScopeKind, SkillVersionRef, SubjectKind,
+    compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActionState, ActorId, AuthorityGeneration, AuthorizationEvaluationId, DaemonEpoch,
-    DataLocality, Fence, IdGeneratorPort, LineageFence, ModelPolicy, ProjectId, ReconcileStrategy,
-    ReplayWorkerId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, AgentId, AttemptId, AuthorityGeneration,
+    AuthorizationEvaluationId, DaemonEpoch, DataLocality, Fence, IdGeneratorPort, InvocationId,
+    LineageFence, MissionId, ModelPolicy, ProjectId, ReconcileStrategy, ReplayWorkerId, Revision,
+    Sha256Digest, TimestampMs,
 };
 use unleash_guard_adapter::wire::{
     GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
@@ -363,8 +365,12 @@ fn sample_broker_eval_request(seed: u128) -> BrokerGuardEvaluateRequest {
             kind: SubjectKind::ControlPlane,
             principal_id: ActorId::new("uid:501").unwrap(),
             cause_ref: String::from("cmd:f017-test"),
+            invocation_id: None,
+            attempt_id: None,
+            replay_worker_id: None,
             agent_id: None,
             role_version: None,
+            skill_version: None,
             mission_id: None,
         },
         project_id: Some(ProjectId::from_u128(seed + 3)),
@@ -1617,5 +1623,205 @@ async fn throttled_guard_does_not_repeat_the_same_evaluation() -> TestResult {
         .await;
     assert!(matches!(result, Err(GuardPortError::Unavailable { .. })));
     assert_eq!(server.request_count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot1_wire_evaluate_request_projects_all_revocable_identities_and_enforces_exclusions()
+-> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+
+    // 1. Invocation complète : agent_id, invocation_id, attempt_id, mission_id, role, skill, principal_id.
+    let inv_id = InvocationId::from_u128(11_001);
+    let att_id = AttemptId::from_u128(11_002);
+    let agent_id = AgentId::from_u128(11_003);
+    let mission_id = MissionId::from_u128(11_004);
+    let mut inv_req = sample_broker_eval_request(11_000);
+    inv_req.subject = GuardSubjectSnapshot {
+        kind: SubjectKind::Invocation,
+        principal_id: ActorId::new("user-inv-1").unwrap(),
+        cause_ref: String::from("mission:run-42"),
+        invocation_id: Some(inv_id),
+        attempt_id: Some(att_id),
+        replay_worker_id: None,
+        agent_id: Some(agent_id),
+        role_version: Some(RoleVersionRef {
+            role_id: String::from("coder"),
+            version: 5,
+        }),
+        skill_version: Some(SkillVersionRef {
+            skill_id: String::from("rust-refactor"),
+            version: 12,
+        }),
+        mission_id: Some(mission_id),
+    };
+    let wire_inv = WireEvaluateRequest::from_broker_request(
+        &inv_req,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-inv-1"),
+        "unleash.guard_mapping.none_accepted.v1",
+    )?;
+    assert_eq!(
+        wire_inv.attributes.get("subject_kind").map(String::as_str),
+        Some("invocation")
+    );
+    assert_eq!(
+        wire_inv.attributes.get("invocation_id").map(String::as_str),
+        Some(inv_id.to_string().as_str())
+    );
+    assert_eq!(
+        wire_inv.attributes.get("attempt_id").map(String::as_str),
+        Some(att_id.to_string().as_str())
+    );
+    assert_eq!(
+        wire_inv.attributes.get("agent_id").map(String::as_str),
+        Some(agent_id.to_string().as_str())
+    );
+    assert_eq!(
+        wire_inv.attributes.get("mission_id").map(String::as_str),
+        Some(mission_id.to_string().as_str())
+    );
+    assert_eq!(
+        wire_inv.attributes.get("role_id").map(String::as_str),
+        Some("coder")
+    );
+    assert_eq!(
+        wire_inv.attributes.get("role_version").map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(
+        wire_inv.attributes.get("skill_id").map(String::as_str),
+        Some("rust-refactor")
+    );
+    assert_eq!(
+        wire_inv.attributes.get("skill_version").map(String::as_str),
+        Some("12")
+    );
+    assert!(!wire_inv.attributes.contains_key("replay_worker_id"));
+
+    // 2. Replay : replay_worker_id émis, aucune identité invocation/agent.
+    let rw_id = ReplayWorkerId::from_u128(11_005);
+    let mut rw_req = sample_broker_eval_request(11_100);
+    rw_req.subject = GuardSubjectSnapshot {
+        kind: SubjectKind::Replay,
+        principal_id: ActorId::new("replay-actor").unwrap(),
+        cause_ref: format!("replay_worker:{rw_id}"),
+        invocation_id: None,
+        attempt_id: None,
+        replay_worker_id: Some(rw_id),
+        agent_id: None,
+        role_version: None,
+        skill_version: None,
+        mission_id: None,
+    };
+    let wire_rw = WireEvaluateRequest::from_broker_request(
+        &rw_req,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-rw-1"),
+        "unleash.guard_mapping.none_accepted.v1",
+    )?;
+    assert_eq!(
+        wire_rw.attributes.get("subject_kind").map(String::as_str),
+        Some("replay")
+    );
+    assert_eq!(
+        wire_rw
+            .attributes
+            .get("replay_worker_id")
+            .map(String::as_str),
+        Some(rw_id.to_string().as_str())
+    );
+    assert!(!wire_rw.attributes.contains_key("agent_id"));
+    assert!(!wire_rw.attributes.contains_key("invocation_id"));
+    assert!(!wire_rw.attributes.contains_key("attempt_id"));
+
+    // 3. ControlPlane : cause_ref `control_plane:<id>` préservée, zéro champ invocation/replay.
+    let mut cp_req = sample_broker_eval_request(11_200);
+    cp_req.subject.cause_ref = String::from("control_plane:scheduler");
+    let wire_cp = WireEvaluateRequest::from_broker_request(
+        &cp_req,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-cp-1"),
+        "unleash.guard_mapping.none_accepted.v1",
+    )?;
+    assert_eq!(
+        wire_cp.attributes.get("subject_kind").map(String::as_str),
+        Some("control_plane")
+    );
+    assert_eq!(
+        wire_cp.attributes.get("cause_ref").map(String::as_str),
+        Some("control_plane:scheduler")
+    );
+    assert!(!wire_cp.attributes.contains_key("agent_id"));
+    assert!(!wire_cp.attributes.contains_key("invocation_id"));
+    assert!(!wire_cp.attributes.contains_key("attempt_id"));
+    assert!(!wire_cp.attributes.contains_key("replay_worker_id"));
+
+    // 4. Règles d'exclusion strictes : Replay portant agent_id ou Invocation portant replay_worker_id refusés.
+    let mut invalid_rw = rw_req.clone();
+    invalid_rw.subject.agent_id = Some(agent_id);
+    assert!(matches!(
+        WireEvaluateRequest::from_broker_request(
+            &invalid_rw,
+            DEFAULT_CONTRACT_VERSION,
+            String::from("req-bad-1"),
+            "unleash.guard_mapping.none_accepted.v1",
+        ),
+        Err(GuardAdapterError::InvalidRequest { .. })
+    ));
+
+    let mut invalid_inv = inv_req.clone();
+    invalid_inv.subject.replay_worker_id = Some(rw_id);
+    assert!(matches!(
+        WireEvaluateRequest::from_broker_request(
+            &invalid_inv,
+            DEFAULT_CONTRACT_VERSION,
+            String::from("req-bad-2"),
+            "unleash.guard_mapping.none_accepted.v1",
+        ),
+        Err(GuardAdapterError::InvalidRequest { .. })
+    ));
+
+    // 5. Limite 64 attributs : 80 ressources ne doivent jamais évincer les identités révocables.
+    let mut many_res = inv_req.clone();
+    many_res.resource_refs = (0..80)
+        .map(|i| format!("path:/workspace/f{i}.txt"))
+        .collect();
+    let wire_many = WireEvaluateRequest::from_broker_request(
+        &many_res,
+        DEFAULT_CONTRACT_VERSION,
+        String::from("req-many-res"),
+        "unleash.guard_mapping.none_accepted.v1",
+    )?;
+    assert_eq!(wire_many.attributes.len(), 64);
+    assert_eq!(
+        wire_many
+            .attributes
+            .get("resource_count")
+            .map(String::as_str),
+        Some("80")
+    );
+    assert!(wire_many.attributes.contains_key("skill_id"));
+    assert!(wire_many.attributes.contains_key("skill_version"));
+    assert!(wire_many.attributes.contains_key("invocation_id"));
+    assert!(wire_many.attributes.contains_key("agent_id"));
+
+    // 6. Fuite secret dans skill_id bloquée zéro-réseau avant envoi HTTP.
+    let mut leak_skill = inv_req;
+    leak_skill.subject.skill_version = Some(SkillVersionRef {
+        skill_id: format!("skill-{CANARY_HMAC_KEY}"),
+        version: 1,
+    });
+    let resp_leak = adapter.evaluate_action(&leak_skill).await?;
+    assert!(matches!(
+        resp_leak,
+        GuardEvaluationResponse::Deny {
+            ref reason_code,
+            ..
+        } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
+    assert_eq!(server.request_count(), 0);
+
     Ok(())
 }

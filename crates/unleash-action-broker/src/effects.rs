@@ -178,6 +178,8 @@ pub enum TypedSubjectRef {
     RoleVersion(RoleVersionRef),
     /// Version exacte d'un skill.
     SkillVersion(SkillVersionRef),
+    /// Identifiant de plan de contrôle (`control_plane:<id>`).
+    ControlPlane(String),
 }
 
 impl TypedSubjectRef {
@@ -191,6 +193,7 @@ impl TypedSubjectRef {
             Self::Principal(id) => format!("principal:{id}"),
             Self::RoleVersion(r) => format!("role:{}@{}", r.role_id, r.version),
             Self::SkillVersion(s) => format!("skill:{}@{}", s.skill_id, s.version),
+            Self::ControlPlane(id) => format!("control_plane:{id}"),
         }
     }
 }
@@ -215,6 +218,7 @@ pub struct ActionSubject {
     agent_id: Option<AgentId>,
     mission_id: Option<MissionId>,
     role_version: Option<RoleVersionRef>,
+    skill_version: Option<SkillVersionRef>,
 }
 
 impl<'de> Deserialize<'de> for ActionSubject {
@@ -231,9 +235,11 @@ impl<'de> Deserialize<'de> for ActionSubject {
             agent_id: Option<AgentId>,
             mission_id: Option<MissionId>,
             role_version: Option<RoleVersionRef>,
+            #[serde(default)]
+            skill_version: Option<SkillVersionRef>,
         }
         let wire = SubjectWire::deserialize(deserializer)?;
-        Self::from_parts(
+        Self::from_parts_with_skill(
             wire.kind,
             wire.principal_id,
             wire.cause_ref,
@@ -243,6 +249,7 @@ impl<'de> Deserialize<'de> for ActionSubject {
             wire.agent_id,
             wire.mission_id,
             wire.role_version,
+            wire.skill_version,
         )
         .map_err(serde::de::Error::custom)
     }
@@ -339,9 +346,57 @@ impl ActionSubject {
         mission_id: Option<MissionId>,
         role_version: Option<RoleVersionRef>,
     ) -> Result<Self, ActionBrokerError> {
+        Self::from_parts_with_skill(
+            kind,
+            principal_id,
+            cause_ref,
+            invocation_id,
+            attempt_id,
+            replay_worker_id,
+            agent_id,
+            mission_id,
+            role_version,
+            None,
+        )
+    }
+
+    /// Construit et valide un sujet à partir de ses champs discriminés, incluant une version de skill.
+    ///
+    /// # Errors
+    /// Retourne [`ActionBrokerError::InvalidArgument`] si les champs ou versions violent les invariants.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Constructeur complet validant toutes les identités révocables d'ActionSubject"
+    )]
+    pub fn from_parts_with_skill(
+        kind: SubjectKind,
+        principal_id: ActorId,
+        cause_ref: String,
+        invocation_id: Option<InvocationId>,
+        attempt_id: Option<AttemptId>,
+        replay_worker_id: Option<ReplayWorkerId>,
+        agent_id: Option<AgentId>,
+        mission_id: Option<MissionId>,
+        role_version: Option<RoleVersionRef>,
+        skill_version: Option<SkillVersionRef>,
+    ) -> Result<Self, ActionBrokerError> {
         if cause_ref.trim().is_empty() {
             return Err(ActionBrokerError::InvalidArgument {
                 reason: String::from("cause_ref du sujet d'action ne peut pas être vide"),
+            });
+        }
+        if let Some(ref role) = role_version
+            && (role.role_id.trim().is_empty() || role.version == 0)
+        {
+            return Err(ActionBrokerError::InvalidArgument {
+                reason: String::from("role_version exige role_id non vide et version >= 1"),
+            });
+        }
+        if let Some(ref skill) = skill_version
+            && (skill.skill_id.trim().is_empty() || skill.version == 0)
+        {
+            return Err(ActionBrokerError::InvalidArgument {
+                reason: String::from("skill_version exige skill_id non vide et version >= 1"),
             });
         }
         match kind {
@@ -400,7 +455,25 @@ impl ActionSubject {
             agent_id,
             mission_id,
             role_version,
+            skill_version,
         })
+    }
+
+    /// Attache une référence exacte de version de skill (`SkillVersionRef`) après validation.
+    ///
+    /// # Errors
+    /// Retourne [`ActionBrokerError::InvalidArgument`] si `skill_id` est vide ou `version == 0`.
+    pub fn with_skill_version(
+        mut self,
+        skill_version: SkillVersionRef,
+    ) -> Result<Self, ActionBrokerError> {
+        if skill_version.skill_id.trim().is_empty() || skill_version.version == 0 {
+            return Err(ActionBrokerError::InvalidArgument {
+                reason: String::from("skill_version exige skill_id non vide et version >= 1"),
+            });
+        }
+        self.skill_version = Some(skill_version);
+        Ok(self)
     }
 
     /// Nature discriminée du sujet.
@@ -457,6 +530,12 @@ impl ActionSubject {
         self.role_version.as_ref()
     }
 
+    /// Référence de version de skill si applicable.
+    #[must_use]
+    pub const fn skill_version(&self) -> Option<&SkillVersionRef> {
+        self.skill_version.as_ref()
+    }
+
     /// Clé d'identité canonique principale utilisée pour le cache et la traçabilité.
     #[must_use]
     pub fn primary_identity_key(&self) -> String {
@@ -486,6 +565,14 @@ impl ActionSubject {
         }
         if let Some(role) = &self.role_version {
             refs.push(TypedSubjectRef::RoleVersion(role.clone()));
+        }
+        if let Some(skill) = &self.skill_version {
+            refs.push(TypedSubjectRef::SkillVersion(skill.clone()));
+        }
+        if let Some(cp_id) = self.cause_ref.strip_prefix("control_plane:")
+            && !cp_id.trim().is_empty()
+        {
+            refs.push(TypedSubjectRef::ControlPlane(cp_id.to_owned()));
         }
         refs
     }

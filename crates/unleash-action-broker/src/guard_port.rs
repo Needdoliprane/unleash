@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
-    ActionId, ActorId, AgentId, ApprovalScopeId, ClockPort, MissionId, ProjectId, Revision,
-    Sha256Digest, TimestampMs,
+    ActionId, ActorId, AgentId, ApprovalScopeId, AttemptId, ClockPort, InvocationId, MissionId,
+    ProjectId, ReplayWorkerId, Revision, Sha256Digest, TimestampMs,
 };
 
-use crate::effects::{ActionIntent, EffectsClass, RoleVersionRef, SubjectKind};
+use crate::effects::{ActionIntent, EffectsClass, RoleVersionRef, SkillVersionRef, SubjectKind};
 use crate::error::{ActionBrokerError, GuardPortError};
 use crate::isolation::IsolationRequirements;
 
@@ -426,10 +426,22 @@ pub struct GuardSubjectSnapshot {
     pub principal_id: ActorId,
     /// Référence causale authentifiée.
     pub cause_ref: String,
+    /// Invocation associée (strictement `None` hors `Invocation`).
+    #[serde(default)]
+    pub invocation_id: Option<InvocationId>,
+    /// Tentative associée (strictement `None` hors `Invocation`).
+    #[serde(default)]
+    pub attempt_id: Option<AttemptId>,
+    /// Worker de replay (strictement `None` hors `Replay`).
+    #[serde(default)]
+    pub replay_worker_id: Option<ReplayWorkerId>,
     /// Identifiant d'agent (strictement `None` hors `Invocation`).
     pub agent_id: Option<AgentId>,
     /// Version de rôle éventuelle.
     pub role_version: Option<RoleVersionRef>,
+    /// Version de skill éventuelle.
+    #[serde(default)]
+    pub skill_version: Option<SkillVersionRef>,
     /// Mission associée éventuelle.
     pub mission_id: Option<MissionId>,
 }
@@ -471,6 +483,8 @@ impl GuardEvaluateRequest {
         intent: &ActionIntent,
         evaluation_id: unleash_domain::AuthorizationEvaluationId,
     ) -> Self {
+        let is_invocation = intent.subject.kind() == SubjectKind::Invocation;
+        let is_replay = intent.subject.kind() == SubjectKind::Replay;
         Self {
             evaluation_id,
             action_id: intent.action_id,
@@ -478,8 +492,16 @@ impl GuardEvaluateRequest {
                 kind: intent.subject.kind(),
                 principal_id: intent.subject.principal_id().clone(),
                 cause_ref: intent.subject.cause_ref().to_owned(),
-                agent_id: intent.subject.agent_id(),
+                invocation_id: is_invocation
+                    .then(|| intent.subject.invocation_id())
+                    .flatten(),
+                attempt_id: is_invocation.then(|| intent.subject.attempt_id()).flatten(),
+                replay_worker_id: is_replay
+                    .then(|| intent.subject.replay_worker_id())
+                    .flatten(),
+                agent_id: is_invocation.then(|| intent.subject.agent_id()).flatten(),
                 role_version: intent.subject.role_version().cloned(),
+                skill_version: intent.subject.skill_version().cloned(),
                 mission_id: intent.subject.mission_id(),
             },
             project_id: intent.project_id,

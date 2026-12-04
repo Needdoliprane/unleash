@@ -573,6 +573,15 @@ fn precheck_broker_request(
             });
         }
     }
+    if let Some(skill) = &request.subject.skill_version {
+        check_no_sensitive_text("skill_id", &skill.skill_id)?;
+        if config.contains_secret_material(&skill.skill_id) {
+            return Err(GuardAdapterError::SensitiveAttributeRejected {
+                field: String::from("skill_id"),
+                reason: String::from("secret d'authentification détecté dans skill_id"),
+            });
+        }
+    }
     if config.contains_secret_material(&request.verb)
         || config.contains_secret_material(request.subject.principal_id.as_str())
         || config.contains_secret_material(&request.subject.cause_ref)

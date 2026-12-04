@@ -152,19 +152,6 @@ impl GuardEvaluateRequest {
         attributes.insert(String::from("evaluation_id"), req.evaluation_id.to_string());
         attributes.insert(String::from("verb"), req.verb.clone());
         attributes.insert(
-            String::from("subject_kind"),
-            String::from(match req.subject.kind {
-                unleash_action_broker::SubjectKind::Invocation => "invocation",
-                unleash_action_broker::SubjectKind::Replay => "replay",
-                unleash_action_broker::SubjectKind::ControlPlane => "control_plane",
-            }),
-        );
-        attributes.insert(
-            String::from("principal_id"),
-            req.subject.principal_id.as_str().to_owned(),
-        );
-        attributes.insert(String::from("cause_ref"), req.subject.cause_ref.clone());
-        attributes.insert(
             String::from("action_deadline_ms"),
             req.action_deadline.as_i64().to_string(),
         );
@@ -176,16 +163,7 @@ impl GuardEvaluateRequest {
             String::from("resource_count"),
             req.resource_refs.len().to_string(),
         );
-        if let Some(agent_id) = req.subject.agent_id {
-            attributes.insert(String::from("agent_id"), agent_id.to_string());
-        }
-        if let Some(mission_id) = req.subject.mission_id {
-            attributes.insert(String::from("mission_id"), mission_id.to_string());
-        }
-        if let Some(role) = &req.subject.role_version {
-            attributes.insert(String::from("role_id"), role.role_id.clone());
-            attributes.insert(String::from("role_version"), role.version.to_string());
-        }
+        project_subject_attributes(&req.subject, &mut attributes)?;
 
         // Vérifier toutes les références de ressource contre les marqueurs sensibles avant sérialisation.
         for (idx, resource) in req.resource_refs.iter().enumerate() {
@@ -424,6 +402,97 @@ impl GuardHealthResponse {
             detail: format!("réponse de santé JSON invalide : {e}"),
         })
     }
+}
+
+fn project_subject_attributes(
+    subject: &unleash_action_broker::GuardSubjectSnapshot,
+    attributes: &mut BTreeMap<String, String>,
+) -> Result<(), GuardAdapterError> {
+    attributes.insert(
+        String::from("subject_kind"),
+        String::from(match subject.kind {
+            unleash_action_broker::SubjectKind::Invocation => "invocation",
+            unleash_action_broker::SubjectKind::Replay => "replay",
+            unleash_action_broker::SubjectKind::ControlPlane => "control_plane",
+        }),
+    );
+    attributes.insert(
+        String::from("principal_id"),
+        subject.principal_id.as_str().to_owned(),
+    );
+    attributes.insert(String::from("cause_ref"), subject.cause_ref.clone());
+
+    match subject.kind {
+        unleash_action_broker::SubjectKind::Invocation => {
+            if subject.replay_worker_id.is_some() {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from("un sujet Invocation ne peut pas porter replay_worker_id"),
+                });
+            }
+            if let Some(invocation_id) = subject.invocation_id {
+                attributes.insert(String::from("invocation_id"), invocation_id.to_string());
+            }
+            if let Some(attempt_id) = subject.attempt_id {
+                attributes.insert(String::from("attempt_id"), attempt_id.to_string());
+            }
+            if let Some(agent_id) = subject.agent_id {
+                attributes.insert(String::from("agent_id"), agent_id.to_string());
+            }
+        }
+        unleash_action_broker::SubjectKind::Replay => {
+            if subject.agent_id.is_some()
+                || subject.invocation_id.is_some()
+                || subject.attempt_id.is_some()
+            {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from(
+                        "un sujet Replay ne doit pas porter agent_id, invocation_id ni attempt_id",
+                    ),
+                });
+            }
+            if let Some(replay_worker_id) = subject.replay_worker_id {
+                attributes.insert(
+                    String::from("replay_worker_id"),
+                    replay_worker_id.to_string(),
+                );
+            }
+        }
+        unleash_action_broker::SubjectKind::ControlPlane => {
+            if subject.agent_id.is_some()
+                || subject.invocation_id.is_some()
+                || subject.attempt_id.is_some()
+                || subject.replay_worker_id.is_some()
+            {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from(
+                        "un sujet ControlPlane ne doit pas porter agent_id, invocation_id, attempt_id ni replay_worker_id",
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(mission_id) = subject.mission_id {
+        attributes.insert(String::from("mission_id"), mission_id.to_string());
+    }
+    if let Some(role) = &subject.role_version {
+        if role.role_id.trim().is_empty() || role.version == 0 {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("role_version exige un role_id non vide et une version > 0"),
+            });
+        }
+        attributes.insert(String::from("role_id"), role.role_id.clone());
+        attributes.insert(String::from("role_version"), role.version.to_string());
+    }
+    if let Some(skill) = &subject.skill_version {
+        if skill.skill_id.trim().is_empty() || skill.version == 0 {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("skill_version exige un skill_id non vide et une version > 0"),
+            });
+        }
+        attributes.insert(String::from("skill_id"), skill.skill_id.clone());
+        attributes.insert(String::from("skill_version"), skill.version.to_string());
+    }
+    Ok(())
 }
 
 fn validate_non_empty_wire_field(
