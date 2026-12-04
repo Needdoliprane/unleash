@@ -687,6 +687,55 @@ fn compile_replay_rows(max_items: u32, batch_size: u32) -> unleash_harness::ast:
     .definition
 }
 
+#[test]
+fn t_f019_005_csv_omits_optional_columns_but_validates_declared_constraints() {
+    let schema = CsvSchema {
+        row_id_column: Some("id".to_owned()),
+        columns: vec![
+            CsvColumnSchema {
+                name: "qty".to_owned(),
+                column_type: ColumnType::PositiveQuantity,
+                required: true,
+                unique: false,
+            },
+            CsvColumnSchema {
+                name: "currency".to_owned(),
+                column_type: ColumnType::CurrencyCode,
+                required: false,
+                unique: false,
+            },
+        ],
+    };
+    let profile = CsvParseProfile {
+        max_rows: 1,
+        ..CsvParseProfile::default()
+    };
+    let csv = "id,qty,note\n0012,4,\"avant \"\"Ω\"\"\naprès 😀\"\n";
+    let revision = import_csv_revision(csv.as_bytes(), &profile, Some(&schema), 1, None)
+        .expect("une colonne facultative absente ne bloque pas une ligne valide");
+    let row = &revision.rows[0];
+    assert_eq!(row.row_id, "0012");
+    assert_eq!(row.typed_cells["qty"], TypedCellValue::Integer(4));
+    assert!(!row.typed_cells.contains_key("currency"));
+    assert_eq!(row.raw_cells["note"], "avant \"Ω\"\naprès 😀");
+
+    for (csv, column) in [
+        ("id,note\n", "qty"),
+        ("qty,note\n", "id"),
+        ("id,qty,currency\n0012,4,eur\n", "currency"),
+        ("id,qty\n0012,-4\n", "qty"),
+    ] {
+        assert!(matches!(
+            import_csv_revision(csv.as_bytes(), &profile, Some(&schema), 1, None),
+            Err(AutomationError::InputInvalid { message }) if message.contains(column)
+        ));
+    }
+
+    let header_only = import_csv_revision(b"id,qty\n", &profile, Some(&schema), 1, None)
+        .expect("un fichier vide peut déclarer toutes les colonnes obligatoires");
+    assert!(header_only.rows.is_empty());
+}
+
 // T-F019-005 / AC-F019-005 / REQ-AUTO-005 — CSV RFC 4180, template.reconcile-csv, bornes, doublons
 #[test]
 fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bounds() {
