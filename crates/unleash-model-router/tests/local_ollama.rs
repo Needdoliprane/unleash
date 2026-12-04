@@ -1,0 +1,100 @@
+//! Opt-in smoke tests for the native Ollama decoder with a real, small local model.
+//! Set UNLEASH_TEST_OLLAMA_PORT for a loopback-only forwarding fixture on an offline bench.
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use unleash_model_router::{
+    StreamError,
+    ollama::{OllamaOutcome, OllamaStream},
+};
+
+const MODEL: &str = "smollm2:135m";
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+async fn chat(limit: u32) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    let port: u16 = std::env::var("UNLEASH_TEST_OLLAMA_PORT")
+        .unwrap_or_else(|_| "11434".to_owned())
+        .parse()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let request = json!({
+        "model": MODEL, "stream": true,
+        "messages": [{"role":"user","content":"Count from one to twenty in English."}],
+        "options": {"temperature":0, "num_predict":limit}
+    });
+    Ok(client
+        .post(format!("http://127.0.0.1:{port}/api/chat"))
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&request)?)
+        .send()
+        .await?
+        .error_for_status()?)
+}
+
+#[tokio::test]
+#[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+async fn local_ollama_e2e_length_preserves_native_usage_and_durations() -> TestResult {
+    let mut response = chat(2).await?;
+    let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
+    let mut wire = Vec::new();
+    while let Some(bytes) = response.chunk().await? {
+        decoder.push(&bytes)?;
+        wire.extend_from_slice(&bytes);
+    }
+    let raw: Value = serde_json::from_str(
+        std::str::from_utf8(&wire)?
+            .lines()
+            .last()
+            .ok_or("empty stream")?,
+    )?;
+    assert_eq!(raw["done_reason"], "length");
+    let OllamaOutcome::Truncated { usage, durations } = decoder.finish()? else {
+        return Err("a token-limited generation must be classified as truncated".into());
+    };
+    assert_eq!(usage.output, Some(2));
+    assert_eq!(
+        usage.input,
+        Some(
+            raw["prompt_eval_count"]
+                .as_u64()
+                .ok_or("missing input usage")?
+        )
+    );
+    let observed = serde_json::to_value(durations.ok_or("missing native durations")?)?;
+    assert_eq!(observed["unit"], "nanoseconds");
+    for key in [
+        "total_duration",
+        "load_duration",
+        "prompt_eval_duration",
+        "eval_duration",
+    ] {
+        assert!(raw[key].is_u64(), "missing native counter {key}");
+        assert_eq!(observed[key], raw[key]);
+    }
+    println!("terminal={raw}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requiert Ollama local sur 127.0.0.1:11434"]
+async fn local_ollama_e2e_interruption_before_terminal_has_no_completed_outcome() -> TestResult {
+    let mut response = chat(32).await?;
+    let mut line = Vec::new();
+    while let Some(bytes) = response.chunk().await? {
+        if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&bytes[..=end]);
+            break;
+        }
+        line.extend_from_slice(&bytes);
+    }
+    drop(response);
+    let frame: Value = serde_json::from_slice(&line)?;
+    assert_eq!(frame["done"], false);
+    let mut decoder = OllamaStream::new(MODEL, BTreeMap::new())?;
+    decoder.push(&line)?;
+    assert!(matches!(decoder.finish(), Err(StreamError::Interrupted)));
+    Ok(())
+}
