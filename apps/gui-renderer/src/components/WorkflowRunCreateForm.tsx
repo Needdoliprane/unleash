@@ -1,43 +1,24 @@
-import { type SubmitEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+// SPDX-License-Identifier: Apache-2.0
+
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
-import { number, record, text } from "../ipc/projections";
+import { record, text } from "../ipc/projections";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid, UUID_PATTERN } from "../ipc/uuid";
+import { newUuid } from "../ipc/uuid";
 import { extractErrorDetails } from "../spaces/shared";
+import { type Preparation, WorkflowRunPreparationFields } from "./WorkflowRunPreparationFields";
+import "./workflowRunPreparation.css";
 
-const DIGEST_PATTERN = "sha256:[0-9a-f]{64}";
-const MAX_VERSION = 4_294_967_295;
-
-type CatalogWorkflowOption = {
-  readonly workflowId: string;
-  readonly version: number;
-  readonly digest: string;
+type RunReference = {
+  runId: string;
+  missionId: string;
+  definitionHash: string;
+  scope: string;
+  published?: Preparation["published"];
 };
-
-type CatalogMissionOption = {
-  readonly missionId: string;
-  readonly title: string;
-};
-
-type RunReference = { runId: string; missionId: string; definitionHash: string };
 type Submission =
   { state: "refused"; message: string } | { state: "sending" | "observing"; target: RunReference };
-
-const referenceFields = [
-  { name: "workflow", label: "Identifiant du workflow" },
-  { name: "version", label: "Numéro de version" },
-  { name: "definition", label: "Empreinte de la définition", pattern: DIGEST_PATTERN },
-  { name: "mission", label: "Identifiant de la mission", pattern: UUID_PATTERN },
-  { name: "scope", label: "Empreinte du manifeste de portée", pattern: DIGEST_PATTERN },
-  {
-    name: "predecessor",
-    label: "Run prédécesseur (facultatif)",
-    pattern: UUID_PATTERN,
-    optional: true,
-  },
-  { name: "reason", label: "Motif de sélection" },
-];
 
 function refusalMessage(error: unknown) {
   if (typeof error !== "object" || error === null) return null;
@@ -66,105 +47,58 @@ function refusalMessage(error: unknown) {
   return null;
 }
 
+function readPreparedRun(value: unknown, projectId: string, target: RunReference | null) {
+  const fields = record(value);
+  if (
+    target === null ||
+    fields.project_id !== projectId ||
+    fields.run_id !== target.runId ||
+    fields.mission_id !== target.missionId ||
+    fields.definition_hash !== target.definitionHash ||
+    fields.purpose !== "operational"
+  ) {
+    throw new Error("Le run relu ne correspond pas à la préparation.");
+  }
+  const versionId = text(fields.workflow_version_id);
+  if (target.published) {
+    const plan = record(fields.plan);
+    if (
+      versionId !== target.published.id ||
+      plan.mission_id !== target.missionId ||
+      plan.mission_revision !== target.published.missionRevision ||
+      plan.scope_manifest_hash !== target.scope
+    ) {
+      throw new Error("Le plan relu ne correspond pas à la préparation.");
+    }
+  }
+  return versionId;
+}
+
 export function WorkflowRunCreateForm({
   projectId,
   transport,
   onConsult,
   onConfirmed,
+  onPublishWorkflow,
+  onOpenMissions,
 }: {
   projectId: string;
   transport: TransportAdapter;
   onConsult: (runId: string) => void;
   onConfirmed: () => void;
+  onPublishWorkflow?: (() => void) | undefined;
+  onOpenMissions?: (() => void) | undefined;
 }) {
   const id = useId();
-  const form = useRef<HTMLFormElement>(null);
   const summary = useRef<HTMLElement>(null);
   const feedback = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [draftKey, setDraftKey] = useState(0);
   const [submissions, setSubmissions] = useState<ReadonlyMap<string, Submission>>(() => new Map());
   const sending = useRef(new Set<string>());
   const lastConfirmedRun = useRef(new Map<string, string>());
   const [attempt, setAttempt] = useState(0);
-  const [catalogLoaded, setCatalogLoaded] = useState(false);
-  const [catalogLoading, setCatalogLoading] = useState(false);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
-  const [catalogWorkflows, setCatalogWorkflows] = useState<readonly CatalogWorkflowOption[]>([]);
-  const [catalogMissions, setCatalogMissions] = useState<readonly CatalogMissionOption[]>([]);
 
-  const setFormFieldValue = useCallback((fieldName: string, value: string) => {
-    const formEl = form.current;
-    if (!formEl) {
-      return;
-    }
-    const control = formEl.elements.namedItem(fieldName);
-    if (control instanceof HTMLInputElement) {
-      control.value = value;
-    }
-  }, []);
-
-  const loadCatalogPickers = useCallback(async () => {
-    if (!projectId || catalogLoading) {
-      return;
-    }
-    setCatalogLoading(true);
-    setCatalogError(null);
-    try {
-      const [wfResp, missionResp] = await Promise.all([
-        transport.executeQuery("ListWorkflows", { project_id: projectId, payload: {} }),
-        transport.executeQuery("ListMissions", { project_id: projectId, payload: {} }),
-      ]);
-      const wfRec = record(wfResp.result);
-      const wfItems = Array.isArray(wfRec.items)
-        ? wfRec.items
-        : Array.isArray(wfRec.workflows)
-          ? wfRec.workflows
-          : [];
-      const workflows: CatalogWorkflowOption[] = wfItems.flatMap((entry) => {
-        try {
-          const item = record(entry);
-          if (item.status === "draft") {
-            return [];
-          }
-          return [
-            {
-              workflowId: text(item.workflow_id),
-              version: number(item.version),
-              digest: text(item.digest),
-            },
-          ];
-        } catch {
-          return [];
-        }
-      });
-      const mRec = Array.isArray(missionResp.result) ? null : record(missionResp.result);
-      const mItems = Array.isArray(missionResp.result)
-        ? missionResp.result
-        : Array.isArray(mRec?.items)
-          ? mRec.items
-          : [];
-      const missions: CatalogMissionOption[] = mItems.flatMap((entry) => {
-        try {
-          const item = record(entry);
-          return [
-            {
-              missionId: text(item.mission_id),
-              title:
-                typeof item.title === "string" && item.title ? item.title : text(item.mission_id),
-            },
-          ];
-        } catch {
-          return [];
-        }
-      });
-      setCatalogWorkflows(workflows);
-      setCatalogMissions(missions);
-      setCatalogLoaded(true);
-    } catch (err) {
-      setCatalogError(extractErrorDetails(err).message);
-    } finally {
-      setCatalogLoading(false);
-    }
-  }, [catalogLoading, projectId, transport]);
   const submission = submissions.get(projectId);
   const canSubmit = submission === undefined || submission.state === "refused";
   const target = submission?.state === "observing" ? submission.target : null;
@@ -173,20 +107,7 @@ export function WorkflowRunCreateForm({
     [projectId, target],
   );
   const decode = useCallback(
-    (value: unknown) => {
-      const fields = record(value);
-      if (
-        target === null ||
-        fields.project_id !== projectId ||
-        fields.run_id !== target.runId ||
-        fields.mission_id !== target.missionId ||
-        fields.definition_hash !== target.definitionHash ||
-        fields.purpose !== "operational"
-      ) {
-        throw new Error("Le run relu ne correspond pas à la préparation.");
-      }
-      return text(fields.workflow_version_id);
-    },
+    (value: unknown) => readPreparedRun(value, projectId, target),
     [projectId, target],
   );
   const read = useIpcRead(transport, "GetRun", request, decode, attempt);
@@ -212,30 +133,22 @@ export function WorkflowRunCreateForm({
     });
   }
 
-  async function prepare(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function prepare(preparation: Preparation) {
     if (!projectId || !canSubmit || sending.current.has(projectId)) return;
-    const values = new FormData(event.currentTarget);
-    const field = (name: string) => {
-      const value = values.get(name);
-      return typeof value === "string" ? value.trim() : "";
-    };
-    const workflow = field("workflow");
-    const reason = field("reason");
-    if (!workflow || !reason) {
-      recordSubmission({
-        state: "refused",
-        message: "Renseignez l’identifiant du workflow et le motif.",
-      });
+    const { workflowId, version, digest, missionId, scope, reason, predecessor, published } =
+      preparation;
+    if (!workflowId || !reason) {
+      recordSubmission({ state: "refused", message: "Renseignez le workflow et le motif." });
       return;
     }
     const proposed: RunReference = {
       runId: newUuid(),
-      missionId: field("mission").toLowerCase(),
-      definitionHash: field("definition"),
+      missionId,
+      definitionHash: digest,
+      scope,
+      published,
     };
     const commandId = newUuid();
-    const predecessor = field("predecessor").toLowerCase();
     sending.current.add(projectId);
     feedback.current?.focus();
     recordSubmission({ state: "sending", target: proposed });
@@ -247,16 +160,11 @@ export function WorkflowRunCreateForm({
         aggregate_id: proposed.runId,
         expected_revision: 0,
         payload: {
-          mission_id: proposed.missionId,
-          source: {
-            kind: "workflow_version",
-            id: workflow,
-            version: Number(field("version")),
-            digest: proposed.definitionHash,
-          },
+          mission_id: missionId,
+          source: { kind: "workflow_version", id: workflowId, version, digest },
           purpose: "operational",
           selection_reason: reason,
-          scope_ref: field("scope"),
+          scope_ref: scope,
           ...(predecessor ? { predecessor_run_id: predecessor } : {}),
         },
       });
@@ -280,9 +188,15 @@ export function WorkflowRunCreateForm({
   }
 
   if (!projectId) return null;
+
   return (
-    <details className="workflow-run-create">
-      <summary ref={summary}>Préparer un run</summary>
+    <details
+      className="workflow-run-create"
+      onToggle={(event) => {
+        if (event.target === event.currentTarget) setOpen(event.currentTarget.open);
+      }}
+    >
+      <summary ref={summary}>Préparer une exécution</summary>
       <div
         ref={feedback}
         tabIndex={-1}
@@ -299,7 +213,7 @@ export function WorkflowRunCreateForm({
         {target !== null && read.state === "error" ? (
           <div>
             <p role="alert">
-              Préparation non confirmée. Identifiant du run <code>{target.runId}</code>
+              Préparation non confirmée. Relisez cette exécution pour retrouver son état.
             </p>
             <Button
               className="control-button"
@@ -310,24 +224,21 @@ export function WorkflowRunCreateForm({
             >
               Relire le run demandé
             </Button>
+            <details>
+              <summary>Référence de l’exécution</summary>
+              <p>
+                Identifiant <code>{target.runId}</code>
+              </p>
+            </details>
           </div>
         ) : null}
         {target !== null && read.state === "ready" ? (
           <section className="workflow-run-detail" aria-labelledby={id}>
             <h3 id={id}>Run créé</h3>
-            <dl>
-              <dt>Identifiant</dt>
-              <dd>
-                <code>{target.runId}</code>
-              </dd>
-              <dt>Version engagée</dt>
-              <dd>
-                <code>{read.data}</code>
-              </dd>
-            </dl>
+            {target.published ? <p>{target.published.label} · Prêt à consulter</p> : null}
             <div className="workflow-run-create-actions">
               <Button
-                className="control-button"
+                className="control-button control-button-primary"
                 onPress={() => {
                   onConsult(target.runId);
                 }}
@@ -337,7 +248,7 @@ export function WorkflowRunCreateForm({
               <Button
                 className="control-button"
                 onPress={() => {
-                  form.current?.reset();
+                  setDraftKey((value) => value + 1);
                   summary.current?.focus();
                   recordSubmission(null);
                 }}
@@ -345,110 +256,33 @@ export function WorkflowRunCreateForm({
                 Préparer un autre run
               </Button>
             </div>
+            <details>
+              <summary>Informations techniques de la préparation</summary>
+              <dl>
+                <dt>Identifiant</dt>
+                <dd>
+                  <code>{target.runId}</code>
+                </dd>
+                <dt>Version engagée</dt>
+                <dd>
+                  <code>{read.data}</code>
+                </dd>
+              </dl>
+            </details>
           </section>
         ) : null}
       </div>
-      <form
-        ref={form}
-        hidden={!canSubmit}
-        onSubmit={(event) => {
-          void prepare(event);
+      <WorkflowRunPreparationFields
+        key={`${projectId}/${String(draftKey)}`}
+        projectId={projectId}
+        transport={transport}
+        enabled={open && canSubmit}
+        submit={(preparation) => {
+          void prepare(preparation);
         }}
-      >
-        <p>Renseignez une version publiée et le manifeste retenu pour la mission.</p>
-        <div className="space-actions space-mb-2">
-          <Button
-            className="control-button"
-            isPending={catalogLoading}
-            onPress={() => {
-              void loadCatalogPickers();
-            }}
-          >
-            Charger workflows publiés et missions
-          </Button>
-        </div>
-        {catalogError ? <p role="alert">{catalogError}</p> : null}
-        {catalogLoaded ? (
-          <div className="space-form-grid space-mb-2">
-            {catalogWorkflows.length > 0 ? (
-              <label className="workflow-run-field">
-                Workflow publié (pré-remplissage)
-                <select
-                  aria-label="Workflow publié (pré-remplissage)"
-                  className="control-input mono"
-                  defaultValue=""
-                  onChange={(e) => {
-                    const idx = e.currentTarget.selectedIndex - 1;
-                    const chosen = idx >= 0 ? catalogWorkflows[idx] : undefined;
-                    if (chosen) {
-                      setFormFieldValue("workflow", chosen.workflowId);
-                      setFormFieldValue("version", String(chosen.version));
-                      setFormFieldValue("definition", chosen.digest);
-                    }
-                  }}
-                >
-                  <option value="">— Choisir un workflow publié —</option>
-                  {catalogWorkflows.map((wf, idx) => (
-                    <option
-                      key={`${wf.workflowId}-${String(wf.version)}-${String(idx)}`}
-                      value={wf.workflowId}
-                    >
-                      {wf.workflowId}@{String(wf.version)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-            {catalogMissions.length > 0 ? (
-              <label className="workflow-run-field">
-                Mission existante (pré-remplissage)
-                <select
-                  aria-label="Mission existante (pré-remplissage)"
-                  className="control-input mono"
-                  defaultValue=""
-                  onChange={(e) => {
-                    const chosenId = e.currentTarget.value;
-                    if (chosenId) {
-                      setFormFieldValue("mission", chosenId);
-                    }
-                  }}
-                >
-                  <option value="">— Choisir une mission —</option>
-                  {catalogMissions.map((m) => (
-                    <option key={m.missionId} value={m.missionId}>
-                      {m.title} ({m.missionId})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-          </div>
-        ) : null}
-        <fieldset key={projectId} className="workflow-run-form workflow-run-create-fields">
-          <legend>Références du run</legend>
-          {referenceFields.map(({ name, label, pattern, optional }) => (
-            <label className="workflow-run-field" key={name}>
-              {label}
-              <input
-                className="control-input"
-                name={name}
-                {...(name === "version"
-                  ? { type: "number", min: 1, max: MAX_VERSION, step: 1 }
-                  : {
-                      pattern,
-                      autoComplete: "off",
-                      autoCapitalize: "none",
-                      spellCheck: false,
-                    })}
-                required={!optional}
-              />
-            </label>
-          ))}
-          <Button className="control-button control-button-primary" type="submit">
-            Préparer le run
-          </Button>
-        </fieldset>
-      </form>
+        onOpenMissions={onOpenMissions}
+        onPublishWorkflow={onPublishWorkflow}
+      />
     </details>
   );
 }

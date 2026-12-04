@@ -1,0 +1,32 @@
+.workflow-run-preparation:not([hidden]) {
+  display: grid;
+  max-width: 48rem;
+  gap: var(--space-3);
+}
+
+.workflow-run-preparation > .control-button {
+  justify-self: start;
+}
+
+.workflow-run-preparation .space-form-stack {
+  min-width: 0;
+  gap: var(--space-3);
+  margin-block-start: 0;
+}
+
+.workflow-run-preparation-scope {
+  border-inline-start: 2px solid var(--color-border);
+  padding-inline-start: var(--space-3);
+}
+
+.workflow-run-preparation-scope p {
+  margin-block: 0;
+}
+
+.workflow-run-create [aria-label="Suivi de la préparation"] details {
+  margin-block-start: var(--space-3);
+}
+
+.workflow-run-preparation textarea {
+  resize: vertical;
+}
