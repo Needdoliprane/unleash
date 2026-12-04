@@ -119,7 +119,7 @@ fn configure(store: &UnleashStore) {
 fn configure_profile(store: &UnleashStore, profile: Uuid, command_id: u128) {
     let configuration = ProviderProfileConfiguration {
         schema_version:1, profile_id:profile, profile_version:1, project_id:None,
-        payload:serde_json::from_value(json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:1234/v1","model":"synthetic-connect-store","locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60000,"generation_timeout_ms":60000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})).unwrap(),
+        payload:serde_json::from_value(json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:1234/v1","model":"synthetic-connect-store","locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":30000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60000,"generation_timeout_ms":60000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})).unwrap(),
         secret_binding:None, catalog_binding:None,
     };
     publish_profile(store, configuration, command_id);
@@ -185,7 +185,7 @@ fn change(store: &UnleashStore) -> ProviderProbeMandateChange {
         phase: ProviderTestPhase::Connect,
         locality: DataLocality::LocalOnly,
         capability_set: vec![],
-        limits: ProviderTestLimits::new(1000, 0, 0, MicrosAmount::ZERO),
+        limits: ProviderTestLimits::new(30_000, 0, 0, MicrosAmount::ZERO),
         expires_at_ms: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
     })
 }
@@ -275,7 +275,7 @@ fn connect(store: &UnleashStore, id: u128, mandate: ReceiptId) -> CommandEnvelop
         id,
         Uuid::from_u128(id),
         "TestProviderProfile",
-        json!({"profile_id":PROFILE,"profile_version":1,"phase":"connect","capability_set":[],"limits":{"timeout_ms":1000,"max_calls":0,"max_output_tokens":0,"max_cost_usd_micros":0},"locality":"local_only","mandate_ref":mandate}),
+        json!({"profile_id":PROFILE,"profile_version":1,"phase":"connect","capability_set":[],"limits":{"timeout_ms":30000,"max_calls":0,"max_output_tokens":0,"max_cost_usd_micros":0},"locality":"local_only","mandate_ref":mandate}),
     )
 }
 
