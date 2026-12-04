@@ -17,15 +17,56 @@ import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
+  RunControlFeedbackBanner,
+  type RunControlFeedbackState,
   SpaceSubNav,
+  asOptionalRecord,
+  asRecord,
   decodeRecordList,
+  executeRunControlWithRetry,
+  extractErrorDetails,
+  formatEnumLabel,
+  inspectRunControlReceipt,
   isValidUuid,
   readNumber,
+  readOptionalNumber,
   readOptionalString,
   readString,
   useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
+
+const DEFAULT_WORKFLOW_DRAFT_SOURCE = JSON.stringify(
+  {
+    schema_version: "unleash.workflow.v1.1",
+    workflow_id: "wf.sample",
+    version: 1,
+    name: "workflow sample",
+    description: "workflow sample déterministe sans appel modèle.",
+    model_policy: "forbidden",
+    bindings: {},
+    budget: {
+      max_duration_seconds: 60,
+      max_step_activations: 1,
+      max_llm_calls: 0,
+      max_output_tokens: 0,
+      max_cost_microusd: 0,
+      max_agent_executions: 0,
+      max_concurrent_action_executions: 0,
+    },
+    body: {
+      id: "root",
+      kind: "fail",
+      code: "DONE",
+      message: "terminaison bornée",
+    },
+    completion: {
+      success_when: { op: "exists", path: "/results/root/status" },
+    },
+  },
+  null,
+  2,
+);
 
 type WorkflowCatalogRow = {
   readonly id: string;
@@ -39,6 +80,30 @@ type RunSummaryRow = {
   readonly workflowId: string;
   readonly state: string;
   readonly revision: number;
+};
+
+type WorkflowValidationDiagnosticView = {
+  readonly code: string;
+  readonly severity: string;
+  readonly pointer: string;
+  readonly message: string;
+  readonly suggestion: string | null;
+};
+
+type WorkflowValidationReportView = {
+  readonly validationReportId: string;
+  readonly status: "valid" | "invalid" | "unknown";
+  readonly normalizedDigest: string | null;
+  readonly draftRevision: number | null;
+  readonly diagnostics: readonly WorkflowValidationDiagnosticView[];
+};
+
+type WorkflowSimulationView = {
+  readonly simulationId: string;
+  readonly resultStatus: string;
+  readonly exploredPathsCount: number;
+  readonly unexploredBranches: readonly string[];
+  readonly limitations: readonly string[];
 };
 
 function decodeWorkflows(value: unknown): WorkflowCatalogRow[] {
@@ -59,7 +124,9 @@ function decodeRuns(value: unknown): RunSummaryRow[] {
     return [
       {
         runId,
-        workflowId: readString(rec, "workflow_id", "workflow"),
+        workflowId:
+          readOptionalString(rec, "workflow_version_id") ??
+          readString(rec, "workflow_id", "workflow"),
         state: readString(rec, "state", "prepared"),
         revision: readNumber(rec, "revision", 1),
       },
@@ -67,9 +134,67 @@ function decodeRuns(value: unknown): RunSummaryRow[] {
   });
 }
 
-function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
+function decodeWorkflowValidationReport(
+  value: unknown,
+  fallbackReportId: string,
+): WorkflowValidationReportView {
+  const rec = asRecord(value);
+  const rawStatus = readString(rec, "status", "unknown").toLowerCase();
+  const status: WorkflowValidationReportView["status"] =
+    rawStatus === "valid" ? "valid" : rawStatus === "invalid" ? "invalid" : "unknown";
+  const normalizedDigest = readOptionalString(rec, "normalized_digest");
+  const diagnostics = Array.isArray(rec.diagnostics)
+    ? rec.diagnostics.flatMap((entry) => {
+        const d = asOptionalRecord(entry);
+        if (!d) {
+          return [];
+        }
+        return [
+          {
+            code: readString(d, "code", "DIAGNOSTIC"),
+            severity: readString(d, "severity", "error"),
+            pointer: readString(d, "pointer", ""),
+            message: readString(d, "message", ""),
+            suggestion: readOptionalString(d, "suggestion"),
+          },
+        ];
+      })
+    : [];
+  return {
+    validationReportId: readOptionalString(rec, "validation_report_id") ?? fallbackReportId,
+    status,
+    normalizedDigest,
+    draftRevision: readOptionalNumber(rec, "draft_revision"),
+    diagnostics,
+  };
+}
+
+function decodeWorkflowSimulationView(value: unknown, fallbackId: string): WorkflowSimulationView {
+  const rec = asRecord(value);
+  const unexploredBranches = Array.isArray(rec.unexplored_branches)
+    ? rec.unexplored_branches.filter((b): b is string => typeof b === "string")
+    : [];
+  const limitations = Array.isArray(rec.limitations)
+    ? rec.limitations.filter((l): l is string => typeof l === "string" && l.length > 0)
+    : [];
+  return {
+    simulationId: readOptionalString(rec, "simulation_id") ?? fallbackId,
+    resultStatus: readString(rec, "result_status", "completed"),
+    exploredPathsCount: readNumber(rec, "explored_paths_count", 0),
+    unexploredBranches,
+    limitations,
+  };
+}
+
+function WorkflowDraftsSection({
+  transport,
+  onMutation,
+}: {
+  transport: TransportAdapter;
+  onMutation?: () => void;
+}) {
   const [attempt, setAttempt] = useState(0);
-  const [draftSource, setDraftSource] = useState("workflow sample {\n  step validate {}\n}");
+  const [draftSource, setDraftSource] = useState(DEFAULT_WORKFLOW_DRAFT_SOURCE);
   const [draftId] = useState(() => newUuid());
   const [draftRevision, setDraftRevision] = useState<number>(0);
   const [validationReportId, setValidationReportId] = useState("");
@@ -77,6 +202,16 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
   const [workflowId, setWorkflowId] = useState("wf.sample");
   const [expectedPrevVersion, setExpectedPrevVersion] = useState(0);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [validationReport, setValidationReport] = useState<WorkflowValidationReportView | null>(
+    null,
+  );
+  const [validationReadNotice, setValidationReadNotice] = useState<string | null>(null);
+  const [simulationView, setSimulationView] = useState<WorkflowSimulationView | null>(null);
+  const [simulationReadError, setSimulationReadError] = useState<string | null>(null);
+  const [runControlFeedback, setRunControlFeedback] = useState<RunControlFeedbackState | null>(
+    null,
+  );
+  const [runControlBusy, setRunControlBusy] = useState(false);
 
   const projectsDir = useProjectDirectory(transport, null, attempt);
   const projectReq = useMemo<GuiQueryInput | null>(
@@ -105,14 +240,132 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, (op, receipt) => {
-    if (op === "CreateWorkflowDraft" || op === "SaveWorkflowDraft") {
-      setDraftRevision(receipt.new_revision > 0 ? receipt.new_revision : 1);
-    } else if (op === "ValidateWorkflowDraft" && isValidUuid(receipt.aggregate_id)) {
-      setValidationReportId(receipt.aggregate_id);
-    }
-    refresh();
-  });
+  const cmd = useSpaceCommand(
+    transport,
+    (op, receipt) => {
+      if (
+        op === "CreateWorkflowDraft" ||
+        op === "SaveWorkflowDraft" ||
+        op === "NormalizeWorkflowDraft"
+      ) {
+        const rev = receipt.new_revision > 0 ? receipt.new_revision : 1;
+        setDraftRevision(rev);
+        setValidationReport(null);
+        setValidationReportId("");
+        setNormalizedDigest("");
+        setValidationReadNotice(null);
+        setSimulationView(null);
+        if (op === "NormalizeWorkflowDraft" && projectsDir.selectedProjectId) {
+          void transport
+            .executeQuery("GetWorkflowDraft", {
+              project_id: projectsDir.selectedProjectId,
+              payload: { draft_id: draftId },
+            })
+            .then((resp) => {
+              const rec = asRecord(resp.result);
+              const nextRev = readOptionalNumber(rec, "revision");
+              if (nextRev !== null && nextRev > 0) {
+                setDraftRevision(nextRev);
+              }
+              const nextText =
+                readOptionalString(rec, "text_utf8") ?? readOptionalString(rec, "text");
+              if (nextText) {
+                setDraftSource(nextText);
+              }
+            })
+            .catch(() => {
+              // Lecture post-normalisation facultative
+            });
+        }
+      } else if (op === "ValidateWorkflowDraft") {
+        const refId = receipt.result_ref?.startsWith("workflow-validation:")
+          ? receipt.result_ref.slice("workflow-validation:".length).trim()
+          : "";
+        const reportId = isValidUuid(refId)
+          ? refId
+          : isValidUuid(receipt.aggregate_id)
+            ? receipt.aggregate_id
+            : "";
+        if (reportId) {
+          setValidationReportId(reportId);
+          setValidationReadNotice(null);
+          if (projectsDir.selectedProjectId) {
+            void transport
+              .executeQuery("GetWorkflowValidation", {
+                project_id: projectsDir.selectedProjectId,
+                payload: { validation_report_id: reportId },
+              })
+              .then((resp) => {
+                const decoded = decodeWorkflowValidationReport(resp.result, reportId);
+                setValidationReport(decoded);
+                if (
+                  decoded.status === "valid" &&
+                  decoded.normalizedDigest &&
+                  /^sha256:[0-9a-f]{64}$/.test(decoded.normalizedDigest)
+                ) {
+                  setNormalizedDigest(decoded.normalizedDigest);
+                } else if (decoded.status !== "valid") {
+                  setNormalizedDigest("");
+                }
+              })
+              .catch((err: unknown) => {
+                const msg = extractErrorDetails(err).message;
+                if (!msg.includes("non stubbée")) {
+                  setValidationReadNotice(
+                    `Rapport enregistré (${reportId}), relecture détaillée indisponible : ${msg}`,
+                  );
+                }
+              });
+          }
+        }
+      } else if (op === "SimulateWorkflow") {
+        const simId = receipt.result_ref?.startsWith("workflow-simulation:")
+          ? receipt.result_ref.slice("workflow-simulation:".length).trim()
+          : "";
+        setSimulationReadError(null);
+        if (projectsDir.selectedProjectId && (simId || draftId)) {
+          void transport
+            .executeQuery("GetWorkflowSimulation", {
+              project_id: projectsDir.selectedProjectId,
+              payload: simId ? { simulation_id: simId } : { draft_id: draftId },
+            })
+            .then((resp) => {
+              setSimulationView(decodeWorkflowSimulationView(resp.result, simId || draftId));
+            })
+            .catch((err: unknown) => {
+              const msg = extractErrorDetails(err).message;
+              if (!msg.includes("non stubbée")) {
+                setSimulationReadError(msg);
+              }
+            });
+        }
+      } else if (op === "PublishWorkflowVersion") {
+        onMutation?.();
+      }
+      refresh();
+    },
+    (op, details) => {
+      if (
+        op === "SaveWorkflowDraft" &&
+        details.code === "RevisionConflict" &&
+        projectsDir.selectedProjectId
+      ) {
+        void transport
+          .executeQuery("GetWorkflowDraft", {
+            project_id: projectsDir.selectedProjectId,
+            payload: { draft_id: draftId },
+          })
+          .then((resp) => {
+            const rec = asRecord(resp.result);
+            const rev = readOptionalNumber(rec, "revision");
+            if (rev !== null && rev > 0) {
+              setDraftRevision(rev);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+  );
 
   const runs = useMemo(() => (runsRead.state === "ready" ? runsRead.data : []), [runsRead]);
   const selectedRun = useMemo(() => {
@@ -125,10 +378,49 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
     return runs[0] ?? null;
   }, [runs, selectedRunId]);
 
+  const sendRunControlWithRetry = useCallback(
+    async (op: "PauseRun" | "ResumeRun" | "CancelRun", targetRun: RunSummaryRow) => {
+      if (!projectsDir.selectedProjectId || runControlBusy) {
+        return;
+      }
+      setRunControlBusy(true);
+      try {
+        await executeRunControlWithRetry(transport, {
+          op,
+          projectId: projectsDir.selectedProjectId,
+          runId: targetRun.runId,
+          initialRevision: targetRun.revision,
+          reason:
+            op === "CancelRun"
+              ? "Annulation demandée depuis Workflows"
+              : op === "PauseRun"
+                ? "Pause demandée depuis Workflows"
+                : "Reprise demandée depuis Workflows",
+          setFeedback: setRunControlFeedback,
+          onSuccess: () => {
+            refresh();
+            onMutation?.();
+          },
+        });
+      } finally {
+        setRunControlBusy(false);
+      }
+    },
+    [onMutation, projectsDir.selectedProjectId, refresh, runControlBusy, transport],
+  );
+
   const activeProject = projectsDir.selectedProjectId;
+  const validationFailed = validationReport !== null && validationReport.status !== "valid";
+  const validationPassed =
+    validationReport?.status === "valid" &&
+    validationReport.validationReportId === validationReportId.trim() &&
+    (!validationReport.normalizedDigest ||
+      validationReport.normalizedDigest === normalizedDigest.trim());
   const canPublish =
     Boolean(activeProject) &&
     draftRevision > 0 &&
+    !validationFailed &&
+    validationPassed &&
     isValidUuid(validationReportId) &&
     /^sha256:[0-9a-f]{64}$/.test(normalizedDigest.trim()) &&
     workflowId.trim().length > 0;
@@ -198,7 +490,7 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
       {runs.length > 0 ? (
         <div className="space-mt-2">
           <label className="space-field">
-            <span>Run actif pour action PauseRun</span>
+            <span>Run actif pour contrôle (Pause / Reprise / Annulation)</span>
             <select
               className="control-input mono"
               value={selectedRun?.runId ?? ""}
@@ -208,7 +500,7 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
             >
               {runs.map((r) => (
                 <option key={r.runId} value={r.runId}>
-                  {r.workflowId} · {r.state} (rev {String(r.revision)})
+                  {r.workflowId} · {r.runId} · {formatEnumLabel(r.state)} (rév {String(r.revision)})
                 </option>
               ))}
             </select>
@@ -218,15 +510,20 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
 
       <label className="space-field space-mt-3">
         <span>
-          Source DSL WORKFLOW (draft=<code className="mono">{draftId}</code> · rev=
-          {String(draftRevision)})
+          Définition JSON AST workflow (<code>unleash.workflow.v1.1</code> · brouillon{" "}
+          <code className="mono">{draftId}</code> · rév {String(draftRevision)})
         </span>
         <textarea
           className="control-input mono"
-          rows={4}
+          rows={8}
           value={draftSource}
           onChange={(e) => {
             setDraftSource(e.currentTarget.value);
+            setValidationReport(null);
+            setValidationReportId("");
+            setNormalizedDigest("");
+            setValidationReadNotice(null);
+            setSimulationView(null);
           }}
         />
       </label>
@@ -353,16 +650,29 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
         </Button>
         <Button
           className="control-button"
-          isDisabled={!activeProject || draftRevision < 1}
+          isDisabled={
+            !activeProject ||
+            draftRevision < 1 ||
+            !isValidUuid(validationReportId) ||
+            validationFailed ||
+            !validationPassed
+          }
           onPress={() => {
-            if (!activeProject || draftRevision < 1) {
+            if (!activeProject || draftRevision < 1 || !isValidUuid(validationReportId)) {
               return;
             }
             void cmd.submit("SimulateWorkflow", {
               projectId: activeProject,
-              aggregateId: draftId,
-              expectedRevision: draftRevision,
-              payload: { seed: 42 },
+              aggregateId: newUuid(),
+              expectedRevision: 0,
+              payload: {
+                draft_id: draftId,
+                validation_report_id: validationReportId.trim(),
+                scenario_name: "default",
+                seed: 42,
+                max_paths: 8,
+                fixtures: { results: { root: { status: "ok" } } },
+              },
             });
           }}
         >
@@ -394,22 +704,118 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
         </Button>
         <Button
           className="control-button"
-          isDisabled={!activeProject || !selectedRun}
+          isDisabled={!activeProject || !selectedRun || runControlBusy}
           onPress={() => {
             if (!activeProject || !selectedRun) {
               return;
             }
-            void cmd.submit("PauseRun", {
-              projectId: activeProject,
-              aggregateId: selectedRun.runId,
-              expectedRevision: selectedRun.revision,
-              payload: { reason: "Pause demandée depuis Workflows" },
-            });
+            void sendRunControlWithRetry("PauseRun", selectedRun);
           }}
         >
           Pause Run
         </Button>
+        <Button
+          className="control-button"
+          isDisabled={!activeProject || !selectedRun || runControlBusy}
+          onPress={() => {
+            if (!activeProject || !selectedRun) {
+              return;
+            }
+            void sendRunControlWithRetry("ResumeRun", selectedRun);
+          }}
+        >
+          Reprendre Run
+        </Button>
+        <Button
+          className="control-button"
+          isDisabled={!activeProject || !selectedRun || runControlBusy}
+          onPress={() => {
+            if (!activeProject || !selectedRun) {
+              return;
+            }
+            void sendRunControlWithRetry("CancelRun", selectedRun);
+          }}
+        >
+          Annuler Run
+        </Button>
       </div>
+
+      {validationReport ? (
+        <div
+          className={
+            validationReport.status === "valid"
+              ? "space-receipt-card space-mt-2"
+              : "space-error-box space-mt-2"
+          }
+          role={validationReport.status === "valid" ? "status" : "alert"}
+          data-testid="workflow-validation-report"
+        >
+          <div>
+            <strong>
+              Rapport de validation :{" "}
+              {validationReport.status === "valid" ? "Valide" : "Invalide (publication bloquée)"}
+            </strong>
+            <div className="mono space-muted">
+              rapport={validationReport.validationReportId}
+              {validationReport.normalizedDigest
+                ? ` · digest=${validationReport.normalizedDigest}`
+                : ""}
+            </div>
+            {validationReport.diagnostics.length > 0 ? (
+              <ul className="space-list space-mt-1">
+                {validationReport.diagnostics.map((diag, idx) => (
+                  <li key={`${diag.code}-${String(idx)}`}>
+                    <span className="mono">
+                      [{diag.severity}] {diag.code}
+                      {diag.pointer ? ` (${diag.pointer})` : ""}
+                    </span>{" "}
+                    : {diag.message}
+                    {diag.suggestion ? ` — Suggestion : ${diag.suggestion}` : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {validationReadNotice ? (
+        <p className="badge badge-attention space-mt-2" role="status">
+          {validationReadNotice}
+        </p>
+      ) : null}
+
+      {simulationReadError ? (
+        <p className="badge badge-danger space-mt-2" role="alert">
+          Lecture simulation impossible : {simulationReadError}
+        </p>
+      ) : null}
+
+      {simulationView ? (
+        <div
+          className="space-receipt-card space-mt-2"
+          role="status"
+          data-testid="workflow-simulation-summary"
+        >
+          <strong>
+            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
+            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
+          </strong>
+          {simulationView.limitations.length > 0 ? (
+            <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <RunControlFeedbackBanner
+        feedback={runControlFeedback}
+        testId="run-control-feedback"
+        onInspectReceipt={() => {
+          if (runControlFeedback?.kind === "outcome_unknown") {
+            void inspectRunControlReceipt(transport, runControlFeedback, setRunControlFeedback);
+          }
+        }}
+      />
 
       <CommandFeedbackBox
         state={cmd.state}
@@ -442,16 +848,18 @@ export function WorkflowsSpace({
   selectedEventId = null,
   onSelectEvent,
   onApplied,
+  onMutation,
 }: {
   transport: TransportAdapter;
   demoMode?: boolean;
   daemonReady?: boolean;
   connectionStatus?: "connected" | "daemon non prêt" | "disconnected" | "connecting";
   totalEvents?: number;
-  laggingCount?: number;
+  laggingCount?: number | null;
   selectedEventId?: string | null;
   onSelectEvent?: (item: TimelineEventItem) => void;
   onApplied?: (receipt: CommandReceipt) => void;
+  onMutation?: () => void;
 }) {
   const headingId = useId();
   const [subView, setSubView] = useState<"runs" | "drafts" | "automations" | "timeline">("runs");
@@ -480,14 +888,22 @@ export function WorkflowsSpace({
           items={[
             { id: "runs", label: "Exécutions (Runs)" },
             { id: "drafts", label: "Brouillons & Validation" },
-            { id: "automations", label: "Procédures F019 & Q-20" },
+            { id: "automations", label: "Automatisations & démarrage guidé" },
             { id: "timeline", label: "Timeline workflow" },
           ]}
         />
       </div>
 
-      {subView === "runs" ? <WorkflowRunPanel transport={transport} /> : null}
-      {subView === "drafts" ? <WorkflowDraftsSection transport={transport} /> : null}
+      {subView === "runs" ? (
+        <WorkflowRunPanel
+          transport={transport}
+          daemonReady={daemonReady}
+          {...(onMutation ? { onMutation } : {})}
+        />
+      ) : null}
+      {subView === "drafts" ? (
+        <WorkflowDraftsSection transport={transport} {...(onMutation ? { onMutation } : {})} />
+      ) : null}
       {subView === "automations" ? (
         <AutomationsSpace
           transport={transport}
@@ -495,6 +911,9 @@ export function WorkflowsSpace({
           onApplied={(receipt) => {
             setAttempt((n) => n + 1);
             onApplied?.(receipt);
+          }}
+          onNavigateWorkflows={() => {
+            setSubView("runs");
           }}
         />
       ) : null}

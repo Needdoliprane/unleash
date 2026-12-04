@@ -3,6 +3,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { Button } from "react-aria-components";
 import {
+  MAX_CSV_EDITOR_ROWS,
+  buildSchemaFromTable,
+  parseCsvSchemaJson,
+  parseCsvText,
+  serializeCsvTable,
+  validateCsvTable,
+} from "../ipc/csvEditor";
+import {
   clearLastGuidedDraftId,
   getLastGuidedDraftId,
   loadGuidedDraftSnapshot,
@@ -23,6 +31,7 @@ import {
   asRecord,
   decodeRecordList,
   extractErrorDetails,
+  formatEnumLabel,
   isSuccessReceiptState,
   readNumber,
   readOptionalNumber,
@@ -78,6 +87,57 @@ type ValidationReportSummary = {
   readonly diagnostics: readonly ValidationDiagnosticItem[];
   readonly missingPrerequisites: readonly string[];
 };
+
+type CsvRevisionView = {
+  readonly dataRevisionId: string;
+  readonly sourceBindingId: string;
+  readonly parentDataRevisionId: string | null;
+  readonly correctionProvenanceRef: string | null;
+  readonly rowCount: number;
+  readonly contentHash: string;
+  readonly validationReportId: string | null;
+};
+
+type AutomationEvaluationView = {
+  readonly evaluationId: string;
+  readonly state: string;
+  readonly targetCategory: string;
+  readonly dataRevisionId: string | null;
+  readonly modelDispatchCount: number;
+  readonly modelDeniedAttemptCount: number;
+  readonly evaluationRunId: string | null;
+  readonly limitations: readonly string[];
+};
+
+function decodeCsvRevisionView(value: unknown): CsvRevisionView {
+  const rec = asRecord(value);
+  return {
+    dataRevisionId: readString(rec, "data_revision_id", ""),
+    sourceBindingId: readString(rec, "source_binding_id", ""),
+    parentDataRevisionId: readOptionalString(rec, "parent_data_revision_id"),
+    correctionProvenanceRef: readOptionalString(rec, "correction_provenance_ref"),
+    rowCount: readNumber(rec, "row_count", 0),
+    contentHash: readString(rec, "content_hash", ""),
+    validationReportId: readOptionalString(rec, "validation_report_id"),
+  };
+}
+
+function decodeAutomationEvaluationView(value: unknown): AutomationEvaluationView {
+  const rec = asRecord(value);
+  const limitations = Array.isArray(rec.limitations)
+    ? rec.limitations.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  return {
+    evaluationId: readString(rec, "evaluation_id", ""),
+    state: readString(rec, "state", "inconclusive"),
+    targetCategory: readString(rec, "target_category", "fixture"),
+    dataRevisionId: readOptionalString(rec, "data_revision_id"),
+    modelDispatchCount: readNumber(rec, "model_dispatch_count", 0),
+    modelDeniedAttemptCount: readNumber(rec, "model_denied_attempt_count", 0),
+    evaluationRunId: readOptionalString(rec, "evaluation_run_id"),
+    limitations,
+  };
+}
 
 type GuidedDraftLifecycleState = "uncreated" | "draft" | "applied";
 
@@ -444,6 +504,7 @@ export function AutomationsSpace({
   resumeDraft = null,
   onApplied,
   onDraftChanged,
+  onNavigateWorkflows,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
@@ -454,6 +515,7 @@ export function AutomationsSpace({
   resumeDraft?: GuidedResumeTarget | null;
   onApplied?: (receipt: CommandReceipt) => void;
   onDraftChanged?: () => void;
+  onNavigateWorkflows?: () => void;
 }) {
   const headingId = useId();
   const internalHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -475,8 +537,37 @@ export function AutomationsSpace({
   const [policyRefsText, setPolicyRefsText] = useState("");
 
   const [csvPath, setCsvPath] = useState("data/input.csv");
+  const [csvContent, setCsvContent] = useState("id,qty,currency\nrow-1,2,EUR\n");
+  const [csvParserProfile, setCsvParserProfile] = useState<"rfc4180" | "csv_semicolon">("rfc4180");
+  const [csvMaxRowsText, setCsvMaxRowsText] = useState("1000");
+  const [csvSchemaJson, setCsvSchemaJson] = useState(
+    JSON.stringify(
+      {
+        columns: [
+          { name: "id", column_type: "identifier_string", required: true, unique: true },
+          { name: "qty", column_type: "positive_quantity", required: true, unique: false },
+          { name: "currency", column_type: "currency_code", required: false, unique: false },
+        ],
+        row_id_column: "id",
+      },
+      null,
+      2,
+    ),
+  );
+  const [dataRevisionId, setDataRevisionId] = useState("");
+  const [parentDataRevisionId, setParentDataRevisionId] = useState("");
+  const [sourceBindingId, setSourceBindingId] = useState("");
+  const [correctionProvenance, setCorrectionProvenance] = useState("gui:csv-editor");
+  const [csvRevisionView, setCsvRevisionView] = useState<CsvRevisionView | null>(null);
+  const [csvRevisionQueryError, setCsvRevisionQueryError] = useState<string | null>(null);
   const [evalTarget, setEvalTarget] = useState<"fixture" | "test_service" | "live">("fixture");
   const [confirmRealTarget, setConfirmRealTarget] = useState(false);
+  const [automationEntryId, setAutomationEntryId] = useState("auto.sample");
+  const [automationDraftId, setAutomationDraftId] = useState<string | null>(null);
+  const [automationDraftRev, setAutomationDraftRev] = useState(0);
+  const [automationVersionId, setAutomationVersionId] = useState("");
+  const [evaluationView, setEvaluationView] = useState<AutomationEvaluationView | null>(null);
+  const [evaluationQueryError, setEvaluationQueryError] = useState<string | null>(null);
 
   const [draftId, setDraftId] = useState(() => newUuid());
   const activeDraftIdRef = useRef(draftId);
@@ -637,9 +728,13 @@ export function AutomationsSpace({
           return;
         }
         const serverHash = readOptionalString(rec, "content_hash") ?? cached?.contentHash ?? null;
+        const hasName = "name" in rec;
         const serverName = readOptionalString(rec, "name");
-        const resolvedName =
-          serverName && serverName !== targetDraftId ? serverName : (cached?.name ?? "");
+        const resolvedName = hasName
+          ? serverName && serverName !== targetDraftId
+            ? serverName
+            : ""
+          : (cached?.name ?? "");
         const rawTplVer =
           readOptionalString(rec, "template_version_id") ?? readOptionalString(rec, "template_id");
         const fallbackTpl = fallbackMeta?.templateVersionId
@@ -650,30 +745,54 @@ export function AutomationsSpace({
           : (cached?.templateId ?? fallbackTpl);
         const defaults = defaultFieldsForTemplate(resolvedTemplate);
 
-        const serverGoal = readOptionalString(rec, "goal") ?? cached?.goalText ?? defaults.goalText;
+        // `GUI-002` : lorsque la projection `GetGuidedSetupDraft` provient du daemon (`draft_id` +
+        // `revision`), l'absence de `provider_profile_ref` ou `budget_micros` (omis par
+        // `skip_serializing_if = "Option::is_none"`) traduit un effacement réel et ne doit jamais
+        // retomber sur `cached` ni sur les valeurs par défaut du template.
+        const hasDaemonDraftRecord = typeof rec.draft_id === "string" && rawServerRev !== null;
+        const serverGoal =
+          "goal" in rec
+            ? typeof rec.goal === "string"
+              ? rec.goal
+              : ""
+            : (cached?.goalText ?? defaults.goalText);
         const serverCriteria =
-          stringListField(rec, "completion_criteria") ??
-          cached?.completionCriteriaText ??
-          defaults.completionCriteriaText;
+          "completion_criteria" in rec
+            ? (stringListField(rec, "completion_criteria") ?? "")
+            : (cached?.completionCriteriaText ?? defaults.completionCriteriaText);
         const serverSources =
-          stringListField(rec, "sources") ?? cached?.sourcesText ?? defaults.sourcesText;
-        const serverParams = asOptionalRecord(rec.parameters)
-          ? JSON.stringify(rec.parameters, null, 2)
-          : (cached?.parametersJson ?? defaults.parametersJson);
+          "sources" in rec
+            ? (stringListField(rec, "sources") ?? "")
+            : (cached?.sourcesText ?? defaults.sourcesText);
+        const serverParams =
+          "parameters" in rec
+            ? asOptionalRecord(rec.parameters)
+              ? JSON.stringify(rec.parameters, null, 2)
+              : "{}"
+            : (cached?.parametersJson ?? defaults.parametersJson);
         const serverPolicyMode =
-          normalizePolicyChoice(readOptionalString(rec, "model_policy")) ||
-          (cached?.policyMode ?? defaults.policyMode);
+          "model_policy" in rec
+            ? normalizePolicyChoice(readOptionalString(rec, "model_policy"))
+            : (cached?.policyMode ?? defaults.policyMode);
         const serverProvider =
-          readOptionalString(rec, "provider_profile_ref") ??
-          cached?.providerProfileRef ??
-          defaults.providerProfileRef;
+          "provider_profile_ref" in rec
+            ? (readOptionalString(rec, "provider_profile_ref") ?? "")
+            : hasDaemonDraftRecord
+              ? ""
+              : (cached?.providerProfileRef ?? defaults.providerProfileRef);
         const serverBudget = readOptionalNumber(rec, "budget_micros");
         const resolvedBudget =
-          serverBudget !== null
-            ? String(serverBudget)
-            : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
+          "budget_micros" in rec
+            ? serverBudget !== null
+              ? String(serverBudget)
+              : ""
+            : hasDaemonDraftRecord
+              ? ""
+              : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
         const serverPolicyRefs =
-          stringListField(rec, "policy_refs") ?? cached?.policyRefsText ?? defaults.policyRefsText;
+          "policy_refs" in rec
+            ? (stringListField(rec, "policy_refs") ?? "")
+            : (cached?.policyRefsText ?? defaults.policyRefsText);
 
         const sameRevision = cached === null ? true : cached.revision === rev;
         const sameHash =
@@ -884,12 +1003,65 @@ export function AutomationsSpace({
         updateGuidedDraftProofs(transport, draftId, { revision: nextRev, state: "applied" });
         onApplied?.(receipt);
         onDraftChanged?.();
-      }
-      if (
-        (operation === "ImportAutomationData" || operation === "CreateAutomationDraft") &&
-        receipt.aggregate_id
-      ) {
+      } else if (operation === "CreateAutomationDraft" && receipt.aggregate_id) {
+        setAutomationDraftId(receipt.aggregate_id);
+        setAutomationDraftRev(receipt.new_revision > 0 ? receipt.new_revision : 1);
         setAutomationId(receipt.aggregate_id);
+      } else if (operation === "ImportAutomationData") {
+        const drId = receipt.result_ref?.startsWith("automation-data:")
+          ? receipt.result_ref.slice("automation-data:".length).trim()
+          : "";
+        if (drId) {
+          setDataRevisionId(drId);
+          setParentDataRevisionId(drId);
+          setCsvRevisionQueryError(null);
+          void transport
+            .executeQuery("GetAutomationDataRevision", {
+              project_id: projectId,
+              payload: { data_revision_id: drId },
+            })
+            .then((resp) => {
+              const decoded = decodeCsvRevisionView(resp.result);
+              setCsvRevisionView(decoded);
+              if (decoded.sourceBindingId) {
+                setSourceBindingId(decoded.sourceBindingId);
+              }
+            })
+            .catch((err: unknown) => {
+              setCsvRevisionQueryError(extractErrorDetails(err).message);
+            });
+        }
+      } else if (operation === "ValidateAutomationData" && dataRevisionId) {
+        void transport
+          .executeQuery("GetAutomationDataRevision", {
+            project_id: projectId,
+            payload: { data_revision_id: dataRevisionId },
+          })
+          .then((resp) => {
+            setCsvRevisionView(decodeCsvRevisionView(resp.result));
+            setCsvRevisionQueryError(null);
+          })
+          .catch(() => {
+            // Relecture silencieuse optionnelle
+          });
+      } else if (operation === "EvaluateAutomationDraft") {
+        const evalId = receipt.result_ref?.startsWith("automation-evaluation:")
+          ? receipt.result_ref.slice("automation-evaluation:".length).trim()
+          : "";
+        if (evalId) {
+          setEvaluationQueryError(null);
+          void transport
+            .executeQuery("GetAutomationEvaluation", {
+              project_id: projectId,
+              payload: { evaluation_id: evalId },
+            })
+            .then((resp) => {
+              setEvaluationView(decodeAutomationEvaluationView(resp.result));
+            })
+            .catch((err: unknown) => {
+              setEvaluationQueryError(extractErrorDetails(err).message);
+            });
+        }
       }
       refresh();
     },
@@ -993,7 +1165,7 @@ export function AutomationsSpace({
       if (includeTemplate) {
         payload.template_id = selectedTemplate;
       }
-      if (draftName.trim().length > 0) {
+      if (draftName.trim().length > 0 || !includeTemplate) {
         payload.name = draftName.trim();
       }
       payload.goal = goalText;
@@ -1014,10 +1186,10 @@ export function AutomationsSpace({
       if (effectiveModelPolicy) {
         payload.model_policy = effectiveModelPolicy;
       }
-      if (providerProfileRef.trim().length > 0) {
-        payload.provider_profile_ref = providerProfileRef.trim();
+      if (providerProfileRef.trim().length > 0 || !includeTemplate) {
+        payload.provider_profile_ref = providerProfileRef.trim() ? providerProfileRef.trim() : null;
       }
-      if (parsedBudget.ok && parsedBudget.value !== null) {
+      if (parsedBudget.ok && (parsedBudget.value !== null || !includeTemplate)) {
         payload.budget_micros = parsedBudget.value;
       }
       const policyRefs = splitNonEmptyLines(policyRefsText);
@@ -1371,13 +1543,172 @@ export function AutomationsSpace({
   const plannedEffects = previewData ? readStringArray(previewData, "planned_effects") : [];
   const previewUncertainties = previewData ? readStringArray(previewData, "uncertainties") : [];
 
+  const csvSeparator = csvParserProfile === "csv_semicolon" ? ";" : ",";
+  const parsedCsvSchema = useMemo(() => {
+    try {
+      return { ok: true as const, schema: parseCsvSchemaJson(csvSchemaJson), error: null };
+    } catch (err) {
+      return { ok: false as const, schema: null, error: extractErrorDetails(err).message };
+    }
+  }, [csvSchemaJson]);
+
+  const parsedCsv = useMemo(() => {
+    try {
+      return {
+        ok: true as const,
+        table: parseCsvText(csvContent, csvSeparator),
+        error: null,
+      };
+    } catch (err) {
+      return { ok: false as const, table: null, error: extractErrorDetails(err).message };
+    }
+  }, [csvContent, csvSeparator]);
+
+  const parsedCsvMaxRows = useMemo<{
+    ok: boolean;
+    value: number | null;
+    error: string | null;
+  }>(() => {
+    const trimmed = csvMaxRowsText.trim();
+    if (!trimmed) {
+      return { ok: true, value: parsedCsvSchema.schema?.max_rows ?? null, error: null };
+    }
+    if (!/^-?\d+$/.test(trimmed)) {
+      return {
+        ok: false,
+        value: null,
+        error: "max_rows doit être un entier >= 1 (et <= 10000).",
+      };
+    }
+    const num = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(num) || num < 1 || num > MAX_CSV_EDITOR_ROWS) {
+      return {
+        ok: false,
+        value: null,
+        error: `max_rows doit être un entier >= 1 (et <= ${String(MAX_CSV_EDITOR_ROWS)}).`,
+      };
+    }
+    return { ok: true, value: num, error: null };
+  }, [csvMaxRowsText, parsedCsvSchema.schema?.max_rows]);
+
+  const csvIssues = useMemo(() => {
+    if (!parsedCsv.ok) {
+      return [];
+    }
+    if (!parsedCsvMaxRows.ok) {
+      return [
+        {
+          rowIndex: -1,
+          colIndex: -1,
+          columnName: "max_rows",
+          value: csvMaxRowsText,
+          reason: parsedCsvMaxRows.error ?? "max_rows invalide.",
+        },
+        ...validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, null),
+      ];
+    }
+    return validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, parsedCsvMaxRows.value);
+  }, [
+    csvMaxRowsText,
+    parsedCsv,
+    parsedCsvMaxRows.error,
+    parsedCsvMaxRows.ok,
+    parsedCsvMaxRows.value,
+    parsedCsvSchema.schema,
+  ]);
+
+  const csvIssueByCell = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const issue of csvIssues) {
+      map.set(`${String(issue.rowIndex)}:${String(issue.colIndex)}`, issue.reason);
+    }
+    return map;
+  }, [csvIssues]);
+
+  const updateCsvCell = useCallback(
+    (rowIdx: number, colIdx: number, nextValue: string) => {
+      if (!parsedCsv.ok) {
+        return;
+      }
+      const nextRows = parsedCsv.table.rows.map((row, rIdx) =>
+        rIdx === rowIdx ? row.map((cell, cIdx) => (cIdx === colIdx ? nextValue : cell)) : row,
+      );
+      setCsvContent(
+        serializeCsvTable({ headers: parsedCsv.table.headers, rows: nextRows }, csvSeparator),
+      );
+    },
+    [csvSeparator, parsedCsv],
+  );
+
+  const addCsvRow = useCallback(() => {
+    if (!parsedCsv.ok) {
+      return;
+    }
+    const blankRow = parsedCsv.table.headers.map(() => "");
+    setCsvContent(
+      serializeCsvTable(
+        { headers: parsedCsv.table.headers, rows: [...parsedCsv.table.rows, blankRow] },
+        csvSeparator,
+      ),
+    );
+  }, [csvSeparator, parsedCsv]);
+
+  const removeCsvRow = useCallback(
+    (rowIdx: number) => {
+      if (!parsedCsv.ok) {
+        return;
+      }
+      const nextRows = parsedCsv.table.rows.filter((_, idx) => idx !== rowIdx);
+      setCsvContent(
+        serializeCsvTable({ headers: parsedCsv.table.headers, rows: nextRows }, csvSeparator),
+      );
+    },
+    [csvSeparator, parsedCsv],
+  );
+
+  const visiblePreviewPanel =
+    setupPreview.status !== "idle" || step >= 4 ? (
+      <div className="space-mt-3" data-testid="setup-preview-panel" aria-live="polite">
+        {setupPreview.status === "loading" ? (
+          <p role="status" className="badge">
+            Lecture de l&apos;aperçu avant application…
+          </p>
+        ) : null}
+        {setupPreview.status === "error" ? (
+          <p className="badge badge-danger" role="alert">
+            {setupPreview.message}
+          </p>
+        ) : null}
+        {setupPreview.status === "ready" ? (
+          <div className="space-receipt-card">
+            <strong>Synthèse de l&apos;aperçu (aucun effet lancé)</strong>
+            {previewDigest ? (
+              <div className="mono space-muted space-mt-1">Empreinte : {previewDigest}</div>
+            ) : null}
+            {plannedEffects.length > 0 ? (
+              <ul className="space-list space-mt-1">
+                {plannedEffects.map((effect, idx) => (
+                  <li key={idx}>{effect}</li>
+                ))}
+              </ul>
+            ) : null}
+            {previewUncertainties.length > 0 ? (
+              <p className="space-muted space-mt-1">
+                Incertitudes : {previewUncertainties.join(" · ")}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+
   const technicalDetailsBlock = (
     <details className="q20-tech-details" data-testid="guided-technical-details">
       <summary>Détails techniques</summary>
 
       <div className="header-meta space-mt-2" data-testid="guided-draft-status-strip">
         <span className="badge mono">
-          Brouillon : {draftId} · rev {String(setupDraftRevision)} ({draftState})
+          Brouillon : {draftId} · rev {String(setupDraftRevision)} ({formatEnumLabel(draftState)})
         </span>
         {hasUnsavedEdits ? (
           <span className="badge badge-attention">Modifications non enregistrées</span>
@@ -1437,36 +1768,40 @@ export function AutomationsSpace({
         </label>
       </div>
 
-      <div className="space-mt-3" data-testid="setup-preview-panel" aria-live="polite">
-        {setupPreview.status === "loading" ? (
-          <p role="status" className="badge">
-            Lecture de l&apos;aperçu GetSetupPreview…
-          </p>
-        ) : null}
-        {setupPreview.status === "error" ? (
-          <p className="badge badge-danger" role="alert">
-            {setupPreview.message}
-          </p>
-        ) : null}
-        {setupPreview.status === "ready" ? (
-          <div className="space-receipt-card">
-            <strong>Aperçu GetSetupPreview (JSON)</strong>
-            <pre className="mono space-code-preview">
-              {JSON.stringify(setupPreview.data, null, 2)}
-            </pre>
-          </div>
-        ) : null}
-      </div>
+      {setupPreview.status === "ready" ? (
+        <div className="space-receipt-card space-mt-2">
+          <strong>Aperçu GetSetupPreview (JSON)</strong>
+          <pre className="mono space-code-preview">
+            {JSON.stringify(setupPreview.data, null, 2)}
+          </pre>
+        </div>
+      ) : null}
     </details>
   );
 
+  const canImportInlineCsv = Boolean(
+    projectId &&
+    parsedCsv.ok &&
+    parsedCsvSchema.ok &&
+    parsedCsvMaxRows.ok &&
+    csvIssues.length === 0 &&
+    csvContent.trim().length > 0,
+  );
+  const canValidateCsvRevision = Boolean(
+    projectId &&
+    dataRevisionId.trim().length > 0 &&
+    (automationVersionId.trim().length > 0 || automationId),
+  );
+  const evalAggregateTarget = automationDraftId ?? automationId ?? draftId;
+  const evalExpectedRev = automationDraftId ? automationDraftRev : 1;
+
   const f019Section = (
-    <section className="space-subcard" aria-label="Procédures F019, Replay et Supervision">
-      <h3>Procédures F019, données CSV &amp; évaluation</h3>
+    <section className="space-subcard" aria-label="Automatisations, données CSV et supervision">
+      <h3>Automatisations, données CSV &amp; évaluation</h3>
       <QueryStateView
         reading={automationsRead}
         emptyCheck={(items) => items.length === 0}
-        emptyLabel="Aucune procédure F019 enregistrée dans ce scope."
+        emptyLabel="Aucune automatisation enregistrée dans ce scope."
         onRetry={refresh}
       >
         {(automations) => (
@@ -1485,7 +1820,18 @@ export function AutomationsSpace({
                     </strong>
                     <span className={badge.className}>{badge.label}</span>
                   </div>
-                  <span className="badge">{item.status}</span>
+                  <div className="header-meta">
+                    <span className="badge">{formatEnumLabel(item.status)}</span>
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        setAutomationId(item.id);
+                        setAutomationVersionId(item.id);
+                      }}
+                    >
+                      Sélectionner
+                    </Button>
+                  </div>
                 </li>
               );
             })}
@@ -1493,14 +1839,346 @@ export function AutomationsSpace({
         )}
       </QueryStateView>
 
-      <div className="space-form-grid">
+      <div className="space-receipt-card space-mt-3" data-testid="csv-interactive-editor">
+        <h4>Éditeur CSV intégré &amp; correction hors-ligne (sans appel modèle)</h4>
+        <p className="space-muted">
+          Modifiez directement les cellules en anomalie (ex. quantité négative) puis enregistrez une
+          nouvelle révision immuable de données CSV.
+        </p>
+
+        <div className="space-form-grid space-mt-2">
+          <label className="space-field">
+            <span>Charger un fichier CSV local</span>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              className="control-input"
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                if (!file) {
+                  return;
+                }
+                void file.text().then((text) => {
+                  setCsvContent(text);
+                });
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Profil d&apos;analyse CSV</span>
+            <select
+              className="control-input"
+              value={csvParserProfile}
+              onChange={(e) => {
+                const v = e.currentTarget.value;
+                if (v === "rfc4180" || v === "csv_semicolon") {
+                  setCsvParserProfile(v);
+                }
+              }}
+            >
+              <option value="rfc4180">RFC 4180 (virgule)</option>
+              <option value="csv_semicolon">CSV point-virgule (;)</option>
+            </select>
+          </label>
+          <label className="space-field">
+            <span>Provenance de correction</span>
+            <input
+              className="control-input mono"
+              value={correctionProvenance}
+              onChange={(e) => {
+                setCorrectionProvenance(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Limite de lignes CSV (max_rows &gt;= 1)</span>
+            <input
+              type="number"
+              min={1}
+              max={MAX_CSV_EDITOR_ROWS}
+              aria-label="Limite de lignes CSV (max_rows)"
+              className="control-input mono"
+              value={csvMaxRowsText}
+              onChange={(e) => {
+                setCsvMaxRowsText(e.currentTarget.value);
+              }}
+            />
+          </label>
+        </div>
+
+        <label className="space-field space-mt-2">
+          <span>Contenu CSV à éditer</span>
+          <textarea
+            className="control-input mono"
+            rows={4}
+            value={csvContent}
+            onChange={(e) => {
+              setCsvContent(e.currentTarget.value);
+            }}
+          />
+        </label>
+
+        {!parsedCsv.ok ? (
+          <div
+            className="space-error-box space-mt-2"
+            role="alert"
+            data-testid="csv-validation-issues"
+          >
+            <span>Erreur de syntaxe CSV : {parsedCsv.error}</span>
+          </div>
+        ) : !parsedCsvSchema.ok ? (
+          <div
+            className="space-error-box space-mt-2"
+            role="alert"
+            data-testid="csv-validation-issues"
+          >
+            <span>Schéma CSV invalide : {parsedCsvSchema.error}</span>
+          </div>
+        ) : (
+          <>
+            {csvIssues.length > 0 ? (
+              <div
+                className="space-error-box space-mt-2"
+                role="alert"
+                data-testid="csv-validation-issues"
+              >
+                <div>
+                  <strong>{String(csvIssues.length)} anomalie(s) CSV détectée(s) :</strong>
+                  <ul className="space-list space-mt-1">
+                    {csvIssues.map((issue, idx) => (
+                      <li
+                        key={`${String(issue.rowIndex)}-${String(issue.colIndex)}-${String(idx)}`}
+                      >
+                        {issue.rowIndex >= 0 ? (
+                          <>
+                            Ligne {String(issue.rowIndex + 1)}, colonne{" "}
+                            <code>{issue.columnName}</code> : {issue.reason}
+                          </>
+                        ) : (
+                          <>
+                            En-tête / schéma (<code>{issue.columnName}</code>) : {issue.reason}
+                          </>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <p className="badge badge-success space-mt-2" role="status">
+                Tableau CSV conforme ({String(parsedCsv.table.rows.length)} ligne(s))
+              </p>
+            )}
+
+            <div className="csv-grid-wrap space-mt-2">
+              <table className="csv-grid-table" aria-label="Tableau interactif des lignes CSV">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    {parsedCsv.table.headers.map((header, colIdx) => (
+                      <th key={`${header}-${String(colIdx)}`}>{header}</th>
+                    ))}
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parsedCsv.table.rows.map((row, rowIdx) => (
+                    <tr key={rowIdx}>
+                      <td className="mono">{String(rowIdx + 1)}</td>
+                      {parsedCsv.table.headers.map((header, colIdx) => {
+                        const cellError = csvIssueByCell.get(`${String(rowIdx)}:${String(colIdx)}`);
+                        return (
+                          <td key={`${header}-${String(colIdx)}`}>
+                            <input
+                              aria-label={`Cellule L${String(rowIdx + 1)} ${header}`}
+                              className={`control-input mono csv-grid-input${
+                                cellError ? " csv-grid-cell-invalid" : ""
+                              }`}
+                              aria-invalid={cellError ? "true" : undefined}
+                              title={cellError}
+                              value={row[colIdx] ?? ""}
+                              onChange={(e) => {
+                                updateCsvCell(rowIdx, colIdx, e.currentTarget.value);
+                              }}
+                            />
+                          </td>
+                        );
+                      })}
+                      <td>
+                        <Button
+                          className="control-button"
+                          onPress={() => {
+                            removeCsvRow(rowIdx);
+                          }}
+                        >
+                          Retirer
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="space-actions space-mt-2">
+              <Button className="control-button" onPress={addCsvRow}>
+                Ajouter une ligne CSV
+              </Button>
+              <Button
+                className="control-button"
+                onPress={() => {
+                  setCsvSchemaJson(JSON.stringify(buildSchemaFromTable(parsedCsv.table), null, 2));
+                }}
+              >
+                Déduire schéma des colonnes
+              </Button>
+              <Button
+                className="control-button control-button-primary"
+                isDisabled={!canImportInlineCsv}
+                onPress={() => {
+                  if (!projectId || !canImportInlineCsv) {
+                    return;
+                  }
+                  const importPayload: Record<string, unknown> = {
+                    source: { kind: "client_upload_inline", csv_utf8: csvContent },
+                    parser_profile: csvParserProfile,
+                  };
+                  if (parsedCsvMaxRows.ok && parsedCsvMaxRows.value !== null) {
+                    importPayload.max_rows = parsedCsvMaxRows.value;
+                  }
+                  if (csvSchemaJson.trim()) {
+                    importPayload.schema_ref = csvSchemaJson.trim();
+                  }
+                  if (sourceBindingId.trim()) {
+                    importPayload.source_binding_id = sourceBindingId.trim();
+                  }
+                  if (parentDataRevisionId.trim()) {
+                    importPayload.parent_data_revision_ref = parentDataRevisionId.trim();
+                  }
+                  if (correctionProvenance.trim()) {
+                    importPayload.correction_provenance_ref = correctionProvenance.trim();
+                  }
+                  void cmd.submit("ImportAutomationData", {
+                    projectId,
+                    aggregateId: newUuid(),
+                    expectedRevision: 0,
+                    payload: importPayload,
+                  });
+                }}
+              >
+                Enregistrer révision CSV corrigée
+              </Button>
+            </div>
+          </>
+        )}
+
+        <details className="q20-tech-details space-mt-2">
+          <summary>Options avancées schéma, liaison &amp; lignée CSV</summary>
+          <div className="space-form-grid space-mt-2">
+            <label className="space-field">
+              <span>Schéma JSON des colonnes (schema_ref)</span>
+              <textarea
+                className="control-input mono"
+                rows={4}
+                value={csvSchemaJson}
+                onChange={(e) => {
+                  setCsvSchemaJson(e.currentTarget.value);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Liaison source (source_binding_id)</span>
+              <input
+                className="control-input mono"
+                value={sourceBindingId}
+                onChange={(e) => {
+                  setSourceBindingId(e.currentTarget.value);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Révision parente (parent_data_revision_ref)</span>
+              <input
+                className="control-input mono"
+                value={parentDataRevisionId}
+                onChange={(e) => {
+                  setParentDataRevisionId(e.currentTarget.value);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Révision de données active (data_revision_id)</span>
+              <input
+                className="control-input mono"
+                value={dataRevisionId}
+                onChange={(e) => {
+                  setDataRevisionId(e.currentTarget.value);
+                }}
+              />
+            </label>
+          </div>
+        </details>
+
+        {csvRevisionQueryError ? (
+          <p className="badge badge-danger space-mt-2" role="alert">
+            Lecture révision CSV impossible : {csvRevisionQueryError}
+          </p>
+        ) : null}
+        {csvRevisionView ? (
+          <div
+            className="space-receipt-card space-mt-2"
+            role="status"
+            data-testid="csv-revision-summary"
+          >
+            <strong>
+              Révision de données enregistrée : <code>{csvRevisionView.dataRevisionId}</code>
+            </strong>
+            <div className="mono space-muted">
+              {String(csvRevisionView.rowCount)} ligne(s) · liaison=
+              {csvRevisionView.sourceBindingId}
+              {csvRevisionView.parentDataRevisionId
+                ? ` · parent=${csvRevisionView.parentDataRevisionId}`
+                : ""}
+              {csvRevisionView.correctionProvenanceRef
+                ? ` · provenance=${csvRevisionView.correctionProvenanceRef}`
+                : ""}
+              {csvRevisionView.validationReportId
+                ? ` · rapport=${csvRevisionView.validationReportId}`
+                : ""}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="space-form-grid space-mt-3">
         <label className="space-field">
-          <span>Source données CSV (project_file)</span>
+          <span>Source données CSV (chemin relatif projet)</span>
           <input
             className="control-input mono"
             value={csvPath}
             onChange={(e) => {
               setCsvPath(e.currentTarget.value);
+            }}
+          />
+        </label>
+        <label className="space-field">
+          <span>Identifiant du brouillon</span>
+          <input
+            className="control-input mono"
+            value={automationEntryId}
+            onChange={(e) => {
+              setAutomationEntryId(e.currentTarget.value);
+            }}
+          />
+        </label>
+        <label className="space-field">
+          <span>Version d&apos;automatisation pour validation CSV</span>
+          <input
+            className="control-input mono"
+            value={automationVersionId}
+            placeholder={automationId ?? "ex : auto-reconcile@1"}
+            onChange={(e) => {
+              setAutomationVersionId(e.currentTarget.value);
             }}
           />
         </label>
@@ -1563,6 +2241,55 @@ export function AutomationsSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!projectId || !automationEntryId.trim()}
+          onPress={() => {
+            if (!projectId || !automationEntryId.trim()) {
+              return;
+            }
+            void cmd.submit("CreateAutomationDraft", {
+              projectId,
+              aggregateId: newUuid(),
+              expectedRevision: 0,
+              payload: {
+                entry_id: automationEntryId.trim(),
+                origin_kind: "manual",
+                supported_modes: ["replay"],
+                content: JSON.stringify({
+                  template_id: selectedTemplate,
+                  goal: goalText,
+                  parameters: parsedParameters.ok ? parsedParameters.value : {},
+                }),
+              },
+            });
+          }}
+        >
+          Créer brouillon d&apos;automatisation
+        </Button>
+        <Button
+          className="control-button"
+          isDisabled={!canValidateCsvRevision}
+          onPress={() => {
+            const targetVer = automationVersionId.trim() || automationId;
+            if (!projectId || !dataRevisionId.trim() || !targetVer) {
+              return;
+            }
+            void cmd.submit("ValidateAutomationData", {
+              projectId,
+              aggregateId: newUuid(),
+              expectedRevision: 0,
+              payload: {
+                data_revision_id: dataRevisionId.trim(),
+                automation_version_id: targetVer,
+                automation_mode:
+                  effectiveModelPolicy === "allowed_bounded" ? "supervised" : "replay",
+              },
+            });
+          }}
+        >
+          Valider données CSV
+        </Button>
+        <Button
+          className="control-button"
           isDisabled={!projectId || (isRealEvalTarget && !confirmRealTarget)}
           onPress={() => {
             if (!projectId) {
@@ -1570,9 +2297,10 @@ export function AutomationsSpace({
             }
             void cmd.submit("EvaluateAutomationDraft", {
               projectId,
-              aggregateId: automationId ?? draftId,
-              expectedRevision: 1,
+              aggregateId: evalAggregateTarget,
+              expectedRevision: evalExpectedRev,
               payload: {
+                ...(dataRevisionId.trim() ? { data_revision_id: dataRevisionId.trim() } : {}),
                 target: evalTarget,
                 dry_run: !isRealEvalTarget,
                 explicit_real_target_confirmed: isRealEvalTarget ? confirmRealTarget : false,
@@ -1616,9 +2344,38 @@ export function AutomationsSpace({
             });
           }}
         >
-          Reprendre après étape humaine (AcceptStep)
+          Reprendre après étape humaine
         </Button>
       </div>
+
+      {evaluationQueryError ? (
+        <p className="badge badge-danger space-mt-2" role="alert">
+          Lecture évaluation impossible : {evaluationQueryError}
+        </p>
+      ) : null}
+      {evaluationView ? (
+        <div
+          className="space-receipt-card space-mt-2"
+          role={evaluationView.state === "failed" ? "alert" : "status"}
+          data-testid="automation-evaluation-summary"
+        >
+          <strong>
+            {evaluationView.targetCategory === "fixture"
+              ? `Évaluation à blanc (${formatEnumLabel(evaluationView.targetCategory)})`
+              : `Évaluation sur cible réelle (${formatEnumLabel(evaluationView.targetCategory)} · dry_run=false)`}{" "}
+            : {formatEnumLabel(evaluationView.state)}
+          </strong>
+          <div className="mono space-muted">
+            eval={evaluationView.evaluationId} · appels modèle=
+            {String(evaluationView.modelDispatchCount)} · refus modèle=
+            {String(evaluationView.modelDeniedAttemptCount)}
+            {evaluationView.dataRevisionId ? ` · données=${evaluationView.dataRevisionId}` : ""}
+          </div>
+          {evaluationView.limitations.length > 0 ? (
+            <div className="space-muted">{evaluationView.limitations.join(" · ")}</div>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 
@@ -2161,20 +2918,32 @@ export function AutomationsSpace({
             role="status"
             data-testid="guided-applied-banner"
           >
-            <strong>Préparation appliquée · le run restera à démarrer</strong>
-            <div className="mono space-muted">
-              draft={draftId} · rev={String(appliedReceipt.new_revision)} ·{" "}
-              {appliedReceipt.result_ref ?? appliedReceipt.receipt_id}
+            <div>
+              <strong>Préparation appliquée · le run restera à démarrer</strong>
+              <div className="mono space-muted">
+                draft={draftId} · rev={String(appliedReceipt.new_revision)} ·{" "}
+                {appliedReceipt.result_ref ?? appliedReceipt.receipt_id}
+              </div>
             </div>
+            {onNavigateWorkflows ? (
+              <Button
+                className="control-button control-button-primary space-mt-2"
+                onPress={onNavigateWorkflows}
+              >
+                Aller aux exécutions (Runs)
+              </Button>
+            ) : null}
           </div>
         ) : null}
+
+        {visiblePreviewPanel}
 
         {technicalDetailsBlock}
       </section>
 
       {embeddedInOverview ? (
         <details className="q20-tech-details">
-          <summary>Procédures F019 &amp; évaluation avancée</summary>
+          <summary>Détails techniques &amp; évaluation avancée</summary>
           {f019Section}
         </details>
       ) : (

@@ -19,10 +19,10 @@ describe("AC-F014-010 — Accessibilité clavier, ARIA, IME et thèmes", () => {
     // Navigation clavier sur les 10 espaces
     const tabs = screen.getAllByRole("tab");
     expect(tabs).toHaveLength(10);
-    const activityTab = screen.getByRole("tab", { name: /Activity/ });
+    const activityTab = screen.getByRole("tab", { name: /Activité/ });
     fireEvent.click(activityTab);
     expect(activityTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Espace activity")).toBeInTheDocument();
+    expect(screen.getByText("Activité et terminaux")).toBeInTheDocument();
 
     // Composition IME japonaise sur le filtre agents : ne filtre pas avant compositionend
     const filterInput = screen.getByTestId("agent-filter-input");

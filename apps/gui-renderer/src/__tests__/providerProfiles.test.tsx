@@ -171,7 +171,7 @@ describe("T-F012-013 / T-F012-018 — test de connexion depuis Settings", () => 
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("option", { name: /Atlas/ });
     await user.selectOptions(screen.getByRole("combobox", { name: "Portée" }), project.project_id);
     await user.click(await screen.findByRole("button", { name: /lm-studio-fixture/ }));
@@ -291,7 +291,7 @@ describe("T-F012-018 — création d’un profil local", () => {
         }
       });
 
-      await user.click(screen.getByRole("tab", { name: /Settings/ }));
+      await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
       await screen.findByRole("option", { name: /Atlas/ });
       await user.selectOptions(
         screen.getByRole("combobox", { name: "Portée" }),
@@ -385,7 +385,7 @@ describe("T-F012-018 — création d’un profil local", () => {
           throw new Error(`Appel inattendu à ${operation}`);
       }
     });
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
     await user.selectOptions(screen.getByLabelText("Fournisseur"), "lmstudio");
     await user.type(screen.getByLabelText("Modèle"), "exemple-local");
@@ -434,7 +434,7 @@ describe("T-F012-018 — création d’un profil local", () => {
           throw new Error(`Appel inattendu à ${operation}`);
       }
     });
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("option", { name: /Atlas/ });
     await user.click(screen.getByRole("button", { name: "Ajouter un profil local" }));
     await user.selectOptions(screen.getByLabelText("Fournisseur"), "llama_cpp");
@@ -486,7 +486,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Portée" }), project.project_id);
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     expect(
@@ -578,7 +578,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     await screen.findByText("Aucune observation enregistrée pour cette version.");
     await user.click(screen.getByRole("button", { name: "Vérifier la configuration" }));
@@ -615,7 +615,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     await screen.findByText("Aucune observation enregistrée pour cette version.");
     await user.click(screen.getByRole("button", { name: "Vérifier la configuration" }));
@@ -653,7 +653,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     await screen.findByText("Aucune observation enregistrée pour cette version.");
     await user.click(screen.getByRole("button", { name: "Vérifier la configuration" }));
@@ -692,7 +692,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
     expect(invoke.mock.calls).toEqual([
       ["op_get_daemon_status", { input: { project_id: null, payload: {} } }],
     ]);
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     const profile = await screen.findByRole("button", { name: /first-v2/ });
     expect(invoke).toHaveBeenCalledWith("op_list_provider_profiles", {
       input: { project_id: null, payload: { limit: 50, after_profile_id: null } },
@@ -757,7 +757,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       }
       throw new Error(`Appel inattendu à ${command}`);
     });
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     expect(await screen.findByText("Lecture du détail…")).toBeVisible();
     await user.selectOptions(screen.getByRole("combobox", { name: "Portée" }), project.project_id);
@@ -796,7 +796,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       }
       throw new Error(`Appel inattendu à ${command}`);
     });
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Impossible de lire les profils.");
     expect(screen.queryByText("Aucun profil dans cette portée.")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Actualiser les profils" }));
@@ -864,7 +864,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
         (name) => inventoryModel(name),
       ),
     );
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("option", { name: /Atlas/ });
     await user.selectOptions(screen.getByRole("combobox", { name: "Portée" }), project.project_id);
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
@@ -901,7 +901,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
       }),
       inventoryModel("modèle-sans-métadonnées"),
     ]);
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     const models = await screen.findByRole("list", { name: "Modèles observés" });
     const [withDetails, withoutDetails] = within(models).getAllByRole("listitem");
@@ -922,7 +922,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
 
   it("affiche une liste vide constatée par le daemon", async () => {
     const { user } = settingsInventory([]);
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
     expect(await screen.findByText("Aucun modèle dans cet inventaire.")).toBeVisible();
   });
@@ -1014,7 +1014,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
       }
     });
 
-    await user.click(screen.getByRole("tab", { name: /Settings/ }));
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
     await screen.findByRole("option", { name: /Atlas/ });
     await user.selectOptions(screen.getByRole("combobox", { name: "Portée" }), project.project_id);
     await user.click(await screen.findByRole("button", { name: /first-v2/ }));
@@ -1074,7 +1074,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
         variant === "illisible"
           ? settingsInventory(null)
           : settingsInventory([inventoryModel(model)], ollamaProfile.profile_version + 1);
-      await user.click(screen.getByRole("tab", { name: /Settings/ }));
+      await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
       await user.click(await screen.findByRole("button", { name: /first-v2/ }));
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "Impossible de lire cette version.",

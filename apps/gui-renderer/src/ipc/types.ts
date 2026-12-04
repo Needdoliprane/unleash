@@ -27,6 +27,9 @@ import type {
   MarkdownBlockNode,
   MarkdownDocumentAst,
   MarkdownInlineNode,
+  NativeSecretImportOutcome,
+  NativeSecretImportSpec,
+  NativeSecretImportState,
 } from "../generated-gui";
 
 export type {
@@ -47,6 +50,9 @@ export type {
   MarkdownBlockNode,
   MarkdownDocumentAst,
   MarkdownInlineNode,
+  NativeSecretImportOutcome,
+  NativeSecretImportSpec,
+  NativeSecretImportState,
   OperationKind,
   OperationName,
   ProtocolVersion,
@@ -103,8 +109,8 @@ export type PoolStatus = {
   activeSlots: number;
   configuredLimit: number;
   hardMaxLimit: number;
-  controlReserve: number;
-  queuedCount: number;
+  controlReserve: number | null;
+  queuedCount: number | null;
 };
 
 export type MissionCostSummary = {
@@ -184,4 +190,5 @@ export interface TransportAdapter {
   ): Promise<StreamSubscription>;
   renderMarkdownAst(markdown: string): Promise<MarkdownDocumentAst>;
   listExposedOperations(): Promise<OperationName[]>;
+  completeNativeSecretImport?: (spec: NativeSecretImportSpec) => Promise<NativeSecretImportOutcome>;
 }

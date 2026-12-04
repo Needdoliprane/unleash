@@ -42,7 +42,7 @@ pub use secret_bridge::{
     MAX_NATIVE_SECRET_BYTES, MAX_SECRET_IDENTIFIER_BYTES, MAX_SECRET_PROMPT_LABEL_BYTES,
     MAX_SECRET_PURPOSE_BYTES, NativeSecretImportOutcome, NativeSecretImportSpec,
     NativeSecretImportState, NativeSecretReadResult, NativeSecretReader,
-    PlatformSecretPromptReader, complete_native_secret_import,
+    PlatformSecretPromptReader, SECRET_IMPORT_SESSION_TTL_MS, complete_native_secret_import,
     complete_native_secret_import_with_sink, gui_complete_native_secret_import,
 };
 pub use state::{GuiAppState, GuiStreamNotification};
@@ -56,7 +56,24 @@ pub use update_bridge::{
 
 use unleash_client::ClientConfig;
 
-/// Attache l'état [`GuiAppState`] et le routeur des commandes autorisées à un [`tauri::Builder`].
+/// Vérifie qu'une navigation de la `WebView` reste strictement confinée aux origines locales
+/// de l'application Tauri (`tauri://localhost` ou `http(s)://tauri.localhost` sans port, `A04-204`).
+#[must_use]
+pub fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme = url.scheme();
+    if scheme == "tauri" {
+        return matches!(url.host_str(), None | Some("localhost")) && url.port().is_none();
+    }
+    if scheme == "http" || scheme == "https" {
+        return url.host_str() == Some("tauri.localhost") && url.port().is_none();
+    }
+    false
+}
+
+/// Attache l'état [`GuiAppState`], le garde de navigation et le routeur des commandes autorisées à un [`tauri::Builder`].
 ///
 /// Cette fonction est générique sur [`tauri::Runtime`] afin d'être réutilisée à l'identique par
 /// le binaire de production (`Wry`) et par la suite de tests headless (`MockRuntime`).
@@ -65,7 +82,20 @@ pub fn configure_builder<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     state: GuiAppState,
 ) -> tauri::Builder<R> {
-    let builder = builder.manage(state);
+    let nav_guard = tauri::plugin::Builder::<R>::new("unleash_navigation_guard")
+        .on_navigation(|_webview, url| {
+            let allowed = is_allowed_webview_navigation(url);
+            if !allowed {
+                tracing::warn!(
+                    scheme = url.scheme(),
+                    host = url.host_str().unwrap_or(""),
+                    "Navigation WebView hors origine locale refusée (A04-204)"
+                );
+            }
+            allowed
+        })
+        .build();
+    let builder = builder.plugin(nav_guard).manage(state);
     commands::install_invoke_handler(builder)
 }
 
@@ -83,4 +113,43 @@ pub fn run(initial_client_config: Option<ClientConfig>) -> Result<(), GuiError> 
         .map_err(|e| GuiError::Tauri(e.to_string()))?;
     app.run(|_app_handle, _event| {});
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_webview_navigation;
+
+    #[test]
+    fn a04_204_navigation_guard_allows_only_local_tauri_origins() {
+        for allowed in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+        ] {
+            let url = tauri::Url::parse(allowed).expect("URL locale valide");
+            assert!(
+                is_allowed_webview_navigation(&url),
+                "devrait autoriser {allowed}"
+            );
+        }
+
+        for denied in [
+            "http://127.0.0.1:18080/e-form.html",
+            "https://example.com/",
+            "http://evil.tauri.localhost/",
+            "http://evil@tauri.localhost/",
+            "tauri://user:pass@localhost/",
+            "https://tauri.localhost:8443/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+        ] {
+            let url = tauri::Url::parse(denied).expect("URL de test valide");
+            assert!(
+                !is_allowed_webview_navigation(&url),
+                "devrait refuser {denied}"
+            );
+        }
+    }
 }

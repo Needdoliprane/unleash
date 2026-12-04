@@ -2,16 +2,52 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
 import { Button } from "react-aria-components";
 import { buildSendTerminalInputCommand } from "../ipc/terminalInput";
 import type { CommandReceipt, TerminalProjection, TransportAdapter } from "../ipc/types";
 import { extractErrorDetails } from "../spaces/shared";
+
+/**
+ * Intercepter `document.createElement("style")` pour que le moteur DOM de xterm.js
+ * n'injecte jamais de balise `<style>` en ligne bloquée par `style-src` (`GUI-007`, `A04-101`).
+ */
+export function createCspSafeXtermDocument(baseDocument: Document): Document {
+  return new Proxy(baseDocument, {
+    get(target, prop) {
+      if (prop === "createElement") {
+        return (tagName: string, options?: ElementCreationOptions) => {
+          if (tagName.toLowerCase() === "style") {
+            const placeholder = target.createElement("span");
+            placeholder.hidden = true;
+            placeholder.setAttribute("aria-hidden", "true");
+            placeholder.className = "xterm-neutralized-style";
+            return placeholder;
+          }
+          return target.createElement(tagName, options);
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
+function fitColsForWidth(hostWidthPx: number): number {
+  if (!Number.isFinite(hostWidthPx) || hostWidthPx <= 0) {
+    return 64;
+  }
+  return Math.max(40, Math.min(120, Math.floor(Math.max(160, hostWidthPx - 24) / 9)));
+}
 
 type TerminalPanelProps = {
   terminal: TerminalProjection | null;
   transport: TransportAdapter;
   emptyLabel?: string;
   showInput?: boolean;
+  onInputSent?: () => void;
 };
 
 export function TerminalPanel({
@@ -19,6 +55,7 @@ export function TerminalPanel({
   transport,
   emptyLabel = "Aucun terminal PTY actif rattaché au daemon.",
   showInput = true,
+  onInputSent,
 }: TerminalPanelProps) {
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const terminalInstanceRef = useRef<Terminal | null>(null);
@@ -53,30 +90,53 @@ export function TerminalPanel({
     }
 
     let instance: Terminal | null = null;
+    let resizeObserver: ResizeObserver | null = null;
     try {
+      const initialCols = fitColsForWidth(host.clientWidth);
       instance = new Terminal({
         convertEol: true,
         disableStdin: true,
         scrollback: 2000,
         allowProposedApi: false,
+        documentOverride: createCspSafeXtermDocument(host.ownerDocument),
+        fontFamily: '"Courier New", monospace',
+        fontSize: 15,
+        theme: {
+          background: "#11151d",
+          foreground: "#f5f5f0",
+          cursor: "#f5f5f0",
+          cursorAccent: "#11151d",
+          selectionBackground: "#264f78",
+        },
         // Neutralise explicitement les liens OSC 8 (ADR-03).
         linkHandler: {
           activate: () => {},
         },
         rows: 10,
-        cols: 80,
+        cols: initialCols,
       });
       instance.open(host);
       for (const line of terminal.initialLines) {
         instance.writeln(line);
       }
       terminalInstanceRef.current = instance;
+      if (typeof ResizeObserver === "function") {
+        resizeObserver = new ResizeObserver((entries) => {
+          const width = entries[0]?.contentRect.width ?? host.clientWidth;
+          const nextCols = fitColsForWidth(width);
+          if (instance && instance.cols !== nextCols) {
+            instance.resize(nextCols, 10);
+          }
+        });
+        resizeObserver.observe(host);
+      }
     } catch {
       // Environnement headless sans Canvas 2D (ex: jsdom) : le miroir texte accessible prend le relais.
       terminalInstanceRef.current = null;
     }
 
     return () => {
+      resizeObserver?.disconnect();
       terminalInstanceRef.current = null;
       instance?.dispose();
     };
@@ -88,7 +148,7 @@ export function TerminalPanel({
         <div className="panel-header">
           <div>
             <h2 id="terminal-panel-title" className="panel-title">
-              Inspecteur Terminal PTY (xterm.js borné)
+              Terminal interactif
             </h2>
             <p className="mono" style={{ margin: "4px 0 0 0" }}>
               Aucun processus géré sélectionné
@@ -135,6 +195,7 @@ export function TerminalPanel({
         setStatusMessage(`Reçu ${receipt.state} (${receipt.receipt_id})`);
         setCommandInput("");
         setInputSeq(effectiveSeq + 1);
+        onInputSent?.();
       } else {
         setStatusMessage(`Envoi refusé (${receipt.state})`);
         ptyInputRef.current?.focus();
@@ -151,15 +212,18 @@ export function TerminalPanel({
       <div className="panel-header">
         <div>
           <h2 id="terminal-panel-title" className="panel-title">
-            Inspecteur Terminal PTY (xterm.js borné)
+            Terminal interactif
           </h2>
-          <p className="mono" style={{ margin: "4px 0 0 0" }}>
-            process_run_uuid={terminal.processRunUuid} · worktree={terminal.worktree} · lease=
-            {terminal.leaseId ?? "non acquis"} (fence {terminal.fence})
-          </p>
+          <details className="space-muted">
+            <summary>Détails techniques</summary>
+            <p className="mono" style={{ margin: "4px 0 0 0" }}>
+              process_run_uuid={terminal.processRunUuid} · worktree={terminal.worktree} · bail=
+              {terminal.leaseId ?? "non acquis"} (barrière {terminal.fence})
+            </p>
+          </details>
         </div>
         <div className="header-meta">
-          <span className="badge badge-success">OSC 8 / OSC 52 désactivés</span>
+          <span className="badge badge-success">Séquences dangereuses bloquées</span>
           <span className="badge" role="status">
             {statusMessage}
           </span>
@@ -170,7 +234,7 @@ export function TerminalPanel({
         ref={xtermHostRef}
         className="xterm-host"
         data-testid="xterm-container"
-        aria-label="Vue émulateur terminal xterm.js"
+        aria-label="Vue émulateur terminal"
       />
 
       <pre
@@ -182,7 +246,8 @@ export function TerminalPanel({
           margin: "8px 0",
           padding: "8px",
           borderRadius: "var(--radius-control)",
-          backgroundColor: "var(--color-surface-subtle)",
+          backgroundColor: "#11151d",
+          color: "#f5f5f0",
         }}
       >
         {lines.join("\n")}

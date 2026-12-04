@@ -339,7 +339,7 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     const brokenTransport = new FixtureTransport({});
     render(<App transport={brokenTransport} />);
     const banner = within(screen.getByRole("banner"));
-    expect(await banner.findByText("IPC unleash.ipc.v2 · disconnected")).toBeInTheDocument();
+    expect(await banner.findByText("Connexion locale · déconnecté")).toBeInTheDocument();
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
       /Daemon Unleash déconnecté/i,
     );

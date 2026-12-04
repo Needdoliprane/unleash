@@ -267,6 +267,88 @@ export type SpaceCommandState =
       message: string;
     };
 
+export function sanitizeDaemonErrorText(raw: string): string {
+  // Retirer les fragments Debug Rust de type `Variant { field: value }` (`A04-012`).
+  const strippedDebug = raw.replace(/\s*\{[A-Za-z0-9_]+:\s*(?:true|false|\d+|"[^"]*")[^}]*\}/g, "");
+  return strippedDebug.replace(/\s{2,}/g, " ").trim();
+}
+
+export function formatReceiptStateLabel(state: CommandReceipt["state"]): string {
+  switch (state) {
+    case "completed":
+      return "Action terminée";
+    case "accepted":
+      return "Action acceptée";
+    case "blocked":
+      return "Action bloquée";
+    case "rejected":
+      return "Action refusée";
+  }
+}
+
+export function formatEnumLabel(value: string): string {
+  const labels: Record<string, string> = {
+    broker_only: "Courtier seul (sans Guard externe)",
+    guard_optional: "AI-Guard facultatif",
+    guard_required: "AI-Guard obligatoire",
+    none_accepted: "Aucun profil externe",
+    "unleash.guard_mapping.approval_v1": "Approbation v1 (Guard)",
+    observed_success: "Succès observé",
+    observed_failure: "Échec observé",
+    outcome_unknown: "Issue inconnue",
+    approval_required: "Approbation humaine requise",
+    observe_then_decide: "Observation avant décision",
+    confirmed_failure_no_effect: "Échec confirmé sans effet externe",
+    still_running: "Toujours en cours côté cible",
+    conflict: "Conflit détecté côté cible",
+    unknown: "Toujours incertain",
+    confirmed_success: "Succès confirmé par preuve",
+    abandon_effect: "Abandonner l'effet incertain",
+    accept_risk_retry: "Autoriser une nouvelle action liée",
+    external_effect_confirmed_by_evidence: "Effet externe confirmé hors bande",
+    forbidden: "Sans modèle (replay déterministe)",
+    allowed_bounded: "Modèle borné autorisé",
+    replay: "Replay sans modèle",
+    supervised: "Supervision par blocs",
+    ready: "Prêt",
+    read_only_recovery: "Reprise en lecture seule",
+    starting: "Démarrage",
+    stopping: "Arrêt en cours",
+    active: "Actif",
+    dormant: "Dormant",
+    eligible: "Éligible",
+    blocked: "Bloqué",
+    paused: "En pause",
+    queued: "En file",
+    waiting_tool: "Attente outil",
+    error: "Erreur",
+    retired: "Retiré",
+    running: "En cours",
+    waiting: "En attente",
+    idle: "Inactif",
+    none: "Aucune",
+    validated: "Validée",
+    complete: "Complète",
+    incomplete: "Incomplète",
+    invalid: "Invalide",
+    handed_over: "Restauration remise (bascule manuelle requise)",
+    human: "Validation humaine",
+    owner_agent: "Agent propriétaire",
+    mechanical: "Clôture mécanique",
+    mechanical_gate: "Clôture mécanique",
+    user: "Utilisateur",
+    agent: "Agent",
+    draining: "Transition en cours (draining)",
+    stopped: "Arrêté",
+    degraded: "Dégradé",
+    requested: "Demandée",
+    neutralizing: "Neutralisation en cours",
+    capsule_ready: "Capsule prête",
+    aborted: "Annulée",
+  };
+  return labels[value] ?? value.replace(/_/g, " ");
+}
+
 export function extractErrorDetails(error: unknown): {
   code: string | null;
   reasonCode: string | null;
@@ -279,7 +361,7 @@ export function extractErrorDetails(error: unknown): {
       code: typeof extra.code === "string" ? extra.code : null,
       reasonCode: typeof extra.reason_code === "string" ? extra.reason_code : null,
       retryClass: typeof extra.retry_class === "string" ? extra.retry_class : null,
-      message: error.message,
+      message: sanitizeDaemonErrorText(error.message),
     };
   }
   const obj = asOptionalRecord(error);
@@ -288,19 +370,177 @@ export function extractErrorDetails(error: unknown): {
       code: typeof obj.code === "string" ? obj.code : null,
       reasonCode: typeof obj.reason_code === "string" ? obj.reason_code : null,
       retryClass: typeof obj.retry_class === "string" ? obj.retry_class : null,
-      message: typeof obj.message === "string" ? obj.message : "Erreur IPC",
+      message:
+        typeof obj.message === "string" ? sanitizeDaemonErrorText(obj.message) : "Erreur IPC",
     };
   }
   return {
     code: null,
     reasonCode: null,
     retryClass: null,
-    message: typeof error === "string" ? error : "Erreur IPC inconnue",
+    message: typeof error === "string" ? sanitizeDaemonErrorText(error) : "Erreur IPC inconnue",
   };
+}
+
+export function isOutcomeUnknownError(details: {
+  code: string | null;
+  reasonCode: string | null;
+  retryClass: string | null;
+  message: string;
+}): boolean {
+  if (
+    details.code === "OutcomeUnknown" ||
+    details.retryClass === "after_reconciliation" ||
+    details.code === null
+  ) {
+    return true;
+  }
+  return (
+    details.code === "InternalFailure" &&
+    /(?:connexion ipc|délai dépassé|timeout|interrompu|socket|issue inconnue|econnrefused|epipe|broken pipe)/i.test(
+      details.message,
+    )
+  );
 }
 
 export function isSuccessReceiptState(state: CommandReceipt["state"]): boolean {
   return state === "accepted" || state === "completed";
+}
+
+export type RunControlFeedbackState =
+  | { readonly kind: "pending"; readonly message: string }
+  | { readonly kind: "success"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string }
+  | {
+      readonly kind: "outcome_unknown";
+      readonly operation: "PauseRun" | "ResumeRun" | "CancelRun";
+      readonly commandId: string;
+      readonly projectId: string | null;
+      readonly expectedRevision: number;
+      readonly reason: string;
+      readonly inspectedReceipt: unknown;
+    };
+
+export async function executeRunControlWithRetry(
+  transport: TransportAdapter,
+  options: {
+    op: "PauseRun" | "ResumeRun" | "CancelRun";
+    projectId: string | null;
+    runId: string;
+    initialRevision: number;
+    reason: string;
+    setFeedback: (
+      next:
+        | RunControlFeedbackState
+        | ((prev: RunControlFeedbackState | null) => RunControlFeedbackState | null),
+    ) => void;
+    onSuccess: () => void;
+  },
+): Promise<void> {
+  const { op, projectId, runId, initialRevision, reason, setFeedback, onSuccess } = options;
+  setFeedback({ kind: "pending", message: `${op} en cours sur ${runId}…` });
+  let nextRev = initialRevision;
+  for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
+    try {
+      const runSnap = await transport.executeQuery("GetRun", {
+        project_id: projectId,
+        payload: { run_id: runId },
+      });
+      const snapRec = asRecord(runSnap.result);
+      const latestRev = readOptionalNumber(snapRec, "revision");
+      if (latestRev !== null && latestRev > 0) {
+        nextRev = latestRev;
+      }
+    } catch {
+      // Repli sur la révision déjà connue ou incrémentée après conflit
+    }
+
+    const attemptCommandId = newUuid();
+    try {
+      const receipt = await transport.submitCommand(op, {
+        project_id: projectId,
+        aggregate_id: runId,
+        expected_revision: nextRev,
+        command_id: attemptCommandId,
+        payload:
+          op === "CancelRun"
+            ? {
+                reason,
+                reconcile_immediately: true,
+              }
+            : {
+                reason,
+              },
+      });
+      if (receipt.state === "rejected" || receipt.state === "blocked") {
+        setFeedback({
+          kind: "error",
+          message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
+        });
+        return;
+      }
+      setFeedback({
+        kind: "success",
+        message: `${op} confirmé sur ${runId} (rév ${String(receipt.new_revision)}).`,
+      });
+      onSuccess();
+      return;
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      if (details.code === "RevisionConflict" && attemptIdx < 11) {
+        nextRev += 1;
+        continue;
+      }
+      if (isOutcomeUnknownError(details)) {
+        setFeedback({
+          kind: "outcome_unknown",
+          operation: op,
+          commandId: attemptCommandId,
+          projectId,
+          expectedRevision: nextRev,
+          reason: details.message,
+          inspectedReceipt: null,
+        });
+        return;
+      }
+      setFeedback({
+        kind: "error",
+        message: details.message,
+      });
+      return;
+    }
+  }
+  setFeedback({
+    kind: "error",
+    message: "Le run a progressé plus vite que 12 tentatives consécutives ; réessayez ou annulez.",
+  });
+}
+
+export async function inspectRunControlReceipt(
+  transport: TransportAdapter,
+  feedback: Extract<RunControlFeedbackState, { kind: "outcome_unknown" }>,
+  setFeedback: (
+    next: (prev: RunControlFeedbackState | null) => RunControlFeedbackState | null,
+  ) => void,
+): Promise<void> {
+  try {
+    const response = await transport.executeQuery("GetCommandReceipt", {
+      project_id: feedback.projectId,
+      payload: { command_id: feedback.commandId },
+    });
+    setFeedback((prev) =>
+      prev?.kind === "outcome_unknown" && prev.commandId === feedback.commandId
+        ? { ...prev, inspectedReceipt: response.result }
+        : prev,
+    );
+  } catch (error) {
+    const details = extractErrorDetails(error);
+    setFeedback((prev) =>
+      prev?.kind === "outcome_unknown" && prev.commandId === feedback.commandId
+        ? { ...prev, inspectedReceipt: { error: details.message } }
+        : prev,
+    );
+  }
 }
 
 export function useSpaceCommand(
@@ -337,11 +577,7 @@ export function useSpaceCommand(
             command,
             message: details.message,
           });
-        } else if (
-          details.code === "OutcomeUnknown" ||
-          details.retryClass === "after_reconciliation" ||
-          details.code === null
-        ) {
+        } else if (isOutcomeUnknownError(details) || details.code === null) {
           setState({
             kind: "outcome_unknown",
             operation,
@@ -457,6 +693,94 @@ function receiptBadgeClass(receiptState: CommandReceipt["state"]): string {
   }
 }
 
+function OutcomeUnknownReceiptCard({
+  operation,
+  commandId,
+  expectedRevision,
+  reason,
+  inspectedReceipt,
+  onInspectReceipt,
+}: {
+  operation: string;
+  commandId: string;
+  expectedRevision: number;
+  reason: string;
+  inspectedReceipt: unknown;
+  onInspectReceipt?: (() => void) | undefined;
+}) {
+  return (
+    <div className="space-receipt-card" role="alert">
+      <div className="header-meta">
+        <span className="badge badge-unknown">Issue inconnue — réconciliation requise</span>
+        <span className="badge badge-danger">aucune réémission automatique</span>
+        <span className="mono">command_id={commandId}</span>
+      </div>
+      <p className="space-receipt-note">
+        La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la
+        commande a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
+        action.
+      </p>
+      {onInspectReceipt ? (
+        <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
+          Inspecter le reçu (GetCommandReceipt)
+        </Button>
+      ) : null}
+      <details className="space-muted space-mt-1">
+        <summary>Détails techniques</summary>
+        <div className="header-meta space-mt-1">
+          <span className="mono">OutcomeUnknown</span>
+          <span className="mono">{operation}</span>
+          <span className="mono">cmd={commandId}</span>
+          <span className="mono">expected_rev={String(expectedRevision)}</span>
+          <span>{reason}</span>
+        </div>
+      </details>
+      {inspectedReceipt !== null ? (
+        <pre className="mono space-code-preview">{JSON.stringify(inspectedReceipt, null, 2)}</pre>
+      ) : null}
+    </div>
+  );
+}
+
+export function RunControlFeedbackBanner({
+  feedback,
+  testId,
+  onInspectReceipt,
+}: {
+  feedback: RunControlFeedbackState | null;
+  testId?: string;
+  onInspectReceipt: () => void;
+}) {
+  if (!feedback) {
+    return null;
+  }
+  if (feedback.kind === "outcome_unknown") {
+    return (
+      <div className="space-mt-2" data-testid={testId}>
+        <OutcomeUnknownReceiptCard
+          operation={feedback.operation}
+          commandId={feedback.commandId}
+          expectedRevision={feedback.expectedRevision}
+          reason={feedback.reason}
+          inspectedReceipt={feedback.inspectedReceipt}
+          onInspectReceipt={onInspectReceipt}
+        />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={
+        feedback.kind === "error" ? "space-error-box space-mt-2" : "space-receipt-card space-mt-2"
+      }
+      role={feedback.kind === "error" ? "alert" : "status"}
+      data-testid={testId}
+    >
+      <span>{feedback.message}</span>
+    </div>
+  );
+}
+
 export function CommandFeedbackBox({
   state,
   testId,
@@ -472,69 +796,76 @@ export function CommandFeedbackBox({
     <div className="space-feedback" data-testid={testId} aria-live="polite">
       {state.kind === "submitting" ? (
         <p className="badge" role="status">
-          Soumission {state.operation} (command_id={state.commandId})…
+          Envoi en cours…
+          <span className="sr-only">
+            Soumission {state.operation} (command_id={state.commandId})
+          </span>
         </p>
       ) : null}
       {state.kind === "receipt" ? (
         <div className="space-receipt-card" role="status">
           <div className="header-meta">
             <span className={receiptBadgeClass(state.receipt.state)}>
-              {state.operation} · {state.receipt.state}
+              {formatReceiptStateLabel(state.receipt.state)}
             </span>
-            <span className="mono">receipt={state.receipt.receipt_id}</span>
-            <span className="mono">cmd={state.receipt.command_id}</span>
-            <span className="mono">rev={String(state.receipt.new_revision)}</span>
-            {state.receipt.result_ref ? (
-              <span className="mono">ref={state.receipt.result_ref}</span>
-            ) : null}
+            <span className="space-muted">Révision {String(state.receipt.new_revision)}</span>
           </div>
+          <details className="space-muted space-mt-1">
+            <summary>Détails techniques</summary>
+            <div className="header-meta space-mt-1">
+              <span className="mono">
+                {state.operation} · {state.receipt.state}
+              </span>
+              <span className="mono">receipt={state.receipt.receipt_id}</span>
+              <span className="mono">cmd={state.receipt.command_id}</span>
+              <span className="mono">rev={String(state.receipt.new_revision)}</span>
+              {state.receipt.result_ref ? (
+                <span className="mono">ref={state.receipt.result_ref}</span>
+              ) : null}
+            </div>
+          </details>
         </div>
       ) : null}
       {state.kind === "outcome_unknown" ? (
-        <div className="space-receipt-card" role="alert">
-          <div className="header-meta">
-            <span className="badge badge-unknown">OutcomeUnknown</span>
-            <span className="badge badge-danger">aucune réémission automatique</span>
-            <span className="mono">cmd={state.command.command_id}</span>
-            <span className="mono">expected_rev={String(state.command.expected_revision)}</span>
-          </div>
-          <p className="space-receipt-note">
-            {state.operation} : {state.reason}. Inspectez le reçu ou réconciliez explicitement.
-          </p>
-          {onInspectReceipt ? (
-            <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
-              Inspecter le reçu (GetCommandReceipt)
-            </Button>
-          ) : null}
-          {state.inspectedReceipt !== null ? (
-            <pre className="mono space-code-preview">
-              {JSON.stringify(state.inspectedReceipt, null, 2)}
-            </pre>
-          ) : null}
-        </div>
+        <OutcomeUnknownReceiptCard
+          operation={state.operation}
+          commandId={state.command.command_id}
+          expectedRevision={state.command.expected_revision}
+          reason={state.reason}
+          inspectedReceipt={state.inspectedReceipt}
+          onInspectReceipt={onInspectReceipt}
+        />
       ) : null}
       {state.kind === "stale_lineage" ? (
         <p className="badge badge-danger" role="alert">
-          Lignée antérieure (StaleFence) sur {state.operation} : {state.message}
+          Session daemon obsolète : actualisez l&apos;état avant de réessayer ({state.message}).
         </p>
       ) : null}
       {state.kind === "retryable" ? (
         <div className="header-meta" role="alert">
           <span className="badge badge-attention">
-            {state.operation} temporairement indisponible : {state.message}
+            Service temporairement indisponible : {state.message}
           </span>
           {onRetryPreserved ? (
             <Button className="control-button" onPress={onRetryPreserved}>
-              Reprendre avec le même command_id
+              Reprendre avec la même clé d&apos;idempotence
             </Button>
           ) : null}
         </div>
       ) : null}
       {state.kind === "refused" ? (
-        <p className="badge badge-danger" role="alert">
-          Refus {state.code}
-          {state.reasonCode ? `/${state.reasonCode}` : ""} sur {state.operation} : {state.message}
-        </p>
+        <div className="space-error-box" role="alert">
+          <div>
+            <strong>Action refusée :</strong> {state.message}
+            <details className="space-muted space-mt-1">
+              <summary>Détails techniques</summary>
+              <span className="mono">
+                Refus {state.code}
+                {state.reasonCode ? `/${state.reasonCode}` : ""} sur {state.operation}
+              </span>
+            </details>
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -848,8 +1179,8 @@ export function ParityOperationDrawer({
   return (
     <details className="space-parity-drawer">
       <summary>
-        Parité catalogue ({groups.length} groupes PAR ·{" "}
-        {groups.reduce((acc, g) => acc + g.operations.length, 0)} entrées)
+        Diagnostic — Parité catalogue ({groups.length} groupes ·{" "}
+        {groups.reduce((acc, g) => acc + g.operations.length, 0)} opérations techniques)
       </summary>
       <div className="space-parity-list">
         {groups.map((group) => (

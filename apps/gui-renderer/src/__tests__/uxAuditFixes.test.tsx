@@ -502,7 +502,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       const summary = within(backupSection).getByTestId("selected-backup-summary");
       expect(summary).toHaveTextContent(BACKUP_ID);
       expect(summary).toHaveTextContent(/Sauvegarde sélectionnée/i);
-      expect(summary).toHaveTextContent(/validated/i);
+      expect(summary).toHaveTextContent(/Validée/i);
     });
 
     await user.click(within(backupSection).getByRole("button", { name: /Valider sauvegarde/i }));
@@ -520,7 +520,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.click(within(backupSection).getByRole("button", { name: /Restaurer sauvegarde/i }));
     const confirmBox = await screen.findByTestId("restore-backup-confirmation");
     expect(confirmBox).toHaveTextContent(BACKUP_ID);
-    expect(confirmBox).toHaveTextContent(/nouvelle lignée d'autorité/i);
+    expect(confirmBox).toHaveTextContent(/lignée restaurée/i);
 
     await user.click(within(confirmBox).getByRole("button", { name: /Annuler/i }));
     expect(transport.commands("RestoreBackup")).toHaveLength(0);
@@ -782,30 +782,30 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const tablist = screen.getByRole("tablist");
     expect(tablist).toHaveAttribute("aria-orientation", "horizontal");
 
-    // Raccourci 2 -> Workspaces (aligné TUI parity.rs)
+    // Raccourci 2 -> Espaces de travail (aligné TUI parity.rs)
     fireEvent.keyDown(window, { key: "2" });
-    expect(screen.getByRole("tab", { name: /^Workspaces/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /^Espaces de travail/u })).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    // Raccourci 8 -> Activity
+    // Raccourci 8 -> Activité
     fireEvent.keyDown(window, { key: "8" });
-    expect(screen.getByRole("tab", { name: /^Activity/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /^Activité/u })).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    // Raccourci 0 -> Settings
+    // Raccourci 0 -> Paramètres
     fireEvent.keyDown(window, { key: "0" });
-    expect(screen.getByRole("tab", { name: /^Settings/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /^Paramètres/u })).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    // Raccourci 1 -> Overview
+    // Raccourci 1 -> Vue d'ensemble
     fireEvent.keyDown(window, { key: "1" });
-    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -814,7 +814,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const projectInput = screen.getByLabelText(/Nom du projet/i);
     projectInput.focus();
     fireEvent.keyDown(projectInput, { key: "2" });
-    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -833,7 +833,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
 
     for (const target of [textareaEl, selectEl, cmInner, xtermInner]) {
       fireEvent.keyDown(target, { key: "8" });
-      expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+      expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
         "aria-selected",
         "true",
       );
@@ -1284,7 +1284,14 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.click(within(approvalRegion).getByRole("button", { name: /Examiner/i }));
     expect(approvalRegion).toHaveTextContent(DIGEST_1);
 
-    await user.click(within(approvalRegion).getByRole("button", { name: /^Approuver$/i }));
+    const approveBtn = within(approvalRegion).getByRole("button", { name: /^Approuver$/i });
+    expect(approveBtn).toBeDisabled();
+    await user.type(
+      within(approvalRegion).getByLabelText(/Motif décision approbation/i),
+      "Validation manuelle S-02",
+    );
+    expect(approveBtn).toBeEnabled();
+    await user.click(approveBtn);
     await waitFor(() => {
       expect(transport.commands("ResolveActionApproval")).toHaveLength(1);
     });
@@ -1297,6 +1304,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
         approval_scope: "google_drive:upload",
         payload_digest: DIGEST_1,
         decision: "approve",
+        reason: "Validation manuelle S-02",
       },
     });
 

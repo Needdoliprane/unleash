@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
+import {
+  readShortcutModePreference,
+  readUiScalePreference,
+  writeShortcutModePreference,
+  writeUiScalePreference,
+  type SpaceShortcutMode,
+  type UiScalePercent,
+} from "../ipc/uiPreferences";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import { ConnectorsSpace } from "./ConnectorsSpace";
@@ -16,6 +24,8 @@ import {
   asRecord,
   decodeRecordList,
   decodeSecretRefs,
+  extractErrorDetails,
+  formatEnumLabel,
   isValidUuid,
   readNumber,
   readOptionalNumber,
@@ -63,6 +73,9 @@ type PendingApprovalItem = {
   readonly payloadHash: string;
   readonly reason: string;
   readonly revision: number;
+  readonly requestedAtMs: number | null;
+  readonly expiresAtMs: number | null;
+  readonly commandSummary: string | null;
 };
 
 type SettingsPoolView = {
@@ -95,6 +108,11 @@ function decodePendingApprovals(value: unknown): PendingApprovalItem[] {
         payloadHash: readString(rec, "payload_hash", ""),
         reason: readString(rec, "reason", "Approbation humaine requise"),
         revision: readNumber(rec, "revision", 1),
+        requestedAtMs:
+          readOptionalNumber(rec, "requested_at_ms") ?? readOptionalNumber(rec, "created_at_ms"),
+        expiresAtMs: readOptionalNumber(rec, "expires_at_ms"),
+        commandSummary:
+          readOptionalString(rec, "command_summary") ?? readOptionalString(rec, "target_summary"),
       },
     ];
   });
@@ -210,7 +228,9 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
   const [targetIsolation, setTargetIsolation] = useState<"strict" | "standard">("strict");
   const [subjectId, setSubjectId] = useState("");
   const [examinedApprovalId, setExaminedApprovalId] = useState<string | null>(null);
-  const [approvalReason, setApprovalReason] = useState("Approbation vérifiée après inspection");
+  const lastSubmittedApprovalIdRef = useRef<string | null>(null);
+  const [approvalReason, setApprovalReason] = useState("");
+  const [approvalResolutionNotice, setApprovalResolutionNotice] = useState<string | null>(null);
   const [guardModeEdit, setGuardModeEdit] = useState<GuardConfigView["guardMode"] | null>(null);
   const [guardTransportEdit, setGuardTransportEdit] = useState<GuardConfigView["transport"] | null>(
     null,
@@ -265,12 +285,59 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, (op) => {
-    if (op === "ResolveActionApproval") {
-      setExaminedApprovalId(null);
-    }
-    refresh();
-  });
+  const cmd = useSpaceCommand(
+    transport,
+    (op) => {
+      if (op === "ResolveActionApproval") {
+        setExaminedApprovalId(null);
+        setApprovalReason("");
+        setApprovalResolutionNotice(null);
+      }
+      refresh();
+    },
+    (op, details) => {
+      if (
+        op === "ResolveActionApproval" &&
+        (details.code === "RevisionConflict" ||
+          details.reasonCode === "TERMINAL_IMMUTABLE" ||
+          details.reasonCode === "TerminalImmutable")
+      ) {
+        const conflictedId = lastSubmittedApprovalIdRef.current ?? examinedApprovalId;
+        setExaminedApprovalId(null);
+        setApprovalReason("");
+        refresh();
+        if (conflictedId) {
+          void transport
+            .executeQuery("InspectRecovery", { project_id: null, payload: {} })
+            .then((resp) => {
+              const found = decodeRecordList(resp.result, [
+                "items",
+                "pending_unknown_actions",
+              ]).find((rec) => readOptionalString(rec, "action_id") === conflictedId);
+              if (found) {
+                const stateLabel = formatEnumLabel(readString(found, "state", "résolue"));
+                const disp = readOptionalString(found, "disposition");
+                const dispReason = readOptionalString(found, "disposition_reason");
+                setApprovalResolutionNotice(
+                  `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur : état = ${stateLabel}${
+                    disp ? ` (${formatEnumLabel(disp)})` : ""
+                  }${dispReason ? ` · motif : ${dispReason}` : ""}.`,
+                );
+              } else {
+                setApprovalResolutionNotice(
+                  `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur et retirée de la file.`,
+                );
+              }
+            })
+            .catch(() => {
+              setApprovalResolutionNotice(
+                `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur ; la file a été rechargée.`,
+              );
+            });
+        }
+      }
+    },
+  );
 
   const authorityGeneration =
     daemonRead.state === "ready" ? daemonRead.data.authorityGeneration : null;
@@ -336,7 +403,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
               <dl className="space-kv-list">
                 <div>
                   <dt>Mode</dt>
-                  <dd className="mono">{guard.guardMode}</dd>
+                  <dd>{formatEnumLabel(guard.guardMode)}</dd>
                 </div>
                 <div>
                   <dt>État de santé</dt>
@@ -346,13 +413,13 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                         guard.healthStatus === "healthy" ? "badge-success" : "badge-attention"
                       }`}
                     >
-                      {guard.healthStatus}
+                      {formatEnumLabel(guard.healthStatus)}
                     </span>
                   </dd>
                 </div>
                 <div>
                   <dt>Profil mapping</dt>
-                  <dd className="mono">{guard.mappingProfile}</dd>
+                  <dd>{formatEnumLabel(guard.mappingProfile)}</dd>
                 </div>
                 <div>
                   <dt>Capacités négociées</dt>
@@ -763,7 +830,16 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
       </section>
 
       <section className="space-subcard space-mt-3" aria-label="File d'approbations">
-        <h4>File d&apos;approbations (ResolveActionApproval)</h4>
+        <h4>File d&apos;approbations</h4>
+        {approvalResolutionNotice ? (
+          <div
+            className="space-warning-box space-mb-2"
+            role="status"
+            data-testid="approval-concurrent-notice"
+          >
+            <span>{approvalResolutionNotice}</span>
+          </div>
+        ) : null}
         <QueryStateView
           reading={recoveryApprovalsRead}
           emptyCheck={(items) => items.length === 0}
@@ -779,6 +855,12 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                 const targetLabel = projMatch
                   ? `${projMatch.name} (${projMatch.id})`
                   : (item.projectId ?? item.actionId);
+                const requestedAtLabel = item.requestedAtMs
+                  ? new Date(item.requestedAtMs).toLocaleString("fr-FR")
+                  : null;
+                const expiresAtLabel = item.expiresAtMs
+                  ? new Date(item.expiresAtMs).toLocaleString("fr-FR")
+                  : null;
                 return (
                   <li
                     key={item.actionId}
@@ -787,11 +869,14 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                   >
                     <div>
                       <strong>
-                        Action : {item.classification} · Cible : {targetLabel}
+                        Action : {formatEnumLabel(item.classification)} · Cible : {targetLabel}
                       </strong>
                       <div className="space-muted">
                         Raison : {item.reason} · Conséquence : {item.approvalScope ?? item.scopeKey}{" "}
-                        · Issue : {item.state}
+                        · Statut : {formatEnumLabel(item.state)}
+                        {item.commandSummary ? ` · Commande : ${item.commandSummary}` : ""}
+                        {requestedAtLabel ? ` · Demandée : ${requestedAtLabel}` : ""}
+                        {expiresAtLabel ? ` · Échéance : ${expiresAtLabel}` : ""}
                       </div>
                     </div>
                     <Button
@@ -801,6 +886,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                         setExaminedApprovalId((prev) =>
                           prev === item.actionId ? null : item.actionId,
                         );
+                        setApprovalReason("");
                       }}
                     >
                       Examiner
@@ -819,6 +905,12 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                 <dt>Action</dt>
                 <dd className="mono">{examinedApproval.actionId}</dd>
               </div>
+              {examinedApproval.commandSummary ? (
+                <div>
+                  <dt>Opération demandée</dt>
+                  <dd className="mono">{examinedApproval.commandSummary}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt>Périmètre (approval_scope)</dt>
                 <dd className="mono">
@@ -835,10 +927,11 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
               </div>
             </dl>
             <label className="space-field space-mt-2">
-              <span>Motif décision approbation</span>
+              <span>Motif décision approbation (obligatoire)</span>
               <input
                 className="control-input"
                 value={approvalReason}
+                placeholder="Saisissez le motif explicite de votre approbation ou refus…"
                 onChange={(e) => {
                   setApprovalReason(e.currentTarget.value);
                 }}
@@ -849,6 +942,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                 className="control-button control-button-primary"
                 isDisabled={!approvalReason.trim()}
                 onPress={() => {
+                  lastSubmittedApprovalIdRef.current = examinedApproval.actionId;
                   void cmd.submit("ResolveActionApproval", {
                     projectId: examinedApproval.projectId,
                     aggregateId: examinedApproval.actionId,
@@ -869,6 +963,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                 className="control-button"
                 isDisabled={!approvalReason.trim()}
                 onPress={() => {
+                  lastSubmittedApprovalIdRef.current = examinedApproval.actionId;
                   void cmd.submit("ResolveActionApproval", {
                     projectId: examinedApproval.projectId,
                     aggregateId: examinedApproval.actionId,
@@ -913,6 +1008,11 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   const [purpose, setPurpose] = useState("api_key");
   const [connectorTargetId, setConnectorTargetId] = useState(() => newUuid());
   const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
+  const [nativeImportInFlight, setNativeImportInFlight] = useState(false);
+  const [nativeSecretStatus, setNativeSecretStatus] = useState<{
+    readonly kind: "pending" | "completed" | "error";
+    readonly message: string;
+  } | null>(null);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const secretRefsRead = useIpcRead(
     transport,
@@ -1067,31 +1167,132 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
       <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
-          isDisabled={!connectorTargetValid}
+          isDisabled={!connectorTargetValid || nativeImportInFlight}
           onPress={() => {
-            if (!connectorTargetValid) {
+            if (!connectorTargetValid || nativeImportInFlight) {
               return;
             }
             const cleanTargetId = connectorTargetId.trim();
-            void cmd.submit("BeginSecretImport", {
-              projectId: null,
-              aggregateId: targetPreset === "connector" ? cleanTargetId : newUuid(),
-              expectedRevision: 0,
-              payload:
-                targetPreset === "connector"
-                  ? {
-                      namespace: namespace.trim() || "connectors",
-                      purpose: purpose.trim() || "connector_auth",
-                      secret_kind: "bearer_token",
-                      target_kind: "connector",
-                      target_id: cleanTargetId,
-                    }
-                  : {
-                      namespace,
-                      purpose,
-                      target_kind: "native_os_prompt",
-                    },
+            const isConnector = targetPreset === "connector";
+            const importSessionId = isConnector ? cleanTargetId : newUuid();
+            const cleanNamespace =
+              namespace.trim() || (isConnector ? "connectors" : "providers.openai");
+            const cleanPurpose = purpose.trim() || (isConnector ? "connector_auth" : "api_key");
+            const resolvedTargetKind = isConnector ? "connector" : "native_os_prompt";
+            const resolvedTargetId = isConnector ? cleanTargetId : importSessionId;
+            // Identifiant unique lié côté hôte Rust par `extract_begin_secret_import_meta`
+            const boundSecretRefId = resolvedTargetId;
+
+            setNativeImportInFlight(true);
+            setNativeSecretStatus({
+              kind: "pending",
+              message: "Ouverture de la session d'import sécurisée hors WebView…",
             });
+
+            void (async () => {
+              try {
+                const beginReceipt = await cmd.submitReceipt("BeginSecretImport", {
+                  projectId: null,
+                  aggregateId: importSessionId,
+                  expectedRevision: 0,
+                  payload: isConnector
+                    ? {
+                        namespace: cleanNamespace,
+                        purpose: cleanPurpose,
+                        secret_kind: "bearer_token",
+                        target_kind: "connector",
+                        target_id: cleanTargetId,
+                      }
+                    : {
+                        namespace: cleanNamespace,
+                        purpose: cleanPurpose,
+                        target_kind: "native_os_prompt",
+                      },
+                });
+                if (!beginReceipt) {
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message:
+                      "La session d'import de secret n'a pas pu être initialisée auprès du daemon.",
+                  });
+                  return;
+                }
+
+                if (!transport.completeNativeSecretImport) {
+                  setNativeSecretStatus({
+                    kind: "pending",
+                    message:
+                      "Session d'import ouverte en attente de capture native OS : aucun secret n'a encore été saisi dans cette vue.",
+                  });
+                  return;
+                }
+
+                setNativeSecretStatus({
+                  kind: "pending",
+                  message:
+                    "Session ouverte — attente de saisie masquée hors WebView (fenêtre native OS)…",
+                });
+
+                const outcome = await transport.completeNativeSecretImport({
+                  import_session_id: importSessionId,
+                  secret_ref_id: boundSecretRefId,
+                  prompt_label: `${cleanNamespace} (${cleanPurpose})`,
+                  purpose: cleanPurpose,
+                  max_bytes: null,
+                });
+
+                if (outcome.state !== "completed") {
+                  const stateMessage =
+                    outcome.state === "cancelled"
+                      ? "Import annulé par l'opérateur : aucun secret enregistré."
+                      : outcome.state === "no_interactive_channel"
+                        ? "Aucun canal interactif OS disponible pour la saisie masquée (aucun repli WebView autorisé). Utilisez la CLI unleash pour importer ce secret."
+                        : outcome.state === "empty_rejected"
+                          ? "Entrée vide rejetée : aucun secret enregistré."
+                          : "Secret trop volumineux (> 64 Kio) : rejeté et zéroïsé.";
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message: stateMessage,
+                  });
+                  return;
+                }
+
+                const opaqueRef = outcome.secret_ref_id.startsWith("os-secret:")
+                  ? outcome.secret_ref_id
+                  : `os-secret:${outcome.secret_ref_id}`;
+                const bindReceipt = await cmd.submitReceipt("SetSecretReference", {
+                  projectId: null,
+                  aggregateId: boundSecretRefId,
+                  expectedRevision: 0,
+                  payload: {
+                    secret_ref_id: boundSecretRefId,
+                    opaque_secret_ref: opaqueRef,
+                    target_kind: resolvedTargetKind,
+                    target_id: resolvedTargetId,
+                    reason: "Capture native OS hors WebView confirmée",
+                  },
+                });
+                if (bindReceipt) {
+                  setNativeSecretStatus({
+                    kind: "completed",
+                    message: `Référence opaque enregistrée (${boundSecretRefId}) — secret protégé dans le coffre OS.`,
+                  });
+                } else {
+                  setNativeSecretStatus({
+                    kind: "error",
+                    message:
+                      "Secret capturé côté OS mais échec d'enregistrement de la référence côté daemon.",
+                  });
+                }
+              } catch (err) {
+                setNativeSecretStatus({
+                  kind: "error",
+                  message: `Import natif interrompu : ${extractErrorDetails(err).message}`,
+                });
+              } finally {
+                setNativeImportInFlight(false);
+              }
+            })();
           }}
         >
           Ouvrir saisie native OS (BeginSecretImport)
@@ -1125,6 +1326,22 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
         </Button>
       </div>
 
+      {nativeSecretStatus ? (
+        <div
+          className={
+            nativeSecretStatus.kind === "error"
+              ? "space-error-box space-mt-2"
+              : nativeSecretStatus.kind === "completed"
+                ? "space-receipt-card space-mt-2"
+                : "space-warning-box space-mt-2"
+          }
+          role={nativeSecretStatus.kind === "error" ? "alert" : "status"}
+          data-testid="native-secret-status"
+        >
+          <span>{nativeSecretStatus.message}</span>
+        </div>
+      ) : null}
+
       <CommandFeedbackBox
         state={cmd.state}
         testId="settings-command-feedback"
@@ -1139,7 +1356,80 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   );
 }
 
-function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
+function AccessibilityAndDisplaySection() {
+  const [shortcutMode, setShortcutMode] = useState<SpaceShortcutMode>(() =>
+    readShortcutModePreference(),
+  );
+  const [uiScale, setUiScale] = useState<UiScalePercent>(() => readUiScalePreference());
+
+  return (
+    <section
+      className="panel-card space-panel"
+      aria-label="Accessibilité, taille du texte et raccourcis"
+    >
+      <div className="panel-header">
+        <div>
+          <h3 className="panel-title">Accessibilité, Taille du texte (200 %) &amp; Raccourcis</h3>
+          <p className="space-subtitle">
+            Réglez l&apos;échelle du texte jusqu&apos;à 200 % (WCAG 1.4.4) et le mode des raccourcis
+            numériques d&apos;espaces sans conflit avec les lecteurs d&apos;écran (WCAG 2.1.4).
+          </p>
+        </div>
+      </div>
+
+      <div className="space-form-grid">
+        <label className="space-field">
+          <span>Taille du texte de l&apos;interface</span>
+          <select
+            aria-label="Taille du texte de l'interface"
+            className="control-input"
+            value={String(uiScale)}
+            onChange={(e) => {
+              const parsed = Number(e.currentTarget.value);
+              if (parsed === 100 || parsed === 125 || parsed === 150 || parsed === 200) {
+                setUiScale(parsed);
+                writeUiScalePreference(parsed);
+              }
+            }}
+          >
+            <option value="100">100 % (taille par défaut)</option>
+            <option value="125">125 %</option>
+            <option value="150">150 %</option>
+            <option value="200">200 % (grand texte WCAG)</option>
+          </select>
+        </label>
+
+        <label className="space-field">
+          <span>Raccourcis clavier des espaces (1..0)</span>
+          <select
+            aria-label="Raccourcis clavier des espaces"
+            className="control-input"
+            value={shortcutMode}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              if (v === "single_key" || v === "alt_modifier" || v === "disabled") {
+                setShortcutMode(v);
+                writeShortcutModePreference(v);
+              }
+            }}
+          >
+            <option value="single_key">Touches 1..0 directes (aligné TUI)</option>
+            <option value="alt_modifier">Alt + touche 1..0 uniquement (modificateur)</option>
+            <option value="disabled">Désactivés</option>
+          </select>
+        </label>
+      </div>
+    </section>
+  );
+}
+
+function MaintenanceSection({
+  transport,
+  onMutation,
+}: {
+  transport: TransportAdapter;
+  onMutation?: (() => void) | undefined;
+}) {
   const [attempt, setAttempt] = useState(0);
   const [confirmPurgeHistory, setConfirmPurgeHistory] = useState(false);
   const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
@@ -1148,8 +1438,11 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, () => {
+  const cmd = useSpaceCommand(transport, (op) => {
     refresh();
+    if (op === "StopDaemon") {
+      onMutation?.();
+    }
   });
 
   const generation = statusRead.state === "ready" ? statusRead.data.authorityGeneration : null;
@@ -1282,13 +1575,16 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
 export function SettingsSpace({
   transport,
   initialSubView = "profiles",
+  onMutation,
 }: {
   transport: TransportAdapter;
-  initialSubView?: "profiles" | "guard_isolation" | "secrets" | "connectors" | "maintenance";
+  initialSubView?:
+    "profiles" | "guard_isolation" | "secrets" | "connectors" | "accessibility" | "maintenance";
+  onMutation?: () => void;
 }) {
   const headingId = useId();
   const [subView, setSubView] = useState<
-    "profiles" | "guard_isolation" | "secrets" | "connectors" | "maintenance"
+    "profiles" | "guard_isolation" | "secrets" | "connectors" | "accessibility" | "maintenance"
   >(initialSubView);
 
   return (
@@ -1306,6 +1602,7 @@ export function SettingsSpace({
               id === "guard_isolation" ||
               id === "secrets" ||
               id === "connectors" ||
+              id === "accessibility" ||
               id === "maintenance"
             ) {
               setSubView(id);
@@ -1316,6 +1613,7 @@ export function SettingsSpace({
             { id: "guard_isolation", label: "AI-Guard & Isolation" },
             { id: "secrets", label: "Secrets natifs (OS)" },
             { id: "connectors", label: "Connecteurs (OAuth PKCE)" },
+            { id: "accessibility", label: "Affichage & Raccourcis" },
             { id: "maintenance", label: "Maintenance & Daemon" },
           ]}
         />
@@ -1325,7 +1623,10 @@ export function SettingsSpace({
       {subView === "guard_isolation" ? <GuardAndIsolationSection transport={transport} /> : null}
       {subView === "secrets" ? <NativeSecretsSection transport={transport} /> : null}
       {subView === "connectors" ? <ConnectorsSpace transport={transport} /> : null}
-      {subView === "maintenance" ? <MaintenanceSection transport={transport} /> : null}
+      {subView === "accessibility" ? <AccessibilityAndDisplaySection /> : null}
+      {subView === "maintenance" ? (
+        <MaintenanceSection transport={transport} onMutation={onMutation} />
+      ) : null}
     </section>
   );
 }

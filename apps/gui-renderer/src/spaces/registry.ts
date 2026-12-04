@@ -893,10 +893,10 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "overview",
     contractId: "UI-OVERVIEW",
-    label: "Overview",
+    label: "Vue d'ensemble",
     groupCountLabel: "6 PAR",
     description:
-      "État daemon, pool global 5/50, approbations, alertes, démarrage guidé Q-20 et accès rapide",
+      "État daemon, pool global 5/50, approbations, alertes, démarrage guidé et accès rapide",
     shortcut: "1",
     primaryComponent: "OverviewSpace",
     parityGroupIds: [
@@ -911,10 +911,9 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "workspaces",
     contractId: "UI-WORKSPACES",
-    label: "Workspaces",
+    label: "Espaces de travail",
     groupCountLabel: "5 PAR",
-    description:
-      "Dépôts Git, worktrees, diffs, dépendances et intégrations (blocked_target_checkout)",
+    description: "Dépôts Git, worktrees, diffs, dépendances et intégrations",
     shortcut: "2",
     primaryComponent: "WorkspacesSpace",
     parityGroupIds: [
@@ -944,7 +943,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "conversations",
     contractId: "UI-CONVERSATIONS",
-    label: "Conversations",
+    label: "Missions & Échanges",
     groupCountLabel: "5 PAR",
     description:
       "Projets, missions, fils structurés N+2/N+1, citations de preuves et décisions approuvées",
@@ -964,7 +963,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     label: "Workflows",
     groupCountLabel: "9 PAR",
     description:
-      "Runs de workflow, brouillons, validation, simulation et procédures réutilisables F019",
+      "Exécutions de workflow, brouillons, validation, simulation et procédures réutilisables",
     shortcut: "5",
     primaryComponent: "WorkflowsSpace",
     parityGroupIds: [
@@ -982,10 +981,10 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "skills",
     contractId: "UI-SKILLS",
-    label: "Skills Studio",
+    label: "Atelier Compétences",
     groupCountLabel: "5 PAR",
     description:
-      "Registre versionné Skills, Rôles et Contrats : découverte, brouillon, validation, publication",
+      "Registre versionné Compétences, Rôles et Contrats : découverte, brouillon, validation, publication",
     shortcut: "6",
     primaryComponent: "StudioSpace",
     parityGroupIds: [
@@ -999,10 +998,10 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "knowledge",
     contractId: "UI-KNOWLEDGE",
-    label: "Knowledge",
+    label: "Connaissances",
     groupCountLabel: "5 PAR",
     description:
-      "Index de connaissance, recherche, discovery receipts, provenance et dépôts/documents",
+      "Index de connaissance, recherche, réceptions de découverte, provenance et dépôts/documents",
     shortcut: "7",
     primaryComponent: "KnowledgeSpace",
     parityGroupIds: [
@@ -1016,10 +1015,10 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "activity",
     contractId: "UI-ACTIVITY",
-    label: "Activity",
+    label: "Activité",
     groupCountLabel: "6 PAR",
     description:
-      "Timeline, pool de terminaux/processus, PTY paginé, sauvegardes et réconciliation OutcomeUnknown",
+      "Chronologie, pool de terminaux/processus, journal PTY paginé, sauvegardes et réconciliation d'issue inconnue",
     shortcut: "8",
     primaryComponent: "TerminalsSpace",
     parityGroupIds: [
@@ -1034,7 +1033,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "reports",
     contractId: "UI-REPORTS",
-    label: "Reports",
+    label: "Rapports",
     groupCountLabel: "6 PAR",
     description:
       "Rapports N/N+1/N+2, comparaisons, preuves, exports et réparation d'automatisation",
@@ -1052,7 +1051,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
   {
     id: "settings",
     contractId: "UI-SETTINGS",
-    label: "Settings",
+    label: "Paramètres",
     groupCountLabel: "6 PAR",
     description:
       "Profils locaux/distants, politiques, AI-Guard, isolation, secrets natifs et connecteurs",
