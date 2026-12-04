@@ -969,6 +969,16 @@ fn test_validate_list_provider_profiles_contract() {
     assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
     assert!(validator.is_valid(&expected));
 
+    let mut no_locality = expected.clone();
+    no_locality["result"]["profiles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("data_locality");
+    assert!(!validator.is_valid(&no_locality));
+    let mut remote = expected.clone();
+    remote["result"]["profiles"][0]["data_locality"] = json!("approved_remote");
+    assert!(validator.is_valid(&remote));
+
     let mut empty = expected.clone();
     empty["result"] = json!({"profiles": [], "next_after_profile_id": null});
     assert!(validator.is_valid(&empty));
@@ -981,6 +991,7 @@ fn test_validate_list_provider_profiles_contract() {
     for (field, value) in [
         ("profile_id", json!(nil)),
         ("profile_version", json!(0)),
+        ("data_locality", json!("cloud")),
         ("endpoint", json!("fixture-only")),
     ] {
         let mut invalid = expected.clone();

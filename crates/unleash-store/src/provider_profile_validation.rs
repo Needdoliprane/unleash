@@ -14,8 +14,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unleash_domain::{
-    ActorId, AuthorityGeneration, DaemonEpoch, DaemonMode, ProjectId, ProviderProbeId, ReceiptId,
-    Revision, Sha256Digest, TimestampMs,
+    ActorId, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, ProjectId,
+    ProviderProbeId, ReceiptId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausationKind, ProviderTestPhase, ReceiptState, Sensitivity,
@@ -168,6 +168,8 @@ pub struct ProviderProfileView {
     pub configuration_digest: Sha256Digest,
     /// Reçu authentique de configuration.
     pub configuration_receipt_id: ReceiptId,
+    /// Contrainte de localité déclarée dans cette version de configuration.
+    pub data_locality: DataLocality,
     /// La validation locale ne qualifie pas un fournisseur.
     pub qualification: crate::ProviderProfileQualification,
     /// Dernière observation conservée pour chaque phase qualifiée.
@@ -608,6 +610,7 @@ pub(crate) fn finish_view(
         profile_version_ref: profile.profile_version_ref,
         configuration_digest: profile.configuration_digest,
         configuration_receipt_id: profile.receipt_id,
+        data_locality: profile.configuration.payload.locality(),
         qualification: profile.qualification,
         observations,
     })
