@@ -132,14 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0013-v1-closure — Clôture technique V1, polissage `revue-18.md` et réconciliation R7 — En cours
-
-[Fiche](goals/g0013-v1-closure/goal.md) · [Journal](goals/g0013-v1-closure/journal.md)
-
-Réconciliation `revue-18.md` + clôture technique `g0013-v1-closure` (`11 passed, 208 partial, 21 not_run, 0 failed`) dans [`qualification/m7/exit.md`](../../qualification/m7/exit.md#bilan-consolidé-des-240-preuves-qualificationevidenceev-json-e39d2431--réconciliation-revue-18md--g0013-v1-closure). Reste avant clôture du goal `g0013-v1-closure` :
-
-| Étape | État | Action attendue |
-| --- | --- | --- |
-| Validation combinée Lot 3 & intégration `dev` | En cours | Exécuter la passe combinée GUI + banc Docker Rust complet sur `task/g0013-v1-closure`, intégrer sur `dev`, pousser `origin/dev` et observer la CI multiplateforme verte. |
-
 ## Travaux à venir
