@@ -164,9 +164,11 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::ListProviderProfiles, None, prov_payload);
             send_q(OperationName::ListConnectorAccounts, None, Map::new());
             send_q(OperationName::ReadGuardHealth, None, Map::new());
-            send_q(OperationName::ReadPolicySummary, project_id, Map::new());
-            let (s_pid, s_payload) = spaces::settings::settings_query_target(project_id);
-            send_q(OperationName::ReadSettings, s_pid, s_payload);
+            let _ = state
+                .spaces
+                .settings
+                .request_policy_summary(Some(tx), project_id);
+            let _ = state.spaces.settings.request_settings(Some(tx), project_id);
         }
     }
 }
@@ -524,7 +526,7 @@ fn emit_palette_query(
     project_id: Option<unleash_domain::ProjectId>,
     payload: Map<String, Value>,
     tx: &mpsc::Sender<BackendCommand>,
-) {
+) -> bool {
     if tx
         .try_send(BackendCommand::Query {
             operation: op,
@@ -534,7 +536,9 @@ fn emit_palette_query(
         .is_ok()
     {
         state.last_palette_query = Some(op);
+        return true;
     }
+    false
 }
 
 fn dispatch_palette_query(
@@ -570,15 +574,25 @@ fn dispatch_palette_query(
         }
         OperationName::ReadSettings => {
             let (project_id, payload) = spaces::settings::settings_query_target(selected_project);
-            emit_palette_query(state, op, project_id, payload, tx);
+            if emit_palette_query(state, op, project_id, payload, tx) {
+                state.spaces.settings.note_read_settings_requested(
+                    spaces::settings::SettingsScopeExpectation::SelectedProject(selected_project),
+                );
+            }
+        }
+        OperationName::ReadPolicySummary => {
+            if emit_palette_query(state, op, selected_project, Map::new(), tx) {
+                state.spaces.settings.note_policy_summary_requested(
+                    spaces::settings::SettingsScopeExpectation::SelectedProject(selected_project),
+                );
+            }
         }
         OperationName::SearchKnowledge => {
             if let Some(project_id) = spaces::knowledge::selected_project_for_search(state) {
                 emit_palette_query(state, op, Some(project_id), Map::new(), tx);
             }
         }
-        OperationName::ReadPolicySummary
-        | OperationName::ListAgents
+        OperationName::ListAgents
         | OperationName::ListInvocations
         | OperationName::ListConversations
         | OperationName::ListDecisions

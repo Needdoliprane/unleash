@@ -6,7 +6,7 @@
 //! (`ReadSettings`) et flux masqué `BeginSecretImport` ne stockant ni n'affichant JAMAIS aucun
 //! octet de secret.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -252,6 +252,16 @@ pub struct PendingSecretImport {
     pub project_id: Option<ProjectId>,
 }
 
+/// Portée attendue pour corréler une réponse `ReadPolicySummary` / `ReadSettings` avec la
+/// sélection projet active (`Q19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsScopeExpectation {
+    /// Lecture scopée au projet actif au moment de l'émission.
+    SelectedProject(Option<ProjectId>),
+    /// Lecture explicite hors changement de projet (ex. rafraîchissement post-`SetSettings`).
+    Explicit,
+}
+
 /// État complet de l'espace `Settings` (`Providers`, `Connectors`, `AI-Guard`, `Isolation`, `Secrets`).
 #[derive(Debug)]
 pub struct SettingsState {
@@ -289,6 +299,12 @@ pub struct SettingsState {
     pub active_suspensions: u64,
     /// Nombre de sujets révoqués lus via `ReadPolicySummary`.
     pub active_revocations: u64,
+    /// Indique si Settings/politique a déjà été demandé durant la session (`Q19`).
+    pub(crate) policy_requested: bool,
+    /// File FIFO des portées `ReadPolicySummary` émises pour ignorer toute réponse périmée (`Q19`).
+    pub(crate) requested_policy_scopes: VecDeque<SettingsScopeExpectation>,
+    /// File FIFO des portées `ReadSettings` émises pour ignorer toute réponse périmée (`Q19`).
+    pub(crate) requested_settings_scopes: VecDeque<SettingsScopeExpectation>,
     /// Références opaques `SecretRef` connues.
     pub secret_refs: Vec<SecretRefMetadata>,
     /// Index du preset cible sélectionné pour `BeginSecretImport`.
@@ -327,6 +343,9 @@ impl Default for SettingsState {
             execution_pool: ExecutionPoolView::default(),
             active_suspensions: 0,
             active_revocations: 0,
+            policy_requested: false,
+            requested_policy_scopes: VecDeque::new(),
+            requested_settings_scopes: VecDeque::new(),
             secret_refs: Vec::new(),
             secret_target_index: 0,
             secret_prompt: None,
@@ -637,71 +656,24 @@ impl SettingsState {
     pub(crate) fn apply_update_with_context(
         &mut self,
         update: &BackendUpdate,
+        selected_project: Option<ProjectId>,
         transport: Transport<'_>,
         connection: &ConnectionBanner,
         authority_generation: Option<AuthorityGeneration>,
         vault: &Arc<dyn SecretVaultBackend>,
     ) -> Option<String> {
-        if let Some(tracked) = self.tracked_command.as_mut()
-            && tracked.apply_backend_update(update)
+        if self
+            .tracked_command
+            .as_mut()
+            .is_some_and(|tracked| tracked.apply_backend_update(update))
         {
-            if tracked.operation == OperationName::BeginSecretImport.as_str() {
-                let completed_secret = match &tracked.outcome {
-                    crate::spaces::overview::CommandOutcome::Receipted(receipt)
-                        if receipt.state == unleash_protocol::ReceiptState::Completed =>
-                    {
-                        Some((receipt.clone(), tracked.envelope.project_id))
-                    }
-                    _ => None,
-                };
-                if let Some((receipt, tracked_pid)) = completed_secret {
-                    emit_settings_refresh_for_op(
-                        transport,
-                        OperationName::BeginSecretImport,
-                        tracked_pid,
-                        receipt.aggregate_id,
-                        receipt.new_revision,
-                    );
-                    return Some(self.finalize_secret_import_into_vault(
-                        &receipt,
-                        tracked_pid,
-                        transport,
-                        connection,
-                        authority_generation,
-                        vault,
-                    ));
-                }
-                let should_wipe = match &tracked.outcome {
-                    crate::spaces::overview::CommandOutcome::Receipted(receipt) => matches!(
-                        receipt.state,
-                        unleash_protocol::ReceiptState::Blocked
-                            | unleash_protocol::ReceiptState::Rejected
-                    ),
-                    crate::spaces::overview::CommandOutcome::Refused(_)
-                    | crate::spaces::overview::CommandOutcome::OutcomeUnknown { .. }
-                    | crate::spaces::overview::CommandOutcome::NotSent { .. } => true,
-                    crate::spaces::overview::CommandOutcome::AwaitingReceipt => false,
-                };
-                let status = tracked.status_line();
-                if should_wipe {
-                    self.secret_buffer.wipe();
-                    self.pending_secret_import = None;
-                }
-                return Some(status);
-            }
-            if let crate::spaces::overview::CommandOutcome::Receipted(receipt) = &tracked.outcome
-                && receipt.state == unleash_protocol::ReceiptState::Completed
-                && let Ok(op) = tracked.operation.parse::<OperationName>()
-            {
-                emit_settings_refresh_for_op(
-                    transport,
-                    op,
-                    tracked.envelope.project_id,
-                    receipt.aggregate_id,
-                    receipt.new_revision,
-                );
-            }
-            return Some(tracked.status_line());
+            return Some(self.finish_tracked_command_update(
+                selected_project,
+                transport,
+                connection,
+                authority_generation,
+                vault,
+            ));
         }
         match update {
             BackendUpdate::Connected { .. } => {
@@ -715,12 +687,14 @@ impl SettingsState {
                 None
             }
             BackendUpdate::Disconnected { reason } => {
+                self.requested_policy_scopes.clear();
+                self.requested_settings_scopes.clear();
                 self.load_state.mark_disconnected(reason);
                 None
             }
             BackendUpdate::QueryAnswered {
                 operation, result, ..
-            } => self.project_query(*operation, result),
+            } => self.project_query(*operation, result, selected_project),
             BackendUpdate::QueryRefused { operation, error }
                 if matches!(
                     operation,
@@ -733,12 +707,104 @@ impl SettingsState {
                         | OperationName::GetSecretReferenceStatus
                 ) =>
             {
+                if self.pop_is_stale_scope_reply(*operation, selected_project) {
+                    return None;
+                }
                 let msg = format_ipc_error(error);
                 self.load_state = SpaceLoadState::Error(msg.clone());
                 Some(format!("Settings ({}) : {msg}", operation.as_str()))
             }
             _ => None,
         }
+    }
+
+    fn finish_tracked_command_update(
+        &mut self,
+        selected_project: Option<ProjectId>,
+        transport: Transport<'_>,
+        connection: &ConnectionBanner,
+        authority_generation: Option<AuthorityGeneration>,
+        vault: &Arc<dyn SecretVaultBackend>,
+    ) -> String {
+        let Some(tracked) = self.tracked_command.as_ref() else {
+            return String::new();
+        };
+        let op_name = tracked.operation.clone();
+        let tracked_pid = tracked.envelope.project_id;
+        let outcome = tracked.outcome.clone();
+        let status = tracked.status_line();
+
+        if op_name == OperationName::BeginSecretImport.as_str() {
+            if let crate::spaces::overview::CommandOutcome::Receipted(ref receipt) = outcome
+                && receipt.state == unleash_protocol::ReceiptState::Completed
+            {
+                emit_settings_refresh_for_op(
+                    Some(self),
+                    selected_project,
+                    transport,
+                    OperationName::BeginSecretImport,
+                    tracked_pid,
+                    receipt.aggregate_id,
+                    receipt.new_revision,
+                );
+                return self.finalize_secret_import_into_vault(
+                    receipt,
+                    tracked_pid,
+                    transport,
+                    connection,
+                    authority_generation,
+                    vault,
+                );
+            }
+            let should_wipe = match outcome {
+                crate::spaces::overview::CommandOutcome::Receipted(receipt) => matches!(
+                    receipt.state,
+                    unleash_protocol::ReceiptState::Blocked
+                        | unleash_protocol::ReceiptState::Rejected
+                ),
+                crate::spaces::overview::CommandOutcome::Refused(_)
+                | crate::spaces::overview::CommandOutcome::OutcomeUnknown { .. }
+                | crate::spaces::overview::CommandOutcome::NotSent { .. } => true,
+                crate::spaces::overview::CommandOutcome::AwaitingReceipt => false,
+            };
+            if should_wipe {
+                self.secret_buffer.wipe();
+                self.pending_secret_import = None;
+            }
+            return status;
+        }
+        if let crate::spaces::overview::CommandOutcome::Receipted(receipt) = outcome
+            && receipt.state == unleash_protocol::ReceiptState::Completed
+            && let Ok(op) = op_name.parse::<OperationName>()
+        {
+            emit_settings_refresh_for_op(
+                Some(self),
+                selected_project,
+                transport,
+                op,
+                tracked_pid,
+                receipt.aggregate_id,
+                receipt.new_revision,
+            );
+        }
+        status
+    }
+
+    fn pop_is_stale_scope_reply(
+        &mut self,
+        operation: OperationName,
+        selected_project: Option<ProjectId>,
+    ) -> bool {
+        let popped = match operation {
+            OperationName::ReadPolicySummary => self.requested_policy_scopes.pop_front(),
+            OperationName::ReadSettings => self.requested_settings_scopes.pop_front(),
+            _ => return false,
+        };
+        matches!(
+            popped,
+            Some(SettingsScopeExpectation::SelectedProject(req_scope))
+                if req_scope != selected_project
+        )
     }
 
     /// Compatibilité pour les appels sans coffre injecté (échoue fermé sur `BeginSecretImport`).
@@ -751,6 +817,7 @@ impl SettingsState {
         let vault: Arc<dyn SecretVaultBackend> = Arc::new(UnavailableSecretVault::default());
         self.apply_update_with_context(
             update,
+            None,
             transport,
             &ConnectionBanner::Disconnected {
                 reason: String::from("contexte absent"),
@@ -758,6 +825,69 @@ impl SettingsState {
             None,
             &vault,
         )
+    }
+
+    /// Consigne une requête `ReadPolicySummary` émise vers le daemon (`Q19`).
+    pub(crate) fn note_policy_summary_requested(&mut self, scope: SettingsScopeExpectation) {
+        self.policy_requested = true;
+        self.requested_policy_scopes.push_back(scope);
+    }
+
+    /// Consigne une requête `ReadSettings` émise vers le daemon (`Q19`).
+    pub(crate) fn note_read_settings_requested(&mut self, scope: SettingsScopeExpectation) {
+        self.policy_requested = true;
+        self.requested_settings_scopes.push_back(scope);
+    }
+
+    /// Émet `ReadPolicySummary` scopé au projet fourni et enregistre l'attente FIFO (`Q19`).
+    pub(crate) fn request_policy_summary(
+        &mut self,
+        transport: Transport<'_>,
+        project_id: Option<ProjectId>,
+    ) -> bool {
+        let sent = request_query(
+            transport,
+            OperationName::ReadPolicySummary,
+            project_id,
+            Map::new(),
+        );
+        if sent {
+            self.note_policy_summary_requested(SettingsScopeExpectation::SelectedProject(
+                project_id,
+            ));
+        }
+        sent
+    }
+
+    /// Émet `ReadSettings` scopé au projet fourni et enregistre l'attente FIFO (`Q19`).
+    pub(crate) fn request_settings(
+        &mut self,
+        transport: Transport<'_>,
+        project_id: Option<ProjectId>,
+    ) -> bool {
+        let (settings_proj, settings_payload) = settings_query_target(project_id);
+        let sent = request_query(
+            transport,
+            OperationName::ReadSettings,
+            settings_proj,
+            settings_payload,
+        );
+        if sent {
+            self.note_read_settings_requested(SettingsScopeExpectation::SelectedProject(
+                project_id,
+            ));
+        }
+        sent
+    }
+
+    /// Efface les projections politique / réglages liées à l'ancien projet sélectionné (`Q19`).
+    pub(crate) fn clear_project_scoped_cache(&mut self) {
+        self.isolation_mode = None;
+        self.active_suspensions = 0;
+        self.active_revocations = 0;
+        self.retention_summary = None;
+        self.pending_retention_notice = None;
+        self.execution_pool_limit = None;
     }
 
     fn finalize_secret_import_into_vault(
@@ -868,14 +998,35 @@ impl SettingsState {
         }
     }
 
-    fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
+    fn project_query(
+        &mut self,
+        operation: OperationName,
+        result: &Value,
+        selected_project: Option<ProjectId>,
+    ) -> Option<String> {
         match operation {
             OperationName::ListProviderProfiles => self.project_provider_profiles(result),
             OperationName::GetProviderProfile => self.project_provider_detail(result),
             OperationName::ListConnectorAccounts => self.project_connector_accounts(result),
             OperationName::ReadGuardHealth => self.project_guard_health(result),
-            OperationName::ReadPolicySummary => self.project_policy_summary(result),
-            OperationName::ReadSettings => self.project_read_settings(result),
+            OperationName::ReadPolicySummary => {
+                if let Some(SettingsScopeExpectation::SelectedProject(req_scope)) =
+                    self.requested_policy_scopes.pop_front()
+                    && req_scope != selected_project
+                {
+                    return None;
+                }
+                self.project_policy_summary(result);
+            }
+            OperationName::ReadSettings => {
+                if let Some(SettingsScopeExpectation::SelectedProject(req_scope)) =
+                    self.requested_settings_scopes.pop_front()
+                    && req_scope != selected_project
+                {
+                    return None;
+                }
+                self.project_read_settings(result);
+            }
             OperationName::GetSecretReferenceStatus => self.project_secret_ref_status(result),
             _ => {}
         }
@@ -1246,6 +1397,8 @@ pub(crate) fn settings_query_target(
 
 /// Émet les requêtes de rafraîchissement exactes pour les mutations Settings / Providers / Connectors / Secrets.
 pub(crate) fn emit_settings_refresh_for_op(
+    settings_state: Option<&mut SettingsState>,
+    selected_project: Option<ProjectId>,
     transport: Transport<'_>,
     op: OperationName,
     project_id: Option<ProjectId>,
@@ -1292,19 +1445,27 @@ pub(crate) fn emit_settings_refresh_for_op(
             );
         }
         OperationName::SetPolicy => {
-            let _ = request_query(
-                transport,
-                OperationName::ReadPolicySummary,
-                project_id,
-                Map::new(),
-            );
+            if let Some(cfg) = settings_state {
+                let _ = cfg.request_policy_summary(transport, selected_project);
+            } else {
+                let _ = request_query(
+                    transport,
+                    OperationName::ReadPolicySummary,
+                    selected_project.or(project_id),
+                    Map::new(),
+                );
+            }
         }
         OperationName::ConfigureGuard => {
             let _ = request_query(transport, OperationName::ReadGuardHealth, None, Map::new());
         }
         OperationName::SetSettings => {
             let (sp, spayload) = settings_query_target(None);
-            let _ = request_query(transport, OperationName::ReadSettings, sp, spayload);
+            if request_query(transport, OperationName::ReadSettings, sp, spayload)
+                && let Some(cfg) = settings_state
+            {
+                cfg.note_read_settings_requested(SettingsScopeExpectation::Explicit);
+            }
             let _ = request_query(
                 transport,
                 OperationName::GetOverview,
@@ -1323,6 +1484,30 @@ pub(crate) fn emit_settings_refresh_for_op(
             );
         }
         _ => {}
+    }
+}
+
+/// Met à jour les projections Settings/politique lorsque `selected_project` change (`Q19`).
+pub(crate) fn on_selected_project_changed(
+    state: &mut TuiState,
+    previous: Option<ProjectId>,
+    next: Option<ProjectId>,
+    transport: Transport<'_>,
+) {
+    if previous == next {
+        return;
+    }
+    state.spaces.settings.clear_project_scoped_cache();
+    if !state.fixture
+        && matches!(state.connection, ConnectionBanner::Connected { .. })
+        && (state.active_space == crate::state::Space::Settings
+            || state.spaces.settings.policy_requested)
+    {
+        let _ = state
+            .spaces
+            .settings
+            .request_policy_summary(transport, next);
+        let _ = state.spaces.settings.request_settings(transport, next);
     }
 }
 
@@ -1496,19 +1681,14 @@ fn refresh_settings(state: &mut TuiState, transport: Transport<'_>) {
         Map::new(),
     );
     let _ = request_query(transport, OperationName::ReadGuardHealth, None, Map::new());
-    let _ = request_query(
-        transport,
-        OperationName::ReadPolicySummary,
-        project_id,
-        Map::new(),
-    );
-    let (settings_proj, settings_payload) = settings_query_target(project_id);
-    let sent_settings = request_query(
-        transport,
-        OperationName::ReadSettings,
-        settings_proj,
-        settings_payload,
-    );
+    let _ = state
+        .spaces
+        .settings
+        .request_policy_summary(transport, project_id);
+    let sent_settings = state
+        .spaces
+        .settings
+        .request_settings(transport, project_id);
     if sent_profiles || sent_settings {
         state.spaces.settings.load_state = SpaceLoadState::Loading;
         state.status_line = ascii_fold_opt(
@@ -2499,4 +2679,230 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         state.mode == InputMode::SecretEntry,
     ));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        BackendCommand, BackendUpdate, apply_backend_update_with_transport, handle_terminal_event,
+    };
+    use crate::render_once;
+    use crate::state::Space;
+    use crate::terminal::TerminalCapabilities;
+    use crossterm::event::Event;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc;
+
+    fn key_event(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn drain_commands(rx: &mut mpsc::Receiver<BackendCommand>) -> Vec<BackendCommand> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    fn buffer_text(term: &Terminal<TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn policy_summary_answer(mode: &str) -> BackendUpdate {
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadPolicySummary,
+            result: json!({
+                "effective_isolation_mode": mode,
+                "global_policy": { "revision": 1 },
+                "active_suspensions_count": 0,
+                "active_revocations_count": 0,
+            }),
+            watermark: None,
+        }
+    }
+
+    fn projects_snapshot_answer(alpha: ProjectId, beta: ProjectId) -> BackendUpdate {
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            result: json!({
+                "daemon": { "mode": "ready" },
+                "projects": [
+                    { "project_id": alpha, "name": "alpha", "state": "active", "revision": 1 },
+                    { "project_id": beta, "name": "beta", "state": "active", "revision": 1 }
+                ],
+                "missions": []
+            }),
+            watermark: None,
+        }
+    }
+
+    #[test]
+    fn q19_early_settings_open_before_project_load_refreshes_policy_for_selected_project() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.set_live_auto_fetch(true);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(32);
+        let transport = Some(&cmd_tx);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+        let alpha = ProjectId::from_u128(0xA1FA_0001);
+        let beta = ProjectId::from_u128(0xBE7A_0002);
+
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::Connected { cursor: None },
+            transport,
+        );
+        let _ = drain_commands(&mut cmd_rx);
+
+        // 1. L'utilisateur ouvre Settings tôt au démarrage avant que GetStateSnapshot sélectionne `alpha`.
+        handle_terminal_event(&mut state, key_event(KeyCode::Char('0')), transport);
+        assert_eq!(state.active_space, Space::Settings);
+        let early_queries = drain_commands(&mut cmd_rx);
+        assert!(early_queries.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::ReadPolicySummary,
+                project_id: None,
+                ..
+            }
+        )));
+
+        // Le daemon répond à la lecture globale (`standard`).
+        apply_backend_update_with_transport(
+            &mut state,
+            policy_summary_answer("standard"),
+            transport,
+        );
+        assert_eq!(
+            state.spaces.settings.isolation_mode,
+            Some(IsolationMode::Standard)
+        );
+
+        // 2. GetStateSnapshot arrive et auto-sélectionne `alpha`.
+        apply_backend_update_with_transport(
+            &mut state,
+            projects_snapshot_answer(alpha, beta),
+            transport,
+        );
+        assert_eq!(state.spaces.overview.selected_project, Some(alpha));
+        assert_eq!(
+            state.spaces.settings.isolation_mode, None,
+            "l'isolation globale standard périmée doit être invalidée sous l'en-tête alpha"
+        );
+
+        render_once(&mut term, &mut state).expect("render settings transitional");
+        let mid_screen = buffer_text(&term);
+        assert!(mid_screen.contains("Projet : alpha"));
+        assert!(
+            !mid_screen.contains("standard (attention"),
+            "ne doit jamais afficher l'ancienne politique standard sous alpha : {mid_screen}"
+        );
+
+        let refresh_queries = drain_commands(&mut cmd_rx);
+        assert!(
+            refresh_queries.iter().any(|c| matches!(
+                c,
+                BackendCommand::Query {
+                    operation: OperationName::ReadPolicySummary,
+                    project_id: Some(pid),
+                    ..
+                } if *pid == alpha
+            )),
+            "changement automatique vers alpha doit réémettre ReadPolicySummary(alpha) : {refresh_queries:?}"
+        );
+
+        // La réponse scopée alpha (`strict`) arrive.
+        apply_backend_update_with_transport(&mut state, policy_summary_answer("strict"), transport);
+        assert_eq!(
+            state.spaces.settings.isolation_mode,
+            Some(IsolationMode::Strict)
+        );
+    }
+
+    #[test]
+    fn q19_late_global_policy_response_is_discarded_after_project_selected_and_switch_refreshes() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.set_live_auto_fetch(true);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(32);
+        let transport = Some(&cmd_tx);
+        let alpha = ProjectId::from_u128(0xA1FA_1001);
+        let beta = ProjectId::from_u128(0xBE7A_1002);
+
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::Connected { cursor: None },
+            transport,
+        );
+        let _ = drain_commands(&mut cmd_rx);
+
+        // Ouverture précoce de Settings -> ReadPolicySummary(None) en vol.
+        handle_terminal_event(&mut state, key_event(KeyCode::Char('0')), transport);
+        let _ = drain_commands(&mut cmd_rx);
+
+        // GetStateSnapshot sélectionne `alpha` avant que la réponse globale n'arrive.
+        apply_backend_update_with_transport(
+            &mut state,
+            projects_snapshot_answer(alpha, beta),
+            transport,
+        );
+        let requeries = drain_commands(&mut cmd_rx);
+        assert!(
+            requeries.iter().any(|c| matches!(
+                c,
+                BackendCommand::Query {
+                    operation: OperationName::ReadPolicySummary,
+                    project_id: Some(pid),
+                    ..
+                } if *pid == alpha
+            )),
+            "ReadPolicySummary(alpha) attendu : {requeries:?}"
+        );
+
+        // Réponse tardive de la requête globale (standard) -> doit être ignorée.
+        apply_backend_update_with_transport(
+            &mut state,
+            policy_summary_answer("standard"),
+            transport,
+        );
+        assert_eq!(
+            state.spaces.settings.isolation_mode, None,
+            "réponse globale tardive ne doit pas écraser l'état après sélection d'alpha"
+        );
+
+        // Réponse pour alpha (`strict`).
+        apply_backend_update_with_transport(&mut state, policy_summary_answer("strict"), transport);
+        assert_eq!(
+            state.spaces.settings.isolation_mode,
+            Some(IsolationMode::Strict)
+        );
+
+        // Retour sur Overview et sélection manuelle de `beta` -> rafraîchit la politique pour `beta`.
+        handle_terminal_event(&mut state, key_event(KeyCode::Char('1')), transport);
+        let _ = drain_commands(&mut cmd_rx);
+        handle_terminal_event(&mut state, key_event(KeyCode::Char('j')), transport);
+        assert_eq!(state.spaces.overview.selected_project, Some(beta));
+        assert_eq!(state.spaces.settings.isolation_mode, None);
+        let beta_queries = drain_commands(&mut cmd_rx);
+        assert!(
+            beta_queries.iter().any(|c| matches!(
+                c,
+                BackendCommand::Query {
+                    operation: OperationName::ReadPolicySummary,
+                    project_id: Some(pid),
+                    ..
+                } if *pid == beta
+            )),
+            "changement de projet alpha -> beta doit rafraîchir ReadPolicySummary(beta) : {beta_queries:?}"
+        );
+    }
 }

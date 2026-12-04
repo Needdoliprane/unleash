@@ -437,7 +437,7 @@ impl CommandFormState {
         state.status_line.clone_from(&status_line);
         if let Some((op, proj, agg, new_rev, result_ref, envelope)) = completed_ctx {
             sync_context_after_completed(state, op, agg, new_rev, result_ref.as_deref(), &envelope);
-            emit_refresh_queries(transport, op, proj, agg, new_rev);
+            emit_refresh_queries(state, transport, op, proj, agg, new_rev);
             state.command_drawer = None;
         } else if let (Some(op), Some(err_msg)) = (outcome_op, failed_guided) {
             if refused_without_rev {
@@ -8246,6 +8246,7 @@ fn sync_context_after_completed(
 }
 
 fn emit_refresh_queries(
+    state: &mut TuiState,
     transport: Transport<'_>,
     op: OperationName,
     project_id: Option<ProjectId>,
@@ -8299,11 +8300,19 @@ fn emit_refresh_queries(
                 q,
             );
         }
-        _ => emit_refresh_queries_collab(transport, op, project_id, aggregate_id, new_revision),
+        _ => emit_refresh_queries_collab(
+            state,
+            transport,
+            op,
+            project_id,
+            aggregate_id,
+            new_revision,
+        ),
     }
 }
 
 fn emit_refresh_queries_collab(
+    state: &mut TuiState,
     transport: Transport<'_>,
     op: OperationName,
     project_id: Option<ProjectId>,
@@ -8355,11 +8364,19 @@ fn emit_refresh_queries_collab(
                 Map::new(),
             );
         }
-        _ => emit_refresh_queries_secondary(transport, op, project_id, aggregate_id, new_revision),
+        _ => emit_refresh_queries_secondary(
+            state,
+            transport,
+            op,
+            project_id,
+            aggregate_id,
+            new_revision,
+        ),
     }
 }
 
 fn emit_refresh_queries_secondary(
+    state: &mut TuiState,
     transport: Transport<'_>,
     op: OperationName,
     project_id: Option<ProjectId>,
@@ -8440,11 +8457,12 @@ fn emit_refresh_queries_secondary(
                 Map::new(),
             );
         }
-        _ => emit_refresh_queries_ops(transport, op, project_id, aggregate_id, new_revision),
+        _ => emit_refresh_queries_ops(state, transport, op, project_id, aggregate_id, new_revision),
     }
 }
 
 fn emit_refresh_queries_ops(
+    state: &mut TuiState,
     transport: Transport<'_>,
     op: OperationName,
     project_id: Option<ProjectId>,
@@ -8516,7 +8534,10 @@ fn emit_refresh_queries_ops(
         | OperationName::SetSecretReference
         | OperationName::RevokeSecretReference
         | OperationName::BeginSecretImport => {
+            let selected_project = state.spaces.overview.selected_project;
             crate::spaces::settings::emit_settings_refresh_for_op(
+                Some(&mut state.spaces.settings),
+                selected_project,
                 transport,
                 op,
                 project_id,
@@ -8596,8 +8617,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("champ '{field_key}' introuvable"));
             drawer.focused_field = pos;
             drawer.editing_field = true;
-            drawer.fields[pos].value.clear();
-            drawer.fields[pos].cursor = 0;
+            if let Some(field) = drawer.fields.get_mut(pos) {
+                field.value.clear();
+                field.cursor = 0;
+            }
             CommandFormState::handle_paste(st, pasted);
             st.command_drawer.as_mut().unwrap().editing_field = false;
         };
@@ -8637,16 +8660,18 @@ mod tests {
         assert_eq!(env.command_type, "RecordDeclassificationDecision");
         let parsed: RecordDeclassificationDecisionPayload =
             serde_json::from_value(serde_json::Value::Object(env.payload)).unwrap();
-        assert_eq!(parsed.sources.len(), 2);
-        assert_eq!(parsed.sources[0].source_ref, "artifact:sha256:aaa");
-        assert_eq!(parsed.sources[0].policy_before, "confidential");
-        assert_eq!(parsed.sources[0].policy_after, "project");
+        let [first, second] = parsed.sources.as_slice() else {
+            panic!("attendu 2 sources, reçu {:?}", parsed.sources);
+        };
+        assert_eq!(first.source_ref, "artifact:sha256:aaa");
+        assert_eq!(first.policy_before, "confidential");
+        assert_eq!(first.policy_after, "project");
         assert_eq!(
-            parsed.sources[1].source_ref,
+            second.source_ref,
             "project:11111111-1111-1111-1111-111111111111"
         );
-        assert_eq!(parsed.sources[1].policy_before, "confidential");
-        assert_eq!(parsed.sources[1].policy_after, "project");
+        assert_eq!(second.policy_before, "confidential");
+        assert_eq!(second.policy_after, "project");
 
         // Vérifier le rejet d'une liste de sources constituée uniquement de séparateurs
         let empty_form =

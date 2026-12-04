@@ -1219,29 +1219,41 @@ fn step_overview_selection(state: &mut TuiState, code: KeyCode, transport: Trans
     let ov = &mut state.spaces.overview;
     match ov.pane {
         OverviewPane::Projects => {
-            let ids: Vec<ProjectId> = visible_projects(ov, filter)
-                .into_iter()
-                .map(|p| p.project_id)
-                .collect();
-            if ids.is_empty() {
-                return;
-            }
-            let prev = ov.selected_project;
-            let mut next = prev
-                .and_then(|id| ids.iter().position(|x| *x == id))
-                .unwrap_or(0);
-            let _ = step_list_navigation(&mut next, ids.len(), code);
-            ov.selected_project = ids.get(next).copied();
-            reconcile_selections(ov);
-            if let Some(pid) = ov.selected_project
-                && matches!(state.connection, ConnectionBanner::Connected { .. })
-                && (prev != Some(pid)
-                    || !ov
-                        .project_details
-                        .get(&pid)
-                        .is_some_and(|m| m.hydrated_from_get_project))
-            {
-                let _ = request_query(transport, OperationName::GetProject, Some(pid), Map::new());
+            let (prev, next_selected) = {
+                let ids: Vec<ProjectId> = visible_projects(ov, filter)
+                    .into_iter()
+                    .map(|p| p.project_id)
+                    .collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let prev = ov.selected_project;
+                let mut next = prev
+                    .and_then(|id| ids.iter().position(|x| *x == id))
+                    .unwrap_or(0);
+                let _ = step_list_navigation(&mut next, ids.len(), code);
+                ov.selected_project = ids.get(next).copied();
+                reconcile_selections(ov);
+                if let Some(pid) = ov.selected_project
+                    && matches!(state.connection, ConnectionBanner::Connected { .. })
+                    && (prev != Some(pid)
+                        || !ov
+                            .project_details
+                            .get(&pid)
+                            .is_some_and(|m| m.hydrated_from_get_project))
+                {
+                    let _ =
+                        request_query(transport, OperationName::GetProject, Some(pid), Map::new());
+                }
+                (prev, ov.selected_project)
+            };
+            if prev != next_selected {
+                crate::spaces::settings::on_selected_project_changed(
+                    state,
+                    prev,
+                    next_selected,
+                    transport,
+                );
             }
         }
         OverviewPane::Missions => {

@@ -353,6 +353,8 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
         _ => true,
     };
 
+    let previous_selected_project = state.spaces.overview.selected_project;
+
     let is_mutation_outcome = matches!(
         update,
         BackendUpdate::Receipt { .. }
@@ -377,6 +379,16 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
     if forward_to_overview {
         overview::apply_update(state, update, transport);
     }
+
+    let next_selected_project = state.spaces.overview.selected_project;
+    if previous_selected_project != next_selected_project {
+        settings::on_selected_project_changed(
+            state,
+            previous_selected_project,
+            next_selected_project,
+            transport,
+        );
+    }
 }
 
 fn collect_space_notes(
@@ -388,6 +400,7 @@ fn collect_space_notes(
     let conn = state.connection.clone();
     let authority_generation = state.authority_generation;
     let vault = std::sync::Arc::clone(&state.secret_vault);
+    let selected_project = state.spaces.overview.selected_project;
     let spaces = &mut state.spaces;
     for maybe in [
         spaces.overview_meta.apply_update(update, transport),
@@ -401,6 +414,7 @@ fn collect_space_notes(
         spaces.reports.apply_update(update),
         spaces.settings.apply_update_with_context(
             update,
+            selected_project,
             transport,
             &conn,
             authority_generation,
