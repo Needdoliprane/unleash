@@ -1323,7 +1323,7 @@ async fn t_f012_013_inventory_projects_native_metadata_without_retaining_it() ->
       "server_metadata":{"model_path":"/synthetic/private/server"},
       "models":[{
         "name":"synthetic:135m","model":"synthetic:135m",
-        "modified_at":"2026-12-04T00:00:00Z","size":123_456_789,
+        "modified_at":"2026-12-04T00:00:00Z","size":123456789,
         "digest":"sha256:synthetic-native-digest",
         "capabilities":["completion","tools"],
         "model_path":"/synthetic/private/models/model.gguf",
