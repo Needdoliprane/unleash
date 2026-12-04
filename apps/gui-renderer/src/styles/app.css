@@ -53,6 +53,10 @@ body,
   color: var(--color-text-primary);
 }
 
+.app-shell:has(> .demo-mode-banner) {
+  grid-template-rows: auto auto 1fr auto;
+}
+
 [data-theme="dark"] {
   color-scheme: dark;
 }
