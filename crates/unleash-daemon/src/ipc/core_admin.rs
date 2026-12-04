@@ -2601,45 +2601,60 @@ fn read_overview_drafts_conn(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<GuidedSetupDraftOverviewItem>, Option<String>), StoreError> {
-    let mut stmt = conn.prepare(
+    let (predicate, scope) = match (proj_filter, allowed) {
+        (Some(project), Some(allowed)) if !allowed.contains(&project) => {
+            return Ok((Vec::new(), None));
+        }
+        (Some(project), _) => ("project_id = ?1", Some(project.to_string())),
+        (None, Some(allowed)) => (
+            "project_id IN (SELECT value FROM json_each(?1))",
+            Some(serde_json::to_string(allowed)?),
+        ),
+        (None, None) => ("?1 IS NULL", None),
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT draft_id, name, project_id, template_version_id, state, revision, saved_at_ms
          FROM guided_setup_drafts
-         ORDER BY saved_at_ms DESC, draft_id ASC",
+         WHERE {predicate}
+         ORDER BY saved_at_ms DESC, draft_id ASC
+         LIMIT ?2 OFFSET ?3"
+    ))?;
+    let limit_with_cursor = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let offset_param = i64::try_from(offset).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(
+        rusqlite::params![scope, limit_with_cursor, offset_param],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        },
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    })?;
-    let mut filtered = Vec::new();
-    for item in rows {
-        let (draft_id, name, proj_opt, template_version_id, state, rev_i64, saved_at_ms) = item?;
-        let pid = parse_opt_project_id(proj_opt.as_deref())?;
-        if !project_row_visible(pid, proj_filter, allowed) {
-            continue;
+    let mut page = Vec::new();
+    for row in rows {
+        let (draft_id, name, proj_opt, template_version_id, state, rev_i64, saved_at_ms) = row?;
+        let project_id = parse_opt_project_id(proj_opt.as_deref())?;
+        if !project_row_visible(project_id, proj_filter, allowed) {
+            return Err(StoreError::InvariantViolation(
+                "brouillon guidé hors périmètre de la page".to_owned(),
+            ));
         }
-        filtered.push(GuidedSetupDraftOverviewItem {
+        page.push(GuidedSetupDraftOverviewItem {
             draft_id,
             name,
-            project_id: pid,
+            project_id,
             template_version_id,
             state,
             revision: u64::try_from(rev_i64).unwrap_or(0),
             saved_at_ms,
         });
     }
-    let slice: Vec<GuidedSetupDraftOverviewItem> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit.saturating_add(1))
-        .collect();
-    Ok(finalize_page(slice, offset, limit))
+    Ok(finalize_page(page, offset, limit))
 }
 
 // ---------------------------------------------------------------------------
