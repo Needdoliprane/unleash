@@ -31,15 +31,35 @@ pub(super) fn start(
     let activity = Arc::new(activity);
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let store = Arc::clone(&state.store);
-        let worker = Arc::clone(&activity);
-        let claimed = tokio::task::spawn_blocking(move || {
-            let _activity = worker;
-            TransportOwner::claim(&store, command, caller, receipt_id)
-        })
-        .await;
-        let Ok(Ok(Some(claim))) = claimed else {
-            return;
+        let mut draining = state.drain_started_tx.subscribe();
+        let claim = loop {
+            if *draining.borrow() {
+                return;
+            }
+            let store = Arc::clone(&state.store);
+            let worker = Arc::clone(&activity);
+            let cmd = command.clone();
+            let who = caller.clone();
+            let claimed = tokio::task::spawn_blocking(move || {
+                let _activity = worker;
+                TransportOwner::claim(&store, cmd, who, receipt_id)
+            })
+            .await;
+            match claimed {
+                Ok(Ok(Some(claim))) => break claim,
+                Ok(Err(
+                    unleash_store::StoreError::StorageBusy(_)
+                    | unleash_store::StoreError::Backpressure { .. }
+                    | unleash_store::StoreError::ReadTimeout { .. },
+                )) => {
+                    tokio::select! {
+                        biased;
+                        _ = draining.changed() => return,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                    }
+                }
+                _ => return,
+            }
         };
         if run(&state, Arc::new(claim), activity).await.is_err() {
             tracing::warn!("Transport fournisseur non terminé ; consulter son état durable");

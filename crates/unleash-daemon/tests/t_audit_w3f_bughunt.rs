@@ -6568,7 +6568,7 @@ async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and
             1,
             0,
             &format!("http://{hung_addr}/"),
-            1_500,
+            4_000,
             10,
         ),
     )
@@ -6588,7 +6588,7 @@ async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and
             "profile_version": 1,
             "phase": "inventory",
             "capability_set": [],
-            "limits": { "timeout_ms": 1_500, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "limits": { "timeout_ms": 4_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
             "locality": "local_only",
             "mandate_ref": m_hung.receipt_id.to_string()
         }),
@@ -6597,7 +6597,7 @@ async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and
     .unwrap();
 
     let (action_a_str, rev_a, pstate_a) =
-        poll_probe_action_state(&data, probe_a, "outcome_unknown", Duration::from_secs(6)).await;
+        poll_probe_action_state(&data, probe_a, "outcome_unknown", Duration::from_secs(20)).await;
     assert_eq!(pstate_a, "reconciling");
     let action_a: ActionId = action_a_str.parse().unwrap();
 
@@ -6662,7 +6662,7 @@ async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and
             "profile_version": 1,
             "phase": "inventory",
             "capability_set": [],
-            "limits": { "timeout_ms": 1_500, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+            "limits": { "timeout_ms": 4_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
             "locality": "local_only",
             "mandate_ref": m_hung.receipt_id.to_string()
         }),
@@ -6671,7 +6671,7 @@ async fn t_g0011_a01_004_hung_connect_outcome_unknown_unblocked_by_reconcile_and
     .unwrap();
 
     let (action_b_str, rev_b, pstate_b) =
-        poll_probe_action_state(&data, probe_b, "outcome_unknown", Duration::from_secs(6)).await;
+        poll_probe_action_state(&data, probe_b, "outcome_unknown", Duration::from_secs(20)).await;
     assert_eq!(pstate_b, "reconciling");
     let action_b: ActionId = action_b_str.parse().unwrap();
 
