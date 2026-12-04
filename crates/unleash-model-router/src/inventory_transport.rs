@@ -30,6 +30,7 @@ use crate::connect_transport::{
 use crate::transport::{BrokerDispatch, ProfileRef};
 
 pub(crate) mod http;
+mod native;
 
 /// This is metadata retrieval, not model generation or a connection-only proof.
 pub const INVENTORY_VERB: &str = "model.provider.inventory";
@@ -515,8 +516,8 @@ impl InventoryExecutor {
             .await
             .map_err(|_| InventoryAttemptError::from(InventoryError::Unavailable))?;
         drop(channel);
-        let inventory: OllamaInventory = serde_json::from_slice(&response.body)
-            .map_err(|_| InventoryAttemptError::from(InventoryError::InvalidResponse))?;
+        let inventory =
+            native::parse_response(&response.body).map_err(InventoryAttemptError::from)?;
         let observation = InventoryObservation {
             schema_version: 1,
             action_id: self.action,
