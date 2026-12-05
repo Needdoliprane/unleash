@@ -69,11 +69,16 @@ def read_studio(socket, out, project, role, before):
         os.write(master, b"/" + b"\x7f" * 256 + name.encode() + b"\r\x1b[H")
         screen(0.5)
         os.write(master, b"/" + b"\x7f" * 256 + b"\r6r")
-        identity = f"{role['id']}@"
+        lifecycle = {"published": "PUBLIE", "deprecated": "DEPRECIE"}[role["status"]]
+        version_prefix = "v" if before else ""
+        identity = f"[{lifecycle}] {role['id']}@{version_prefix}{role['version']} "
         ready = wait_for(lambda lines: any(identity in row for row in catalog_rows(lines)))
         position = next(i for i, row in enumerate(catalog_rows(ready)) if identity in row)
         os.write(master, b"\x1b[H" + b"\x1b[B" * position)
-        screen(0.3)
+        selected = wait_for(lambda lines: any(
+            row.startswith("│> ") and identity in row for row in catalog_rows(lines)
+        ))
+        (out / "studio-selected.txt").write_text("\n".join(selected) + "\n")
         os.write(master, b"\x10GetRoleVersion\r")
         if before:
             detail = screen(1)
@@ -125,6 +130,7 @@ def main():
     after = runtime_evidence(args.socket)
     keys = ("served_binary_sha256", "tool_binary_sha256", "process_start_identity")
     assert all(identity[key] == after[key] for key in keys)
+    assert identity["observed_status"]["watermark"] == after["observed_status"]["watermark"]
     result = {
         "status": "passed", "baseline": args.before, "subject_id": subject["agent_id"],
         "role": role, "pty": observation, "runtime_before": identity, "runtime_after": after,

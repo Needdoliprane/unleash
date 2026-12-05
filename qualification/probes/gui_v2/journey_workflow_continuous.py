@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 
 from browser_runtime import BENCH, BIN, PROJECT, command, query, submit
 from journey_draft_csv import wait_command
-from journey_run import TUI_SOURCE, wait_running_worker
+from journey_run import BASELINE_RUN_CONTROL_LABELS, RUN_CONTROL_LABELS, TUI_SOURCE, wait_running_worker
 from mission_picker_qa import select_exact_mission
 
 
@@ -53,10 +53,31 @@ def reachable_topology(graph):
     return topology
 
 
-def choose_option(picker, key, *, search=None):
-    picker.fill(search or key)
+def choose_option(picker, key):
+    picker.fill(key)
     picker.press("ArrowDown")
     picker.page.locator(f'[role="option"][data-key="{key}"]').click()
+
+
+def choose_menu_option(picker, key, *, description=None):
+    # The inspector may place the picker below the fold. Center it before
+    # opening the popover and select the exact option from the combobox keyboard.
+    picker.evaluate("el => el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})")
+    picker.press("ArrowDown")
+    options = picker.page.get_by_role("option")
+    target = picker.page.locator(f'[role="option"][data-key="{key}"]')
+    target.wait_for(state="visible")
+    if description is not None:
+        expect(target).to_contain_text(description)
+    target_id = target.get_attribute("id")
+    label = target.inner_text()
+    for _ in range(options.count()):
+        if picker.get_attribute("aria-activedescendant") == target_id:
+            picker.press("Enter")
+            expect(picker).to_have_attribute("aria-expanded", "false")
+            return label
+        picker.press("ArrowDown")
+    raise AssertionError(f"The keyboard could not select {key} in the combobox")
 
 
 def open_data_link(graph, session, capture):
@@ -135,12 +156,8 @@ def edit_canvas(session, require_catalogue):
     operation = inspector.get_by_role("combobox", name="Opération de l’action", exact=True)
     catalogue_witness = None
     if require_catalogue:
-        operation.fill("Demo data observe")
-        operation.press("ArrowDown")
-        option = page.locator('[role="option"][data-key="demo.data.observe@1"]')
-        expect(option).to_contain_text("Exécution locale qualifiée")
-        catalogue_witness = option.inner_text()
-        option.click()
+        catalogue_witness = choose_menu_option(operation, "demo.data.observe@1",
+                                                description="Exécution locale qualifiée")
     else:
         operation.fill("demo.data.observe")
     inspector.get_by_role("textbox", name="Contrat de l’action", exact=True).fill("demo.contract.observe")
@@ -151,8 +168,7 @@ def edit_canvas(session, require_catalogue):
         label="Donnée du workflow"
     )
     reference = inspector.get_by_role("combobox", name="Donnée pour produced", exact=True)
-    source_label = graph_node(graph, "/body/steps/0").locator("strong").inner_text()
-    choose_option(reference, SOURCE_PATH, search=f"Sortie de {source_label}")
+    choose_menu_option(reference, SOURCE_PATH)
     session.capture_viewport("draft-linked-inspector")
     inspector.get_by_role("button", name="Fermer la configuration", exact=True).click()
 
@@ -277,11 +293,46 @@ def collect_runtime_observation(graph, terminal_snapshot, session, socket, requi
     return evidence
 
 
-def exercise(session, out, socket, *, require_catalogue=True, require_durations=True):
+def reconcile_early_completion(socket, witness_path):
+    witness = Path(witness_path)
+    prior = json.loads(witness.read_text())
+    exchanges = json.loads(witness.with_name("exchanges.json").read_text())
+    cancellations = [call for call in exchanges["calls"] if call["command"] == "op_cancel_run"]
+    assert prior["status"] == "failed" and "resume_run" in prior["operations"]
+    assert prior.get("pending") in (None, "cancel_run")
+    assert len(cancellations) == (1 if prior.get("pending") == "cancel_run" else 0)
+    for attempt in cancellations:
+        assert attempt["input"]["aggregate_id"] == prior["run_id"]
+        error = attempt["response"]["error"]
+        assert error["code"] == "ContractViolation" and error["retry_class"] == "never", error
+        assert "TERMINAL_IMMUTABLE" in error["message"], error
+    terminal = query(socket, "GetRun", PROJECT, {"run_id": prior["run_id"]})
+    check_run_identity(terminal, prior["run_id"], prior["mission_id"], prior["published"])
+    assert terminal["state"] == "succeeded", terminal
+    version_id = prior["published"]["workflow_version_id"]
+    published = query(socket, "GetWorkflowVersion", PROJECT, {"workflow_version_id": version_id})
+    assert published == prior["published"], published
+    draft = query(socket, "GetWorkflowDraft", PROJECT, {"draft_id": prior["draft_id"]})
+    assert draft["revision"] == prior["saved_revision"], draft
+    return prior, published, json.loads(draft["text"]), {
+        "source_witness": witness_path, "run_id": terminal["run_id"], "state": terminal["state"],
+        "revision": terminal["revision"], "cancel_rejections": cancellations,
+        "earlier_attempt": prior.get("early_completion"),
+    }
+
+
+def exercise(session, out, socket, *, require_catalogue=True, require_durations=True,
+             early_completion_witness=None, control_label_variant="fr"):
     """Each invocation owns a new evidence directory and never repeats a click."""
     page = session.page
     witness = Path(out) / "workflow-chain.json"
-    mission_id = str(uuid.uuid4())
+    labels = {
+        "fr": RUN_CONTROL_LABELS,
+        "8b87": BASELINE_RUN_CONTROL_LABELS,
+    }
+    pause_label, resume_label, cancel_label = labels[control_label_variant]
+    recovered = reconcile_early_completion(socket, early_completion_witness) if early_completion_witness else None
+    mission_id = recovered[0]["mission_id"] if recovered else str(uuid.uuid4())
     proof = {"status": "running", "mission_id": mission_id, "operations": {}, "states": [], "tui": []}
 
     def persist():
@@ -310,8 +361,7 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
         assert receipt["aggregate_id"] == call["input"]["aggregate_id"], call
         return call["input"]["aggregate_id"]
 
-    try:
-        select_alpha(session)
+    def publish_from_intent():
         page.get_by_role("button", name=re.compile("Décrire ce que je veux automatiser")).click()
         page.get_by_role("textbox", name="Que voulez-vous automatiser ?", exact=True).fill(INTENT)
         draft_id = click_command(page.get_by_role("button", name="Créer le brouillon", exact=True),
@@ -359,6 +409,17 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
         }, PROJECT)
         proof.pop("pending")
         persist()
+        return published, document
+
+    try:
+        select_alpha(session)
+        if recovered:
+            prior, published, document, reconciliation = recovered
+            proof.update(draft_id=prior["draft_id"], saved_revision=prior["saved_revision"],
+                         published=published, early_completion=reconciliation)
+            persist()
+        else:
+            published, document = publish_from_intent()
         page.get_by_role("button", name="Exécutions", exact=True).click()
         page.get_by_text("Préparer une exécution", exact=True).click()
         pick_version = page.get_by_role("combobox", name="Version publiée", exact=True)
@@ -368,6 +429,8 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
         session.capture_viewport("run-preparation")
         run_id = click_command(page.get_by_role("button", name="Préparer l’exécution", exact=True),
                                "create_run")
+        if recovered:
+            assert run_id != reconciliation["run_id"]
         proof["run_id"] = run_id
         prepared_input = proof["operations"]["create_run"]["input"]["payload"]
         assert prepared_input["source"] == workflow_version_source(published), prepared_input
@@ -392,7 +455,9 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
             if root:
                 only_root, = root
                 expect(graph_node(graph, "/body")).to_have_attribute("data-state", only_root["state"])
-            proof["states"].append({"snapshot": snapshot, "gui_state": label, "canvas_count": 1})
+            gui_node_state = graph_node(graph, "/body").get_attribute("data-state")
+            proof["states"].append({"snapshot": snapshot, "gui_state": label, "canvas_count": 1,
+                                    "gui_root_state": gui_node_state})
             persist()
             state.scroll_into_view_if_needed()
             session.capture_viewport(name)
@@ -401,27 +466,57 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
         capture_state("prepared", "Préparé", "run-prepared", "create_run")
         proof["tui"].append(inspect_tui(socket, run_id, "prepared", published["workflow_version_id"]))
         persist()
+        detail.evaluate("""el => {
+          const observations = [];
+          const record = () => {
+            const state = el.querySelector('[data-testid="workflow-run-state"]')?.textContent;
+            const root = el.querySelector('[data-workflow-node="/body"]')?.dataset.state ?? null;
+            const canvases = el.querySelectorAll('.workflow-graph-canvas').length;
+            const previous = observations.at(-1);
+            if (state && (previous?.state !== state || previous.root !== root || previous.canvases !== canvases)) {
+              observations.push({state, root, canvases, time: performance.now()});
+            }
+          };
+          const observer = new MutationObserver(record);
+          observer.observe(el, {subtree:true, childList:true, characterData:true, attributes:true,
+                                attributeFilter:['data-state']});
+          record();
+          el.workflowTrace = () => { observer.disconnect(); return observations; };
+        }""")
         controls = [
-            ("Démarrer le run", "start_run", "running", "En cours", "run-running"),
-            ("Pause Run", "pause_run", "paused", "En pause", "run-paused"),
-            ("Reprendre Run", "resume_run", "running", "En cours", "run-resumed"),
-            ("Annuler Run", "cancel_run", "cancelled", "Annulé", "run-cancelled"),
+            ("Démarrer le run", "start_run", "running", "En cours", None),
+            (pause_label, "pause_run", "paused", "En pause", "run-paused"),
+            (resume_label, "resume_run", "running", "En cours", None),
+            (cancel_label, "cancel_run", "cancelled", "Annulé", "run-cancelled"),
         ]
         for button, operation, state, label, capture in controls:
-            if operation == "cancel_run":
-                worker_snapshot = wait_running_worker(socket, run_id)
-                check_run_identity(worker_snapshot, run_id, mission_id, published)
-                proof["active_worker_before_cancel"] = worker_snapshot
             assert click_command(detail.get_by_role("button", name=button, exact=True), operation) == run_id
             if operation == "start_run":
-                expect(graph_node(graph, "/body/steps/0")).to_have_attribute(
-                    "data-state", "observed_success", timeout=5000
-                )
+                continue
+            if operation == "resume_run":
+                worker = wait_running_worker(socket, run_id)
+                check_run_identity(worker, run_id, mission_id, published)
+                proof["active_worker_before_cancel"] = worker
+                continue
             final = capture_state(state, label, capture, operation)
             if state in ("paused", "cancelled"):
                 proof["tui"].append(inspect_tui(socket, run_id, state, published["workflow_version_id"]))
                 persist()
 
+        graph_trace = detail.evaluate("el => el.workflowTrace()")
+        proof["graph_trace"] = graph_trace
+        run_events = query(socket, "SearchEvents", PROJECT, {"aggregate_id": run_id, "page_size": 50})
+        proof["run_events"] = run_events["items"]
+        persist()
+        timeline = [event["event_type"] for event in sorted(run_events["items"], key=lambda row: row["sequence"])]
+        ordered = [timeline.index(kind) for kind in ("RunStarted", "RunPaused", "RunResumed", "RunTerminated")]
+        assert ordered == sorted(ordered), timeline
+        visible = []
+        for row in graph_trace:
+            if not visible or visible[-1] != row["state"]:
+                visible.append(row["state"])
+        assert visible == ["Préparé", "En cours", "En pause", "En cours", "Annulé"], graph_trace
+        assert all(row["canvases"] == 1 for row in graph_trace), graph_trace
         proof["runtime_overlay"] = collect_runtime_observation(graph, final, session, socket, require_durations)
         assert final["steps_coverage"]["status"] == "complete", final["steps_coverage"]
         # A previously confirmed effect keeps its immutable action ID through Resume.
@@ -442,7 +537,7 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
             "run_id": run_id, "witness": witness.name}
 
 
-def readback(session, socket, *, witness_path, require_durations=True):
+def readback(session, socket, *, witness_path, require_durations=True, verify_advanced_labels=False):
     """Reopen the exact completed journey on the requested viewport in read-only mode."""
     known = json.loads(Path(witness_path).read_text())
     run_id = known["run_id"]
@@ -461,9 +556,20 @@ def readback(session, socket, *, witness_path, require_durations=True):
     expect(detail.locator(".workflow-graph-canvas")).to_have_count(1)
     graph = detail.locator(".workflow-graph")
     links = open_data_link(graph, session, "published-data-link")
-    return {"status": "passed", "source_witness": witness_path, "run_id": run_id,
-            "workflow_version_id": published["workflow_version_id"], "data_link": links,
-            "overlay": collect_runtime_observation(graph, snapshot, session, socket, require_durations)}
+    result = {"status": "passed", "source_witness": witness_path, "run_id": run_id,
+              "workflow_version_id": published["workflow_version_id"], "data_link": links,
+              "overlay": collect_runtime_observation(graph, snapshot, session, socket, require_durations)}
+    if verify_advanced_labels:
+        page.get_by_role("button", name="Brouillons & Validation", exact=True).click()
+        page.get_by_text("Édition JSON avancée et contrôle des exécutions", exact=True).click()
+        advanced = page.locator("details.workflow-editor")
+        expect(advanced.get_by_role("combobox", name="Exécution à contrôler", exact=True)).to_be_visible()
+        for label in RUN_CONTROL_LABELS:
+            expect(advanced.get_by_role("button", name=label, exact=True)).to_be_visible()
+        advanced.get_by_role("button", name=RUN_CONTROL_LABELS[-1], exact=True).scroll_into_view_if_needed()
+        session.capture_viewport("advanced-run-controls-fr")
+        result["advanced_run_controls"] = list(RUN_CONTROL_LABELS)
+    return result
 
 
 def review_unsaved_draft(session, socket, *, witness_path, require_catalogue=False):
