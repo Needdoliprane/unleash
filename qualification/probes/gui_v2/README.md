@@ -58,6 +58,7 @@ it never contains credentials or secrets.
 | journey_agents | exercise: published role manifest agents_setup, public AssignMission and GUI hierarchy creation. prepare_agents_roles.prepare publishes those roles from an explicit role_source using public operations. |
 | journey_knowledge_workspace | exercise: fresh roots, adoption/configuration/index/search; exercise_git needs an owned Git checkout at runtime/workspace-fixture, on main with a tracked README.md modified by the line «Modification suivie pour vérifier le diff depuis la GUI.»; exercise_published_role needs the public coordination role; exercise_connector and exercise_knowledge_scope verify mobile scope selection on those prepared resources. No OAuth. |
 | journey_terminal_bundle | exercise, exercise_geometry, exercise_shortcuts, exercise_network: exclusive terminal_runtime settings writer and available PTY/process slots; socket path at most 103 bytes. No retry after unknown acquisition. |
+| journey_dashboard_review | exercise: read the actual overview at the requested text scale and inspect completed configurations, activity labels and contrast. |
 | journey_topbar_overview | exercise: public seeded dashboard navigation and two existing real configured workspaces with distinct names and two seeded projects. |
 | journey_profiles_reports | exercise_reports, exercise_profiles, exercise_default, exercise_capacity: exact mandate supplied by owner, preference and settings scopes serialized. before_report compares with a real earlier snapshot on the SAME daemon. |
 
