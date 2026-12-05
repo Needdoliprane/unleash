@@ -34,16 +34,18 @@ def choose_project(page, socket, project):
 def select_report_choice(page, report_id):
     """The report search exists only with multiple choices; the row always identifies one."""
     reference = "#" + report_id[-12:]
-    row = page.get_by_role("region", name="Rapports disponibles", exact=True).get_by_role(
-        "button", name=re.compile(re.escape(reference)))
+    catalog = page.get_by_role("region", name="Rapports disponibles", exact=True)
+    row = catalog.get_by_role("button", name=re.compile(re.escape(reference)))
     expect(row).to_be_visible()
     if row.get_attribute("aria-pressed") != "true":
         row.click()
     expect(row).to_have_attribute("aria-pressed", "true")
+    has_choices = catalog.locator("button[aria-pressed]").count() > 1
     search = page.get_by_role("combobox", name="Rechercher un rapport", exact=True)
-    if search.count():
+    expect(search).to_have_count(1 if has_choices else 0)
+    if has_choices:
         expect(search).to_have_value(re.compile("^" + re.escape(reference)))
-    return {"report_id":report_id,"reference":reference,"search_available":search.count()==1}
+    return {"report_id": report_id, "reference": reference, "search_available": has_choices}
 
 
 def exercise_reports(session, out, socket, project=PROJECT, before_report=None):
@@ -76,7 +78,8 @@ def exercise_reports(session, out, socket, project=PROJECT, before_report=None):
     first = query(socket, 'GetReportSnapshot', project, {'report_id': created[0]})
     assert first['report_id'] != second['report_id']
     assert first['content_hash'] and second['content_hash']
-    assert first['content_hash'] != second['content_hash'], 'Distinct immutable snapshot content hashes are required'
+    if before_report:
+        assert first['content_hash'] != second['content_hash'], 'The expected project change was not captured'
     page.get_by_text('Comparer avec un autre rapport', exact=True).click()
     field = page.get_by_role('combobox', name='Rapport de comparaison', exact=True)
     field.click()

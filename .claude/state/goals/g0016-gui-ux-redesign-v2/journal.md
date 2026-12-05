@@ -104,3 +104,7 @@ Le daemon du banc de diagnostic a permis de retrouver une seconde erreur de repr
 Le terminal a passé les seize variantes sur une vraie session, accentuation comprise. Les deux volets ouverts restaient trop larges de 31 pixels sur le petit écran. Après `fe008fe8`, les huit combinaisons essayées à 320 et 1 440 pixels maintiennent la largeur du document et permettent de lire au clavier les sorties longues. Les mesures de contraste des métadonnées du chat donnent 5,518:1 et 9,567:1 en clair et en sombre. Le dernier passage intermédiaire du renderer compte 344 tests réussis.
 
 La recette versionnée prend en compte l’échelle de texte observée, la navigation dans les volets du terminal, les raisons d’un tour tronqué et l’état du worker avant d’annuler le run. Les rapports du mandat rapprochent le commit de remise de l’empreinte des fichiers et des binaires réellement exécutés. Le cache Rust utilisé par tous ces contrôles est `/cargo-target/shared`, selon la consigne de Louis.
+
+### 5 décembre — Rejouer les parcours sur un projet déjà utilisé
+
+La sélection du rapport unique et de rapports homonymes a été corrigée dans la recette Chromium. Le rattachement de `15181941` est `REQ-OBS-009` (rapport dérivé des faits et des versions) et `REQ-UI-001` (navigation par projet). Le libellé `REQ-REPORT-001` du sujet Git de ce commit est erroné. Les contrôles portent sur l’instantané immuable et sur le rapport réellement affiché. La campagne utilise les références durables de la mission, de la révision CSV et des agents quand plusieurs créations sont déjà présentes.
