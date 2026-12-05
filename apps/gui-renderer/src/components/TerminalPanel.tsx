@@ -62,6 +62,7 @@ type TerminalView = {
   writing: boolean;
   disposed: boolean;
   anchor: ScrollAnchor | null;
+  lastAnchor: ScrollAnchor | null;
 };
 
 function readScrollAnchor(view: TerminalView): ScrollAnchor {
@@ -76,6 +77,23 @@ function readScrollAnchor(view: TerminalView): ScrollAnchor {
   };
 }
 
+// A root font change can emit scroll events before the old renderer is disposed.
+// Those positions describe mismatched cells and must not replace the last anchor.
+function stableScrollAnchor(view: TerminalView): ScrollAnchor {
+  const metrics = terminalFontMetrics(view.host);
+  if (
+    view.lastAnchor &&
+    (view.instance.options.fontSize !== metrics.fontSize ||
+      view.instance.options.lineHeight !== metrics.lineHeight ||
+      view.instance.options.fontFamily !== (metrics.style.fontFamily || '"Courier New", monospace'))
+  ) {
+    return view.lastAnchor;
+  }
+  const anchor = readScrollAnchor(view);
+  view.lastAnchor = anchor;
+  return anchor;
+}
+
 /** Coalesce reads while xterm parses, without disposing a live scroll viewport. */
 function flushTerminalOutput(view: TerminalView) {
   if (view.disposed || view.writing || !view.pending) return;
@@ -85,7 +103,7 @@ function flushTerminalOutput(view: TerminalView) {
   const changedPage = output.historyKey !== view.historyKey;
   const anchor = changedPage
     ? { terminalKey: view.terminalKey, historyKey: output.historyKey, line: 0, atBottom: false }
-    : (view.anchor ?? readScrollAnchor(view));
+    : (view.anchor ?? stableScrollAnchor(view));
   const appending = !changedPage && output.text.startsWith(view.rendered);
   const text = appending ? output.text.slice(view.rendered.length) : output.text;
   view.anchor = anchor;
@@ -97,7 +115,7 @@ function flushTerminalOutput(view: TerminalView) {
     view.historyKey = output.historyKey;
     if (anchor.atBottom) view.instance.scrollToBottom();
     else view.instance.scrollToLine(anchor.line);
-    readScrollAnchor(view);
+    stableScrollAnchor(view);
     view.anchor = null;
     view.writing = false;
     flushTerminalOutput(view);
@@ -245,6 +263,7 @@ export function TerminalPanel({
         pending: initial,
         writing: false,
         disposed: false,
+        lastAnchor: null,
         anchor:
           saved?.terminalKey === terminalKey && saved.historyKey === initial.historyKey
             ? saved
@@ -252,9 +271,9 @@ export function TerminalPanel({
       };
       terminalViewRef.current = view;
       scrollSubscription = instance.onScroll(() => {
-        if (view && !view.disposed) readScrollAnchor(view);
+        if (view && !view.disposed) stableScrollAnchor(view);
       });
-      readScrollAnchor(view);
+      stableScrollAnchor(view);
       flushTerminalOutput(view);
       if (typeof ResizeObserver === "function") {
         resizeObserver = new ResizeObserver(fit);
@@ -276,7 +295,7 @@ export function TerminalPanel({
     return () => {
       disposed = true;
       if (view) {
-        scrollAnchorRef.current = view.writing ? view.anchor : readScrollAnchor(view);
+        scrollAnchorRef.current = view.writing ? view.anchor : stableScrollAnchor(view);
         view.disposed = true;
       }
       scrollSubscription?.dispose();

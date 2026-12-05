@@ -332,7 +332,13 @@ export function TerminalsSpace({
             </QueryStateView>
           ) : null}
           {selectedProcess ? (
-            <div className="terminal-path" aria-label="État de la session">
+            <div
+              className="terminal-path"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              aria-label="État de la session"
+            >
               <span className="badge">{formatProcessState(selectedProcess.state)}</span>
               {isProcessActive ? (
                 <span className={hasControlLease ? "badge" : "badge badge-attention"}>
@@ -382,9 +388,14 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!hasControlLease}
+                isDisabled={!canUseLease}
                 onPress={() => {
-                  if (!activeProject || !selectedProcess.terminalId || !selectedProcess.leaseId) {
+                  if (
+                    !canUseLease ||
+                    !activeProject ||
+                    !selectedProcess.terminalId ||
+                    !selectedProcess.leaseId
+                  ) {
                     return;
                   }
                   void cmd.submit("ReleaseTerminal", {
@@ -404,9 +415,14 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!hasTerminalTarget || actionRevision === null}
+                isDisabled={!hasTerminalTarget || !isProcessActive || actionRevision === null}
                 onPress={() => {
-                  if (!activeProject || !selectedProcess.terminalId || actionRevision === null) {
+                  if (
+                    !isProcessActive ||
+                    !activeProject ||
+                    !selectedProcess.terminalId ||
+                    actionRevision === null
+                  ) {
                     return;
                   }
                   void cmd.submit("StopProcess", {
@@ -458,7 +474,12 @@ export function TerminalsSpace({
                   className="control-button"
                   isDisabled={!canUseLease}
                   onPress={() => {
-                    if (!activeProject || !selectedProcess.terminalId || !selectedProcess.leaseId) {
+                    if (
+                      !canUseLease ||
+                      !activeProject ||
+                      !selectedProcess.terminalId ||
+                      !selectedProcess.leaseId
+                    ) {
                       return;
                     }
                     void cmd.submit("ResizeTerminal", {

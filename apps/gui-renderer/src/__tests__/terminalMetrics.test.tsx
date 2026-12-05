@@ -25,6 +25,7 @@ const mock = vi.hoisted(() => ({
   fontSize: "15px",
   width: 252,
   resize: () => {},
+  scroll: () => {},
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -41,7 +42,10 @@ vi.mock("@xterm/xterm", () => ({
       this.buffer.active.viewportY = this.buffer.active.baseY;
     });
     reset = vi.fn();
-    onScroll = vi.fn(() => ({ dispose: vi.fn() }));
+    onScroll = vi.fn((callback: () => void) => {
+      mock.scroll = callback;
+      return { dispose: vi.fn() };
+    });
     write = vi.fn((_text: string, callback?: () => void) => {
       if (mock.deferWrites && callback) mock.pendingWrites.push(callback);
       else callback?.();
@@ -137,6 +141,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     expect(instance.options.lineHeight).toBeCloseTo(1.4);
     expect(instance.cols).toBe(26);
     instance.buffer.active = { viewportY: 4, baseY: 20 };
+    mock.scroll();
 
     act(() => {
       document.documentElement.setAttribute("data-ui-scale", "200");
@@ -155,6 +160,23 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
       "tabindex",
       "0",
     );
+  });
+
+  it("ignore les positions transitoires émises sous la nouvelle fonte avant reconstruction", async () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    instance.buffer.active = { viewportY: 20, baseY: 20 };
+    mock.scroll();
+    act(() => {
+      document.documentElement.setAttribute("data-ui-scale", "200");
+      instance.buffer.active.viewportY = 10;
+      mock.scroll();
+    });
+    await waitFor(() => {
+      expect(mock.instances.at(-1)?.options.fontSize).toBe(30);
+    });
+    expect(mock.instances.at(-1)?.scrollToLine).not.toHaveBeenCalled();
   });
 
   it("refait la mise en page sur redimensionnement avec la métrique de caractère observée", async () => {
