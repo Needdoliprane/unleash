@@ -782,7 +782,7 @@ body,
 }
 
 @media (min-width: 641px) {
-  .workflow-run-detail dl {
+  .workflow-run-detail dl:not(.workflow-graph-values) {
     grid-template-columns: minmax(0, 13rem) minmax(0, 1fr);
   }
 }
