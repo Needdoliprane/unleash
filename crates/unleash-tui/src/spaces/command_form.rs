@@ -3488,18 +3488,18 @@ fn assistant_message_fields(
             "Jetons maximum",
             512,
             1,
-            1_000_000,
+            4096,
             true,
-            "Borne du profil appliquée par le daemon",
+            "De 1 à 4096 jetons, dans la borne du profil",
         ),
         int_f(
             "timeout_ms",
             "Délai maximum (ms)",
             60_000,
             1,
-            600_000,
+            60_000,
             true,
-            "Échéance du tour",
+            "De 1 à 60 000 ms, attente et exécution comprises",
         ),
         csv_f(
             "citations",
@@ -9144,6 +9144,70 @@ mod tests {
             !payload.contains_key("assistant_request"),
             "Human-only message remains explicit"
         );
+    }
+
+    #[test]
+    fn t_v2_chat_form_blocks_output_and_deadline_outside_the_contract() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use tokio::sync::mpsc;
+
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.connection = crate::state::ConnectionBanner::Connected { cursor: None };
+        state.authority_generation =
+            Some(unleash_domain::AuthorityGeneration::from_u128(0x0014_0001));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        for (tokens, deadline, rejected_label) in [
+            ("4096", "60000", None),
+            ("4097", "60000", Some("Jetons maximum")),
+            ("4096", "60001", Some("Délai maximum (ms)")),
+            ("0", "60000", Some("Jetons maximum")),
+            ("4096", "0", Some("Délai maximum (ms)")),
+        ] {
+            let mut form =
+                CommandFormState::open_operation(&state, OperationName::SendHumanMessage).unwrap();
+            for (key, value) in [
+                ("conversation_id", "00000000-0000-4000-8000-000000000101"),
+                ("profile_id", "00000000-0000-4000-8000-000000000102"),
+                ("max_output_tokens", tokens),
+                ("timeout_ms", deadline),
+            ] {
+                form.fields.iter_mut().find(|f| f.key == key).unwrap().value = value.to_owned();
+            }
+            state.command_drawer = Some(form);
+            CommandFormState::handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                Some(&cmd_tx),
+            );
+            if let Some(label) = rejected_label {
+                assert!(
+                    matches!(cmd_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                    "aucune commande attendue avec {tokens} jetons et {deadline} ms"
+                );
+                let error = state
+                    .command_drawer
+                    .as_ref()
+                    .and_then(|drawer| drawer.validation_error.as_deref())
+                    .unwrap();
+                assert!(error.contains(label), "{error}");
+            } else {
+                let crate::backend::BackendCommand::SendCommand { envelope } =
+                    cmd_rx.try_recv().expect("commande envoyée aux bornes")
+                else {
+                    panic!("attendu BackendCommand::SendCommand");
+                };
+                assert_eq!(
+                    envelope.payload.get("assistant_request"),
+                    Some(&serde_json::json!({
+                        "profile_id":"00000000-0000-4000-8000-000000000102",
+                        "profile_version":1,
+                        "model_policy":"allowed_bounded",
+                        "max_output_tokens":4096,
+                        "timeout_ms":60000
+                    }))
+                );
+            }
+        }
     }
 
     #[test]

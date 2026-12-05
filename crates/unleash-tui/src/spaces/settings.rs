@@ -112,12 +112,103 @@ pub struct ProviderProfileView {
     pub placement: Option<String>,
     /// Santé passive observée éventuelle.
     pub health: Option<String>,
-    /// Issue connue de la dernière sonde (`succeeded`, `refused: reason`, `pending`, ...).
-    pub latest_probe_outcome: Option<String>,
+    /// Résultat de la dernière sonde connue sur cette version.
+    pub latest_probe_outcome: Option<ProviderProbeOutcomeView>,
     /// Référence opaque `SecretRef` éventuelle.
     pub secret_ref: Option<String>,
     /// Révision d'agrégat.
     pub revision: Revision,
+}
+
+/// Lecture de la dernière sonde, avec ses références d'observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderProbeOutcomeView {
+    probe_id: Option<String>,
+    phase: Option<String>,
+    state: Option<String>,
+    outcome: String,
+    reason: Option<String>,
+    observed_at_ms: Option<i64>,
+    models: Option<Vec<String>>,
+}
+
+impl ProviderProbeOutcomeView {
+    fn summary(&self, ascii: bool) -> String {
+        let outcome = match self.outcome.as_str() {
+            "succeeded" => "Sonde réussie",
+            "refused" => "Sonde refusée",
+            "pending" => "Sonde en cours",
+            "unknown" => "Résultat inconnu",
+            "failed" => "Sonde en échec",
+            other => other,
+        };
+        let phase = match self.phase.as_deref() {
+            Some("validate_config") => "Configuration",
+            Some("connect") => "Connexion",
+            Some("inventory") => "Inventaire",
+            Some("generation_probe") => "Génération",
+            Some(other) => other,
+            None => "Phase non fournie",
+        };
+        let sep = if ascii { "|" } else { "·" };
+        ascii_fold_opt(ascii, &format!("{outcome} {sep} {phase}"))
+    }
+
+    fn lines(&self, ascii: bool, technical: bool) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(self.summary(ascii))];
+        if let Some(reason) = &self.reason {
+            lines.push(Line::from(probe_reason_label(reason, ascii)));
+        }
+        if let Some(models) = &self.models {
+            let text = if models.is_empty() {
+                ascii_fold_opt(ascii, "Aucun modèle détecté.")
+            } else {
+                let label = ascii_fold_opt(ascii, "Modèles détectés");
+                format!("{label} : {}", models.join(", "))
+            };
+            lines.push(Line::from(text));
+        }
+        if technical {
+            let state_label = ascii_fold_opt(ascii, "État");
+            let phase = self.phase.as_deref().unwrap_or("?");
+            let state = self.state.as_deref().unwrap_or("?");
+            lines.push(Line::from(format!(
+                "Phase : {phase} | Issue : {} | {state_label} : {state}",
+                self.outcome
+            )));
+            if let Some(id) = &self.probe_id {
+                lines.push(Line::from(format!("Identifiant de sonde : {id}")));
+            }
+            if let Some(reason) = &self.reason {
+                lines.push(Line::from(format!("Motif technique : {reason}")));
+            }
+            if let Some(time) = self.observed_at_ms {
+                let label = ascii_fold_opt(ascii, "Horodatage observé");
+                lines.push(Line::from(format!("{label} : {time} ms Unix")));
+            }
+        }
+        lines
+    }
+}
+
+fn probe_reason_label(reason: &str, ascii: bool) -> String {
+    let label = match reason {
+        "inference_locality_unknown" => "Localité non attestée.",
+        "provider_probe_queue_deadline_expired" => "Délai dépassé avant exécution.",
+        "deadline_expired" => "Délai de la sonde dépassé.",
+        "provider_probe_deadline_expired" => "Délai de réponse dépassé.",
+        "provider_probe_cancelled" => "La sonde a été arrêtée.",
+        "model_calls_forbidden" => "La politique interdit les appels de modèle.",
+        "provider_probe_mandate_expired" => "L’autorisation de cette sonde a expiré.",
+        "daemon_draining" => "Arrêt du daemon en cours.",
+        "pre_dispatch_aborted" => "Sonde interrompue avant l’envoi.",
+        "policy_changed" => "Politique modifiée avant l’envoi.",
+        "authorization_denied" => "La sonde n’est pas autorisée.",
+        "provider_probe_preparing" => "Préparation de la sonde.",
+        "provider_probe_transport_unqualified" => "Transport non qualifié.",
+        other => return other.to_owned(),
+    };
+    ascii_fold_opt(ascii, label)
 }
 
 /// Compte connecteur (`Google Drive`, `OneDrive`, `Notion`) (`PAR-SETTINGS-02`).
@@ -1212,9 +1303,7 @@ impl SettingsState {
                         .get("health")
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
-                    latest_probe_outcome: format_latest_probe_outcome(
-                        item.get("latest_probe_outcome"),
-                    ),
+                    latest_probe_outcome: project_latest_probe_outcome(item),
                     secret_ref: item
                         .get("secret_ref")
                         .and_then(Value::as_str)
@@ -1277,8 +1366,7 @@ impl SettingsState {
             if let Some(h) = result.get("health").and_then(Value::as_str) {
                 existing.health = Some(sanitize_single_line(h));
             }
-            existing.latest_probe_outcome =
-                format_latest_probe_outcome(result.get("latest_probe_outcome"));
+            existing.latest_probe_outcome = project_latest_probe_outcome(result);
             if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
                 existing.revision = Revision::new(rev);
             }
@@ -1480,19 +1568,48 @@ impl SettingsState {
     }
 }
 
-fn format_latest_probe_outcome(raw: Option<&Value>) -> Option<String> {
-    let obj = raw?.as_object()?;
-    let phase = obj.get("phase").and_then(Value::as_str).unwrap_or("probe");
-    let outcome = obj.get("outcome").and_then(Value::as_str)?;
-    let reason = obj
-        .get("reason")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    let summary = match reason {
-        Some(r) => format!("{outcome} · {phase} ({r})"),
-        None => format!("{outcome} · {phase}"),
+fn project_latest_probe_outcome(profile: &Value) -> Option<ProviderProbeOutcomeView> {
+    let obj = profile.get("latest_probe_outcome")?.as_object()?;
+    let text = |key| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
     };
-    Some(sanitize_single_line(&summary))
+    let phase = text("phase");
+    let outcome = text("outcome")?;
+    let probe_id = text("probe_id");
+    let models = match (phase, outcome, probe_id) {
+        (Some("inventory"), "succeeded", Some(id)) => observed_probe_models(profile, id),
+        _ => None,
+    };
+    Some(ProviderProbeOutcomeView {
+        probe_id: probe_id.map(sanitize_single_line),
+        phase: phase.map(sanitize_single_line),
+        state: text("state").map(sanitize_single_line),
+        outcome: sanitize_single_line(outcome),
+        reason: text("reason").map(sanitize_single_line),
+        observed_at_ms: obj.get("observed_at_ms").and_then(Value::as_i64),
+        models,
+    })
+}
+
+fn observed_probe_models(profile: &Value, id: &str) -> Option<Vec<String>> {
+    let observation = profile
+        .get("observations")?
+        .as_array()?
+        .iter()
+        .find(|observation| {
+            observation.get("probe_id").and_then(Value::as_str) == Some(id)
+                && observation.get("phase").and_then(Value::as_str) == Some("inventory")
+                && observation.get("status").and_then(Value::as_str) == Some("inventory_observed")
+        })?;
+    observation
+        .get("inventory")?
+        .get("models")?
+        .as_array()?
+        .iter()
+        .map(|model| model.get("name")?.as_str().map(sanitize_single_line))
+        .collect()
 }
 
 /// Construit le payload exact de `ReadSettings` (`scope_kind` / `scope_id`).
@@ -2536,11 +2653,14 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
         .map(|p| {
             let dialect = p.dialect.as_deref().unwrap_or("non lu");
             let local_tag = locality_label(p.data_locality.as_deref(), ascii);
-            let health = p
-                .latest_probe_outcome
-                .as_deref()
-                .or(p.health.as_deref())
-                .map_or_else(|| ascii_fold_opt(ascii, "non testé"), str::to_owned);
+            let health = p.latest_probe_outcome.as_ref().map_or_else(
+                || {
+                    p.health
+                        .as_deref()
+                        .map_or_else(|| ascii_fold_opt(ascii, "non testé"), str::to_owned)
+                },
+                |probe| probe.summary(ascii),
+            );
             let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
                 "{}:{} ({}) [{}] {short_id} {sep} {local_tag} {sep} {health} {sep} {dialect}",
@@ -2585,13 +2705,18 @@ fn selected_provider_lines(cfg: &SettingsState, ascii: bool) -> Vec<Line<'static
     let Some(profile) = cfg.providers.get(cfg.selected_provider) else {
         return Vec::new();
     };
-    let mut lines = vec![
-        Line::from(locality_label(profile.data_locality.as_deref(), ascii)),
-        Line::from(profile.latest_probe_outcome.as_deref().map_or_else(
-            || ascii_fold_opt(ascii, "Issue de sonde non fournie"),
-            str::to_owned,
-        )),
-    ];
+    let mut lines = vec![Line::from(locality_label(
+        profile.data_locality.as_deref(),
+        ascii,
+    ))];
+    if let Some(probe) = &profile.latest_probe_outcome {
+        lines.extend(probe.lines(ascii, false));
+    } else {
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Issue de sonde non fournie",
+        )));
+    }
     if cfg.chat_default_profile.as_ref().is_some_and(|p| {
         p.get("profile_id").and_then(Value::as_str) == Some(profile.profile_id.as_str())
             && p.get("profile_version").and_then(Value::as_u64) == Some(profile.profile_version)
@@ -2942,17 +3067,17 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} ({}) [{}|{}] {} qual={}{}",
+            "{mark}{} ({}) [{}|{}] {} qual={}",
             p.profile_id,
             p.profile_version_ref,
             p.provider_kind,
             p.model,
             locality_label(p.data_locality.as_deref(), ascii),
             p.qualification,
-            p.latest_probe_outcome
-                .as_deref()
-                .map_or_else(String::new, |s| format!(" sonde={s}"))
         )));
+        if let Some(probe) = &p.latest_probe_outcome {
+            lines.extend(probe.lines(ascii, true));
+        }
     }
     lines.push(Line::from(format!(
         "Connecteurs : {}",
@@ -3281,7 +3406,11 @@ mod tests {
         state.spaces.settings.project_provider_profiles(&json!({"profiles":[{
             "profile_id":"render-v2","profile_version":1,"provider_kind":"ollama","model":"fixture",
             "data_locality":"approved_remote","qualification":"required",
-            "latest_probe_outcome":{"phase":"generation_probe","outcome":"expired","reason":"queue deadline"}
+            "latest_probe_outcome":{
+                "probe_id":"00000000-0000-4000-8000-000000000098",
+                "phase":"generation_probe","state":"ended","outcome":"refused",
+                "reason":"provider_probe_queue_deadline_expired"
+            }
         }]}));
         for (width, height) in [(160, 50), (100, 35), (80, 24)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
@@ -3300,7 +3429,11 @@ mod tests {
                 text.contains("Distant autorisé"),
                 "{width}x{height}: {text}"
             );
-            assert!(text.contains("expired"), "{width}x{height}: {text}");
+            assert!(text.contains("Sonde refusée"), "{width}x{height}: {text}");
+            assert!(
+                text.contains("Délai dépassé avant exécution."),
+                "{width}x{height}: {text}"
+            );
         }
     }
 
@@ -3333,7 +3466,14 @@ mod tests {
             }));
             let rows = provider_rows(&cfg, false).join("\n");
             assert!(rows.contains("Distant autorisé"), "{rows}");
-            assert!(rows.contains("inference_locality_unknown"), "{rows}");
+            assert!(rows.contains("Sonde refusée · Génération"), "{rows}");
+            let detail = selected_provider_lines(&cfg, false)
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(detail.contains("Localité non attestée."), "{detail}");
+            assert!(!detail.contains("inference_locality_unknown"), "{detail}");
             cfg.project_provider_detail(&json!({
                 "profile_id":"profile-v2", "data_locality":"approved_remote",
                 "latest_probe_outcome":null
@@ -3345,6 +3485,99 @@ mod tests {
                     .latest_probe_outcome
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn t_f02_inventory_shows_only_models_observed_for_the_successful_latest_probe() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        let current = "00000000-0000-4000-8000-000000000097";
+        let previous = "00000000-0000-4000-8000-000000000096";
+        state
+            .spaces
+            .settings
+            .project_provider_profiles(&json!({"profiles":[{
+                "profile_id":"inventory","profile_version":1,"data_locality":"local_only"
+            }]}));
+        let mut detail = json!({
+            "profile_id":"inventory","profile_version":1,"data_locality":"local_only",
+            "latest_probe_outcome":{
+                "probe_id":current,"phase":"inventory","state":"ended","outcome":"succeeded",
+                "observed_at_ms":42
+            },
+            "observations":[
+                {"probe_id":previous,"phase":"inventory","status":"inventory_observed",
+                 "inventory":{"models":[{"name":"ancien:1b"}]}},
+                {"probe_id":current,"phase":"inventory","status":"inventory_observed",
+                 "inventory":{"models":[{"name":"smollm2:135m"},{"name":"llama3.2:1b"}]}}
+            ]
+        });
+        state.spaces.settings.project_provider_detail(&detail);
+        let output = linear_lines(&state)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("Sonde réussie · Inventaire"), "{output}");
+        assert!(
+            output.contains("Modèles détectés : smollm2:135m, llama3.2:1b"),
+            "{output}"
+        );
+        assert!(output.contains(current), "{output}");
+        assert!(output.contains("42 ms"), "{output}");
+        assert!(!output.contains("ancien:1b"), "{output}");
+
+        detail["latest_probe_outcome"]["outcome"] = json!("refused");
+        state.spaces.settings.project_provider_detail(&detail);
+        let output = linear_lines(&state)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("Sonde refusée · Inventaire"), "{output}");
+        assert!(!output.contains("smollm2:135m"), "{output}");
+    }
+
+    #[test]
+    fn t_f02_probe_keeps_unknown_codes_and_uses_ascii_labels_on_request() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.capabilities.ascii_only = true;
+        state
+            .spaces
+            .settings
+            .project_provider_profiles(&json!({"profiles":[{
+                "profile_id":"probes","profile_version":1,
+                "latest_probe_outcome":{
+                    "phase":"connect","state":"failed","outcome":"failed","reason":"deadline_expired"
+                }
+            }]}));
+        let lines = selected_provider_lines(&state.spaces.settings, true)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines.contains("Sonde en echec | Connexion"), "{lines}");
+        assert!(lines.contains("Delai de la sonde depasse."), "{lines}");
+
+        state.spaces.settings.project_provider_detail(&json!({
+            "profile_id":"probes","profile_version":1,
+            "latest_probe_outcome":{
+                "phase":"phase_future","state":"state_future","outcome":"outcome_future",
+                "reason":"reason_future"
+            }
+        }));
+        let output = linear_lines(&state)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for value in [
+            "phase_future",
+            "state_future",
+            "outcome_future",
+            "reason_future",
+        ] {
+            assert!(output.contains(value), "{output}");
         }
     }
 
@@ -3401,8 +3634,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            lines.contains("inference_locality_unknown"),
-            "TUI Settings must display latest_probe_outcome reason: {lines}"
+            lines.contains("Sonde refusée · Génération")
+                && lines.contains("Localité non attestée."),
+            "La TUI doit expliquer la dernière sonde : {lines}"
+        );
+        assert!(
+            lines.contains("Motif technique : inference_locality_unknown"),
+            "{lines}"
         );
     }
     #[test]
