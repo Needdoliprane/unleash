@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -72,6 +73,12 @@ struct RunDetailMeta {
     step_lines: Vec<String>,
 }
 
+impl RunDetailMeta {
+    fn line_count(&self) -> usize {
+        self.step_lines.len().saturating_add(self.events.len())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RunEventEntry {
     sequence: u64,
@@ -85,6 +92,7 @@ struct Detail {
     ticket: u64,
     version: Read<String>,
     meta: Option<RunDetailMeta>,
+    selected_line: usize,
 }
 
 #[derive(Debug)]
@@ -179,6 +187,7 @@ impl Workflows {
             ticket: self.ticket,
             version,
             meta: cached,
+            selected_line: 0,
         });
     }
 
@@ -435,7 +444,10 @@ impl Workflows {
 
     fn move_step(&mut self, delta: isize) {
         if let Some(page) = &mut self.page {
-            if page.detail.is_none() {
+            if let Some(detail) = &mut page.detail {
+                let length = detail.meta.as_ref().map_or(0, RunDetailMeta::line_count);
+                move_index_delta(&mut detail.selected_line, length, delta);
+            } else {
                 let length = page.runs.ready().map_or(0, |value| value.items.len());
                 move_index_delta(&mut page.selection, length, delta);
                 if let Some(item) = page.runs.ready().and_then(|r| r.items.get(page.selection)) {
@@ -607,58 +619,8 @@ impl Page {
             ascii_only,
         ))];
         if let Some(detail) = &self.detail {
-            lines.push(Line::from(format!("Run : {}", detail.id)));
-            lines.push(Line::from(chrome(
-                "Échap : retour aux runs · e/t : SearchEvents",
-            )));
-            match &detail.version {
-                Read::Pending => lines.push(Line::from(chrome("Lecture du run..."))),
-                Read::Failed(reason) => {
-                    lines.push(error_line(
-                        &chrome("Lecture du run impossible"),
-                        reason,
-                        width,
-                        ascii_only,
-                    ));
-                    lines.push(Line::from(chrome("r : réessayer")));
-                }
-                Read::Ready(version) => {
-                    lines.push(Line::from(format!(
-                        "{} : {}",
-                        chrome("Version engagée"),
-                        sanitize_single_line(version)
-                    )));
-                    if let Some(meta) = &detail.meta {
-                        let obs = meta
-                            .last_observation
-                            .as_deref()
-                            .unwrap_or("aucune observation lue");
-                        let unknown_cost = chrome("Coût inconnu");
-                        let cost = meta.cost_summary.as_deref().unwrap_or(&unknown_cost);
-                        lines.push(Line::from(format!(
-                            "{} {sep} mission {} {sep} version {}",
-                            meta.state, meta.mission_id, meta.version
-                        )));
-                        lines.push(Line::from(format!(
-                            "{} : {obs}",
-                            chrome("Dernière observation")
-                        )));
-                        lines.push(Line::from(fit(
-                            &format!("{} : {cost}", chrome("Coût")),
-                            width,
-                            ascii_only,
-                        )));
-                        lines.extend(
-                            meta.step_lines
-                                .iter()
-                                .map(|step| Line::from(fit(step, width, ascii_only))),
-                        );
-                        lines.extend(run_event_lines(meta, rows, width, ascii_only));
-                    } else {
-                        lines.push(Line::from(chrome("Coût : Coût inconnu")));
-                    }
-                }
-            }
+            let detail_rows = rows.saturating_add(4).saturating_sub(lines.len());
+            lines.extend(detail.lines(detail_rows, width, ascii_only));
             return lines;
         }
 
@@ -696,27 +658,100 @@ impl Page {
     }
 }
 
-fn run_event_lines(
-    meta: &RunDetailMeta,
-    rows: usize,
-    width: usize,
-    ascii_only: bool,
-) -> Vec<Line<'static>> {
-    let sep = if ascii_only { "|" } else { "·" };
-    let mut lines = Vec::new();
-    for ev in meta.events.iter().take(rows.saturating_sub(5).max(3)) {
-        let suffix = if ev.summary.is_empty() {
-            String::new()
-        } else {
-            format!(" {sep} {}", ev.summary)
+impl Detail {
+    fn lines(&self, rows: usize, width: usize, ascii_only: bool) -> Vec<Line<'static>> {
+        let chrome = |s: &str| crate::spaces::theme::ascii_fold_opt(ascii_only, s);
+        let sep = if ascii_only { "|" } else { "·" };
+        let mut lines = vec![
+            Line::from(format!("Run : {}", self.id)),
+            Line::from(fit(
+                &chrome("Échap : retour aux runs · e/t : SearchEvents · j/k : défiler"),
+                width,
+                ascii_only,
+            )),
+        ];
+        let version = match &self.version {
+            Read::Pending => {
+                lines.push(Line::from(chrome("Lecture du run...")));
+                return lines;
+            }
+            Read::Failed(reason) => {
+                lines.push(error_line(
+                    &chrome("Lecture du run impossible"),
+                    reason,
+                    width,
+                    ascii_only,
+                ));
+                lines.push(Line::from(chrome("r : réessayer")));
+                return lines;
+            }
+            Read::Ready(version) => version,
         };
+        lines.push(Line::from(format!(
+            "{} : {}",
+            chrome("Version engagée"),
+            sanitize_single_line(version)
+        )));
+        let Some(meta) = &self.meta else {
+            lines.push(Line::from(chrome("Coût : Coût inconnu")));
+            return lines;
+        };
+        let obs = meta
+            .last_observation
+            .as_deref()
+            .unwrap_or("aucune observation lue");
+        let unknown_cost = chrome("Coût inconnu");
+        let cost = meta.cost_summary.as_deref().unwrap_or(&unknown_cost);
+        lines.push(Line::from(format!(
+            "{} {sep} mission {} {sep} version {}",
+            meta.state, meta.mission_id, meta.version
+        )));
+        lines.push(Line::from(format!(
+            "{} : {obs}",
+            chrome("Dernière observation")
+        )));
         lines.push(Line::from(fit(
-            &format!("  #{} {}{suffix}", ev.sequence, ev.event_type),
+            &format!("{} : {cost}", chrome("Coût")),
             width,
             ascii_only,
         )));
+
+        let body_rows = rows.saturating_sub(lines.len()).max(1);
+        let total = meta.line_count();
+        let selected = self.selected_line.min(total.saturating_sub(1));
+        let start = selected.min(total.saturating_sub(body_rows));
+        let steps = meta
+            .step_lines
+            .iter()
+            .map(|step| Line::from(fit(step, width, ascii_only)));
+        let events = meta
+            .events
+            .iter()
+            .map(|event| run_event_line(event, width, ascii_only));
+        for (index, line) in steps.chain(events).enumerate().skip(start).take(body_rows) {
+            let line = if total > body_rows && index == selected {
+                line.style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            };
+            lines.push(line);
+        }
+        lines
     }
-    lines
+}
+
+fn run_event_line(event: &RunEventEntry, width: usize, ascii_only: bool) -> Line<'static> {
+    let sep = if ascii_only { "|" } else { "·" };
+    let suffix = if event.summary.is_empty() {
+        String::new()
+    } else {
+        format!(" {sep} {}", event.summary)
+    };
+    Line::from(fit(
+        &format!("  #{} {}{suffix}", event.sequence, event.event_type),
+        width,
+        ascii_only,
+    ))
 }
 
 fn send<T>(transport: Transport<'_>, command: BackendCommand) -> Read<T> {
@@ -924,6 +959,98 @@ fn csv_report_output_lines(outputs: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod v2_tests {
+    #[test]
+    fn t_v2_tui_run_detail_scroll_reaches_late_actions_and_events() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use unleash_protocol::OperationName;
+
+        let run_id: unleash_domain::RunId = "11111111-1111-4111-8111-111111111111".parse().unwrap();
+        let mut workflows = super::Workflows {
+            page: Some(super::Page {
+                project: super::Project {
+                    id: "22222222-2222-4222-8222-222222222222".parse().unwrap(),
+                    name: "Alpha".to_owned(),
+                },
+                ticket: 0,
+                runs: super::Read::Pending,
+                selection: 0,
+                detail: None,
+            }),
+            ..super::Workflows::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        workflows.request_detail(run_id, Some(&tx));
+        let actions = (0..24)
+            .map(|index| {
+                serde_json::json!({
+                    "action_id": format!("00000000-0000-4000-8000-{index:012}"),
+                    "definition_node_id": format!("moteur-{index}"),
+                    "state": "observed_success",
+                    "duration_ms": index,
+                })
+            })
+            .collect::<Vec<_>>();
+        workflows.apply_query_answered(
+            OperationName::GetRun,
+            &serde_json::json!({"run_id": run_id, "state": "succeeded", "replay_actions": actions}),
+        );
+        let cursor = serde_json::from_value(serde_json::json!({
+            "stream_id": "33333333-3333-4333-8333-333333333333", "sequence": 87,
+        }))
+        .unwrap();
+        workflows.detail_read_with_transport(
+            workflows.ticket,
+            Ok(("version-1".to_owned(), cursor)),
+            Some(&tx),
+        );
+        workflows.apply_query_answered(
+            OperationName::SearchEvents,
+            &serde_json::json!({"items": [{
+                "aggregate_id": run_id, "sequence": 87, "event_type": "RunTerminated",
+                "payload": {"reason": "terminé"},
+            }]}),
+        );
+
+        let draw = |workflows: &super::Workflows| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        ratatui::widgets::Paragraph::new(workflows.lines(10, 80, false)),
+                        frame.area(),
+                    );
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let first = draw(&workflows);
+        assert!(first.contains("nœud moteur-0"));
+        assert!(!first.contains("nœud moteur-23"));
+        assert!(!first.contains("#87 RunTerminated"));
+
+        assert!(workflows.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), None));
+        let page_down = draw(&workflows);
+        assert!(!page_down.contains("nœud moteur-0"));
+        assert!(page_down.contains(&format!("Run : {run_id}")));
+
+        assert!(workflows.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), None));
+        let end = draw(&workflows);
+        assert!(end.contains("nœud moteur-23"));
+        assert!(end.contains("Durée observée 23 ms"));
+        assert!(end.contains("#87 RunTerminated"));
+        assert!(end.contains("Version engagée : version-1"));
+
+        assert!(workflows.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), None));
+        assert_eq!(draw(&workflows), first);
+    }
+
     #[test]
     fn t_v2_tui_run_steps_preserve_coordinates_and_report_partial_coverage() {
         let lines = super::run_step_lines(&serde_json::json!({

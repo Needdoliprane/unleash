@@ -256,21 +256,52 @@ def exercise(session, out, socket, conversation_id, profile_id=None, project=PRO
     return proof
 
 
-def attach_project(page, name):
+def open_reference_menu(page):
     page.get_by_role("button", name="Ajouter une référence", exact=True).click()
     dialog = page.get_by_role("dialog", name="Ajouter une référence", exact=True)
-    field = dialog.get_by_role("combobox", name="Rechercher une référence", exact=True)
-    field.fill(name)
-    option = dialog.get_by_role("option", name=re.compile(re.escape(name)))
+    dialog.get_by_role("button", name=re.compile("^Afficher les choix")).click()
+    return dialog
+
+
+def attach_project(page, name):
+    dialog = open_reference_menu(page)
+    option = page.get_by_role("option", name=re.compile(re.escape(name)))
     expect(option).to_have_count(1)
     option.click()
     expect(dialog).not_to_be_visible()
 
 
-def alternate_project(socket, project):
-    projects = query(socket, "ListProjects")
-    projects = projects if isinstance(projects, list) else projects.get("items", projects.get("projects"))
-    return next(item for item in projects if item["project_id"] != project)
+def alternate_workflow(page, socket, project):
+    rows = query(socket, "ListWorkflows", project, {"page_size": 100})["items"]
+    workflow = next(row for row in rows if row.get("workflow_version_id"))
+    reference = ["workflow_version", workflow["workflow_version_id"], None, workflow.get("digest")]
+    key = json.dumps(reference, ensure_ascii=False, separators=(",", ":"))
+    dialog = open_reference_menu(page)
+    option = page.get_by_role("option").and_(page.locator("[data-key=" + json.dumps(key) + "]"))
+    expect(option).to_have_count(1)
+    name = option.locator("span").first.inner_text()
+    option.click()
+    expect(dialog).not_to_be_visible()
+    return {"id": reference[1], "label": name}
+
+
+def prepare_retry_draft(page, socket, project, original_body, restores_reference):
+    composer = page.get_by_role("textbox", name="Votre question", exact=True)
+    composer.fill("Brouillon différent")
+    other = alternate_workflow(page, socket, project)
+    references = page.get_by_role("list", name="Références jointes", exact=True)
+    displaced = references.get_by_text(other["label"], exact=True)
+    expect(displaced).to_be_visible()
+    page.get_by_role("button", name="Réessayer", exact=True).click()
+    expect(composer).to_have_value(original_body)
+    expect(references.get_by_role("listitem")).to_have_count(1)
+    if restores_reference:
+        expect(composer).to_be_focused()
+        expect(displaced).to_have_count(0)
+        expect(references.locator("span[title=" + json.dumps(project) + "]")).to_be_visible()
+    else:
+        expect(displaced).to_be_visible()
+    return other
 
 
 def observe_retry_before(session, socket, conversation_id, project=PROJECT):
@@ -282,24 +313,44 @@ def observe_retry_before(session, socket, conversation_id, project=PROJECT):
     original = next(item for item in detail["messages"] if item["message_id"] == turn["message_id"])
     assert original["attachments"] == [{"kind": "project", "id": project}], original
     open_thread(session, socket, project, detail)
-    other = alternate_project(socket, project)
-    composer = page.get_by_role("textbox", name="Votre question", exact=True)
-    composer.fill("Brouillon différent")
-    attach_project(page, other["name"])
-    page.get_by_role("button", name="Réessayer", exact=True).click()
-    expect(composer).to_have_value(original["body"])
-    references = page.get_by_role("list", name="Références jointes", exact=True)
-    expect(references.get_by_text(other["name"], exact=True)).to_be_visible()
+    other = prepare_retry_draft(page, socket, project, original["body"], restores_reference=False)
     assert not chat_sends(session)
     session.capture_viewport("chat-retry-before-other-reference-kept")
     return {"conversation_id": conversation_id, "stale_draft_reference": other, "original": original}
+
+
+def observe_retry_after(session, socket, conversation_id, project=PROJECT):
+    """Reconcile the same already-refused turn in the corrected renderer without a send."""
+    page = session.page
+    before = conversation(socket, project, conversation_id)
+    turn, = before["assistant_turns"]
+    assert turn["state"] == "failed" and turn["reason"] == "inference_locality_unknown", turn
+    original = next(item for item in before["messages"] if item["message_id"] == turn["message_id"])
+    assert original["attachments"] == [{"kind": "project", "id": project}], original
+    assert not turn.get("response_message_id"), turn
+    open_thread(session, socket, project, before)
+    peer_before = counters()
+    other = prepare_retry_draft(page, socket, project, original["body"], restores_reference=True)
+    peer_after = counters()
+    same_peer(peer_before, peer_after, 0)
+    assert not chat_sends(session)
+    assert before == conversation(socket, project, conversation_id)
+    session.capture_viewport("chat-retry-original-reference")
+    return {
+        "conversation": before,
+        "retry_draft_body": original["body"],
+        "retry_draft_reference_id": project,
+        "displaced_reference": other,
+        "new_sends": 0,
+        "peer_before": peer_before,
+        "peer_after": peer_after,
+    }
 
 
 def exercise_retry(session, out, socket, profile_id, project=PROJECT):
     """A refused local turn prepares the original text and reference without resubmitting."""
     page = session.page
     project_name = choose_project(page, socket, project)
-    other = alternate_project(socket, project)
     session.tab("chat")
     profile = local_profile(socket, project, profile_id)
     selected, _ = select_profile(session, socket, project, profile_id)
@@ -324,16 +375,15 @@ def exercise_retry(session, out, socket, profile_id, project=PROJECT):
     turn, = detail["assistant_turns"]
     assert turn["state"] == "failed" and turn["reason"] == "inference_locality_unknown", turn
     assert not turn.get("response_message_id"), turn
-    composer.fill("Brouillon différent")
-    attach_project(page, other["name"])
-    references = page.get_by_role("list", name="Références jointes", exact=True)
-    expect(references.get_by_text(other["name"], exact=True)).to_be_visible()
-    failed.get_by_role("button", name="Réessayer", exact=True).click()
-    expect(composer).to_have_value(question)
-    expect(composer).to_be_focused()
-    expect(references.get_by_text(other["name"], exact=True)).to_have_count(0)
-    expect(references.get_by_role("listitem")).to_have_count(1)
-    expect(references.locator("span[title=" + json.dumps(project) + "]")).to_be_visible()
+    peer_after_refusal = counters()
+    same_peer(peer_before, peer_after_refusal, 0)
+    write_result(out, "chat-retry-refusal.json", {
+        "conversation": detail,
+        "send": sends[0],
+        "peer_before": peer_before,
+        "peer_after": peer_after_refusal,
+    })
+    other = prepare_retry_draft(page, socket, project, question, restores_reference=True)
     session.capture_viewport("chat-retry-original-reference")
     same_peer(peer_before, counters(), 0)
     assert len(chat_sends(session)) == 1, "Preparing the retry submitted a new message"
