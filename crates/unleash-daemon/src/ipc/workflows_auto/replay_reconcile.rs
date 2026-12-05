@@ -71,7 +71,7 @@ impl DurableReplayPort<'_> {
             Ok(result) => result,
             Err(error) => {
                 let mut failed = request;
-                failed.outcome_state = "observed_failure".to_owned();
+                "observed_failure".clone_into(&mut failed.outcome_state);
                 let result = self.runtime.store.finish_mechanical_item_action(failed);
                 let cursor = self.handle_finish_action_result(action_id, result)?;
                 let _ = self.ev_tx.blocking_send(cursor);
@@ -112,9 +112,17 @@ impl DurableReplayPort<'_> {
                 .ok_or_else(|| AutomationError::PermissionDenied {
                     reason: "plan engagé absent : aucune lecture de source autorisée".to_owned(),
                 })?;
-        let scope = &plan["scopes"][node.scope_key().as_str()];
-        if scope["scope_id"].as_str() != Some(self.project_id.to_string().as_str())
-            || scope["scope_revision"].as_u64() != Some(project.revision.as_u64())
+        let scope = plan
+            .get("scopes")
+            .and_then(|scopes| scopes.get(node.scope_key().as_str()))
+            .ok_or_else(|| AutomationError::PermissionDenied {
+                reason: "scope de rapprochement absent, étranger ou révision projet divergente"
+                    .to_owned(),
+            })?;
+        if scope.get("scope_id").and_then(Value::as_str)
+            != Some(self.project_id.to_string().as_str())
+            || scope.get("scope_revision").and_then(Value::as_u64)
+                != Some(project.revision.as_u64())
         {
             return Err(AutomationError::PermissionDenied {
                 reason: "scope de rapprochement absent, étranger ou révision projet divergente"

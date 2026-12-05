@@ -4618,23 +4618,8 @@ fn execute_send_human_message(
         verify_message_recipient_scope(store, allowed, effective_proj, aid, cid)?;
     }
 
-    let store_audience = match payload.audience {
-        Some(aud) => map_message_audience_to_store(aud, cid)?,
-        None if payload.recipient_agent_id.is_some() => StoreMessageAudience::Direct,
-        None if effective_mission.is_some() => StoreMessageAudience::Mission,
-        None => StoreMessageAudience::Project,
-    };
-    if !is_legacy_replay
-        && store_audience == StoreMessageAudience::Direct
-        && payload.recipient_agent_id.is_some()
-    {
-        reject_direct_message_under_forbidden_run(
-            store,
-            effective_mission,
-            payload.recipient_agent_id,
-            cid,
-        )?;
-    }
+    let store_audience =
+        resolve_message_audience(store, &payload, effective_mission, is_legacy_replay, cid)?;
 
     let attachments = build_message_attachments(&payload);
     let visible_to_n2 = store_audience != StoreMessageAudience::Direct;
@@ -4689,6 +4674,34 @@ fn execute_send_human_message(
     let (receipt, newly_committed) =
         finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
     Ok((receipt, newly_committed, extra_cursors))
+}
+
+fn resolve_message_audience(
+    store: &UnleashStore,
+    payload: &SendHumanMessagePayload,
+    effective_mission: Option<MissionId>,
+    is_legacy_replay: bool,
+    cid: CommandId,
+) -> Result<StoreMessageAudience, IpcError> {
+    let store_audience = match payload.audience {
+        Some(aud) => map_message_audience_to_store(aud, cid)?,
+        None if payload.recipient_agent_id.is_some() => StoreMessageAudience::Direct,
+        None if effective_mission.is_some() => StoreMessageAudience::Mission,
+        None => StoreMessageAudience::Project,
+    };
+    if !is_legacy_replay
+        && store_audience == StoreMessageAudience::Direct
+        && payload.recipient_agent_id.is_some()
+    {
+        reject_direct_message_under_forbidden_run(
+            store,
+            effective_mission,
+            payload.recipient_agent_id,
+            cid,
+        )?;
+    }
+
+    Ok(store_audience)
 }
 
 fn resolve_message_conversation_subject(

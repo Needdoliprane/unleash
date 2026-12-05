@@ -839,13 +839,9 @@ struct SetSettingsPayload {
     patch: Value,
 }
 
-fn strict_settings_patch(
-    mut value: Value,
-    scope_kind: unleash_store::SettingsScopeKind,
-    scope_id: &str,
-) -> Option<unleash_store::SettingsPatch> {
+fn validate_settings_patch_keys(value: &Value) -> Option<()> {
     if !has_only_keys(
-        &value,
+        value,
         &[
             "execution_pool",
             "retention_policy",
@@ -903,6 +899,15 @@ fn strict_settings_patch(
     {
         return None;
     }
+    Some(())
+}
+
+fn strict_settings_patch(
+    mut value: Value,
+    scope_kind: unleash_store::SettingsScopeKind,
+    scope_id: &str,
+) -> Option<unleash_store::SettingsPatch> {
+    validate_settings_patch_keys(&value)?;
     let terminal = value
         .as_object_mut()?
         .remove("terminal_runtime")
@@ -6450,34 +6455,45 @@ async fn signal_process_host_stop_if_present(
         Err(join_err) => Some(format!("tâche signalement hôte interrompue : {join_err}")),
     };
     if let Some(detail) = err_detail {
-        tracing::warn!(
-            process_id = %process_id,
-            host_id = %host_for_log,
-            error = %detail,
-            "Échec du signalement StopProcess vers unleash-process-host"
-        );
-        let store = Arc::clone(&state.store);
-        let _ = tokio::task::spawn_blocking(move || {
-            store.record_alert(NewAlertSpec {
-                alert_id: format!("stop-process-host-signal:{process_id}"),
-                kind: String::from("process_host_signal_failed"),
-                severity: AlertSeverity::Warning,
-                blocking: false,
-                project_id: Some(project_id),
-                subject_kind: String::from("process"),
-                subject_id: process_id.to_string(),
-                title: String::from("Signalement arrêt processus échoué"),
-                summary: detail,
-                reason_code: Some(String::from("HOST_RPC_FAILED")),
-                evidence_ref: None,
-                allowed_operations: vec![
-                    String::from("StopProcess"),
-                    String::from("ReconcileProcess"),
-                ],
-            })
-        })
-        .await;
+        record_process_host_stop_failure(state, process_id, &host_for_log, project_id, detail)
+            .await;
     }
+}
+
+async fn record_process_host_stop_failure(
+    state: &Arc<DaemonRuntimeState>,
+    process_id: ProcessId,
+    host_id: &str,
+    project_id: ProjectId,
+    detail: String,
+) {
+    tracing::warn!(
+        process_id = %process_id,
+        host_id = %host_id,
+        error = %detail,
+        "Échec du signalement StopProcess vers unleash-process-host"
+    );
+    let store = Arc::clone(&state.store);
+    let _ = tokio::task::spawn_blocking(move || {
+        store.record_alert(NewAlertSpec {
+            alert_id: format!("stop-process-host-signal:{process_id}"),
+            kind: String::from("process_host_signal_failed"),
+            severity: AlertSeverity::Warning,
+            blocking: false,
+            project_id: Some(project_id),
+            subject_kind: String::from("process"),
+            subject_id: process_id.to_string(),
+            title: String::from("Signalement arrêt processus échoué"),
+            summary: detail,
+            reason_code: Some(String::from("HOST_RPC_FAILED")),
+            evidence_ref: None,
+            allowed_operations: vec![
+                String::from("StopProcess"),
+                String::from("ReconcileProcess"),
+            ],
+        })
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

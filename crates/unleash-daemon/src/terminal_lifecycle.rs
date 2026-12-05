@@ -17,7 +17,7 @@ use crate::ipc::DaemonRuntimeState;
 
 type LifecycleError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Continue the cleanup already authorized by a fully observed StopProcess.
+/// Continue the cleanup already authorized by a fully observed `StopProcess`.
 /// No process signal is replayed, and incomplete/unknown groups never qualify.
 pub(crate) async fn retire_stopped_process(
     state: &Arc<DaemonRuntimeState>,
@@ -53,10 +53,10 @@ pub(crate) async fn retire_stopped_process(
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%terminal, %error, "Stopped host retirement remains unconfirmed; capacity retained")
+                tracing::warn!(%terminal, %error, "Stopped host retirement remains unconfirmed; capacity retained");
             }
             Err(error) => {
-                tracing::warn!(%terminal, %error, "Stopped host retirement task interrupted; capacity retained")
+                tracing::warn!(%terminal, %error, "Stopped host retirement task interrupted; capacity retained");
             }
         }
     }
