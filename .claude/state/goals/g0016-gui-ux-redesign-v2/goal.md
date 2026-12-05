@@ -1,0 +1,24 @@
+# g0016-gui-ux-redesign-v2 — Refonte GUI et parcours locaux
+
+- Statut : in_progress
+- Demandé par Louis le 5 décembre 2026.
+- Branche locale `audit/astra-6.2-gui-ux-redesign-v2`, worktree `.claude/worktrees/audit-astra-6-2-gui-redesign-v2`.
+- Base `443ed69704fe96c81200273affbc9d43fca1f4d6`, Round 1 `75bb1e0e4dce29741892868c04d7c4698b05cfeb`. Intégration et publication réservées à Antigravity.
+- Mandat et critères détaillés dans [la demande de Louis](/Users/louis/audits/MANDAT-CODEX-ASTRA-6-2-GUI-UX-REFONTE-V2.md). Remise dans [le dossier V2](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05).
+
+## Objectif reformulé
+
+Obtenir une réponse de modèle dans un fil durable et consultable depuis chaque client. Créer et piloter workflows et agents sur leurs graphes. Rendre chaque espace compréhensible et actionnable, y compris au clavier et à 320 pixels avec le texte doublé. Les actions, permissions et faits observés proviennent du daemon.
+
+## Critères de terminé
+
+- F-01 à F-05 et défauts découverts corrigés avec régression unitaire et parcours réel.
+- Chat sur socket réel, pair de modèle local, profil versionné, provenance, admission 5/50, arrêt, refus des politiques, persistance après rechargement.
+- Graphe engagé unique et connexité des topologies, édition visuelle, publication, cycle du run, CSV réparé et exécuté. Couplage agents et événements sur les trois niveaux.
+- Treize routes utilisables, sélection du projet et de l’espace, reconstruction/recherche, vérification de modèle, PTY et instantanés comparés.
+- Matrice Chromium 320/390/768/1440, deux thèmes, texte normal et doublé, mesures AA, clavier et revue des images.
+- Gates renderer, Rust, fixtures, ts-rs, dossier, SBOM et outillage sur le commit final, justificatifs et intégrité des chemins, nettoyage des deux copies et du target privé.
+
+## Actions de clôture ouvertes
+
+ROOT coordonne les parcours, la synchronisation des copies de travail, la vérification indépendante et les quatre rapports. Le worktree V2 reste disponible jusqu’à la revue et à l’intégration par Antigravity.
