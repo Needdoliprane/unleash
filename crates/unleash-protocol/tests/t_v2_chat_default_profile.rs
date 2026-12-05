@@ -32,6 +32,9 @@ fn t_v2_chat_default_projection_pins_digest_and_version() {
     assert_eq!(parsed.profile_version, 4);
     assert_eq!(serde_json::to_value(parsed).unwrap(), value);
     let mut value = value;
-    value["ready"] = json!(true);
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("ready".into(), json!(true));
     assert!(serde_json::from_value::<ChatDefaultProfile>(value).is_err());
 }

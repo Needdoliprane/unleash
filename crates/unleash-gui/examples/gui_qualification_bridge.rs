@@ -37,8 +37,8 @@ async fn process(
     fn invalid(error: impl std::fmt::Display) -> Value {
         json!({"code":"INVALID_ARGUMENT","message":error.to_string()})
     }
-    fn gui_error(error: unleash_gui::GuiError) -> Value {
-        json!(GuiErrorPayload::from(&error))
+    fn gui_error(error: &unleash_gui::GuiError) -> Value {
+        json!(GuiErrorPayload::from(error))
     }
     let input = request.input;
     if request.command == "gui_list_exposed_operations" {
@@ -46,8 +46,10 @@ async fn process(
     }
     if request.command == "gui_render_markdown_ast" {
         let typed = serde_json::from_value(input).map_err(invalid)?;
-        return serde_json::to_value(gui_render_markdown_ast(typed).map_err(gui_error)?)
-            .map_err(invalid);
+        return serde_json::to_value(
+            gui_render_markdown_ast(typed).map_err(|error| gui_error(&error))?,
+        )
+        .map_err(invalid);
     }
     if matches!(
         request.command.as_str(),
@@ -74,7 +76,7 @@ async fn process(
             state
                 .subscribe_events(typed, channel)
                 .await
-                .map_err(gui_error)?,
+                .map_err(|error| gui_error(&error))?,
         )
         .map_err(invalid);
     }
@@ -84,11 +86,21 @@ async fn process(
     let result = match op.kind() {
         OperationKind::Query => {
             let typed = serde_json::from_value(input).map_err(invalid)?;
-            serde_json::to_value(state.execute_query(op, typed).await.map_err(gui_error)?)
+            serde_json::to_value(
+                state
+                    .execute_query(op, typed)
+                    .await
+                    .map_err(|error| gui_error(&error))?,
+            )
         }
         OperationKind::Command => {
             let typed = serde_json::from_value(input).map_err(invalid)?;
-            serde_json::to_value(state.submit_command(op, typed).await.map_err(gui_error)?)
+            serde_json::to_value(
+                state
+                    .submit_command(op, typed)
+                    .await
+                    .map_err(|error| gui_error(&error))?,
+            )
         }
         _ => return Err(invalid("unexpected opcode")),
     };
