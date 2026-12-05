@@ -229,3 +229,94 @@ def exercise_knowledge_scope(session, out, socket, url):
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
     return {"criteria": {"project_has_declared_repository": True, "selected_workspace_has_no_repository": True, "knowledge_describes_only_current_selection": True}, "workspace": workspace, "project_repositories": project["repositories"]}
+
+
+def exercise_index(session, out, socket, url, project_id=PROJECT, workspace_id=None):
+    """Rebuild and search an already adopted workspace, without creating data."""
+    page = session.page
+    out = Path(out)
+    project_before = query(socket, "GetProject", project_id)
+    spaces_before = rows(query(socket, "ListWorkspaces", project_id, {"page_size": 200}), "items", "workspaces")
+    candidates = [item for item in spaces_before if item["status"] == "active"
+                  and (item["workspace_id"] == workspace_id if workspace_id
+                       else Path(item["root_path"]).name == "workspace-documents")]
+    assert len(candidates) == 1, "Un espace existant exact doit être fourni, sans adoption implicite"
+    workspace = query(socket, "GetWorkspace", project_id, {"workspace_id": candidates[0]["workspace_id"]})
+    assert workspace["project_id"] == project_id and workspace["status"] == "active"
+    needle = Path(workspace["root_path"]).name
+
+    # Select through the same public UI controls as a user. No fixture projection.
+    project_field = page.get_by_role("combobox", name="Projet actif", exact=True)
+    project_field.fill(project_before["name"])
+    project_field.press("ArrowDown")
+    project_field.press("Enter")
+    expect(project_field).to_have_value(project_before["name"])
+    session.tab("workspaces")
+    card = page.locator("li.exploration-card").filter(has=page.get_by_text(needle, exact=True))
+    expect(card).to_be_visible()
+    choose = card.get_by_role("button", name="Utiliser cet espace", exact=True)
+    if choose.count():
+        choose.click()
+    expect(page.get_by_role("combobox", name="Espace de travail", exact=True)).to_have_value(needle)
+    session.tab("knowledge")
+
+    before_index = query(socket, "SearchKnowledge", project_id, {"query": needle})
+    call_start = len(session.bridge.calls)
+    build = page.locator(".knowledge-page").get_by_role("button", name=re.compile(r"^(Construire|Reconstruire) l’index$"))
+    expect(build).to_be_visible()
+    build.click()
+    expect(page.get_by_test_id("knowledge-index-feedback")).to_contain_text(re.compile(r"Terminée", re.I))
+    after_index = query(socket, "SearchKnowledge", project_id, {"query": needle})
+    generation = after_index.get("index_generation_id")
+    assert generation and generation != before_index.get("index_generation_id")
+    assert after_index["coverage_status"] == "complete" and after_index["freshness_status"] == "fresh"
+    rebuild = [call for call in session.bridge.calls[call_start:] if call["command"] == "op_rebuild_index"]
+    assert len(rebuild) == 1, "La preuve doit correspondre à un seul clic de reconstruction"
+    rebuild_call = rebuild[0]
+    assert rebuild_call["input"]["project_id"] == project_id
+    assert rebuild_call["input"]["payload"]["scope"] == "project"
+    receipt = rebuild_call["response"]["value"]
+    assert rebuild_call["response"]["ok"] and receipt["state"] == "completed"
+    assert receipt["result_ref"] == f"index-generation:{generation}"
+    assert receipt["command_id"] == rebuild_call["input"]["command_id"]
+
+    search_start = len(session.bridge.calls)
+    fill_custom(page, "Rechercher dans la connaissance", needle)
+    expect(page.locator(".knowledge-page .catalog-list strong").filter(has_text=workspace["root_path"]).first).to_be_visible()
+    deadline = time.monotonic() + 10
+    ui_search = None
+    while time.monotonic() < deadline:
+        ui_search = next((call for call in reversed(session.bridge.calls[search_start:])
+                          if call["command"] == "op_search_knowledge"
+                          and call["input"].get("project_id") == project_id
+                          and call["input"].get("payload", {}).get("query") == needle
+                          and call["response"].get("ok")), None)
+        if ui_search:
+            break
+        page.wait_for_timeout(50)
+    assert ui_search, "La recherche saisie dans Chromium doit atteindre le daemon"
+    ui_result = ui_search["response"]["value"]["result"]
+    assert ui_result["index_generation_id"] == generation
+    for result in (after_index, ui_result):
+        exact = [item for item in result["items"] if item["entry_id"] == workspace["workspace_id"]]
+        assert len(exact) == 1 and exact[0]["title"] == workspace["root_path"]
+        assert exact[0]["provenance"]["source_kind"] == "workspace"
+        assert exact[0]["provenance"]["access_scope"] == f"project:{project_id}"
+
+    assert query(socket, "GetProject", project_id) == project_before, "La reconstruction ne doit pas réviser le projet"
+    assert query(socket, "GetWorkspace", project_id, {"workspace_id": workspace["workspace_id"]}) == workspace
+    spaces_after = rows(query(socket, "ListWorkspaces", project_id, {"page_size": 200}), "items", "workspaces")
+    assert spaces_after == spaces_before, "Aucun espace ne doit être créé ou modifié par ce parcours"
+    assert not session.errors, session.errors
+    assert not session.console_errors, session.console_errors
+    session.capture("knowledge-index-rebuilt-existing-workspace")
+    proof = {"criteria": {"existing_project_and_workspace_selected": True,
+              "single_ui_rebuild_completed": True, "new_generation_observed_via_api": True,
+              "ui_search_reaches_daemon_and_returns_exact_workspace": True,
+              "project_and_workspaces_unchanged": True, "zero_js_and_console_errors": True},
+             "project_id": project_id, "project_revision": project_before["revision"],
+             "workspace": workspace, "search_text": needle,
+             "generation_before": before_index.get("index_generation_id"), "generation_after": generation,
+             "rebuild_receipt": receipt, "api_search": after_index, "ui_search": ui_result}
+    (out / "index-proof.json").write_text(json.dumps(proof, ensure_ascii=False, indent=2) + "\n")
+    return proof

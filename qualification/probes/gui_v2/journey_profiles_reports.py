@@ -88,6 +88,15 @@ def exercise_reports(session, out, socket, project=PROJECT, before_report=None):
     return data
 
 
+
+def public_profile_row(page, profiles, profile_id):
+    """Use public catalogue order, then assert the submitted native profile identity."""
+    index = next(i for i,row in enumerate(profiles) if row["profile_id"] == profile_id)
+    items = page.locator(".provider-profile-item")
+    expect(items).to_have_count(len(profiles))
+    return items.nth(index)
+
+
 def exercise_profiles(session, out, socket, profile_id, project=PROJECT):
     page = session.page
     out = Path(out)
@@ -101,18 +110,25 @@ def exercise_profiles(session, out, socket, profile_id, project=PROJECT):
     scope.click()
     scope.press('ArrowDown')
     page.get_by_role('option', name=re.compile(re.escape(name))).click()
-    row = page.locator('.provider-profile-item').filter(has=page.locator('.provider-row').filter(has_text=selected['model']))
+    row = public_profile_row(page, profiles, profile_id)
     expect(row).to_have_count(1)
     button = row.get_by_role('button', name=f'Tester {selected["model"]}', exact=True)
     expect(button).to_be_enabled()
     before_calls = len([c for c in session.bridge.calls if c['command'] == 'op_test_provider_profile'])
     button.click()
+    expected_probe_id = None
     deadline = time.monotonic()+25
     while time.monotonic() < deadline:
+        native = [c for c in session.bridge.calls if c['command']=='op_test_provider_profile']
+        if len(native)>before_calls:
+            request=native[-1]['input']
+            assert request['payload']['profile_id']==profile_id
+            assert request['payload']['profile_version']==selected['profile_version']
+            expected_probe_id=request['aggregate_id']
         detail = query(socket, 'GetProviderProfile', project,
                        {'profile_id':profile_id,'profile_version':selected['profile_version']})
         latest = detail.get('latest_probe_outcome')
-        if latest and latest.get('phase') == ('inventory' if selected['provider_kind']=='ollama' else 'connect') and latest.get('outcome') == 'succeeded':
+        if latest and expected_probe_id and latest.get('probe_id')==expected_probe_id and latest.get('phase') == ('inventory' if selected['provider_kind']=='ollama' else 'connect') and latest.get('outcome') == 'succeeded':
             reread = row.get_by_role('button', name=re.compile('^Relire le résultat du test de '))
             if reread.count() and reread.is_enabled():
                 reread.click()
@@ -141,7 +157,8 @@ def exercise_default(session, out, socket, profile_id, project=PROJECT):
     page=session.page
     out=Path(out)
     name=choose_project(page,socket,project)
-    selected=next(row for row in rows(query(socket,'ListProviderProfiles',project,{'limit':50,'after_profile_id':None}),'profiles') if row['profile_id']==profile_id)
+    profiles=rows(query(socket,'ListProviderProfiles',project,{'limit':50,'after_profile_id':None}),'profiles')
+    selected=next(row for row in profiles if row['profile_id']==profile_id)
     settings=query(socket,'ReadSettings',project,{'scope_kind':'project','scope_id':project})
     assert 'chat_default_profile' in settings, 'This daemon build does not expose the default profile contract'
     session.tab('settings')
@@ -149,7 +166,7 @@ def exercise_default(session, out, socket, profile_id, project=PROJECT):
     scope=page.get_by_role('combobox',name='Portée',exact=True)
     if scope.input_value()!=name:
         scope.click();scope.press('ArrowDown');page.get_by_role('option',name=re.compile(re.escape(name))).click()
-    row=page.locator('.provider-profile-item').filter(has=page.locator('.provider-row').filter(has_text=selected['model']))
+    row = public_profile_row(page, profiles, profile_id)
     button=row.get_by_role('button',name=f'Définir {selected["model"]} par défaut',exact=True)
     current=settings.get('chat_default_profile')
     if current is None or current.get('profile_id')!=profile_id or current.get('profile_version')!=selected['profile_version']:
@@ -205,4 +222,85 @@ def exercise_capacity(session, out, socket):
     data = {'before':before,'after':after,'native_call':calls[-1],
             'pageerrors':session.errors,'console_errors':session.console_errors}
     (Path(out)/'capacity-result.json').write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+    return data
+
+
+def select_profile_scope(page, name):
+    scope = page.get_by_role("combobox", name="Portée", exact=True)
+    if scope.input_value() != name:
+        scope.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        scope.click()
+        scope.fill(name)
+        option = page.get_by_role("option", name=re.compile(r"^"+re.escape(name)+r"(?:$|\s)"))
+        expect(option).to_be_visible()
+        option.click()
+        scope.press("Tab")
+    expect(scope).to_have_value(name)
+
+
+def exercise_default_readback(session, out, socket, baseline, project=PROJECT, other_project=None, require_restart=True):
+    """Read an existing preference across project changes/reload, never submit SetSettings."""
+    page = session.page
+    out = Path(out)
+    metadata = json.loads(Path(baseline).with_name("result.json").read_text())
+    previous_status = metadata["runtime_after"]["observed_status"]
+    current_status = query(socket, "GetDaemonStatus")
+    assert current_status["authority_generation"] == previous_status["authority_generation"]
+    assert current_status["stream_id"] == previous_status["stream_id"]
+    restarted = current_status["daemon_epoch"] > previous_status["daemon_epoch"]
+    if require_restart:
+        assert restarted, "The retained ledger must have completed its coordinated daemon restart"
+    expected = json.loads(Path(baseline).read_text())["after"]["chat_default_profile"]
+    assert expected is not None, "A definition receipt on this same retained ledger is required"
+    initial = query(socket, "ReadSettings", project, {"scope_kind":"project","scope_id":project})
+    assert initial["chat_default_profile"] == expected
+    projects = rows(query(socket, "ListProjects"), "items", "projects")
+    other_project = other_project or next(p["project_id"] for p in projects if p["project_id"] != project)
+    assert other_project != project
+    before_calls = len(session.bridge.calls)
+    other_name = choose_project(page, socket, other_project)
+    session.tab("settings")
+    page.get_by_role("tab", name="Modèles IA", exact=True).click()
+    select_profile_scope(page, other_name)
+    expect(page.get_by_text("Par défaut pour cette portée", exact=True)).not_to_be_visible()
+    other_settings = query(socket, "ReadSettings", other_project,
+                           {"scope_kind":"project","scope_id":other_project})
+    assert other_settings["chat_default_profile"] != expected
+    session.capture("default-other-project")
+    name = choose_project(page, socket, project)
+    select_profile_scope(page, name)
+    expect(page.get_by_text("Par défaut pour cette portée", exact=True)).to_be_visible()
+    after_switch = query(socket, "ReadSettings", project,
+                         {"scope_kind":"project","scope_id":project})
+    assert after_switch["chat_default_profile"] == expected
+    page.reload(wait_until="domcontentloaded")
+    choose_project(page, socket, project)
+    session.tab("settings")
+    page.get_by_role("tab", name="Modèles IA", exact=True).click()
+    select_profile_scope(page, name)
+    expect(page.get_by_text("Par défaut pour cette portée", exact=True)).to_be_visible()
+    after_reload = query(socket, "ReadSettings", project,
+                         {"scope_kind":"project","scope_id":project})
+    assert after_reload["chat_default_profile"] == expected
+    calls = session.bridge.calls[before_calls:]
+    assert not [c for c in calls if "aggregate_id" in c["input"] and "expected_revision" in c["input"]]
+    catalogue_projects = {c["input"].get("project_id") for c in calls
+                          if c["command"]=="op_list_provider_profiles"}
+    assert {project,other_project} <= catalogue_projects
+    settings_projects = {c["input"]["payload"].get("scope_id") for c in calls
+                         if c["command"]=="op_read_settings" and
+                            c["input"].get("payload",{}).get("scope_kind")=="project"}
+    assert project in settings_projects
+    assert not session.errors, session.errors
+    assert not session.console_errors, session.console_errors
+    session.capture("default-project-restored")
+    data = {"read_only":True,"baseline":str(baseline),"expected":expected,
+            "previous_daemon_status":previous_status,"current_daemon_status":current_status,
+            "daemon_restart_observed":restarted,
+            "initial":initial,"other_project":other_project,"other_settings":other_settings,
+            "after_switch":after_switch,"after_reload":after_reload,
+            "catalogue_project_requests":sorted(catalogue_projects,key=lambda value:value or ""),
+            "settings_project_requests":sorted(settings_projects),
+            "pageerrors":session.errors,"console_errors":session.console_errors}
+    (out/"default-readback.json").write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n")
     return data

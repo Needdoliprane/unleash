@@ -42,7 +42,7 @@ def main():
     if unsupported:
         parser.error("Unknown journey arguments: " + ", ".join(sorted(unsupported)))
 
-    result={"playwright_version":version("playwright"),"call":args.call,"renderer_sha":args.sha,"started_epoch":time.time(),
+    result={"renderer_dist":str(args.dist.resolve()),"journey_options":supplied,"playwright_version":version("playwright"),"call":args.call,"renderer_sha":args.sha,"started_epoch":time.time(),
         "dist_hashes":dist_hashes(args.dist),"socket":args.socket,"width":args.width,
         "theme":args.theme,"text_scale":args.scale,"runtime_before":runtime_evidence(args.socket)}
     from playwright.sync_api import sync_playwright

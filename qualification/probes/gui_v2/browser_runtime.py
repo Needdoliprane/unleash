@@ -342,3 +342,34 @@ def close_browser(browser, timeout=15):
     except TimeoutError:
         return {"status":"close_timeout","timeout_seconds":timeout,
                 "note":"Measurement results remain separate from this browser cleanup failure."}
+
+
+def observe_chat_dispatch(socket, conversation_id):
+    """Read a durable broker dispatch for a running turn in an owned synthetic ledger.
+
+    This is a test oracle for durable dispatch intent, not proof of provider receipt.
+    It never reads decisions, prompts, model output or private capability material.
+    """
+    import uuid
+    uuid.UUID(conversation_id)
+    socket_path=Path(socket)
+    root=socket_path.parent.parent
+    if (socket_path.name!="daemon.sock" or socket_path.parent.name!="rdv" or
+        ".." in root.parts or not root.is_relative_to(Path(RUNTIME))):
+        raise RuntimeError("Dispatch observer is restricted to the owned fixture runtime")
+    code=r'''import json,pathlib,sqlite3,sys,time
+root=pathlib.Path(sys.argv[1]);conversation=sys.argv[2]
+db=root/'data'/'unleash-authority.db'
+if not db.resolve().is_relative_to(root.resolve()):raise SystemExit('Fixture database escaped owned root')
+connection=sqlite3.connect('file:'+str(db)+'?mode=ro',uri=True)
+connection.execute('pragma query_only=on');connection.row_factory=sqlite3.Row
+row=connection.execute("""select t.turn_id,t.conversation_id,t.invocation_id,t.action_id,
+    t.state,t.started_at_ms,b.dispatch_id,b.authority_generation,b.daemon_epoch,b.fence
+    from conversation_turns t join broker_dispatches b on b.action_id=t.action_id
+    where t.conversation_id=? and t.state='running' and t.cancel_requested=0
+    order by t.created_at_ms desc limit 1""",(conversation,)).fetchone()
+result=None if row is None else {**dict(row),'observed_at_ms':int(time.time()*1000),
+    'observation_kind':'durable_broker_dispatch','provider_receipt_proven':False}
+connection.close();print(json.dumps(result))
+'''
+    return json.loads(command(["docker","exec",BENCH,"python3","-c",code,str(root),conversation_id]).stdout)
