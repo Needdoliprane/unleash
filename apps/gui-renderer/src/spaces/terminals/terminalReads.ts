@@ -100,6 +100,51 @@ export function decodeProcesses(value: unknown): ProcessRow[] {
   });
 }
 
+function compactReference(id: string): string {
+  return isValidUuid(id) ? id.trim().replaceAll("-", "").toLowerCase() : id;
+}
+
+export function processSessionOptions(processes: readonly ProcessRow[]) {
+  const options = processes.map((process, index) => ({
+    label: process.label ?? `Session ${String(index + 1)}`,
+    description: formatProcessState(process.state),
+    value: process.processRunUuid,
+    keywords: [process.worktree, process.processRunUuid, process.directory],
+    reference: compactReference(process.terminalId ?? process.processRunUuid),
+  }));
+  const byLabel = new Map<string, typeof options>();
+  for (const option of options) {
+    const peers = byLabel.get(option.label);
+    if (peers) peers.push(option);
+    else byLabel.set(option.label, [option]);
+  }
+  for (const peers of byLabel.values()) {
+    if (peers.length < 2) continue;
+    // A terminal UUID and a process UUID may share a value. The selection key is unique.
+    if (new Set(peers.map(({ reference }) => reference)).size !== peers.length) {
+      for (const peer of peers) peer.reference = compactReference(peer.value);
+    }
+    for (const peer of peers) {
+      let length = 8;
+      while (
+        length < peer.reference.length &&
+        peers.some(
+          (other) => other !== peer && other.reference.startsWith(peer.reference.slice(0, length)),
+        )
+      ) {
+        length += 1;
+      }
+      peer.label = `${peer.label} · ${peer.reference.slice(0, length)}`;
+    }
+  }
+  return options.map(({ label, description, value, keywords }) => ({
+    label,
+    description,
+    value,
+    keywords,
+  }));
+}
+
 export function decodeTerminalLog(value: unknown): LogPage {
   const rec = asRecord(value);
   const logObj = asOptionalRecord(rec.log);

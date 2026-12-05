@@ -287,9 +287,21 @@ def collect_runtime_observation(graph, terminal_snapshot, session, socket, requi
         text = f"{duration} ms"
         expect(producer).to_contain_text(text)
         producer.click()
-        expect(graph.get_by_test_id("workflow-graph-inspector")).to_contain_text(text)
+        inspector = graph.get_by_test_id("workflow-graph-inspector")
+        expect(inspector).to_contain_text(text)
+        inspector.scroll_into_view_if_needed()
+        descriptions = inspector.locator("dl.workflow-graph-values").evaluate_all("""lists => lists.map(list => ({
+          columns: getComputedStyle(list).gridTemplateColumns,
+          width: list.clientWidth,
+          labels: [...list.querySelectorAll('dt')].map(label => {
+            const text = document.createRange();
+            text.selectNodeContents(label);
+            return {text: label.textContent, lines: text.getClientRects().length};
+          }),
+        }))""")
         session.capture_viewport("run-duration-correlated")
-        evidence.update(duration_status="observed", duration_text=text, events=events)
+        evidence.update(duration_status="observed", duration_text=text, events=events,
+                        descriptions=descriptions)
     return evidence
 
 

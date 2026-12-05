@@ -24,6 +24,7 @@ import {
   decodeTerminalLog,
   formatProcessState,
   isActiveProcessState,
+  processSessionOptions,
   type HumanDispositionChoice,
   type ReconcileOutcomeChoice,
 } from "./terminals/terminalReads";
@@ -315,12 +316,7 @@ export function TerminalsSpace({
                 <SmartField
                   label="Session"
                   value={selectedProcess?.processRunUuid ?? ""}
-                  options={items.map((proc, index) => ({
-                    label: proc.label ?? `Session ${String(index + 1)}`,
-                    description: formatProcessState(proc.state),
-                    value: proc.processRunUuid,
-                    keywords: [proc.worktree, proc.processRunUuid, proc.directory],
-                  }))}
+                  options={processSessionOptions(items)}
                   onValueChange={(id) => {
                     if (id) {
                       setExternalSelection((selection) => ({ ...selection, target: null }));
