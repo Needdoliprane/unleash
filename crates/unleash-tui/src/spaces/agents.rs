@@ -84,6 +84,10 @@ pub struct AgentProjection {
     pub revision: Revision,
     /// Profondeur d'affichage.
     pub depth: u8,
+    /// Gouvernance propre à la portée consultée, sans la confondre avec l’état d’exécution.
+    pub governance: Option<Value>,
+    /// Gouvernance globale héritée, conservée séparément de la portée projet.
+    pub global_governance: Option<Value>,
 }
 
 /// Entrée de file d'invocations et tentatives (`ListInvocations` / `GetInvocation`).
@@ -437,6 +441,8 @@ impl AgentsState {
             existing.revision = parsed.revision;
             existing.session_id = parsed.session_id;
             existing.parent_id = parsed.parent_id;
+            existing.governance = parsed.governance;
+            existing.global_governance = parsed.global_governance;
         } else {
             self.entries.push(parsed);
         }
@@ -605,6 +611,11 @@ fn parse_agent_projection(idx: usize, item: &Value) -> AgentProjection {
             .and_then(|s| s.parse().ok()),
         revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
         depth: u8::try_from(item.get("depth").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(2),
+        governance: item.get("governance").filter(|v| v.is_object()).cloned(),
+        global_governance: item
+            .get("global_governance")
+            .filter(|v| v.is_object())
+            .cloned(),
     }
 }
 
@@ -974,6 +985,38 @@ fn draw_narrow(
     }
 }
 
+fn governance_lines(agent: &AgentProjection) -> Vec<Line<'static>> {
+    [
+        ("Autorité", &agent.governance),
+        ("Autorité globale", &agent.global_governance),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| {
+        let value = value.as_ref()?;
+        Some(Line::from(sanitize_single_line(&format!(
+            "{label} {} : {} · portée {}/{} · rév {}{}",
+            agent.name,
+            value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("non observée"),
+            value
+                .get("scope_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            value.get("scope_id").and_then(Value::as_str).unwrap_or("?"),
+            value
+                .get("revision")
+                .map_or_else(|| "?".into(), Value::to_string),
+            value
+                .get("reason")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |r| format!(" · {r}")),
+        ))))
+    })
+    .collect()
+}
+
 fn context_lines(
     ag: &AgentsState,
     visible: &[&AgentProjection],
@@ -982,6 +1025,7 @@ fn context_lines(
     let mut lines = Vec::new();
     let sep = if ascii { "|" } else { "·" };
     if let Some(agent) = visible.get(ag.selected_agent) {
+        lines.extend(governance_lines(agent));
         let role_lbl = ascii_fold_opt(ascii, "rôle");
         lines.push(Line::from(format!(
             "Agent : {} ({}) {sep} {role_lbl} {}",
@@ -1054,6 +1098,34 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             a.level, a.name, a.logical_state, a.invocation_state
         )));
     }
+    for agent in &visible {
+        lines.extend(governance_lines(agent));
+    }
     lines.extend(context_lines(ag, &visible, ascii));
     lines
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn t_v2_tui_agent_governance_keeps_global_and_project_revisions_distinct() {
+        let agent = parse_agent_projection(
+            0,
+            &json!({
+                "agent_id":"leader","name":"Pilote","logical_state":"dormant",
+                "governance":{"status":"suspended","scope_kind":"project","scope_id":"p","revision":7,"reason":"Pause locale"},
+                "global_governance":{"status":"revoked","scope_kind":"global","scope_id":"global","revision":12,"reason":"Révocation globale"}
+            }),
+        );
+        let lines = governance_lines(&agent)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines.contains("suspended · portée project/p · rév 7"));
+        assert!(lines.contains("revoked · portée global/global · rév 12"));
+        assert_eq!(agent.logical_state, "dormant");
+    }
 }

@@ -1579,6 +1579,25 @@ fn validate_command_preconditions(
             "cible réelle manquante dans le contexte actif",
         ));
     }
+    if op == OperationName::CreateAgent {
+        let keys: &[&str] = match str_or(&map, "mode", "task_worker").as_str() {
+            "bootstrap_project_leader" => &["role_binding_ref", "objective"],
+            "operator_delegation" => &[
+                "mission_id",
+                "organization_parent_id",
+                "owner_agent_id",
+                "scope_ref",
+                "role_binding_ref",
+                "objective",
+            ],
+            _ => &["mission_id", "task_id"],
+        };
+        for key in keys {
+            if opt_str(&map, key).is_none() {
+                return Err(format!("champ requis pour cette création : {key}"));
+            }
+        }
+    }
     if op == OperationName::AcquireTerminal
         && map.get("mode").map(String::as_str) == Some("registered")
     {
@@ -1618,7 +1637,24 @@ fn validate_command_preconditions(
 }
 
 fn validate_drawer_fields(fields: &[CommandFormField]) -> Result<(), String> {
+    let bootstrap = fields
+        .iter()
+        .any(|f| f.key == "mode" && f.value == "bootstrap_project_leader");
+    let delegation = fields
+        .iter()
+        .any(|f| f.key == "mode" && f.value == "operator_delegation");
     for field in fields {
+        if delegation && matches!(field.key, "task_id" | "task_revision") {
+            continue;
+        }
+        if bootstrap
+            && matches!(
+                field.key,
+                "mission_id" | "mission_revision" | "task_id" | "task_revision"
+            )
+        {
+            continue;
+        }
         let trimmed = field.value.trim();
         if field.required && trimmed.is_empty() {
             return Err(format!("champ obligatoire manquant : {}", field.label));
@@ -2204,6 +2240,13 @@ fn spec_projects(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
                         10,
                         true,
                         "Entier 1..=10",
+                    ),
+                    txt(
+                        "adopt_workspace_path",
+                        "Ajouter un espace local",
+                        "",
+                        false,
+                        "Chemin absolu à déclarer et adopter explicitement",
                     ),
                     txt(
                         "primary_root_path",
@@ -3084,43 +3127,7 @@ fn spec_agent_assign(state: &TuiState, op: OperationName) -> Option<CommandSpec>
                 aggregate_id: fresh,
                 expected_revision: Revision::INITIAL,
                 requires_confirmation: false,
-                fields: vec![
-                    uuid_f(
-                        "mission_id",
-                        "Mission",
-                        &opt_uuid_str(eff_mission),
-                        true,
-                        "UUID mission",
-                    ),
-                    int_f(
-                        "mission_revision",
-                        "Rév mission",
-                        i64::try_from(
-                            task.map_or(mission_rev.as_u64(), |t| t.mission_revision.as_u64()),
-                        )
-                        .unwrap_or(1),
-                        1,
-                        999_999,
-                        true,
-                        "Révision mission",
-                    ),
-                    uuid_f(
-                        "task_id",
-                        "ID tâche",
-                        &opt_uuid_str(task.map(|t| t.task_id)),
-                        true,
-                        "UUID tâche prête",
-                    ),
-                    int_f(
-                        "task_revision",
-                        "Rév tâche",
-                        i64::try_from(task.map_or(1, |t| t.task_revision.as_u64())).unwrap_or(1),
-                        1,
-                        999_999,
-                        true,
-                        "Révision tâche",
-                    ),
-                ],
+                fields: agent_creation_fields(state, eff_mission, mission_rev),
             }
         }
         OperationName::AssignTask => {
@@ -3158,6 +3165,114 @@ fn spec_agent_assign(state: &TuiState, op: OperationName) -> Option<CommandSpec>
         }
         _ => return None,
     })
+}
+
+fn agent_creation_fields(
+    state: &TuiState,
+    eff_mission: Option<Uuid>,
+    mission_rev: Revision,
+) -> Vec<CommandFormField> {
+    let task = state.spaces.agents.ready_task.as_ref();
+    let mut fields = agent_operator_fields(state);
+    fields.extend([
+        uuid_f(
+            "mission_id",
+            "Mission",
+            &opt_uuid_str(eff_mission),
+            true,
+            "UUID mission (agent de tâche)",
+        ),
+        int_f(
+            "mission_revision",
+            "Rév mission",
+            i64::try_from(task.map_or(mission_rev.as_u64(), |t| t.mission_revision.as_u64()))
+                .unwrap_or(1),
+            1,
+            999_999,
+            true,
+            "Révision mission",
+        ),
+        uuid_f(
+            "task_id",
+            "ID tâche",
+            &opt_uuid_str(task.map(|t| t.task_id)),
+            true,
+            "UUID tâche prête (agent de tâche)",
+        ),
+        int_f(
+            "task_revision",
+            "Rév tâche",
+            i64::try_from(task.map_or(1, |t| t.task_revision.as_u64())).unwrap_or(1),
+            1,
+            999_999,
+            true,
+            "Révision tâche",
+        ),
+    ]);
+    fields
+}
+
+fn agent_operator_fields(state: &TuiState) -> Vec<CommandFormField> {
+    let agent = state
+        .spaces
+        .agents
+        .entries
+        .get(state.spaces.agents.selected_agent);
+    vec![
+        enum_f(
+            "mode",
+            "Création",
+            "task_worker",
+            &[
+                "task_worker",
+                "bootstrap_project_leader",
+                "operator_delegation",
+            ],
+            "Agent de tâche ou premier pilote du projet",
+        ),
+        enum_f(
+            "level",
+            "Niveau délégué",
+            "N",
+            &["N", "N+1", "N+2"],
+            "Niveau du rôle publié",
+        ),
+        uuid_f(
+            "organization_parent_id",
+            "Agent parent",
+            &opt_uuid_str(agent.and_then(|a| a.agent_id.parse::<Uuid>().ok())),
+            false,
+            "UUID d’un pilote actif",
+        ),
+        uuid_f(
+            "owner_agent_id",
+            "Agent responsable",
+            &opt_uuid_str(agent.and_then(|a| a.agent_id.parse::<Uuid>().ok())),
+            false,
+            "UUID du responsable dans la hiérarchie",
+        ),
+        txt(
+            "scope_ref",
+            "Portée de mission",
+            "",
+            false,
+            "Référence de portée explicite et retenue",
+        ),
+        uuid_f(
+            "role_binding_ref",
+            "Rôle publié N+2",
+            "",
+            false,
+            "UUID public de SearchRoles",
+        ),
+        txt(
+            "objective",
+            "Objectif du pilote",
+            "",
+            false,
+            "Objectif explicite du projet",
+        ),
+    ]
 }
 
 fn spec_agent_control(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
@@ -3259,29 +3374,14 @@ fn spec_conversations(state: &TuiState, op: OperationName) -> Option<CommandSpec
             } else {
                 state.spaces.conversations.draft_message.trim()
             };
+            let profile = assistant_profile_suggestion(state);
             CommandSpec {
-                summary: "Envoyer un message structuré dans le fil humain (ne vaut jamais ReviseMission)",
+                summary: "Envoyer un message, avec réponse IA si un profil exact est choisi",
                 project_id: pid,
                 aggregate_id: agg,
                 expected_revision: conv.map_or(Revision::new(1), |c| c.revision),
                 requires_confirmation: false,
-                fields: vec![
-                    uuid_f("conversation_id", "ID conversation", cid, true, "Fil cible"),
-                    txt(
-                        "body",
-                        "Message",
-                        draft_body,
-                        true,
-                        "Contenu texte non vide",
-                    ),
-                    csv_f(
-                        "citations",
-                        "Citations",
-                        "",
-                        false,
-                        "evidence:... / report:...",
-                    ),
-                ],
+                fields: assistant_message_fields(cid, draft_body, profile),
             }
         }
         OperationName::RequestContextCompaction => {
@@ -3315,6 +3415,92 @@ fn spec_conversations(state: &TuiState, op: OperationName) -> Option<CommandSpec
         }
         _ => return None,
     })
+}
+
+fn assistant_profile_suggestion(state: &TuiState) -> Option<(&str, u64)> {
+    let settings = &state.spaces.settings;
+    if let Some((id, version)) = settings.chat_profile_selection.as_ref() {
+        return Some((id.as_str(), *version));
+    }
+    if !settings.chat_default_profile_read {
+        return None;
+    }
+    let preference = settings
+        .chat_default_profile
+        .as_ref()
+        .or(settings.chat_user_default_profile.as_ref())?;
+    let id = preference.get("profile_id")?.as_str()?;
+    let version = preference
+        .get("profile_version")?
+        .as_u64()
+        .filter(|v| (1..=9_007_199_254_740_991).contains(v))?;
+    id.parse::<Uuid>().ok().filter(|id| !id.is_nil())?;
+    Some((id, version))
+}
+
+fn assistant_message_fields(
+    cid: &str,
+    draft_body: &str,
+    profile: Option<(&str, u64)>,
+) -> Vec<CommandFormField> {
+    vec![
+        uuid_f("conversation_id", "ID conversation", cid, true, "Fil cible"),
+        txt(
+            "body",
+            "Message",
+            draft_body,
+            true,
+            "Contenu texte non vide",
+        ),
+        uuid_f(
+            "profile_id",
+            "Profil IA (vide : message humain)",
+            profile.map_or("", |(id, _)| id),
+            false,
+            "Profil exact, autorisation vérifiée par le daemon",
+        ),
+        int_f(
+            "profile_version",
+            "Version du profil",
+            profile.map_or(1, |(_, version)| i64::try_from(version).unwrap_or(1)),
+            1,
+            9_007_199_254_740_991,
+            true,
+            "Version immuable choisie",
+        ),
+        enum_f(
+            "model_policy",
+            "Politique modèle",
+            "allowed_bounded",
+            &["allowed_bounded", "forbidden"],
+            "forbidden interdit tout appel modèle",
+        ),
+        int_f(
+            "max_output_tokens",
+            "Jetons maximum",
+            512,
+            1,
+            1_000_000,
+            true,
+            "Borne du profil appliquée par le daemon",
+        ),
+        int_f(
+            "timeout_ms",
+            "Délai maximum (ms)",
+            60_000,
+            1,
+            600_000,
+            true,
+            "Échéance du tour",
+        ),
+        csv_f(
+            "citations",
+            "Citations",
+            "",
+            false,
+            "evidence:... / report:...",
+        ),
+    ]
 }
 
 fn spec_workflow_draft_edit(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
@@ -5744,6 +5930,12 @@ fn spec_authority_subjects(state: &TuiState, op: OperationName) -> Option<Comman
         .invocations
         .get(state.spaces.agents.selected_invocation)
         .and_then(|i| i.invocation_id.parse::<Uuid>().ok());
+    let selected_agent = state
+        .spaces
+        .agents
+        .entries
+        .get(state.spaces.agents.selected_agent);
+    let agent_governance = selected_agent.and_then(|a| a.governance.as_ref());
     let agent_id = state
         .spaces
         .agents
@@ -5779,9 +5971,14 @@ fn spec_authority_subjects(state: &TuiState, op: OperationName) -> Option<Comman
         | OperationName::ResumeSubject
         | OperationName::RevokeSubject => CommandSpec {
             summary: "Suspendre, reprendre ou révoquer l'autorité d'un sujet",
-            project_id: None,
-            aggregate_id: lineage,
-            expected_revision: Revision::new(1),
+            project_id: pid,
+            aggregate_id: agent_id.unwrap_or(lineage),
+            expected_revision: Revision::new(
+                agent_governance
+                    .and_then(|g| g.get("revision"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ),
             requires_confirmation: true,
             fields: vec![
                 txt(
@@ -5799,6 +5996,23 @@ fn spec_authority_subjects(state: &TuiState, op: OperationName) -> Option<Comman
                     "Identifiant cible",
                 ),
                 txt(
+                    "scope_kind",
+                    "Portée",
+                    agent_governance
+                        .and_then(|g| g.get("scope_kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if pid.is_some() { "project" } else { "global" }),
+                    true,
+                    "Portée exacte de la gouvernance",
+                ),
+                txt(
+                    "scope_id",
+                    "Identité de portée",
+                    &agent_governance_scope_id(agent_governance, pid),
+                    true,
+                    "Projet UUID ou global",
+                ),
+                txt(
                     "reason",
                     "Motif",
                     "Décision sécurité opérateur",
@@ -5809,6 +6023,16 @@ fn spec_authority_subjects(state: &TuiState, op: OperationName) -> Option<Comman
         },
         _ => return None,
     })
+}
+
+fn agent_governance_scope_id(governance: Option<&Value>, project: Option<ProjectId>) -> String {
+    governance
+        .and_then(|g| g.get("scope_id"))
+        .and_then(Value::as_str)
+        .map_or_else(
+            || project.map_or_else(|| "global".into(), |p| p.to_string()),
+            str::to_owned,
+        )
 }
 
 fn spec_declassification(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
@@ -6123,10 +6347,16 @@ fn payload_overview(
                 String::from("primary_root_path"),
                 opt_str(map, "primary_root_path").map_or(Value::Null, Value::String),
             );
-            payload.insert(
-                String::from("sources"),
-                Value::Array(drawer.preserved_sources.clone()),
-            );
+            let mut sources = drawer.preserved_sources.clone();
+            if let Some(path) = opt_str(map, "adopt_workspace_path") {
+                if !sources.iter().any(|source| {
+                    source.get("path_or_uri").and_then(Value::as_str) == Some(path.as_str())
+                }) {
+                    sources.push(json!({"kind":"directory","path_or_uri":path,"label":"Espace local","read_only":false}));
+                }
+                payload.insert("adopt_workspace".into(), json!({"root_path":path}));
+            }
+            payload.insert(String::from("sources"), Value::Array(sources));
             payload.insert(
                 String::from("repositories"),
                 Value::Array(drawer.preserved_repositories.clone()),
@@ -6530,22 +6760,7 @@ fn payload_agents_and_conv(
 ) -> bool {
     match op {
         OperationName::CreateAgent => {
-            payload.insert(
-                String::from("mission_id"),
-                Value::String(str_or(map, "mission_id", "")),
-            );
-            payload.insert(
-                String::from("mission_revision"),
-                Value::from(u64_or(map, "mission_revision", 1)),
-            );
-            payload.insert(
-                String::from("task_id"),
-                Value::String(str_or(map, "task_id", "")),
-            );
-            payload.insert(
-                String::from("task_revision"),
-                Value::from(u64_or(map, "task_revision", 1)),
-            );
+            payload_create_agent(map, payload);
         }
         OperationName::AssignTask => {
             *aggregate_id = uuid_or(map, "task_id", *aggregate_id);
@@ -6586,6 +6801,18 @@ fn payload_agents_and_conv(
                 String::from("body"),
                 Value::String(str_or(map, "body", "Message TUI")),
             );
+            if let Some(profile_id) = opt_str(map, "profile_id") {
+                payload.insert(
+                    String::from("assistant_request"),
+                    json!({
+                        "profile_id": profile_id,
+                        "profile_version": int_or(map, "profile_version", 1),
+                        "model_policy": str_or(map, "model_policy", "allowed_bounded"),
+                        "max_output_tokens": int_or(map, "max_output_tokens", 512),
+                        "timeout_ms": int_or(map, "timeout_ms", 60_000)
+                    }),
+                );
+            }
             let cit = parse_csv(map.get("citations").map_or("", String::as_str));
             if !cit.is_empty() {
                 payload.insert(String::from("citations"), json!(cit));
@@ -6605,6 +6832,63 @@ fn payload_agents_and_conv(
         _ => return false,
     }
     true
+}
+
+fn payload_create_agent(map: &BTreeMap<&'static str, String>, payload: &mut Map<String, Value>) {
+    if str_or(map, "mode", "task_worker") == "bootstrap_project_leader" {
+        payload.extend(Map::from_iter([
+            ("mode".into(), json!("bootstrap_project_leader")),
+            ("level".into(), json!("N+2")),
+            (
+                "role_binding_ref".into(),
+                json!(str_or(map, "role_binding_ref", "")),
+            ),
+            ("objective".into(), json!(str_or(map, "objective", ""))),
+        ]));
+        return;
+    }
+    if str_or(map, "mode", "task_worker") == "operator_delegation" {
+        payload.extend(Map::from_iter([
+            ("mode".into(), json!("operator_delegation")),
+            ("level".into(), json!(str_or(map, "level", "N"))),
+            (
+                "organization_parent_id".into(),
+                json!(str_or(map, "organization_parent_id", "")),
+            ),
+            (
+                "owner_agent_id".into(),
+                json!(str_or(map, "owner_agent_id", "")),
+            ),
+            ("scope_ref".into(), json!(str_or(map, "scope_ref", ""))),
+            (
+                "role_binding_ref".into(),
+                json!(str_or(map, "role_binding_ref", "")),
+            ),
+            ("objective".into(), json!(str_or(map, "objective", ""))),
+            ("mission_id".into(), json!(str_or(map, "mission_id", ""))),
+            (
+                "mission_revision".into(),
+                json!(u64_or(map, "mission_revision", 1)),
+            ),
+        ]));
+        return;
+    }
+    payload.insert(
+        String::from("mission_id"),
+        Value::String(str_or(map, "mission_id", "")),
+    );
+    payload.insert(
+        String::from("mission_revision"),
+        Value::from(u64_or(map, "mission_revision", 1)),
+    );
+    payload.insert(
+        String::from("task_id"),
+        Value::String(str_or(map, "task_id", "")),
+    );
+    payload.insert(
+        String::from("task_revision"),
+        Value::from(u64_or(map, "task_revision", 1)),
+    );
 }
 
 fn payload_workflow_drafts(
@@ -7948,6 +8232,11 @@ fn payload_authority_subjects(
         | OperationName::RevokeSubject => {
             *aggregate_id = uuid_or(map, "subject_id", *aggregate_id);
             payload.insert(
+                "scope_kind".into(),
+                json!(str_or(map, "scope_kind", "global")),
+            );
+            payload.insert("scope_id".into(), json!(str_or(map, "scope_id", "global")));
+            payload.insert(
                 String::from("subject_kind"),
                 Value::String(str_or(map, "subject_kind", "agent")),
             );
@@ -8569,6 +8858,173 @@ mod tests {
     use unleash_protocol::{OperationKind, OperationName};
 
     #[test]
+    fn t_v2_operator_delegation_has_explicit_parent_role_and_scope_without_fake_evidence() {
+        let mut map = std::collections::BTreeMap::new();
+        for (key, value) in [
+            ("mode", "operator_delegation"),
+            ("level", "N+1"),
+            ("mission_id", "00000000-0000-4000-8000-000000000101"),
+            (
+                "organization_parent_id",
+                "00000000-0000-4000-8000-000000000102",
+            ),
+            ("owner_agent_id", "00000000-0000-4000-8000-000000000102"),
+            ("role_binding_ref", "00000000-0000-4000-8000-000000000103"),
+            ("scope_ref", "mission:scope"),
+            ("objective", "Réaliser la mission"),
+            ("mission_revision", "7"),
+        ] {
+            map.insert(key, value.to_owned());
+        }
+        let mut payload = serde_json::Map::new();
+        assert!(super::payload_agents_and_conv(
+            OperationName::CreateAgent,
+            &map,
+            &mut uuid::Uuid::nil(),
+            &mut payload
+        ));
+        assert_eq!(payload.len(), 9);
+        assert_eq!(payload.get("mode").unwrap(), "operator_delegation");
+        assert_eq!(payload.get("level").unwrap(), "N+1");
+        assert_eq!(payload.get("mission_revision").unwrap(), 7);
+        assert!(!payload.contains_key("task_id"));
+        assert!(!payload.contains_key("evidence_bundle_id"));
+    }
+
+    #[test]
+    fn t_v2_bootstrap_and_workspace_forms_preserve_closed_payloads() {
+        let state = TuiState::new(TerminalCapabilities::default());
+        let mut form =
+            CommandFormState::open_operation(&state, OperationName::CreateAgent).unwrap();
+        for (key, value) in [
+            ("mode", "bootstrap_project_leader"),
+            ("role_binding_ref", "00000000-0000-4000-8000-000000000103"),
+            ("objective", "Piloter le projet"),
+        ] {
+            form.fields.iter_mut().find(|f| f.key == key).unwrap().value = value.to_owned();
+        }
+        assert!(super::validate_command_preconditions(&form, OperationName::CreateAgent).is_ok());
+        let (_, _, _, payload) = super::build_command_envelope_parts(
+            &super::ExecutionPoolView::default(),
+            &form,
+            OperationName::CreateAgent,
+        );
+        assert_eq!(
+            serde_json::json!(payload),
+            serde_json::json!({
+                "mode":"bootstrap_project_leader","level":"N+2",
+                "role_binding_ref":"00000000-0000-4000-8000-000000000103","objective":"Piloter le projet"
+            })
+        );
+        let mut form =
+            CommandFormState::open_operation(&state, OperationName::ReviseProject).unwrap();
+        form.preserved_sources = vec![
+            serde_json::json!({"kind":"directory","path_or_uri":"/first","label":"A","read_only":true}),
+        ];
+        form.preserved_repositories = vec![serde_json::json!({"sentinel":"repository"})];
+        form.preserved_settings_json =
+            serde_json::Map::from_iter([("sentinel".into(), serde_json::json!(true))]);
+        form.fields
+            .iter_mut()
+            .find(|f| f.key == "adopt_workspace_path")
+            .unwrap()
+            .value = "/second".into();
+        let map = super::field_map(&form.fields);
+        let mut payload = serde_json::Map::new();
+        super::payload_overview(
+            OperationName::ReviseProject,
+            &map,
+            &form,
+            &mut uuid::Uuid::nil(),
+            None,
+            &mut payload,
+        );
+        assert_eq!(
+            payload.get("adopt_workspace"),
+            Some(&serde_json::json!({"root_path":"/second"}))
+        );
+        assert_eq!(
+            payload.get("sources").unwrap().get(0).unwrap(),
+            form.preserved_sources.first().unwrap()
+        );
+        assert_eq!(
+            payload
+                .get("sources")
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .get("path_or_uri")
+                .unwrap(),
+            "/second"
+        );
+        assert_eq!(
+            payload.get("settings_json").unwrap(),
+            &serde_json::json!({"sentinel":true})
+        );
+        assert_eq!(
+            payload.get("repositories").unwrap(),
+            &serde_json::json!([{"sentinel":"repository"}])
+        );
+    }
+
+    #[test]
+    fn t_v2_chat_form_pins_profile_policy_and_output_bounds() {
+        let state = TuiState::new(TerminalCapabilities::default());
+        let form =
+            CommandFormState::open_operation(&state, OperationName::SendHumanMessage).unwrap();
+        for key in [
+            "profile_id",
+            "profile_version",
+            "model_policy",
+            "max_output_tokens",
+            "timeout_ms",
+        ] {
+            assert!(form.fields.iter().any(|f| f.key == key), "missing {key}");
+        }
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "conversation_id",
+            "00000000-0000-4000-8000-000000000101".to_owned(),
+        );
+        map.insert("body", "Question".to_owned());
+        map.insert(
+            "profile_id",
+            "00000000-0000-4000-8000-000000000102".to_owned(),
+        );
+        map.insert("profile_version", "7".to_owned());
+        map.insert("model_policy", "forbidden".to_owned());
+        map.insert("max_output_tokens", "128".to_owned());
+        map.insert("timeout_ms", "4000".to_owned());
+        let mut aggregate = uuid::Uuid::nil();
+        let mut payload = serde_json::Map::new();
+        assert!(super::payload_agents_and_conv(
+            OperationName::SendHumanMessage,
+            &map,
+            &mut aggregate,
+            &mut payload
+        ));
+        assert_eq!(
+            payload.get("assistant_request"),
+            Some(&serde_json::json!({
+                "profile_id":"00000000-0000-4000-8000-000000000102",
+                "profile_version":7, "model_policy":"forbidden", "max_output_tokens":128, "timeout_ms":4000
+            }))
+        );
+        map.insert("profile_id", String::new());
+        payload.clear();
+        super::payload_agents_and_conv(
+            OperationName::SendHumanMessage,
+            &map,
+            &mut aggregate,
+            &mut payload,
+        );
+        assert!(
+            !payload.contains_key("assistant_request"),
+            "Human-only message remains explicit"
+        );
+    }
+
+    #[test]
     fn all_107_non_secret_client_commands_build_valid_forms() {
         let state = TuiState::new(TerminalCapabilities::default());
         let mut count = 0usize;
@@ -8688,5 +9144,42 @@ mod tests {
         let drawer = state.command_drawer.as_ref().unwrap();
         assert!(drawer.validation_error.is_some());
         assert!(drawer.pending_confirm.is_none());
+    }
+    #[test]
+    fn t_v2_tui_assistant_form_proposes_persisted_exact_profile_without_sending() {
+        let mut state = crate::state::TuiState::new(TerminalCapabilities::default());
+        state.spaces.settings.chat_default_profile_read = true;
+        let id = "00000000-0000-4000-8000-000000000221";
+        state.spaces.settings.chat_default_profile = Some(
+            serde_json::json!({"profile_id":id,"profile_version":7,"configuration_digest":"retained"}),
+        );
+        let form =
+            CommandFormState::open_operation(&state, OperationName::SendHumanMessage).unwrap();
+        let value = |key| {
+            form.fields
+                .iter()
+                .find(|f| f.key == key)
+                .unwrap()
+                .value
+                .as_str()
+        };
+        assert_eq!(value("profile_id"), id);
+        assert_eq!(value("profile_version"), "7");
+        assert!(state.spaces.conversations.pending_confirm.is_none());
+        state.spaces.settings.chat_profile_selection =
+            Some(("00000000-0000-4000-8000-000000000222".into(), 3));
+        assert_eq!(
+            super::assistant_profile_suggestion(&state),
+            Some(("00000000-0000-4000-8000-000000000222", 3))
+        );
+        state.spaces.settings.chat_profile_selection = None;
+        state.spaces.settings.chat_default_profile = Some(serde_json::json!({"profile_id":id}));
+        assert!(super::assistant_profile_suggestion(&state).is_none());
+        state.spaces.settings.chat_default_profile = None;
+        state.spaces.settings.chat_user_default_profile =
+            Some(serde_json::json!({"profile_id":id,"profile_version":8}));
+        assert_eq!(super::assistant_profile_suggestion(&state), Some((id, 8)));
+        state.spaces.settings.chat_default_profile_read = false;
+        assert!(super::assistant_profile_suggestion(&state).is_none());
     }
 }

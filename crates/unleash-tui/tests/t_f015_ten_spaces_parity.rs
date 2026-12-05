@@ -138,6 +138,8 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
     let ws = &mut state.spaces.workspaces;
     ws.worktrees = vec![WorktreeEntry {
         worktree_id: String::from("wt-m5"),
+        workspace_id: None,
+        workspace_kind: None,
         branch: String::from("task/g0006-m5/tui-spaces"),
         path: String::from(".claude/worktrees/g0006-m5-tui-spaces"),
         dirty: WorktreeCleanliness::Clean,
@@ -170,6 +172,8 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         mission_id: Some(MissionId::from_u128(MISSION)),
         revision: Revision::new(4),
         depth: 0,
+        governance: None,
+        global_governance: None,
     }];
     ag.invocations = vec![InvocationEntry {
         invocation_id: String::from("inv-01"),
@@ -304,7 +308,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         qualification: String::from("validated"),
         dialect: Some(String::from("ollama_chat")),
         model_policy: Some(String::from("allowed_bounded")),
-        local_only: Some(true),
+        data_locality: Some(String::from("local_only")),
         placement: Some(String::from("verified_local")),
         health: Some(String::from("ok")),
         latest_probe_outcome: None,
@@ -1003,6 +1007,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
                     "profile_version_ref": "prof:2",
                     "provider_kind": "lmstudio",
                     "model": "qwen3-32b",
+                    "data_locality": "local_only",
                     "qualification": "untested"
                 }],
                 "next_after_profile_id": null
@@ -1026,6 +1031,15 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
     );
 
     // 3b. R1 + R2 + m1 + m2 : TestProviderProfile, SetProviderProfile (lmstudio / llama_cpp / openai) & SetSettings
+    let selected = state.spaces.settings.providers[state.spaces.settings.selected_provider].clone();
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetProviderProfile,
+            result: json!({"profile_id":selected.profile_id,"profile_version":selected.profile_version,"configuration_receipt_id":"00000000-0000-0000-0000-000000007711","data_locality":selected.data_locality}),
+            watermark: None,
+        },
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('v')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let test_cmds = drain(&mut cmd_rx);
@@ -1071,6 +1085,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
                         "profile_version": 1,
                         "profile_version_ref": "prof:1",
                         "provider_kind": "llama_cpp",
+                        "data_locality": "local_only",
                         "model": "qwen3-coder",
                         "qualification": "untested"
                     },
@@ -1079,6 +1094,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
                         "profile_version": 1,
                         "profile_version_ref": "prof:1",
                         "provider_kind": "openai",
+                        "data_locality": "approved_remote",
                         "model": "gpt-6-luna",
                         "secret_ref": "secret-openai-dev",
                         "qualification": "untested"
@@ -1126,6 +1142,15 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
 
     // Sélectionner le profil openai (index 1) -> 'v' (approved_remote) & 'u' (user_declared + secret_ref)
     handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    let selected = state.spaces.settings.providers[state.spaces.settings.selected_provider].clone();
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetProviderProfile,
+            result: json!({"profile_id":selected.profile_id,"profile_version":selected.profile_version,"configuration_receipt_id":"00000000-0000-0000-0000-000000007711","data_locality":selected.data_locality}),
+            watermark: None,
+        },
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('v')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let openai_test_cmds = drain(&mut cmd_rx);

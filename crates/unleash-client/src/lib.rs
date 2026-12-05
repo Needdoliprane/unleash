@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 pub mod client;
+mod conversations;
 pub mod correlation;
 pub mod diagnostic;
 pub mod errors;

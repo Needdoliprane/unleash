@@ -1739,6 +1739,8 @@ fn t_tui_005_ascii_preserves_utf8_business_punctuation_while_folding_chrome() {
     state.spaces.workspaces.diff_lines = vec![format!("+ // {biz}")];
     state.spaces.workspaces.worktrees = vec![unleash_tui::spaces::workspaces::WorktreeEntry {
         worktree_id: String::from("wt-utf8"),
+        workspace_id: None,
+        workspace_kind: None,
         branch: String::from("task/utf8"),
         path: String::from(".claude/worktrees/utf8"),
         dirty: unleash_tui::spaces::workspaces::WorktreeCleanliness::Clean,

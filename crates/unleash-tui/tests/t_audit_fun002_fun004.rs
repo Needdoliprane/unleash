@@ -425,7 +425,7 @@ fn connected_populated_state() -> TuiState {
                     "provider_kind": "ollama",
                     "model": "qwen3-coder",
                     "qualification": "validated",
-                    "local_only": true,
+                    "data_locality": "local_only",
                     "secret_ref": "keyring://ovpt-unleash/test-ref",
                     "revision": 1
                 }]

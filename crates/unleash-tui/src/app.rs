@@ -130,6 +130,10 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::ListInvocations, project_id, Map::new());
         }
         Space::Conversations => {
+            state
+                .spaces
+                .settings
+                .request_chat_preferences(backend_tx, project_id);
             send_q(OperationName::ListConversations, project_id, Map::new());
             send_q(OperationName::ListDecisions, project_id, Map::new());
             send_q(OperationName::ListAlerts, project_id, Map::new());
@@ -159,9 +163,8 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::ListReports, project_id, Map::new());
         }
         Space::Settings => {
-            let mut prov_payload = Map::new();
-            prov_payload.insert(String::from("limit"), Value::from(50u64));
-            send_q(OperationName::ListProviderProfiles, None, prov_payload);
+            let scope = state.spaces.settings.provider_scope;
+            let _ = state.spaces.settings.request_profiles(Some(tx), scope);
             send_q(OperationName::ListConnectorAccounts, None, Map::new());
             send_q(OperationName::ReadGuardHealth, None, Map::new());
             let _ = state

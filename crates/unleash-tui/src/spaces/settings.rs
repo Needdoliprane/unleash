@@ -106,8 +106,8 @@ pub struct ProviderProfileView {
     pub dialect: Option<String>,
     /// Politique de modèle éventuelle (jamais fabriquée).
     pub model_policy: Option<String>,
-    /// Exigence `local_only` (jamais inférée de loopback seul).
-    pub local_only: Option<bool>,
+    /// Localité canonique déclarée, jamais inférée du fournisseur ou de son adresse.
+    pub data_locality: Option<String>,
     /// Placement vérifié éventuel.
     pub placement: Option<String>,
     /// Santé passive observée éventuelle.
@@ -262,6 +262,7 @@ pub(crate) enum SettingsScopeExpectation {
     SelectedProject(Option<ProjectId>),
     /// Lecture explicite hors changement de projet (ex. rafraîchissement post-`SetSettings`).
     Explicit,
+    ChatUserFallback(Option<ProjectId>),
 }
 
 /// État complet de l'espace `Settings` (`Providers`, `Connectors`, `AI-Guard`, `Isolation`, `Secrets`).
@@ -273,8 +274,13 @@ pub struct SettingsState {
     pub pane: SettingsPane,
     /// Profils fournisseurs.
     pub providers: Vec<ProviderProfileView>,
+    /// Portée explicitement choisie pour les profils (utilisateur par défaut).
+    pub provider_scope: Option<ProjectId>,
+    requested_profile_scopes: VecDeque<Option<ProjectId>>,
+    configuration_receipts: BTreeMap<(String, u64), Uuid>,
     /// Sélection dans `providers`.
     pub selected_provider: usize,
+    pub(crate) chat_profile_selection: Option<(String, u64)>,
     /// Comptes connecteurs (`Google Drive`, `OneDrive`, `Notion`).
     pub connectors: Vec<ConnectorView>,
     /// Métadonnées complémentaires (`client_profile`, `profile_ref`, `secret_ref_id`) par `account_id`.
@@ -289,6 +295,10 @@ pub struct SettingsState {
     pub policy_revision: Revision,
     /// Révision des réglages (`ReadSettings`).
     pub settings_revision: Revision,
+    /// Préférence de chat exacte lue dans la portée sélectionnée.
+    pub chat_default_profile: Option<Value>,
+    pub(crate) chat_default_profile_read: bool,
+    pub(crate) chat_user_default_profile: Option<Value>,
     /// Résumé de rétention lu depuis l'objet `retention_policy` de `ReadSettings`.
     pub retention_summary: Option<String>,
     /// Préavis de raccourcissement éventuel.
@@ -331,7 +341,11 @@ impl Default for SettingsState {
             load_state: SpaceLoadState::Empty,
             pane: SettingsPane::ProvidersAndModels,
             providers: Vec::new(),
+            provider_scope: None,
+            requested_profile_scopes: VecDeque::new(),
+            configuration_receipts: BTreeMap::new(),
             selected_provider: 0,
+            chat_profile_selection: None,
             connectors: Vec::new(),
             connector_extras: BTreeMap::new(),
             selected_connector: 0,
@@ -339,6 +353,9 @@ impl Default for SettingsState {
             isolation_mode: None,
             policy_revision: Revision::INITIAL,
             settings_revision: Revision::INITIAL,
+            chat_default_profile: None,
+            chat_default_profile_read: false,
+            chat_user_default_profile: None,
             retention_summary: None,
             pending_retention_notice: None,
             execution_pool_limit: None,
@@ -361,6 +378,24 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
+    /// Lit les profils de la portée choisie et conserve l’ordre des réponses.
+    pub(crate) fn request_profiles(
+        &mut self,
+        transport: Transport<'_>,
+        scope: Option<ProjectId>,
+    ) -> bool {
+        let sent = request_query(
+            transport,
+            OperationName::ListProviderProfiles,
+            scope,
+            Map::from_iter([("limit".into(), json!(50))]),
+        );
+        if sent {
+            self.requested_profile_scopes.push_back(scope);
+        }
+        sent
+    }
+
     /// Décrit les cibles de coffre disponibles pour `BeginSecretImport`.
     #[must_use]
     pub fn current_secret_target(
@@ -689,6 +724,7 @@ impl SettingsState {
                 None
             }
             BackendUpdate::Disconnected { reason } => {
+                self.requested_profile_scopes.clear();
                 self.requested_policy_scopes.clear();
                 self.requested_settings_scopes.clear();
                 self.load_state.mark_disconnected(reason);
@@ -709,6 +745,9 @@ impl SettingsState {
                         | OperationName::GetSecretReferenceStatus
                 ) =>
             {
+                if *operation == OperationName::ListProviderProfiles {
+                    let _ = self.requested_profile_scopes.pop_front();
+                }
                 if self.pop_is_stale_scope_reply(*operation, selected_project) {
                     return None;
                 }
@@ -882,6 +921,23 @@ impl SettingsState {
         sent
     }
 
+    pub(crate) fn request_chat_preferences(
+        &mut self,
+        transport: Transport<'_>,
+        project: Option<ProjectId>,
+    ) {
+        self.chat_default_profile_read = false;
+        self.chat_user_default_profile = None;
+        let _ = self.request_settings(transport, project);
+        if project.is_some() {
+            let (scope, payload) = settings_query_target(None);
+            if request_query(transport, OperationName::ReadSettings, scope, payload) {
+                self.requested_settings_scopes
+                    .push_back(SettingsScopeExpectation::ChatUserFallback(project));
+            }
+        }
+    }
+
     /// Efface les projections politique / réglages liées à l'ancien projet sélectionné (`Q19`).
     pub(crate) fn clear_project_scoped_cache(&mut self) {
         self.isolation_mode = None;
@@ -890,6 +946,10 @@ impl SettingsState {
         self.retention_summary = None;
         self.pending_retention_notice = None;
         self.execution_pool_limit = None;
+        self.chat_default_profile = None;
+        self.chat_default_profile_read = false;
+        self.chat_user_default_profile = None;
+        self.chat_profile_selection = None;
     }
 
     fn finalize_secret_import_into_vault(
@@ -1007,7 +1067,15 @@ impl SettingsState {
         selected_project: Option<ProjectId>,
     ) -> Option<String> {
         match operation {
-            OperationName::ListProviderProfiles => self.project_provider_profiles(result),
+            OperationName::ListProviderProfiles => {
+                if self
+                    .requested_profile_scopes
+                    .pop_front()
+                    .is_none_or(|scope| scope == self.provider_scope)
+                {
+                    self.project_provider_profiles(result);
+                }
+            }
             OperationName::GetProviderProfile => self.project_provider_detail(result),
             OperationName::ListConnectorAccounts => self.project_connector_accounts(result),
             OperationName::ReadGuardHealth => self.project_guard_health(result),
@@ -1020,15 +1088,23 @@ impl SettingsState {
                 }
                 self.project_policy_summary(result);
             }
-            OperationName::ReadSettings => {
-                if let Some(SettingsScopeExpectation::SelectedProject(req_scope)) =
-                    self.requested_settings_scopes.pop_front()
-                    && req_scope != selected_project
+            OperationName::ReadSettings => match self.requested_settings_scopes.pop_front() {
+                Some(SettingsScopeExpectation::SelectedProject(scope))
+                    if scope != selected_project =>
                 {
                     return None;
                 }
-                self.project_read_settings(result);
-            }
+                Some(SettingsScopeExpectation::ChatUserFallback(scope)) => {
+                    if scope == selected_project {
+                        self.chat_user_default_profile = result
+                            .get("chat_default_profile")
+                            .filter(|v| v.is_object())
+                            .cloned();
+                    }
+                    return None;
+                }
+                _ => self.project_read_settings(result),
+            },
             OperationName::GetSecretReferenceStatus => self.project_secret_ref_status(result),
             _ => {}
         }
@@ -1124,7 +1200,10 @@ impl SettingsState {
                         .get("model_policy")
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
-                    local_only: item.get("local_only").and_then(Value::as_bool),
+                    data_locality: item
+                        .get("data_locality")
+                        .and_then(Value::as_str)
+                        .map(sanitize_single_line),
                     placement: item
                         .get("placement")
                         .and_then(Value::as_str)
@@ -1160,30 +1239,46 @@ impl SettingsState {
     }
 
     fn project_provider_detail(&mut self, result: &Value) {
+        if let (Some(id), Some(version), Some(receipt)) = (
+            result.get("profile_id").and_then(Value::as_str),
+            result.get("profile_version").and_then(Value::as_u64),
+            result
+                .get("configuration_receipt_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .filter(|id| !id.is_nil()),
+        ) {
+            self.configuration_receipts
+                .insert((id.to_owned(), version), receipt);
+        }
         let Some(pid) = result.get("profile_id").and_then(Value::as_str) else {
             return;
         };
-        if let Some(existing) = self.providers.iter_mut().find(|p| p.profile_id == pid) {
+        if let Some(existing) = self.providers.iter_mut().find(|p| {
+            p.profile_id == pid
+                && result
+                    .get("profile_version")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|v| v == p.profile_version)
+        }) {
             if let Some(d) = result
                 .get("dialect")
                 .and_then(|v| v.as_str().or_else(|| v.get("kind").and_then(Value::as_str)))
             {
                 existing.dialect = Some(sanitize_single_line(d));
             }
-            if let Some(l) = result.get("local_only").and_then(Value::as_bool) {
-                existing.local_only = Some(l);
-            }
+            existing.data_locality = result
+                .get("data_locality")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line);
             if let Some(pl) = result.get("placement").and_then(Value::as_str) {
                 existing.placement = Some(sanitize_single_line(pl));
             }
             if let Some(h) = result.get("health").and_then(Value::as_str) {
                 existing.health = Some(sanitize_single_line(h));
             }
-            if let Some(outcome_summary) =
-                format_latest_probe_outcome(result.get("latest_probe_outcome"))
-            {
-                existing.latest_probe_outcome = Some(outcome_summary);
-            }
+            existing.latest_probe_outcome =
+                format_latest_probe_outcome(result.get("latest_probe_outcome"));
             if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
                 existing.revision = Revision::new(rev);
             }
@@ -1320,6 +1415,11 @@ impl SettingsState {
     }
 
     fn project_read_settings(&mut self, result: &Value) {
+        self.chat_default_profile_read = result.get("chat_default_profile").is_some();
+        self.chat_default_profile = result
+            .get("chat_default_profile")
+            .filter(|v| v.is_object())
+            .cloned();
         if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
             self.settings_revision = Revision::new(rev);
         }
@@ -1389,8 +1489,8 @@ fn format_latest_probe_outcome(raw: Option<&Value>) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
     let summary = match reason {
-        Some(r) => format!("{phase}:{outcome} ({r})"),
-        None => format!("{phase}:{outcome}"),
+        Some(r) => format!("{outcome} · {phase} ({r})"),
+        None => format!("{outcome} · {phase}"),
     };
     Some(sanitize_single_line(&summary))
 }
@@ -1432,29 +1532,36 @@ pub(crate) fn emit_settings_refresh_for_op(
 ) {
     match op {
         OperationName::SetProviderProfile | OperationName::TestProviderProfile => {
-            let mut profiles_q = Map::new();
-            profiles_q.insert(String::from("limit"), Value::from(50));
-            let _ = request_query(
-                transport,
-                OperationName::ListProviderProfiles,
-                None,
-                profiles_q,
-            );
-            if !aggregate_id.is_nil() {
-                let mut detail_q = Map::new();
-                detail_q.insert(
-                    String::from("profile_id"),
-                    Value::String(aggregate_id.to_string()),
+            let profile = settings_state
+                .as_ref()
+                .and_then(|cfg| cfg.providers.get(cfg.selected_provider))
+                .map(|p| (p.profile_id.clone(), p.profile_version));
+            let scope = settings_state.as_ref().and_then(|cfg| cfg.provider_scope);
+            if let Some(cfg) = settings_state {
+                let _ = cfg.request_profiles(transport, scope);
+            } else {
+                let _ = request_query(
+                    transport,
+                    OperationName::ListProviderProfiles,
+                    None,
+                    Map::from_iter([("limit".into(), json!(50))]),
                 );
-                detail_q.insert(
-                    String::from("profile_version"),
-                    Value::from(new_revision.as_u64().max(1)),
-                );
+            }
+            let target = if op == OperationName::TestProviderProfile {
+                profile
+            } else {
+                (!aggregate_id.is_nil())
+                    .then(|| (aggregate_id.to_string(), new_revision.as_u64().max(1)))
+            };
+            if let Some((id, version)) = target {
                 let _ = request_query(
                     transport,
                     OperationName::GetProviderProfile,
                     project_id,
-                    detail_q,
+                    Map::from_iter([
+                        ("profile_id".into(), json!(id)),
+                        ("profile_version".into(), json!(version)),
+                    ]),
                 );
             }
         }
@@ -1523,6 +1630,12 @@ pub(crate) fn on_selected_project_changed(
         return;
     }
     state.spaces.settings.clear_project_scoped_cache();
+    if state.spaces.settings.provider_scope.is_some() {
+        state.spaces.settings.provider_scope = next;
+        state.spaces.settings.providers.clear();
+        state.spaces.settings.configuration_receipts.clear();
+        let _ = state.spaces.settings.request_profiles(transport, next);
+    }
     if !state.fixture
         && matches!(state.connection, ConnectionBanner::Connected { .. })
         && (state.active_space == crate::state::Space::Settings
@@ -1542,6 +1655,50 @@ fn handle_settings_action_key(
     transport: Transport<'_>,
 ) -> KeyFlow {
     match code {
+        KeyCode::Char('p') => {
+            let scope = if state.spaces.settings.provider_scope.is_some() {
+                None
+            } else {
+                state.spaces.overview.selected_project
+            };
+            state.spaces.settings.provider_scope = scope;
+            state.spaces.settings.chat_profile_selection = None;
+            state.spaces.settings.providers.clear();
+            state.spaces.settings.configuration_receipts.clear();
+            state.spaces.settings.selected_provider = 0;
+            let _ = state.spaces.settings.request_profiles(transport, scope);
+            if scope.is_some() {
+                "Profils du projet sélectionné"
+            } else {
+                "Profils utilisateur"
+            }
+            .clone_into(&mut state.status_line);
+        }
+        KeyCode::Enter => {
+            if let Some(profile) = state
+                .spaces
+                .settings
+                .providers
+                .get(state.spaces.settings.selected_provider)
+            {
+                state.spaces.settings.chat_profile_selection =
+                    Some((profile.profile_id.clone(), profile.profile_version));
+                let payload = Map::from_iter([
+                    ("profile_id".into(), json!(profile.profile_id)),
+                    ("profile_version".into(), json!(profile.profile_version)),
+                ]);
+                let _ = request_query(
+                    transport,
+                    OperationName::GetProviderProfile,
+                    state.spaces.settings.provider_scope,
+                    payload,
+                );
+            }
+        }
+
+        KeyCode::Char('d') => queue_chat_default(state, false),
+        KeyCode::Char('D') => queue_chat_default(state, true),
+
         KeyCode::Char('r') => refresh_settings(state, transport),
         KeyCode::Char('t') => {
             state.spaces.settings.cycle_secret_target();
@@ -1691,14 +1848,8 @@ fn open_secret_entry_modal(state: &mut TuiState) {
 
 fn refresh_settings(state: &mut TuiState, transport: Transport<'_>) {
     let project_id = state.spaces.overview.selected_project;
-    let mut profiles_q = Map::new();
-    profiles_q.insert(String::from("limit"), Value::from(50));
-    let sent_profiles = request_query(
-        transport,
-        OperationName::ListProviderProfiles,
-        None,
-        profiles_q,
-    );
+    let scope = state.spaces.settings.provider_scope;
+    let sent_profiles = state.spaces.settings.request_profiles(transport, scope);
     let _ = request_query(
         transport,
         OperationName::ListConnectorAccounts,
@@ -1918,6 +2069,18 @@ fn queue_test_provider(state: &mut TuiState) {
         state.status_line = String::from("Aucun profil fournisseur sélectionné pour test");
         return;
     };
+    let Some(receipt) = state
+        .spaces
+        .settings
+        .configuration_receipts
+        .get(&(prof.profile_id.clone(), prof.profile_version))
+        .copied()
+    else {
+        state.status_line = String::from(
+            "Reçu de configuration requis : Entrée pour lire la version avant validation",
+        );
+        return;
+    };
     let mut payload = Map::new();
     payload.insert(
         String::from("profile_id"),
@@ -1941,15 +2104,10 @@ fn queue_test_provider(state: &mut TuiState) {
             "max_cost_usd_micros": 0
         }),
     );
-    let is_local_kind = matches!(
-        prof.provider_kind.as_str(),
-        "ollama" | "lmstudio" | "llama_cpp"
-    );
-    let locality = if prof.local_only == Some(true) || (prof.local_only.is_none() && is_local_kind)
-    {
-        "local_only"
-    } else {
-        "approved_remote"
+    let Some(locality @ ("local_only" | "approved_remote")) = prof.data_locality.as_deref() else {
+        state.status_line =
+            String::from("Localité du profil non fournie : relire sa version avant de tester");
+        return;
     };
     payload.insert(
         String::from("locality"),
@@ -1957,18 +2115,68 @@ fn queue_test_provider(state: &mut TuiState) {
     );
     payload.insert(
         String::from("mandate_ref"),
-        Value::String(String::from("tui:manual_validation")),
+        Value::String(receipt.to_string()),
     );
-    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(Some(&prof.profile_id), project_id);
+    let project_id: Option<ProjectId> = state.spaces.settings.provider_scope;
+    let aggregate_id = crate::backend::fresh_uuid();
     let confirm = PendingConfirmation::new(
         OperationName::TestProviderProfile,
         format!("{} (v{})", prof.profile_id, prof.profile_version),
         "Validation de configuration fournisseur (sans génération implicite)",
         project_id,
         aggregate_id,
-        prof.revision,
+        Revision::INITIAL,
         payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_chat_default(state: &mut TuiState, clear: bool) {
+    let patch = if clear {
+        json!({"operation":"clear"})
+    } else {
+        let Some(profile) = state
+            .spaces
+            .settings
+            .providers
+            .get(state.spaces.settings.selected_provider)
+        else {
+            state.status_line =
+                String::from("Choisir un profil exact avant de le définir par défaut");
+            return;
+        };
+        json!({"operation":"set","profile_id":profile.profile_id,"profile_version":profile.profile_version})
+    };
+    let project = state.spaces.overview.selected_project;
+    let Some(aggregate) = project
+        .map(|p| p.as_uuid())
+        .or(state.authority_generation.map(|g| g.as_uuid()))
+    else {
+        state.status_line =
+            String::from("Connexion et autorité requises pour définir le profil par défaut");
+        return;
+    };
+    let (scope_kind, scope_id) = project.map_or_else(
+        || ("user", "default".to_owned()),
+        |p| ("project", p.to_string()),
+    );
+    let confirm = PendingConfirmation::new(
+        OperationName::SetSettings,
+        scope_id.clone(),
+        if clear {
+            "Effacer le profil préféré du chat"
+        } else {
+            "Définir ce profil exact pour le chat"
+        },
+        project,
+        aggregate,
+        state.spaces.settings.settings_revision,
+        Map::from_iter([
+            ("scope_kind".into(), json!(scope_kind)),
+            ("scope_id".into(), json!(scope_id)),
+            ("patch".into(), json!({"chat_default_profile":patch})),
+        ]),
     );
     state.status_line = confirm.banner_line();
     state.spaces.settings.pending_confirm = Some(confirm);
@@ -1977,7 +2185,6 @@ fn queue_test_provider(state: &mut TuiState) {
 pub(crate) struct ProviderProfilePreset {
     pub(crate) dialect: &'static str,
     pub(crate) endpoint: &'static str,
-    pub(crate) locality: &'static str,
     pub(crate) is_local: bool,
     pub(crate) requires_secret_ref: bool,
 }
@@ -1987,42 +2194,36 @@ pub(crate) fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
         "openai" => ProviderProfilePreset {
             dialect: "openai_responses",
             endpoint: "https://api.openai.com/v1",
-            locality: "approved_remote",
             is_local: false,
             requires_secret_ref: true,
         },
         "anthropic" => ProviderProfilePreset {
             dialect: "anthropic_messages",
             endpoint: "https://api.anthropic.com",
-            locality: "approved_remote",
             is_local: false,
             requires_secret_ref: true,
         },
         "openai_compatible" => ProviderProfilePreset {
             dialect: "openai_chat_completions",
             endpoint: "https://api.openai.com/v1",
-            locality: "approved_remote",
             is_local: false,
             requires_secret_ref: false,
         },
         "lmstudio" => ProviderProfilePreset {
             dialect: "openai_chat_completions",
             endpoint: "http://127.0.0.1:1234/v1",
-            locality: "local_only",
             is_local: true,
             requires_secret_ref: false,
         },
         "llama_cpp" => ProviderProfilePreset {
             dialect: "openai_chat_completions",
             endpoint: "http://127.0.0.1:8080/v1",
-            locality: "local_only",
             is_local: true,
             requires_secret_ref: false,
         },
         _ => ProviderProfilePreset {
             dialect: "ollama_chat",
             endpoint: "http://127.0.0.1:11434",
-            locality: "local_only",
             is_local: true,
             requires_secret_ref: false,
         },
@@ -2110,7 +2311,7 @@ fn queue_set_provider_profile(state: &mut TuiState) {
                 pk,
                 p.model,
                 p.secret_ref,
-                p.local_only,
+                p.data_locality,
             )
         }
         None => (
@@ -2119,7 +2320,7 @@ fn queue_set_provider_profile(state: &mut TuiState) {
             String::from("ollama"),
             String::from("qwen3"),
             None,
-            Some(true),
+            Some(String::from("local_only")),
         ),
     };
     let preset = provider_profile_preset(&provider_kind);
@@ -2133,15 +2334,14 @@ fn queue_set_provider_profile(state: &mut TuiState) {
         }
         None => json!({ "kind": "none" }),
     };
-    let locality = if explicit_local == Some(true) || (explicit_local.is_none() && preset.is_local)
-    {
-        "local_only"
-    } else {
-        preset.locality
+    let Some(locality @ ("local_only" | "approved_remote")) = explicit_local.as_deref() else {
+        state.status_line =
+            String::from("Localité du profil non fournie : relire sa version avant de le modifier");
+        return;
     };
     let payload = build_set_provider_profile_payload(provider_kind, model, auth, locality, &preset);
 
-    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let project_id: Option<ProjectId> = state.spaces.settings.provider_scope;
     let aggregate_id = resolve_aggregate_id(Some(&profile_id), project_id);
     let confirm = PendingConfirmation::new(
         OperationName::SetProviderProfile,
@@ -2311,9 +2511,20 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l/Tab: panneau · r: relire · t/s: SecretImport · o: Connect · v/u: Profil · m: Isolation · g/G: Guard · A: Approuver · w: Pool",
+        "h/l/Tab: panneau · r: relire · p: portée profils · Entrée: sonde · d/D: profil préféré/effacer · t/s: SecretImport · o: Connect · v/u: Profil · m: Isolation · g/G: Guard · A: Approuver · w: Pool",
         caps,
     );
+}
+
+fn locality_label(value: Option<&str>, ascii: bool) -> String {
+    ascii_fold_opt(
+        ascii,
+        match value {
+            Some("local_only") => "Local uniquement",
+            Some("approved_remote") => "Distant autorisé",
+            _ => "Localité non fournie",
+        },
+    )
 }
 
 fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
@@ -2322,11 +2533,7 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
         .iter()
         .map(|p| {
             let dialect = p.dialect.as_deref().unwrap_or("non lu");
-            let local_tag = match p.local_only {
-                Some(true) => String::from("local_only"),
-                Some(false) => String::from("cloud/hybride"),
-                None => ascii_fold_opt(ascii, "localité n/c"),
-            };
+            let local_tag = locality_label(p.data_locality.as_deref(), ascii);
             let health = p
                 .latest_probe_outcome
                 .as_deref()
@@ -2334,16 +2541,8 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
                 .map_or_else(|| ascii_fold_opt(ascii, "non testé"), str::to_owned);
             let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
-                "{}:{} ({}) [{}] {short_id} {sep} {local_tag} {sep} {}",
-                p.provider_kind,
-                p.model,
-                p.profile_version_ref,
-                p.qualification,
-                if dialect == "non lu" {
-                    &health
-                } else {
-                    dialect
-                }
+                "{}:{} ({}) [{}] {short_id} {sep} {local_tag} {sep} {health} {sep} {dialect}",
+                p.provider_kind, p.model, p.profile_version_ref, p.qualification
             )
         })
         .collect()
@@ -2380,6 +2579,29 @@ fn connector_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
         .collect()
 }
 
+fn selected_provider_lines(cfg: &SettingsState, ascii: bool) -> Vec<Line<'static>> {
+    let Some(profile) = cfg.providers.get(cfg.selected_provider) else {
+        return Vec::new();
+    };
+    let mut lines = vec![
+        Line::from(locality_label(profile.data_locality.as_deref(), ascii)),
+        Line::from(profile.latest_probe_outcome.as_deref().map_or_else(
+            || ascii_fold_opt(ascii, "Issue de sonde non fournie"),
+            str::to_owned,
+        )),
+    ];
+    if cfg.chat_default_profile.as_ref().is_some_and(|p| {
+        p.get("profile_id").and_then(Value::as_str) == Some(profile.profile_id.as_str())
+            && p.get("profile_version").and_then(Value::as_u64) == Some(profile.profile_version)
+    }) {
+        lines.push(Line::from(ascii_fold_opt(ascii, "Préféré pour le chat")));
+    }
+    if let Some(dialect) = &profile.dialect {
+        lines.push(Line::from(dialect.clone()));
+    }
+    lines
+}
+
 fn draw_wide(
     frame: &mut Frame<'_>,
     body: Rect,
@@ -2393,6 +2615,20 @@ fn draw_wide(
     let (left, center, right) =
         split_wide_columns(body, state.inspector_open, (34, 34, 32), (50, 50));
     if let Some(area) = left {
+        let sections = ratatui::layout::Layout::vertical([
+            ratatui::layout::Constraint::Min(3),
+            ratatui::layout::Constraint::Length(8),
+        ])
+        .split(area);
+        draw_text_panel(
+            frame,
+            sections.get(1).copied().unwrap_or_default(),
+            " Profil sélectionné ",
+            selected_provider_lines(cfg, caps.ascii_only),
+            false,
+            caps,
+        );
+        let area = sections.first().copied().unwrap_or_default();
         draw_selectable_list(
             frame,
             area,
@@ -2446,18 +2682,33 @@ fn draw_narrow(
     let cfg = &state.spaces.settings;
     let caps = &state.capabilities;
     match cfg.pane {
-        SettingsPane::ProvidersAndModels => draw_selectable_list(
-            frame,
-            body,
-            &SelectableList {
-                title: " Profils Fournisseurs & Modèles ",
-                rows: prov_rows,
-                selected: cfg.selected_provider,
-                focused: true,
-                empty_label: "Aucun profil configuré (r: ListProviderProfiles)",
-            },
-            caps,
-        ),
+        SettingsPane::ProvidersAndModels => {
+            let sections = ratatui::layout::Layout::vertical([
+                ratatui::layout::Constraint::Min(3),
+                ratatui::layout::Constraint::Length(8),
+            ])
+            .split(body);
+            draw_text_panel(
+                frame,
+                sections.get(1).copied().unwrap_or_default(),
+                " Profil sélectionné ",
+                selected_provider_lines(cfg, caps.ascii_only),
+                false,
+                caps,
+            );
+            draw_selectable_list(
+                frame,
+                sections.first().copied().unwrap_or_default(),
+                &SelectableList {
+                    title: " Profils Fournisseurs & Modèles ",
+                    rows: prov_rows,
+                    selected: cfg.selected_provider,
+                    focused: true,
+                    empty_label: "Aucun profil configuré (r: ListProviderProfiles)",
+                },
+                caps,
+            );
+        }
         SettingsPane::ConnectorsOAuth => draw_selectable_list(
             frame,
             body,
@@ -2666,6 +2917,18 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         cfg.load_state.summary_for(ascii)
     ))];
     lines.extend(project_scope_lines(state));
+    if let Some(default) = &cfg.chat_default_profile {
+        lines.push(Line::from(sanitize_single_line(&format!(
+            "Profil préféré du chat : {} v{}",
+            default
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            default
+                .get("profile_version")
+                .map_or_else(|| "?".into(), Value::to_string)
+        ))));
+    }
     lines.push(Line::from(format!(
         "Fournisseurs : {}",
         cfg.providers.len()
@@ -2677,11 +2940,12 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} ({}) [{}|{}] qual={}{}",
+            "{mark}{} ({}) [{}|{}] {} qual={}{}",
             p.profile_id,
             p.profile_version_ref,
             p.provider_kind,
             p.model,
+            locality_label(p.data_locality.as_deref(), ascii),
             p.qualification,
             p.latest_probe_outcome
                 .as_deref()
@@ -2940,6 +3204,149 @@ mod tests {
     }
 
     #[test]
+    fn t_v2_tui_profile_scope_discards_late_user_page_after_project_switch() {
+        let mut cfg = SettingsState::default();
+        let project = unleash_domain::ProjectId::from_u128(23);
+        cfg.provider_scope = Some(project);
+        cfg.requested_profile_scopes.extend([None, Some(project)]);
+        cfg.project_query(
+            OperationName::ListProviderProfiles,
+            &json!({"profiles":[{
+                "profile_id":"old-user","profile_version":1,"data_locality":"approved_remote"
+            }]}),
+            Some(project),
+        );
+        assert!(cfg.providers.is_empty());
+        cfg.project_query(
+            OperationName::ListProviderProfiles,
+            &json!({"profiles":[{
+                "profile_id":"new-project","profile_version":2,"data_locality":"local_only"
+            }]}),
+            Some(project),
+        );
+        assert_eq!(cfg.providers.first().unwrap().profile_id, "new-project");
+        cfg.project_provider_detail(&json!({"profile_id":"new-project","profile_version":1,"data_locality":"approved_remote"}));
+        assert_eq!(
+            cfg.providers.first().unwrap().data_locality.as_deref(),
+            Some("local_only")
+        );
+    }
+
+    #[test]
+    fn t_v2_tui_chat_default_is_scoped_and_pins_exact_profile_without_pool_patch() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        let project = unleash_domain::ProjectId::from_u128(101);
+        state.spaces.overview.selected_project = Some(project);
+        state.authority_generation = Some(unleash_domain::AuthorityGeneration::from_u128(1));
+        state
+            .spaces
+            .settings
+            .project_read_settings(&json!({"revision":7,"chat_default_profile":null}));
+        state.spaces.settings.project_provider_profiles(&json!({"profiles":[{
+            "profile_id":"00000000-0000-4000-8000-000000000103","profile_version":4,"data_locality":"local_only"
+        }]}));
+        queue_chat_default(&mut state, false);
+        let confirmation = state.spaces.settings.pending_confirm.as_ref().unwrap();
+        assert_eq!(confirmation.target.aggregate_id, project.as_uuid());
+        assert_eq!(confirmation.target.project_id, Some(project));
+        assert_eq!(confirmation.target.expected_revision, Revision::new(7));
+        assert_eq!(
+            json!(confirmation.payload),
+            json!({
+                "scope_kind":"project","scope_id":project.to_string(),
+                "patch":{"chat_default_profile":{"operation":"set","profile_id":"00000000-0000-4000-8000-000000000103","profile_version":4}}
+            })
+        );
+        queue_chat_default(&mut state, true);
+        assert_eq!(
+            state
+                .spaces
+                .settings
+                .pending_confirm
+                .as_ref()
+                .unwrap()
+                .payload
+                .get("patch")
+                .unwrap(),
+            &json!({"chat_default_profile":{"operation":"clear"}})
+        );
+    }
+
+    #[test]
+    fn t_f02_rendered_terminal_keeps_locality_and_latest_probe_at_all_sizes() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Settings;
+        state.spaces.settings.project_provider_profiles(&json!({"profiles":[{
+            "profile_id":"render-v2","profile_version":1,"provider_kind":"ollama","model":"fixture",
+            "data_locality":"approved_remote","qualification":"required",
+            "latest_probe_outcome":{"phase":"generation_probe","outcome":"expired","reason":"queue deadline"}
+        }]}));
+        for (width, height) in [(160, 50), (100, 35), (80, 24)] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| super::draw(frame, frame.area(), &state))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(
+                text.contains("Distant autorisé"),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("expired"), "{width}x{height}: {text}");
+        }
+    }
+
+    #[test]
+    fn t_f02_canonical_locality_and_latest_probe_render_without_inference() {
+        for (locality, label) in [
+            (Some("local_only"), "Local uniquement"),
+            (Some("approved_remote"), "Distant autorisé"),
+            (None, "Localité non fournie"),
+        ] {
+            let mut cfg = SettingsState::default();
+            let mut profile = json!({
+                "profile_id": "profile-v2", "profile_version": 1,
+                "provider_kind": "ollama", "model": "fixture",
+                "qualification": "required", "local_only": true
+            });
+            if let Some(value) = locality {
+                profile
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("data_locality".into(), json!(value));
+            }
+            cfg.project_provider_profiles(&json!({"profiles":[profile]}));
+            let rows = provider_rows(&cfg, false).join("\n");
+            assert!(rows.contains(label), "{rows}");
+            cfg.project_provider_detail(&json!({
+                "profile_id":"profile-v2", "data_locality": "approved_remote",
+                "dialect":"ollama",
+                "latest_probe_outcome":{"phase":"generation_probe","state":"ended","outcome":"refused","reason":"inference_locality_unknown"}
+            }));
+            let rows = provider_rows(&cfg, false).join("\n");
+            assert!(rows.contains("Distant autorisé"), "{rows}");
+            assert!(rows.contains("inference_locality_unknown"), "{rows}");
+            cfg.project_provider_detail(&json!({
+                "profile_id":"profile-v2", "data_locality":"approved_remote",
+                "latest_probe_outcome":null
+            }));
+            assert!(
+                cfg.providers
+                    .first()
+                    .unwrap()
+                    .latest_probe_outcome
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn t_q10_tui_projects_latest_probe_outcome_on_refused_generation() {
         let mut state = TuiState::new(TerminalCapabilities::default());
         state.active_space = Space::Settings;
@@ -2995,5 +3402,49 @@ mod tests {
             lines.contains("inference_locality_unknown"),
             "TUI Settings must display latest_probe_outcome reason: {lines}"
         );
+    }
+    #[test]
+    fn t_v2_provider_validation_requires_actual_configuration_receipt_and_new_probe() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        let id = "00000000-0000-4000-8000-000000000103";
+        let receipt = "00000000-0000-4000-8000-000000000104";
+        state
+            .spaces
+            .settings
+            .project_provider_profiles(&json!({"profiles":[{
+                "profile_id":id,"profile_version":4,"data_locality":"local_only","revision":9
+            }]}));
+        queue_test_provider(&mut state);
+        assert!(state.spaces.settings.pending_confirm.is_none());
+        state.spaces.settings.project_provider_detail(&json!({
+            "profile_id":id,"profile_version":4,"data_locality":"local_only","configuration_receipt_id":receipt
+        }));
+        queue_test_provider(&mut state);
+        let confirm = state.spaces.settings.pending_confirm.as_ref().unwrap();
+        assert_eq!(confirm.payload.get("mandate_ref").unwrap(), &json!(receipt));
+        assert_eq!(confirm.target.expected_revision, Revision::INITIAL);
+        assert_ne!(confirm.target.aggregate_id.to_string(), id);
+        assert!(!confirm.target.aggregate_id.is_nil());
+    }
+    #[test]
+    fn t_v2_tui_chat_preference_discovery_emits_only_scoped_reads() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut settings = SettingsState::default();
+        settings.request_chat_preferences(Some(&tx), Some(ProjectId::from_u128(101)));
+        let mut reads = 0;
+        while let Ok(command) = rx.try_recv() {
+            assert!(matches!(
+                command,
+                crate::backend::BackendCommand::Query {
+                    operation: OperationName::ReadSettings,
+                    ..
+                }
+            ));
+            reads += 1;
+        }
+        assert_eq!(reads, 2);
+        assert!(!settings.chat_default_profile_read);
+        assert!(settings.chat_user_default_profile.is_none());
+        assert!(settings.pending_confirm.is_none());
     }
 }

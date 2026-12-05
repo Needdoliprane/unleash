@@ -99,6 +99,10 @@ impl WorktreeCleanliness {
 pub struct WorktreeEntry {
     /// Identifiant du worktree (ou chemin local si non nommé).
     pub worktree_id: String,
+    /// Identité de l’espace connue via `ListWorkspaces`, distincte du registre Git.
+    pub workspace_id: Option<String>,
+    /// Type d’espace déclaré (directory ou `git_worktree`), sans inférence de propreté.
+    pub workspace_kind: Option<String>,
     /// Branche associée (`branch_ref` complet ou court).
     pub branch: String,
     /// Chemin local affiché (assaini).
@@ -197,6 +201,32 @@ impl WorkspacesState {
                 refresh_workspaces(state, transport);
                 KeyFlow::Handled
             }
+            KeyCode::Char('a') => {
+                let project = state.spaces.overview.selected_project;
+                if project.is_some() {
+                    state.command_drawer =
+                        crate::spaces::command_form::CommandFormState::open_operation(
+                            state,
+                            OperationName::ReviseProject,
+                        );
+                    let _ =
+                        request_query(transport, OperationName::GetProject, project, Map::new());
+                    if let Some(drawer) = &mut state.command_drawer
+                        && let Some(index) = drawer
+                            .fields
+                            .iter()
+                            .position(|f| f.key == "adopt_workspace_path")
+                    {
+                        drawer.focused_field = index;
+                    }
+                    state.status_line = String::from(
+                        "Ajouter un espace : renseigner le chemin local dans la définition du projet",
+                    );
+                } else {
+                    state.status_line = String::from("Choisir un projet avant d’ajouter un espace");
+                }
+                KeyFlow::Handled
+            }
             KeyCode::Char('d') => {
                 request_workspace_diff(state, transport);
                 KeyFlow::Handled
@@ -271,7 +301,7 @@ impl WorkspacesState {
                 None
             }
             OperationName::ListWorktrees | OperationName::ListWorkspaces => {
-                self.project_worktrees_list(result);
+                self.project_worktrees_list(result, operation == OperationName::ListWorkspaces);
                 None
             }
             OperationName::GetWorkspaceDiff => {
@@ -347,7 +377,7 @@ impl WorkspacesState {
         }
     }
 
-    fn project_worktrees_list(&mut self, result: &Value) {
+    fn project_worktrees_list(&mut self, result: &Value, workspace_projection: bool) {
         if let Some(repo) = result.get("repo_id").and_then(Value::as_str) {
             self.repo_id = Some(sanitize_single_line(repo));
         }
@@ -364,11 +394,38 @@ impl WorkspacesState {
                 .worktrees
                 .get(self.selected_worktree)
                 .map(|w| w.worktree_id.clone());
+            let previous = std::mem::take(&mut self.worktrees);
             self.worktrees = arr
                 .iter()
                 .enumerate()
-                .map(|(i, item)| parse_worktree_item(i, item))
+                .map(|(i, item)| {
+                    let mut row = parse_worktree_item(i, item);
+                    if !workspace_projection
+                        && let Some(old) = previous
+                            .iter()
+                            .find(|old| old.worktree_id == row.worktree_id)
+                    {
+                        row.workspace_id.clone_from(&old.workspace_id);
+                        row.workspace_kind.clone_from(&old.workspace_kind);
+                    }
+                    row
+                })
                 .collect();
+            for old in previous {
+                let keep = if workspace_projection {
+                    old.workspace_id.is_none()
+                } else {
+                    old.workspace_kind.as_deref() == Some("directory")
+                };
+                if keep
+                    && !self
+                        .worktrees
+                        .iter()
+                        .any(|row| row.worktree_id == old.worktree_id)
+                {
+                    self.worktrees.push(old);
+                }
+            }
             restore_selection_by_id(
                 &self.worktrees,
                 previous_id.as_deref(),
@@ -400,22 +457,30 @@ impl WorkspacesState {
 fn parse_worktree_item(idx: usize, item: &Value) -> WorktreeEntry {
     let path = item
         .get("path")
+        .or_else(|| item.get("root_path"))
         .and_then(Value::as_str)
         .map_or_else(|| String::from("."), sanitize_single_line);
-    let worktree_id = item.get("worktree_id").and_then(Value::as_str).map_or_else(
-        || {
-            path.rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| format!("wt-{idx}"), sanitize_single_line)
-        },
-        sanitize_single_line,
-    );
+    let worktree_id = item
+        .get("worktree_id")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("workspace_id").and_then(Value::as_str))
+        .map_or_else(
+            || {
+                path.rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| format!("wt-{idx}"), sanitize_single_line)
+            },
+            sanitize_single_line,
+        );
     let branch = item
         .get("branch_ref")
         .or_else(|| item.get("branch"))
         .and_then(Value::as_str)
-        .map_or_else(|| String::from("HEAD détaché"), sanitize_single_line);
+        .map_or_else(
+            || String::from("Branche non observée"),
+            sanitize_single_line,
+        );
     let head_oid = item.get("head_oid").and_then(|v| {
         let fmt = v.get("format").and_then(Value::as_str)?;
         let hex = v.get("hex").and_then(Value::as_str)?;
@@ -437,6 +502,14 @@ fn parse_worktree_item(idx: usize, item: &Value) -> WorktreeEntry {
         .map_or_else(|| String::from("unknown"), sanitize_single_line);
     WorktreeEntry {
         worktree_id,
+        workspace_id: item
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        workspace_kind: item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
         branch,
         path,
         dirty: WorktreeCleanliness::from_value(item.get("dirty")),
@@ -453,6 +526,12 @@ fn parse_worktree_item(idx: usize, item: &Value) -> WorktreeEntry {
 
 fn refresh_workspaces(state: &mut TuiState, transport: Transport<'_>) {
     let project_id = state.spaces.overview.selected_project;
+    let _ = request_query(
+        transport,
+        OperationName::ListWorkspaces,
+        project_id,
+        Map::new(),
+    );
     let Some(repo_id) = state.spaces.workspaces.repo_id.clone() else {
         if let Some(pid) = project_id {
             let _ = request_query(transport, OperationName::GetProject, Some(pid), Map::new());
@@ -492,6 +571,10 @@ fn queue_retire_worktree(state: &mut TuiState) {
         state.status_line = String::from("Aucun worktree sélectionné à retirer");
         return;
     };
+    if wt.workspace_kind.as_deref() == Some("directory") {
+        state.status_line = String::from("Cet espace local ne désigne aucune copie Git à retirer");
+        return;
+    }
     let mut payload = Map::new();
     payload.insert(
         String::from("worktree_id"),
@@ -641,9 +724,22 @@ fn move_workspaces_selection(ws: &mut WorkspacesState, forward: bool) {
 
 fn request_workspace_diff(state: &mut TuiState, transport: Transport<'_>) {
     let project_id = state.spaces.overview.selected_project;
-    let mut payload = Map::new();
-    if let Some(repo_id) = &state.spaces.workspaces.repo_id {
-        payload.insert(String::from("repo_id"), Value::String(repo_id.clone()));
+    let selected = state
+        .spaces
+        .workspaces
+        .worktrees
+        .get(state.spaces.workspaces.selected_worktree);
+    if selected.is_some_and(|row| row.workspace_kind.as_deref() == Some("directory")) {
+        state.status_line = String::from("Choisir une copie Git pour consulter un diff");
+        return;
+    }
+    let Some(repo_id) = &state.spaces.workspaces.repo_id else {
+        state.status_line = String::from("Déclarer un dépôt pour consulter ses différences Git");
+        return;
+    };
+    let mut payload = Map::from_iter([("repo_id".into(), Value::String(repo_id.clone()))]);
+    if let Some(row) = selected {
+        payload.insert("worktree_id".into(), Value::String(row.worktree_id.clone()));
     }
     if request_query(
         transport,
@@ -652,43 +748,10 @@ fn request_workspace_diff(state: &mut TuiState, transport: Transport<'_>) {
         payload,
     ) {
         state.spaces.workspaces.pane = WorkspacesPane::Diff;
-        state.status_line = String::from("Workspaces : chargement du diff...");
+        state.status_line = String::from("Lecture du diff de la copie Git sélectionnée");
     } else {
         state.status_line = String::from("Transport indisponible : diff non demandé");
     }
-}
-
-/// Dessine l'espace `Workspaces` (`120x40` multi-panneaux, `80x24` compact).
-pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let Some((hdr, body, hints)) = split_space_frame(area) else {
-        return;
-    };
-    let ws = &state.spaces.workspaces;
-    let caps = &state.capabilities;
-
-    draw_space_header_bar(
-        frame,
-        hdr,
-        "Workspaces",
-        "Git, Worktrees, Diffs & Intégrations",
-        &ws.load_state,
-        caps,
-    );
-
-    let wt_rows = worktree_rows(ws, caps.ascii_only);
-    let diff_lines = diff_panel_lines(ws, caps.ascii_only);
-    if area.width >= 100 {
-        draw_wide(frame, body, state, &wt_rows, diff_lines);
-    } else {
-        draw_narrow(frame, body, state, &wt_rows, diff_lines);
-    }
-
-    draw_hints_bar(
-        frame,
-        hints,
-        "h/l/Tab: panneau · j/k: naviguer · r: ListWorktrees · d: diff · m: PrepareIntegration · x: RetireWorktree",
-        caps,
-    );
 }
 
 fn worktree_rows(ws: &WorkspacesState, ascii: bool) -> Vec<String> {
@@ -733,6 +796,38 @@ fn diff_panel_lines(ws: &WorkspacesState, ascii: bool) -> Vec<Line<'static>> {
     visible_slice(&ws.diff_lines, ws.diff_scroll, 30)
         .map(|(i, l)| Line::from(format!("{:>4} | {l}", i + 1)))
         .collect()
+}
+
+pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
+        return;
+    };
+    let ws = &state.spaces.workspaces;
+    let caps = &state.capabilities;
+
+    draw_space_header_bar(
+        frame,
+        hdr,
+        "Workspaces",
+        "Git, Worktrees, Diffs & Intégrations",
+        &ws.load_state,
+        caps,
+    );
+
+    let wt_rows = worktree_rows(ws, caps.ascii_only);
+    let diff_lines = diff_panel_lines(ws, caps.ascii_only);
+    if area.width >= 100 {
+        draw_wide(frame, body, state, &wt_rows, diff_lines);
+    } else {
+        draw_narrow(frame, body, state, &wt_rows, diff_lines);
+    }
+
+    draw_hints_bar(
+        frame,
+        hints,
+        "h/l/Tab: panneau · j/k: naviguer · r: ListWorktrees · d: diff · m: PrepareIntegration · x: RetireWorktree",
+        caps,
+    );
 }
 
 fn draw_wide(
@@ -919,4 +1014,41 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     }
     lines.extend(integration_lines(ws, ascii));
     lines
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use crate::terminal::TerminalCapabilities;
+    use serde_json::json;
+
+    #[test]
+    fn t_v2_directory_workspace_retains_identity_without_becoming_a_git_worktree() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.spaces.workspaces.project_worktrees_list(&json!({"items":[{
+            "workspace_id":"workspace-v2","worktree_id":null,"kind":"directory","root_path":"/fixture/project","revision":2
+        }]}),true);
+        let row = state.spaces.workspaces.worktrees.first().unwrap();
+        assert_eq!(row.workspace_id.as_deref(), Some("workspace-v2"));
+        assert_eq!(row.path, "/fixture/project");
+        assert_eq!(row.workspace_kind.as_deref(), Some("directory"));
+        assert_eq!(row.dirty, WorktreeCleanliness::Unknown);
+        queue_retire_worktree(&mut state);
+        assert!(state.spaces.workspaces.pending_confirm.is_none());
+        assert!(state.status_line.contains("aucune copie Git"));
+        state
+            .spaces
+            .workspaces
+            .project_worktrees_list(&json!({"items":[]}), false);
+        assert_eq!(
+            state.spaces.workspaces.worktrees.len(),
+            1,
+            "Git refresh preserves independent directory roots"
+        );
+        state
+            .spaces
+            .workspaces
+            .project_worktrees_list(&json!({"items":[]}), true);
+        assert!(state.spaces.workspaces.worktrees.is_empty());
+    }
 }

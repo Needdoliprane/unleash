@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::{OperationName, ReceiptState};
 
@@ -109,6 +109,10 @@ pub struct ConversationsState {
     pub selected_thread: usize,
     /// Messages du thread sélectionné.
     pub messages: Vec<MessageEntry>,
+    /// Tours IA observés avec provenance durable fournie par le daemon.
+    pub assistant_turns: Vec<Value>,
+    /// Invocation dont la révision exacte est en cours de lecture avant interruption.
+    pub pending_interruption: Option<(String, Option<ProjectId>)>,
     /// Décisions en attente ou enregistrées.
     pub decisions: Vec<DecisionEntry>,
     /// Sélection dans `decisions`.
@@ -168,6 +172,22 @@ impl ConversationsState {
                 state.status_line = String::from(
                     "Rédaction brouillon message (Esc: sauvegarder brouillon local sans envoi)",
                 );
+                KeyFlow::Handled
+            }
+            KeyCode::Enter => {
+                refresh_selected_conversation(state, transport);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('a') => {
+                state.command_drawer =
+                    crate::spaces::command_form::CommandFormState::open_operation(
+                        state,
+                        OperationName::SendHumanMessage,
+                    );
+                KeyFlow::Handled
+            }
+            KeyCode::Char('x') => {
+                request_assistant_interruption(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('c') => {
@@ -235,6 +255,36 @@ impl ConversationsState {
         match operation {
             OperationName::ListConversations => self.project_conversations(result),
             OperationName::GetConversation => self.project_messages(result),
+            OperationName::GetInvocation => {
+                if let Some((id, project_id)) = &self.pending_interruption {
+                    let invocation = result.get("invocation").unwrap_or(result);
+                    if invocation.get("invocation_id").and_then(Value::as_str) == Some(id.as_str())
+                        && let Some(revision) = invocation.get("revision").and_then(Value::as_u64)
+                        && let Ok(aggregate_id) = id.parse()
+                    {
+                        let confirmation = PendingConfirmation::new(
+                            OperationName::RequestInterruption,
+                            id.clone(),
+                            "Arrêter la réponse IA en cours",
+                            *project_id,
+                            aggregate_id,
+                            Revision::new(revision),
+                            Map::from_iter([
+                                ("target_kind".into(), json!("invocation")),
+                                ("target_id".into(), json!(id)),
+                                (
+                                    "reason".into(),
+                                    json!("Arrêt demandé depuis la conversation"),
+                                ),
+                            ]),
+                        );
+                        let banner = confirmation.banner_line();
+                        self.pending_confirm = Some(confirmation);
+                        self.pending_interruption = None;
+                        return Some(banner);
+                    }
+                }
+            }
             OperationName::ListDecisions => self.project_decisions(result),
             OperationName::ListAlerts => {
                 if let Some(arr) = result
@@ -314,6 +364,30 @@ impl ConversationsState {
     }
 
     fn project_messages(&mut self, result: &Value) {
+        let expected = self
+            .threads
+            .get(self.selected_thread)
+            .map(|t| t.thread_id.as_str());
+        let returned = result
+            .get("conversation")
+            .and_then(|c| c.get("conversation_id"))
+            .and_then(Value::as_str);
+        if returned.is_some() && returned != expected {
+            return;
+        }
+        self.assistant_turns = result
+            .get("assistant_turns")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(revision) = result
+            .get("conversation")
+            .and_then(|c| c.get("revision"))
+            .and_then(Value::as_u64)
+            && let Some(thread) = self.threads.get_mut(self.selected_thread)
+        {
+            thread.revision = Revision::new(revision);
+        }
         let Some(arr) = result
             .get("messages")
             .or_else(|| result.get("items"))
@@ -526,8 +600,62 @@ fn move_conversations_selection(conv: &mut ConversationsState, forward: bool) {
     }
 }
 
+fn refresh_selected_conversation(state: &mut TuiState, transport: Transport<'_>) {
+    if let Some(thread) = state
+        .spaces
+        .conversations
+        .threads
+        .get(state.spaces.conversations.selected_thread)
+    {
+        let payload = Map::from_iter([("conversation_id".into(), json!(thread.thread_id))]);
+        let _ = request_query(
+            transport,
+            OperationName::GetConversation,
+            state.spaces.overview.selected_project,
+            payload,
+        );
+    }
+}
+
+fn request_assistant_interruption(state: &mut TuiState, transport: Transport<'_>) {
+    let invocation = state
+        .spaces
+        .conversations
+        .assistant_turns
+        .iter()
+        .rev()
+        .find(|t| {
+            matches!(
+                t.get("state").and_then(Value::as_str),
+                Some("queued" | "running")
+            )
+        })
+        .and_then(|t| t.get("invocation_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(id) = invocation else {
+        state.status_line = String::from("Aucune réponse IA en cours dans ce fil");
+        return;
+    };
+    let project = state.spaces.overview.selected_project;
+    if request_query(
+        transport,
+        OperationName::GetInvocation,
+        project,
+        Map::from_iter([("invocation_id".into(), json!(id))]),
+    ) {
+        state.spaces.conversations.pending_interruption = Some((id, project));
+        state.status_line = String::from("Lecture de la révision de la réponse avant interruption");
+    }
+}
+
 fn refresh_conversations(state: &mut TuiState, transport: Transport<'_>) {
     let project_id = state.spaces.overview.selected_project;
+    state
+        .spaces
+        .settings
+        .request_chat_preferences(transport, project_id);
+    refresh_selected_conversation(state, transport);
     let sent = request_query(
         transport,
         OperationName::ListConversations,
@@ -587,7 +715,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l: panneau · j/k: naviguer · e: rédiger brouillon · s: envoyer · c: confirmer décision · r: relire",
+        "h/l: panneau · j/k: naviguer · Entrée/r: relire · e: rédiger · s: humain · a: réponse IA · x: arrêter · c: décision",
         caps,
     );
 }
@@ -681,13 +809,48 @@ fn message_lines(
     if conv.messages.is_empty() {
         lines.push(Line::from("Aucun message dans ce fil."));
     } else {
-        for msg in conv.messages.iter().take(12) {
+        for msg in conv
+            .messages
+            .iter()
+            .skip(conv.messages.len().saturating_sub(12))
+        {
             let cites = if msg.citations.is_empty() {
                 String::new()
             } else {
                 format!(" [refs: {}]", msg.citations.join(", "))
             };
             lines.push(Line::from(format!("[{}] {}{cites}", msg.author, msg.body)));
+        }
+    }
+    for turn in &conv.assistant_turns {
+        let text = |key| {
+            turn.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("non observé")
+        };
+        lines.push(Line::from(sanitize_single_line(&format!(
+            "IA [{}] {} · profil {} v{} · localité {} (observée {})",
+            text("state"),
+            text("model_id"),
+            text("profile_id"),
+            turn.get("profile_version")
+                .map_or_else(|| "?".into(), Value::to_string),
+            text("data_locality"),
+            text("observed_locality")
+        ))));
+        lines.push(Line::from(sanitize_single_line(&format!(
+            "invocation {} · tentative {} · durée {} ms · jetons entrée {} / sortie {}",
+            text("invocation_id"),
+            text("attempt_id"),
+            turn.get("latency_ms")
+                .map_or_else(|| "non observée".into(), Value::to_string),
+            turn.get("input_tokens")
+                .map_or_else(|| "non fournis".into(), Value::to_string),
+            turn.get("output_tokens")
+                .map_or_else(|| "non fournis".into(), Value::to_string)
+        ))));
+        if let Some(reason) = turn.get("reason").and_then(Value::as_str) {
+            lines.push(Line::from(sanitize_single_line(reason)));
         }
     }
     if let Some(live_text) = live_editor {
@@ -786,4 +949,80 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     lines.extend(message_lines(conv, live_edit.as_deref(), ascii));
     lines.extend(decision_alert_lines(conv, ascii));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::TerminalCapabilities;
+
+    #[test]
+    fn t_v2_tui_chat_stop_waits_for_exact_invocation_revision() {
+        let mut conv = ConversationsState::default();
+        let invocation = "00000000-0000-4000-8000-000000000103";
+        let project = ProjectId::from_u128(12);
+        conv.pending_interruption = Some((invocation.into(), Some(project)));
+        conv.project_query(
+            OperationName::GetInvocation,
+            &json!({
+                "invocation":{"invocation_id":invocation,"revision":9}
+            }),
+        );
+        let confirmation = conv.pending_confirm.as_ref().unwrap();
+        assert_eq!(confirmation.target.expected_revision, Revision::new(9));
+        assert_eq!(confirmation.target.project_id, Some(project));
+        assert_eq!(
+            confirmation.payload.get("target_kind").unwrap(),
+            "invocation"
+        );
+        assert_eq!(confirmation.payload.get("target_id").unwrap(), invocation);
+        assert!(conv.pending_interruption.is_none());
+    }
+
+    #[test]
+    fn t_v2_chat_projection_displays_assistant_provenance_and_reloads_revision() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.spaces.conversations.threads.push(ThreadSummary {
+            thread_id: "conversation-v2".into(),
+            title: "Question".into(),
+            visibility_scope: "project".into(),
+            mission_id: None,
+            revision: Revision::new(1),
+        });
+        state.spaces.conversations.project_messages(&json!({
+            "conversation":{"conversation_id":"conversation-v2","revision":4},
+            "messages":[{"message_id":"answer","author":"assistant","body":"Réponse persistée"}],
+            "assistant_turns":[{"state":"succeeded","profile_id":"profile","profile_version":3,
+                "model_id":"fixture-model","data_locality":"local_only","observed_locality":"local_machine",
+                "invocation_id":"invocation","attempt_id":"attempt","latency_ms":123,"input_tokens":8,"output_tokens":5}]
+        }));
+        let output = linear_lines(&state)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "[assistant] Réponse persistée",
+            "fixture-model",
+            "local_machine",
+            "123 ms",
+            "entrée 8 / sortie 5",
+            "invocation",
+            "attempt",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
+        assert_eq!(
+            state.spaces.conversations.threads.first().unwrap().revision,
+            Revision::new(4)
+        );
+        state.spaces.conversations.project_messages(&json!({
+            "conversation":{"conversation_id":"another","revision":9},"messages":[],"assistant_turns":[]
+        }));
+        assert_eq!(
+            state.spaces.conversations.messages.len(),
+            1,
+            "Late response for other thread ignored"
+        );
+    }
 }

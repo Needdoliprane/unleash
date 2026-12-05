@@ -69,6 +69,7 @@ struct RunDetailMeta {
     cost_summary: Option<String>,
     last_observation: Option<String>,
     events: Vec<RunEventEntry>,
+    step_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +159,7 @@ impl Workflows {
                 cost_summary: None,
                 last_observation: None,
                 events: Vec::new(),
+                step_lines: Vec::new(),
             });
         let cached = self.run_meta_cache.get(&id).cloned().or(list_seed);
         if let Some(meta) = &cached {
@@ -266,6 +268,7 @@ impl Workflows {
                 cost_summary: None,
                 last_observation: None,
                 events: Vec::new(),
+                step_lines: Vec::new(),
             });
             meta.version = sanitize_single_line(version);
             self.run_meta_cache.insert(detail.id, meta.clone());
@@ -298,6 +301,7 @@ impl Workflows {
             cost_summary: None,
             last_observation: None,
             events: Vec::new(),
+            step_lines: Vec::new(),
         });
         if let Some(st) = result.get("state").and_then(Value::as_str) {
             meta.state = sanitize_single_line(st);
@@ -311,6 +315,7 @@ impl Workflows {
         if let Some(cost) = result.get("cost_summary").and_then(Value::as_str) {
             meta.cost_summary = Some(sanitize_single_line(cost));
         }
+        meta.step_lines = run_step_lines(result);
         self.run_meta_cache.insert(rid, meta.clone());
         if let Some(page) = &mut self.page
             && let Some(detail) = &mut page.detail
@@ -378,6 +383,7 @@ impl Workflows {
                     cost_summary: None,
                     last_observation: None,
                     events: Vec::new(),
+                    step_lines: Vec::new(),
                 });
             entry.cost_summary = Some(cost);
         }
@@ -400,6 +406,7 @@ impl Workflows {
                     cost_summary: None,
                     last_observation: None,
                     events: Vec::new(),
+                    step_lines: Vec::new(),
                 });
             meta.events = evs;
             if let Some(obs) = last_obs {
@@ -641,18 +648,12 @@ impl Page {
                             width,
                             ascii_only,
                         )));
-                        for ev in meta.events.iter().take(rows.saturating_sub(5).max(3)) {
-                            let suffix = if ev.summary.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" {sep} {}", ev.summary)
-                            };
-                            lines.push(Line::from(fit(
-                                &format!("  #{} {}{suffix}", ev.sequence, ev.event_type),
-                                width,
-                                ascii_only,
-                            )));
-                        }
+                        lines.extend(
+                            meta.step_lines
+                                .iter()
+                                .map(|step| Line::from(fit(step, width, ascii_only))),
+                        );
+                        lines.extend(run_event_lines(meta, rows, width, ascii_only));
                     } else {
                         lines.push(Line::from(chrome("Coût : Coût inconnu")));
                     }
@@ -693,6 +694,29 @@ impl Page {
         }
         lines
     }
+}
+
+fn run_event_lines(
+    meta: &RunDetailMeta,
+    rows: usize,
+    width: usize,
+    ascii_only: bool,
+) -> Vec<Line<'static>> {
+    let sep = if ascii_only { "|" } else { "·" };
+    let mut lines = Vec::new();
+    for ev in meta.events.iter().take(rows.saturating_sub(5).max(3)) {
+        let suffix = if ev.summary.is_empty() {
+            String::new()
+        } else {
+            format!(" {sep} {}", ev.summary)
+        };
+        lines.push(Line::from(fit(
+            &format!("  #{} {}{suffix}", ev.sequence, ev.event_type),
+            width,
+            ascii_only,
+        )));
+    }
+    lines
 }
 
 fn send<T>(transport: Transport<'_>, command: BackendCommand) -> Read<T> {
@@ -775,4 +799,183 @@ fn error_line(label: &str, reason: &str, width: usize, ascii_only: bool) -> Line
         width,
         ascii_only,
     ))
+}
+
+fn run_step_lines(result: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(steps) = result.get("steps").and_then(Value::as_array) {
+        let coverage = result.get("steps_coverage");
+        let status = coverage
+            .and_then(|c| c.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("non fournie");
+        lines.push(format!(
+            "Étapes observées : {} · couverture {status}",
+            steps.len()
+        ));
+        for step in steps {
+            let text = |key| step.get(key).and_then(Value::as_str).unwrap_or("?");
+            lines.push(sanitize_single_line(&format!(
+                "{} · nœud {} · {} · tentative {} · rév {} · itérations {}",
+                text("step_id"),
+                text("definition_node_id"),
+                text("state"),
+                step.get("step_attempt")
+                    .map_or_else(|| "?".into(), Value::to_string),
+                step.get("revision")
+                    .map_or_else(|| "?".into(), Value::to_string),
+                step.get("iteration_vector")
+                    .map_or_else(|| "[]".into(), Value::to_string)
+            )));
+        }
+    }
+    if let Some(actions) = result.get("replay_actions").and_then(Value::as_array) {
+        for action in actions {
+            if let Some(node) = action.get("definition_node_id").and_then(Value::as_str) {
+                lines.push(sanitize_single_line(&format!(
+                    "Action {} · nœud {node} · {}",
+                    action
+                        .get("action_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    action
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("état non fourni")
+                )));
+            }
+            if let Some(outputs) = action.get("outputs") {
+                lines.extend(csv_report_output_lines(outputs));
+            }
+        }
+    }
+    if let Some(terminal) = result.get("terminal_observation").filter(|v| v.is_object()) {
+        lines.push(sanitize_single_line(&format!(
+            "Arrêt observé · nœud {} · {} · {}",
+            terminal
+                .get("definition_node_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            terminal.get("state").and_then(Value::as_str).unwrap_or("?"),
+            terminal
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("message non fourni")
+        )));
+    }
+    lines
+}
+
+fn csv_report_output_lines(outputs: &Value) -> Vec<String> {
+    if outputs.get("report_complete").is_none() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for (key, label) in [
+        ("report_complete", "CSV rapport complet observé"),
+        ("all_matched", "CSV correspondance totale observée"),
+        ("mutation_count", "CSV mutations observées"),
+        ("report_content_hash", "CSV contenu CAS"),
+        ("report_digest", "CSV empreinte du rapport"),
+        ("left_source_digest", "CSV source gauche"),
+        ("right_source_digest", "CSV source droite"),
+        ("data_revision_id", "CSV révision des données"),
+    ] {
+        if let Some(value) = outputs.get(key) {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            lines.push(sanitize_single_line(&format!("{label} : {text}")));
+        }
+    }
+    if let Some(summary) = outputs.get("summary") {
+        for (key, label) in [
+            ("counts", "CSV décomptes"),
+            ("amount_totals", "CSV montants exacts"),
+        ] {
+            if let Some(value) = summary.get(key) {
+                if let Some(values) = value.as_object() {
+                    for (name, value) in values {
+                        let text = value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_owned);
+                        lines.push(sanitize_single_line(&format!("{label} · {name} : {text}")));
+                    }
+                } else {
+                    lines.push(sanitize_single_line(&format!("{label} : {value}")));
+                }
+            }
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod v2_tests {
+    #[test]
+    fn t_v2_tui_run_steps_preserve_coordinates_and_report_partial_coverage() {
+        let lines = super::run_step_lines(&serde_json::json!({
+            "steps":[{"step_id":"step-7","definition_node_id":"csv-rows","state":"waiting","step_attempt":2,"revision":3,"iteration_vector":[4,1]}],
+            "steps_coverage":{"status":"truncated","limit":1000},
+            "replay_actions":[{"action_id":"action-leaf","definition_node_id":"csv-child","state":"observed"}],
+            "terminal_observation":{"definition_node_id":"stop","state":"failed","message":"Arrêt explicite"}
+        })).join("\n");
+        for expected in [
+            "step-7",
+            "csv-rows",
+            "waiting",
+            "tentative 2",
+            "rév 3",
+            "[4,1]",
+            "truncated",
+            "stop",
+            "Arrêt explicite",
+            "action-leaf",
+            "csv-child",
+            "observed",
+        ] {
+            assert!(lines.contains(expected), "{expected}: {lines}");
+        }
+    }
+    #[test]
+    fn t_v2_tui_csv_outputs_render_exact_observations_without_float_conversion() {
+        let amount = "170141183460469231731687303715884105727";
+        let result = serde_json::json!({"replay_actions":[{
+            "outputs":{"report_complete":true,"all_matched":false,"mutation_count":0,
+                "report_content_hash":"cas-retained","report_digest":"digest-retained",
+                "summary":{"counts":{"matched":2,"different":1},"amount_totals":{"left":amount,"right":"-9007199254740993"}}
+            }
+        }]});
+        let lines = super::run_step_lines(&result);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(180, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(lines.join("\n")),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        for expected in [
+            amount,
+            "-9007199254740993",
+            "rapport complet observé : true",
+            "correspondance totale observée : false",
+            "mutations observées : 0",
+            "different : 1",
+            "cas-retained",
+            "digest-retained",
+        ] {
+            assert!(screen.contains(expected), "{expected}: {screen}");
+        }
+        assert!(super::csv_report_output_lines(&serde_json::json!({})).is_empty());
+    }
 }

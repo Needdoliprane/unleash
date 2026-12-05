@@ -36,6 +36,7 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 pub mod configuration;
+pub mod conversation;
 pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
@@ -162,6 +163,12 @@ pub struct Cli {
 /// Sous-commandes principales de `unleash`.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Dialogue et réponses IA orchestrées par le daemon.
+    Conversation {
+        /// Opération sur les fils et leurs tours.
+        #[command(subcommand)]
+        action: conversation::ConversationCommand,
+    },
     /// Interroge `GetDaemonStatus`.
     Status,
     /// Interroge `GetHealth`.
@@ -565,6 +572,9 @@ async fn dispatch_connected_command(
         Commands::Project { action } => run_project_command(client, action).await,
         Commands::Process { action } => terminal::run_process_command(client, action).await,
         Commands::Provider { action } => provider::run_provider_command(client, action).await,
+        Commands::Conversation { action } => {
+            conversation::run_conversation_command(client, action).await
+        }
         Commands::Mission { action } => run_mission_command(client, action).await,
         Commands::Daemon { action } => run_daemon_command(client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
@@ -1080,6 +1090,33 @@ fn next_uuid() -> Uuid {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn t_v2_cli_conversation_command_accepts_exact_profile_and_policy() {
+        use clap::Parser;
+        assert!(
+            super::Cli::try_parse_from([
+                "unleash",
+                "conversation",
+                "send",
+                "--project-id",
+                "00000000-0000-4000-8000-000000000101",
+                "--conversation-id",
+                "00000000-0000-4000-8000-000000000102",
+                "--expected-revision",
+                "0",
+                "--body",
+                "Question",
+                "--profile-id",
+                "00000000-0000-4000-8000-000000000103",
+                "--profile-version",
+                "2",
+                "--model-policy",
+                "forbidden"
+            ])
+            .is_ok()
+        );
+    }
+
     use super::*;
 
     #[test]
