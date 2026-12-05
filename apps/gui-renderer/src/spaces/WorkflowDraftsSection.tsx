@@ -6,6 +6,7 @@ import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
 import { SmartField } from "../components/SmartField";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
+import { decodeWorkflowActionCatalogue } from "../components/workflows/visualWorkflowEditorModel";
 import {
   parseWorkflowSource,
   workflowLabel,
@@ -114,6 +115,13 @@ function decodeWorkflows(value: unknown): WorkflowCatalogRow[] {
     status: readString(rec, "status", "published"),
     digest: readString(rec, "digest", "—"),
   }));
+}
+
+function decodeDrafts(value: unknown) {
+  return {
+    workflows: decodeWorkflows(value),
+    actionCatalogue: decodeWorkflowActionCatalogue(value),
+  };
 }
 
 function decodeRuns(value: unknown): RunSummaryRow[] {
@@ -312,7 +320,11 @@ export function WorkflowDraftsSection({
         : null,
     [activeProject],
   );
-  const draftsRead = useIpcRead(transport, "ListWorkflows", draftsReq, decodeWorkflows, attempt);
+  const draftsRead = useIpcRead(transport, "ListWorkflows", draftsReq, decodeDrafts, attempt);
+  const actionCatalogue =
+    draftsRead.state === "ready"
+      ? draftsRead.data.actionCatalogue
+      : draftsRead.previousData?.actionCatalogue;
   const clearValidation = () => {
     draftEpoch.current += 1;
     setValidationReport(null);
@@ -549,7 +561,7 @@ export function WorkflowDraftsSection({
     workflowsRead.state === "ready" ? workflowsRead.data : (workflowsRead.previousData ?? []);
   const draftRows =
     draftsRead.state === "ready"
-      ? draftsRead.data.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
+      ? draftsRead.data.workflows.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
       : [];
   const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion?.id);
   const blockingCommand =
@@ -711,6 +723,7 @@ export function WorkflowDraftsSection({
             onSourceChange={updateSource}
             transport={transport}
             projectId={activeProject}
+            actionCatalogue={actionCatalogue ?? []}
             disabled={draftReadBusy || blockingCommand || stage !== "graph"}
             validated={validationPassed}
             onOpenAdvanced={() => {

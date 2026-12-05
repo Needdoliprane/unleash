@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
@@ -10,13 +10,17 @@ import { buildWorkflowGraph, parseWorkflowSource, workflowLabel } from "./workfl
 import {
   appendWorkflowNode,
   editWorkflowNode,
+  isWorkflowDraftPlaceholder,
   moveWorkflowNode,
   nextWorkflowNodeId,
   removeWorkflowNode,
+  workflowDraftPlaceholder,
   workflowNodeAt,
+  type WorkflowActionOption,
   type WorkflowDocument,
 } from "./visualWorkflowEditorModel";
 import { WorkflowGuardFields, WorkflowInputFields, WorkflowTextField } from "./WorkflowNodeFields";
+import { WorkflowRoleContract } from "./WorkflowRoleContract";
 import "./visualWorkflowEditor.css";
 
 const categories = [
@@ -43,6 +47,7 @@ export function VisualWorkflowEditor({
   onSourceChange,
   transport,
   projectId,
+  actionCatalogue = [],
   disabled = false,
   validated = false,
   onOpenAdvanced,
@@ -51,6 +56,7 @@ export function VisualWorkflowEditor({
   onSourceChange: (source: string) => void;
   transport: TransportAdapter;
   projectId: string | null;
+  actionCatalogue?: readonly WorkflowActionOption[];
   disabled?: boolean;
   validated?: boolean;
   onOpenAdvanced?: () => void;
@@ -64,7 +70,18 @@ export function VisualWorkflowEditor({
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
+  const picker = useRef<HTMLElement>(null);
+  const pickerTrigger = useRef<HTMLElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const focusInspector = useRef(false);
+  const closePicker = useCallback(() => {
+    setAdding(false);
+    pickerTrigger.current?.focus();
+  }, []);
+  function openPicker(trigger: Element) {
+    pickerTrigger.current = trigger instanceof HTMLElement ? trigger : null;
+    setAdding(true);
+  }
   const restoreNodeFocus = useCallback(() => {
     const candidates = panel.current
       ?.closest(".visual-workflow-editor")
@@ -74,12 +91,22 @@ export function VisualWorkflowEditor({
       : null;
     (selected ?? returnFocus.current)?.focus();
   }, [selectedPath]);
+  useLayoutEffect(() => {
+    if (adding) picker.current?.focus();
+    else if (focusInspector.current) {
+      focusInspector.current = false;
+      panel.current?.focus({ preventScroll: true });
+    }
+  }, [adding, selectedPath]);
   useEffect(() => {
-    const element = panel.current;
-    if (!selectedPath || !element) return;
+    if (!adding && !selectedPath) return;
     const close = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.stopPropagation();
+      if (adding) {
+        closePicker();
+        return;
+      }
       setSelectedPath(null);
       restoreNodeFocus();
     };
@@ -87,7 +114,7 @@ export function VisualWorkflowEditor({
     return () => {
       window.removeEventListener("keydown", close);
     };
-  }, [selectedPath, restoreNodeFocus]);
+  }, [adding, closePicker, selectedPath, restoreNodeFocus]);
   const query = useMemo<GuiQueryInput | null>(
     () =>
       projectId
@@ -98,19 +125,19 @@ export function VisualWorkflowEditor({
   const rolesRead = useIpcRead(transport, "SearchRoles", query, registryRows);
   const roles = rolesRead.state === "ready" ? rolesRead.data : [];
   const node = document && selectedPath ? workflowNodeAt(document, selectedPath) : null;
-  const operations =
-    graph?.nodes.flatMap((entry) => {
-      const value = asOptionalRecord(entry.technical?.operation);
-      return value && typeof value.id === "string"
-        ? [
-            {
-              value: value.id,
-              label: workflowLabel(value.id),
-              description: `Version ${String(readNumber(value, "version", 1))}`,
-            },
-          ]
-        : [];
-    }) ?? [];
+  const isPlaceholder = isWorkflowDraftPlaceholder(node);
+  const operations = actionCatalogue.map((entry) => ({
+    value: `${entry.id}@${String(entry.version)}`,
+    label: workflowLabel(entry.id),
+    keywords: [entry.id],
+    description: `Version ${String(entry.version)} · ${entry.executionLabel}`,
+    unavailableReason: entry.unavailableReason,
+  }));
+  const currentOperation = asOptionalRecord(node?.operation) ?? {};
+  const operationId = readString(currentOperation, "id");
+  const operationVersion = readNumber(currentOperation, "version", 1);
+  const operationKey = `${operationId}@${String(operationVersion)}`;
+  const selectedOperation = operations.find(({ value }) => value === operationKey);
   const references =
     graph?.nodes.flatMap((entry) =>
       typeof entry.technical?.id === "string"
@@ -120,6 +147,8 @@ export function VisualWorkflowEditor({
   const bindings = asOptionalRecord(document?.bindings) ?? {};
   const binding = readString(node ?? {}, "binding");
   const role = asOptionalRecord(asOptionalRecord(bindings[binding])?.role);
+  const roleId = readString(role ?? {}, "id");
+  const roleVersion = readNumber(role ?? {}, "version", 0);
   const guard = asOptionalRecord(document?.completion)?.success_when;
 
   if (!document || !graph)
@@ -141,16 +170,11 @@ export function VisualWorkflowEditor({
   }
   function add(kind: string) {
     const id = nextWorkflowNodeId(definition);
-    const stop = (suffix: string) => ({
-      id: `${id}.${suffix}`,
-      kind: "fail",
-      code: "REVIEW_REQUIRED",
-      message: "Définissez la suite de ce chemin.",
-    });
+    const stop = (suffix: string) => workflowDraftPlaceholder(`${id}.${suffix}`, "path");
     const fields: Record<string, WorkflowDocument> = {
       fail: { code: "STOP_REQUESTED", message: "Arrêt explicite du workflow." },
       action: {
-        operation: { id: operations[0]?.value ?? "", version: 1 },
+        operation: { id: "", version: 1 },
         contract_profile: { id: "", version: 1 },
         scope_key: "workspace",
         inputs: {},
@@ -159,7 +183,7 @@ export function VisualWorkflowEditor({
         retry_policy: "never",
       },
       task: {
-        binding: Object.keys(bindings)[0] ?? "",
+        binding: "",
         task_type: "execute_skill",
         scope_key: "workspace",
         inputs: {},
@@ -189,9 +213,12 @@ export function VisualWorkflowEditor({
         ? { ...next, schema_version: "unleash.workflow.v1.2" }
         : next,
     );
-    setAdding(false);
+    if (isPlaceholder) focusInspector.current = true;
+    closePicker();
     setNotice(
-      "Étape ajoutée. Sélectionnez-la pour renseigner ses paramètres, puis vérifiez le brouillon.",
+      isPlaceholder
+        ? "Étape définie. Renseignez ses paramètres, puis vérifiez le brouillon."
+        : "Étape ajoutée. Sélectionnez-la pour renseigner ses paramètres, puis vérifiez le brouillon.",
     );
   }
 
@@ -203,7 +230,7 @@ export function VisualWorkflowEditor({
       <WorkflowGraph
         graph={graph}
         title="Étapes du brouillon"
-        description="Ajoutez des étapes, puis sélectionnez un nœud pour le configurer. Les flèches suivent l’ordre déclaré."
+        description="Sélectionnez un nœud pour le configurer ou une flèche pour inspecter sa liaison."
         selectedNodeId={selectedPath}
         onSelectionChange={(path) => {
           setSelectedPath(path);
@@ -216,18 +243,20 @@ export function VisualWorkflowEditor({
               : null;
           setSelectedPath(entry.id);
           setAdding(false);
-          requestAnimationFrame(() => panel.current?.focus({ preventScroll: true }));
+          if (selectedPath === entry.id && !adding) panel.current?.focus({ preventScroll: true });
+          else focusInspector.current = true;
         }}
         toolbarActions={
           <Button
             className="control-button control-button-primary"
             isDisabled={disabled}
-            onPress={() => {
-              setAdding((open) => !open);
+            onPress={({ target }) => {
+              if (adding) closePicker();
+              else openPicker(target);
             }}
             aria-expanded={adding}
           >
-            Ajouter une étape
+            {isPlaceholder ? "Définir l’étape sélectionnée" : "Ajouter une étape"}
           </Button>
         }
       />
@@ -237,15 +266,15 @@ export function VisualWorkflowEditor({
         </p>
       ) : null}
       {adding ? (
-        <section className="visual-workflow-picker" aria-label="Choisir une étape">
+        <section
+          className="visual-workflow-picker"
+          aria-label="Choisir une étape"
+          tabIndex={-1}
+          ref={picker}
+        >
           <div className="visual-workflow-head">
             <h4>Quelle étape ajouter ?</h4>
-            <Button
-              className="control-button"
-              onPress={() => {
-                setAdding(false);
-              }}
-            >
+            <Button className="control-button" onPress={closePicker}>
               Fermer les types d’étapes
             </Button>
           </div>
@@ -298,7 +327,8 @@ export function VisualWorkflowEditor({
                 edit({ id });
               }}
             />
-            {node.kind === "fail" ? (
+            {isPlaceholder ? <p>{readString(node, "message")}</p> : null}
+            {node.kind === "fail" && !isPlaceholder ? (
               <>
                 <WorkflowTextField
                   label="Motif de l’arrêt"
@@ -320,22 +350,34 @@ export function VisualWorkflowEditor({
               <>
                 <SmartField
                   label="Opération de l’action"
-                  value={readString(asOptionalRecord(node.operation) ?? {}, "id")}
+                  value={selectedOperation?.value ?? operationId}
                   options={operations}
                   allowCustomValue
-                  onValueChange={(id) => {
-                    edit({ operation: { ...asOptionalRecord(node.operation), id } });
+                  onValueChange={(value) => {
+                    const match = actionCatalogue.find(
+                      (entry) => `${entry.id}@${String(entry.version)}` === value,
+                    );
+                    edit({
+                      operation: match
+                        ? { id: match.id, version: match.version }
+                        : { ...currentOperation, id: value },
+                    });
                   }}
-                  description="Les suggestions proviennent de cette définition. Le daemon vérifie l’opération et le contrat."
+                  description={
+                    selectedOperation?.description ??
+                    "Choisissez une version du catalogue ou saisissez sa référence exacte."
+                  }
+                  emptyMessage="Aucune opération trouvée dans le catalogue du daemon."
                 />
+                {selectedOperation?.unavailableReason ? (
+                  <p className="space-muted">{selectedOperation.unavailableReason}</p>
+                ) : null}
                 <WorkflowTextField
                   label="Version de l’opération"
                   type="number"
-                  value={readNumber(asOptionalRecord(node.operation) ?? {}, "version", 1)}
+                  value={operationVersion}
                   onChange={(version) => {
-                    edit({
-                      operation: { ...asOptionalRecord(node.operation), version: Number(version) },
-                    });
+                    edit({ operation: { ...currentOperation, version: Number(version) } });
                   }}
                 />
                 <WorkflowTextField
@@ -345,6 +387,9 @@ export function VisualWorkflowEditor({
                     edit({ contract_profile: { ...asOptionalRecord(node.contract_profile), id } });
                   }}
                 />
+                <p className="space-muted">
+                  Le contrat fixe les sorties utilisables par les étapes suivantes.
+                </p>
                 <WorkflowTextField
                   label="Version du contrat"
                   type="number"
@@ -369,7 +414,7 @@ export function VisualWorkflowEditor({
                     label: workflowLabel(entry.id),
                     description: `Version ${String(entry.version)}`,
                   }))}
-                  value={role ? `${readString(role, "id")}@${String(role.version)}` : ""}
+                  value={roleId && roleVersion ? `${roleId}@${String(roleVersion)}` : ""}
                   onValueChange={(value) => {
                     const selected = roles.find(
                       (entry) => `${entry.id}@${String(entry.version)}` === value,
@@ -400,8 +445,17 @@ export function VisualWorkflowEditor({
                   emptyMessage="Aucun rôle publié disponible dans ce projet."
                 />
                 <p className="space-muted">
-                  La compétence et sa politique sont celles de la version du rôle engagée.
+                  Le rôle choisi détermine la compétence et la politique modèle de cette étape.
                 </p>
+                {projectId && roleId && roleVersion > 0 ? (
+                  <WorkflowRoleContract
+                    key={`${projectId}:${roleId}@${String(roleVersion)}`}
+                    transport={transport}
+                    projectId={projectId}
+                    id={roleId}
+                    version={roleVersion}
+                  />
+                ) : null}
                 <label className="space-field">
                   <span>Type de travail</span>
                   <select
@@ -483,12 +537,7 @@ export function VisualWorkflowEditor({
                         ...(node.cases as unknown[]),
                         {
                           when: { op: "exists", path: "/input/ready" },
-                          then: {
-                            id,
-                            kind: "fail",
-                            code: "REVIEW_REQUIRED",
-                            message: "Définissez ce chemin.",
-                          },
+                          then: workflowDraftPlaceholder(id, "branch"),
                         },
                       ],
                     });
@@ -592,12 +641,7 @@ export function VisualWorkflowEditor({
                   edit({
                     branches: [
                       ...(node.branches as unknown[]),
-                      {
-                        id: nextWorkflowNodeId(definition, "branch"),
-                        kind: "fail",
-                        code: "REVIEW_REQUIRED",
-                        message: "Définissez ce chemin.",
-                      },
+                      workflowDraftPlaceholder(nextWorkflowNodeId(definition, "branch"), "branch"),
                     ],
                   });
                 }}
@@ -610,12 +654,10 @@ export function VisualWorkflowEditor({
                 className="control-button"
                 onPress={() => {
                   edit({
-                    after_batch: {
-                      id: nextWorkflowNodeId(definition, "batch"),
-                      kind: "fail",
-                      code: "REVIEW_REQUIRED",
-                      message: "Définissez le traitement après chaque lot.",
-                    },
+                    after_batch: workflowDraftPlaceholder(
+                      nextWorkflowNodeId(definition, "batch"),
+                      "batch",
+                    ),
                   });
                 }}
               >
@@ -670,11 +712,16 @@ export function VisualWorkflowEditor({
           <Button
             className="control-button"
             isDisabled={disabled}
-            onPress={() => {
-              setAdding(true);
+            aria-expanded={adding}
+            onPress={({ target }) => {
+              openPicker(target);
             }}
           >
-            Insérer une étape après
+            {isPlaceholder
+              ? "Définir cette étape"
+              : node.kind === "fail"
+                ? "Insérer une étape avant l’arrêt"
+                : "Insérer une étape après"}
           </Button>
         </aside>
       ) : null}

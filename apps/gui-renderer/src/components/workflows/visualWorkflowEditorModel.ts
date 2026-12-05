@@ -1,7 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
-import { asOptionalRecord, readString } from "../../spaces/shared";
+import { asOptionalRecord, readNumber, readOptionalString, readString } from "../../spaces/shared";
 
 export type WorkflowDocument = Record<string, unknown>;
+
+const actionExecutionLabels: ReadonlyMap<string, string> = new Map([
+  ["qualified_local_replay", "Exécution locale qualifiée"],
+  ["publication_only", "Publication seulement"],
+  ["unavailable", "Exécution indisponible"],
+]);
+
+export type WorkflowActionOption = {
+  id: string;
+  version: number;
+  executionLabel: string;
+  unavailableReason: string | null;
+};
+
+export function decodeWorkflowActionCatalogue(value: unknown): WorkflowActionOption[] {
+  const rows = asOptionalRecord(value)?.action_catalogue;
+  if (!Array.isArray(rows)) return [];
+  const operations = new Map<string, WorkflowActionOption>();
+  for (const raw of rows) {
+    const entry = asOptionalRecord(raw);
+    if (!entry) continue;
+    const id = readString(entry, "operation_id");
+    const version = readNumber(entry, "operation_version", 0);
+    if (!id || !Number.isSafeInteger(version) || version < 1) continue;
+    const support = readString(entry, "execution_support");
+    operations.set(`${id}@${String(version)}`, {
+      id,
+      version,
+      executionLabel: actionExecutionLabels.get(support) ?? "Exécution non renseignée",
+      unavailableReason:
+        support === "unavailable" ? readOptionalString(entry, "unavailable_reason") : null,
+    });
+  }
+  return [...operations.values()];
+}
+
+const placeholderMessages = {
+  path: "Définissez la suite de ce chemin.",
+  branch: "Définissez ce chemin.",
+  batch: "Définissez le traitement après chaque lot.",
+} as const;
+
+export function workflowDraftPlaceholder(id: string, type: keyof typeof placeholderMessages) {
+  return { id, kind: "fail", code: "REVIEW_REQUIRED", message: placeholderMessages[type] };
+}
+
+export function isWorkflowDraftPlaceholder(node: WorkflowDocument | null): boolean {
+  return (
+    node?.kind === "fail" &&
+    node.code === "REVIEW_REQUIRED" &&
+    Object.values(placeholderMessages).some((message) => message === node.message)
+  );
+}
 
 function parts(path: string): string[] {
   return path.startsWith("/body")
@@ -78,17 +131,22 @@ export function editWorkflowNode(
 
 export function nextWorkflowNodeId(document: WorkflowDocument, prefix = "step"): string {
   const ids = new Set<string>();
+  const start = `${prefix}.`;
   function collect(value: unknown) {
     if (Array.isArray(value)) value.forEach(collect);
     const record = asOptionalRecord(value);
     if (!record) return;
-    if (typeof record.id === "string") ids.add(record.id);
+    if (typeof record.id === "string" && record.id.startsWith(start)) {
+      // Replacing a provisional leaf preserves its ID, while its new children keep the generated stem.
+      const suffix = record.id.indexOf(".", start.length);
+      ids.add(suffix === -1 ? record.id : record.id.slice(0, suffix));
+    }
     Object.values(record).forEach(collect);
   }
   collect(document.body);
   let index = 1;
-  while (ids.has(`${prefix}.${String(index)}`)) index += 1;
-  return `${prefix}.${String(index)}`;
+  while (ids.has(`${start}${String(index)}`)) index += 1;
+  return `${start}${String(index)}`;
 }
 
 export function appendWorkflowNode(
@@ -98,28 +156,36 @@ export function appendWorkflowNode(
 ): WorkflowDocument {
   const path = selectedPath && workflowNodeAt(document, selectedPath) ? selectedPath : "/body";
   const keys = parts(path);
+  const selected = workflowNodeAt(document, path);
+  if (selected && isWorkflowDraftPlaceholder(selected)) {
+    return replaceAt(document, keys, {
+      ...node,
+      id: readString(selected, "id") || node.id,
+    }) as WorkflowDocument;
+  }
   const parent = at(document, keys.slice(0, -1));
-  if (Array.isArray(parent)) {
+  if (Array.isArray(parent) && keys.at(-2) === "steps") {
     const siblings: unknown[] = parent;
-    const index = Number(keys.at(-1));
+    const index = Number(keys.at(-1)) + (selected?.kind === "fail" ? 0 : 1);
     return replaceAt(document, keys.slice(0, -1), [
-      ...siblings.slice(0, index + 1),
+      ...siblings.slice(0, index),
       node,
-      ...siblings.slice(index + 1),
+      ...siblings.slice(index),
     ]) as WorkflowDocument;
   }
-  const selected = workflowNodeAt(document, path);
   if (selected?.kind === "sequence" && Array.isArray(selected.steps)) {
     const steps: unknown[] = selected.steps;
+    const firstStop = steps.findIndex((step) => asOptionalRecord(step)?.kind === "fail");
+    const index = firstStop === -1 ? steps.length : firstStop;
     return replaceAt(document, keys, {
       ...selected,
-      steps: [...steps, node],
+      steps: [...steps.slice(0, index), node, ...steps.slice(index)],
     }) as WorkflowDocument;
   }
   return replaceAt(document, keys, {
     id: nextWorkflowNodeId(document, "sequence"),
     kind: "sequence",
-    steps: selected ? [selected, node] : [node],
+    steps: selected ? (selected.kind === "fail" ? [node, selected] : [selected, node]) : [node],
   }) as WorkflowDocument;
 }
 
