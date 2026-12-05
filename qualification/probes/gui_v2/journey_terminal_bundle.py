@@ -310,6 +310,12 @@ def exercise_geometry(session, receipt):
                 measure = page.evaluate(GEOMETRY)
                 measure.update({"width":width,"theme":theme,"scale":scale})
                 receipt["geometry"].append(measure)
+                if width == 320 and theme == "dark" and scale == 200:
+                    # Preserve the physical viewport used for the glyph measurement.
+                    # The full-page capture below briefly scrolls the window to its top.
+                    name = "terminal-320-dark-text200-viewport.png"
+                    page.screenshot(path=str(session.out / name), animations="disabled")
+                    measure["viewport_capture"] = name
                 session.capture(f"terminal-{width}-{theme}-text{scale}")
                 assert measure["measurements"], measure
                 assert not measure["overlapRows"], measure
