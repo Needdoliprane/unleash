@@ -269,10 +269,8 @@
     10px Arial,
     Helvetica,
     sans-serif;
-  fill: currentColor;
-  stroke: var(--color-background);
-  stroke-width: 4px;
-  paint-order: stroke;
+  fill: var(--color-text-primary);
+  stroke: none;
 }
 .workflow-graph-node[data-state="running"] {
   border-color: var(--color-success);
@@ -306,4 +304,25 @@
 
 .workflow-run-csv-report :is(code, dd, h5) {
   overflow-wrap: anywhere;
+}
+
+.workflow-graph-link-label-background {
+  fill: var(--color-background);
+  fill-opacity: 1;
+  stroke: none;
+}
+.workflow-graph-label-help,
+.workflow-graph-edge-hint-slot {
+  margin: 0;
+  padding-inline: var(--space-4);
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+}
+.workflow-graph-edge-hint-slot {
+  min-block-size: 2rem;
+}
+.workflow-graph-edge-hint {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text-primary);
 }

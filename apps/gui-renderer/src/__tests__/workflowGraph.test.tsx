@@ -140,6 +140,67 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     expect(screen.queryByText("Ended", { exact: true })).not.toBeInTheDocument();
   });
 
+  it("peint un support couvrant le texte mesuré des liaisons", () => {
+    const previous = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+    Object.defineProperty(SVGElement.prototype, "getBBox", {
+      configurable: true,
+      value: () => ({ x: 10, y: 20, width: 40, height: 12 }),
+    });
+    try {
+      const graph = buildWorkflowGraph({ body: { id: "one", kind: "action" } });
+      if (!graph) throw new Error("Graphe attendu");
+      const { container } = render(<WorkflowGraph graph={graph} title="Libellés" />);
+      const backgrounds = container.querySelectorAll(".workflow-graph-link-label-background");
+      expect(backgrounds).toHaveLength(2);
+      expect(backgrounds[0]).toHaveAttribute("x", "7");
+      expect(backgrounds[0]).toHaveAttribute("y", "17");
+      expect(backgrounds[0]).toHaveAttribute("width", "46");
+      expect(backgrounds[0]).toHaveAttribute("height", "18");
+    } finally {
+      if (previous) Object.defineProperty(SVGElement.prototype, "getBBox", previous);
+      else Reflect.deleteProperty(SVGElement.prototype, "getBBox");
+    }
+  });
+
+  it.each([16, 18, 32])(
+    "garde les libellés lisibles selon la taille de texte réelle %s",
+    async (size) => {
+      const bounds = document.createElement("span").getBoundingClientRect();
+      const spy = vi
+        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: HTMLElement) {
+          return this.classList.contains("workflow-graph-text-meter")
+            ? new DOMRect(0, 0, size, size)
+            : bounds;
+        });
+      try {
+        const graph = buildWorkflowGraph({ body: { id: "one", kind: "action" } });
+        if (!graph) throw new Error("Graphe attendu");
+        const { container } = render(<WorkflowGraph graph={graph} title="Libellés" />);
+        const user = userEvent.setup();
+        await user.click(screen.getByRole("button", { name: "Réduire le graphe" }));
+        const label = container.querySelector(".workflow-graph-link-label");
+        expect(label).not.toBeNull();
+        if (size >= 18) expect(label).toBeVisible();
+        else {
+          expect(label).not.toBeVisible();
+          expect(screen.getByText(/libellés des liaisons.*survol/i)).toBeVisible();
+          const edge = screen.getByRole("button", { name: "Entrées du workflow → One · Début" });
+          edge.focus();
+          expect(await screen.findByRole("tooltip")).toHaveTextContent("Début");
+          await user.keyboard("{Enter}");
+          expect(
+            within(screen.getByTestId("workflow-graph-inspector")).getByRole("heading", {
+              name: "Début",
+            }),
+          ).toBeVisible();
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   it("accepte une définition absente ou en cours de rédaction", () => {
     expect(buildWorkflowGraph(null)).toBeNull();
     expect(buildWorkflowGraph({ name: "Factures" })).toBeNull();

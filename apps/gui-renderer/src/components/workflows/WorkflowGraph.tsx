@@ -159,6 +159,61 @@ function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
   );
 }
 
+function GraphLinkLabel({
+  label,
+  x,
+  y,
+  readable,
+  renderedFontSize,
+}: {
+  label: string;
+  x: number;
+  y: number;
+  readable: boolean;
+  renderedFontSize: number;
+}) {
+  const text = useRef<SVGTextElement>(null);
+  const [bounds, setBounds] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const node = text.current;
+    if (!node || typeof node.getBBox !== "function") return;
+    const box = node.getBBox();
+    if (
+      [box.x, box.y, box.width, box.height].every(Number.isFinite) &&
+      box.width > 0 &&
+      box.height > 0
+    )
+      setBounds({ x: box.x, y: box.y, width: box.width, height: box.height });
+  }, [label, x, y, readable]);
+  return (
+    <g
+      className="workflow-graph-link-label-group"
+      style={{ display: readable ? "inline" : "none" }}
+      data-readable={readable}
+      data-rendered-font-size={renderedFontSize}
+    >
+      {bounds ? (
+        <rect
+          className="workflow-graph-link-label-background"
+          aria-hidden="true"
+          x={bounds.x - 3}
+          y={bounds.y - 3}
+          width={bounds.width + 6}
+          height={bounds.height + 6}
+        />
+      ) : null}
+      <text className="workflow-graph-link-label" ref={text} x={x} y={y} textAnchor="middle">
+        {label}
+      </text>
+    </g>
+  );
+}
+
 type Selection = { kind: "node"; id: string } | { kind: "edge"; edge: WorkflowGraphEdge };
 
 export function WorkflowGraph({
@@ -190,6 +245,9 @@ export function WorkflowGraph({
   const origin = useRef<HTMLElement | SVGElement | null>(null);
   const drag = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [hintEdge, setHintEdge] = useState<WorkflowGraphEdge | null>(null);
+  const renderedLabelSize = 10 * textScale * zoom;
+  const labelsReadable = renderedLabelSize >= 9 - 0.0001;
   const [fitLimit, setFitLimit] = useState<string | null>(null);
   const [fitAnchor, setFitAnchor] = useState<{ left: number; top: number } | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -430,6 +488,19 @@ export function WorkflowGraph({
       <p className="workflow-graph-legend">
         Flèches pour parcourir · Entrée pour inspecter · Échap pour fermer
       </p>
+      {!labelsReadable ? (
+        <p id={`${id}-edge-label-help`} className="workflow-graph-label-help">
+          Les libellés des liaisons restent disponibles au survol, au focus et dans le détail
+          (Entrée).
+        </p>
+      ) : null}
+      <div className="workflow-graph-edge-hint-slot">
+        {hintEdge ? (
+          <p className="workflow-graph-edge-hint" role="tooltip">
+            {hintEdge.label}
+          </p>
+        ) : null}
+      </div>
       {fitLimit ? (
         <p className="space-muted" role="status">
           Vue partielle à 20 %, centrée sur {fitLimit}. Le graphe est trop étendu pour tenir à
@@ -524,6 +595,19 @@ export function WorkflowGraph({
                         tabIndex={0}
                         aria-label={`${from.label} → ${to.label} · ${edge.label}`}
                         aria-pressed={open}
+                        aria-describedby={labelsReadable ? undefined : `${id}-edge-label-help`}
+                        onMouseEnter={() => {
+                          setHintEdge(edge);
+                        }}
+                        onMouseLeave={(event) => {
+                          if (document.activeElement !== event.currentTarget) setHintEdge(null);
+                        }}
+                        onFocus={() => {
+                          setHintEdge(edge);
+                        }}
+                        onBlur={() => {
+                          setHintEdge(null);
+                        }}
                         onClick={(event) => {
                           origin.current = event.currentTarget;
                           setSelection({ kind: "edge", edge });
@@ -542,18 +626,17 @@ export function WorkflowGraph({
                           markerEnd={`url(#${marker})`}
                         />
                         <path className="workflow-graph-link-target" d={d} />
-                        <text
-                          className="workflow-graph-link-label"
+                        <GraphLinkLabel
+                          label={edge.label}
+                          readable={labelsReadable}
+                          renderedFontSize={renderedLabelSize}
                           x={(position(from).x + NODE_WIDTH + position(to).x) / 2}
                           y={
                             (position(from).y + position(to).y) / 2 +
                             NODE_HEIGHT / 2 -
                             (edge.loop ? -33 : 8)
                           }
-                          textAnchor="middle"
-                        >
-                          {edge.label}
-                        </text>
+                        />
                       </g>
                     );
                   })}
