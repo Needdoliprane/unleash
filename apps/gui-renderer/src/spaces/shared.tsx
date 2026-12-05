@@ -436,9 +436,9 @@ export function isSuccessReceiptState(state: CommandReceipt["state"]): boolean {
 }
 
 export type RunControlFeedbackState =
-  | { readonly kind: "pending"; readonly message: string }
-  | { readonly kind: "success"; readonly message: string }
-  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "pending"; readonly message: string; readonly details?: string }
+  | { readonly kind: "success"; readonly message: string; readonly details?: string }
+  | { readonly kind: "error"; readonly message: string; readonly details?: string }
   | {
       readonly kind: "outcome_unknown";
       readonly operation: "PauseRun" | "ResumeRun" | "CancelRun";
@@ -466,7 +466,16 @@ export async function executeRunControlWithRetry(
   },
 ): Promise<void> {
   const { op, projectId, runId, initialRevision, reason, setFeedback, onSuccess } = options;
-  setFeedback({ kind: "pending", message: `${op} en cours sur ${runId}…` });
+  const requestLabel = {
+    PauseRun: "Demande de pause",
+    ResumeRun: "Demande de reprise",
+    CancelRun: "Demande d’annulation",
+  }[op];
+  setFeedback({
+    kind: "pending",
+    message: `${requestLabel} en cours…`,
+    details: `${op} · run=${runId}`,
+  });
   let nextRev = initialRevision;
   for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
     try {
@@ -492,16 +501,19 @@ export async function executeRunControlWithRetry(
         command_id: attemptCommandId,
         payload: { reason },
       });
+      const receiptDetails = `${op} · run=${runId} · état du reçu=${receipt.state} · révision du reçu=${String(receipt.new_revision)} · cmd=${receipt.command_id} · reçu=${receipt.receipt_id}`;
       if (receipt.state === "rejected" || receipt.state === "blocked") {
         setFeedback({
           kind: "error",
-          message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
+          message: `${requestLabel} ${receipt.state === "rejected" ? "refusée" : "bloquée"}.`,
+          details: receiptDetails,
         });
         return;
       }
       setFeedback({
         kind: "success",
-        message: `${op} confirmé sur ${runId} (rév ${String(receipt.new_revision)}).`,
+        message: `${requestLabel} ${receipt.state === "accepted" ? "acceptée" : "traitée"}. L’état effectif est affiché dans le détail de l’exécution.`,
+        details: receiptDetails,
       });
       onSuccess();
       return;
@@ -776,7 +788,7 @@ export function RunControlFeedbackBanner({
   }
   if (feedback.kind === "outcome_unknown") {
     return (
-      <div className="space-mt-2" data-testid={testId}>
+      <div className="space-mt-2" data-testid={testId ?? "run-control-feedback"}>
         <OutcomeUnknownReceiptCard
           operation={feedback.operation}
           commandId={feedback.commandId}
@@ -794,9 +806,15 @@ export function RunControlFeedbackBanner({
         feedback.kind === "error" ? "space-error-box space-mt-2" : "space-receipt-card space-mt-2"
       }
       role={feedback.kind === "error" ? "alert" : "status"}
-      data-testid={testId}
+      data-testid={testId ?? "run-control-feedback"}
     >
       <span>{feedback.message}</span>
+      {feedback.details ? (
+        <details>
+          <summary>Détails de la demande</summary>
+          <p className="mono">{feedback.details}</p>
+        </details>
+      ) : null}
     </div>
   );
 }

@@ -164,6 +164,7 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
                          "canvas_count": detail.locator(".workflow-graph-canvas").count()})
         return observed
 
+    confirmation = {"status": "not_repeated", "reason": "Readback of existing controls"}
     if previous is None:
         detail.get_by_role("button", name="Démarrer le run", exact=True).click()
         check_state("running", "En cours")
@@ -179,7 +180,30 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
             admitted = wait_running_worker(socket, run_id)
             evidence.append({"state":"worker_running_before_cancel", "snapshot":admitted})
         detail.get_by_role("button", name="Annuler Run", exact=True).click()
+        feedback = detail.get_by_test_id("run-control-feedback")
+        expect(feedback).to_be_visible()
+        expect(feedback).to_contain_text("L’état effectif est affiché dans le détail de l’exécution.")
+        cancellation = next(call for call in reversed(session.bridge.calls)
+                            if call["command"] == "op_cancel_run"
+                            and call["input"]["aggregate_id"] == run_id
+                            and call["response"].get("ok"))
+        receipt = cancellation["response"]["value"]
+        messages = {
+            "accepted": "Demande d’annulation acceptée. L’état effectif est affiché dans le détail de l’exécution.",
+            "completed": "Demande d’annulation traitée. L’état effectif est affiché dans le détail de l’exécution.",
+        }
+        assert receipt["state"] in messages, receipt
+        expect(feedback).to_contain_text(messages[receipt["state"]])
+        visible_feedback = feedback.inner_text()
+        assert all(value not in visible_feedback for value in
+                   ("CancelRun", run_id, receipt["command_id"], receipt["receipt_id"], "rév ", "révision")), visible_feedback
         final = check_state("cancelled", "Annulé")
+        confirmation = {"status": "passed", "receipt_state": receipt["state"],
+                        "receipt_revision": receipt["new_revision"],
+                        "public_message": messages[receipt["state"]],
+                        "visible_feedback": visible_feedback,
+                        "observed_run_state": final["state"],
+                        "observed_run_revision": final["revision"]}
     else:
         final = check_state("cancelled", "Annulé")
     session.capture("run-cancelled-unified")
@@ -232,7 +256,10 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
               "gui_start_pause_resume_cancel", "single_graph", "cli_gui_state_agreement",
               "exact_step_state_overlay", "f03_terminal_connected", "invalid_structure_diagnostic_and_publication_blocked", "tui_read_cancelled", "zero_pageerror"], "run_id": run_id,
               "receipts": receipts, "observations": evidence,
-              "document": document, "invalid_structure": invalid_report, "node_assertions": node_assertions, "tui": tui_observed}
+              "document": document, "invalid_structure": invalid_report, "node_assertions": node_assertions,
+              "run_control_confirmation": confirmation, "tui": tui_observed}
+    if previous is None:
+        result["criteria"].append("public_confirmation_receipt_separated_from_observed_run_state")
     if not include_invalid_structure:
         result["criteria"].remove("invalid_structure_diagnostic_and_publication_blocked")
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

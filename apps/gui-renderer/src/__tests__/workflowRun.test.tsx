@@ -6,6 +6,11 @@ import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { ProjectContext } from "../ipc/projectContext";
 import { FixtureTransport } from "../test/fixtureTransport";
 import { App } from "../App";
+import {
+  executeRunControlWithRetry,
+  RunControlFeedbackBanner,
+  type RunControlFeedbackState,
+} from "../spaces/shared";
 import type {
   CommandReceipt,
   GuiCommandInput,
@@ -141,9 +146,9 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
       command_id: input.command_id,
       aggregate_id: runId,
       accepted_at: "2026-12-04T00:00:00Z",
-      new_revision: 4,
+      new_revision: 6,
       operation_id: null,
-      state: "completed",
+      state: "accepted",
       event_cursor: { stream_id: "00000000-0000-4000-8000-000000000002", sequence: 13 },
       result_ref: null,
     } satisfies CommandReceipt;
@@ -156,7 +161,7 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
       case "op_get_run":
         return Promise.resolve(
-          response({ ...prepared, state, revision: state === "paused" ? 3 : 4 }),
+          response({ ...prepared, state, revision: state === "paused" ? 3 : 7 }),
         );
       case "op_cancel_run":
         if (!("command_id" in input)) throw new Error("Commande d’annulation attendue.");
@@ -185,6 +190,17 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
     payload: { reason: "Annulation demandée depuis la fiche du run" },
   });
   expect(await screen.findByTestId("workflow-run-state")).toHaveTextContent("Annulé");
+  const feedback = screen.getByTestId("run-control-feedback");
+  expect(feedback).toHaveTextContent(
+    "Demande d’annulation acceptée. L’état effectif est affiché dans le détail de l’exécution.",
+  );
+  expect(within(feedback).queryByText(/confirmé sur/u)).not.toBeInTheDocument();
+  await user.click(within(feedback).getByText("Détails de la demande"));
+  expect(feedback).toHaveTextContent("révision du reçu=6");
+  expect(feedback).toHaveTextContent("CancelRun");
+  expect(feedback).toHaveTextContent(runId);
+  const detail = await openTechnicalRunDetails(user);
+  expect(detail.getByText("Révision du run").nextElementSibling).toHaveTextContent("7");
 });
 
 it("T-F005-001 (renderer) — prépare une version publiée et relit le run créé", async () => {
@@ -1285,3 +1301,68 @@ it("distingue la fin du rapprochement CSV de la concordance et montre les résul
   await userEvent.setup().click(within(result).getByText("Références du rapport observé"));
   expect(within(result).getByText("csv.data@2")).toBeVisible();
 });
+
+for (const [op, requestLabel] of [
+  ["PauseRun", "Demande de pause"],
+  ["ResumeRun", "Demande de reprise"],
+  ["CancelRun", "Demande d’annulation"],
+] as const) {
+  it.each(["accepted", "completed", "rejected", "blocked"] as const)(
+    `T-F014-012 — ${op} distingue le reçu %s de l’état effectif`,
+    async (receiptState) => {
+      const transport = new FixtureTransport({
+        queries: { GetRun: response({ ...run, state: "running", revision: 5 }) },
+        commands: {
+          [op]: {
+            receipt_id: "00000000-0000-4000-8000-000000000030",
+            command_id: "00000000-0000-4000-8000-000000000031",
+            aggregate_id: runId,
+            accepted_at: "2026-12-05T00:00:00Z",
+            new_revision: 6,
+            operation_id: null,
+            state: receiptState,
+            event_cursor: null,
+            result_ref: null,
+          },
+        },
+      });
+      const feedback: RunControlFeedbackState[] = [];
+      const onSuccess = vi.fn();
+      await executeRunControlWithRetry(transport, {
+        op,
+        projectId,
+        runId,
+        initialRevision: 5,
+        reason: "Test",
+        setFeedback: (next) => {
+          if (typeof next !== "function") feedback.push(next);
+        },
+        onSuccess,
+      });
+      expect(feedback[0] && "message" in feedback[0] ? feedback[0].message : null).toBe(
+        `${requestLabel} en cours…`,
+      );
+      const result = feedback.at(-1);
+      if (!result || result.kind === "outcome_unknown")
+        throw new Error("Retour de commande absent");
+      const ending = {
+        accepted: "acceptée",
+        completed: "traitée",
+        rejected: "refusée",
+        blocked: "bloquée",
+      }[receiptState];
+      expect(result.message).toBe(
+        `${requestLabel} ${ending}.${receiptState === "accepted" || receiptState === "completed" ? " L’état effectif est affiché dans le détail de l’exécution." : ""}`,
+      );
+      expect(onSuccess).toHaveBeenCalledTimes(
+        receiptState === "accepted" || receiptState === "completed" ? 1 : 0,
+      );
+      render(<RunControlFeedbackBanner feedback={result} onInspectReceipt={vi.fn()} />);
+      const banner = screen.getByTestId("run-control-feedback");
+      const details = within(banner).getByText("Détails de la demande").closest("details");
+      expect(details).not.toHaveAttribute("open");
+      expect(banner.querySelector("p.mono")).toHaveTextContent("révision du reçu=6");
+      expect(banner.querySelector("p.mono")).toHaveTextContent(op);
+    },
+  );
+}
