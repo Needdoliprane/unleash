@@ -172,23 +172,47 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
         )
         .unwrap();
 
+    let first_request = BeginMechanicalActionRequest {
+        definition_node_id: Some("observe-row".to_owned()),
+        run_id,
+        step_id,
+        replay_worker_id: worker_id,
+        lease_id: commit_1.lease.lease_id,
+        fence: fence_1,
+        action_type: "fixture.observe-row".to_owned(),
+        scope_key: "implementation".to_owned(),
+        provider_idempotency_key: "wf:observe-row:row-0".to_owned(),
+        payload_hash: Sha256Digest::from_bytes(b"row0"),
+    };
+    let mut invalid_request = first_request.clone();
+    invalid_request.definition_node_id = Some(" ".to_owned());
+    assert!(matches!(
+        f.store.begin_mechanical_replay_action(invalid_request),
+        Err(StoreError::InvalidArgument { .. })
+    ));
+    assert!(
+        f.store
+            .get_run_snapshot(run_id, project, None)
+            .unwrap()
+            .value
+            .replay_actions
+            .is_empty()
+    );
     let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = f
         .store
-        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
-            run_id,
-            step_id,
-            replay_worker_id: worker_id,
-            lease_id: commit_1.lease.lease_id,
-            fence: fence_1,
-            action_type: "fixture.observe-row".to_owned(),
-            scope_key: "implementation".to_owned(),
-            provider_idempotency_key: "wf:observe-row:row-0".to_owned(),
-            payload_hash: Sha256Digest::from_bytes(b"row0"),
-        })
+        .begin_mechanical_replay_action(first_request)
         .unwrap()
     else {
         panic!("expected Dispatched for row 0");
     };
+    let dispatch = f.store.get_run_snapshot(run_id, project, None).unwrap();
+    assert_eq!(
+        dispatch.value.replay_actions[0]
+            .definition_node_id
+            .as_deref(),
+        Some("observe-row")
+    );
+    assert_eq!(dispatch.value.replay_actions[0].state, "dispatching");
     f.store
         .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
             action_id: a0,
@@ -208,6 +232,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
     let BeginMechanicalActionOutcome::Dispatched { action_id: ab0, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -283,6 +308,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
     assert!(matches!(
         f.store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -299,6 +325,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
     assert!(matches!(
         f.store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -315,6 +342,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
     let BeginMechanicalActionOutcome::Dispatched { action_id: a1, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -347,6 +375,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
     let BeginMechanicalActionOutcome::Dispatched { action_id: ab1, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -407,6 +436,18 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
         i64::try_from(fence_2.as_u64()).unwrap()
     );
     assert_eq!(final_proj.value.replay_actions.len(), 4);
+    assert_eq!(
+        final_proj.value.replay_actions[0]
+            .definition_node_id
+            .as_deref(),
+        Some("observe-row")
+    );
+    assert_eq!(final_proj.value.replay_actions[0].state, "observed_success");
+    assert!(
+        final_proj.value.replay_actions[1]
+            .definition_node_id
+            .is_none()
+    );
 
     let inv_count: i64 = f
         .store
@@ -759,6 +800,7 @@ fn t_auto01_stale_fence_guards_abandon_effect_and_non_first_action_scope_freeze(
     } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -795,6 +837,7 @@ fn t_auto01_stale_fence_guards_abandon_effect_and_non_first_action_scope_freeze(
     let redispatch_abandoned =
         f.store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -915,6 +958,7 @@ fn t_b8_auto_pause_active_control_revision_does_not_race_item_progress() {
     let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -947,6 +991,7 @@ fn t_b8_auto_pause_active_control_revision_does_not_race_item_progress() {
     let BeginMechanicalActionOutcome::Dispatched { action_id: b0, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id,
             replay_worker_id: worker_id,
@@ -1085,6 +1130,7 @@ fn t_a01_102_cross_run_effect_barrier_blocks_unresolved_key_across_runs_in_same_
     } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id: run_a,
             step_id: state_a.step_id,
             replay_worker_id: state_a.worker.replay_worker_id,
@@ -1168,6 +1214,7 @@ fn t_a01_102_cross_run_effect_barrier_blocks_unresolved_key_across_runs_in_same_
     let err_b = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id: run_b,
             step_id: state_b.step_id,
             replay_worker_id: state_b.worker.replay_worker_id,
@@ -1748,6 +1795,7 @@ fn t_q15_fail_replay_run_forbids_failed_and_reservation_release_while_action_ope
     let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id: st.step_id,
             replay_worker_id: worker_id,

@@ -87,6 +87,8 @@ pub struct MechanicalReplayWorkerRow {
 /// Action mécanique durable journalisée dans `actions` (`origin_kind='replay'`).
 #[derive(Debug, Clone)]
 pub struct ReplayActionRecord {
+    /// Sorties métier réellement retenues avec ActionObservedSuccess.
+    pub outputs: Option<Value>,
     /// Identité d'action.
     pub action_id: ActionId,
     /// Step associé.
@@ -162,6 +164,8 @@ pub struct MechanicalReplayState {
 /// Requête transactionnelle d'ouverture d'un effet mécanique (`actions.state='dispatching'`).
 #[derive(Debug, Clone)]
 pub struct BeginMechanicalActionRequest {
+    /// Nœud AST exécuté, fourni explicitement par le harness lorsqu’il est connu.
+    pub definition_node_id: Option<String>,
     /// Run ciblé.
     pub run_id: RunId,
     /// Step ciblé.
@@ -507,6 +511,7 @@ impl UnleashStore {
                     replay_worker_id,
                     fence,
                     "outcome_unknown",
+                    None,
                 )?
                 .cursor),
             }
@@ -522,11 +527,83 @@ impl UnleashStore {
         &self,
         req: FinishMechanicalItemActionRequest,
     ) -> Result<EventCursor, StoreError> {
+        self.finish_mechanical_item_action_result(req, None)
+    }
+
+    /// Publie le rapport CAS et ses sorties dans la même transaction que le succès de l'action.
+    ///
+    /// # Errors
+    /// Refuse une sortie non objet, un rapport hors borne, un bail obsolète ou un objet corrompu.
+    pub fn finish_mechanical_item_action_with_report(
+        &self,
+        req: FinishMechanicalItemActionRequest,
+        mut outputs: Value,
+        report: Value,
+    ) -> Result<EventCursor, StoreError> {
+        if req.outcome_state != "observed_success" || !outputs.is_object() {
+            return Err(invalid(
+                "un rapport exige une observation de succès et des sorties objet",
+            ));
+        }
+        let bytes = canonicalize_to_vec(&report)?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(invalid("rapport mécanique au-delà de 32 MiB"));
+        }
+        let hash = Sha256Digest::from_bytes(&bytes);
+        outputs["report_content_hash"] = json!(hash);
+        if canonicalize_to_vec(&outputs)?.len() > 64 * 1024 {
+            return Err(invalid("sorties mécaniques au-delà de 64 KiB"));
+        }
+        let prepared = self.prepare_object(PrepareObjectRequest {
+            object_hash: hash,
+            byte_length: u64::try_from(bytes.len())
+                .map_err(|_| invalid("taille de rapport invalide"))?,
+            media_type: "application/json".to_owned(),
+            owner_kind: "action".to_owned(),
+            owner_id: req.action_id.to_string(),
+        })?;
+        if let Err(error) = self.write_prepared_object_bytes(&prepared, &bytes) {
+            let _ = self.release_pin(&prepared.pin_id);
+            return Err(error);
+        }
+        self.finish_mechanical_item_action_result(req, Some((outputs, prepared)))
+    }
+
+    fn finish_mechanical_item_action_result(
+        &self,
+        req: FinishMechanicalItemActionRequest,
+        result: Option<(Value, PreparedObjectHandle)>,
+    ) -> Result<EventCursor, StoreError> {
         validate_terminal_action_outcome(&req.outcome_state)?;
         let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        if let Some((_, handle)) = result.as_ref() {
+            if let Err(error) =
+                verify_object_file_before_publish(&cfg, &handle.relative_path, handle.object_hash)
+            {
+                let _ = self.release_pin(&handle.pin_id);
+                return Err(error);
+            }
+        }
+        let pin = result.as_ref().map(|(_, handle)| handle.pin_id.clone());
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
+            if let Some((_, handle)) = result.as_ref() {
+                tx_publish_owned_reference(
+                    tx,
+                    cfg.id_generator.as_ref(),
+                    now,
+                    &PublishObjectReferenceRequest {
+                        pin_id: handle.pin_id.clone(),
+                        object_hash: handle.object_hash,
+                        object_generation: handle.object_generation,
+                        owner_kind: "action".to_owned(),
+                        owner_id: req.action_id.to_string(),
+                        source_field: "outputs.report_content_hash".to_owned(),
+                    },
+                    daemon.authority_generation,
+                )?;
+            }
             let meta = tx_mark_replay_action_finished(
                 tx,
                 &cfg,
@@ -536,6 +613,7 @@ impl UnleashStore {
                 req.replay_worker_id,
                 req.fence,
                 &req.outcome_state,
+                result.as_ref().map(|(outputs, _)| outputs),
             )?;
             let mut last_cursor = meta.cursor;
             if req.outcome_state == "observed_success"
@@ -553,7 +631,13 @@ impl UnleashStore {
                 )?;
             }
             Ok(last_cursor)
-        })
+        });
+        if outcome.is_err()
+            && let Some(pin) = pin
+        {
+            let _ = self.release_pin(&pin);
+        }
+        outcome
     }
 
     /// Rattrape l'avancement du curseur `for_each_cursors` lorsqu'une interruption est survenue
@@ -637,6 +721,7 @@ impl UnleashStore {
                 req.replay_worker_id,
                 req.fence,
                 &req.outcome_state,
+                None,
             )?;
             if meta.step_id != req.step_id {
                 return Err(invalid(
@@ -1375,6 +1460,16 @@ fn tx_begin_replay_action(
     now: TimestampMs,
     req: &BeginMechanicalActionRequest,
 ) -> Result<BeginMechanicalActionOutcome, StoreError> {
+    if req
+        .definition_node_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "Une identité de nœud observée ne peut être vide".to_owned(),
+        });
+    }
     let run_str = req.run_id.to_string();
     let step_str = req.step_id.to_string();
     let worker_str = req.replay_worker_id.to_string();
@@ -1568,6 +1663,7 @@ fn tx_begin_replay_action(
         "ActionDispatchStarted",
         &json!({
             "action_id": action_id,
+            "definition_node_id": req.definition_node_id,
             "run_id": req.run_id,
             "step_id": req.step_id,
             "replay_worker_id": req.replay_worker_id,
@@ -1602,6 +1698,7 @@ fn tx_mark_replay_action_finished(
     replay_worker_id: ReplayWorkerId,
     fence: Fence,
     outcome_state: &str,
+    outputs: Option<&Value>,
 ) -> Result<FinishedActionMeta, StoreError> {
     let (run_str, step_str, state, rev_i64, fence_i64, proj_opt): (
         String,
@@ -1661,6 +1758,12 @@ fn tx_mark_replay_action_finished(
         "observed_failure" => "ActionObservedFailure",
         _ => "ActionOutcomeUnknown",
     };
+    let mut payload = json!({
+        "action_id": action_id, "run_id": run_str, "step_id": step_str, "state": outcome_state,
+    });
+    if let Some(outputs) = outputs {
+        payload["outputs"] = outputs.clone();
+    }
     let cursor = append_internal_event(
         tx,
         cfg,
@@ -1671,12 +1774,7 @@ fn tx_mark_replay_action_finished(
         next_rev,
         project,
         event_type,
-        &json!({
-            "action_id": action_id,
-            "run_id": run_str,
-            "step_id": step_str,
-            "state": outcome_state,
-        }),
+        &payload,
     )?;
     Ok(FinishedActionMeta {
         run_id: run_str.parse()?,
@@ -3579,6 +3677,7 @@ fn tx_promote_open_run_actions_to_unknown(
                 row.replay_worker_id,
                 fence,
                 "outcome_unknown",
+                None,
             )?;
         }
     }
@@ -4207,6 +4306,7 @@ fn read_replay_actions_conn(
     rows.into_iter()
         .map(|(aid, sid, wid, atype, idem, st, f_i64, disp, rev)| {
             Ok(ReplayActionRecord {
+                outputs: read_replay_action_outputs_conn(conn, &aid)?,
                 action_id: aid.parse()?,
                 step_id: sid.parse()?,
                 replay_worker_id: wid.parse()?,
@@ -4561,4 +4661,24 @@ fn invalid(msg: &str) -> StoreError {
         reason: None,
         message: msg.to_owned(),
     }
+}
+
+/// Retained exact outputs; absence never reconstructs a business result from an action status.
+pub(crate) fn read_replay_action_outputs_conn(
+    conn: &Connection,
+    action_id: &str,
+) -> Result<Option<Value>, StoreError> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.outputs') FROM events
+         WHERE aggregate_type='action' AND aggregate_id=?1
+           AND event_type='ActionObservedSuccess' AND payload_state='full'
+           AND json_type(payload_json,'$.outputs')='object'
+         ORDER BY sequence DESC LIMIT 1",
+            [action_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|text| serde_json::from_str(&text).map_err(StoreError::from))
+        .transpose()
 }

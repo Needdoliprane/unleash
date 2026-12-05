@@ -2779,7 +2779,7 @@ fn parse_evaluation_ref(raw: Option<&str>) -> Result<Uuid, StoreError> {
     parse_uuid(rest)
 }
 
-fn deterministic_version_uuid(registry_version_id: &str) -> Uuid {
+pub(crate) fn deterministic_version_uuid(registry_version_id: &str) -> Uuid {
     let digest = Sha256Digest::from_bytes(registry_version_id.as_bytes());
     let mut bytes = [0u8; 16];
     for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {

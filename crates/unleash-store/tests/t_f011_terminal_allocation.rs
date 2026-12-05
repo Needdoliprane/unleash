@@ -2025,3 +2025,238 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
     );
     assert_eq!(disposition_conserved_rows(&store), stable);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cohesive terminal lifecycle ownership and conservation witness"
+)]
+fn t_f011_010_host_retirement_requires_complete_stop_and_exact_incarnation() {
+    use terminal_allocations::terminal_lifecycle::TerminalHostExitObservation;
+    use unleash_store::security_recovery_ext::{ProcessStopObservationInput, StopProcessRequest};
+    struct RetirementCuts {
+        fault: FailAt,
+        race_armed: AtomicBool,
+        arrived: std::sync::atomic::AtomicUsize,
+        after_preparation: Barrier,
+    }
+    impl CutpointObserver for RetirementCuts {
+        fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
+            if point == StoreCutpoint::C10aAfterPrepPin && self.race_armed.load(Ordering::Acquire) {
+                self.arrived.fetch_add(1, Ordering::AcqRel);
+                self.after_preparation.wait();
+            }
+            self.fault.hit(point)
+        }
+    }
+    for (direct, clear, survivors) in [
+        (false, false, vec![]),
+        (true, false, vec![456]),
+        (true, true, vec![]),
+    ] {
+        let fault = Arc::new(RetirementCuts {
+            fault: FailAt {
+                armed: AtomicBool::new(false),
+                point: StoreCutpoint::C1BeforeCommandCommit,
+            },
+            race_armed: AtomicBool::new(false),
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            after_preparation: Barrier::new(3),
+        });
+        let (store, _config, clock, preparation, _directory) = fixture(fault.clone());
+        let terminal = 0xf011_f801;
+        store
+            .commit_command(request(&store, preparation.clone(), terminal))
+            .unwrap();
+        let initial = read(&store, terminal);
+        clock.set_utc_ms(100);
+        let marker = dispatch(&store, &initial);
+        store
+            .resolve_terminal_launch(resolution(&initial, marker))
+            .unwrap();
+        let resolved = read(&store, terminal);
+        clock.set_utc_ms(105);
+        let (launch, phase) =
+            launch_observation_state_fixture(&store, &resolved, marker, 101, 103, false);
+        store
+            .commit_terminal_launch_observation(launch, phase)
+            .unwrap();
+        let c = &resolved.context;
+        let revision = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT revision FROM actions WHERE action_id=?1",
+                    [c.action_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        store
+            .stop_process(StopProcessRequest {
+                command_id: unleash_domain::CommandId::from_u128(0xf011_f802),
+                request_id: RequestId::from_u128(0xf011_f802),
+                actor_id: c.actor_id.clone(),
+                authority_generation: c.authority_generation,
+                process_id: c.process_id,
+                process_run_uuid: c.process_run_uuid,
+                expected_revision: Revision::new(u64::try_from(revision).unwrap()),
+                reason: "synthetic store-only stop fixture".into(),
+            })
+            .unwrap();
+        store
+            .record_process_stop_observation(ProcessStopObservationInput {
+                process_id: c.process_id,
+                process_run_uuid: c.process_run_uuid,
+                project_id: PROJECT,
+                direct_exit_code: direct.then_some(0),
+                direct_exit_signal: None,
+                direct_exit_observed: direct,
+                group_signaled: true,
+                remaining_group_pids: survivors,
+                detached_or_unknown_descendants: vec![],
+                confirmed_group_clear: clear,
+                observation_note: "synthetic SQLite boundary, not a native exit proof".into(),
+            })
+            .unwrap();
+        let proof = TerminalHostExitObservation {
+            authority_generation: c.authority_generation,
+            terminal_id: c.terminal_id,
+            process_run_uuid: c.process_run_uuid,
+            host_id: c.host_id,
+            host_pid: 999,
+            host_boot_identity: "synthetic-boot".into(),
+            host_start_identity: "synthetic-start".into(),
+        };
+        let held = || {
+            store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+            "SELECT COUNT(*) FROM capacity_reservations WHERE state IN ('held','reconciling')",[],
+            |row|row.get::<_,i64>(0))?)
+                })
+                .unwrap()
+        };
+        if !direct || !clear {
+            assert!(store.stopped_terminal_host_candidates().unwrap().is_empty());
+            assert!(store.record_terminal_host_exit(proof).is_err());
+            assert_eq!(held(), 3, "partial and unknown preserve all physical holds");
+        } else {
+            assert_eq!(store.stopped_terminal_host_candidates().unwrap().len(), 1);
+            let mut wrong = proof.clone();
+            wrong.process_run_uuid = ProcessRunUuid::from_u128(0xf011_f803);
+            assert!(store.record_terminal_host_exit(wrong).is_err());
+            assert_eq!(
+                held(),
+                3,
+                "old or foreign incarnation cannot release capacity"
+            );
+            let mut independent = preparation;
+            independent.purpose_key = "independent-live-allocation".into();
+            store
+                .commit_command(request(&store, independent, 0xf011_f804))
+                .unwrap();
+            assert_eq!(held(), 6);
+            fault.fault.armed.store(true, Ordering::Release);
+            assert!(store.record_terminal_host_exit(proof.clone()).is_err());
+            assert_eq!(held(), 6, "failed publication rolls back every reservation");
+            let preparation_pins = || {
+                store.read_snapshot(|conn, _| Ok(conn.query_row(
+                "SELECT COUNT(*) FROM object_pins WHERE owner_kind='terminal_disposition_observation' AND state IN ('held','reconciling')",
+                [], |row| row.get::<_, i64>(0))?)).unwrap()
+            };
+            assert_eq!(
+                preparation_pins(),
+                0,
+                "rolled back proof preparation is released"
+            );
+            fault.fault.armed.store(false, Ordering::Release);
+            // Recreate a durable preparation left by an interrupted daemon,
+            // then use the real object recovery primitive to mark it reconciling.
+            let (orphan_hash, orphan_length): (String,i64)=store.read_snapshot(|conn,_| Ok(conn.query_row(
+                "SELECT p.object_hash,o.byte_length FROM object_pins p JOIN object_records o ON o.object_hash=p.object_hash AND o.object_generation=p.object_generation
+                 WHERE p.owner_kind='terminal_disposition_observation' AND p.owner_id=?1 ORDER BY p.rowid DESC LIMIT 1",
+                [c.terminal_id.to_string()],|row|Ok((row.get(0)?,row.get(1)?)))?)).unwrap();
+            let orphan = store
+                .prepare_object(PrepareObjectRequest {
+                    object_hash: orphan_hash.parse().unwrap(),
+                    byte_length: u64::try_from(orphan_length).unwrap(),
+                    media_type: "application/json".into(),
+                    owner_kind: "terminal_disposition_observation".into(),
+                    owner_id: c.terminal_id.to_string(),
+                })
+                .unwrap();
+            store.reconcile_objects_and_deletions().unwrap();
+            let orphan_state: String = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM object_pins WHERE pin_id=?1",
+                        [orphan.pin_id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(orphan_state, "reconciling");
+            fault.race_armed.store(true, Ordering::Release);
+            let barrier = Arc::new(Barrier::new(3));
+            let contenders = (0..2)
+                .map(|_| {
+                    let store = store.clone();
+                    let proof = proof.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store.record_terminal_host_exit(proof)
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fault.arrived.load(Ordering::Acquire) < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "both retirement callers must prepare a durable pin"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(
+                preparation_pins(),
+                3,
+                "both new preparations and the recovered orphan precede either retirement commit"
+            );
+            fault.after_preparation.wait();
+            let committed = contenders
+                .into_iter()
+                .map(|thread| thread.join().unwrap().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                committed.iter().filter(|result| result.is_some()).count(),
+                1
+            );
+            assert_eq!(
+                preparation_pins(),
+                0,
+                "losing concurrent proof preparation is released"
+            );
+            assert_eq!(held(), 3, "only the stopped allocation was released");
+            assert!(
+                store.record_terminal_host_exit(proof).unwrap().is_none(),
+                "replay is inert"
+            );
+            assert_eq!(held(), 3);
+            assert_eq!(
+                read(&store, terminal).state,
+                TerminalAllocationState::Retired
+            );
+            let retained = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM processes WHERE state='exited'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(retained, 1);
+        }
+    }
+}

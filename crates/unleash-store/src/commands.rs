@@ -27,8 +27,8 @@ use crate::policies_secrets::{
     tx_transition_alert, tx_transition_subject,
 };
 use crate::projects_settings::{
-    ProjectRepositorySpec, ProjectSourceSpec, SettingsPatch, SettingsScopeKind, tx_revise_project,
-    tx_set_settings,
+    ProjectRepositorySpec, ProjectRevisionSpec, ProjectSourceSpec, SettingsPatch,
+    SettingsScopeKind, tx_adopt_project_workspace, tx_revise_project, tx_set_settings,
 };
 use crate::recovery_ops::{
     ActionOutcomeDisposition, ApprovalDecision, tx_reconcile_action, tx_resolve_action_approval,
@@ -642,6 +642,13 @@ pub enum CommandMutation {
         repositories: Vec<ProjectRepositorySpec>,
         /// Paramètres JSON typés du projet.
         settings_json: Value,
+    },
+    /// Révise le projet et adopte explicitement un espace dans la même transaction.
+    ReviseProjectWithWorkspace {
+        /// Révision complète et autorisée du projet.
+        project: ProjectRevisionSpec,
+        /// Racine à adopter, déclarée dans cette révision.
+        root_path: String,
     },
     /// Met à jour les paramètres typés (`SetSettings` : Q-15 pool d'exécution + rétention Q-12).
     SetSettings {
@@ -1701,6 +1708,20 @@ pub(crate) fn tx_commit_command(
         ),
         _ => (None, None),
     };
+    let workspace_result = if matches!(
+        req.mutation,
+        CommandMutation::ReviseProjectWithWorkspace { .. }
+    ) {
+        generated_events.iter().find_map(|event| {
+            event
+                .payload
+                .get("adopted_workspace_id")
+                .and_then(Value::as_str)
+                .map(|id| format!("workspace:{id}"))
+        })
+    } else {
+        None
+    };
     let receipt = CommandReceipt {
         receipt_id,
         command_id: req.envelope.command_id,
@@ -1720,6 +1741,7 @@ pub(crate) fn tx_commit_command(
             .or(service_launch_result)
             .or(model_selection_result)
             .or(model_policy_result)
+            .or(workspace_result)
             .or(release_result)
             .or_else(|| {
                 if matches!(req.mutation, CommandMutation::SetProviderProfile { .. }) {
@@ -2805,6 +2827,20 @@ fn apply_command_mutation(
             sources,
             repositories,
             settings_json,
+        }
+        | CommandMutation::ReviseProjectWithWorkspace {
+            project:
+                ProjectRevisionSpec {
+                    project_id,
+                    name,
+                    description,
+                    weight,
+                    primary_root_path,
+                    sources,
+                    repositories,
+                    settings_json,
+                },
+            ..
         } => {
             let new_rev = tx_revise_project(
                 tx,
@@ -2820,9 +2856,30 @@ fn apply_command_mutation(
                 repositories,
                 settings_json,
             )?;
+            let workspace_id = if let CommandMutation::ReviseProjectWithWorkspace {
+                project,
+                root_path,
+            } = mutation
+            {
+                Some(tx_adopt_project_workspace(
+                    tx,
+                    now_ms,
+                    project,
+                    root_path,
+                    &config.id_generator.new_uuid().to_string(),
+                )?)
+            } else {
+                None
+            };
             let mut payload = Map::new();
             payload.insert("name".to_owned(), Value::String(name.clone()));
             payload.insert("weight".to_owned(), Value::Number((*weight).into()));
+            if let Some(workspace_id) = workspace_id {
+                payload.insert(
+                    "adopted_workspace_id".to_owned(),
+                    Value::String(workspace_id),
+                );
+            }
             generated_events.push(EventAppendSpec {
                 event_type: "ProjectRevised".to_owned(),
                 aggregate_type: AggregateKind::Project,
@@ -2878,6 +2935,7 @@ fn apply_command_mutation(
             }
             let new_rev = tx_set_settings(
                 tx,
+                envelope.authority_generation,
                 now_ms,
                 expected_rev,
                 cmd_id,

@@ -16,6 +16,11 @@ use unleash_protocol::{
 };
 use uuid::Uuid;
 
+use unleash_protocol::workflow_step::{
+    MAX_RUN_STEP_PROJECTIONS, WorkflowStepProjection, WorkflowStepsCoverage,
+    WorkflowStepsCoverageStatus, WorkflowTerminalEventType, WorkflowTerminalObservation,
+};
+
 use crate::{DaemonStateRow, StoreConfig, StoreError, commands, workflow_run_plan};
 
 /// Durable automation binding metadata associated with an operational run.
@@ -82,6 +87,12 @@ pub struct ReplayWorkerProjection {
 /// Durable mechanical replay action recorded on a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReplayActionProjection {
+    /// Retained observed business outputs, including a real report reference when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<Value>,
+    /// Explicit AST leaf from the retained dispatch observation, never inferred from an effect key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition_node_id: Option<String>,
     /// Action identity.
     pub action_id: String,
     /// Step identity.
@@ -127,6 +138,13 @@ pub struct WorkflowRunProjection {
     /// Pinned automation run metadata when the run originates from an automation version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation: Option<AutomationRunMetadataProjection>,
+    /// Exact durable activations, without extrapolating state from the run.
+    pub steps: Vec<WorkflowStepProjection>,
+    /// Completeness and bound of the included durable activations.
+    pub steps_coverage: WorkflowStepsCoverage,
+    /// Retained local terminal event that explicitly identifies a definition node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_observation: Option<WorkflowTerminalObservation>,
     /// Durable `for_each` iteration cursors when active on the run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub for_each_cursors: Vec<ForEachCursorProjection>,
@@ -194,6 +212,8 @@ pub(crate) fn get_run_conn(
         },
     )?;
     let replay = load_replay_run_projection_details(conn, run)?;
+    let (steps, steps_coverage) = load_step_projection(conn, run)?;
+    let terminal_observation = load_terminal_observation(conn, run)?;
     Ok(WorkflowRunProjection {
         run_id: run,
         project_id: project,
@@ -205,11 +225,150 @@ pub(crate) fn get_run_conn(
         revision,
         purpose,
         plan,
+        steps,
+        steps_coverage,
+        terminal_observation,
         automation: replay.automation,
         for_each_cursors: replay.for_each_cursors,
         replay_workers: replay.replay_workers,
         replay_actions: replay.replay_actions,
     })
+}
+
+fn load_step_projection(
+    conn: &Connection,
+    run: RunId,
+) -> Result<(Vec<WorkflowStepProjection>, WorkflowStepsCoverage), StoreError> {
+    let limit = usize::from(MAX_RUN_STEP_PROJECTIONS);
+    let mut statement = conn.prepare(
+        "SELECT step_id,definition_node_id,iteration_id,iteration_vector,step_attempt,state,revision
+         FROM step_instances WHERE run_id=?1
+         ORDER BY definition_node_id,iteration_vector,step_attempt,step_id LIMIT ?2",
+    )?;
+    let mut rows = statement.query(params![
+        run.to_string(),
+        i64::from(MAX_RUN_STEP_PROJECTIONS) + 1
+    ])?;
+    let mut steps = Vec::new();
+    let mut status = WorkflowStepsCoverageStatus::Complete;
+    while let Some(row) = rows.next()? {
+        if steps.len() == limit {
+            status = WorkflowStepsCoverageStatus::Truncated;
+            break;
+        }
+        let step_id: String = row.get(0)?;
+        let iteration_id: Option<String> = row.get(2)?;
+        let iteration_vector: String = row.get(3)?;
+        let state: String = row.get(5)?;
+        let step = WorkflowStepProjection {
+            step_id: stored(&step_id, "step_id")?,
+            definition_node_id: row.get(1)?,
+            iteration_id: iteration_id
+                .as_deref()
+                .map(|value| stored(value, "iteration_id"))
+                .transpose()?,
+            iteration_vector: serde_json::from_str(&iteration_vector).map_err(|error| {
+                StoreError::InvariantViolation(format!(
+                    "Vecteur d'itération stocké invalide : {error}"
+                ))
+            })?,
+            step_attempt: row.get(4)?,
+            state: serde_json::from_value(Value::String(state)).map_err(|error| {
+                StoreError::InvariantViolation(format!("État d'étape stocké invalide : {error}"))
+            })?,
+            revision: projection_revision(row.get(6)?)?,
+        };
+        step.validate_wire().map_err(|error| {
+            StoreError::InvariantViolation(format!("Activation d'étape stockée invalide : {error}"))
+        })?;
+        steps.push(step);
+    }
+    Ok((
+        steps,
+        WorkflowStepsCoverage {
+            status,
+            limit: MAX_RUN_STEP_PROJECTIONS,
+        },
+    ))
+}
+
+fn projection_revision(value: i64) -> Result<Revision, StoreError> {
+    let value = u64::try_from(value).map_err(|_| {
+        StoreError::InvariantViolation("Révision de projection stockée négative".to_owned())
+    })?;
+    if value > unleash_protocol::MAX_WIRE_REVISION {
+        return Err(StoreError::InvariantViolation(
+            "Révision de projection hors de la plage entière JSON".to_owned(),
+        ));
+    }
+    Ok(Revision::new(value))
+}
+
+fn load_terminal_observation(
+    conn: &Connection,
+    run: RunId,
+) -> Result<Option<WorkflowTerminalObservation>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT event_id,aggregate_revision,occurred_at_ms,payload_json
+         FROM events WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+           AND event_type='RunTerminated' AND payload_state='full'
+           AND json_type(payload_json,'$.definition_node_id')='text'
+         ORDER BY sequence DESC LIMIT 1",
+            [run.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((event_id, revision, observed_at_ms, payload)) = row else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&payload)?;
+    let node_id = payload
+        .get("definition_node_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("Observation terminale sans identité de nœud".to_owned())
+        })?;
+    let state = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("Observation terminale sans état de run".to_owned())
+        })?;
+    let state = commands::parse_run_state(state)?;
+    if !state.is_terminal() {
+        return Err(StoreError::InvariantViolation(
+            "Observation RunTerminated avec état non terminal".to_owned(),
+        ));
+    }
+    let observation = WorkflowTerminalObservation {
+        event_id: stored(&event_id, "event_id")?,
+        event_type: WorkflowTerminalEventType::RunTerminated,
+        definition_node_id: node_id.to_owned(),
+        state,
+        observed_at_ms,
+        revision: projection_revision(revision)?,
+        code: payload
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        message: payload
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    observation.validate_wire().map_err(|error| {
+        StoreError::InvariantViolation(format!("Observation terminale stockée invalide : {error}"))
+    })?;
+    Ok(Some(observation))
 }
 
 struct ReplayRunProjectionDetails {
@@ -297,13 +456,23 @@ fn load_replay_run_projection_details(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut act_stmt = conn.prepare(
-        "SELECT action_id, COALESCE(step_id, ''), COALESCE(replay_worker_id, ''), action_type,
-                provider_idempotency_key, state, fence, revision
-         FROM actions WHERE run_id = ?1 AND origin_kind = 'replay' ORDER BY rowid",
+        "SELECT a.action_id, COALESCE(a.step_id, ''), COALESCE(a.replay_worker_id, ''), a.action_type,
+                a.provider_idempotency_key, a.state, a.fence, a.revision,
+                (SELECT json_extract(e.payload_json,'$.definition_node_id')
+                 FROM events e WHERE e.aggregate_type='action' AND e.aggregate_id=a.action_id
+                   AND e.event_type='ActionDispatchStarted' AND e.payload_state='full'
+                   AND json_extract(e.payload_json,'$.run_id')=a.run_id
+                   AND json_extract(e.payload_json,'$.step_id')=a.step_id
+                   AND json_type(e.payload_json,'$.definition_node_id')='text'
+                   AND length(trim(json_extract(e.payload_json,'$.definition_node_id')))>0
+                 ORDER BY e.sequence LIMIT 1)
+         FROM actions a WHERE a.run_id = ?1 AND a.origin_kind = 'replay' ORDER BY a.rowid",
     )?;
-    let replay_actions = act_stmt
+    let mut replay_actions = act_stmt
         .query_map([&run_str], |row| {
             Ok(ReplayActionProjection {
+                outputs: None,
+                definition_node_id: row.get(8)?,
                 action_id: row.get(0)?,
                 step_id: row.get(1)?,
                 replay_worker_id: row.get(2)?,
@@ -315,6 +484,10 @@ fn load_replay_run_projection_details(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    for action in &mut replay_actions {
+        action.outputs =
+            crate::mechanical_replay::read_replay_action_outputs_conn(conn, &action.action_id)?;
+    }
     Ok(ReplayRunProjectionDetails {
         automation,
         for_each_cursors,
@@ -553,3 +726,7 @@ pub(crate) fn list_runs_conn(
         },
     })
 }
+
+#[cfg(test)]
+#[path = "workflow_run_projection_tests.rs"]
+mod step_projection_tests;

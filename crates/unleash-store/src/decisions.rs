@@ -39,8 +39,14 @@ use crate::policies_secrets::{
     AlertSeverity, CallerAuthority, CallerRole, NewAlertSpec, SubjectKind,
     ensure_subject_not_blocked_tx, record_alert_tx,
 };
-use crate::workflow_run_plan::MissionScopes;
 use crate::{CommitOutcome, SnapshotProjection, StoreError, UnleashStore};
+
+#[path = "delegation_scope.rs"]
+mod delegation_scope;
+
+#[path = "agent_bootstrap.rs"]
+mod agent_bootstrap;
+pub use agent_bootstrap::ProjectLeaderBootstrapSnapshot;
 
 const DEFAULT_PAGE_LIMIT: u32 = 50;
 const MAX_PAGE_LIMIT: u32 = 200;
@@ -1454,6 +1460,8 @@ fn map_decision_row(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectDelegationCoordinates {
+    /// Décision humaine explicite, distincte du chemin de leader avec preuve.
+    pub operator_decision: bool,
     /// Niveau hiérarchique cible (`"N"` ou `"N+1"` ou `"N+2"` — contrôlé par la règle pure).
     pub level: String,
     /// Parent organisationnel direct résolu en `AgentId`.
@@ -1469,7 +1477,7 @@ pub struct DirectDelegationCoordinates {
     /// Objectif borné et partageable de l'agent délégué.
     pub objective: String,
     /// Identifiant du bundle de preuves justifiant la délégation.
-    pub evidence_bundle_id: String,
+    pub evidence_bundle_id: Option<String>,
     /// Révision attendue obligatoire de la mission cible.
     pub mission_revision: Revision,
     /// Révision optionnelle de portée.
@@ -1516,6 +1524,8 @@ pub struct DirectDelegationEvidenceSnapshot {
 /// au vérificateur hiérarchique pur (`unleash-harness`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectDelegationSnapshot {
+    /// Provenance humaine explicite authentifiée avant toute mutation.
+    pub operator_decision: bool,
     /// Autorité appelante vérifiée.
     pub caller: CallerAuthority,
     /// Agent correspondant à l'appelant lorsque `caller.role == CallerRole::Agent`.
@@ -1557,7 +1567,7 @@ pub struct DirectDelegationSnapshot {
     /// Enregistrement du propriétaire proposé.
     pub proposed_owner: Option<HierarchyAgentSnapshot>,
     /// Métadonnées de disponibilité, portée et empreinte CAS réelle du bundle de preuves.
-    pub evidence: DirectDelegationEvidenceSnapshot,
+    pub evidence: Option<DirectDelegationEvidenceSnapshot>,
     /// Vrai si la mission a un run actif sous politique `forbidden`.
     pub model_calls_forbidden: bool,
     /// Vrai si la chaîne de décision associée est `stalled`.
@@ -1589,6 +1599,8 @@ pub fn looks_like_direct_delegation_payload(payload: &serde_json::Map<String, Va
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDirectDelegationPayload {
+    #[serde(default)]
+    mode: Option<OperatorDelegationMode>,
     level: String,
     organization_parent_id: String,
     mission_id: MissionId,
@@ -1596,10 +1608,17 @@ struct RawDirectDelegationPayload {
     scope_ref: String,
     role_binding_ref: String,
     objective: String,
-    evidence_bundle_id: String,
+    #[serde(default)]
+    evidence_bundle_id: Option<String>,
     mission_revision: Revision,
     #[serde(default)]
     scope_revision: Option<Revision>,
+}
+
+#[derive(Debug, Deserialize)]
+enum OperatorDelegationMode {
+    #[serde(rename = "operator_delegation")]
+    Human,
 }
 
 fn parse_agent_ref_or_uuid(field: &str, raw: &str) -> Result<AgentId, StoreError> {
@@ -1627,7 +1646,23 @@ pub fn parse_direct_delegation_payload(
             reason: None,
             message: format!("payload CreateAgent de délégation directe invalide : {err}"),
         })?;
+    let operator_decision = raw.mode.is_some();
+    if payload.contains_key("mode") != operator_decision
+        || (operator_decision && payload.contains_key("evidence_bundle_id"))
+        || operator_decision == raw.evidence_bundle_id.is_some()
+        || !matches!(raw.level.as_str(), "N" | "N+1" | "N+2")
+        || raw.scope_ref.trim().is_empty()
+        || raw.role_binding_ref.trim().is_empty()
+        || raw.objective.trim().is_empty()
+        || raw.objective.len() > 8192
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "CreateAgent exige un niveau, un mandat et une provenance fermée : opérateur ou preuve de leader".into(),
+        });
+    }
     Ok(DirectDelegationCoordinates {
+        operator_decision,
         level: raw.level,
         organization_parent_id: parse_agent_ref_or_uuid(
             "organization_parent_id",
@@ -1792,7 +1827,8 @@ fn validate_direct_coords(
         || coords.scope_ref.trim().is_empty()
         || coords.role_binding_ref.trim().is_empty()
         || coords.objective.trim().is_empty()
-        || coords.evidence_bundle_id.trim().is_empty()
+        || (!coords.operator_decision && coords.evidence_bundle_id.as_deref().is_none_or(|id| id.trim().is_empty()))
+        || (coords.operator_decision && coords.evidence_bundle_id.is_some())
     {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -1868,6 +1904,12 @@ where
     }
 
     let (caller_principal_id, caller_agent) = resolve_delegation_caller_tx(tx, caller)?;
+    if coords.operator_decision && (caller.role != CallerRole::HumanOperator || caller_agent.is_some()) {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::OperationNotAuthorized,
+            message: "Une décision operator_delegation exige un opérateur humain authentifié".into(),
+        });
+    }
     let mission = read_mission_conn(tx, coords.mission_id)?;
     if matches!(mission.state.as_str(), "succeeded" | "failed" | "cancelled") {
         return Err(StoreError::ContractViolation {
@@ -1917,21 +1959,15 @@ where
     let prior_delegated_owner_agent_id =
         read_prior_delegated_mission_owner_tx(tx, coords.mission_id)?;
     let mission_owner_epoch = read_mission_owner_epoch_conn(tx, coords.mission_id)?;
-    validate_delegation_role_binding_tx(tx, project_id, &coords.role_binding_ref)?;
-    validate_delegation_scope_tx(
-        tx,
-        config,
-        project_id,
-        coords.mission_id,
-        &coords.scope_ref,
-        coords.scope_revision,
-    )?;
+    let role_binding_ref = resolve_delegation_role_binding_tx(tx, project_id, &coords.role_binding_ref)?;
+    delegation_scope::validate(tx, config, project_id, coords)?;
 
-    let evidence = load_delegation_evidence_tx(tx, config, &coords.evidence_bundle_id)?;
-    if evidence.project_id != Some(project_id)
-        || evidence
-            .mission_id
-            .is_some_and(|ev_mid| ev_mid != coords.mission_id)
+    agent_bootstrap::validate_role_document_level(tx, config, &role_binding_ref, project_id, &coords.level)?;
+    let evidence = coords.evidence_bundle_id.as_deref()
+        .map(|id| load_delegation_evidence_tx(tx, config, id)).transpose()?;
+    if let Some(evidence) = &evidence
+        && (evidence.project_id != Some(project_id)
+            || evidence.mission_id.is_some_and(|ev_mid| ev_mid != coords.mission_id))
     {
         return Err(StoreError::NotFound(
             "evidence bundle introuvable dans le périmètre de cette mission".to_owned(),
@@ -1948,6 +1984,7 @@ where
     )?;
 
     let snapshot = DirectDelegationSnapshot {
+        operator_decision: coords.operator_decision,
         caller: caller.clone(),
         caller_agent: caller_agent.clone(),
         target_agent_id,
@@ -1964,7 +2001,7 @@ where
         mission_owner_epoch,
         mission_revision: mission.revision,
         requested_mission_revision: coords.mission_revision,
-        role_binding_ref: coords.role_binding_ref.clone(),
+        role_binding_ref: role_binding_ref.clone(),
         scope_ref: coords.scope_ref.clone(),
         ancestor_chain: ancestor_chain.clone(),
         proposed_owner: proposed_owner.clone(),
@@ -2044,7 +2081,7 @@ where
             assignment_id.to_string(),
             coords.mission_id.to_string(),
             target_agent_id.to_string(),
-            coords.role_binding_ref,
+            role_binding_ref,
             coords.scope_ref,
             i64::try_from(scope_rev.as_u64()).unwrap_or(i64::MAX),
             next_epoch,
@@ -2068,11 +2105,12 @@ where
         "created_by_agent_id": creator_agent_id,
         "mission_id": coords.mission_id,
         "owner_agent_id": coords.owner_agent_id,
-        "role_binding_ref": coords.role_binding_ref,
+        "role_binding_ref": role_binding_ref,
         "scope_ref": coords.scope_ref,
         "scope_revision": scope_rev,
         "objective": coords.objective,
         "evidence_bundle_id": coords.evidence_bundle_id,
+        "decision_source": if coords.operator_decision { "human_operator" } else { "leader_evidence" },
         "state": "dormant",
     });
 
@@ -2212,7 +2250,13 @@ fn lookup_or_register_human_principal_tx(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((principal_id, _kind, state)) = existing {
+    if let Some((principal_id, kind, state)) = existing {
+        if kind != "user" {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message: "Le principal authentifié ne correspond pas à un opérateur humain".into(),
+            });
+        }
         if state != "active" {
             return Err(StoreError::Unauthorized(format!(
                 "principal '{principal_id}' inactif"
@@ -2315,144 +2359,40 @@ fn read_prior_delegated_mission_owner_tx(
         .map_err(Into::into)
 }
 
-fn validate_delegation_role_binding_tx(
+fn resolve_delegation_role_binding_tx(
     conn: &Connection,
     project_id: ProjectId,
     role_binding_ref: &str,
-) -> Result<(), StoreError> {
-    let valid: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-              FROM registry_versions v
-              JOIN object_records o ON o.object_hash = v.content_hash AND o.state = 'live'
-              JOIN object_references rr ON rr.object_hash = o.object_hash AND rr.state = 'live'
-                   AND rr.owner_kind = 'registry_version'
-                   AND rr.owner_id = v.registry_version_id
-                   AND rr.source_field = 'content_hash'
-             WHERE v.registry_version_id = ?1
-               AND v.entry_kind = 'role'
-               AND v.publication_state = 'published'
-               AND (v.scope_kind = 'global'
-                    OR (v.scope_kind = 'project' AND v.scope_owner_key = ?2))
-         )",
-        params![role_binding_ref, project_id.to_string()],
-        |r| r.get(0),
+) -> Result<String, StoreError> {
+    let reference = role_binding_ref.trim();
+    let public_id = Uuid::parse_str(reference).ok();
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT v.registry_version_id
+           FROM registry_versions v
+           JOIN object_records o ON o.object_hash=v.content_hash AND o.state='live'
+           JOIN object_references r ON r.object_hash=o.object_hash AND r.state='live'
+             AND r.owner_kind='registry_version' AND r.owner_id=v.registry_version_id
+             AND r.source_field='content_hash'
+          WHERE v.entry_kind='role' AND v.publication_state='published'
+            AND ((v.scope_kind='global' AND v.scope_owner_key='global')
+                 OR (v.scope_kind='project' AND v.scope_owner_key=?1))",
     )?;
-    if !valid {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: format!(
-                "version de rôle publiée '{role_binding_ref}' indisponible pour le projet {project_id}"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn validate_delegation_scope_tx(
-    conn: &Connection,
-    config: &StoreConfig,
-    project_id: ProjectId,
-    mission_id: MissionId,
-    scope_ref: &str,
-    scope_revision: Option<Revision>,
-) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT r.object_hash
-           FROM object_references r
-           JOIN object_records o ON o.object_hash = r.object_hash
-          WHERE r.owner_kind = 'mission'
-            AND r.owner_id = ?1
-            AND r.source_field LIKE 'scopes:%'
-            AND r.state = 'live'
-            AND o.state = 'live'
-          ORDER BY r.reference_id ASC",
-    )?;
-    let hashes: Vec<String> = stmt
-        .query_map([mission_id.to_string()], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for hash_str in hashes {
-        let hash: Sha256Digest = hash_str.parse()?;
-        let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
-        let manifest: MissionScopes = serde_json::from_slice(&bytes)?;
-        if manifest.mission_id != mission_id {
-            continue;
-        }
-        if hash.as_prefixed_str() == scope_ref {
-            if let Some(expected_rev) = scope_revision
-                && expected_rev != manifest.mission_revision
-            {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: manifest.mission_revision,
-                    expected_revision: expected_rev,
-                    command_id: None,
-                });
-            }
-            return Ok(());
-        }
-        if let Some(entry) = manifest.scopes.get(scope_ref) {
-            if let Some(expected_rev) = scope_revision
-                && expected_rev != entry.scope_revision
-            {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: entry.scope_revision,
-                    expected_revision: expected_rev,
-                    command_id: None,
-                });
-            }
-            return Ok(());
-        }
-    }
-
-    let binding_active: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM source_bindings
-             WHERE source_binding_id = ?1 AND project_id = ?2 AND state = 'active'
-         )",
-        params![scope_ref, project_id.to_string()],
-        |r| r.get(0),
-    )?;
-    if binding_active {
-        return Ok(());
-    }
-
-    let (proj_rev_raw, settings_raw): (i64, String) = conn.query_row(
-        "SELECT revision, settings_json FROM projects WHERE project_id = ?1 AND state = 'active'",
-        [project_id.to_string()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let proj_rev = Revision::new(u64::try_from(proj_rev_raw).map_err(|_| {
-        StoreError::InvariantViolation("révision projet négative en base".to_owned())
-    })?);
-    if scope_ref == project_id.to_string() {
-        if let Some(expected_rev) = scope_revision
-            && expected_rev != proj_rev
-        {
-            return Err(StoreError::RevisionConflict {
-                current_revision: proj_rev,
-                expected_revision: expected_rev,
-                command_id: None,
+    let ids = statement.query_map([project_id.to_string()], |row| row.get::<_,String>(0))?;
+    let mut resolved = None;
+    for id in ids {
+        let id = id?;
+        let matches = id == reference
+            || public_id.is_some_and(|uuid| crate::registry_studio::deterministic_version_uuid(&id) == uuid);
+        if matches && resolved.replace(id).is_some() {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "Référence de rôle publiée ambiguë".into(),
             });
         }
-        return Ok(());
     }
-    let settings: Value = serde_json::from_str(&settings_raw)?;
-    if let Some(scopes_val) = settings.get("scopes") {
-        let matched = match scopes_val {
-            Value::Array(arr) => arr.iter().any(|item| item.as_str() == Some(scope_ref)),
-            Value::Object(map) => map.contains_key(scope_ref),
-            _ => false,
-        };
-        if matched {
-            return Ok(());
-        }
-    }
-
-    Err(StoreError::ContractViolation {
+    resolved.ok_or_else(|| StoreError::ContractViolation {
         reason: Some(ReasonCode::ContractRejected),
-        message: format!(
-            "scope_ref '{scope_ref}' introuvable ou hors périmètre pour la mission {mission_id}"
-        ),
+        message: "Version de rôle publiée indisponible dans cette portée".into(),
     })
 }
 
@@ -2544,28 +2484,38 @@ fn load_delegation_evidence_tx(
 }
 
 fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result<(), StoreError> {
-    if !matches!(snap.evidence.kind.as_str(), "observation" | "judgment") {
+    if snap.operator_decision && snap.caller.role != CallerRole::HumanOperator {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::OperationNotAuthorized,
+            message: "Provenance humaine non authentifiée".into(),
+        });
+    }
+    if let Some(evidence) = &snap.evidence {
+    if !matches!(evidence.kind.as_str(), "observation" | "judgment") {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::EvidenceUnavailable),
             message: format!(
                 "evidence bundle '{}' de type '{}' insuffisant",
-                snap.evidence.evidence_id, snap.evidence.kind
+                evidence.evidence_id, evidence.kind
             ),
         });
     }
-    if snap.evidence.project_id != Some(snap.target_project_id) {
+    if evidence.project_id != Some(snap.target_project_id) {
         return Err(StoreError::NotFound(
             "evidence bundle introuvable dans ce projet".to_owned(),
         ));
     }
-    if !snap.evidence.available
-        || snap.evidence.expected_digest != snap.evidence.observed_digest
-        || snap.evidence.observed_digest.is_none()
+    if !evidence.available
+        || evidence.expected_digest != evidence.observed_digest
+        || evidence.observed_digest.is_none()
     {
         return Err(StoreError::EvidenceUnavailable(format!(
             "evidence bundle '{}' indisponible ou corrompu",
-            snap.evidence.evidence_id
+            evidence.evidence_id
         )));
+    }
+    } else if !snap.operator_decision {
+        return Err(StoreError::EvidenceUnavailable("Preuve de leader requise".into()));
     }
     if let Some(caller_ag) = &snap.caller_agent
         && (caller_ag.level != "N+2" || caller_ag.state == "retired")
@@ -7304,6 +7254,7 @@ mod tests {
     ) -> DirectDelegationSnapshot {
         let hash = Sha256Digest::from_bytes(b"baseline-evidence");
         DirectDelegationSnapshot {
+            operator_decision: false,
             caller: CallerAuthority {
                 actor_id: ActorId::new("uid:1000").unwrap(),
                 role: CallerRole::HumanOperator,
@@ -7327,7 +7278,7 @@ mod tests {
             scope_ref: "scope:default".to_owned(),
             ancestor_chain,
             proposed_owner: Some(owner),
-            evidence: DirectDelegationEvidenceSnapshot {
+            evidence: Some(DirectDelegationEvidenceSnapshot {
                 evidence_id: "ev-1".to_owned(),
                 kind: "observation".to_owned(),
                 available: true,
@@ -7335,7 +7286,7 @@ mod tests {
                 mission_id: Some(mission_id),
                 expected_digest: Some(hash),
                 observed_digest: Some(hash),
-            },
+            }),
             model_calls_forbidden: false,
             chain_stalled: false,
             chain_consecutive_turns: 0,
@@ -7410,3 +7361,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "decisions/agent_role_binding_tests.rs"]
+mod agent_role_binding_tests;

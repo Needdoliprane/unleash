@@ -22,6 +22,8 @@ pub mod config;
 pub mod connectors;
 pub mod conversations;
 mod daemon_recovery;
+pub mod agent_governance;
+pub mod agent_role_projection;
 pub mod decisions;
 mod discovery;
 pub mod error;
@@ -293,3 +295,5 @@ pub use workflow_validation_registry::{
 };
 
 pub use task_assignment::PreparedTaskAssignment;
+
+pub mod conversation_turns;

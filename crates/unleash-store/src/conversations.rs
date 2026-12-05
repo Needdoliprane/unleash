@@ -482,6 +482,9 @@ pub struct RequestInterruptionResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationRecord {
+    /// Preview of the most recent locally retained message.
+    #[serde(default)]
+    pub last_message_preview: String,
     /// Identifiant durable de la conversation.
     pub conversation_id: Uuid,
     /// Projet associé éventuel.
@@ -554,6 +557,8 @@ pub struct GetConversationQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationDetail {
+    /// Durable assistant turns represented by this message page.
+    pub assistant_turns: Vec<unleash_protocol::ConversationAssistantTurn>,
     /// Métadonnées de la conversation.
     pub conversation: ConversationRecord,
     /// Messages ordonnés chronologiquement.
@@ -748,6 +753,13 @@ pub struct MissionPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSummaryRecord {
+    /// Identité publique de l’unique rôle exact attesté, absente si indéterminée.
+    pub role_version_id: Option<uuid::Uuid>,
+
+    /// Gouvernance propre de l’agent et révision CAS du sujet.
+    pub governance: unleash_protocol::agent_governance::AgentGovernanceProjection,
+    /// Restriction globale éventuelle, distincte de la portée de projet.
+    pub global_governance: Option<unleash_protocol::agent_governance::AgentGovernanceProjection>,
     /// Identifiant de l'agent.
     pub agent_id: AgentId,
     /// Niveau hiérarchique (`N`, `N+1`, `N+2`).
@@ -826,7 +838,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("SendHumanMessage", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_send_human_message(tx, &config, now_ms, &req, command_digest, policy)
+            tx_send_human_message(tx, &config, now_ms, &req, command_digest, policy, None)
         })
     }
 
@@ -1065,13 +1077,14 @@ impl UnleashStore {
     clippy::too_many_lines,
     reason = "Transaction atomique SendHumanMessage reliant conversation, chaîne de décision, visibilité N+2, événement et reçu"
 )]
-fn tx_send_human_message(
+pub(crate) fn tx_send_human_message(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &SendHumanMessageRequest,
     command_digest: Sha256Digest,
     policy: &dyn crate::decisions::DecisionProgressPolicyPort,
+    assistant: Option<&crate::conversation_turns::PreparedConversationTurn>,
 ) -> Result<SendHumanMessageResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
         tx,
@@ -1256,13 +1269,17 @@ fn tx_send_human_message(
 
     let conversation = read_conversation_conn(tx, conversation_id)?;
     let message = read_message_conn(tx, message_id)?;
-    Ok(SendHumanMessageResult {
+    let result = SendHumanMessageResult {
         receipt: committed.receipt,
         conversation,
         message,
         replayed: false,
         extra_event_cursors,
-    })
+    };
+    if let Some(prepared) = assistant {
+        crate::conversation_turns::preparation::insert_turn(tx, config, now_ms, req, &result, prepared)?;
+    }
+    Ok(result)
 }
 
 fn enqueue_n2_mailbox_items_tx(
@@ -1385,7 +1402,7 @@ fn upsert_conversation_tx(
         Ok((conv_id, next_rev, conv.project_id))
     } else {
         let initial_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
-        let title = req.title.as_deref().unwrap_or("").to_owned();
+        let title = req.title.clone().unwrap_or_else(|| req.body_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
         tx.execute(
             "INSERT INTO conversations(
                 conversation_id, project_id, mission_id, subject_kind, subject_id,
@@ -2153,6 +2170,9 @@ fn tx_request_interruption(
     }
 
     let next_rev = Revision::new(current_rev.as_u64().saturating_add(1));
+    if let InterruptionTarget::Invocation(invocation) = req.target {
+        tx.execute("UPDATE conversation_turns SET cancel_requested=1 WHERE invocation_id=?1 AND state IN ('queued','running')",[invocation.to_string()])?;
+    }
     match req.target {
         InterruptionTarget::Invocation(inv_id) => {
             tx.execute(
@@ -2251,7 +2271,9 @@ fn read_conversation_conn(
             map_conversation_row,
         )
         .optional()?;
-    row.ok_or_else(|| StoreError::NotFound(format!("conversation {conversation_id} introuvable")))
+    let mut record = row.ok_or_else(|| StoreError::NotFound(format!("conversation {conversation_id} introuvable")))?;
+    record.last_message_preview = conversation_preview(conn, conversation_id)?;
+    Ok(record)
 }
 
 fn read_conversation_detail_conn(
@@ -2284,7 +2306,10 @@ fn read_conversation_detail_conn(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let next_offset = compute_next_offset(offset, messages.len(), total);
+    let ids = messages.iter().map(|message| message.message_id).collect::<Vec<_>>();
+    let assistant_turns = crate::conversation_turns::read_turns(conn, query.conversation_id, &ids)?;
     Ok(ConversationDetail {
+        assistant_turns,
         conversation,
         messages,
         total_messages: u64::try_from(total).unwrap_or(0),
@@ -2322,12 +2347,13 @@ fn list_conversations_conn(
           ORDER BY updated_at_ms DESC, conversation_id ASC
           LIMIT ?5 OFFSET ?6",
     )?;
-    let items = stmt
+    let mut items = stmt
         .query_map(
             params![proj, miss, subj, query.state, limit, offset],
             map_conversation_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
+    for item in &mut items { item.last_message_preview = conversation_preview(conn, item.conversation_id)?; }
     let next_offset = compute_next_offset(offset, items.len(), total);
     Ok(ConversationPage {
         items,
@@ -2551,7 +2577,7 @@ fn read_agent_summary_conn(
                LEFT JOIN sessions s ON s.agent_id = a.agent_id AND s.state = 'open'
               WHERE a.agent_id = ?1",
             [agent_id.to_string()],
-            map_agent_row,
+            |row| map_agent_row(conn, row),
         )
         .optional()?;
     match row {
@@ -2589,7 +2615,7 @@ fn list_agents_conn(conn: &Connection, query: &ListAgentsQuery) -> Result<AgentP
     let items = stmt
         .query_map(
             params![proj, query.level, query.state, limit, offset],
-            map_agent_row,
+            |row| map_agent_row(conn, row),
         )?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
@@ -2634,6 +2660,13 @@ fn latest_assignment_epoch_conn(
     Ok(val.map(|v| u64::try_from(v).unwrap_or(0)))
 }
 
+fn conversation_preview(conn: &Connection, conversation: Uuid) -> Result<String, StoreError> {
+    Ok(conn.query_row(
+        "SELECT substr(body_text,1,160) FROM conversation_messages WHERE conversation_id=?1 ORDER BY created_at_ms DESC,rowid DESC LIMIT 1",
+        [conversation.to_string()], |row| row.get::<_,String>(0)
+    ).optional()?.unwrap_or_default())
+}
+
 fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
     let id_str: String = row.get(0)?;
     let proj_opt: Option<String> = row.get(1)?;
@@ -2667,6 +2700,7 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
     })?;
 
     Ok(ConversationRecord {
+        last_message_preview: String::new(),
         conversation_id,
         project_id,
         mission_id,
@@ -2778,6 +2812,7 @@ fn map_mission_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MissionRe
 }
 
 fn map_agent_row(
+    conn: &Connection,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Result<AgentSummaryRecord, StoreError>> {
     let agent_id: String = row.get(0)?;
@@ -2790,12 +2825,19 @@ fn map_agent_row(
     let session_id: Option<String> = row.get(7)?;
 
     Ok((|| -> Result<AgentSummaryRecord, StoreError> {
+        let agent_id: AgentId = agent_id.parse()?;
+        let project_id: Option<ProjectId> = project.map(|s| s.parse()).transpose()?;
+        let (governance, global_governance) = crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
+        let role_version_id = crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
         Ok(AgentSummaryRecord {
-            agent_id: agent_id.parse()?,
+            role_version_id,
+            governance,
+            global_governance,
+            agent_id,
             level,
             organization_parent_id: parent.map(|s| s.parse::<AgentId>()).transpose()?,
             created_by_agent_id: creator.map(|s| s.parse::<AgentId>()).transpose()?,
-            project_id: project.map(|s| s.parse::<ProjectId>()).transpose()?,
+            project_id,
             state,
             revision: Revision::new(u64::try_from(revision).unwrap_or(0)),
             open_session_id: session_id,

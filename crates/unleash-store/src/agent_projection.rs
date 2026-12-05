@@ -12,6 +12,14 @@ use crate::StoreError;
 /// Faits d'identité visibles dans un snapshot du Store.
 #[derive(Debug, Serialize)]
 pub struct AgentProjection {
+    /// Identité publique de l’unique rôle exact attesté, absente si indéterminée.
+    pub role_version_id: Option<uuid::Uuid>,
+
+    /// Gouvernance propre de l’agent et révision CAS du sujet.
+    pub governance: unleash_protocol::agent_governance::AgentGovernanceProjection,
+    /// Restriction globale éventuelle, distincte de la portée de projet.
+    pub global_governance: Option<unleash_protocol::agent_governance::AgentGovernanceProjection>,
+
     /// Identité de l'agent logique.
     pub agent_id: AgentId,
     /// Projet de rattachement, absent pour un agent global.
@@ -48,6 +56,8 @@ pub(crate) fn get_agent_conn(
             .map(ToString::to_string)
             .collect::<HashSet<_>>()
     });
+    let (governance, global_governance) = crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
+    let role_version_id = crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
     conn.query_row(
         "SELECT a.level, a.state, a.revision, s.session_id,
                 parent.agent_id AS parent_id, parent.project_id AS parent_project,
@@ -60,6 +70,9 @@ pub(crate) fn get_agent_conn(
         params![agent_id.to_string(), project_id.map(|id| id.to_string())],
         |row| {
             Ok(AgentProjection {
+                role_version_id,
+                governance,
+                global_governance,
                 agent_id,
                 project_id,
                 level: row.get(0)?,

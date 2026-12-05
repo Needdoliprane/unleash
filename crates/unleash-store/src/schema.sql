@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005, schéma 33, ADR-23) : catalogue V1 complet (136 tables STRICT).
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 34, ADR-23) : catalogue V1 complet (136 tables STRICT).
 -- Inclut le socle M2/M3/M4, les tables V1 F004/F006/F008/F009/F010/F013/F016/F017/F018/F019
 -- et les enrichissements ADR-23 de `guided_setup_drafts` et `automation_data_revisions`.
 
@@ -1876,6 +1876,53 @@ CREATE TABLE conversation_messages (
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE conversation_turns (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    message_id TEXT NOT NULL UNIQUE REFERENCES conversation_messages(message_id),
+    response_message_id TEXT UNIQUE REFERENCES conversation_messages(message_id),
+    invocation_id TEXT NOT NULL UNIQUE REFERENCES invocations(invocation_id),
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    action_id TEXT NOT NULL UNIQUE,
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    command_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+    context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+    context_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','cancelled','outcome_unknown')),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+    reason TEXT,
+    output_json TEXT CHECK(output_json IS NULL OR json_valid(output_json)),
+    transport_digest TEXT,
+    local_server_key TEXT,
+    local_attestation_json TEXT CHECK(local_attestation_json IS NULL OR json_valid(local_attestation_json)),
+    response_object_hash TEXT REFERENCES object_records(object_hash),
+    created_at_ms INTEGER NOT NULL,
+    started_at_ms INTEGER,
+    finished_at_ms INTEGER
+) STRICT;
+CREATE UNIQUE INDEX idx_conversation_turns_active ON conversation_turns(conversation_id) WHERE state IN ('queued','running');
+CREATE INDEX idx_conversation_turns_invocation ON conversation_turns(invocation_id);
+CREATE TRIGGER conversation_turn_context_immutable BEFORE UPDATE ON conversation_turns
+WHEN NEW.turn_id IS NOT OLD.turn_id OR NEW.conversation_id IS NOT OLD.conversation_id
+ OR NEW.message_id IS NOT OLD.message_id OR NEW.invocation_id IS NOT OLD.invocation_id
+ OR NEW.agent_id IS NOT OLD.agent_id OR NEW.session_id IS NOT OLD.session_id
+ OR NEW.action_id IS NOT OLD.action_id OR NEW.principal_id IS NOT OLD.principal_id
+ OR NEW.command_receipt_id IS NOT OLD.command_receipt_id OR NEW.context_json IS NOT OLD.context_json
+ OR NEW.context_hash IS NOT OLD.context_hash OR NEW.authority_generation IS NOT OLD.authority_generation
+ OR NEW.daemon_epoch IS NOT OLD.daemon_epoch OR NEW.created_at_ms IS NOT OLD.created_at_ms
+BEGIN SELECT RAISE(ABORT,'conversation turn context is immutable'); END;
+CREATE TRIGGER conversation_turn_response_immutable BEFORE UPDATE ON conversation_turns
+WHEN (OLD.response_message_id IS NOT NULL AND NEW.response_message_id IS NOT OLD.response_message_id)
+ OR (OLD.output_json IS NOT NULL AND NEW.output_json IS NOT OLD.output_json)
+ OR (OLD.transport_digest IS NOT NULL AND NEW.transport_digest IS NOT OLD.transport_digest)
+ OR (OLD.local_server_key IS NOT NULL AND NEW.local_server_key IS NOT OLD.local_server_key)
+ OR (OLD.local_attestation_json IS NOT NULL AND NEW.local_attestation_json IS NOT OLD.local_attestation_json)
+ OR (OLD.response_object_hash IS NOT NULL AND NEW.response_object_hash IS NOT OLD.response_object_hash)
+BEGIN SELECT RAISE(ABORT,'conversation response observation is immutable'); END;
+
 CREATE TABLE domain_decisions (
     decision_id TEXT PRIMARY KEY,
     decision_kind TEXT NOT NULL CHECK (decision_kind IN ('goal_decision', 'mission_decision', 'accept_step', 'request_correction', 'declassification')),
@@ -2689,7 +2736,20 @@ WHEN NEW.state='retired' AND NOT EXISTS(
  AND NOT EXISTS(SELECT 1 FROM terminal_sessions s WHERE s.terminal_id=OLD.terminal_id AND NOT EXISTS(
  SELECT 1 FROM processes q WHERE q.process_id=s.process_id AND q.process_id=OLD.process_id AND q.process_run_uuid=OLD.process_run_uuid
  AND q.action_id=OLD.action_id AND q.authority_generation=json_extract(OLD.context_json,'$.authority_generation') AND q.state='exited' AND s.state='exited' AND s.mission_id=OLD.mission_id
- AND s.purpose_key=OLD.purpose_key AND s.lease_id=OLD.lease_id AND s.owner_agent_id IS NULL))
+ AND s.purpose_key=OLD.purpose_key AND s.owner_agent_id IS NULL
+ AND (s.lease_id=OLD.lease_id OR (OLD.dispatch_id IS NOT NULL AND EXISTS(
+ SELECT 1 FROM terminal_control_intents control JOIN actions effect ON effect.action_id=control.action_id
+ JOIN resource_leases current ON current.lease_id=control.next_lease_id
+ JOIN resource_leases initial ON initial.lease_id=OLD.lease_id
+ WHERE control.terminal_id=OLD.terminal_id AND control.next_lease_id=s.lease_id
+ AND control.state='observed' AND control.observation_object_hash IS NOT NULL AND effect.state='observed_success'
+ AND json_extract(control.context_json,'$.initial_context_digest')=OLD.context_digest
+ AND json_extract(control.context_json,'$.process_run_uuid')=OLD.process_run_uuid
+ AND control.principal_id=OLD.principal_id AND control.authority_generation=json_extract(OLD.context_json,'$.authority_generation')
+ AND current.state='released' AND current.resource_kind='terminal' AND current.resource_key=initial.resource_key
+ AND current.owner_type='principal' AND current.owner_id=OLD.principal_id
+ AND current.authority_generation=control.authority_generation AND current.daemon_epoch=control.daemon_epoch
+ AND current.fence=control.next_fence)))))
  AND NOT EXISTS(SELECT 1 FROM processes q WHERE (q.process_id=OLD.process_id OR q.process_run_uuid=OLD.process_run_uuid)
  AND (q.process_id!=OLD.process_id OR q.process_run_uuid!=OLD.process_run_uuid OR q.action_id!=OLD.action_id OR q.authority_generation IS NOT json_extract(OLD.context_json,'$.authority_generation') OR q.state!='exited')))
 BEGIN SELECT RAISE(ABORT,'terminal retirement requires exact causal internal observation'); END;

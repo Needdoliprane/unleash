@@ -638,10 +638,12 @@ fn read_queue_snapshot(
             urgency: AdmissionUrgency::Ordinary,
         };
         // Recheck the authority carried by workflow task and sealed invocation bundles.
-        if let Some(hash) = row.get::<_, Option<String>>(6)?
-            && !policies.allows_admission(conn, config, &hash, candidate.project_id)?
-        {
-            continue;
+        if let Some(hash) = row.get::<_, Option<String>>(6)? {
+            let allowed = match crate::conversation_turns::admission::bundle_is_active(conn, config, &hash)? {
+                Some(allowed) => allowed,
+                None => policies.allows_admission(conn, config, &hash, candidate.project_id)?,
+            };
+            if !allowed { continue; }
         }
         if matches!(unit, AdmissionUnit::Probe(_)) {
             // The same resolver supplies queued and active scope projections.
@@ -1196,7 +1198,7 @@ fn admission_authority(
     clippy::too_many_lines,
     reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
 )]
-fn commit_selection<F, R>(
+pub(crate) fn commit_selection<F, R>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -1266,6 +1268,9 @@ where
         && !crate::provider_probe_connect::validate_admission_budgets(tx, probe, &budgets)?
     {
         crate::provider_probes::validate_admission_budgets(tx, probe, &budgets)?;
+    }
+    if let AdmissionUnit::Invocation(invocation) = unit {
+        crate::conversation_turns::admission::validate_budgets(tx, config, invocation, &budgets)?;
     }
     validate_scope_and_subjects_with_config(
         tx,
@@ -1420,6 +1425,10 @@ where
             amount: 1,
         },
     )?;
+    crate::conversation_turns::admission::on_admitted(tx, config, now, daemon, &AdmissionCommit {
+        unit, revision: next, reservation_id, attempt_id, lease: lease.clone(),
+        event_cursor: EventCursor { stream_id: daemon.stream_id, sequence: Sequence::new(0) },
+    })?;
     for budget in &budgets {
         validate_budget_owner(tx, unit, budget)?;
         tx_reserve_budgets(tx, config.id_generator.as_ref(), budget)?;

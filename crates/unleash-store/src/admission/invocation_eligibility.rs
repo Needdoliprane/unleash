@@ -1371,7 +1371,7 @@ impl ScheduledAssignmentInventories {
     /// Filter the policy and fairness view together after the raw token matches.
     /// References may retire independently of that token, so recheck their exact
     /// binding in `SQLite` without reopening every observation under the writer.
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         tx: &Transaction<'_>,
         daemon: &DaemonStateRow,

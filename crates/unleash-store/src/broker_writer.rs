@@ -150,8 +150,13 @@ pub(crate) fn read_pending_authorization_conn(
     let Some(project) = project else {
         return Ok(None);
     };
-    let action =
-        inspect_action_conn(conn, action_id)?.ok_or_else(pending_authorization_unavailable)?;
+    let action = match inspect_action_conn(conn,action_id)? {
+        Some(action)=>action,
+        None=>{
+            let prepared:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM actions a JOIN conversation_turns t USING(action_id) WHERE a.action_id=?1 AND a.origin_kind='invocation' AND a.state='prepared' AND t.state='running' AND t.cancel_requested=0)",[action_id.to_string()],|r|r.get(0))?;
+            return if prepared {Ok(None)}else{Err(pending_authorization_unavailable())};
+        }
+    };
     let daemon = read_daemon_state_conn(conn)?;
     if daemon.mode != DaemonMode::Ready {
         return Err(StoreError::RecoveryInProgress(
@@ -161,7 +166,7 @@ pub(crate) fn read_pending_authorization_conn(
     let fence = LineageFence::new(
         daemon.authority_generation,
         daemon.daemon_epoch,
-        Fence::ZERO,
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE action_id=?1)",[action_id.to_string()],|r|r.get::<_,bool>(0))? {action.fence.fence}else{Fence::ZERO},
     );
     if action.fence != fence || action.last_event_cursor.stream_id != daemon.stream_id {
         return Err(StoreError::StaleFence {
@@ -261,23 +266,21 @@ pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError>
     {
         return Err(invalid("manifeste broker ou digest invalide"));
     }
-    let ActionOrigin::ControlPlane {
-        control_principal_id,
-    } = &intent.origin
-    else {
-        return Err(invalid(
-            "producteur invocation/replay et parents non qualifiés",
-        ));
-    };
-    if control_principal_id != &intent.principal_id {
-        return Err(invalid("principal broker divergent"));
-    }
     let cause_ref = match intent.cause {
         BrokerCause::CommandReceipt { receipt_id } => format!("receipt:{receipt_id}"),
         BrokerCause::Event { event_id } => format!("event:{event_id}"),
         BrokerCause::Timer { .. } => return Err(invalid("producteur timer non qualifié")),
     };
-    let expected_subject = json!({"kind":"control_plane","principal_id":intent.principal_id,"cause_ref":cause_ref,"invocation_id":null,"attempt_id":null,"replay_worker_id":null,"agent_id":null,"mission_id":null,"role_version":null});
+    let expected_subject = match &intent.origin {
+        ActionOrigin::ControlPlane{control_principal_id} if control_principal_id==&intent.principal_id =>
+            json!({"kind":"control_plane","principal_id":intent.principal_id,"cause_ref":cause_ref,"invocation_id":null,"attempt_id":null,"replay_worker_id":null,"agent_id":null,"mission_id":null,"role_version":null}),
+        ActionOrigin::Invocation{invocation_id,attempt_id} => {
+            let agent=intent.manifest.get("subject").and_then(|s|s.get("agent_id")).and_then(Value::as_str)
+                .and_then(|s|s.parse::<unleash_domain::AgentId>().ok()).ok_or_else(||invalid("agent conversation absent"))?;
+            json!({"kind":"invocation","principal_id":intent.principal_id,"cause_ref":cause_ref,"invocation_id":invocation_id,"attempt_id":attempt_id,"replay_worker_id":null,"agent_id":agent,"mission_id":null,"role_version":null})
+        },
+        _=>return Err(invalid("producteur invocation/replay et parents non qualifiés")),
+    };
     // Les métadonnées d'autorité doivent être exactement celles du manifeste haché.
     for (key, value) in [
         ("action_id", json!(intent.action_id)),
@@ -382,6 +385,9 @@ fn resolve_control_lease(
     now: TimestampMs,
     intent: &BrokerIntent,
 ) -> Result<Option<String>, StoreError> {
+    if matches!(intent.origin,ActionOrigin::Invocation{..}) {
+        return crate::conversation_turns::broker::validate_intent(tx,daemon,now,intent);
+    }
     let fence = intent.lineage_fence.fence;
     let stale = || StoreError::StaleFence {
         message: "le fence de contrôle ne correspond pas au bail courant de l'action".to_owned(),
@@ -1116,6 +1122,11 @@ fn commit_phase_tx_inner(
                 if request.evaluation.previous_evaluation_id.is_some() {
                     return Err(invalid("prédécesseur inattendu pour première évaluation"));
                 }
+                if let ActionOrigin::Invocation{invocation_id,attempt_id}=intent.origin {
+                    let changed=tx.execute("UPDATE actions SET state='authorizing',revision=?2 WHERE action_id=?1 AND origin_kind='invocation' AND invocation_id=?3 AND attempt_id=?4 AND state='prepared' AND payload_hash=?5 AND resource_lease_id IS ?6",
+                    params![action.to_string(),integer(revision.as_u64())?,invocation_id.to_string(),attempt_id.to_string(),intent.payload_digest.to_string(),resource_lease_id])?;
+                    if changed!=1 {return Err(invalid("conversation prepared action mismatch"));}
+                } else {
                 tx.execute(
                     "INSERT INTO actions (action_id,origin_kind,control_principal_id,action_type,
                      payload_hash,policy_revision,resource_lease_id,authority_generation,daemon_epoch,
@@ -1138,6 +1149,7 @@ fn commit_phase_tx_inner(
                         intent.project_id.map_or_else(|| "global".to_owned(), |p| p.to_string()),
                     ],
                 )?;
+                }
                 tx.execute("INSERT INTO broker_intents (action_id,intent_digest,intent_json,created_at_ms) VALUES (?1,?2,?3,?4)",params![action.to_string(),intent.intent_digest.as_prefixed_str(),serde_json::to_string(&intent)?,now.as_i64()]).map_err(StoreError::from_rusqlite)?;
                 1
             };

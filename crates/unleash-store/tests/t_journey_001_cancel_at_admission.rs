@@ -525,6 +525,7 @@ fn t_journey_001_02_reverse_order_start_then_cancel_keeps_capacity_until_checkpo
         .f
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: None,
             run_id,
             step_id: state0.step_id,
             replay_worker_id: worker_id,

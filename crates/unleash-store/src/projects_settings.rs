@@ -46,6 +46,27 @@ pub struct ProjectRepositorySpec {
     pub default_branch: Option<String>,
 }
 
+/// Révision explicite d'un projet, accompagnée éventuellement d'une adoption d'espace.
+#[derive(Debug, Clone)]
+pub struct ProjectRevisionSpec {
+    /// Projet propriétaire.
+    pub project_id: ProjectId,
+    /// Nom affichable.
+    pub name: String,
+    /// Description métier.
+    pub description: String,
+    /// Poids d'ordonnancement.
+    pub weight: i64,
+    /// Racine principale déclarée.
+    pub primary_root_path: Option<String>,
+    /// Sources déclarées.
+    pub sources: Vec<ProjectSourceSpec>,
+    /// Dépôts déclarés.
+    pub repositories: Vec<ProjectRepositorySpec>,
+    /// Paramètres typés.
+    pub settings_json: Value,
+}
+
 /// Projection persistée d'un projet (`projects`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRecord {
@@ -401,6 +422,8 @@ pub struct SettingsRecord {
     pub model_selection_bindings: Vec<crate::ModelSelectionBinding>,
     /// Historique des politiques de modèle du scope, versions révoquées comprises.
     pub model_policy_versions: Vec<crate::ModelPolicyVersion>,
+    /// Profil exact choisi pour les nouvelles questions, sans autorisation implicite.
+    pub chat_default_profile: Option<unleash_protocol::dto::ChatDefaultProfile>,
     /// Champs typés additionnels.
     pub extra_typed: Map<String, Value>,
     /// Date de dernière mise à jour.
@@ -587,6 +610,91 @@ pub(crate) fn tx_revise_project(
     .map_err(StoreError::from_rusqlite)?;
 
     Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
+}
+
+fn canonical_workspace_directory(path: &str, writable: bool) -> Result<String, StoreError> {
+    let validated = validate_project_directory_path(path, writable)?;
+    let canonical = fs::canonicalize(&validated).map_err(|error| StoreError::InvalidArgument {
+        reason: None,
+        message: format!("racine de l’espace inaccessible : {error}"),
+    })?;
+    canonical
+        .into_os_string()
+        .into_string()
+        .map_err(|_| StoreError::InvalidArgument {
+            reason: None,
+            message: "racine canonique de l’espace non représentable en UTF-8".to_owned(),
+        })
+}
+
+fn validate_workspace_adoption_root(
+    project: &ProjectRevisionSpec,
+    root_path: &str,
+) -> Result<String, StoreError> {
+    let canonical = canonical_workspace_directory(root_path, false)?;
+    let declared_roots = project
+        .primary_root_path
+        .iter()
+        .map(|path| (path.as_str(), true))
+        .chain(
+            project
+                .sources
+                .iter()
+                .filter(|source| matches!(source.kind.as_str(), "directory" | "git" | "local"))
+                .map(|source| (source.path_or_uri.as_str(), !source.read_only)),
+        )
+        .chain(
+            project
+                .repositories
+                .iter()
+                .map(|repo| (repo.root_path.as_str(), true)),
+        );
+    for (declared, writable) in declared_roots {
+        if canonical_workspace_directory(declared, writable)? == canonical {
+            return Ok(canonical);
+        }
+    }
+    Err(StoreError::InvalidArgument {
+        reason: None,
+        message: "la racine de l’espace doit être explicitement déclarée dans ce projet".to_owned(),
+    })
+}
+
+pub(crate) fn tx_adopt_project_workspace(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    project: &ProjectRevisionSpec,
+    root_path: &str,
+    new_workspace_id: &str,
+) -> Result<String, StoreError> {
+    let canonical = validate_workspace_adoption_root(project, root_path)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT workspace_id FROM workspaces
+         WHERE project_id = ?1 AND root_path = ?2 AND state != 'retired'
+         ORDER BY created_at_ms ASC, workspace_id ASC LIMIT 1",
+            rusqlite::params![project.project_id.to_string(), canonical],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+    if let Some(workspace_id) = existing {
+        return Ok(workspace_id);
+    }
+    tx.execute(
+        "INSERT INTO workspaces
+         (workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id,
+          state, revision, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, 'directory', NULL, ?3, NULL, 'active', 1, ?4, ?4)",
+        rusqlite::params![
+            new_workspace_id,
+            project.project_id.to_string(),
+            canonical,
+            now_ms.as_i64()
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(new_workspace_id.to_owned())
 }
 
 struct ProjectRow {
@@ -915,6 +1023,7 @@ fn parse_settings_row(
         analyzer_paths,
         model_selection_bindings: serde_json::from_str(&bindings_s)?,
         model_policy_versions: crate::model_policy_versions::parse(&policies_s)?,
+        chat_default_profile: chat_default_profile::read(&extra_typed)?,
         extra_typed,
         updated_at_ms: TimestampMs::new(updated_at),
         updated_by_actor,
@@ -987,6 +1096,7 @@ pub(crate) fn read_settings_conn(
             analyzer_paths: vec![],
             model_selection_bindings: vec![],
             model_policy_versions: vec![],
+            chat_default_profile: None,
             extra_typed: Map::new(),
             updated_at_ms: TimestampMs::new(0),
             updated_by_actor: "system".to_owned(),
@@ -1040,6 +1150,7 @@ pub(crate) fn resolve_effective_retention_tx(
 )]
 pub(crate) fn tx_set_settings(
     tx: &Transaction<'_>,
+    authority_generation: unleash_domain::AuthorityGeneration,
     now_ms: TimestampMs,
     expected_rev: Revision,
     cmd_id: CommandId,
@@ -1181,6 +1292,15 @@ pub(crate) fn tx_set_settings(
     {
         next_extra.insert("terminal_runtime".into(), old.clone());
     }
+    chat_default_profile::apply(
+        tx,
+        authority_generation,
+        scope_kind,
+        trimmed_scope,
+        patch.extra_typed.as_ref(),
+        &current.extra_typed,
+        &mut next_extra,
+    )?;
     if let Some(raw_budget) = next_extra.remove("budget_account") {
         let budget_patch: BudgetAccountSettingsPatch = serde_json::from_value(raw_budget)?;
         apply_budget_account_patch_tx(tx, scope_kind, trimmed_scope, &budget_patch, id_generator)?;
@@ -1343,3 +1463,10 @@ fn apply_budget_account_patch_tx(
     )?;
     Ok(())
 }
+
+#[path = "projects_settings/chat_default_profile.rs"]
+mod chat_default_profile;
+
+#[cfg(test)]
+#[path = "projects_settings/workspace_adoption_tests.rs"]
+mod workspace_adoption_tests;

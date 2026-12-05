@@ -4,15 +4,14 @@
 
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use unleash_domain::{
     ActionId, ActionState, DataLocality, Fence, LeaseId, ProviderProbeId, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProviderDialectKind, ProviderServerManagement, ProviderTestLimits,
-    ProviderTestPhase, TestProviderProfilePayload, canonical_sha256, canonicalize_to_vec,
-    from_json_str_strict,
+    CommandEnvelope, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase,
+    TestProviderProfilePayload, canonical_sha256, canonicalize_to_vec, from_json_str_strict,
     provider_probe::{OllamaChatPlacement, ollama_chat_body},
 };
 use uuid::Uuid;
@@ -706,14 +705,13 @@ fn validate_capacity(
 ) -> Result<(), StoreError> {
     // Un processus local managé porte une sonde à la fois ; une destination distante approuvée
     // admet jusqu'à `max_inflight` sondes, dans la limite du pool global d'exécution (REQ-MODEL-006).
-    let server_limit = if profile.configuration.payload.server_management()
-        == ProviderServerManagement::UnleashManaged
-    {
-        1
-    } else {
-        i64::try_from(profile.configuration.payload.limits().max_inflight)
-            .map_err(|_| unavailable("limite du profil hors plage SQLite"))?
-    };
+    let server_limit =
+        if profile.configuration.payload.locality() == unleash_domain::DataLocality::LocalOnly {
+            1
+        } else {
+            i64::try_from(profile.configuration.payload.limits().max_inflight)
+                .map_err(|_| unavailable("limite du profil hors plage SQLite"))?
+        };
     if occupied_slots(tx, Some(server))? >= server_limit {
         return Err(StoreError::CapacityBlocked(
             "serveur du probe déjà occupé ou non identifié".to_owned(),
@@ -723,13 +721,13 @@ fn validate_capacity(
 }
 
 pub(crate) fn occupied_slots(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     server: Option<Sha256Digest>,
 ) -> Result<i64, StoreError> {
     // A passive or unattributable reservation may occupy any server. A resolved
     // reservation's identity remains relevant until release, even after proof expiry.
     let same_server = server.map(|key| format!("{PREFIX}*/{key}/*"));
-    Ok(tx.query_row(
+    let probes: i64 = tx.query_row(
         "SELECT COUNT(*) FROM capacity_reservations r JOIN capacity_pools pool ON pool.pool_id=r.pool_id
          JOIN execution_reservation_owners o ON o.reservation_id=r.reservation_id
          WHERE r.state IN ('held','reconciling') AND r.amount>0 AND r.owner_type='provider_probe'
@@ -744,7 +742,16 @@ pub(crate) fn occupied_slots(
                                   AND e.producer_id=?2 AND e.snapshot_ref GLOB (?3 || '*')
                                   AND e.snapshot_ref NOT GLOB ?1))))",
         params![same_server, OBSERVER, PREFIX], |row| row.get(0),
-    )?)
+    )?;
+    let chats: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM capacity_reservations r JOIN capacity_pools pool ON pool.pool_id=r.pool_id
+         JOIN conversation_turns t ON t.invocation_id=r.owner_id
+         WHERE r.state IN ('held','reconciling') AND r.amount>0 AND r.owner_type='agent_invocation'
+           AND pool.pool_kind='execution' AND pool.scope_key='global'
+           AND json_extract(t.context_json,'$.profile.payload.locality')='local_only'
+           AND (?1 IS NULL OR t.local_server_key IS NULL OR t.local_server_key=?1)",
+        [server.map(|key|key.to_string())], |row|row.get(0))?;
+    Ok(probes + chats)
 }
 
 #[derive(Serialize, Deserialize)]
