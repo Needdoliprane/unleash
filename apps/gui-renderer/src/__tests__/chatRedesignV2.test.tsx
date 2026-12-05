@@ -8,7 +8,12 @@ import { ChatHistory } from "../spaces/chat/ChatHistory";
 import { ChatSpace } from "../spaces/ChatSpace";
 import { ChatTurnStatus } from "../spaces/chat/ChatTurnStatus";
 import { ChatMessageView } from "../spaces/chat/ChatMessageView";
-import { assistantTurn, chatMessage, relativeChatDate } from "../spaces/chat/chatViews";
+import {
+  assistantTurn,
+  chatMessage,
+  relativeChatDate,
+  operatorUidFromDaemonStatus,
+} from "../spaces/chat/chatViews";
 import { FixtureTransport } from "../test/fixtureTransport";
 
 describe("T-F014-014 · réponse IA V2", () => {
@@ -165,8 +170,15 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
             messages: [
               {
                 message_id: sent?.command_id ?? conversationId,
-                author: "operator",
+                author: "uid:0",
                 body: "Une vraie question",
+                created_at_ms: at,
+                attachments: [],
+              },
+              {
+                message_id: "other-operator-message",
+                author: "uid:501",
+                body: "Question d’un autre auteur",
                 created_at_ms: at,
                 attachments: [],
               },
@@ -200,7 +212,13 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     });
     transport.hold("GetConversation");
     const onOpenJourney = vi.fn();
-    const props = { transport, projectId: project, onConfigureModel: vi.fn(), onOpenJourney };
+    const props = {
+      transport,
+      projectId: project,
+      operatorUid: 0,
+      onConfigureModel: vi.fn(),
+      onOpenJourney,
+    };
     const first = render(<ChatSpace {...props} />);
     await user.type(screen.getByRole("textbox", { name: "Votre question" }), "Une vraie question");
     await user.click(screen.getByRole("button", { name: "Envoyer" }));
@@ -234,7 +252,40 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
       expect(screen.getByText("Réponse provenant du daemon")).toBeVisible();
     });
     expect(screen.getByText("Vous")).toBeVisible();
+    expect(screen.getByText("Participant")).toBeVisible();
+    expect(
+      screen.getByText("Une vraie question", { selector: ".chat-message-body" }).closest("article"),
+    ).toHaveAttribute("data-mine", "true");
+    expect(screen.getByText("Question d’un autre auteur").closest("article")).toHaveAttribute(
+      "data-mine",
+      "false",
+    );
     expect(transport.commands("SendHumanMessage")).toHaveLength(1);
+  });
+
+  it("accepte l’UID zéro et garde un auteur non identifié comme participant", () => {
+    expect(operatorUidFromDaemonStatus({ owner_uid: 0 })).toBe(0);
+    expect(operatorUidFromDaemonStatus({})).toBeNull();
+    expect(operatorUidFromDaemonStatus({ owner_uid: "0" })).toBeNull();
+    render(
+      <ChatMessageView
+        item={chatMessage({
+          message_id: conversationId,
+          author: "uid:0",
+          body: "Texte sans identité courante",
+          created_at_ms: at,
+          attachments: [],
+        })}
+        mine={false}
+        transport={new FixtureTransport()}
+        operatorUid={null}
+      />,
+    );
+    expect(screen.getByText("Participant")).toBeVisible();
+    expect(screen.getByText("Texte sans identité courante").closest("article")).toHaveAttribute(
+      "data-mine",
+      "false",
+    );
   });
 
   it("demande l’arrêt à la révision relue et attend la confirmation durable", async () => {

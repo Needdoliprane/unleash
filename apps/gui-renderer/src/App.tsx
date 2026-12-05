@@ -11,6 +11,7 @@ import {
 } from "react";
 import { Button } from "react-aria-components";
 import { ChatSpace } from "./spaces/ChatSpace";
+import { operatorUidFromDaemonStatus } from "./spaces/chat/chatViews";
 import { NavigationTargetContext, type NavigationTarget } from "./ipc/navigationTarget";
 import { CommandPalette } from "./components/CommandPalette";
 import { TopBar } from "./components/TopBar";
@@ -78,6 +79,10 @@ import {
   readOptionalString,
   useProjectDirectory,
 } from "./spaces/shared";
+
+function decodeAppDaemonStatus(value: unknown) {
+  return { ...decodeDaemonStatusSummary(value), operatorUid: operatorUidFromDaemonStatus(value) };
+}
 
 const DAEMON_STATUS_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
 const DAEMON_HEALTH_POLL_MS = 3000;
@@ -382,7 +387,7 @@ export function App({
     transport,
     "GetDaemonStatus",
     DAEMON_STATUS_REQUEST,
-    decodeDaemonStatusSummary,
+    decodeAppDaemonStatus,
     connectedAttempt + healthProbeAttempt,
   );
   // Préserve le dernier statut prêt/mode lors des sondages de fond (loading + previousData)
@@ -865,6 +870,7 @@ export function App({
                           }}
                           transport={transport}
                           projectId={selectedProjectId}
+                          operatorUid={effectiveDaemonStatusData?.operatorUid ?? null}
                           daemonReady={daemonReady}
                           demoMode={effectiveDemoMode}
                           onConfigureModel={() => {

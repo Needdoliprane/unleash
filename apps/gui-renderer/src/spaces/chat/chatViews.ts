@@ -5,6 +5,11 @@ import type { GuiCommandInput } from "../../ipc/types";
 import type { ConversationAssistantRequest } from "../../generated";
 import { asOptionalRecord, isValidUuid } from "../shared";
 
+export function operatorUidFromDaemonStatus(value: unknown): number | null {
+  const uid = record(value).owner_uid;
+  return typeof uid === "number" && Number.isSafeInteger(uid) && uid >= 0 ? uid : null;
+}
+
 export type ChatAttachment = {
   kind: string;
   id: string;

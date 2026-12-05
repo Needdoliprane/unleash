@@ -25,6 +25,7 @@ function attachmentLabel(kind: string) {
 export function ChatMessageView({
   item,
   mine,
+  operatorUid = null,
   messageRef,
   transport,
   onTransform,
@@ -32,13 +33,14 @@ export function ChatMessageView({
 }: {
   item: ChatMessage;
   mine: boolean;
+  operatorUid?: number | null;
   messageRef?: Ref<HTMLElement>;
   transport: TransportAdapter;
   onTransform?: () => void;
   turn?: AssistantTurn;
 }) {
   const assistant = item.author === "assistant";
-  const human = item.author === "operator" || item.author === "human";
+  const human = operatorUid !== null && item.author === `uid:${String(operatorUid)}`;
   return (
     <article
       className="chat-message"

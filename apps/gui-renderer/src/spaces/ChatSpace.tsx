@@ -28,6 +28,7 @@ import "./chat/chat.css";
 type ChatSpaceProps = {
   transport: TransportAdapter;
   projectId: string | null;
+  operatorUid?: number | null;
   onConfigureModel: () => void;
   onOpenJourney?: (
     id: "workflows" | "conversations",
@@ -92,6 +93,7 @@ export function ChatSpace({ active = true, composeRequest, ...props }: ChatSpace
 function ScopedChat({
   transport,
   projectId,
+  operatorUid = null,
   onConfigureModel,
   onOpenJourney,
   composeRequest,
@@ -423,6 +425,7 @@ function ScopedChat({
                               key={item.id}
                               item={item}
                               transport={transport}
+                              operatorUid={operatorUid}
                               {...(relatedTurn ? { turn: relatedTurn } : {})}
                               {...(onOpenJourney
                                 ? {
@@ -486,6 +489,7 @@ function ScopedChat({
                             mine
                             messageRef={recentMessage}
                             transport={transport}
+                            operatorUid={operatorUid}
                           />
                         </section>
                       ) : null}
