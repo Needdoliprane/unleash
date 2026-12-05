@@ -5,7 +5,10 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
-import { buildWorkflowGraph } from "../components/workflows/workflowGraphModel";
+import {
+  buildWorkflowGraph,
+  overlayRunObservations,
+} from "../components/workflows/workflowGraphModel";
 import type { CommandReceipt, QueryResponse } from "../ipc/types";
 import { WorkflowDraftsSection } from "../spaces/WorkflowDraftsSection";
 import { WorkflowsSpace } from "../spaces/WorkflowsSpace";
@@ -126,7 +129,7 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     expect(buildWorkflowGraph({ body: { kind: "choice", cases: [null] } })).not.toBeNull();
   });
 
-  it("ne dessine aucune suite après une étape d’échec", () => {
+  it("F-03 relie un arrêt au résultat sans dessiner une suite impossible", () => {
     const graph = buildWorkflowGraph({
       body: {
         id: "route",
@@ -137,10 +140,214 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
         ],
       },
     });
-    expect(graph?.nodes.map((node) => node.id)).toContain("/body/steps/1");
-    expect(graph?.edges.some((edge) => edge.from === "/body/steps/0" || edge.to === "output")).toBe(
+    expect(graph?.nodes.map((node) => node.id)).not.toContain("/body/steps/1");
+    expect(graph?.edges).toContainEqual({
+      from: "/body/steps/0",
+      to: "output",
+      label: "Arrêt déclaré",
+    });
+  });
+
+  it.each([
+    { id: "one", kind: "action" },
+    { id: "stop", kind: "fail" },
+    { id: "decision", kind: "task", task_type: "leader_decision" },
+    {
+      id: "route",
+      kind: "choice",
+      cases: [{ when: { op: "literal", value: true }, then: { id: "yes", kind: "action" } }],
+      otherwise: { id: "no", kind: "fail" },
+    },
+    {
+      id: "batch",
+      kind: "for_each",
+      body: { id: "item", kind: "action" },
+      after_batch: { id: "review", kind: "task", task_type: "leader_decision" },
+    },
+    {
+      id: "all",
+      kind: "parallel",
+      branches: [
+        { id: "a", kind: "action" },
+        { id: "b", kind: "fail" },
+      ],
+    },
+  ])("F-03 garantit la connexité du parcours $kind", (body) => {
+    const graph = buildWorkflowGraph({ body });
+    expect(graph).not.toBeNull();
+    if (!graph) throw new Error("Graphe attendu");
+    const reached = new Set(["input"]);
+    for (let pass = 0; pass < graph.nodes.length; pass += 1) {
+      for (const edge of graph.edges) if (reached.has(edge.from)) reached.add(edge.to);
+    }
+    expect(graph.nodes.every((node) => reached.has(node.id))).toBe(true);
+    expect(graph.edges.some((edge) => edge.to === "output")).toBe(true);
+    expect(
+      graph.edges.every(
+        (edge) =>
+          graph.nodes.some((node) => node.id === edge.from) &&
+          graph.nodes.some((node) => node.id === edge.to),
+      ),
+    ).toBe(true);
+  });
+
+  it("superpose les observations exactes sur les étapes sans attribuer un état aux autres", () => {
+    const definition = {
+      body: {
+        kind: "sequence",
+        id: "root",
+        steps: [
+          { id: "approve", kind: "task", task_type: "leader_decision" },
+          { id: "send", kind: "action" },
+        ],
+      },
+    };
+    const graph = buildWorkflowGraph(definition);
+    if (!graph) throw new Error("Graphe attendu");
+    const overlaid = overlayRunObservations(graph, {
+      state: "running",
+      steps: [
+        {
+          step_id: "s1",
+          definition_node_id: "approve",
+          state: "awaiting_approval",
+          step_attempt: 2,
+        },
+      ],
+      replay_workers: [
+        { replay_worker_id: "w1", step_id: "s1", state: "checkpointed", attempt_ordinal: 3 },
+      ],
+      replay_actions: [
+        { action_id: "a1", step_id: "s1", state: "outcome_unknown", action_type: "check" },
+      ],
+    });
+    expect(overlaid.nodes.find((node) => node.id === "/body/steps/0")).toMatchObject({
+      state: "awaiting_approval",
+      observation: { attempts: 2, workers: 1, actions: 1 },
+    });
+    expect(overlaid.nodes.find((node) => node.id === "/body/steps/1")?.state).toBeUndefined();
+    expect(overlaid.nodes.find((node) => node.id === "input")?.state).toBe("running");
+    expect(overlaid.edges).toEqual(graph.edges);
+  });
+
+  it("raccorde une action réelle à son identifiant AST sans analyser une clé fournisseur", () => {
+    const graph = buildWorkflowGraph({ body: { id: "observe", kind: "action" } });
+    if (!graph) throw new Error("Graphe attendu");
+    const observed = overlayRunObservations(graph, {
+      state: "running",
+      steps: [],
+      replay_workers: [{ replay_worker_id: "worker", step_id: "root-step", attempt_ordinal: 3 }],
+      replay_actions: [
+        {
+          action_id: "action",
+          definition_node_id: "observe",
+          step_id: "root-step",
+          replay_worker_id: "worker",
+          state: "outcome_unknown",
+        },
+      ],
+    });
+    expect(observed.nodes.find((node) => node.id === "/body")).toMatchObject({
+      state: "outcome_unknown",
+      observation: { instances: 0, workers: 1, actions: 1 },
+    });
+    expect(
+      observed.nodes.find((node) => node.id === "/body")?.observation?.attempts,
+    ).toBeUndefined();
+  });
+
+  it("offre ajustement, navigation spatiale et sélection contrôlée depuis le canevas", async () => {
+    const user = userEvent.setup();
+    const graph = buildWorkflowGraph({ body: { id: "send", kind: "action" } });
+    if (!graph) throw new Error("Graphe attendu");
+    render(<WorkflowGraph graph={graph} title="Flux simple" />);
+    const source = screen.getByRole("button", { name: /Entrées du workflow · Entrée/ });
+    source.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("button", { name: /Send · Action/ })).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Ajuster à la vue" }));
+    expect(
+      screen.getByRole("group", { name: "Surface du graphe, défilement horizontal et vertical" }),
+    ).toHaveAttribute("tabindex", "0");
+  });
+
+  it("relie exactement les branches et la boucle sans faire poursuivre un arrêt", () => {
+    const graph = buildWorkflowGraph({
+      body: {
+        id: "route",
+        kind: "choice",
+        cases: [
+          {
+            when: { op: "exists", path: "/input/items" },
+            then: {
+              id: "batch",
+              kind: "for_each",
+              body: { id: "work", kind: "action" },
+            },
+          },
+        ],
+        otherwise: { id: "stop", kind: "fail" },
+      },
+    });
+    expect(graph?.edges).toEqual([
+      { from: "input", to: "/body", label: "Début" },
+      { from: "/body", to: "/body/cases/0/then", label: "Condition 1" },
+      { from: "/body/cases/0/then", to: "/body/cases/0/then/body", label: "Par élément" },
+      {
+        from: "/body/cases/0/then/body",
+        to: "/body/cases/0/then",
+        label: "Itération suivante",
+        loop: true,
+      },
+      { from: "/body", to: "/body/otherwise", label: "Sinon" },
+      { from: "/body/cases/0/then", to: "output", label: "Fin de parcours" },
+      { from: "/body/otherwise", to: "output", label: "Arrêt déclaré" },
+    ]);
+  });
+
+  it("ne contourne pas l’approbation après un lot dans la liaison de répétition", () => {
+    const graph = buildWorkflowGraph({
+      body: {
+        id: "batch",
+        kind: "for_each",
+        body: { id: "work", kind: "action" },
+        after_batch: { id: "approve", kind: "task", task_type: "leader_decision" },
+      },
+    });
+    expect(graph?.edges).toContainEqual({
+      from: "/body/body",
+      to: "/body/after_batch",
+      label: "Après le lot",
+    });
+    expect(graph?.edges).toContainEqual({
+      from: "/body/after_batch",
+      to: "/body",
+      label: "Lot suivant",
+      loop: true,
+    });
+    expect(graph?.edges.some((edge) => edge.from === "/body/body" && edge.to === "/body")).toBe(
       false,
     );
+  });
+
+  it("représente une boucle vide par sa sortie, et un arrêt durable sans inventer d’instance", () => {
+    const graph = buildWorkflowGraph({ body: { id: "stop", kind: "fail" } });
+    if (!graph) throw new Error("Graphe attendu");
+    const observed = overlayRunObservations(graph, {
+      state: "failed",
+      steps: [],
+      terminal_observation: {
+        definition_node_id: "stop",
+        state: "failed",
+        code: "SOURCE_MISSING",
+        message: "Fichier absent",
+      },
+    });
+    expect(observed.nodes.find((node) => node.id === "/body")).toMatchObject({
+      state: "failed",
+      technical: { terminal_observation: { code: "SOURCE_MISSING" } },
+    });
+    expect(observed.nodes.find((node) => node.id === "/body")?.observation).toBeUndefined();
   });
 
   it("présente les séquences, choix et itérations avec leurs entrées et liaisons", async () => {
@@ -195,10 +402,32 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
         projectId={projectId}
         versionId="wf.receipts@1"
         digest={digest}
+        runSnapshot={{
+          state: "running",
+          steps: [
+            {
+              step_id: "step-date",
+              definition_node_id: "dates",
+              state: "waiting_evidence",
+              step_attempt: 1,
+            },
+          ],
+        }}
       />,
     );
     expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
 
+    expect(
+      screen.getAllByRole("group", {
+        name: "Surface du graphe, défilement horizontal et vertical",
+      }),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: /Dates · Boucle · Preuve attendue/ }),
+    ).toHaveAttribute("data-state", "waiting_evidence");
+    expect(screen.getByRole("button", { name: /Read · Action$/ })).not.toHaveAttribute(
+      "data-state",
+    );
     const withoutDraft = new FixtureTransport({
       queries: {
         GetWorkflowVersion: response({

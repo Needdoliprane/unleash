@@ -248,3 +248,58 @@
     border-inline-start: 1px solid var(--color-border);
   }
 }
+
+.workflow-graph {
+  position: relative;
+}
+.workflow-graph-text-meter {
+  position: absolute;
+  width: 1rem;
+  height: 1rem;
+  visibility: hidden;
+  pointer-events: none;
+}
+.workflow-graph-legend {
+  padding: 0 var(--space-4) var(--space-3);
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+}
+.workflow-graph-link-label {
+  font:
+    10px Arial,
+    Helvetica,
+    sans-serif;
+  fill: currentColor;
+  stroke: var(--color-background);
+  stroke-width: 4px;
+  paint-order: stroke;
+}
+.workflow-graph-node[data-state="running"] {
+  border-color: var(--color-success);
+  box-shadow: inset 3px 0 var(--color-success);
+}
+.workflow-graph-node:is([data-state="failed"], [data-state="outcome_unknown"]) {
+  border-color: var(--color-danger);
+}
+.workflow-graph-observation {
+  position: absolute;
+  right: 6px;
+  top: 5px;
+  font-size: 0.65rem;
+  color: var(--color-text-secondary);
+}
+
+.workflow-graph-activity ul {
+  margin: 0.5rem 0 0;
+  padding-inline-start: 1.2rem;
+}
+.workflow-graph-activity li {
+  padding-block: 0.2rem;
+}
+
+.workflow-run-expert pre {
+  max-inline-size: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}

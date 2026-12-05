@@ -39,6 +39,11 @@ export const workflowNodeKinds: Record<WorkflowNodeKind, string> = {
 
 const stateLabels: ReadonlyMap<string, string> = new Map([
   ["prepared", "Prêt"],
+  ["multiple", "États multiples"],
+  ["awaiting_decision", "Décision requise"],
+  ["waiting_evidence", "Preuve attendue"],
+  ["queued", "En file"],
+  ["waiting", "En attente"],
   ["running", "En cours"],
   ["paused", "En pause"],
   ["blocked", "Bloqué"],
@@ -107,6 +112,7 @@ export type WorkflowGraphNode = {
   inputs?: Record<string, unknown>;
   outputs?: Record<string, unknown>;
   technical?: Record<string, unknown>;
+  observation?: { attempts?: number; workers: number; actions: number; instances: number };
 };
 
 export type WorkflowGraphEdge = {
@@ -209,6 +215,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
   const nodes: WorkflowGraphNode[] = [];
   const edges: WorkflowGraphEdge[] = [];
   const coverage = { truncated: false };
+  const stops: string[] = [];
 
   function visit(
     child: Child,
@@ -248,22 +255,24 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     });
     for (const from of incoming) edges.push({ from, to: id, label: child.label });
     const children = astChildren(node, id);
-    const continuation = incoming.length > 0 && kind !== "fail" ? [id] : [];
+    if (kind === "fail") stops.push(id);
+    const continuation = kind !== "fail" ? [id] : [];
     if (children.length === 0) return { exits: continuation, right: column, height: 1 };
     if (kind === "sequence" || kind === "loop") {
       let segment = { exits: continuation, right: column, height: 1 };
-      for (const next of children) {
+      for (const [index, next] of children.entries()) {
+        if (segment.exits.length === 0) break;
         const previousHeight = segment.height;
         segment = visit(next, segment.right + 1, row, depth + 1, segment.exits);
         segment.height = Math.max(previousHeight, segment.height);
-        if (kind === "loop") {
+        if (kind === "loop" && index === children.length - 1) {
           const label = next.label === "Après le lot" ? "Lot suivant" : "Itération suivante";
           for (const from of segment.exits) {
             if (from !== id) edges.push({ from, to: id, label, loop: true });
           }
         }
       }
-      return segment;
+      return kind === "loop" ? { ...segment, exits: [id] } : segment;
     }
     let right = column;
     let height = 0;
@@ -301,6 +310,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
       outputs: asOptionalRecord(definition.completion) ?? {},
     });
     for (const from of result.exits) edges.push({ from, to: "output", label: "Fin de parcours" });
+    for (const from of stops) edges.push({ from, to: "output", label: "Arrêt déclaré" });
   }
   return { nodes, edges, truncated: coverage.truncated };
 }
@@ -419,4 +429,107 @@ export function buildRunObservationGraph(snapshot: unknown): WorkflowGraphData {
     edges.push({ from: "run", to: id, label: "Avancement enregistré" });
   }
   return { nodes, edges };
+}
+
+/** Joins only identities supplied by the daemon. Unobserved steps keep no runtime state. */
+export function overlayRunObservations(
+  graph: WorkflowGraphData,
+  snapshot: unknown,
+): WorkflowGraphData {
+  const run = asRecord(snapshot);
+  const steps = decodeRecordList(Array.isArray(run.steps) ? run.steps : [], []);
+  const workers = decodeRecordList(Array.isArray(run.replay_workers) ? run.replay_workers : [], []);
+  const actions = decodeRecordList(Array.isArray(run.replay_actions) ? run.replay_actions : [], []);
+  const cursors = decodeRecordList(
+    Array.isArray(run.for_each_cursors) ? run.for_each_cursors : [],
+    [],
+  );
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) => {
+      const definition = { ...node };
+      delete definition.state;
+      if (node.kind === "input")
+        return {
+          ...definition,
+          state: readString(run, "state"),
+          technical: {
+            ...node.technical,
+            run_id: run.run_id,
+            run_revision: run.revision,
+          },
+        };
+      if (node.kind === "output") return definition;
+      const instances = steps.filter((step) => step.definition_node_id === node.technical?.id);
+      if (!instances.length) {
+        const exactActions = actions.filter(
+          (action) => action.definition_node_id === node.technical?.id,
+        );
+        if (exactActions.length) {
+          const workerIds = new Set(exactActions.map((action) => action.replay_worker_id));
+          const exactWorkers = workers.filter((worker) => workerIds.has(worker.replay_worker_id));
+          const states = [...new Set(exactActions.map((action) => readString(action, "state")))];
+          return {
+            ...definition,
+            state: states.length === 1 ? (states[0] ?? "") : "multiple",
+            observation: {
+              workers: exactWorkers.length,
+              actions: exactActions.length,
+              instances: 0,
+            },
+            technical: {
+              ...node.technical,
+              instances: [],
+              workers: exactWorkers,
+              actions: exactActions,
+            },
+          };
+        }
+        const terminal = asOptionalRecord(run.terminal_observation);
+        return terminal && terminal.definition_node_id === node.technical?.id
+          ? {
+              ...definition,
+              state: readString(terminal, "state", readString(run, "state")),
+              technical: { ...node.technical, terminal_observation: terminal },
+            }
+          : definition;
+      }
+      const identities = new Set(instances.map((step) => step.step_id));
+      const relatedWorkers = workers.filter((worker) => identities.has(worker.step_id));
+      const relatedActions = actions.filter((action) => identities.has(action.step_id));
+      const relatedCursors = cursors.filter((cursor) => identities.has(cursor.step_id));
+      const states = [...new Set(instances.map((step) => readString(step, "state")))];
+      const attempts = instances.reduce(
+        (maximum, step) =>
+          Math.max(maximum, typeof step.step_attempt === "number" ? step.step_attempt : 0),
+        0,
+      );
+      return {
+        ...definition,
+        state: states.length === 1 ? (states[0] ?? "") : "multiple",
+        observation: {
+          attempts,
+          workers: relatedWorkers.length,
+          actions: relatedActions.length,
+          instances: instances.length,
+        },
+        technical: {
+          ...node.technical,
+          instances,
+          workers: relatedWorkers,
+          actions: relatedActions,
+          cursors: relatedCursors,
+        },
+        outputs: {
+          ...node.outputs,
+          ...(relatedCursors.length === 1
+            ? {
+                "Éléments traités": relatedCursors[0]?.next_index,
+                "Éléments au total": relatedCursors[0]?.item_count,
+              }
+            : {}),
+        },
+      };
+    }),
+  };
 }

@@ -1,6 +1,10 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { WorkflowRunPanel, WorkflowRunViewer } from "../components/WorkflowRunPanel";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
+import { ProjectContext } from "../ipc/projectContext";
+import { FixtureTransport } from "../test/fixtureTransport";
 import { App } from "../App";
 import type {
   CommandReceipt,
@@ -74,7 +78,7 @@ function runListPage(project: string, rows: (typeof run)[], nextCursor: string |
 
 async function chooseProject(user: ReturnType<typeof userEvent.setup>, name: string) {
   const selector = screen.getByRole("combobox", {
-    name: "Projet ou espace de travail",
+    name: "Projet actif",
   });
   await waitFor(() => {
     expect(selector).not.toHaveValue("");
@@ -96,7 +100,7 @@ async function browseRuns(user: ReturnType<typeof userEvent.setup>) {
 async function consultRun(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
   await chooseProject(user, "Atlas");
-  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  await user.click(await screen.findByText("Ouvrir par identifiant", { exact: true }));
   await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
 }
@@ -108,7 +112,7 @@ async function openTechnicalRunDetails(user: ReturnType<typeof userEvent.setup>)
 }
 
 async function fillRunPreparation(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByText("Préparer une exécution", { exact: true }));
+  await user.click(await screen.findByText("Préparer une exécution", { exact: true }));
   await user.click(await screen.findByRole("button", { name: "Mode avancé" }));
   await user.type(
     screen.getByRole("textbox", { name: "Identifiant du workflow" }),
@@ -145,6 +149,8 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
     } satisfies CommandReceipt;
   });
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs") return Promise.resolve(runListPage(projectId, [], null));
     switch (command) {
       case "op_list_projects":
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
@@ -178,7 +184,7 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
     expected_revision: 3,
     payload: { reason: "Annulation demandée depuis la fiche du run" },
   });
-  expect(await screen.findByText("Annulé", { exact: true })).toBeVisible();
+  expect(await screen.findByTestId("workflow-run-state")).toHaveTextContent("Annulé");
 });
 
 it("T-F005-001 (renderer) — prépare une version publiée et relit le run créé", async () => {
@@ -411,7 +417,7 @@ it("T-F005-001 (renderer) — lit la version engagée et l’état du run demand
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
   expect(invoke.mock.calls.some(([command]) => command === "op_get_run")).toBe(false);
   await chooseProject(user, "Atlas");
-  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  await user.click(await screen.findByText("Ouvrir par identifiant", { exact: true }));
   await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
 
@@ -470,13 +476,13 @@ it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
   await chooseProject(user, "Atlas");
-  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  await user.click(await screen.findByText("Ouvrir par identifiant", { exact: true }));
   await user.type(screen.getByRole("textbox", { name: "Identifiant du run" }), runId);
   await user.keyboard("{Enter}");
   expect(await screen.findByText("Lecture du run…")).toBeVisible();
 
   await chooseProject(user, "Nova");
-  await user.click(screen.getByText("Ouvrir par identifiant", { exact: true }));
+  await user.click(await screen.findByText("Ouvrir par identifiant", { exact: true }));
   const runInput = screen.getByRole("textbox", { name: "Identifiant du run" });
   expect(runInput).toHaveValue("");
   await user.type(runInput, otherRun);
@@ -1096,4 +1102,130 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
   expect(listPhases.slice(beforeStartReadCount)).toContain("running");
   expect(invoke.mock.calls.filter(([command]) => command === "op_create_run")).toHaveLength(1);
   expect(invoke.mock.calls.filter(([command]) => command === "op_start_run")).toHaveLength(1);
+});
+
+it("ouvre le run ciblé par le tableau de bord et conserve une seule surface graphique", async () => {
+  const transport = new FixtureTransport({
+    queries: {
+      ListRuns: runListPage(projectId, [run], null),
+      GetRun: response(prepared),
+      ListWorkflows: response({ items: [] }),
+      GetWorkflowVersion: response({}),
+      ListMissions: response({ items: [] }),
+    },
+  });
+  render(
+    <ProjectContext.Provider value={{ projectId, setProjectId: () => undefined, workspace: null }}>
+      <NavigationTargetContext.Provider value={{ kind: "run", id: runId, projectId, nonce: 1 }}>
+        <WorkflowRunPanel transport={transport} />
+      </NavigationTargetContext.Provider>
+    </ProjectContext.Provider>,
+  );
+  expect(await screen.findByTestId("workflow-run-state")).toHaveTextContent("Préparé");
+  expect(
+    screen.getAllByRole("group", { name: "Surface du graphe, défilement horizontal et vertical" }),
+  ).toHaveLength(1);
+  expect(transport.queries("GetRun")[0]?.request.payload).toEqual({ run_id: runId });
+});
+
+it("filtre les runs non terminés de la page après le clic KPI", async () => {
+  const transport = new FixtureTransport({
+    queries: {
+      ListRuns: runListPage(
+        projectId,
+        [run, { ...run, run_id: "00000000-0000-4000-8000-000000000011", state: "succeeded" }],
+        null,
+      ),
+      ListWorkflows: response({ items: [] }),
+      ListMissions: response({ items: [] }),
+    },
+  });
+  render(
+    <ProjectContext.Provider value={{ projectId, setProjectId: () => undefined, workspace: null }}>
+      <NavigationTargetContext.Provider
+        value={{ kind: "run", filter: "active", projectId, nonce: 2 }}
+      >
+        <WorkflowRunPanel transport={transport} />
+      </NavigationTargetContext.Provider>
+    </ProjectContext.Provider>,
+  );
+  expect(await screen.findByRole("button", { name: "Ouvrir le run " + runId })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Ouvrir le run 00000000-0000-4000-8000-000000000011" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByText("Exécutions non terminées de cette page.")).toBeVisible();
+});
+
+it("actualise les étapes lorsqu’un événement d’action appartient au run, même avec un autre agrégat", async () => {
+  const transport = new FixtureTransport({
+    stream: { cursor: { stream_id: projectId, sequence: 12 } },
+    queries: {
+      ListRuns: runListPage(projectId, [run], null),
+      GetRun: response({ ...prepared, state: "running" }),
+      ListWorkflows: response({ items: [] }),
+      GetWorkflowVersion: response({}),
+      ListMissions: response({ items: [] }),
+    },
+  });
+  render(
+    <ProjectContext.Provider value={{ projectId, setProjectId: () => undefined, workspace: null }}>
+      <NavigationTargetContext.Provider value={{ kind: "run", id: runId, projectId, nonce: 3 }}>
+        <WorkflowRunPanel transport={transport} daemonReady />
+      </NavigationTargetContext.Provider>
+    </ProjectContext.Provider>,
+  );
+  await screen.findByTestId("workflow-run-state");
+  await waitFor(() => {
+    expect(transport.subscriptions()).toHaveLength(1);
+  });
+  expect(transport.subscriptions()[0]?.request).toMatchObject({ aggregate_id: null });
+  const count = transport.queries("GetRun").length;
+  act(() => {
+    transport.pushNotification({
+      kind: "events",
+      cursor: { stream_id: projectId, sequence: 14 },
+      events: [
+        {
+          event_id: "00000000-0000-4000-8000-000000000033",
+          stream_id: projectId,
+          sequence: 14,
+          event_type: "ActionOutcomeObserved",
+          schema_version: 1,
+          occurred_at: "2026-12-05T05:00:00Z",
+          recorded_at: "2026-12-05T05:00:00Z",
+          project_id: projectId,
+          aggregate_id: "00000000-0000-4000-8000-000000000034",
+          aggregate_revision: 2,
+          actor_ref: "user:local",
+          correlation_id: runId,
+          causation: { kind: "command", id: runId },
+          command_id: runId,
+          payload_hash: definition,
+          payload: { run_id: runId },
+          sensitivity: "project",
+        },
+      ],
+    });
+  });
+  await waitFor(() => {
+    expect(transport.queries("GetRun").length).toBeGreaterThan(count);
+  });
+});
+
+it("relit les références automation et le plan engagé du run CSV", async () => {
+  const automation = {
+    automation_version_id: "csv.review@1",
+    data_revision_id: "data.revision@4",
+    automation_mode: "review",
+  };
+  const transport = new FixtureTransport({
+    queries: { GetRun: response({ ...prepared, automation }), GetWorkflowVersion: response({}) },
+  });
+  render(<WorkflowRunViewer transport={transport} projectId={projectId} runId={runId} />);
+  expect(await screen.findByText("Données engagées du run")).toBeVisible();
+  expect(screen.getByText(automation.data_revision_id)).toBeVisible();
+  expect(screen.getByText(automation.automation_version_id)).toBeVisible();
+  expect(screen.getByText(automation.automation_mode)).toBeVisible();
+  await userEvent.setup().click(screen.getByText("Plan engagé relu"));
+  expect(screen.getByTestId("run-committed-plan")).toHaveTextContent(definition);
 });

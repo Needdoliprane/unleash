@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { Button } from "react-aria-components";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { ProjectContext } from "../ipc/projectContext";
 import { list, number, record, text } from "../ipc/projections";
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
@@ -19,6 +20,7 @@ import {
   type RunControlFeedbackState,
   executeRunControlWithRetry,
   decodeRecordList,
+  asOptionalRecord,
   readString,
   readNumber,
   formatEnumLabel,
@@ -28,8 +30,7 @@ import {
 } from "../spaces/shared";
 import { SmartField } from "./SmartField";
 import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
-import { WorkflowGraph } from "./workflows/WorkflowGraph";
-import { buildRunObservationGraph, workflowLabel } from "./workflows/workflowGraphModel";
+import { workflowLabel } from "./workflows/workflowGraphModel";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
 
 const RUN_STATES = new Map([
@@ -54,7 +55,7 @@ type ForEachCursorView = {
   readonly phase: string;
 };
 
-type RunTarget = { projectId: string; runId: string };
+type RunTarget = { projectId: string; runId: string; navigationNonce?: number | undefined };
 
 function runDetails(value: unknown, target: RunTarget | null) {
   const fields = record(value);
@@ -96,7 +97,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
     bundleHash: text(fields.effective_bundle_hash),
     forEachCursors,
     replayWorkersCount,
-    observation: buildRunObservationGraph(fields),
+    snapshot: fields,
     offersStart:
       isPrepared &&
       purpose === "operational" &&
@@ -180,9 +181,17 @@ function RunDetail({
     };
     void transport
       .subscribeEvents(
-        { project_id: target.projectId, aggregate_id: target.runId, batch_limit: 20 },
+        { project_id: target.projectId, aggregate_id: null, batch_limit: 20 },
         (notif) => {
-          if (active && notif.kind === "events") {
+          if (
+            active &&
+            notif.kind === "events" &&
+            notif.events.some(
+              (event) =>
+                event.aggregate_id === target.runId ||
+                asOptionalRecord(event.payload)?.run_id === target.runId,
+            )
+          ) {
             scheduleRefresh();
           }
         },
@@ -195,9 +204,11 @@ function RunDetail({
         }
       })
       .catch(() => {
-        // Repli silencieux en l'absence de flux d'événements
+        // The bounded polling below keeps observations current while the stream reconnects.
       });
+    const polling = setInterval(scheduleRefresh, 2000);
     return () => {
+      clearInterval(polling);
       active = false;
       if (timer !== null) {
         clearTimeout(timer);
@@ -358,6 +369,37 @@ function RunDetail({
           </dl>
         </details>
       )}
+      {detail &&
+      typeof detail.snapshot.automation === "object" &&
+      detail.snapshot.automation !== null &&
+      !Array.isArray(detail.snapshot.automation) ? (
+        <section aria-label="Données engagées du run">
+          <h4>Données engagées du run</h4>
+          <dl>
+            <dt>Version de la procédure</dt>
+            <dd>
+              <code>{text(record(detail.snapshot.automation).automation_version_id)}</code>
+            </dd>
+            <dt>Révision des données</dt>
+            <dd>
+              <code>{text(record(detail.snapshot.automation).data_revision_id)}</code>
+            </dd>
+            <dt>Mode engagé</dt>
+            <dd>{text(record(detail.snapshot.automation).automation_mode)}</dd>
+          </dl>
+        </section>
+      ) : null}
+      {detail &&
+      typeof detail.snapshot.plan === "object" &&
+      detail.snapshot.plan !== null &&
+      !Array.isArray(detail.snapshot.plan) ? (
+        <details className="workflow-run-expert">
+          <summary>Plan engagé relu</summary>
+          <pre data-testid="run-committed-plan">
+            {JSON.stringify(detail.snapshot.plan, null, 2)}
+          </pre>
+        </details>
+      ) : null}
       <div
         ref={controls}
         className="workflow-run-controls"
@@ -437,12 +479,15 @@ function RunDetail({
       {retry !== null ? <p role="alert">Démarrage temporairement indisponible.</p> : null}
       {detail ? (
         <div className="workflow-run-detail-graphs">
-          <WorkflowGraph
+          <PublishedWorkflowGraph
+            transport={transport}
+            projectId={target.projectId}
+            versionId={detail.workflowVersion}
+            digest={detail.definitionHash}
             title="Graphe de l’exécution"
-            description="Statut et activité remontés par le daemon."
-            graph={detail.observation}
+            runSnapshot={detail.snapshot}
             actionsForNode={(node) =>
-              node.kind === "run" &&
+              (node.kind === "run" || node.kind === "input") &&
               (canStart || detail.rawState === "running" || detail.rawState === "paused") ? (
                 <Button
                   className="control-button"
@@ -455,13 +500,6 @@ function RunDetail({
                 </Button>
               ) : null
             }
-          />
-          <PublishedWorkflowGraph
-            transport={transport}
-            projectId={target.projectId}
-            versionId={detail.workflowVersion}
-            digest={detail.definitionHash}
-            title="Étapes de la version engagée"
           />
         </div>
       ) : null}
@@ -483,6 +521,7 @@ function runPage(value: unknown, projectId: string) {
         id: text(run.run_id),
         version: text(run.workflow_version_id),
         state: RUN_STATES.get(state) ?? state,
+        rawState: state,
       };
     }),
   };
@@ -508,8 +547,10 @@ function WorkflowRunList({
   attempt,
   refresh,
   transport,
+  activeOnly = false,
 }: {
   id: string;
+  activeOnly?: boolean;
   projectId: string;
   onOpen: (runId: string) => void;
   attempt: number;
@@ -517,6 +558,7 @@ function WorkflowRunList({
   transport: TransportAdapter;
 }) {
   const [cursor, setCursor] = useState<string | null>(null);
+  const [showActive, setShowActive] = useState(activeOnly);
   const request = useMemo<GuiQueryInput>(
     () => ({
       project_id: projectId,
@@ -544,6 +586,10 @@ function WorkflowRunList({
   const names = versionNames.state === "ready" ? versionNames.data : versionNames.previousData;
   const nextCursor = page?.nextCursor ?? null;
   const expired = read.state === "error" && read.code === "ResyncRequired" && cursor !== null;
+  const rows =
+    page?.items.filter(
+      (run) => !showActive || !["succeeded", "failed", "cancelled"].includes(run.rawState),
+    ) ?? [];
 
   return (
     <section className="workflow-run-list" id={id} aria-label="Runs du projet">
@@ -562,10 +608,25 @@ function WorkflowRunList({
           )}
         </div>
       ) : null}
-      {page?.items.length === 0 ? <p>Aucun run sur cette page.</p> : null}
-      {page && page.items.length > 0 ? (
+      <label className="space-checkbox">
+        <input
+          type="checkbox"
+          checked={showActive}
+          onChange={(event) => {
+            setShowActive(event.target.checked);
+          }}
+        />{" "}
+        Exécutions non terminées
+      </label>
+      {showActive ? <p className="space-muted">Exécutions non terminées de cette page.</p> : null}
+      {page && rows.length === 0 ? (
+        <p>
+          {showActive ? "Aucune exécution active sur cette page." : "Aucun run sur cette page."}
+        </p>
+      ) : null}
+      {page && rows.length > 0 ? (
         <ul className="workflow-run-rows">
-          {page.items.map((run, index) => (
+          {rows.map((run, index) => (
             <li key={run.id}>
               <div className="workflow-run-row">
                 <div className="workflow-run-row-text">
@@ -634,9 +695,11 @@ export function WorkflowRunPanel({
 }) {
   const formId = useId();
   const listId = `${formId}-runs`;
+  const navigation = useContext(NavigationTargetContext);
   const [targetValue, setTarget] = useState<RunTarget | null>(null);
   const [projectsAttempt, setProjectsAttempt] = useState(0);
   const [runsAttempt, setRunsAttempt] = useState(0);
+  const [detailAttempt, setDetailAttempt] = useState(0);
   const useLocalContext = useContext(ProjectContext) === null;
   const { projects, projectsRead, selectedProjectId, setSelectedProjectId } = useProjectDirectory(
     transport,
@@ -645,7 +708,17 @@ export function WorkflowRunPanel({
     useLocalContext,
   );
   const projectId = selectedProjectId ?? "";
-  const target = targetValue?.projectId === projectId ? targetValue : null;
+  const requestedTarget = useMemo<RunTarget | null>(
+    () =>
+      navigation?.kind === "run" &&
+      navigation.id &&
+      (!navigation.projectId || navigation.projectId === projectId) &&
+      navigation.nonce !== targetValue?.navigationNonce
+        ? { projectId, runId: navigation.id, navigationNonce: navigation.nonce }
+        : null,
+    [navigation, projectId, targetValue?.navigationNonce],
+  );
+  const target = requestedTarget ?? (targetValue?.projectId === projectId ? targetValue : null);
   const refreshRuns = useCallback(() => {
     setRunsAttempt((attempt) => attempt + 1);
   }, []);
@@ -655,23 +728,19 @@ export function WorkflowRunPanel({
     [target],
   );
   const decode = useCallback((value: unknown) => runDetails(value, target), [target]);
-  const read = useIpcRead(transport, "GetRun", request, decode);
+  const read = useIpcRead(transport, "GetRun", request, decode, detailAttempt);
   const readingRun = target !== null && read.state === "loading";
   const hasProject = projectId !== "";
 
   const refreshDetail = useCallback(() => {
-    setTarget((current) =>
-      current && current.projectId === target?.projectId && current.runId === target.runId
-        ? { ...current }
-        : current,
-    );
-  }, [target?.projectId, target?.runId]);
+    setDetailAttempt((attempt) => attempt + 1);
+  }, []);
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const id = new FormData(event.currentTarget).get("runId");
     if (projectId && typeof id === "string" && id && !readingRun) {
-      setTarget({ projectId, runId: id.trim().toLowerCase() });
+      setTarget({ projectId, runId: id.trim().toLowerCase(), navigationNonce: navigation?.nonce });
     }
   }
 
@@ -710,14 +779,15 @@ export function WorkflowRunPanel({
       {hasProject ? (
         <>
           <WorkflowRunList
-            key={projectId}
+            key={projectId + ":" + String(navigation?.nonce ?? 0)}
             id={listId}
             projectId={projectId}
+            activeOnly={navigation?.kind === "run" && navigation.filter === "active"}
             attempt={runsAttempt}
             refresh={refreshRuns}
             transport={transport}
             onOpen={(selectedRun) => {
-              setTarget({ projectId, runId: selectedRun });
+              setTarget({ projectId, runId: selectedRun, navigationNonce: navigation?.nonce });
             }}
           />
           <details key={`${projectId}-lookup`} className="workflow-run-expert">
@@ -776,10 +846,63 @@ export function WorkflowRunPanel({
           transport={transport}
           onConfirmed={refreshRuns}
           onConsult={(createdRunId) => {
-            setTarget({ projectId, runId: createdRunId });
+            setTarget({ projectId, runId: createdRunId, navigationNonce: navigation?.nonce });
           }}
         />
       ) : null}
     </section>
+  );
+}
+
+/** A focused read/control surface shared by workflows and prepared CSV procedures. */
+export function WorkflowRunViewer({
+  transport,
+  projectId,
+  runId,
+  daemonReady = false,
+  onMutation,
+}: {
+  transport: TransportAdapter;
+  projectId: string;
+  runId: string;
+  daemonReady?: boolean;
+  onMutation?: (() => void) | undefined;
+}) {
+  const heading = useId();
+  const target = useMemo<RunTarget>(() => ({ projectId, runId }), [projectId, runId]);
+  const [attempt, setAttempt] = useState(0);
+  const request = useMemo<GuiQueryInput>(
+    () => ({ project_id: projectId, payload: { run_id: runId } }),
+    [projectId, runId],
+  );
+  const decode = useCallback((value: unknown) => runDetails(value, target), [target]);
+  const read = useIpcRead(transport, "GetRun", request, decode, attempt);
+  const refresh = useCallback(() => {
+    setAttempt((value) => value + 1);
+  }, []);
+  const confirmed = useCallback(() => {
+    onMutation?.();
+  }, [onMutation]);
+  return (
+    <>
+      {read.state === "loading" && !read.previousData ? <p role="status">Lecture du run…</p> : null}
+      <RunDetail
+        headingId={heading}
+        read={read}
+        target={target}
+        refresh={refresh}
+        onConfirmed={confirmed}
+        transport={transport}
+        daemonReady={daemonReady}
+      />
+      {read.state === "error" ? (
+        <div>
+          <p role="alert">{read.message ?? "Impossible de lire ce run."}</p>
+          <Button className="control-button" onPress={refresh}>
+            Relire le run
+          </Button>
+        </div>
+      ) : null}
+    </>
   );
 }

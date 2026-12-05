@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import {
   asRecord,
+  asOptionalRecord,
   CommandFeedbackBox,
   extractErrorDetails,
   readOptionalNumber,
@@ -14,12 +15,61 @@ import {
   useSpaceCommand,
 } from "../../spaces/shared";
 import { WorkflowGraph } from "./WorkflowGraph";
-import { buildWorkflowGraph, parseWorkflowSource } from "./workflowGraphModel";
+import {
+  buildRunObservationGraph,
+  buildWorkflowGraph,
+  overlayRunObservations,
+  parseWorkflowSource,
+  type WorkflowGraphNode,
+} from "./workflowGraphModel";
 import {
   readWorkflowExportRef,
   readWorkflowVersionExport,
   VERSION_DIGEST,
 } from "./workflowVersionExport";
+
+type RuntimeProps = {
+  runSnapshot?: Record<string, unknown>;
+  actionsForNode?: ((node: WorkflowGraphNode) => ReactNode) | undefined;
+};
+
+function DefinitionGraph({
+  graph,
+  title,
+  description,
+  runSnapshot,
+  actionsForNode,
+}: RuntimeProps & {
+  graph: NonNullable<ReturnType<typeof buildWorkflowGraph>>;
+  title: string;
+  description: string;
+}) {
+  const coverage = runSnapshot ? asOptionalRecord(runSnapshot.steps_coverage) : null;
+  return (
+    <WorkflowGraph
+      title={title}
+      description={
+        description +
+        (coverage?.status === "truncated"
+          ? " Les observations d’étapes sont partielles, la limite de lecture est atteinte."
+          : "")
+      }
+      graph={runSnapshot ? overlayRunObservations(graph, runSnapshot) : graph}
+      {...(actionsForNode ? { actionsForNode } : {})}
+    />
+  );
+}
+
+function ObservedGraph({ runSnapshot, title, actionsForNode }: RuntimeProps & { title: string }) {
+  return runSnapshot ? (
+    <WorkflowGraph
+      title={title}
+      description="Activité observée. Affichez la version engagée pour la replacer sur ses étapes."
+      graph={buildRunObservationGraph(runSnapshot)}
+      {...(actionsForNode ? { actionsForNode } : {})}
+    />
+  ) : null;
+}
 
 type ExportRead = {
   reference: string;
@@ -34,7 +84,9 @@ function WorkflowExportGraph({
   digest,
   title,
   visibility,
-}: {
+  runSnapshot,
+  actionsForNode,
+}: RuntimeProps & {
   transport: TransportAdapter;
   projectId: string;
   versionId: string;
@@ -82,10 +134,12 @@ function WorkflowExportGraph({
 
   if (current && "graph" in current.result) {
     return (
-      <WorkflowGraph
+      <DefinitionGraph
         title={title}
         description="Graphe issu de l’export expurgé de la version publiée."
         graph={current.result.graph}
+        {...(runSnapshot ? { runSnapshot } : {})}
+        actionsForNode={actionsForNode}
       />
     );
   }
@@ -95,6 +149,11 @@ function WorkflowExportGraph({
     command.state.kind === "refused";
   return (
     <div className="space-stack" role="group" aria-label="Export du workflow">
+      <ObservedGraph
+        title={title}
+        {...(runSnapshot ? { runSnapshot } : {})}
+        actionsForNode={actionsForNode}
+      />
       {canCreate ? (
         <>
           <p>
@@ -164,7 +223,9 @@ export function PublishedWorkflowGraph({
   versionId,
   digest,
   title = "Étapes de la version",
-}: {
+  runSnapshot,
+  actionsForNode,
+}: RuntimeProps & {
   transport: TransportAdapter;
   projectId: string;
   versionId: string;
@@ -238,11 +299,17 @@ export function PublishedWorkflowGraph({
 
   if (graph) {
     return (
-      <WorkflowGraph
+      <DefinitionGraph
         key={versionId}
         title={title}
-        description="Le graphe représente la source conservée à la révision validée."
+        description={
+          runSnapshot
+            ? "États observés sur la version engagée. Les étapes sans observation gardent leur type."
+            : "Le graphe représente la source conservée à la révision validée."
+        }
         graph={graph}
+        {...(runSnapshot ? { runSnapshot } : {})}
+        actionsForNode={actionsForNode}
       />
     );
   }
@@ -252,9 +319,16 @@ export function PublishedWorkflowGraph({
     (draftRequest !== null && draftRead.state === "loading")
   ) {
     return (
-      <p className="space-muted" role="status">
-        Lecture de la définition…
-      </p>
+      <>
+        <ObservedGraph
+          title={title}
+          {...(runSnapshot ? { runSnapshot } : {})}
+          actionsForNode={actionsForNode}
+        />
+        <p className="space-muted" role="status">
+          Lecture de la définition…
+        </p>
+      </>
     );
   }
   if (exactDigest && VERSION_DIGEST.test(exactDigest) && version) {
@@ -267,12 +341,21 @@ export function PublishedWorkflowGraph({
         digest={exactDigest}
         title={title}
         visibility={readString(version, "visibility", "published")}
+        {...(runSnapshot ? { runSnapshot } : {})}
+        actionsForNode={actionsForNode}
       />
     );
   }
   return (
-    <p className="space-empty-note" role="status">
-      La source de la révision validée est indisponible pour cette version.
-    </p>
+    <>
+      <ObservedGraph
+        title={title}
+        {...(runSnapshot ? { runSnapshot } : {})}
+        actionsForNode={actionsForNode}
+      />
+      <p className="space-empty-note" role="status">
+        La source de la révision validée est indisponible pour cette version.
+      </p>
+    </>
   );
 }
