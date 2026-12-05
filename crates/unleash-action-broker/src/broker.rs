@@ -1232,7 +1232,7 @@ impl ActionBroker {
         key: &str,
         project_id: Option<ProjectId>,
         status: SharedSubjectGovernanceStatus,
-    ) {
+    ) -> Result<(), ActionBrokerError> {
         if self
             .journal
             .record_subject_governance(actor_id, key, project_id, status)
@@ -1244,10 +1244,137 @@ impl ActionBroker {
                 .push(BrokerAuditEvent::IncidentOpened {
                     category: String::from("shared_governance_sync_failed"),
                     detail: self.sanitize(&format!(
-                        "Gouvernance locale appliquée pour '{key}', propagation au journal partagé échouée"
+                        "Propagation de la gouvernance au journal partagé échouée pour '{key}'"
                     )),
                 });
+            return Err(ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal write unavailable"),
+                terminal_immutable: false,
+            });
         }
+        Ok(())
+    }
+
+    fn check_local_subject_precondition(
+        &self,
+        key: &str,
+        expected_revision: Revision,
+        reject_if_revoked: bool,
+        revoked_reason: &str,
+    ) -> Result<(), ActionBrokerError> {
+        let st = self.lock_state();
+        let (revoked, current_revision) = st
+            .subjects
+            .get(key)
+            .map_or((false, Revision::INITIAL), |gov| {
+                (gov.revoked, gov.revision)
+            });
+        if reject_if_revoked && revoked {
+            return Err(ActionBrokerError::SubjectRevoked {
+                subject: key.to_owned(),
+                reason: revoked_reason.to_owned(),
+            });
+        }
+        if current_revision != expected_revision {
+            return Err(ActionBrokerError::RevisionConflict {
+                current_revision,
+                expected_revision,
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_subject_suspend_locked(
+        &self,
+        key: &str,
+        expected_revision: Revision,
+        sanitized_reason: &str,
+    ) -> Result<SubjectSuspendCommit, ActionBrokerError> {
+        let mut st = self.lock_state();
+        let gov = st.subjects.entry(key.to_owned()).or_default();
+        if gov.revoked {
+            return Err(ActionBrokerError::SubjectRevoked {
+                subject: key.to_owned(),
+                reason: String::from("Sujet déjà définitivement révoqué"),
+            });
+        }
+        if gov.revision != expected_revision {
+            return Err(ActionBrokerError::RevisionConflict {
+                current_revision: gov.revision,
+                expected_revision,
+            });
+        }
+        gov.suspended = true;
+        gov.revision = gov.revision.next();
+        let next_rev = gov.revision;
+
+        st.cache.invalidate_subject(key);
+        st.cache_generation = st.cache_generation.next();
+        let in_flight: Vec<ActionId> = st
+            .actions
+            .iter()
+            .filter(|(_, rec)| {
+                matches!(rec.state, ActionState::Dispatching | ActionState::InFlight)
+                    && rec
+                        .intent
+                        .subject
+                        .matching_subject_refs()
+                        .iter()
+                        .any(|r| r.canonical_key() == key)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+
+        st.events.push(BrokerAuditEvent::SubjectSuspended {
+            subject: key.to_owned(),
+            reason: sanitized_reason.to_owned(),
+        });
+
+        let supports_remote = st
+            .guard_capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports_suspend_resume);
+        Ok(SubjectSuspendCommit {
+            next_rev,
+            in_flight,
+            guard_opt: st.guard_port.clone(),
+            supports_remote,
+        })
+    }
+
+    async fn check_shared_not_revoked(
+        &self,
+        key: &str,
+        project_id: Option<ProjectId>,
+        action_label: &str,
+    ) -> Result<(), ActionBrokerError> {
+        let keys = [key.to_owned()];
+        let Ok(shared) = self.journal.read_governance_state(&keys, project_id).await else {
+            self.lock_state()
+                .events
+                .push(BrokerAuditEvent::IncidentOpened {
+                category: String::from("shared_governance_sync_failed"),
+                detail: self.sanitize(&format!(
+                    "Lecture de la gouvernance partagée échouée avant {action_label} pour '{key}'"
+                )),
+            });
+            return Err(ActionBrokerError::ContractViolation {
+                reason: String::from("Shared governance journal read unavailable"),
+                terminal_immutable: false,
+            });
+        };
+        if let Some((_, SharedSubjectGovernanceStatus::Revoked { reason })) = shared.blocked_subject
+        {
+            return Err(ActionBrokerError::SubjectRevoked {
+                subject: key.to_owned(),
+                reason: if reason.trim().is_empty() {
+                    String::from("Sujet déjà définitivement révoqué dans le journal partagé")
+                } else {
+                    reason
+                },
+            });
+        }
+        Ok(())
     }
 
     /// Met à jour le fence courant (utile lors de réélection/epoch ou tests de fencing).
@@ -1574,54 +1701,14 @@ impl ActionBroker {
 
         let key = cmd.subject.canonical_key();
         let sanitized_reason = self.sanitize(&cmd.reason);
-        let (next_rev, in_flight, guard_opt, supports_remote) = {
-            let mut st = self.lock_state();
-            let gov = st.subjects.entry(key.clone()).or_default();
-            if gov.revoked {
-                return Err(ActionBrokerError::SubjectRevoked {
-                    subject: key,
-                    reason: String::from("Sujet déjà définitivement révoqué"),
-                });
-            }
-            if gov.revision != cmd.expected_revision {
-                return Err(ActionBrokerError::RevisionConflict {
-                    current_revision: gov.revision,
-                    expected_revision: cmd.expected_revision,
-                });
-            }
-            gov.suspended = true;
-            gov.revision = gov.revision.next();
-            let next_rev = gov.revision;
-
-            st.cache.invalidate_subject(&key);
-            st.cache_generation = st.cache_generation.next();
-            let in_flight: Vec<ActionId> = st
-                .actions
-                .iter()
-                .filter(|(_, rec)| {
-                    matches!(rec.state, ActionState::Dispatching | ActionState::InFlight)
-                        && rec
-                            .intent
-                            .subject
-                            .matching_subject_refs()
-                            .iter()
-                            .any(|r| r.canonical_key() == key)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-
-            st.events.push(BrokerAuditEvent::SubjectSuspended {
-                subject: key.clone(),
-                reason: sanitized_reason.clone(),
-            });
-
-            let supports_remote = st
-                .guard_capabilities
-                .as_ref()
-                .is_some_and(|c| c.supports_suspend_resume);
-            (next_rev, in_flight, st.guard_port.clone(), supports_remote)
-        };
-
+        self.check_local_subject_precondition(
+            &key,
+            cmd.expected_revision,
+            true,
+            "Sujet déjà définitivement révoqué",
+        )?;
+        self.check_shared_not_revoked(&key, cmd.project_id, "SuspendSubject")
+            .await?;
         self.sync_shared_subject_governance(
             caller.actor_id.as_str(),
             &key,
@@ -1630,7 +1717,14 @@ impl ActionBroker {
                 reason: sanitized_reason.clone(),
             },
         )
-        .await;
+        .await?;
+
+        let SubjectSuspendCommit {
+            next_rev,
+            in_flight,
+            guard_opt,
+            supports_remote,
+        } = self.commit_subject_suspend_locked(&key, cmd.expected_revision, &sanitized_reason)?;
 
         let remote_propagation = match guard_opt {
             None => RemotePropagationStatus::NoGuardConfigured,
@@ -1691,6 +1785,22 @@ impl ActionBroker {
 
         let key = cmd.subject.canonical_key();
         let sanitized_reason = self.sanitize(&cmd.reason);
+        self.check_local_subject_precondition(
+            &key,
+            cmd.expected_revision,
+            true,
+            "Impossible de lever la suspension : le sujet est définitivement révoqué",
+        )?;
+        self.check_shared_not_revoked(&key, cmd.project_id, "ResumeSubject")
+            .await?;
+        self.sync_shared_subject_governance(
+            caller.actor_id.as_str(),
+            &key,
+            cmd.project_id,
+            SharedSubjectGovernanceStatus::Active,
+        )
+        .await?;
+
         let (next_rev, guard_opt, supports_remote) = {
             let mut st = self.lock_state();
             let gov = st.subjects.entry(key.clone()).or_default();
@@ -1724,14 +1834,6 @@ impl ActionBroker {
                 .is_some_and(|c| c.supports_suspend_resume);
             (next_rev, st.guard_port.clone(), supports_remote)
         };
-
-        self.sync_shared_subject_governance(
-            caller.actor_id.as_str(),
-            &key,
-            cmd.project_id,
-            SharedSubjectGovernanceStatus::Active,
-        )
-        .await;
 
         let remote_propagation = match guard_opt {
             None => RemotePropagationStatus::NoGuardConfigured,
@@ -1792,6 +1894,17 @@ impl ActionBroker {
 
         let key = cmd.subject.canonical_key();
         let sanitized_reason = self.sanitize(&cmd.reason);
+        self.check_local_subject_precondition(&key, cmd.expected_revision, false, "")?;
+        self.sync_shared_subject_governance(
+            caller.actor_id.as_str(),
+            &key,
+            cmd.project_id,
+            SharedSubjectGovernanceStatus::Revoked {
+                reason: sanitized_reason.clone(),
+            },
+        )
+        .await?;
+
         let (next_rev, guard_opt) = {
             let mut st = self.lock_state();
             let gov = st.subjects.entry(key.clone()).or_default();
@@ -1814,16 +1927,6 @@ impl ActionBroker {
             });
             (next_rev, st.guard_port.clone())
         };
-
-        self.sync_shared_subject_governance(
-            caller.actor_id.as_str(),
-            &key,
-            cmd.project_id,
-            SharedSubjectGovernanceStatus::Revoked {
-                reason: sanitized_reason.clone(),
-            },
-        )
-        .await;
 
         let mut remote_ref = None;
         let remote_propagation = match guard_opt {
@@ -2060,12 +2163,32 @@ impl ActionBroker {
                 resource: cmd.action_id.to_string(),
             })?;
         validate_approval_record_preconditions(rec, cmd)?;
-        let remote_capable = !matches!(st.guard_mode, GuardMode::BrokerOnly)
-            && st.mapping_profile.supports_remote_approval()
-            && st
+        let remote_capable = if matches!(st.guard_mode, GuardMode::BrokerOnly) {
+            false
+        } else {
+            if rec.guard_revision != st.guard_revision {
+                return Err(ActionBrokerError::GuardUnavailable {
+                    reason: String::from(
+                        "Configuration AI-Guard modifiée avant la résolution Phase 2",
+                    ),
+                });
+            }
+            let capabilities_support_remote_approval = st
                 .guard_capabilities
                 .as_ref()
                 .is_none_or(|c| c.supports_remote_approval);
+            if !st.mapping_profile.supports_remote_approval()
+                || !capabilities_support_remote_approval
+            {
+                return Err(ActionBrokerError::GuardApprovalUnsupported {
+                    reason: format!(
+                        "Le profil '{}' ou les capacités négociées du garde ne qualifient pas la résolution Phase 2",
+                        st.mapping_profile.profile_id()
+                    ),
+                });
+            }
+            true
+        };
         Ok(ApprovalSnapshot {
             intent: rec.intent.clone(),
             phase1_eval_id: rec.evaluation.evaluation_id,
@@ -3242,10 +3365,16 @@ impl ActionBroker {
                 reason,
             }) => {
                 // RequireApproval ne déclenche JAMAIS de repli, même en GuardOptional.
-                if !mapping_profile.supports_remote_approval() {
+                let capabilities_support_remote_approval = st
+                    .guard_capabilities
+                    .as_ref()
+                    .is_none_or(|c| c.supports_remote_approval);
+                if !mapping_profile.supports_remote_approval()
+                    || !capabilities_support_remote_approval
+                {
                     let err = ActionBrokerError::GuardApprovalUnsupported {
                         reason: format!(
-                            "Le profil '{}' ne qualifie pas RequireApproval",
+                            "Le profil '{}' ou les capacités négociées du garde ne qualifient pas RequireApproval",
                             mapping_profile.profile_id()
                         ),
                     };
@@ -4361,6 +4490,13 @@ fn mark_action_authorized_locked(
         rec.decision = Some(decision);
     }
     Ok(())
+}
+
+struct SubjectSuspendCommit {
+    next_rev: Revision,
+    in_flight: Vec<ActionId>,
+    guard_opt: Option<Arc<dyn GuardPort>>,
+    supports_remote: bool,
 }
 
 struct ApprovalSnapshot {

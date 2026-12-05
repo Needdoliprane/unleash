@@ -325,7 +325,12 @@ fn network_host_allowed(allowed: &BTreeSet<String>, host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    bare.parse::<std::net::Ipv6Addr>().is_ok()
+    let addr_part = match bare.split_once('%') {
+        Some((_, "")) => return false,
+        Some((addr, _)) => addr,
+        None => bare,
+    };
+    addr_part.parse::<std::net::Ipv6Addr>().is_ok()
         && (allowed.contains(bare) || allowed.contains(&format!("[{bare}]")))
 }
 
@@ -333,12 +338,22 @@ fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some((addr, zone)) = bare.split_once('%') {
+        return !zone.is_empty()
+            && addr
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        return bare
             .parse::<std::net::Ipv6Addr>()
             .is_ok_and(|ip| ip.is_loopback());
     }
-    host.parse::<std::net::IpAddr>()
+    bare.parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -582,7 +597,7 @@ pub fn validate_no_permission_expansion(
     }
 
     for host in requested_hosts {
-        if !ceiling.allowed_network_hosts.contains(host) {
+        if !network_host_allowed(&ceiling.allowed_network_hosts, host) {
             return Err(ActionBrokerError::PermissionExpansionDenied {
                 reason: format!("Hôte réseau demandé '{host}' hors du plafond réseau"),
                 limiting_authority: ceiling
@@ -944,5 +959,54 @@ mod tests {
             eff.check_intent(&mk_intent("[2001:db8::1]"), now),
             Err(ActionBrokerError::DataLocalityViolation { .. })
         ));
+    }
+
+    #[test]
+    fn ipv6_zone_ids_and_non_expansion_match_bracketed_forms() {
+        assert!(is_loopback_host("::1%lo0"));
+        assert!(is_loopback_host("[::1%lo0]"));
+        assert!(!is_loopback_host("::1%"));
+        assert!(network_host_allowed(
+            &BTreeSet::from([String::from("fe80::1%eth0")]),
+            "[fe80::1%eth0]"
+        ));
+        assert!(!network_host_allowed(
+            &BTreeSet::from([String::from("fe80::1%")]),
+            "[fe80::1%]"
+        ));
+
+        let eff = compute_effective_authority(
+            None,
+            Revision::new(1),
+            Revision::new(1),
+            &[AuthorityLayer {
+                layer_name: String::from("zone-ceiling"),
+                allowed_effects: Some(BTreeSet::from([EffectsClass::NetworkEgress])),
+                denied_effects: BTreeSet::new(),
+                allowed_verbs: Some(BTreeSet::from([String::from("http.get")])),
+                denied_verbs: BTreeSet::new(),
+                allowed_roots: None,
+                allowed_network_hosts: Some(BTreeSet::from([String::from("::1")])),
+                allowed_secret_refs: Some(BTreeSet::new()),
+                model_policy: ModelPolicy::Forbidden,
+                data_locality: DataLocality::LocalOnly,
+                isolation_mode: IsolationMode::Standard,
+                require_action_isolation: false,
+                max_scope_kind: ScopeKind::Global,
+                allow_delegation: false,
+                allow_cross_repository: false,
+            }],
+        );
+        assert!(
+            validate_no_permission_expansion(
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::from([String::from("[::1]")]),
+                None,
+                None,
+                &eff,
+            )
+            .is_ok()
+        );
     }
 }

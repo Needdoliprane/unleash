@@ -567,3 +567,197 @@ async fn t_lot3_remote_phase2_approve_deny_revocation_unavailable_and_local_circ
     assert_eq!(spy.dispatch_count(), 1);
     let _ = Duration::from_secs(0);
 }
+
+#[tokio::test]
+async fn t_f017_remote_approval_rejects_unsupported_capabilities_and_guard_revision_drift() {
+    use unleash_action_broker::ActionBrokerError;
+
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(82_000));
+    let tmp = local_test_dir("f017-remote-approval-cap").unwrap();
+    let root = tmp.path().to_path_buf();
+    let project_id = ProjectId::from_u128(82);
+    let agent_id = AgentId::from_u128(8201);
+    let admin = CallerIdentity::admin(ActorId::new("human:approver-cap").unwrap());
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("cap-mandate"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([String::from("fs.write")])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![root.clone()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let fallback = Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+        "policy.local.fallback.v1",
+    ]));
+    let broker = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::clone(&spy) as Arc<_>,
+        Arc::clone(&fallback) as Arc<_>,
+        BrokerConfig::for_test(test_fence()),
+        Arc::new(InMemoryBrokerJournal::new()),
+    );
+
+    let make_intent = |tag: &str| ActionIntent {
+        action_id: ids.new_action_id(),
+        subject: ActionSubject::new_invocation(
+            ActorId::new("user:cap-op").unwrap(),
+            format!("inv:{tag}"),
+            InvocationId::from_u128(82_101),
+            AttemptId::from_u128(82_102),
+            Some(agent_id),
+            None,
+            None,
+        )
+        .unwrap(),
+        project_id: Some(project_id),
+        verb: String::from("fs.write"),
+        resource_refs: vec![NormalizedResourceRef::Path(root.join(format!("{tag}.txt")))],
+        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"tag": tag}))
+            .unwrap(),
+        reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+        effects_class: EffectsClass::LocalWrite,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: test_fence(),
+        action_deadline: TimestampMs::new(1_767_225_600_000 + 600_000),
+        isolation_requirements: IsolationRequirements::from_authority(&authority),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+
+    // 1. Garde négocié avec supports_remote_approval=false -> RequireApproval refusé fail-closed
+    //    dès la Phase 1 (zéro bascule silencieuse vers resolve_action_approval_local).
+    let mut caps_no_approval = remote_approval_capabilities();
+    caps_no_approval.supports_remote_approval = false;
+    let double_no_approval = Arc::new(DeterministicGuardDouble::with_capabilities(
+        clock.clone(),
+        caps_no_approval.clone(),
+    ));
+    double_no_approval.push_outcome(ScriptedGuardOutcome::RequireApproval {
+        approval_scope: ApprovalScopeId::from_u128(82_001),
+        reason: String::from("unexpected require_approval"),
+    });
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(String::from("https://guard-no-approval.local:8443")),
+                guard_mode: Some(GuardMode::GuardRequired),
+                mapping_profile: Some(caps_no_approval.mapping_profile.clone()),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(double_no_approval),
+        )
+        .await
+        .unwrap();
+
+    let intent_no_cap = make_intent("no-cap");
+    let no_cap_id = intent_no_cap.action_id;
+    let err_no_cap = broker
+        .authorize_action(intent_no_cap, &authority)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_no_cap,
+        ActionBrokerError::GuardApprovalUnsupported { .. }
+    ));
+    assert_eq!(broker.action_state(no_cap_id), Some(ActionState::Denied));
+
+    // 2. Si configure_guard change la révision du garde entre Phase 1 et Phase 2 (toujours en
+    //    GuardRequired), resolve_action_approval échoue AVANT tout appel réseau Phase 2.
+    let caps_ok = remote_approval_capabilities();
+    let double_ok = Arc::new(DeterministicGuardDouble::with_capabilities(
+        clock.clone(),
+        caps_ok.clone(),
+    ));
+    double_ok.push_outcome(ScriptedGuardOutcome::RequireApproval {
+        approval_scope: ApprovalScopeId::from_u128(82_002),
+        reason: String::from("phase 1 ok"),
+    });
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(String::from("https://guard-ok.local:8443")),
+                guard_mode: Some(GuardMode::GuardRequired),
+                mapping_profile: Some(caps_ok.mapping_profile.clone()),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(double_ok.clone()),
+        )
+        .await
+        .unwrap();
+
+    let intent_drift = make_intent("drift");
+    let drift_id = intent_drift.action_id;
+    let drift_digest = intent_drift.payload_digest;
+    let AuthorizationOutcome::ApprovalRequired {
+        approval_scope,
+        revision,
+        ..
+    } = broker
+        .authorize_action(intent_drift, &authority)
+        .await
+        .unwrap()
+    else {
+        panic!("ApprovalRequired attendu");
+    };
+    let calls_after_p1 = double_ok.evaluate_call_count();
+
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(String::from("https://guard-reconfigured.local:8443")),
+                guard_mode: Some(GuardMode::GuardRequired),
+                mapping_profile: Some(caps_ok.mapping_profile.clone()),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(double_ok.clone()),
+        )
+        .await
+        .unwrap();
+
+    let drift_err = broker
+        .resolve_action_approval(
+            &admin,
+            ResolveActionApprovalCommand {
+                decision_receipt_id: ReceiptId::from_u128(82_009),
+                decision_command_digest: Sha256Digest::from_bytes(b"resolve-drift"),
+                action_id: drift_id,
+                approval_scope,
+                payload_digest: drift_digest,
+                decision: ApprovalDecision::Approve,
+                expected_revision: revision,
+                reason: String::from("should stop before network phase 2"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        drift_err,
+        ActionBrokerError::GuardUnavailable { .. }
+    ));
+    assert_eq!(double_ok.evaluate_call_count(), calls_after_p1);
+}

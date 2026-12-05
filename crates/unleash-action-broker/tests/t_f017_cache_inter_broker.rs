@@ -363,3 +363,165 @@ async fn t_lot2_inter_broker_cache_invalidates_immediately_on_shared_journal() {
     ));
     assert_eq!(guard_b.evaluate_call_count(), 6);
 }
+
+#[tokio::test]
+async fn t_f017_shared_governance_sync_fails_closed_without_local_mutation() {
+    use unleash_action_broker::{
+        ActionBrokerError, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
+        SharedSubjectGovernanceStatus,
+    };
+
+    struct FailingGovernanceJournal;
+    impl BrokerJournalPort for FailingGovernanceJournal {
+        fn record_subject_governance<'a>(
+            &'a self,
+            _actor_id: &'a str,
+            _subject_key: &'a str,
+            _project_id: Option<ProjectId>,
+            _status: SharedSubjectGovernanceStatus,
+        ) -> unleash_action_broker::BoxFuture<'a, Result<(), BrokerJournalError>> {
+            Box::pin(async { Err(BrokerJournalError) })
+        }
+
+        fn append<'a>(
+            &'a self,
+            _entry: &'a BrokerJournalEntry,
+        ) -> unleash_action_broker::BoxFuture<'a, Result<(), BrokerJournalError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let ids = Arc::new(DeterministicIdGenerator::new(79_000));
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let project_id = ProjectId::from_u128(79);
+    let admin = CallerIdentity::admin(ActorId::new("human:admin-gov").unwrap());
+    let agent = AgentId::from_u128(7901);
+
+    let failing_broker = Arc::new(ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(StrictNoneAcceptedObligationChecker),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        BrokerConfig::for_test(fence(1)),
+        Arc::new(FailingGovernanceJournal),
+    ));
+    let err_revoke = failing_broker
+        .revoke_subject(
+            &admin,
+            RevokeSubjectCommand {
+                subject: TypedSubjectRef::Agent(agent),
+                project_id: Some(project_id),
+                expected_revision: Revision::INITIAL,
+                reason: String::from("shared journal down"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_revoke,
+        ActionBrokerError::ContractViolation {
+            terminal_immutable: false,
+            ..
+        }
+    ));
+
+    let err_suspend = failing_broker
+        .suspend_subject(
+            &admin,
+            SuspendSubjectCommand {
+                subject: TypedSubjectRef::Agent(agent),
+                project_id: Some(project_id),
+                expected_revision: Revision::INITIAL,
+                reason: String::from("still initial revision"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_suspend,
+        ActionBrokerError::ContractViolation {
+            terminal_immutable: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn t_f017_shared_revocation_prevents_peer_broker_split_brain() {
+    use unleash_action_broker::{
+        ActionBrokerError, BrokerJournalPort, SharedGovernanceSnapshot,
+        SharedSubjectGovernanceStatus,
+    };
+
+    let ids = Arc::new(DeterministicIdGenerator::new(79_500));
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let project_id = ProjectId::from_u128(79);
+    let admin = CallerIdentity::admin(ActorId::new("human:admin-gov").unwrap());
+    let agent = AgentId::from_u128(7902);
+
+    let shared_journal = Arc::new(InMemoryBrokerJournal::new());
+    let broker_a = build_broker(&clock, &ids, Arc::clone(&shared_journal));
+    let broker_b = build_broker(&clock, &ids, Arc::clone(&shared_journal));
+
+    broker_a
+        .revoke_subject(
+            &admin,
+            RevokeSubjectCommand {
+                subject: TypedSubjectRef::Agent(agent),
+                project_id: Some(project_id),
+                expected_revision: Revision::INITIAL,
+                reason: String::from("revoked permanently on broker A"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let b_suspend_err = broker_b
+        .suspend_subject(
+            &admin,
+            SuspendSubjectCommand {
+                subject: TypedSubjectRef::Agent(agent),
+                project_id: Some(project_id),
+                expected_revision: Revision::INITIAL,
+                reason: String::from("must not split-brain"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        b_suspend_err,
+        ActionBrokerError::SubjectRevoked { .. }
+    ));
+
+    let b_resume_err = broker_b
+        .resume_subject(
+            &admin,
+            ResumeSubjectCommand {
+                subject: TypedSubjectRef::Agent(agent),
+                project_id: Some(project_id),
+                expected_revision: Revision::INITIAL,
+                reason: String::from("must not resurrect"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        b_resume_err,
+        ActionBrokerError::SubjectRevoked { .. }
+    ));
+
+    let snap: SharedGovernanceSnapshot = shared_journal
+        .read_governance_state(
+            &[TypedSubjectRef::Agent(agent).canonical_key()],
+            Some(project_id),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        snap.blocked_subject,
+        Some((_, SharedSubjectGovernanceStatus::Revoked { .. }))
+    ));
+}
