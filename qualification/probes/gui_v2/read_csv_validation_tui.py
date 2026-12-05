@@ -28,6 +28,38 @@ def visible_field_value(screen, label, expected):
     return visible
 
 
+def csv_panel_lines(screen):
+    """Extract the bordered CSV pane, excluding timeline and notifications."""
+    lines = screen.splitlines()
+    title = "Brouillon Workflow & Données CSV"
+    headers = [(i, line) for i, line in enumerate(lines) if title in line]
+    assert len(headers) == 1, "Expected the actual Brouillons/CSV pane"
+    row, header = headers[0]
+    title_start = header.index(title)
+    left = max(header.rfind(corner, 0, title_start) for corner in "┌╭┏╔+")
+    right_edges = [
+        pos
+        for corner in "┐╮┓╗+"
+        if (pos := header.find(corner, title_start + len(title))) >= 0
+    ]
+    assert left >= 0 and right_edges, "CSV pane borders must be visible"
+    right = min(right_edges)
+    body = []
+    for line in lines[row + 1 :]:
+        assert len(line) > right, "CSV pane capture must retain both borders"
+        if line[left] in "└╰┗╚+" and line[right] in "┘╯┛╝+":
+            return body
+        assert line[left] in "│┃║|" and line[right] in "│┃║|", (
+            "CSV pane boundary changed before its bottom border"
+        )
+        body.append(line[left + 1 : right].rstrip())
+    raise AssertionError("CSV pane bottom border not observed")
+
+
+def compact(text):
+    return "".join(text.split())
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("config", "binary", "socket", "project", "data-revision", "out"):
@@ -37,6 +69,10 @@ def main():
     parser.add_argument("--mission", required=True)
     parser.add_argument("--scope-ref", required=True)
     parser.add_argument("--version", required=True, type=int)
+    parser.add_argument(
+        "--other-project",
+        help="Existing authorized project B for the optional read-only A/B/A check",
+    )
     args = parser.parse_args()
     os.environ["UNLEASH_GUI_QA_CONFIG"] = args.config
     sys.path.insert(0, args.recipes)
@@ -145,6 +181,22 @@ def main():
     project = j.result_value(
         j.cli(args.socket, args.binary, "project", "show", args.project)
     )
+    assert project["project_id"] == args.project and project["name"]
+    (out / "project.json").write_text(
+        json.dumps(project, ensure_ascii=False, indent=2) + "\n"
+    )
+    other_project = None
+    if args.other_project:
+        assert args.other_project != args.project, "Project B must differ from A"
+        other_project = j.result_value(
+            j.cli(args.socket, args.binary, "project", "show", args.other_project)
+        )
+        assert (
+            other_project["project_id"] == args.other_project and other_project["name"]
+        )
+        (out / "other-project.json").write_text(
+            json.dumps(other_project, ensure_ascii=False, indent=2) + "\n"
+        )
     master, slave = j.pty.openpty()
     j.tty.setraw(slave)
     j.fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 180, 0, 0))
@@ -185,6 +237,7 @@ def main():
         return text
 
     observed_fields = []
+    project_switch = None
 
     def observe_field(key, label, typed):
         text = screen("prepared-field-" + key)
@@ -204,6 +257,77 @@ def main():
             }
         )
         return full
+
+    def select_project(identity, name):
+        send(b"1", 0.3)
+        # UUID filtering plus Home selects the exact existing project, not a
+        # similarly named row. Overview's Projects pane is retained throughout.
+        send(
+            b"/" + b"\x7f" * 256 + identity["project_id"].encode() + b"\r\x1b[H",
+            1,
+        )
+        text = screen(name)
+        if f"Projet {identity['project_id']}" not in text:
+            send(b"i", 0.3)  # reveal the normal project detail inspector
+            text = screen(name)
+        assert f"Projet {identity['project_id']}" in text, (
+            "Selected project UUID must be shown in its detail pane"
+        )
+        assert f"Nom : {identity['name']}" in text, (
+            "Selected project name must match the public CLI read"
+        )
+        send(b"/" + b"\x7f" * 256 + b"\r", 0.2)
+
+    csv_pane_selected = False
+
+    def observe_csv_panel(name, present):
+        nonlocal csv_pane_selected
+        send(b"5", 0.3)
+        text = screen(name + "-navigation")
+        if "Workflows / Automations Q-20" not in text:
+            send(b"v", 0.3)
+        if not csv_pane_selected:
+            send(b"\t", 0.2)  # TemplatesQ20 -> DraftsAndCsv, retained on return
+            csv_pane_selected = True
+        text = screen(name)
+        panel = csv_panel_lines(text)
+        flat = compact("\n".join(panel))
+        fields = {
+            "data_revision_id": ("ID révision CSV", args.data_revision),
+            "report_id": ("Rapport CSV", report["evaluation_report_id"]),
+            "automation_version_id": (
+                "Version automatisation",
+                binding["automation_version_id"],
+            ),
+        }
+        if present:
+            for label, value in fields.values():
+                assert compact(f"{label} : {value}") in flat, (
+                    f"Expected CSV pane field absent: {label}={value}"
+                )
+            assert (
+                compact(
+                    f"Mode du rapport : {binding['automation_mode']} · modèle {binding['model_policy']}"
+                )
+                in flat
+            )
+        else:
+            assert compact("ID révision CSV : non fourni") in flat
+            assert compact("Rapport CSV : non fourni") in flat
+            for _, value in fields.values():
+                assert compact(value) not in flat, "Project A leaked in CSV pane B"
+        observation = {
+            "screen": name + ".json",
+            "panel_lines": panel,
+            "project_a_fields_present": present,
+            "checked_project_a_fields": {
+                key: value for key, (_, value) in fields.items()
+            },
+        }
+        (out / (name + "-panel.json")).write_text(
+            json.dumps(observation, ensure_ascii=False, indent=2) + "\n"
+        )
+        return observation
 
     try:
         data.extend(j.read_screen(master, proc, 2))
@@ -261,6 +385,35 @@ def main():
         prepared = screen("csv-create-run-prepared-not-submitted")
         assert "automation_version" in prepared and "CreateRun" in prepared
         send(b"\x1b", 0.3)
+        if other_project is not None:
+            before = observe_csv_panel("csv-project-a-after-form-closed", True)
+            select_project(other_project, "csv-project-b-selected")
+            cleared = observe_csv_panel("csv-project-b-panel-cleared", False)
+            select_project(project, "csv-project-a-selected-again")
+            before_reread = observe_csv_panel("csv-project-a-before-reread", False)
+            # Only A is ever queried for A's revision, after its identity is
+            # selected and observed again; no revision query is emitted in B.
+            send(b"/" + b"\x7f" * 256 + args.data_revision.encode() + b"\r", 0.3)
+            send(b"\x10" + b"\x7f" * 256 + b"GetAutomationDataRevision\r", 2)
+            screen("csv-project-a-explicit-reread")
+            send(b"\x1b", 0.3)
+            restored = observe_csv_panel("csv-project-a-restored", True)
+            project_switch = {
+                "project_a": {"project_id": args.project, "name": project["name"]},
+                "project_b": {
+                    "project_id": args.other_project,
+                    "name": other_project["name"],
+                },
+                "before_switch": before,
+                "project_b_panel": cleared,
+                "project_a_before_reread": before_reread,
+                "project_a_after_explicit_reread": restored,
+                "revision_a_queried_from_project_b": False,
+                "limits": [
+                    "Assertions concern the bordered Brouillons/CSV pane; historical notifications outside it are not treated as retained panel data",
+                    "Existing projects only, no import, validation, CreateRun, StartRun or model prompt submitted",
+                ],
+            }
         send(b"q", 1)
         proc.wait(timeout=5)
         assert proc.returncode == 0
@@ -280,6 +433,7 @@ def main():
                 "data_revision_ref": args.data_revision,
             },
             "form_field_observations": observed_fields,
+            "project_switch": project_switch,
             "typed_only_fields": [
                 field["field"]
                 for field in observed_fields
