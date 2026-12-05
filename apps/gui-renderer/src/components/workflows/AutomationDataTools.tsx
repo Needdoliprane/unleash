@@ -143,6 +143,14 @@ export function AutomationDataTools({
   modelPolicy: string | null;
 }) {
   const publishing = useRef<{ entry: string; version: number } | null>(null);
+  const [sealedRevisionRef, setSealedRevisionRef] = useState("");
+  const [restoredData, setRestoredData] = useState<{ context: string; revision: string } | null>(
+    null,
+  );
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const restoreSequence = useRef(0);
+  const csvRevisionReadSequence = useRef(0);
   const [discoveryReceipt, setDiscoveryReceipt] = useState("");
   const [leftSource, setLeftSource] = useState("");
   const [rightSource, setRightSource] = useState("");
@@ -256,11 +264,33 @@ export function AutomationDataTools({
   const workflowRead = useIpcRead(transport, "GetWorkflowVersion", workflowRequest, asRecord);
   const workflowDigest =
     workflowRead.state === "ready" ? readString(workflowRead.data, "content_hash") : "";
+  const editorSnapshot = JSON.stringify([
+    csvContent,
+    csvSchemaJson,
+    csvParserProfile,
+    csvMaxRowsText,
+  ]);
+  const pristineEditor = useRef(editorSnapshot);
+  const restoreContext = JSON.stringify([
+    projectId,
+    targetVersionId,
+    targetMode,
+    catalogVersion,
+    workflowVersionId,
+    sealedRevisionRef.trim(),
+    dataRevisionId,
+    csvPath,
+    editorSnapshot,
+  ]);
+  const latestRestoreContext = useRef(restoreContext);
+  latestRestoreContext.current = restoreContext;
+  const restoredReady = restoredData?.context === restoreContext;
   const dataReady =
-    validatedData?.revision === dataRevisionId &&
-    validatedData.version === targetVersionId &&
-    validatedData.mode === targetMode &&
-    importedContent === csvContent;
+    restoredReady ||
+    (validatedData?.revision === dataRevisionId &&
+      validatedData.version === targetVersionId &&
+      validatedData.mode === targetMode &&
+      importedContent === csvContent);
   const runSource: AutomationRunSource | null =
     dataReady &&
     version &&
@@ -273,12 +303,104 @@ export function AutomationDataTools({
           version: selectedVersion.version,
           digest: readString(version, "content_hash"),
           mode: targetMode,
-          dataRevisionRef: dataRevisionId,
+          dataRevisionRef: restoredReady ? restoredData.revision : dataRevisionId,
           workflowVersionId,
           workflowDigest,
           label: `${workflowLabel(selectedVersion.id)} · v${String(selectedVersion.version)}`,
         }
       : null;
+
+  async function restoreSealedRevision() {
+    setRestoreError(null);
+    setRestoredData(null);
+    if (editorSnapshot !== pristineEditor.current) {
+      setRestoreError(
+        "Le brouillon CSV a été modifié. Conservez ou enregistrez vos modifications avant de reprendre une révision enregistrée.",
+      );
+      return;
+    }
+    if (
+      !projectId ||
+      !targetVersionId ||
+      !sealedRevisionRef.trim() ||
+      !selectedVersion ||
+      !workflowVersionId ||
+      !workflowDigest
+    )
+      return;
+    if (
+      version?.automation_version_id !== targetVersionId ||
+      selectedMode?.automation_mode !== targetMode
+    ) {
+      setRestoreError(
+        "Choisissez la version publiée et son mode avant de reprendre cette révision.",
+      );
+      return;
+    }
+    const context = restoreContext;
+    const sequence = ++restoreSequence.current;
+    const revisionReadSequence = ++csvRevisionReadSequence.current;
+    const revisionId = sealedRevisionRef.trim();
+    const stillCurrent = () =>
+      sequence === restoreSequence.current &&
+      revisionReadSequence === csvRevisionReadSequence.current &&
+      latestRestoreContext.current === context;
+    setRestoreBusy(true);
+    setCsvRevisionView(null);
+    try {
+      const response = await transport.executeQuery("GetAutomationDataRevision", {
+        project_id: projectId,
+        payload: { data_revision_id: revisionId },
+      });
+      const revision = asRecord(response.result);
+      const reportId = readOptionalString(revision, "validation_report_id");
+      if (
+        revision.data_revision_id !== revisionId ||
+        !reportId ||
+        ![revision.schema_hash, revision.parser_profile_hash, revision.content_hash].every(
+          (digest) => typeof digest === "string" && /^sha256:[a-f0-9]{64}$/u.test(digest),
+        )
+      ) {
+        throw new Error(
+          "La révision relue ne possède pas de validation scellée et de références de schéma vérifiables.",
+        );
+      }
+      if (!stillCurrent())
+        throw new Error(
+          "Le contexte ou le brouillon a changé pendant la relecture. Relisez la révision dans le contexte actuel.",
+        );
+      const report = asRecord(revision.validation_report);
+      const binding = asRecord(report.validated_binding);
+      if (
+        report.schema_version !== 1 ||
+        binding.schema_version !== 1 ||
+        typeof report.content_hash !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/u.test(report.content_hash) ||
+        report.evaluation_report_id !== reportId ||
+        report.subject_kind !== "automation_data_revision" ||
+        report.subject_id !== revisionId ||
+        report.result !== "valid" ||
+        report.judge_policy !== "deterministic.csv.v1" ||
+        binding.automation_version_id !== targetVersionId ||
+        binding.automation_mode !== targetMode ||
+        binding.model_policy !== "forbidden"
+      ) {
+        throw new Error(
+          "Le rapport lié ne valide pas cette révision pour la version et le mode sélectionnés.",
+        );
+      }
+      if (!stillCurrent())
+        throw new Error(
+          "Le contexte ou le brouillon a changé pendant la relecture. Relisez la révision dans le contexte actuel.",
+        );
+      setCsvRevisionView(decodeCsvRevisionView(response.result));
+      setRestoredData({ context, revision: revisionId });
+    } catch (error) {
+      if (sequence === restoreSequence.current) setRestoreError(extractErrorDetails(error).message);
+    } finally {
+      if (sequence === restoreSequence.current) setRestoreBusy(false);
+    }
+  }
 
   const draftRequest = useMemo<GuiQueryInput | null>(
     () =>
@@ -316,6 +438,11 @@ export function AutomationDataTools({
   }, []);
   const cmd = useWorkflowCommand(projectId, transport, (operation, receipt) => {
     if (!isSuccessReceiptState(receipt.state)) return;
+    if (operation === "ImportAutomationData" || operation === "ValidateAutomationData") {
+      setRestoredData(null);
+      setRestoreBusy(false);
+      ++restoreSequence.current;
+    }
     if (operation === "CreateAutomationDraft" && receipt.aggregate_id) {
       setAutomationDraftId(receipt.aggregate_id);
       setAutomationDraftRef(receipt.aggregate_id);
@@ -337,12 +464,14 @@ export function AutomationDataTools({
         setValidatedData(null);
         if (wasInline) setParentDataRevisionId(drId);
         setCsvRevisionQueryError(null);
+        const readSequence = ++csvRevisionReadSequence.current;
         void transport
           .executeQuery("GetAutomationDataRevision", {
             project_id: projectId,
             payload: { data_revision_id: drId },
           })
           .then((resp) => {
+            if (readSequence !== csvRevisionReadSequence.current) return;
             const decoded = decodeCsvRevisionView(resp.result);
             setCsvRevisionView(decoded);
             if (wasInline && decoded.sourceBindingId) {
@@ -350,17 +479,20 @@ export function AutomationDataTools({
             }
           })
           .catch((err: unknown) => {
+            if (readSequence !== csvRevisionReadSequence.current) return;
             setCsvRevisionQueryError(extractErrorDetails(err).message);
           });
       }
     } else if (operation === "ValidateAutomationData" && dataRevisionId) {
       setValidatedData(validating.current);
+      const readSequence = ++csvRevisionReadSequence.current;
       void transport
         .executeQuery("GetAutomationDataRevision", {
           project_id: projectId,
           payload: { data_revision_id: dataRevisionId },
         })
         .then((resp) => {
+          if (readSequence !== csvRevisionReadSequence.current) return;
           setCsvRevisionView(decodeCsvRevisionView(resp.result));
           setCsvRevisionQueryError(null);
         })
@@ -524,6 +656,7 @@ export function AutomationDataTools({
     projectId && dataRevisionId.trim().length > 0 && targetVersionId,
   );
   const commandBusy =
+    restoreBusy ||
     cmd.state.kind === "submitting" ||
     cmd.state.kind === "outcome_unknown" ||
     cmd.state.kind === "stale_lineage" ||
@@ -570,6 +703,49 @@ export function AutomationDataTools({
           Impossible de lire la définition de cette automatisation.
         </p>
       ) : null}
+      <details className="q20-tech-details">
+        <summary>Reprendre une révision CSV enregistrée</summary>
+        <p>
+          Relisez sa référence et son rapport de validation dans ce projet. Les lignes CSV restent
+          dans le service local ; aucune réimportation ni revalidation n’est lancée.
+        </p>
+        <label className="space-field">
+          <span>Référence de révision CSV enregistrée</span>
+          <input
+            className="control-input mono"
+            value={sealedRevisionRef}
+            onChange={(event) => {
+              setSealedRevisionRef(event.currentTarget.value);
+            }}
+          />
+        </label>
+        <Button
+          className="control-button"
+          isDisabled={
+            commandBusy ||
+            !projectId ||
+            !selectedVersion ||
+            !sealedRevisionRef.trim() ||
+            !workflowDigest
+          }
+          onPress={() => {
+            void restoreSealedRevision();
+          }}
+        >
+          {restoreBusy ? "Relecture de la révision…" : "Relire et vérifier la révision"}
+        </Button>
+        {restoreError ? (
+          <p role="alert" data-testid="csv-restore-error">
+            {restoreError}
+          </p>
+        ) : null}
+        {restoredReady ? (
+          <p role="status" data-testid="csv-restored-revision">
+            Révision enregistrée vérifiée pour cette version et ce mode. Vous pouvez préparer
+            l’exécution avec la mission et la portée relues.
+          </p>
+        ) : null}
+      </details>
       {workflowVersionId && projectId ? (
         <PublishedWorkflowGraph
           transport={transport}
@@ -806,6 +982,9 @@ export function AutomationDataTools({
                   if (correctionProvenance.trim()) {
                     importPayload.correction_provenance_ref = correctionProvenance.trim();
                   }
+                  setRestoredData(null);
+                  setRestoreBusy(false);
+                  ++restoreSequence.current;
                   inlineImport.current = true;
                   importingContent.current = csvContent;
                   void cmd.submit("ImportAutomationData", {
@@ -897,6 +1076,17 @@ export function AutomationDataTools({
             </p>
             <details className="q20-tech-details">
               <summary>Détails de la révision</summary>
+              <label className="space-field">
+                <span>Référence de la révision CSV</span>
+                <input
+                  className="control-input mono"
+                  value={csvRevisionView.dataRevisionId}
+                  readOnly
+                  onFocus={(event) => {
+                    event.currentTarget.select();
+                  }}
+                />
+              </label>
               <div className="mono space-muted">
                 Révision {csvRevisionView.dataRevisionId} · liaison=
                 {csvRevisionView.sourceBindingId}
@@ -986,6 +1176,9 @@ export function AutomationDataTools({
             if (!projectId) {
               return;
             }
+            setRestoredData(null);
+            setRestoreBusy(false);
+            ++restoreSequence.current;
             inlineImport.current = false;
             importingContent.current = csvContent;
             void cmd.submit("ImportAutomationData", {
@@ -1006,6 +1199,9 @@ export function AutomationDataTools({
             if (!projectId || !dataRevisionId.trim() || !targetVer) {
               return;
             }
+            setRestoredData(null);
+            setRestoreBusy(false);
+            ++restoreSequence.current;
             validating.current = {
               revision: dataRevisionId,
               version: targetVersionId,
