@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useMemo, useState } from "react";
-import { Button, Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Button,
+  Dialog,
+  DialogTrigger,
+  Heading,
+  Modal,
+  ModalOverlay,
+  Popover,
+} from "react-aria-components";
 import { LocalProviderProfileForm } from "../../components/LocalProviderProfileForm";
+import { ProviderProbeOutcome } from "../../components/ProviderProbeOutcome";
 import { SmartField } from "../../components/SmartField";
 import {
   profileDetail,
   profilePage,
+  transportProbeMandates,
   type ProviderDataLocality,
   type ProviderProfileRow,
 } from "../../ipc/providerProfileViews";
+import { record } from "../../ipc/projections";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
-import type { ChatReference } from "./chatViews";
+import { newUuid } from "../../ipc/uuid";
+import { CommandFeedbackBox, useSpaceCommand } from "../shared";
+import type { AssistantRequest, AssistantTurn, ChatReference } from "./chatViews";
+import { useChatProfilePreference } from "./useChatProfilePreference";
 
 const PROVIDERS = new Map([
   ["openai", "OpenAI · API"],
@@ -24,18 +38,15 @@ const PROVIDERS = new Map([
 ]);
 
 function qualificationLabel(value: string) {
-  return value === "required" ? "Qualification requise" : value;
+  return value === "qualified" || value === "ready" ? "Prêt" : "À qualifier";
 }
 
 function localityLabel(value: ProviderDataLocality | null) {
-  switch (value) {
-    case "local_only":
-      return "Local uniquement";
-    case "approved_remote":
-      return "Distant autorisé (cloud possible)";
-    case null:
-      return "Localité inconnue";
-  }
+  return value === "local_only"
+    ? "Local uniquement"
+    : value === "approved_remote"
+      ? "Distant autorisé (cloud possible)"
+      : "Localité inconnue";
 }
 
 type ScopedProfile = ProviderProfileRow & { projectId: string | null };
@@ -50,21 +61,41 @@ export function ChatModelPicker({
   onConfigureModel,
   onReference,
   writeLocked,
+  onSelection,
+  conversationProfile,
+  newConversation,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
   onConfigureModel: () => void;
   onReference: (reference: ChatReference) => void;
   writeLocked: boolean;
+  onSelection: (request: AssistantRequest | null) => void;
+  conversationProfile?: AssistantTurn;
+  newConversation: boolean;
 }) {
   const [cursor, setCursor] = useState({
     personal: null as string | null,
     project: null as string | null,
   });
   const [chosen, setChosen] = useState<ScopedProfile | null>(null);
+  const preference = useChatProfilePreference(
+    transport,
+    projectId,
+    newConversation && chosen === null,
+  );
   const [attempt, setAttempt] = useState(0);
+  const [open, setOpen] = useState(false);
   const [configuring, setConfiguring] = useState(false);
-
+  const [probeStatus, setProbeStatus] = useState<string | null>(null);
+  const [probeId, setProbeId] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const qualifying = useRef(false);
+  const [mandateReference, setMandateReference] = useState("");
+  const [outputLimit, setOutputLimit] = useState("512");
+  const maxOutputTokens = Number(outputLimit);
+  const validOutputLimit =
+    Number.isSafeInteger(maxOutputTokens) && maxOutputTokens >= 1 && maxOutputTokens <= 4096;
   const userRequest = useMemo(() => profilesRequest(null, cursor.personal), [cursor.personal]);
   const projectRequest = useMemo(
     () => (projectId === null ? null : profilesRequest(projectId, cursor.project)),
@@ -78,7 +109,6 @@ export function ChatModelPicker({
     profilePage,
     attempt,
   );
-
   const projectProfiles: ScopedProfile[] =
     forProject.state === "ready"
       ? forProject.data.profiles.map((profile) => ({ ...profile, projectId }))
@@ -88,6 +118,38 @@ export function ChatModelPicker({
       ? personal.data.profiles.map((profile) => ({ ...profile, projectId: null }))
       : [];
   const profiles = [...projectProfiles, ...personalProfiles];
+  const preferred =
+    preference.preference === null
+      ? null
+      : profiles.find(
+          (profile) =>
+            profile.id === preference.preference?.id &&
+            profile.version === preference.preference.version,
+        );
+  const currentPinnedRow = conversationProfile
+    ? profiles.find((profile) => profile.id === conversationProfile.profileId)
+    : undefined;
+  const pinned: ScopedProfile | null = conversationProfile
+    ? (profiles.find(
+        (profile) =>
+          profile.id === conversationProfile.profileId &&
+          profile.version === conversationProfile.profileVersion,
+      ) ?? {
+        id: conversationProfile.profileId,
+        version: conversationProfile.profileVersion,
+        reference: `chat-pinned:${conversationProfile.profileId}:${String(conversationProfile.profileVersion)}`,
+        model: conversationProfile.model,
+        provider: currentPinnedRow?.provider ?? "Profil du fil",
+        qualification: currentPinnedRow?.qualification ?? "required",
+        dataLocality:
+          conversationProfile.dataLocality === "local_only"
+            ? "local_only"
+            : conversationProfile.dataLocality === "approved_remote"
+              ? "approved_remote"
+              : null,
+        projectId: currentPinnedRow?.projectId ?? projectId,
+      })
+    : null;
   const suggested =
     projectProfiles.length === 1
       ? projectProfiles[0]
@@ -96,7 +158,11 @@ export function ChatModelPicker({
         : undefined;
   const selected =
     chosen === null
-      ? (suggested ?? null)
+      ? (pinned ??
+        preferred ??
+        (preference.loading || preference.error || preference.preference !== null
+          ? null
+          : (suggested ?? null)))
       : (profiles.find((profile) => profile.reference === chosen.reference) ?? chosen);
   const choices =
     selected !== null && !profiles.some((profile) => profile.reference === selected.reference)
@@ -126,141 +192,388 @@ export function ChatModelPicker({
     detail.state === "ready" &&
     detail.data.id === selected?.id &&
     detail.data.version === selected.version &&
-    detail.data.reference === selected.reference
+    (detail.data.reference === selected.reference ||
+      selected.reference.startsWith("chat-pinned:")) &&
+    (chosen !== null ||
+      preference.preference === null ||
+      detail.data.configurationDigest === preference.preference.configurationDigest)
       ? detail.data
       : null;
-
+  const detectedModelCount = new Set(
+    exact?.observations.flatMap((item) => item.models ?? []).map((model) => model.name) ?? [],
+  ).size;
+  const exactId = exact?.id;
+  const exactVersion = exact?.version;
+  useEffect(() => {
+    onSelection(
+      exactId === undefined || exactVersion === undefined || !validOutputLimit
+        ? null
+        : {
+            profile_id: exactId,
+            profile_version: exactVersion,
+            model_policy: "allowed_bounded",
+            ...(maxOutputTokens === 512 ? {} : { max_output_tokens: maxOutputTokens }),
+          },
+    );
+  }, [exactId, exactVersion, maxOutputTokens, onSelection, validOutputLimit]);
+  const policyRequest = useMemo<GuiQueryInput | null>(
+    () => (open ? { project_id: selectedScope, payload: {} } : null),
+    [open, selectedScope],
+  );
+  const mandates = useIpcRead(
+    transport,
+    "ReadPolicySummary",
+    policyRequest,
+    inventoryMandates,
+    attempt,
+  );
+  const available =
+    mandates.state === "ready" && exact
+      ? mandates.data.filter(
+          (mandate) =>
+            mandate.scopeKind === (selectedScope === null ? "global" : "project") &&
+            mandate.scopeId === (selectedScope ?? "global") &&
+            mandate.profileId === exact.id &&
+            mandate.profileVersion === exact.version &&
+            mandate.configurationDigest === exact.configurationDigest,
+        )
+      : [];
+  const mandate =
+    available.length === 1
+      ? available[0]
+      : available.find((item) => item.reference === mandateReference);
+  const command = useSpaceCommand(transport, () => {
+    setAttempt((next) => next + 1);
+  });
+  const locked =
+    writeLocked ||
+    checking ||
+    command.state.kind === "submitting" ||
+    command.state.kind === "outcome_unknown" ||
+    command.state.kind === "retryable" ||
+    command.state.kind === "stale_lineage";
   const sources = projectId === null ? [personal] : [personal, forProject];
   const loading = sources.some((source) => source.state === "loading");
   const unavailable = sources.some((source) => source.state === "error");
   const nextPersonal = personal.state === "ready" ? personal.data.next : null;
   const nextProject = forProject.state === "ready" ? forProject.data.next : null;
+  const observed = probeId !== null && exact?.latestProbeOutcome?.probeId === probeId;
+
+  useEffect(() => {
+    if (!probeId || observed || !open) return;
+    const timer = window.setInterval(() => {
+      setAttempt((next) => next + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [probeId, observed, open]);
 
   function refresh() {
     setCursor({ personal: null, project: null });
-    setChosen(null);
     setAttempt((next) => next + 1);
+  }
+
+  async function qualify() {
+    if (locked || qualifying.current || !exact || !mandate) return;
+    qualifying.current = true;
+    setChecking(true);
+    setProbeStatus(null);
+    const id = newUuid();
+    try {
+      const { result } = await transport.executeQuery("ReadPolicySummary", {
+        project_id: selectedScope,
+        payload: {},
+      });
+      const current = inventoryMandates(result).find(
+        (item) =>
+          item.reference === mandate.reference &&
+          item.profileId === exact.id &&
+          item.profileVersion === exact.version &&
+          item.configurationDigest === exact.configurationDigest,
+      );
+      if (!current) {
+        setProbeStatus(
+          "L’autorisation de test a changé. Relisez le profil avant de qualifier le modèle.",
+        );
+        refresh();
+        return;
+      }
+      const receipt = await command.submitReceipt("TestProviderProfile", {
+        projectId: selectedScope,
+        aggregateId: id,
+        expectedRevision: 0,
+        payload: {
+          profile_id: exact.id,
+          profile_version: exact.version,
+          phase: "inventory",
+          capability_set: [],
+          limits: {
+            timeout_ms: Math.min(current.timeoutMs, 60000),
+            max_calls: 0,
+            max_output_tokens: 0,
+            max_cost_usd_micros: 0,
+          },
+          locality: current.locality,
+          mandate_ref: current.reference,
+        },
+      });
+      if (receipt) setProbeId(id);
+    } catch {
+      setProbeStatus("Impossible de relire l’autorisation de test. Réessayez après actualisation.");
+    } finally {
+      qualifying.current = false;
+      setChecking(false);
+    }
   }
 
   return (
     <div className="chat-models">
-      <div className="chat-model-control">
-        {choices.length > 0 ? (
-          <SmartField
-            label="Profil de modèle"
-            options={choices.map((profile) => ({
-              value: profile.reference,
-              label: profile.model,
-              description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${profile.projectId === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)} · ${qualificationLabel(profile.qualification)}`,
-            }))}
-            value={selected?.reference ?? ""}
-            onValueChange={(reference) => {
-              const profile = choices.find((item) => item.reference === reference);
-              if (profile) setChosen(profile);
-            }}
-            placeholder="Choisir un profil…"
-          />
-        ) : loading ? (
-          <p role="status" className="chat-muted">
-            Lecture des profils…
-          </p>
-        ) : (
-          <p className="chat-muted">
-            {unavailable ? "Lecture des profils indisponible." : "Aucun modèle configuré."}
-          </p>
-        )}
-        <div className="chat-inline">
-          <Button
-            className="chat-text-button"
-            isDisabled={writeLocked}
-            onPress={() => {
-              setConfiguring(true);
-            }}
-          >
-            {choices.length === 0 ? "Configurer un modèle" : "Configurer"}
-          </Button>
-          {unavailable ? (
-            <Button className="chat-text-button" onPress={refresh}>
-              Relire les profils
-            </Button>
-          ) : null}
-        </div>
-      </div>
-      {selected && exact ? (
-        <div className="chat-model-detail">
-          <span>
-            {PROVIDERS.get(selected.provider) ?? selected.provider} ·{" "}
-            {localityLabel(exact.dataLocality)} · {qualificationLabel(exact.qualification)}
+      <DialogTrigger isOpen={open} onOpenChange={setOpen}>
+        <Button
+          className="chat-model-pill"
+          isDisabled={writeLocked}
+          aria-label={selected ? `Choisir un modèle, ${selected.model}` : "Choisir un modèle"}
+        >
+          <span aria-hidden="true">{selected?.dataLocality === "local_only" ? "◉" : "◎"}</span>
+          <span className="chat-model-pill-name">
+            {selected?.model ?? (loading ? "Lecture des modèles…" : "Modèle")}
           </span>
-          {exact.configurationDigest === null ? null : (
-            <Button
-              className="chat-text-button"
-              isDisabled={writeLocked}
-              onPress={() => {
-                if (exact.configurationDigest === null) return;
-                onReference({
-                  label: selected.model,
-                  description: "Profil de modèle",
-                  attachment: {
-                    kind: "provider_profile",
-                    id: exact.reference,
-                    digest: exact.configurationDigest,
-                  },
-                });
-              }}
-            >
-              Citer ce profil
-            </Button>
-          )}
-          <details className="chat-technical">
-            <summary>Détails du profil</summary>
-            <dl>
-              <dt>Version</dt>
-              <dd>{selected.version}</dd>
-              <dt>Référence</dt>
-              <dd>{exact.reference}</dd>
-              <dt>Empreinte</dt>
-              <dd>{exact.configurationDigest ?? "Indisponible"}</dd>
-              <dt>Politique de localité</dt>
-              <dd>{localityLabel(exact.dataLocality)}</dd>
-              <dt>Lieu d’inférence observé</dt>
-              <dd>Aucune observation pour ce fil.</dd>
-            </dl>
-          </details>
-        </div>
-      ) : selected ? (
-        <p className="chat-muted" role="status">
-          {detail.state === "loading" ? "Lecture du profil…" : "Détails du profil indisponibles."}
-        </p>
-      ) : null}
-      {nextProject || nextPersonal || cursor.project || cursor.personal ? (
-        <div className="chat-inline">
-          {cursor.project || cursor.personal ? (
-            <Button className="chat-text-button" onPress={refresh}>
-              Premiers profils
-            </Button>
+          {selected ? (
+            <span className="chat-model-readiness">
+              {qualificationLabel(exact?.qualification ?? selected.qualification)}
+            </span>
           ) : null}
-          {nextProject ? (
-            <Button
-              className="chat-text-button"
-              onPress={() => {
-                setCursor({ ...cursor, project: nextProject });
-              }}
-            >
-              Autres profils du projet
-            </Button>
-          ) : null}
-          {nextPersonal ? (
-            <Button
-              className="chat-text-button"
-              onPress={() => {
-                setCursor({ ...cursor, personal: nextPersonal });
-              }}
-            >
-              Autres profils personnels
-            </Button>
-          ) : null}
-        </div>
+          <span aria-hidden="true">⌄</span>
+        </Button>
+        <Popover className="chat-model-popover" placement="top start" offset={8}>
+          <Dialog className="chat-model-dialog" aria-label="Choisir un modèle">
+            <Heading slot="title">Votre modèle</Heading>
+            {preference.error ? (
+              <p className="chat-muted" role="status">
+                Préférence de modèle indisponible. Choisissez un profil explicitement.
+              </p>
+            ) : null}
+            {!preference.loading &&
+            preference.preference !== null &&
+            preferred == null &&
+            chosen === null ? (
+              <p className="chat-muted" role="status">
+                La version du modèle par défaut n’est plus disponible. Choisissez un profil.
+              </p>
+            ) : null}
+            {choices.length > 0 ? (
+              <SmartField
+                label="Profil de modèle"
+                options={choices.map((profile) => ({
+                  value: profile.reference,
+                  label: profile.model,
+                  description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${profile.projectId === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}`,
+                }))}
+                value={selected?.reference ?? ""}
+                onValueChange={(reference) => {
+                  const profile = choices.find((item) => item.reference === reference);
+                  if (profile) {
+                    setChosen(profile);
+                    setProbeId(null);
+                    setMandateReference("");
+                  }
+                }}
+                placeholder="Choisir un profil…"
+              />
+            ) : (
+              <p className="chat-muted">
+                {loading
+                  ? "Lecture des profils…"
+                  : unavailable
+                    ? "Lecture des profils indisponible."
+                    : "Aucun modèle configuré."}
+              </p>
+            )}
+            {selected && exact ? (
+              <>
+                <p className="chat-model-full-name">{selected.model}</p>
+                <p className="chat-muted">
+                  {PROVIDERS.get(selected.provider) ?? selected.provider} ·{" "}
+                  {localityLabel(exact.dataLocality)} · {qualificationLabel(exact.qualification)}
+                </p>
+                {available.length > 1 ? (
+                  <label className="chat-probe-mandate">
+                    Autorisation de test
+                    <select
+                      className="control-input"
+                      value={mandateReference}
+                      onChange={(event) => {
+                        setMandateReference(event.currentTarget.value);
+                      }}
+                    >
+                      <option value="">Choisir une autorisation</option>
+                      {available.map((item) => (
+                        <option key={item.reference} value={item.reference}>
+                          {item.principal}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                <Button
+                  className="control-button control-button-primary"
+                  isDisabled={locked || !mandate}
+                  onPress={() => void qualify()}
+                >
+                  {checking ? "Qualification en cours…" : "Qualifier ce modèle"}
+                </Button>
+                {mandates.state === "ready" && available.length === 0 ? (
+                  <p className="chat-muted">
+                    Autorisez le test de cette version dans les paramètres de sécurité.
+                  </p>
+                ) : null}
+                {probeId && !observed ? (
+                  <p role="status" className="chat-muted">
+                    Test demandé. En attente du résultat du daemon.
+                  </p>
+                ) : null}
+                <ProviderProbeOutcome outcome={exact.latestProbeOutcome} />
+                {detectedModelCount > 0 ? (
+                  <p className="chat-muted">
+                    {detectedModelCount}{" "}
+                    {detectedModelCount === 1 ? "modèle détecté" : "modèles détectés"}
+                  </p>
+                ) : null}
+                {exact.configurationDigest === null ? null : (
+                  <Button
+                    className="chat-text-button"
+                    isDisabled={writeLocked}
+                    onPress={() => {
+                      if (!exact.configurationDigest) return;
+                      onReference({
+                        label: selected.model,
+                        description: "Profil de modèle",
+                        attachment: {
+                          kind: "provider_profile",
+                          id: exact.reference,
+                          digest: exact.configurationDigest,
+                        },
+                      });
+                      setOpen(false);
+                    }}
+                  >
+                    Citer ce profil
+                  </Button>
+                )}
+                <details className="chat-technical">
+                  <summary>Détails du profil</summary>
+                  <dl>
+                    <dt>Version</dt>
+                    <dd>{exact.version}</dd>
+                    <dt>Référence</dt>
+                    <dd>{exact.reference}</dd>
+                    <dt>Empreinte</dt>
+                    <dd>{exact.configurationDigest ?? "Indisponible"}</dd>
+                    <dt>Politique de localité</dt>
+                    <dd>{localityLabel(exact.dataLocality)}</dd>
+                  </dl>
+                </details>
+              </>
+            ) : selected ? (
+              <p className="chat-muted" role="status">
+                {detail.state === "loading"
+                  ? "Lecture du profil…"
+                  : "Détails du profil indisponibles."}
+              </p>
+            ) : null}
+            {probeStatus ? (
+              <p role="alert" className="chat-muted">
+                {probeStatus}
+              </p>
+            ) : null}
+            <CommandFeedbackBox
+              state={command.state}
+              testId="chat-probe-feedback"
+              onInspectReceipt={() => void command.inspectReceipt()}
+              onRetryPreserved={() => void command.retryPreserved()}
+            />
+            <details className="chat-technical">
+              <summary>Options de réponse</summary>
+              <label className="chat-probe-mandate">
+                Longueur maximale de réponse (jetons)
+                <input
+                  type="number"
+                  className="control-input"
+                  min={1}
+                  max={4096}
+                  step={1}
+                  value={outputLimit}
+                  disabled={writeLocked}
+                  onChange={(event) => {
+                    setOutputLimit(event.currentTarget.value);
+                  }}
+                />
+              </label>
+              <p>Entre 1 et 4 096 jetons. Le daemon applique aussi les limites du profil.</p>
+              {!validOutputLimit ? (
+                <p role="alert">Choisissez une valeur entière entre 1 et 4 096.</p>
+              ) : null}
+            </details>
+            <div className="chat-inline">
+              <Button
+                className="chat-text-button"
+                isDisabled={writeLocked}
+                onPress={() => {
+                  setOpen(false);
+                  setConfiguring(true);
+                }}
+              >
+                Configurer un modèle
+              </Button>
+              <Button
+                className="chat-text-button"
+                onPress={() => {
+                  setOpen(false);
+                  onConfigureModel();
+                }}
+              >
+                Ouvrir les paramètres
+              </Button>
+              {unavailable || cursor.personal || cursor.project ? (
+                <Button className="chat-text-button" onPress={refresh}>
+                  Relire les profils
+                </Button>
+              ) : null}
+              {nextProject ? (
+                <Button
+                  className="chat-text-button"
+                  onPress={() => {
+                    setCursor({ ...cursor, project: nextProject });
+                  }}
+                >
+                  Autres profils du projet
+                </Button>
+              ) : null}
+              {nextPersonal ? (
+                <Button
+                  className="chat-text-button"
+                  onPress={() => {
+                    setCursor({ ...cursor, personal: nextPersonal });
+                  }}
+                >
+                  Autres profils personnels
+                </Button>
+              ) : null}
+            </div>
+          </Dialog>
+        </Popover>
+      </DialogTrigger>
+      {choices.length === 0 && !loading ? (
+        <Button
+          className="chat-text-button"
+          isDisabled={writeLocked}
+          onPress={() => {
+            setConfiguring(true);
+          }}
+        >
+          Configurer un modèle
+        </Button>
       ) : null}
       {configuring ? (
         <ModalOverlay className="chat-overlay" isOpen isDismissable onOpenChange={setConfiguring}>
@@ -293,5 +606,13 @@ export function ChatModelPicker({
         </ModalOverlay>
       ) : null}
     </div>
+  );
+}
+
+function inventoryMandates(value: unknown) {
+  const fields = record(value);
+  return transportProbeMandates(
+    { ...fields, provider_probe_mandates: fields.provider_probe_mandates ?? [] },
+    "inventory",
   );
 }

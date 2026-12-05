@@ -16,17 +16,23 @@ import {
   conversationDetail,
   conversationLabel,
   referenceKey,
+  type AssistantRequest,
   type ChatReference,
   type MessageCommit,
 } from "./chat/chatViews";
 import { useChatSend } from "./chat/useChatSend";
+import { ChatTurnStatus } from "./chat/ChatTurnStatus";
+import { isValidUuid } from "./shared";
 import "./chat/chat.css";
 
 type ChatSpaceProps = {
   transport: TransportAdapter;
   projectId: string | null;
   onConfigureModel: () => void;
-  onOpenJourney?: (id: "workflows" | "conversations") => void;
+  onOpenJourney?: (
+    id: "workflows" | "conversations",
+    source?: { intent: string; sourceMessageId: string },
+  ) => void;
   composeRequest?: number;
   active?: boolean;
   daemonReady?: boolean;
@@ -49,6 +55,15 @@ const INTENTIONS = [
 
 type Draft = { body: string; references: ChatReference[] };
 const EMPTY_DRAFT: Draft = { body: "", references: [] };
+
+function savedThread(projectId: string | null) {
+  try {
+    const value = window.sessionStorage.getItem(`unleash.chat.thread.${projectId ?? "personal"}`);
+    return value !== null && isValidUuid(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
 
 export function ChatSpace({ active = true, composeRequest, ...props }: ChatSpaceProps) {
   const [openedProjects, setOpenedProjects] = useState<(string | null)[]>(() =>
@@ -84,9 +99,14 @@ function ScopedChat({
   daemonReady = true,
   demoMode = false,
 }: ChatSpaceProps) {
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(
+    () => window.matchMedia("(min-width: 1000px)").matches,
+  );
   const [referencesOpen, setReferencesOpen] = useState(false);
-  const [threadId, setThreadId] = useState<string | null>(null);
+  const [threadId, setThreadId] = useState<string | null>(() =>
+    demoMode ? null : savedThread(projectId),
+  );
+  const [selectedModel, setSelectedModel] = useState<AssistantRequest | null>(null);
   const [drafts, setDrafts] = useState<Map<string | null, Draft>>(() => new Map());
   const [cursor, setCursor] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -118,12 +138,17 @@ function ScopedChat({
     [enabled, threadId, projectId, cursor],
   );
   const reading = useIpcRead(transport, "GetConversation", request, conversationDetail, attempt);
+  const readData = reading.state === "ready" ? reading.data : reading.previousData;
   const detail =
-    reading.state === "ready" &&
-    reading.data.conversation.id === threadId &&
-    reading.data.conversation.projectId === projectId
-      ? reading.data
+    readData !== undefined &&
+    readData.conversation.id === threadId &&
+    readData.conversation.projectId === projectId
+      ? readData
       : null;
+  const visibleReading =
+    detail && reading.state === "loading" ? { state: "ready" as const, data: detail } : reading;
+  const generating =
+    detail?.turns.some((turn) => turn.state === "queued" || turn.state === "running") ?? false;
   const conversation = detail?.conversation ?? null;
   const readOnlyThread =
     conversation !== null && (conversation.missionId !== null || conversation.state !== "open");
@@ -158,6 +183,27 @@ function ScopedChat({
   function refresh() {
     setAttempt((next) => next + 1);
   }
+
+  useEffect(() => {
+    if (!enabled || !generating) return;
+    const timer = window.setInterval(() => {
+      setAttempt((next) => next + 1);
+    }, 900);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [enabled, generating]);
+
+  useEffect(() => {
+    if (demoMode) return;
+    try {
+      const key = `unleash.chat.thread.${projectId ?? "personal"}`;
+      if (threadId === null) window.sessionStorage.removeItem(key);
+      else window.sessionStorage.setItem(key, threadId);
+    } catch {
+      /* The conversation remains available in the daemon history. */
+    }
+  }, [demoMode, projectId, threadId]);
 
   const sender = useChatSend(
     transport,
@@ -228,6 +274,8 @@ function ScopedChat({
   const canSend =
     enabled &&
     !sender.locked &&
+    !generating &&
+    selectedModel !== null &&
     draft.body.trim() !== "" &&
     (threadId === null || (conversation !== null && !readOnlyThread));
 
@@ -239,6 +287,7 @@ function ScopedChat({
       revision: conversation?.revision ?? 0,
       body: draft.body.trim(),
       attachments: draft.references.map(({ attachment }) => attachment),
+      assistantRequest: selectedModel,
     });
   }
 
@@ -259,11 +308,15 @@ function ScopedChat({
     }
   }
 
-  let notice = "Réponse automatique indisponible pour ce fil.";
+  let notice =
+    selectedModel === null
+      ? "Choisissez un modèle pour recevoir une réponse."
+      : "Entrée pour envoyer · Maj + Entrée pour une nouvelle ligne";
   if (demoMode) notice = "Aperçu démo. Connectez le daemon pour envoyer un message.";
   else if (!enabled) notice = "Connectez le daemon pour envoyer un message.";
   else if (conversation?.missionId) notice = "Poursuivez ce fil depuis Missions.";
   else if (readOnlyThread) notice = "Cette conversation est archivée.";
+  const pinnedProfile = detail?.turns.at(-1);
 
   return (
     <section
@@ -274,16 +327,17 @@ function ScopedChat({
     >
       <header className="chat-bar">
         <Button
-          className="chat-text-button"
+          className="chat-text-button chat-history-toggle"
+          aria-label="Historique"
           aria-expanded={historyOpen}
           {...(historyOpen ? { "aria-controls": historyId } : {})}
           onPress={() => {
             setHistoryOpen((open) => !open);
           }}
         >
-          Historique
+          <span aria-hidden="true">☰</span>
         </Button>
-        {threadId ? (
+        {!historyOpen ? (
           <Button
             className="control-button"
             isDisabled={sender.locked}
@@ -291,7 +345,7 @@ function ScopedChat({
               selectThread(null);
             }}
           >
-            Nouvelle conversation
+            <span aria-hidden="true">＋</span> Nouvelle question
           </Button>
         ) : null}
       </header>
@@ -305,6 +359,9 @@ function ScopedChat({
           selectionLocked={sender.locked}
           refresh={attempt}
           onSelect={selectThread}
+          onNew={() => {
+            selectThread(null);
+          }}
         />
       ) : null}
       <div className="chat-main">
@@ -326,17 +383,6 @@ function ScopedChat({
                   <span aria-hidden="true">↗</span>
                 </Button>
               ))}
-              {enabled ? (
-                <Button
-                  className="chat-intention"
-                  onPress={() =>
-                    modelControls.current?.querySelector<HTMLElement>("input, button")?.focus()
-                  }
-                >
-                  <span>Voir mes modèles</span>
-                  <span aria-hidden="true">↓</span>
-                </Button>
-              ) : null}
             </div>
           </div>
         ) : (
@@ -353,8 +399,8 @@ function ScopedChat({
             </div>
             {enabled ? (
               <QueryStateView
-                reading={reading}
-                emptyCheck={(value) => value.messages.length === 0}
+                reading={visibleReading}
+                emptyCheck={(value) => value.messages.length === 0 && value.turns.length === 0}
                 emptyLabel="Ce fil est vide."
                 loadingLabel="Chargement de la conversation…"
                 errorLabel="Impossible de charger la conversation."
@@ -368,15 +414,49 @@ function ScopedChat({
                         role="group"
                         aria-label="Messages de la conversation"
                       >
-                        {messages.map((item) => (
-                          <ChatMessageView
-                            key={item.id}
-                            item={item}
-                            mine={item.receiptId !== null && sentReceipts.has(item.receiptId)}
-                            {...(item.id === latestId ? { messageRef: recentMessage } : {})}
+                        {messages.map((item) => {
+                          const relatedTurn = detail.turns.find(
+                            (turn) => turn.responseMessageId === item.id,
+                          );
+                          return (
+                            <ChatMessageView
+                              key={item.id}
+                              item={item}
+                              transport={transport}
+                              {...(relatedTurn ? { turn: relatedTurn } : {})}
+                              {...(onOpenJourney
+                                ? {
+                                    onTransform: () => {
+                                      onOpenJourney("workflows", {
+                                        intent: item.body,
+                                        sourceMessageId: item.id,
+                                      });
+                                    },
+                                  }
+                                : {})}
+                              mine={item.receiptId !== null && sentReceipts.has(item.receiptId)}
+                              {...(item.id === latestId ? { messageRef: recentMessage } : {})}
+                            />
+                          );
+                        })}
+                      </div>
+                      {detail.turns
+                        .filter((turn) => turn.state !== "succeeded")
+                        .map((turn) => (
+                          <ChatTurnStatus
+                            key={turn.id}
+                            turn={turn}
+                            projectId={projectId}
+                            transport={transport}
+                            onRefresh={refresh}
+                            onRetry={() => {
+                              const original = detail.messages.find(
+                                (message) => message.id === turn.messageId,
+                              );
+                              if (original) startWith(original.body);
+                            }}
                           />
                         ))}
-                      </div>
                       <div className="chat-inline">
                         {cursor ? (
                           <Button
@@ -401,7 +481,12 @@ function ScopedChat({
                       </div>
                       {latest !== null ? (
                         <section className="chat-latest" aria-label="Dernier message enregistré">
-                          <ChatMessageView item={latest} mine messageRef={recentMessage} />
+                          <ChatMessageView
+                            item={latest}
+                            mine
+                            messageRef={recentMessage}
+                            transport={transport}
+                          />
                         </section>
                       ) : null}
                     </>
@@ -463,6 +548,21 @@ function ScopedChat({
               </ul>
             ) : null}
             <div className="chat-compose-actions">
+              {enabled && !readOnlyThread ? (
+                <div ref={modelControls} className="chat-composer-model">
+                  <ChatModelPicker
+                    key={threadId ?? "new"}
+                    transport={transport}
+                    projectId={projectId}
+                    onConfigureModel={onConfigureModel}
+                    onReference={attach}
+                    writeLocked={sender.locked || generating}
+                    onSelection={setSelectedModel}
+                    newConversation={threadId === null}
+                    {...(pinnedProfile ? { conversationProfile: pinnedProfile } : {})}
+                  />
+                </div>
+              ) : null}
               <Button
                 className="chat-text-button"
                 aria-label="Ajouter une référence"
@@ -482,22 +582,15 @@ function ScopedChat({
               </Button>
             </div>
           </form>
-          {enabled && !readOnlyThread ? (
-            <div ref={modelControls}>
-              <ChatModelPicker
-                transport={transport}
-                projectId={projectId}
-                onConfigureModel={onConfigureModel}
-                onReference={attach}
-                writeLocked={sender.locked}
-              />
-            </div>
-          ) : null}
         </div>
         <p id={noticeId} className="chat-muted chat-notice">
           {notice}
         </p>
-        <ChatSendStatus sender={sender} active={enabled} />
+        <ChatSendStatus
+          sender={sender}
+          active={enabled}
+          showCommitted={(detail?.turns.length ?? 0) === 0}
+        />
       </div>
       {referencesOpen && enabled && !readOnlyThread ? (
         <ChatReferencePicker

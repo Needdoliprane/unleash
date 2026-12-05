@@ -2,7 +2,7 @@
 
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandReceipt, GuiCommandInput, QueryResponse } from "../ipc/types";
 import { ChatSpace } from "../spaces/ChatSpace";
 import { FixtureTransport } from "../test/fixtureTransport";
@@ -71,6 +71,7 @@ function chatFixture(missionId?: string) {
   const transport = new FixtureTransport({
     queries: {
       ListConversations: ok({ items: [] }),
+      ReadSettings: ok({ chat_default_profile: null }),
       SearchConversations: ok({
         items: [conversation(thread, beta, 7, "Mission de recette", missionId)],
       }),
@@ -126,6 +127,9 @@ function chatFixture(missionId?: string) {
 }
 
 describe("ChatSpace", () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
   it("crée un fil au premier envoi, lit le message et reprend à la révision du fil", async () => {
     const { transport, submitted } = chatFixture();
     const user = userEvent.setup();
@@ -169,10 +173,13 @@ describe("ChatSpace", () => {
     expect(submitted[1]?.command_id).not.toBe(first?.command_id);
   });
 
-  it("charge les modèles de portée exacte et annexe le profil relu sans lancer de modèle", async () => {
+  it("charge le profil exact et engage la réponse IA avec la référence jointe", async () => {
     const { transport, submitted } = chatFixture();
     const user = userEvent.setup();
     render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Choisir un modèle, modèle de test/ }),
+    );
     const field = await screen.findByRole("combobox", { name: "Profil de modèle" });
     expect(field).toBeVisible();
     await user.click(await screen.findByRole("button", { name: "Citer ce profil" }));
@@ -192,28 +199,34 @@ describe("ChatSpace", () => {
     expect(submitted[0]?.payload).toMatchObject({
       body: "Quel est ce modèle ?",
       attachments: [{ kind: "provider_profile", id: profileRef, digest }],
+      assistant_request: {
+        profile_id: profileId,
+        profile_version: 3,
+        model_policy: "allowed_bounded",
+      },
     });
     expect(transport.commands("SetSettings")).toHaveLength(0);
     expect(transport.commands("TestProviderProfile")).toHaveLength(0);
-    expect(screen.getByText("Réponse automatique indisponible pour ce fil.")).toBeVisible();
+    expect(screen.queryByText("Réponse automatique indisponible pour ce fil.")).toBeNull();
   });
 
   it("relit la version personnelle exacte quand le choix change", async () => {
     const { transport } = chatFixture();
     const user = userEvent.setup();
     render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Choisir un modèle, modèle de test/ }),
+    );
     const field = await screen.findByRole("combobox", { name: "Profil de modèle" });
     await screen.findByRole("button", { name: "Citer ce profil" });
     expect(field).toHaveValue("modèle de test");
-    expect(
-      screen.getByText("Ollama · serveur · Local uniquement · Qualification requise"),
-    ).toBeVisible();
+    expect(screen.getByText("Ollama · serveur · Local uniquement · À qualifier")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Afficher les choix Profil de modèle" }));
     await user.click(await screen.findByRole("option", { name: /modèle personnel/ }));
     expect(field).toHaveValue("modèle personnel");
     expect(
       await screen.findByText(
-        "LM Studio · serveur · Distant autorisé (cloud possible) · Qualification requise",
+        "LM Studio · serveur · Distant autorisé (cloud possible) · À qualifier",
       ),
     ).toBeVisible();
     expect(transport.queries("GetProviderProfile").at(-1)?.request).toMatchObject({
@@ -312,7 +325,33 @@ describe("ChatSpace", () => {
     const transport = new FixtureTransport({
       queries: {
         ListConversations: ok({ items: [] }),
-        ListProviderProfiles: ok({ profiles: [], next_after_profile_id: null }),
+        ReadSettings: ok({ chat_default_profile: null }),
+        ListProviderProfiles: ok({
+          profiles: [
+            {
+              profile_id: profileId,
+              profile_version: 1,
+              profile_version_ref: profileRef,
+              provider_kind: "ollama",
+              model: "modèle local",
+              data_locality: "local_only",
+              qualification: "required",
+            },
+          ],
+          next_after_profile_id: null,
+        }),
+        GetProviderProfile: ok({
+          profile_id: profileId,
+          profile_version: 1,
+          profile_version_ref: profileRef,
+          provider_kind: "ollama",
+          model: "modèle local",
+          data_locality: "local_only",
+          qualification: "required",
+          configuration_receipt_id: "profile-receipt",
+          configuration_digest: digest,
+          observations: [],
+        }),
         GetCommandReceipt: ({ payload }) => {
           if (!submission || payload.command_id !== submission.command_id) {
             throw new Error("Reçu absent");
@@ -356,7 +395,7 @@ describe("ChatSpace", () => {
     await screen.findByText("Envoi à vérifier.");
     expect(textbox).toHaveValue("Un message à relire");
     expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Configurer un modèle" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Choisir un modèle/ })).toBeDisabled();
     const callsBeforeHiding = transport.calls.length;
     rerender(
       <ChatSpace

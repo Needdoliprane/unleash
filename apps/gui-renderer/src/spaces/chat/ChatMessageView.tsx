@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Ref } from "react";
-import { CHAT_DATE, referenceKey, type ChatMessage } from "./chatViews";
+import { Button } from "react-aria-components";
+import type { TransportAdapter } from "../../ipc/types";
+import { CHAT_DATE, referenceKey, type AssistantTurn, type ChatMessage } from "./chatViews";
+import { ChatMarkdown, CopyText } from "./ChatMarkdown";
+import { ChatProvenance } from "./ChatTurnStatus";
 
 function attachmentLabel(kind: string) {
   switch (kind) {
@@ -22,21 +26,50 @@ export function ChatMessageView({
   item,
   mine,
   messageRef,
+  transport,
+  onTransform,
+  turn,
 }: {
   item: ChatMessage;
   mine: boolean;
   messageRef?: Ref<HTMLElement>;
+  transport: TransportAdapter;
+  onTransform?: () => void;
+  turn?: AssistantTurn;
 }) {
+  const assistant = item.author === "assistant";
+  const human = item.author === "operator" || item.author === "human";
   return (
-    <article className="chat-message" data-mine={mine} ref={messageRef}>
+    <article
+      className="chat-message"
+      data-mine={mine || human}
+      data-assistant={assistant}
+      data-message-id={item.id}
+      ref={messageRef}
+    >
       <div className="chat-message-meta">
-        <strong>{mine ? "Vous" : "Participant"}</strong>
+        <strong>{assistant ? "Assistant" : mine || human ? "Vous" : "Participant"}</strong>
         <time dateTime={new Date(item.createdAt).toISOString()}>
           {CHAT_DATE.format(item.createdAt)}
         </time>
         {item.needsProcessing ? <span>En attente de traitement</span> : null}
       </div>
-      <p className="chat-message-body">{item.body}</p>
+      {assistant ? (
+        <ChatMarkdown body={item.body} transport={transport} />
+      ) : (
+        <p className="chat-message-body">{item.body}</p>
+      )}
+      {assistant && turn ? <ChatProvenance turn={turn} /> : null}
+      {assistant ? (
+        <div className="chat-message-actions">
+          <CopyText text={item.body} label="Copier la réponse" />
+          {onTransform ? (
+            <Button className="chat-text-button" onPress={onTransform}>
+              Transformer en workflow
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <details className="chat-technical">
         <summary>
           {item.attachments.length > 0 ? "Références et détails" : "Détails du message"}

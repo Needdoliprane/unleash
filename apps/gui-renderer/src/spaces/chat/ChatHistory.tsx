@@ -5,7 +5,7 @@ import { Button } from "react-aria-components";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { QueryStateView } from "../shared";
-import { CHAT_DATE, conversationLabel, conversationPage } from "./chatViews";
+import { CHAT_DATE, conversationLabel, conversationPage, relativeChatDate } from "./chatViews";
 import { useSearchTerm } from "./useSearchTerm";
 
 export function ChatHistory({
@@ -17,6 +17,7 @@ export function ChatHistory({
   selectionLocked,
   refresh,
   onSelect,
+  onNew,
 }: {
   id: string;
   transport: TransportAdapter;
@@ -26,6 +27,7 @@ export function ChatHistory({
   selectionLocked: boolean;
   refresh: number;
   onSelect: (id: string) => void;
+  onNew: () => void;
 }) {
   const [input, setInput] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -52,7 +54,9 @@ export function ChatHistory({
 
   return (
     <aside id={id} className="chat-history" aria-label="Conversations récentes">
-      <h2>Conversations récentes</h2>
+      <Button className="chat-new-question" isDisabled={selectionLocked} onPress={onNew}>
+        <span aria-hidden="true">＋</span> Nouvelle question
+      </Button>
       <input
         aria-label="Rechercher une conversation"
         className="control-input"
@@ -65,6 +69,7 @@ export function ChatHistory({
           setPage(null);
         }}
       />
+      <h2>Conversations récentes</h2>
       {enabled ? (
         <QueryStateView
           reading={reading}
@@ -92,8 +97,14 @@ export function ChatHistory({
                         }}
                       >
                         <span>{conversationLabel(row)}</span>
-                        <time dateTime={new Date(row.updatedAt).toISOString()}>
-                          {CHAT_DATE.format(row.updatedAt)}
+                        {row.preview ? (
+                          <span className="chat-history-preview">{row.preview}</span>
+                        ) : null}
+                        <time
+                          dateTime={new Date(row.updatedAt).toISOString()}
+                          title={CHAT_DATE.format(row.updatedAt)}
+                        >
+                          {relativeChatDate(row.updatedAt)}
                         </time>
                       </Button>
                     </li>

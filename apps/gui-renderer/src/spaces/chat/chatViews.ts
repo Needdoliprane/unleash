@@ -49,6 +49,7 @@ function readConversation(value: unknown) {
     revision: number(fields.revision),
     createdAt: number(fields.created_at_ms),
     updatedAt: number(fields.updated_at_ms),
+    preview: optionalText(fields.last_message_preview),
   };
 }
 
@@ -58,6 +59,48 @@ export const CHAT_DATE = new Intl.DateTimeFormat("fr-FR", {
   hour: "2-digit",
   minute: "2-digit",
 });
+
+const RELATIVE_DATE = new Intl.RelativeTimeFormat("fr-FR", { numeric: "auto" });
+
+export function relativeChatDate(timestamp: number, now = Date.now()) {
+  const minutes = Math.round((timestamp - now) / 60_000);
+  if (Math.abs(minutes) < 60) return RELATIVE_DATE.format(minutes, "minute");
+  const hours = Math.round(minutes / 60);
+  if (Math.abs(hours) < 24) return RELATIVE_DATE.format(hours, "hour");
+  const days = Math.round(hours / 24);
+  return Math.abs(days) < 7 ? RELATIVE_DATE.format(days, "day") : CHAT_DATE.format(timestamp);
+}
+
+export type AssistantRequest = {
+  profile_id: string;
+  profile_version: number;
+  model_policy: "allowed_bounded" | "forbidden";
+  max_output_tokens?: number;
+  timeout_ms?: number;
+};
+
+export function assistantTurn(value: unknown) {
+  const fields = record(value);
+  return {
+    id: text(fields.turn_id),
+    messageId: text(fields.message_id),
+    responseMessageId: optionalText(fields.response_message_id),
+    invocationId: text(fields.invocation_id),
+    attemptId: optionalText(fields.attempt_id),
+    state: text(fields.state),
+    reason: optionalText(fields.reason),
+    profileId: text(fields.profile_id),
+    profileVersion: number(fields.profile_version),
+    model: text(fields.model_id),
+    dataLocality: text(fields.data_locality),
+    observedLocality: optionalText(fields.observed_locality),
+    latencyMs: typeof fields.latency_ms === "number" ? fields.latency_ms : null,
+    inputTokens: typeof fields.input_tokens === "number" ? fields.input_tokens : null,
+    outputTokens: typeof fields.output_tokens === "number" ? fields.output_tokens : null,
+  };
+}
+
+export type AssistantTurn = ReturnType<typeof assistantTurn>;
 
 export type ChatConversation = ReturnType<typeof readConversation>;
 
@@ -95,6 +138,7 @@ export function conversationDetail(value: unknown) {
   return {
     conversation: readConversation(fields.conversation),
     messages: list(fields.messages).map(chatMessage),
+    turns: list(fields.assistant_turns ?? []).map(assistantTurn),
     next: optionalText(fields.next_cursor),
   };
 }

@@ -4,7 +4,12 @@ import { useRef, useState } from "react";
 import type { GuiCommandInput, TransportAdapter } from "../../ipc/types";
 import { newUuid } from "../../ipc/uuid";
 import { asOptionalRecord, extractErrorDetails, isOutcomeUnknownError } from "../shared";
-import { messageCommit, type ChatAttachment, type MessageCommit } from "./chatViews";
+import {
+  messageCommit,
+  type AssistantRequest,
+  type ChatAttachment,
+  type MessageCommit,
+} from "./chatViews";
 
 type SendState =
   | { kind: "idle" }
@@ -78,12 +83,14 @@ export function useChatSend(
     revision,
     body,
     attachments,
+    assistantRequest,
   }: {
     projectId: string | null;
     conversationId: string;
     revision: number;
     body: string;
     attachments: ChatAttachment[];
+    assistantRequest?: AssistantRequest;
   }) {
     if (locked) return;
     void send({
@@ -91,7 +98,12 @@ export function useChatSend(
       aggregate_id: conversationId,
       project_id: projectId,
       expected_revision: revision,
-      payload: { body, audience: "project", ...(attachments.length ? { attachments } : {}) },
+      payload: {
+        body,
+        audience: "project",
+        ...(attachments.length ? { attachments } : {}),
+        ...(assistantRequest ? { assistant_request: assistantRequest } : {}),
+      },
     });
   }
 

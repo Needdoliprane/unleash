@@ -10,7 +10,15 @@ const CHECK_MESSAGES = {
   unavailable: "Le reçu est indisponible pour le moment. Le brouillon est conservé.",
 };
 
-export function ChatSendStatus({ sender, active }: { sender: ChatSender; active: boolean }) {
+export function ChatSendStatus({
+  sender,
+  active,
+  showCommitted = true,
+}: {
+  sender: ChatSender;
+  active: boolean;
+  showCommitted?: boolean;
+}) {
   const { state, checking } = sender;
   if (state.kind === "idle") return null;
   if (state.kind === "pending")
@@ -20,6 +28,7 @@ export function ChatSendStatus({ sender, active }: { sender: ChatSender; active:
       </p>
     );
   if (state.kind === "committed") {
+    if (!showCommitted) return null;
     return (
       <p role="status" className="chat-send-success">
         Message enregistré.
@@ -30,11 +39,10 @@ export function ChatSendStatus({ sender, active }: { sender: ChatSender; active:
     return (
       <div className="chat-feedback" role="alert">
         <strong>Le message a été refusé.</strong>
+        <p>{state.details}</p>
         <details className="chat-technical">
           <summary>Détails techniques</summary>
-          <p>
-            {state.code} · {state.details}
-          </p>
+          <p>{state.code}</p>
         </details>
       </div>
     );
