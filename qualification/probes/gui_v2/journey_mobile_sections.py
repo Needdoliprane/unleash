@@ -1,4 +1,5 @@
 """Read-only before/after journeys for narrow layouts and top-bar context."""
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -29,6 +30,69 @@ def _label_visibility(locator):
             textLines:new Set(rects.map(r=>Math.round(r.top*10))).size,
             textWithinBox:rects.every(r=>r.top>=box.top-1&&r.bottom<=box.bottom+1)};
     }""")
+
+
+def _identity_marker(summary):
+    return summary.evaluate("""el => {
+        const bounds=el.getBoundingClientRect();
+        const title=el.querySelector('strong');
+        const range=document.createRange(); range.selectNodeContents(title);
+        const first=[...range.getClientRects()].find(r=>r.width&&r.height);
+        const markers=el.querySelectorAll(':scope > .workflow-run-identity-marker');
+        const marker=markers[0], box=marker?.getBoundingClientRect();
+        return {listStyle:getComputedStyle(el.closest('li')).listStyleType,
+            summaryStyle:getComputedStyle(el).listStyleType, markerCount:markers.length,
+            markerHidden:marker?.getAttribute('aria-hidden') ?? null,
+            markerTransform:marker ? getComputedStyle(marker).transform : null,
+            markerCenterY:box ? (box.top+box.bottom)/2-bounds.top : null,
+            markerRight:box ? box.right-bounds.left : null,
+            firstLineLeft:first.left-bounds.left, firstLineTop:first.top-bounds.top,
+            firstLineBottom:first.bottom-bounds.top, lineHeight:parseFloat(getComputedStyle(title).lineHeight)};
+    }""")
+
+
+def _check_identity_marker(states):
+    for geometry in states.values():
+        assert geometry["listStyle"] == geometry["summaryStyle"] == "none", geometry
+        assert geometry["markerCount"] == 1 and geometry["markerHidden"] == "true", geometry
+        assert geometry["firstLineTop"] < geometry["lineHeight"] / 2, geometry
+        assert geometry["firstLineTop"] - 1 <= geometry["markerCenterY"] <= geometry["firstLineBottom"] + 1, geometry
+        assert geometry["markerRight"] <= geometry["firstLineLeft"] + 1, geometry
+    assert states["closed"]["markerTransform"] != states["open"]["markerTransform"], states
+
+
+def _team_invocation_counts(session, out, team, project):
+    title = '[title="Exécutions visibles parmi les 100 entrées chargées"]'
+    strategist = team.get_by_role("button", name=re.compile(r"^Inspecter Stratège 1 — "))
+    expect(strategist.locator(title)).to_be_visible()
+    strategist_id = strategist.get_attribute("data-agent-id")
+    reads = [
+        call for call in session.bridge.calls
+        if call["command"] == "op_list_invocations" and call["input"]["project_id"] == project
+        and call["input"]["payload"] == {"page_size": 100} and call["response"]["ok"]
+    ]
+    assert reads, "Team counters require a successful public ListInvocations call"
+    items = reads[-1]["response"]["value"]["result"]["items"]
+    counts = Counter(item["agent_id"] for item in items)
+    cards = team.locator(f"[data-agent-id] {title}").evaluate_all("""nodes => nodes.map(node => {
+        const card=node.closest('[data-agent-id]');
+        return {id:card.dataset.agentId, name:card.querySelector('strong').textContent,
+                seen:node.textContent.trim()};
+    })""")
+    for card in cards:
+        count = counts[card["id"]]
+        card["count"] = count
+        card["expected"] = ("Aucune exécution chargée" if count == 0 else
+                            "1 exécution chargée" if count == 1 else f"{count} exécutions chargées")
+    result = {"list_invocations_page_size": 100, "items": len(items), "cards": cards,
+              "strategist": next(card for card in cards if card["id"] == strategist_id)}
+    strategist.scroll_into_view_if_needed()
+    session.capture_viewport("missions-strategist-invocations")
+    (Path(out) / "mission-team-invocation-labels.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    assert result["strategist"]["count"] == 1 and any(card["count"] == 0 for card in cards), result
+    differing = [card for card in cards if card["seen"] != card["expected"]]
+    assert not differing, differing
+    return result
 
 
 def _toggle(details, opened):
@@ -110,6 +174,7 @@ def exercise_missions(session, out, socket, project=PROJECT, enforce=True, basel
         label = " ".join(summary.inner_text().split())
         expect(summary).to_have_accessible_name(label)
         _toggle(team, True)
+        result["team_invocations"] = _team_invocation_counts(session, out, team, project)
         node = team.locator("[data-agent-id]").first
         expect(node).to_be_visible()
         node.focus()
@@ -225,6 +290,7 @@ def exercise_runs(session, out, socket, project=PROJECT, enforce=True, baseline=
         target_index = max(range(summaries.count()), key=lambda index: len(summaries.nth(index).inner_text()))
         assert target_index > 0, "A long run below the first row is required"
         identity = identities.nth(target_index)
+        summary = identity.locator(":scope > summary")
         full = summaries.nth(target_index)
         title = full.inner_text()
         open_button = listing.locator(".workflow-run-rows > li").nth(target_index).get_by_role(
@@ -237,6 +303,11 @@ def exercise_runs(session, out, socket, project=PROJECT, enforce=True, baseline=
             closed = result["identity_closed"]
             assert closed["lineClamp"] == "2" and closed["textLines"] > 2, closed
             assert closed["scrollHeight"] > closed["clientHeight"], closed
+        if enforce:
+            expect(summary).to_have_accessible_name(title)
+            result["identity_marker"] = {"closed": _identity_marker(summary)}
+            summary.scroll_into_view_if_needed()
+            session.capture_viewport("run-identity-closed")
         _toggle(identity, True)
         result["identity_open"] = _label_visibility(full)
         assert full.inner_text() == title, result
@@ -250,6 +321,13 @@ def exercise_runs(session, out, socket, project=PROJECT, enforce=True, baseline=
         result["identity_open_text"] = identity.inner_text()
         full.scroll_into_view_if_needed()
         session.capture_viewport("run-identity-open")
+        if enforce:
+            expect(summary).to_have_accessible_name(title)
+            result["identity_marker"]["open"] = _identity_marker(summary)
+            (Path(out) / "run-identity-marker.json").write_text(
+                json.dumps(result["identity_marker"], ensure_ascii=False, indent=2) + "\n"
+            )
+            _check_identity_marker(result["identity_marker"])
         _toggle(identity, False)
         open_button.focus()
         expect(open_button).to_be_in_viewport()
