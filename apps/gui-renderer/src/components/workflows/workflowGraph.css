@@ -188,6 +188,7 @@
 .workflow-graph-node-state:is(
   [data-state="paused"],
   [data-state="blocked"],
+  [data-state="approval_required"],
   [data-state="awaiting_approval"],
   [data-state="approval_pending"]
 ) {
@@ -272,19 +273,34 @@
   fill: var(--color-text-primary);
   stroke: none;
 }
-.workflow-graph-node[data-state="running"] {
+.workflow-graph-node:is(
+  [data-state="running"],
+  [data-state="dispatching"],
+  [data-state="in_flight"],
+  [data-active="true"]
+) {
   border-color: var(--color-success);
   box-shadow: inset 3px 0 var(--color-success);
 }
-.workflow-graph-node:is([data-state="failed"], [data-state="outcome_unknown"]) {
+.workflow-graph-node:is(
+  [data-state="failed"],
+  [data-state="observed_failure"],
+  [data-state="outcome_unknown"]
+) {
   border-color: var(--color-danger);
 }
+.workflow-graph-node[data-approval="true"] {
+  border-color: var(--color-attention);
+  box-shadow: inset 3px 0 var(--color-attention);
+}
 .workflow-graph-observation {
-  position: absolute;
-  right: 6px;
-  top: 5px;
-  font-size: 0.65rem;
   color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.workflow-graph-approval {
+  color: var(--color-attention);
 }
 
 .workflow-graph-activity ul {
@@ -293,6 +309,10 @@
 }
 .workflow-graph-activity li {
   padding-block: 0.2rem;
+}
+
+.workflow-graph-attempt > * {
+  display: block;
 }
 
 .workflow-run-expert pre {

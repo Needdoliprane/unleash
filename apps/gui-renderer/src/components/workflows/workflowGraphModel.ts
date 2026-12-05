@@ -57,12 +57,18 @@ const stateLabels: ReadonlyMap<string, string> = new Map([
   ["approval_pending", "En attente d’approbation"],
   ["waiting_approval", "En attente d’approbation"],
   ["awaiting_human", "En attente d’une intervention"],
+  ["approval_required", "Approbation requise"],
+  ["authorizing", "Autorisation en cours"],
+  ["authorized", "Autorisé"],
+  ["denied", "Refusé"],
   ["preparing", "En préparation"],
   ["ready", "Prêt"],
   ["observed_success", "Succès observé"],
   ["observed_failure", "Échec observé"],
   ["outcome_unknown", "Issue inconnue"],
   ["dispatching", "Envoi en cours"],
+  ["in_flight", "En cours"],
+  ["cancel_requested", "Annulation demandée"],
   ["draft", "Brouillon"],
   ["valid", "Vérifié"],
   ["published", "Publié"],
@@ -121,6 +127,7 @@ export type WorkflowGraphEdge = {
   to: string;
   label: string;
   loop?: boolean;
+  bindings?: readonly { input: string; path: string }[];
 };
 
 export type WorkflowGraphData = {
@@ -131,6 +138,13 @@ export type WorkflowGraphData = {
 
 type Segment = { exits: string[]; right: number; height: number };
 type Child = { path: string; node: unknown; label: string };
+type ResultProducer = { id: string; scope: string; completedAt: number };
+type ResultConsumer = {
+  id: string;
+  scope: string;
+  visitedAt: number;
+  inputs: Record<string, unknown>;
+};
 
 export function parseWorkflowSource(source: string): Record<string, unknown> | null {
   try {
@@ -209,6 +223,53 @@ function nodeInputs(node: Record<string, unknown>): Record<string, unknown> {
   return inputs;
 }
 
+function resultSource(value: unknown): { producer: string; path: string } | undefined {
+  const binding = asOptionalRecord(value);
+  const path = binding?.path;
+  if (binding?.source !== "path" || typeof path !== "string" || !path.startsWith("/results/"))
+    return undefined;
+  const producer = path.split("/", 4)[2];
+  // Node identifiers cannot contain JSON Pointer escapes. Field selectors may contain them.
+  if (
+    !producer ||
+    producer.length > 128 ||
+    /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u.exec(producer)?.[0] !== producer ||
+    /~(?![01])/u.test(path) ||
+    (path.length > 1024 && [...path].length > 1024)
+  )
+    return undefined;
+  return { producer, path };
+}
+
+function declaredDataLinks(
+  consumers: readonly ResultConsumer[],
+  producers: ReadonlyMap<string, ResultProducer | null>,
+): WorkflowGraphEdge[] {
+  const edges: WorkflowGraphEdge[] = [];
+  for (const consumer of consumers) {
+    const byProducer = new Map<string, { input: string; path: string }[]>();
+    for (const [input, value] of Object.entries(consumer.inputs)) {
+      const source = resultSource(value);
+      if (!source) continue;
+      const producer = producers.get(source.producer);
+      if (
+        !producer ||
+        producer.completedAt > consumer.visitedAt ||
+        !consumer.scope.startsWith(producer.scope)
+      )
+        continue;
+      const binding = { input, path: source.path };
+      const bindings = byProducer.get(producer.id);
+      if (bindings) bindings.push(binding);
+      else byProducer.set(producer.id, [binding]);
+    }
+    for (const [from, bindings] of byProducer) {
+      edges.push({ from, to: consumer.id, label: "Données", bindings });
+    }
+  }
+  return edges;
+}
+
 export function buildWorkflowGraph(document: unknown, state = "draft"): WorkflowGraphData | null {
   const definition = asOptionalRecord(document);
   const body = asOptionalRecord(definition?.body);
@@ -217,6 +278,8 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
   const edges: WorkflowGraphEdge[] = [];
   const coverage = { truncated: false };
   const stops: string[] = [];
+  const producers = new Map<string, ResultProducer | null>();
+  const consumers: ResultConsumer[] = [];
 
   function visit(
     child: Child,
@@ -224,6 +287,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     row: number,
     depth: number,
     incoming: string[],
+    scope: string,
   ): Segment {
     const node = asOptionalRecord(child.node);
     if (!node) return { exits: incoming, right: column - 1, height: 1 };
@@ -243,6 +307,10 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     }
     const kind = astKind(node);
     const id = child.path;
+    const inputs = nodeInputs(node);
+    if (kind === "action") consumers.push({ id, scope, visitedAt: nodes.length, inputs });
+    const producer = { id, scope, completedAt: Number.POSITIVE_INFINITY };
+    if (reference) producers.set(reference, producers.has(reference) ? null : producer);
     nodes.push({
       id,
       column,
@@ -250,7 +318,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
       kind,
       state,
       label: reference ? workflowLabel(reference) : workflowNodeKinds[kind],
-      inputs: nodeInputs(node),
+      inputs,
       ...(asOptionalRecord(node.outputs) ? { outputs: asOptionalRecord(node.outputs) ?? {} } : {}),
       technical: { ...technical, chemin: child.path },
     });
@@ -258,13 +326,19 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     const children = astChildren(node, id);
     if (kind === "fail") stops.push(id);
     const continuation = kind !== "fail" ? [id] : [];
-    if (children.length === 0) return { exits: continuation, right: column, height: 1 };
+    function finish(segment: Segment) {
+      if (kind !== "unknown" && segment.exits.length > 0) producer.completedAt = nodes.length;
+      return segment;
+    }
+    if (children.length === 0) return finish({ exits: continuation, right: column, height: 1 });
     if (kind === "sequence" || kind === "loop") {
       let segment = { exits: continuation, right: column, height: 1 };
       for (const [index, next] of children.entries()) {
         if (segment.exits.length === 0) break;
         const previousHeight = segment.height;
-        segment = visit(next, segment.right + 1, row, depth + 1, segment.exits);
+        // A sequence is transparent. Body and after_batch are distinct lexical scopes.
+        const childScope = kind === "loop" ? `${next.path}/` : scope;
+        segment = visit(next, segment.right + 1, row, depth + 1, segment.exits, childScope);
         segment.height = Math.max(previousHeight, segment.height);
         if (kind === "loop" && index === children.length - 1) {
           const label = next.label === "Après le lot" ? "Lot suivant" : "Itération suivante";
@@ -273,18 +347,25 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
           }
         }
       }
-      return kind === "loop" ? { ...segment, exits: [id] } : segment;
+      return finish(kind === "loop" ? { ...segment, exits: [id] } : segment);
     }
     let right = column;
     let height = 0;
     const exits: string[] = [];
     for (const branch of children) {
-      const segment = visit(branch, column + 1, row + height, depth + 1, continuation);
+      const segment = visit(
+        branch,
+        column + 1,
+        row + height,
+        depth + 1,
+        continuation,
+        `${branch.path}/`,
+      );
       right = Math.max(right, segment.right);
       height += segment.height;
       exits.push(...segment.exits);
     }
-    return { exits, right, height };
+    return finish({ exits, right, height });
   }
 
   nodes.push({
@@ -300,7 +381,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
       version: definition.version,
     },
   });
-  const result = visit({ path: "/body", node: body, label: "Début" }, 1, 0, 0, ["input"]);
+  const result = visit({ path: "/body", node: body, label: "Début" }, 1, 0, 0, ["input"], "");
   if (!coverage.truncated) {
     nodes.push({
       id: "output",
@@ -313,7 +394,11 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
     for (const from of result.exits) edges.push({ from, to: "output", label: "Fin de parcours" });
     for (const from of stops) edges.push({ from, to: "output", label: "Arrêt déclaré" });
   }
-  return { nodes, edges, truncated: coverage.truncated };
+  return {
+    nodes,
+    edges: [...edges, ...declaredDataLinks(consumers, producers)],
+    truncated: coverage.truncated,
+  };
 }
 
 export function setupWorkflowGraph(
@@ -445,6 +530,7 @@ export function overlayRunObservations(
     Array.isArray(run.for_each_cursors) ? run.for_each_cursors : [],
     [],
   );
+  const terminal = asOptionalRecord(run.terminal_observation);
   return {
     ...graph,
     nodes: graph.nodes.map((node) => {
@@ -461,11 +547,16 @@ export function overlayRunObservations(
           },
         };
       if (node.kind === "output") return definition;
-      const instances = steps.filter((step) => step.definition_node_id === node.technical?.id);
+      const definitionId = node.technical?.id;
+      if (typeof definitionId !== "string" || !definitionId) return definition;
+      const nodeTerminal = terminal?.definition_node_id === definitionId ? terminal : null;
+      const technical = {
+        ...node.technical,
+        ...(nodeTerminal ? { terminal_observation: nodeTerminal } : {}),
+      };
+      const instances = steps.filter((step) => step.definition_node_id === definitionId);
       if (!instances.length) {
-        const exactActions = actions.filter(
-          (action) => action.definition_node_id === node.technical?.id,
-        );
+        const exactActions = actions.filter((action) => action.definition_node_id === definitionId);
         if (exactActions.length) {
           const workerIds = new Set(exactActions.map((action) => action.replay_worker_id));
           const exactWorkers = workers.filter((worker) => workerIds.has(worker.replay_worker_id));
@@ -479,19 +570,18 @@ export function overlayRunObservations(
               instances: 0,
             },
             technical: {
-              ...node.technical,
+              ...technical,
               instances: [],
               workers: exactWorkers,
               actions: exactActions,
             },
           };
         }
-        const terminal = asOptionalRecord(run.terminal_observation);
-        return terminal && terminal.definition_node_id === node.technical?.id
+        return nodeTerminal
           ? {
               ...definition,
-              state: readString(terminal, "state", readString(run, "state")),
-              technical: { ...node.technical, terminal_observation: terminal },
+              state: readString(nodeTerminal, "state", readString(run, "state")),
+              technical,
             }
           : definition;
       }
@@ -515,7 +605,7 @@ export function overlayRunObservations(
           instances: instances.length,
         },
         technical: {
-          ...node.technical,
+          ...technical,
           instances,
           workers: relatedWorkers,
           actions: relatedActions,

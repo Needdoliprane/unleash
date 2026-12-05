@@ -10,7 +10,13 @@ import {
   useState,
 } from "react";
 import { Button } from "react-aria-components";
-import { asOptionalRecord, readString } from "../../spaces/shared";
+import {
+  asOptionalRecord,
+  decodeRecordList,
+  readOptionalNumber,
+  readOptionalString,
+  readString,
+} from "../../spaces/shared";
 import {
   type WorkflowGraphData,
   type WorkflowGraphEdge,
@@ -26,6 +32,7 @@ const NODE_HEIGHT = 88;
 const COLUMN_GAP = 62;
 const ROW_GAP = 32;
 const PAD = 26;
+const DATA_PORT_OFFSET = 23;
 
 const icons: Record<WorkflowNodeKind, string> = {
   input: "M3 9h10m-3-3 3 3-3 3M5 4H3v10h2",
@@ -64,17 +71,37 @@ function position(node: WorkflowGraphNode, scale = 1) {
   };
 }
 
-function curve(from: WorkflowGraphNode, to: WorkflowGraphNode, loop: boolean) {
+function edgePlacement(from: WorkflowGraphNode, to: WorkflowGraphNode, edge: WorkflowGraphEdge) {
   const start = position(from);
   const end = position(to);
-  if (loop) {
-    return `M${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT)} C${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT)}`;
+  const labelX = (start.x + NODE_WIDTH + end.x) / 2;
+  const labelY = (start.y + end.y) / 2 + NODE_HEIGHT / 2;
+  if (edge.loop) {
+    return {
+      d: `M${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT)} C${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT)}`,
+      labelX,
+      labelY: labelY + 33,
+    };
   }
   const x = start.x + NODE_WIDTH;
-  const y = start.y + NODE_HEIGHT / 2;
-  const endY = end.y + NODE_HEIGHT / 2;
-  const midX = (x + end.x) / 2;
-  return `M${String(x)} ${String(y)} C${String(midX)} ${String(y)}, ${String(midX)} ${String(endY)}, ${String(end.x)} ${String(endY)}`;
+  const portOffset = edge.bindings ? DATA_PORT_OFFSET : 0;
+  const y = start.y + NODE_HEIGHT / 2 + portOffset;
+  const endY = end.y + NODE_HEIGHT / 2 + portOffset;
+  if (edge.bindings && to.column > from.column + 1) {
+    // Keep long data links in the gaps so intermediate nodes do not cover the link.
+    const laneY = end.y + NODE_HEIGHT + ROW_GAP / 2;
+    const bend = COLUMN_GAP / 2;
+    return {
+      d: `M${String(x)} ${String(y)} C${String(x + bend / 2)} ${String(y)}, ${String(x + bend / 2)} ${String(laneY)}, ${String(x + bend)} ${String(laneY)} H${String(end.x - bend)} C${String(end.x - bend / 2)} ${String(laneY)}, ${String(end.x - bend / 2)} ${String(endY)}, ${String(end.x)} ${String(endY)}`,
+      labelX,
+      labelY: laneY - 3,
+    };
+  }
+  return {
+    d: `M${String(x)} ${String(y)} C${String(labelX)} ${String(y)}, ${String(labelX)} ${String(endY)}, ${String(end.x)} ${String(endY)}`,
+    labelX,
+    labelY: labelY + portOffset - 8,
+  };
 }
 
 function valueLabel(value: unknown): string {
@@ -116,9 +143,42 @@ function NodeValues({ title, values }: { title: string; values: Record<string, u
   );
 }
 
+function nodeActivity(node: WorkflowGraphNode) {
+  const technical = node.technical;
+  const attempts =
+    node.observation && Array.isArray(technical?.instances)
+      ? decodeRecordList(technical.instances)
+      : [];
+  const actions =
+    node.observation && Array.isArray(technical?.actions)
+      ? decodeRecordList(technical.actions)
+      : [];
+  return { attempts, actions };
+}
+
+function durationLabel(observation: Record<string, unknown> | undefined): string | undefined {
+  const milliseconds = observation?.duration_ms;
+  return typeof milliseconds === "number" && Number.isSafeInteger(milliseconds) && milliseconds >= 0
+    ? `${String(milliseconds)} ms`
+    : undefined;
+}
+
+function attemptLabel(attempt: Record<string, unknown>): string {
+  const number = readOptionalNumber(attempt, "step_attempt");
+  return number === null ? "Tentative" : `Tentative ${String(number)}`;
+}
+
+function activitySummary({ attempts, actions }: ReturnType<typeof nodeActivity>) {
+  if (attempts.length > 1) return `${String(attempts.length)} tentatives`;
+  const attempt = attempts[0];
+  if (attempt) return [attemptLabel(attempt), durationLabel(attempt)].filter(Boolean).join(" · ");
+  if (actions.length > 1) return `${String(actions.length)} actions`;
+  return durationLabel(actions[0]);
+}
+
 function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
   const terminal = asOptionalRecord(node.technical?.terminal_observation);
-  const actions = Array.isArray(node.technical?.actions) ? node.technical.actions : [];
+  const { attempts, actions } = nodeActivity(node);
   return (
     <>
       {node.observation ? (
@@ -126,25 +186,61 @@ function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
           title="Activité observée"
           values={{
             Instances: node.observation.instances,
-            Tentative: node.observation.attempts,
-            Workers: node.observation.workers,
+            Traitements: node.observation.workers,
             Actions: node.observation.actions,
           }}
         />
+      ) : null}
+      {attempts.length ? (
+        <div className="workflow-graph-activity">
+          <h5>Tentatives observées</h5>
+          <ul aria-label="Tentatives observées">
+            {attempts.map((attempt) => {
+              const iteration = Array.isArray(attempt.iteration_vector)
+                ? attempt.iteration_vector.join(".")
+                : "";
+              const failure = readOptionalString(attempt, "failure_code");
+              const state = readOptionalString(attempt, "state");
+              return (
+                <li key={readString(attempt, "step_id")} className="workflow-graph-attempt">
+                  <strong>
+                    {attemptLabel(attempt)}
+                    {iteration ? ` · Itération ${iteration}` : null}
+                  </strong>
+                  <span>
+                    {state ? (
+                      <>
+                        <span className="workflow-graph-node-state" data-state={state}>
+                          {workflowStateLabel(state)}
+                        </span>
+                        {" · "}
+                      </>
+                    ) : null}
+                    {durationLabel(attempt) ?? "Durée non observée"}
+                  </span>
+                  {attempt.approval_required === true ? (
+                    <span className="workflow-graph-approval">
+                      {workflowStateLabel("approval_required")}
+                    </span>
+                  ) : null}
+                  {failure ? <code>{failure}</code> : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       ) : null}
       {actions.length ? (
         <div className="workflow-graph-activity">
           <h5>Actions enregistrées</h5>
           <ul>
-            {actions.map((entry: unknown, index) => {
-              const action = asOptionalRecord(entry);
-              return action ? (
-                <li key={readString(action, "action_id", String(index))}>
-                  {readString(action, "action_type")} ·{" "}
-                  {workflowStateLabel(readString(action, "state"))}
-                </li>
-              ) : null;
-            })}
+            {actions.map((action) => (
+              <li key={readString(action, "action_id")}>
+                {readString(action, "action_type")} ·{" "}
+                {workflowStateLabel(readString(action, "state"))} ·{" "}
+                {durationLabel(action) ?? "Durée non observée"}
+              </li>
+            ))}
           </ul>
         </div>
       ) : null}
@@ -258,18 +354,17 @@ export function WorkflowGraph({
       : selection?.kind === "node"
         ? selection.id
         : null;
-  const selectedNode = selectedId ? byId.get(selectedId) : undefined;
-  const selectedEdge =
-    selection?.kind === "edge" &&
-    graph.edges.some(
-      (edge) =>
-        edge.from === selection.edge.from &&
-        edge.to === selection.edge.to &&
-        edge.label === selection.edge.label,
-    )
-      ? selection.edge
-      : undefined;
-  const inspectorOpen = !onSelectNode && Boolean(selectedNode || selectedEdge);
+  const edgeSelection = selection?.kind === "edge" ? selection.edge : undefined;
+  const selectedEdge = edgeSelection
+    ? graph.edges.find(
+        (edge) =>
+          edge.from === edgeSelection.from &&
+          edge.to === edgeSelection.to &&
+          edge.label === edgeSelection.label,
+      )
+    : undefined;
+  const selectedNode = selectedId && !selectedEdge ? byId.get(selectedId) : undefined;
+  const inspectorOpen = Boolean(selectedEdge || (!onSelectNode && selectedNode));
   useEffect(() => {
     const meter = textMeter.current;
     if (!meter) return;
@@ -307,7 +402,7 @@ export function WorkflowGraph({
     return () => {
       graphRegion.removeEventListener("keydown", handleEscape);
     };
-  }, [inspectorOpen, onSelectionChange]);
+  }, [inspectorOpen, onSelectionChange, selection]);
   const maxColumn = graph.nodes.reduce((maximum, node) => Math.max(node.column, maximum), 0);
   const maxRow = graph.nodes.reduce((maximum, node) => Math.max(node.row, maximum), 0);
   const width = (PAD * 2 + NODE_WIDTH + maxColumn * (NODE_WIDTH + COLUMN_GAP)) * textScale;
@@ -329,6 +424,12 @@ export function WorkflowGraph({
     setSelection({ kind: "node", id: node.id });
     onSelectionChange?.(node.id);
     onSelectNode?.(node);
+  }
+
+  function selectEdge(edge: WorkflowGraphEdge, target: SVGElement) {
+    origin.current = target;
+    onSelectionChange?.(null);
+    setSelection({ kind: "edge", edge });
   }
 
   function focusNeighbour(node: WorkflowGraphNode, key: string) {
@@ -582,16 +683,14 @@ export function WorkflowGraph({
                     const from = byId.get(edge.from);
                     const to = byId.get(edge.to);
                     if (!from || !to) return null;
-                    const d = curve(from, to, edge.loop ?? false);
-                    const open =
-                      selectedEdge?.from === edge.from &&
-                      selectedEdge.to === edge.to &&
-                      selectedEdge.label === edge.label;
+                    const { d, labelX, labelY } = edgePlacement(from, to, edge);
+                    const open = selectedEdge === edge;
                     return (
                       <g
                         key={`${edge.from}>${edge.to}:${edge.label}`}
                         className="workflow-graph-link"
                         role="button"
+                        data-edge-kind={edge.bindings ? "data" : "control"}
                         tabIndex={0}
                         aria-label={`${from.label} → ${to.label} · ${edge.label}`}
                         aria-pressed={open}
@@ -609,20 +708,18 @@ export function WorkflowGraph({
                           setHintEdge(null);
                         }}
                         onClick={(event) => {
-                          origin.current = event.currentTarget;
-                          setSelection({ kind: "edge", edge });
+                          selectEdge(edge, event.currentTarget);
                         }}
                         onKeyDown={(event) => {
                           if (event.key !== "Enter" && event.key !== " ") return;
                           event.preventDefault();
-                          origin.current = event.currentTarget;
-                          setSelection({ kind: "edge", edge });
+                          selectEdge(edge, event.currentTarget);
                         }}
                       >
                         <path
                           className="workflow-graph-link-line"
                           d={d}
-                          strokeDasharray={edge.loop ? "5 4" : undefined}
+                          strokeDasharray={edge.bindings ? "3 3" : edge.loop ? "5 4" : undefined}
                           markerEnd={`url(#${marker})`}
                         />
                         <path className="workflow-graph-link-target" d={d} />
@@ -630,12 +727,8 @@ export function WorkflowGraph({
                           label={edge.label}
                           readable={labelsReadable}
                           renderedFontSize={renderedLabelSize}
-                          x={(position(from).x + NODE_WIDTH + position(to).x) / 2}
-                          y={
-                            (position(from).y + position(to).y) / 2 +
-                            NODE_HEIGHT / 2 -
-                            (edge.loop ? -33 : 8)
-                          }
+                          x={labelX}
+                          y={labelY}
                         />
                       </g>
                     );
@@ -644,14 +737,29 @@ export function WorkflowGraph({
               </svg>
               {graph.nodes.map((node) => {
                 const { x, y } = position(node, textScale);
+                const activity = nodeActivity(node);
+                const approvalRequired =
+                  activity.attempts.some((attempt) => attempt.approval_required === true) ||
+                  activity.actions.some((action) => action.state === "approval_required");
+                const showApproval = approvalRequired && node.state !== "approval_required";
+                const isActive = activity.attempts.some((attempt) => attempt.state === "running");
+                const summary = showApproval
+                  ? workflowStateLabel("approval_required")
+                  : activitySummary(activity);
+                const summaryId = summary ? `${id}-activity-${node.id}` : undefined;
                 return (
                   <button
                     key={node.id}
                     className="workflow-graph-node"
                     data-workflow-node={node.id}
                     data-state={node.state}
+                    data-approval={
+                      approvalRequired || node.state === "approval_required" || undefined
+                    }
+                    data-active={isActive || undefined}
                     type="button"
                     aria-label={`${node.label} · ${workflowNodeKinds[node.kind]}${node.state ? ` · ${workflowStateLabel(node.state)}` : ""}`}
+                    aria-describedby={summaryId}
                     aria-pressed={selectedNode?.id === node.id}
                     style={{
                       left: x,
@@ -674,17 +782,19 @@ export function WorkflowGraph({
                       <span className="workflow-graph-node-state" data-state={node.state}>
                         {node.state ? workflowStateLabel(node.state) : workflowNodeKinds[node.kind]}
                       </span>
+                      {summaryId ? (
+                        <span
+                          id={summaryId}
+                          className={
+                            showApproval
+                              ? "workflow-graph-observation workflow-graph-approval"
+                              : "workflow-graph-observation"
+                          }
+                        >
+                          {summary}
+                        </span>
+                      ) : null}
                     </span>
-                    {node.observation ? (
-                      <span
-                        className="workflow-graph-observation"
-                        aria-label={`${node.observation.attempts ? "Tentative " + String(node.observation.attempts) : "Tentative non observée"} · ${String(node.observation.actions)} actions observées`}
-                      >
-                        {node.observation.attempts
-                          ? "×" + String(node.observation.attempts)
-                          : String(node.observation.actions) + " act."}
-                      </span>
-                    ) : null}
                   </button>
                 );
               })}
@@ -733,13 +843,23 @@ export function WorkflowGraph({
                 ) : null}
               </>
             ) : selectedEdge ? (
-              <NodeValues
-                title="Parcours déclaré"
-                values={{
-                  Départ: byId.get(selectedEdge.from)?.label,
-                  Destination: byId.get(selectedEdge.to)?.label,
-                }}
-              />
+              <>
+                <NodeValues
+                  title={selectedEdge.bindings ? "Liaison déclarée" : "Parcours déclaré"}
+                  values={{
+                    Départ: byId.get(selectedEdge.from)?.label,
+                    Destination: byId.get(selectedEdge.to)?.label,
+                  }}
+                />
+                {selectedEdge.bindings ? (
+                  <NodeValues
+                    title="Entrées de l’action"
+                    values={Object.fromEntries(
+                      selectedEdge.bindings.map(({ input, path }) => [input, path]),
+                    )}
+                  />
+                ) : null}
+              </>
             ) : null}
           </aside>
         ) : null}
