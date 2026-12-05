@@ -5,7 +5,13 @@ import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { ConnectorSetup, PROVIDER_DISPLAY, type ConnectorAccount } from "./ConnectorSetup";
+import "./explorationV2.css";
+import {
+  ConnectorSetup,
+  PROVIDER_DISPLAY,
+  scopeLabels as permissionLabels,
+  type ConnectorAccount,
+} from "./ConnectorSetup";
 import {
   CatalogDetails,
   CatalogHeader,
@@ -39,6 +45,25 @@ const states: Readonly<Record<string, string>> = {
   canceled: "Annulé",
   failed: "Échec",
 };
+
+const readScopes = new Set([
+  "read:metadata",
+  "read:content",
+  "https://www.googleapis.com/auth/drive.readonly",
+  "drive.readonly",
+  "https://www.googleapis.com/auth/drive.metadata.readonly",
+  "Files.Read",
+  "Files.Read.All",
+  "https://www.googleapis.com/auth/drive.file",
+  "Files.ReadWrite",
+  "Files.ReadWrite.All",
+]);
+const writeScopes = new Set([
+  "write:content",
+  "https://www.googleapis.com/auth/drive.file",
+  "Files.ReadWrite",
+  "Files.ReadWrite.All",
+]);
 
 function decodeConnectors(value: unknown): ConnectorAccount[] {
   return decodeRecordList(value, ["accounts", "connectors", "items"]).flatMap((record) => {
@@ -83,9 +108,13 @@ function decodeConnection(value: unknown) {
 
 function ConnectionStatus({ status, scopes = [] }: { status: string; scopes?: readonly string[] }) {
   if (status === "active" || status === "connected") {
-    const access = scopes.some((scope) => scope.toLowerCase().includes("write"))
-      ? " · lecture et écriture"
-      : scopes.length > 0
+    const canRead = scopes.some((scope) => readScopes.has(scope));
+    const canWrite = scopes.some((scope) => writeScopes.has(scope));
+    const access = canWrite
+      ? canRead
+        ? " · lecture et écriture"
+        : " · écriture"
+      : canRead
         ? " · lecture"
         : "";
     return <CatalogStatus label={`${states[status] ?? status}${access}`} tone="success" />;
@@ -174,7 +203,7 @@ export function ConnectorsSpace({
     : "Compte documentaire";
 
   return (
-    <section className="catalog-page" aria-labelledby={headingId}>
+    <section className="catalog-page exploration-page connectors-page" aria-labelledby={headingId}>
       <CatalogHeader
         id={headingId}
         title="Connecteurs"
@@ -203,9 +232,9 @@ export function ConnectorsSpace({
             onRetry={refresh}
           >
             {(items) => (
-              <ul className="catalog-list">
+              <ul className="exploration-cards">
                 {items.map((account) => (
-                  <li key={account.id}>
+                  <li key={account.id} className="exploration-card">
                     <Button
                       className="catalog-row"
                       aria-pressed={selectedAccount?.id === account.id}
@@ -216,6 +245,17 @@ export function ConnectorsSpace({
                       <strong>{PROVIDER_DISPLAY[account.provider] ?? account.provider}</strong>
                       <ConnectionStatus status={account.status} scopes={account.consentedScopes} />
                     </Button>
+                    {account.consentedScopes.length > 0 ? (
+                      <ul className="exploration-permissions" aria-label="Autorisations accordées">
+                        {account.consentedScopes.map((scope) => (
+                          <li key={scope}>
+                            {permissionLabels[scope] ?? "Autorisation spécifique au fournisseur"}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="catalog-caption">Autorisations accordées non renseignées.</p>
+                    )}
                     <CatalogDetails title="Détails techniques du compte">
                       <CatalogMeta
                         rows={[

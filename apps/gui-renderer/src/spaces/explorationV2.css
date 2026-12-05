@@ -1,0 +1,109 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+.exploration-page {
+  gap: var(--space-5);
+}
+
+.exploration-page .catalog-header {
+  align-items: center;
+}
+
+.knowledge-index-action {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 32rem;
+}
+
+.knowledge-index-action .space-command-feedback {
+  margin: 0;
+}
+
+.exploration-empty {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: var(--space-3);
+  padding: clamp(20px, 3vw, 36px) 0;
+}
+
+.exploration-empty h4 {
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+
+.exploration-empty p {
+  max-width: 40rem;
+  color: var(--color-text-secondary);
+}
+
+.exploration-page .catalog-search {
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.exploration-page .catalog-pane {
+  align-content: start;
+}
+
+.exploration-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  align-items: start;
+  gap: var(--space-3);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.exploration-card {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-background);
+}
+
+.exploration-card .catalog-row {
+  padding-inline: 0;
+}
+
+.exploration-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  font-size: 0.875rem;
+}
+
+.exploration-permissions li {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+}
+
+.exploration-contract {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.exploration-contract pre {
+  max-height: 28rem;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+  font: inherit;
+  color: var(--color-text-secondary);
+}
+
+@media (max-width: 580px) {
+  .knowledge-index-action,
+  .knowledge-index-action > .control-button {
+    width: 100%;
+  }
+}

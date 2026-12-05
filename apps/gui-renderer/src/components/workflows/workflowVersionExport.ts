@@ -39,6 +39,50 @@ export async function readWorkflowVersionExport(
   reference: string,
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  return readVersionExport(
+    transport,
+    projectId,
+    projectId,
+    "workflow_version",
+    versionId,
+    versionDigest,
+    reference,
+    signal,
+  );
+}
+
+export async function readRegistryVersionExport(
+  transport: TransportAdapter,
+  projectId: string | null,
+  artifactProjectId: string | null,
+  kind: "skill" | "role",
+  versionId: string,
+  versionDigest: string,
+  reference: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
+  return readVersionExport(
+    transport,
+    projectId,
+    artifactProjectId,
+    kind,
+    versionId,
+    versionDigest,
+    reference,
+    signal,
+  );
+}
+
+async function readVersionExport(
+  transport: TransportAdapter,
+  projectId: string | null,
+  artifactProjectId: string | null,
+  kind: "workflow_version" | "skill" | "role",
+  versionId: string,
+  versionDigest: string,
+  reference: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
   const [, exportId, exportDigest] = EXPORT_REF.exec(reference) ?? [];
   if (!exportId || !exportDigest) throw new Error("Référence de l’export invalide.");
 
@@ -55,7 +99,7 @@ export async function readWorkflowVersionExport(
     const artifact = asOptionalRecord(block.artifact_ref);
     const size = artifact?.size_bytes;
     if (
-      block.project_id !== projectId ||
+      (block.project_id ?? null) !== artifactProjectId ||
       artifact?.kind !== "artifact_export" ||
       artifact.export_id !== exportId ||
       artifact.digest !== exportDigest ||
@@ -98,20 +142,21 @@ export async function readWorkflowVersionExport(
   }
   const bundle = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
   const target = asOptionalRecord(bundle.target_ref);
-  const workflow = asOptionalRecord(bundle.artifact);
+  const artifact = asOptionalRecord(bundle.artifact);
   if (
     bundle.schema_version !== 1 ||
     bundle.kind !== "bundle_export" ||
     bundle.export_id !== exportId ||
     bundle.secrets_redacted !== true ||
-    target?.kind !== "workflow_version" ||
+    target?.kind !== (kind === "workflow_version" ? kind : `${kind}_version`) ||
     target.id !== versionId ||
     target.digest !== versionDigest ||
-    workflow?.kind !== "workflow_version" ||
-    workflow.workflow_version_id !== versionId ||
-    workflow.content_hash !== versionDigest
+    artifact?.kind !== kind ||
+    artifact[kind === "workflow_version" ? "workflow_version_id" : "registry_version_id"] !==
+      versionId ||
+    artifact.content_hash !== versionDigest
   ) {
     throw new Error("L’export ne correspond pas à la version demandée.");
   }
-  return asRecord(workflow.document);
+  return asRecord(artifact.document);
 }

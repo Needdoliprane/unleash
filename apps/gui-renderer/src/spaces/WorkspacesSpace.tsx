@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useContext, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
@@ -13,6 +13,9 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
+import { ProjectContext } from "../ipc/projectContext";
+import { WorkspaceAddForm } from "./WorkspaceAddForm";
+import "./explorationV2.css";
 import { WorkspaceIntegration, type GitObjectId, type WorktreeRow } from "./WorkspaceIntegration";
 import {
   CatalogDetails,
@@ -137,15 +140,21 @@ export function WorkspacesSpace({
   reportAst: providedAst,
   demoMode = false,
   daemonReady = true,
+  createRequest = 0,
 }: {
   transport: TransportAdapter;
   diff?: DiffDocument | null;
   reportAst?: MarkdownDocumentAst | null;
   demoMode?: boolean;
   daemonReady?: boolean;
+  createRequest?: number;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const context = useContext(ProjectContext);
+  const [adding, setAdding] = useState(false);
+  const [dismissedRequest, setDismissedRequest] = useState(0);
+  const showAdd = adding || createRequest !== dismissedRequest;
   const [selected, setSelected] = useState<{
     repo: string;
     workspace: string | null;
@@ -290,17 +299,44 @@ export function WorkspacesSpace({
       : selectedId;
 
   return (
-    <section className="catalog-page" aria-labelledby={headingId}>
+    <section className="catalog-page exploration-page workspaces-page" aria-labelledby={headingId}>
       <CatalogHeader
         id={headingId}
         title="Espaces de travail"
         description="Retrouvez les dossiers et copies Git de votre projet."
         actions={
-          <Button className="control-button" onPress={refresh}>
-            Actualiser les espaces
-          </Button>
+          <>
+            {activeProject && workspaceRows.length > 0 ? (
+              <Button
+                className="control-button control-button-primary"
+                onPress={() => {
+                  setAdding(true);
+                }}
+              >
+                Ajouter un espace de travail
+              </Button>
+            ) : null}
+            <Button className="control-button" onPress={refresh}>
+              Actualiser les espaces
+            </Button>
+          </>
         }
       />
+      {activeProject && showAdd ? (
+        <WorkspaceAddForm
+          key={activeProject}
+          transport={transport}
+          projectId={activeProject}
+          onChange={refresh}
+          onSelected={(workspace) => {
+            context?.setWorkspace?.(workspace);
+          }}
+          onClose={() => {
+            setAdding(false);
+            setDismissedRequest(createRequest);
+          }}
+        />
+      ) : null}
       <div className={activeRepoId ? "catalog-layout" : "catalog-stack"}>
         <section className="catalog-pane" aria-label="Espaces enregistrés">
           <h3>Espaces du projet</h3>
@@ -309,46 +345,78 @@ export function WorkspacesSpace({
           ) : (
             <QueryStateView
               reading={workspacesRead}
-              emptyCheck={(items) => items.length === 0}
+              emptyCheck={() => false}
               emptyLabel="Aucun espace enregistré pour ce projet."
               loadingLabel="Chargement des espaces…"
               errorLabel="Impossible de charger les espaces."
               onRetry={refresh}
             >
-              {(items) => (
-                <ul className="catalog-list">
-                  {items.map((item) => (
-                    <li key={item.id}>
-                      <div className="catalog-row">
-                        <div className="catalog-row-name">
-                          <strong>{item.label}</strong>
-                          <span className="catalog-caption">
-                            {workspaceKindLabels[item.kind] ?? item.kind}
-                            {item.id === workspaceId ? " · Sélectionné" : ""}
-                          </span>
+              {(items) =>
+                items.length === 0 ? (
+                  <div className="exploration-empty">
+                    <h4>Votre projet, à portée de main</h4>
+                    <p>Aucun espace enregistré pour ce projet.</p>
+                    <Button
+                      className="control-button control-button-primary"
+                      onPress={() => {
+                        setAdding(true);
+                      }}
+                    >
+                      Ajouter un espace de travail
+                    </Button>
+                  </div>
+                ) : (
+                  <ul className="exploration-cards">
+                    {items.map((item) => (
+                      <li key={item.id} className="exploration-card">
+                        <div className="catalog-row">
+                          <div className="catalog-row-name">
+                            <strong>{item.label}</strong>
+                            <span className="catalog-caption">
+                              {workspaceKindLabels[item.kind] ?? item.kind}
+                              {item.id === workspaceId ? " · Sélectionné" : ""}
+                            </span>
+                          </div>
+                          <CatalogStatus
+                            label={workspaceStatusLabels[item.status] ?? "État inconnu"}
+                            tone={
+                              item.status === "active" || item.status === "ready"
+                                ? "success"
+                                : "neutral"
+                            }
+                          />
                         </div>
-                        <CatalogStatus
-                          label={workspaceStatusLabels[item.status] ?? "État inconnu"}
-                          tone={
-                            item.status === "active" || item.status === "ready"
-                              ? "success"
-                              : "neutral"
-                          }
-                        />
-                      </div>
-                      <CatalogDetails title="Détails techniques">
-                        <CatalogMeta
-                          rows={[
-                            ["Identifiant", item.id],
-                            ["Chemin", item.path],
-                            ["Dépôt", item.repoId],
-                          ]}
-                        />
-                      </CatalogDetails>
-                    </li>
-                  ))}
-                </ul>
-              )}
+                        {context?.setWorkspace && item.id !== workspaceId ? (
+                          <Button
+                            className="control-button"
+                            onPress={() => {
+                              context.setWorkspace?.({
+                                id: item.id,
+                                projectId: activeProject,
+                                rootPath: item.path ?? "",
+                                repoId: item.repoId,
+                                worktreeId: item.worktreeId,
+                                status: item.status,
+                              });
+                            }}
+                          >
+                            Utiliser cet espace
+                          </Button>
+                        ) : null}
+                        <CatalogDetails title="Détails techniques">
+                          <CatalogMeta
+                            rows={[
+                              ["Identifiant", item.id],
+                              ["Chemin", item.path],
+                              ["Dépôt", item.repoId],
+                            ]}
+                          />
+                        </CatalogDetails>
+                      </li>
+                    ))}
+                  </ul>
+                )
+              }
             </QueryStateView>
           )}
           {activeProject && !activeRepoId ? (
@@ -478,10 +546,9 @@ export function WorkspacesSpace({
         ) : null}
       </div>
       {activeRepoId || effectiveDiff || effectiveAst ? (
-        <CatalogDetails
-          title={
-            effectiveAst ? "Voir les modifications et le rapport" : "Voir les modifications Git"
-          }
+        <section
+          className="workspace-diff-preview"
+          aria-label="Modifications de l’espace de travail"
         >
           <DiffAndReportPanel
             mode={effectiveAst ? "both" : "diff"}
@@ -499,7 +566,7 @@ export function WorkspacesSpace({
                 : "Aucune comparaison visible pour cet espace."
             }
           />
-        </CatalogDetails>
+        </section>
       ) : null}
       <CommandFeedbackBox
         state={command.state}

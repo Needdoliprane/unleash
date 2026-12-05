@@ -20,9 +20,27 @@ const profiles = [
   { value: "ovpt_official", label: "Profil Unleash" },
   { value: "bring_your_own", label: "Profil personnalisé" },
 ];
-const scopeLabels: Readonly<Record<string, string>> = {
+export const scopeLabels: Readonly<Record<string, string>> = {
   "read:metadata": "Lire les métadonnées",
   "read:content": "Lire le contenu",
+  "write:content": "Modifier les documents",
+  "https://www.googleapis.com/auth/drive.readonly": "Lire les fichiers Drive",
+  "drive.readonly": "Lire les fichiers Drive",
+  "https://www.googleapis.com/auth/drive.metadata.readonly": "Lire les métadonnées Drive",
+  "https://www.googleapis.com/auth/drive.file": "Gérer les fichiers choisis",
+  "Files.Read": "Lire les fichiers",
+  "Files.Read.All": "Lire les fichiers accessibles",
+  "Files.ReadWrite": "Lire et modifier les fichiers",
+  "Files.ReadWrite.All": "Lire et modifier les fichiers accessibles",
+  offline_access: "Maintenir la connexion",
+  openid: "Vérifier l’identité du compte",
+  profile: "Lire le profil du compte",
+};
+
+const scopeSuggestions: Readonly<Record<string, readonly string[]>> = {
+  google_drive: ["openid", "https://www.googleapis.com/auth/drive.readonly"],
+  onedrive: ["openid", "offline_access", "Files.Read", "Files.Read.All"],
+  notion: ["read:metadata", "read:content"],
 };
 
 export type ConnectorAccount = {
@@ -56,7 +74,12 @@ export function ConnectorSetup({
   const [lastScope, setLastScope] = useState("");
   const [customScopes, setCustomScopes] = useState("");
   const providerAccounts = accounts.filter((account) => account.provider === provider);
-  const knownScopes = [...new Set(providerAccounts.flatMap((account) => account.consentedScopes))];
+  const knownScopes = [
+    ...new Set([
+      ...(scopeSuggestions[provider] ?? []),
+      ...providerAccounts.flatMap((account) => account.consentedScopes),
+    ]),
+  ];
   const knownProfiles = [
     ...new Set(
       providerAccounts.flatMap((account) => (account.profileRef ? [account.profileRef] : [])),

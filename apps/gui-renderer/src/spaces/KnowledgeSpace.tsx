@@ -14,6 +14,8 @@ import type {
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { KnowledgeDiscovery } from "./KnowledgeDiscovery";
+import { KnowledgeIndexAction } from "./KnowledgeIndexAction";
+import "./explorationV2.css";
 import {
   CatalogDetails,
   CatalogHeader,
@@ -191,11 +193,26 @@ export function KnowledgeSpace({
   );
 
   return (
-    <section className="catalog-page" aria-labelledby={headingId}>
+    <section className="catalog-page exploration-page knowledge-page" aria-labelledby={headingId}>
       <CatalogHeader
         id={headingId}
         title="Connaissances"
         description="Retrouvez les documents et ressources de votre projet."
+        actions={
+          activeProject && knowledgeData ? (
+            <KnowledgeIndexAction
+              key={activeProject}
+              transport={transport}
+              projectId={activeProject}
+              unavailable={
+                knowledgeData.freshness === "unavailable" ||
+                knowledgeData.coverage === "unavailable"
+              }
+              disabled={!daemonReady}
+              onChange={refresh}
+            />
+          ) : undefined
+        }
       />
       {!activeProject ? (
         <div className="catalog-empty">

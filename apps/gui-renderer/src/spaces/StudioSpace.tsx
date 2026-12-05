@@ -7,6 +7,8 @@ import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import { SkillDraftEditor } from "./SkillDraftEditor";
+import { RegistryPreview } from "./RegistryPreview";
+import "./explorationV2.css";
 import { CatalogDetails, CatalogHeader, CatalogMeta, CatalogStatus } from "./catalogPresentation";
 import {
   CommandFeedbackBox,
@@ -88,6 +90,7 @@ export function StudioSpace({
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
   const [roleName, setRoleName] = useState("role.verifier");
   const [roleSkill, setRoleSkill] = useState("");
+  const [preview, setPreview] = useState<{ kind: "skill" | "role"; key: string } | null>(null);
 
   const projectsDir = useProjectDirectory(transport, projectId, attempt, projectId === undefined);
   const activeProject = projectId ?? projectsDir.selectedProjectId;
@@ -120,7 +123,7 @@ export function StudioSpace({
   );
 
   return (
-    <section className="catalog-page" aria-labelledby={headingId}>
+    <section className="catalog-page exploration-page studio-page" aria-labelledby={headingId}>
       <CatalogHeader
         id={headingId}
         title="Atelier Compétences"
@@ -155,9 +158,9 @@ export function StudioSpace({
             onRetry={refresh}
           >
             {(items) => (
-              <ul className="catalog-list">
+              <ul className="exploration-cards">
                 {items.map((entry) => (
-                  <li key={entryKey(entry)}>
+                  <li key={entryKey(entry)} className="exploration-card">
                     <div className="catalog-row">
                       <div className="catalog-row-name">
                         <strong>{entry.id}</strong>
@@ -177,6 +180,35 @@ export function StudioSpace({
                         }
                       />
                     </div>
+                    {entry.aggregateId ? (
+                      <>
+                        <Button
+                          className="control-button"
+                          aria-expanded={
+                            preview?.kind === "skill" && preview.key === entryKey(entry)
+                          }
+                          onPress={() => {
+                            setPreview(
+                              preview?.kind === "skill" && preview.key === entryKey(entry)
+                                ? null
+                                : { kind: "skill", key: entryKey(entry) },
+                            );
+                          }}
+                        >
+                          Voir les consignes et le contrat
+                        </Button>
+                        {preview?.kind === "skill" && preview.key === entryKey(entry) ? (
+                          <RegistryPreview
+                            key={`${activeProject ?? "global"}:${entryKey(entry)}`}
+                            transport={transport}
+                            projectId={activeProject}
+                            kind="skill"
+                            aggregateId={entry.aggregateId}
+                            draft={entry.status === "draft" || entry.status === "validated"}
+                          />
+                        ) : null}
+                      </>
+                    ) : null}
                     {entry.version > 0 && entry.aggregateId ? (
                       <CatalogDetails
                         title={`Gérer ${entry.id} · version ${String(entry.version)}`}
@@ -252,20 +284,51 @@ export function StudioSpace({
             onRetry={refresh}
           >
             {(items) => (
-              <ul className="catalog-list">
+              <ul className="exploration-cards">
                 {items.map((entry) => (
-                  <li key={entryKey(entry)} className="catalog-row">
-                    <div className="catalog-row-name">
-                      <strong>{entry.id}</strong>
-                      <span className="catalog-caption">
-                        {entry.version > 0 ? `Version ${String(entry.version)} · ` : ""}
-                        {scopeLabel(entry.namespace, activeProject, projectName)}
-                      </span>
+                  <li key={entryKey(entry)} className="exploration-card">
+                    <div className="catalog-row">
+                      <div className="catalog-row-name">
+                        <strong>{entry.id}</strong>
+                        <span className="catalog-caption">
+                          {entry.version > 0 ? `Version ${String(entry.version)} · ` : ""}
+                          {scopeLabel(entry.namespace, activeProject, projectName)}
+                        </span>
+                      </div>
+                      <CatalogStatus
+                        label={publicationLabels[entry.status] ?? entry.status}
+                        tone={entry.status === "published" ? "success" : "neutral"}
+                      />
                     </div>
-                    <CatalogStatus
-                      label={publicationLabels[entry.status] ?? entry.status}
-                      tone={entry.status === "published" ? "success" : "neutral"}
-                    />
+                    {entry.aggregateId ? (
+                      <>
+                        <Button
+                          className="control-button"
+                          aria-expanded={
+                            preview?.kind === "role" && preview.key === entryKey(entry)
+                          }
+                          onPress={() => {
+                            setPreview(
+                              preview?.kind === "role" && preview.key === entryKey(entry)
+                                ? null
+                                : { kind: "role", key: entryKey(entry) },
+                            );
+                          }}
+                        >
+                          Voir le rôle et ses autorisations
+                        </Button>
+                        {preview?.kind === "role" && preview.key === entryKey(entry) ? (
+                          <RegistryPreview
+                            key={`${activeProject ?? "global"}:${entryKey(entry)}`}
+                            transport={transport}
+                            projectId={activeProject}
+                            kind="role"
+                            aggregateId={entry.aggregateId}
+                            draft={entry.status === "draft" || entry.status === "validated"}
+                          />
+                        ) : null}
+                      </>
+                    ) : null}
                   </li>
                 ))}
               </ul>
