@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useContext, useId, useMemo, useState } from "react";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { SmartField } from "../components/SmartField";
@@ -19,6 +20,8 @@ import {
   decodeReportChoices,
   decodeReportSnapshot,
   reportDate,
+  reportChoiceLabel,
+  reportReference,
   reportScopeLabel,
   reportSectionLabel,
   reportStatusLabel,
@@ -32,6 +35,7 @@ import {
   QueryStateView,
   useProjectDirectory,
   useSpaceCommand,
+  formatEnumLabel,
 } from "./shared";
 
 function ReportStatus({ status }: { status: string }) {
@@ -61,7 +65,7 @@ function ReportList({
           label="Rechercher un rapport"
           options={reports.map((report) => ({
             value: report.reportId,
-            label: reportTitle(report.title, report.scope, report.reportId, projectName),
+            label: reportChoiceLabel(report, projectName),
             description: reportDate(report.capturedAt) ?? reportScopeLabel(report.scope),
             keywords: [report.reportId],
           }))}
@@ -84,7 +88,8 @@ function ReportList({
               <span className="catalog-row-name">
                 <strong>{reportTitle(item.title, item.scope, item.reportId, projectName)}</strong>
                 <span className="catalog-caption">
-                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
+                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)} ·{" "}
+                  {reportReference(item.reportId)}
                 </span>
               </span>
               <ReportStatus status={item.status} />
@@ -127,13 +132,26 @@ export function ReportsSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+  const target = useContext(NavigationTargetContext);
+  const [selection, setSelection] = useState<{ id: string | null; nonce: number | null }>({
+    id: null,
+    nonce: null,
+  });
   const [exportFormat, setExportFormat] = useState<"markdown" | "json">("markdown");
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
   const projectName = projectsDir.selectedProject?.name ?? null;
+  function setSelectedReportId(id: string | null) {
+    setSelection({ id, nonce: target?.nonce ?? null });
+  }
+  const selectedReportId =
+    target?.kind === "report" &&
+    target.projectId === activeProject &&
+    target.nonce !== selection.nonce
+      ? (target.id ?? null)
+      : selection.id;
   const req = useMemo<GuiQueryInput | null>(
     () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
     [activeProject, daemonReady],
@@ -182,7 +200,10 @@ export function ReportsSpace({
               title: reportTitle(snapshot.title, snapshot.scope, snapshot.id, projectName),
               scope: reportScopeLabel(snapshot.scope),
               status: reportStatusLabel(snapshot.status),
-              rows: snapshot.rows.map((row) => ({ key: row.label, verdict: row.verdict })),
+              rows: snapshot.rows.map((row) => ({
+                key: row.label,
+                verdict: formatEnumLabel(row.verdict),
+              })),
             })
           : null;
   const busy = cmd.state.kind === "submitting";
@@ -191,7 +212,7 @@ export function ReportsSpace({
   );
 
   return (
-    <section className="catalog-page" aria-labelledby={headingId}>
+    <section className="catalog-page reports-space" aria-labelledby={headingId}>
       <CatalogHeader
         id={headingId}
         title="Rapports"
@@ -268,6 +289,7 @@ export function ReportsSpace({
 
         {reportId || effectiveAst ? (
           <div className="catalog-stack">
+            {outcome ? <SnapshotSectionView section={outcome} /> : null}
             {reportId && snapshotReq && snapshotRead.state === "loading" && !effectiveAst ? (
               <p role="status" className="catalog-pane">
                 Chargement du rapport…
@@ -284,7 +306,6 @@ export function ReportsSpace({
                 }
               />
             )}
-            {outcome ? <SnapshotSectionView section={outcome} /> : null}
             {snapshot?.unavailableSections.length ? (
               <p className="catalog-pane" role="status">
                 Sections indisponibles dans cette projection.{" "}

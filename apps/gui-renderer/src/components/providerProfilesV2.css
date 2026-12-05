@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.provider-profile-item {
+  min-width: 0;
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+}
+.provider-profile-item .provider-row {
+  border: 0;
+}
+.provider-profile-item .provider-row-actions,
+.provider-profile-item > .provider-outcome,
+.provider-profile-item > p {
+  margin: var(--space-2) var(--space-3);
+}
+.provider-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.provider-outcome {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.provider-outcome p {
+  margin: 0;
+}
+.provider-outcome time {
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+}
+.provider-outcome[data-outcome="succeeded"] strong {
+  color: var(--color-success);
+}
+.provider-outcome[data-outcome="failed"] strong,
+.provider-outcome[data-outcome="refused"] strong {
+  color: var(--color-danger);
+}
+.provider-outcome[data-outcome="unknown"] strong {
+  color: var(--color-unknown);
+}
+.provider-outcome details {
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+}

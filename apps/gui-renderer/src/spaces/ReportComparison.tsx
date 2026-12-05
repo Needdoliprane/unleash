@@ -6,11 +6,13 @@ import { SmartField } from "../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { CatalogDetails, CatalogMeta, CatalogStatus } from "./catalogPresentation";
+import "./reportsV2.css";
 import {
   decodeReportSnapshot,
+  reportChoiceLabel,
+  reportReference,
   reportDate,
   reportSectionLabel,
-  reportTitle,
   type ReportChoice,
   type ReportSnapshot,
 } from "./reportPresentation";
@@ -64,12 +66,57 @@ function changedMeasures(
 ) {
   const before = left?.sections.find((item) => item.key === section)?.measures ?? [];
   const after = right?.sections.find((item) => item.key === section)?.measures ?? [];
-  return before.flatMap((measure) => {
-    const compared = after.find((item) => item.key === measure.key);
-    return compared && compared.value !== measure.value
-      ? [[measure.label, `${String(measure.value)} → ${String(compared.value)}`] as const]
+  const keys = new Set([...before, ...after].map((measure) => measure.key));
+  return [...keys].flatMap((key) => {
+    const original = before.find((item) => item.key === key);
+    const compared = after.find((item) => item.key === key);
+    const measure = original ?? compared;
+    return measure && compared?.value !== original?.value
+      ? [
+          {
+            key: measure.key,
+            label: measure.label,
+            before: original?.value ?? null,
+            after: compared?.value ?? null,
+            delta: original && compared ? compared.value - original.value : null,
+          },
+        ]
       : [];
   });
+}
+
+function comparisonSummary(entries: readonly { status: string }[]): string {
+  const counts = [
+    ["modified", "modifiée", "modifiées"],
+    ["unchanged", "inchangée", "inchangées"],
+    ["added", "ajoutée", "ajoutées"],
+    ["removed", "retirée", "retirées"],
+    ["unavailable", "indisponible", "indisponibles"],
+  ].flatMap(([status, singular, plural]) => {
+    const count = entries.filter((entry) => entry.status === status).length;
+    return count
+      ? [
+          `${String(count)} section${count === 1 ? "" : "s"} ${count === 1 ? (singular ?? "") : (plural ?? "")}`,
+        ]
+      : [];
+  });
+  return counts.length ? counts.join(" · ") : "Aucune variation classée sur cette page.";
+}
+
+function deltaTone(key: string, delta: number): "neutral" | "success" | "danger" {
+  if (key === "runs.succeeded") return delta > 0 ? "success" : "neutral";
+  if (
+    [
+      "runs.failed",
+      "unknown_actions_count",
+      "blocking_alerts_count",
+      "missing_sources_count",
+      "missing_count",
+      "unknown_count",
+    ].includes(key)
+  )
+    return delta > 0 ? "danger" : "success";
+  return "neutral";
 }
 
 export function ReportComparison({
@@ -138,7 +185,7 @@ export function ReportComparison({
         label="Rapport de comparaison"
         options={candidates.map((report) => ({
           value: report.reportId,
-          label: reportTitle(report.title, report.scope, report.reportId, projectName),
+          label: reportChoiceLabel(report, projectName),
           description: reportDate(report.capturedAt),
           keywords: [report.reportId],
         }))}
@@ -160,6 +207,22 @@ export function ReportComparison({
         >
           {(page) => (
             <section className="catalog-stack" aria-label="Résultats de la comparaison">
+              <p
+                className="report-comparison-summary"
+                aria-label="Bilan de cette page de comparaison"
+              >
+                {comparisonSummary(page.entries)}
+              </p>
+              <p className="space-subtitle">
+                Évolution du rapport ouvert vers le rapport de comparaison, même si ce dernier est
+                plus ancien.
+              </p>
+              <p className="space-subtitle" aria-label="Instantanés comparés">
+                {reportReference(reportId)} (
+                {reportDate(left?.capturedAt ?? null) ?? "date non renseignée"}){" → "}
+                {reportReference(rightId)} (
+                {reportDate(rightSnapshot?.capturedAt ?? null) ?? "date non renseignée"})
+              </p>
               {page.missing.length > 0 ? (
                 <p role="status">
                   {page.missing.length === 1
@@ -171,10 +234,9 @@ export function ReportComparison({
               {page.entries.length > 0 ? (
                 <ul className="catalog-list">
                   {page.entries.map((entry, index) => {
-                    const measures =
-                      entry.status === "modified"
-                        ? changedMeasures(entry.key, left, rightSnapshot)
-                        : [];
+                    const measures = ["modified", "added", "removed"].includes(entry.status)
+                      ? changedMeasures(entry.key, left, rightSnapshot)
+                      : [];
                     return (
                       <li key={`${entry.key}-${String(index)}`}>
                         <div className="catalog-row">
@@ -191,7 +253,32 @@ export function ReportComparison({
                             />
                           ) : null}
                         </div>
-                        {measures.length > 0 ? <CatalogMeta rows={measures} /> : null}
+                        {measures.length > 0 ? (
+                          <dl className="report-deltas">
+                            {measures.map((measure) => (
+                              <div key={measure.label}>
+                                <dt>{measure.label}</dt>
+                                <dd>
+                                  <span>
+                                    {measure.before ?? "Non renseigné"} →{" "}
+                                    {measure.after ?? "Non renseigné"}
+                                  </span>
+                                  {measure.delta !== null ? (
+                                    <span
+                                      className="report-delta"
+                                      data-direction={measure.delta > 0 ? "increase" : "decrease"}
+                                      data-tone={deltaTone(measure.key, measure.delta)}
+                                      aria-label={`Évolution de ${measure.label}`}
+                                    >
+                                      {measure.delta > 0 ? "+" : "−"}
+                                      {Math.abs(measure.delta)}
+                                    </span>
+                                  ) : null}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        ) : null}
                       </li>
                     );
                   })}

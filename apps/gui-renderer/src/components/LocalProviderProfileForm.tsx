@@ -140,8 +140,9 @@ export function LocalProviderProfileForm({
         />
       </fieldset>
       <p className="provider-create-note" id={`${id}-hint`}>
-        L’adresse proposée dépend du fournisseur. Ajustez-la si votre serveur écoute sur un autre
-        port.
+        {provider.kind === "ollama"
+          ? "Indiquez l’adresse et le port du serveur Ollama, sans /api/chat. Unleash ajoute la route adaptée à chaque test."
+          : "Indiquez l’adresse et le port du serveur avec le chemin /v1 de son API compatible OpenAI."}
       </p>
       <ProfileCreationFeedback creation={creation} />
     </form>

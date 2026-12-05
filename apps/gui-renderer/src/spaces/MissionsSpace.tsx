@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useContext, useId, useMemo, useState } from "react";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import { HierarchyPanel } from "../components/HierarchyPanel";
 import { SmartField } from "../components/SmartField";
@@ -74,7 +75,15 @@ export function MissionsSpace({
   const headingId = useId();
   const exchangesId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [selectedMissionId, setSelectedMissionId] = useState("");
+  const target = useContext(NavigationTargetContext);
+  const [selection, setSelection] = useState<{ id: string; nonce: number | null }>({
+    id: "",
+    nonce: null,
+  });
+  const [filterOverride, setFilterOverride] = useState<{
+    active: boolean;
+    nonce: number | null;
+  } | null>(null);
   const [showExchanges, setShowExchanges] = useState<boolean | null>(null);
   const [showDecisions, setShowDecisions] = useState(false);
   const [verdict, setVerdict] = useState<Verdict>("accept");
@@ -82,6 +91,18 @@ export function MissionsSpace({
   const [confirmed, setConfirmed] = useState<{ id: string; revision: number } | null>(null);
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const projectId = projectsDir.selectedProjectId;
+  const missionTarget =
+    target?.kind === "mission" && (target.projectId === null || target.projectId === projectId)
+      ? target
+      : null;
+  const selectedMissionId =
+    missionTarget && missionTarget.nonce !== selection.nonce
+      ? (missionTarget.id ?? "")
+      : selection.id;
+  const activeOnly =
+    filterOverride?.nonce === (missionTarget?.nonce ?? null)
+      ? filterOverride.active
+      : missionTarget?.filter === "active";
   const request = useMemo<GuiQueryInput | null>(
     () => (daemonReady && projectId ? { project_id: projectId, payload: {} } : null),
     [daemonReady, projectId],
@@ -89,10 +110,12 @@ export function MissionsSpace({
   const missionsRead = useIpcRead(transport, "ListMissions", request, decodeMissionRows, attempt);
   const missionRows =
     missionsRead.state === "ready" ? missionsRead.data : (missionsRead.previousData ?? []);
-  const missions = missionRows.map((mission, index) => ({
-    ...mission,
-    title: missionTitle(mission, index, projectsDir.selectedProject?.name),
-  }));
+  const missions = missionRows
+    .filter((mission) => !activeOnly || mission.state === "active")
+    .map((mission, index) => ({
+      ...mission,
+      title: missionTitle(mission, index, projectsDir.selectedProject?.name),
+    }));
   const mission = missions.find((item) => item.id === selectedMissionId) ?? missions[0] ?? null;
   const missionId = mission?.id ?? null;
   const decisionsRequest = useMemo<GuiQueryInput | null>(
@@ -128,7 +151,7 @@ export function MissionsSpace({
   );
 
   function chooseMission(id: string) {
-    setSelectedMissionId(id);
+    setSelection({ id, nonce: missionTarget?.nonce ?? null });
     setConfirmed(null);
     setReason("");
     setVerdict("accept");
@@ -168,11 +191,35 @@ export function MissionsSpace({
       </div>
 
       <section className="mission-selection" aria-label="Mission active">
+        {missionRows.length > 0 ? (
+          <label className="space-checkbox">
+            <input
+              type="checkbox"
+              checked={activeOnly}
+              onChange={(event) => {
+                setFilterOverride({
+                  active: event.currentTarget.checked,
+                  nonce: missionTarget?.nonce ?? null,
+                });
+              }}
+            />
+            <span>Missions actives uniquement</span>
+          </label>
+        ) : null}
+        {activeOnly && missionTarget?.projectId === null ? (
+          <p className="space-muted">
+            Missions actives de {projectsDir.selectedProject?.name ?? "ce projet"}.
+          </p>
+        ) : null}
         {projectId ? (
           <QueryStateView
             reading={missionsRead}
-            emptyCheck={(items) => items.length === 0}
-            emptyLabel="Aucune mission dans ce projet."
+            emptyCheck={() => missions.length === 0}
+            emptyLabel={
+              activeOnly
+                ? "Aucune mission active dans ce projet."
+                : "Aucune mission dans ce projet."
+            }
             errorLabel="Impossible de charger les missions."
             onRetry={refresh}
           >

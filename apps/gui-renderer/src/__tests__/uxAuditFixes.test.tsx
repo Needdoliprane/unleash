@@ -1253,7 +1253,14 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
           scope_kind: "user",
           scope_id: "default",
           revision: 1,
-          execution_pool: { max_active_executions: 5, control_reserve_mode: "soft" },
+          execution_pool: {
+            max_active_executions: 5,
+            control_reserve_mode: "soft",
+            control_reserved_units: 1,
+            control_burst_limit: 2,
+            checkpoint_escalation_s: 60,
+            project_weight: 1,
+          },
         }),
         GetSecretReferenceStatus: okQuery({
           items: [

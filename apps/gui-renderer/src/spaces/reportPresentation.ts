@@ -118,6 +118,23 @@ export function reportDate(timestamp: number | null): string | undefined {
   );
 }
 
+export function reportReference(id: string): string {
+  return `#${id.slice(-12)}`;
+}
+
+export function reportChoiceLabel(
+  report: Pick<ReportChoice, "reportId" | "title" | "scope" | "capturedAt">,
+  projectName: string | null,
+): string {
+  return [
+    reportReference(report.reportId),
+    reportTitle(report.title, report.scope, report.reportId, projectName),
+    reportDate(report.capturedAt),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export function reportSectionLabel(key: string): string {
   return sections[key]?.label ?? key;
 }

@@ -3,7 +3,6 @@
 import {
   asOptionalRecord,
   asRecord,
-  readNumber,
   readOptionalNumber,
   readOptionalString,
   readString,
@@ -23,17 +22,26 @@ type SettingsPoolView = {
 
 export function decodeSettings(value: unknown): SettingsPoolView {
   const rec = asRecord(value);
-  const pool = asOptionalRecord(rec.execution_pool);
+  const pool = asRecord(rec.execution_pool);
+  function requiredNumber(record: Record<string, unknown>, key: string) {
+    const value = readOptionalNumber(record, key);
+    if (value === null || !Number.isSafeInteger(value) || value < 0)
+      throw new Error("Réglage numérique indisponible");
+    return value;
+  }
+  const reserveMode = readString(pool, "control_reserve_mode");
+  if (reserveMode !== "soft" && reserveMode !== "hard")
+    throw new Error("Mode de réserve indisponible");
   const retention = asOptionalRecord(rec.retention_policy);
   const modelPolicies = Array.isArray(rec.model_policy_versions) ? rec.model_policy_versions : [];
   return {
-    revision: readNumber(rec, "revision", 1),
-    maxActiveExecutions: pool ? readNumber(pool, "max_active_executions", 5) : 5,
-    controlReserveMode: pool ? readString(pool, "control_reserve_mode", "soft") : "soft",
-    controlReservedUnits: pool ? readNumber(pool, "control_reserved_units", 1) : 1,
-    controlBurstLimit: pool ? readNumber(pool, "control_burst_limit", 2) : 2,
-    checkpointEscalationS: pool ? readNumber(pool, "checkpoint_escalation_s", 60) : 60,
-    projectWeight: pool ? readNumber(pool, "project_weight", 1) : 1,
+    revision: requiredNumber(rec, "revision"),
+    maxActiveExecutions: requiredNumber(pool, "max_active_executions"),
+    controlReserveMode: reserveMode,
+    controlReservedUnits: requiredNumber(pool, "control_reserved_units"),
+    controlBurstLimit: requiredNumber(pool, "control_burst_limit"),
+    checkpointEscalationS: requiredNumber(pool, "checkpoint_escalation_s"),
+    projectWeight: requiredNumber(pool, "project_weight"),
     retentionVersion: retention
       ? readString(retention, "policy_version", "unleash.retention.default.v1")
       : "unleash.retention.default.v1",

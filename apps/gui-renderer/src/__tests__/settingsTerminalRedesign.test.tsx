@@ -43,7 +43,14 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
         GetDaemonStatus: query({ authority_generation: GENERATION, revision: 1, mode: "ready" }),
         ReadSettings: query({
           revision: 4,
-          execution_pool: { max_active_executions: 7 },
+          execution_pool: {
+            max_active_executions: 7,
+            control_reserve_mode: "soft",
+            control_reserved_units: 1,
+            control_burst_limit: 2,
+            checkpoint_escalation_s: 60,
+            project_weight: 1,
+          },
         }),
       },
       commands: { SetSettings: completed },
@@ -83,6 +90,66 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
         },
       },
     });
+  });
+
+  it("conserve les autres paramètres observés lors d’un changement de capacité et refuse une projection incomplète", async () => {
+    const user = userEvent.setup();
+    let complete = true;
+    const fixture = new FixtureTransport({
+      queries: {
+        ListProjects: query([]),
+        GetDaemonStatus: query({ authority_generation: GENERATION, revision: 1 }),
+        ReadSettings: () =>
+          query({
+            revision: 17,
+            execution_pool: complete
+              ? {
+                  max_active_executions: 9,
+                  control_reserve_mode: "hard",
+                  control_reserved_units: 3,
+                  control_burst_limit: 4,
+                  checkpoint_escalation_s: 12,
+                  project_weight: 6,
+                }
+              : { max_active_executions: 9 },
+          }),
+      },
+      commands: {
+        SetSettings: (input) => {
+          complete = false;
+          return completed(input);
+        },
+      },
+    });
+    render(<SettingsSpace transport={fixture} initialSubView="budgets" />);
+    const maximum = await screen.findByRole("spinbutton", { name: "Nouveau maximum (1 à 50)" });
+    await user.clear(maximum);
+    await user.type(maximum, "10");
+    await user.click(screen.getByRole("button", { name: "Enregistrer la capacité" }));
+    expect(fixture.commands("SetSettings")[0]?.request).toMatchObject({
+      aggregate_id: GENERATION,
+      expected_revision: 17,
+      payload: {
+        scope_kind: "user",
+        scope_id: "default",
+        patch: {
+          confirm_retention_shortening: false,
+          execution_pool: {
+            max_active_executions: 10,
+            control_reserve_mode: "hard",
+            control_reserved_units: 3,
+            control_burst_limit: 4,
+            checkpoint_escalation_s: 12,
+            project_weight: 6,
+          },
+        },
+      },
+    });
+    expect(await screen.findByText("Impossible de lire la capacité.")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Enregistrer la capacité" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Enregistrer le budget" })).toBeDisabled();
   });
 
   it("relit la politique du projet visible et écarte le brouillon de l’autre projet", async () => {
@@ -203,15 +270,23 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
         GetProviderProfile: query({
           ...profile,
           configuration_receipt_id: GENERATION,
-          latest_probe_outcome: { terminal_kind: "truncated" },
+          latest_probe_outcome: {
+            probe_id: GENERATION,
+            phase: "generation_probe",
+            state: "failed",
+            outcome: "refused",
+            reason: "inference_locality_unknown",
+          },
           observations: [],
         }),
       },
     });
     render(<SettingsSpace transport={transport} />);
 
-    await user.click(await screen.findByRole("button", { name: /modèle-local-fixture/ }));
-    expect(await screen.findByText(/Dernière sonde · Génération tronquée/)).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: /^modèle-local-fixture/ }));
+    const lastProbe = screen.getByRole("region", { name: "Dernière sonde" });
+    expect(await within(lastProbe).findByText("Sonde refusée")).toBeVisible();
+    expect(within(lastProbe).getByText(/attesté comme local/)).toBeVisible();
     expect(screen.getAllByText(/LM Studio · Local uniquement/)).toHaveLength(2);
     expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
     expect(screen.queryByText("Prêt")).not.toBeInTheDocument();
@@ -220,6 +295,7 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     const provider = screen.getByRole("combobox", { name: "Fournisseur" });
     const endpoint = screen.getByLabelText("Adresse du serveur");
     expect(endpoint).toHaveValue("http://127.0.0.1:11434");
+    expect(endpoint).toHaveAccessibleDescription(/sans \/api\/chat/);
     await user.selectOptions(provider, "lmstudio");
     expect(endpoint).toHaveValue("http://127.0.0.1:1234/v1");
     await user.selectOptions(provider, "llama_cpp");

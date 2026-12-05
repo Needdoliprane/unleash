@@ -5,6 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { GuiQueryInput, QueryResponse } from "../ipc/types";
 import { ReportsSpace } from "../spaces/ReportsSpace";
+import { reportChoiceLabel } from "../spaces/reportPresentation";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { FixtureTransport } from "../test/fixtureTransport";
 
 const PROJECT = "0de5eed0-0000-4000-8000-000000000001";
@@ -41,11 +43,16 @@ function snapshot({ payload }: GuiQueryInput) {
     sections: {
       outcome: {
         status: "complete",
-        runs: { total: 1, active: second ? 0 : 1, cancelled: second ? 1 : 0 },
+        runs: {
+          total: 1,
+          active: second ? 0 : 1,
+          cancelled: second ? 1 : 0,
+          ...(second ? { succeeded: 1 } : {}),
+        },
       },
       evidence: { status: "complete", observations_count: 0 },
     },
-    rows: [],
+    rows: [{ key: "000001d1-01ff-4a6b-8000-000000000022", verdict: "observed_success" }],
     missing_sources: [],
     content_hash: second ? AFTER_DIGEST : BEFORE_DIGEST,
   });
@@ -96,10 +103,45 @@ function transport(withComparison: boolean, leftIsMarkdown = false) {
 }
 
 describe("Rapports projetés par le daemon", () => {
-  it("affiche les mesures d’un rapport scellé qui ne contient aucune ligne de verdict", async () => {
+  it("distingue deux instantanés au même titre et à la même seconde dans le champ sélectionné", () => {
+    const shared = {
+      title: "Rapport",
+      scope: "project",
+      status: "complete",
+      format: "json",
+      revision: 1,
+      capturedAt: 1796423798535,
+    };
+    const first = reportChoiceLabel({ ...shared, reportId: LEFT }, "Atlas");
+    const second = reportChoiceLabel({ ...shared, reportId: RIGHT }, "Atlas");
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^#000000000004 · Rapport · /);
+    expect(second).toMatch(/^#00000000000d · Rapport · /);
+  });
+  it("ouvre le rapport ciblé par une activité puis conserve le choix manuel", async () => {
+    const user = userEvent.setup();
+    const fixture = transport(true);
+    render(
+      <NavigationTargetContext.Provider
+        value={{ kind: "report", id: RIGHT, projectId: PROJECT, nonce: 1 }}
+      >
+        <ReportsSpace transport={fixture} />
+      </NavigationTargetContext.Provider>,
+    );
+    await screen.findByRole("region", { name: "Résultat" });
+    expect(fixture.queries("GetReportSnapshot").at(-1)?.request.payload.report_id).toBe(RIGHT);
+    const reports = screen.getByRole("region", { name: "Rapports disponibles" });
+    const first = within(reports).getAllByRole("button", { name: /Rapport du projet Atlas/ })[0];
+    if (!first) throw new Error("Rapport absent");
+    await user.click(first);
+    expect(fixture.queries("GetReportSnapshot").at(-1)?.request.payload.report_id).toBe(LEFT);
+  });
+  it("affiche les mesures d’un rapport scellé et traduit ses verdicts", async () => {
     render(<ReportsSpace transport={transport(false)} />);
     const reader = await screen.findByTestId("markdown-ast-report");
     expect(within(reader).getByRole("heading", { name: "Rapport du projet Atlas" })).toBeVisible();
+    expect(within(reader).getByText(/Succès observé/)).toBeVisible();
+    expect(within(reader).queryByText(/observed_success/)).not.toBeInTheDocument();
     const outcome = await screen.findByRole("region", { name: "Résultat" });
     expect(within(outcome).getByText("Exécutions actives").parentElement).toHaveTextContent("1");
     expect(within(outcome).getByText("Exécutions annulées").parentElement).toHaveTextContent("0");
@@ -118,17 +160,62 @@ describe("Rapports projetés par le daemon", () => {
     await user.click(await screen.findByRole("option", { name: /Rapport du projet Atlas/ }));
     const comparison = await screen.findByRole("region", { name: "Résultats de la comparaison" });
     expect(within(comparison).getByText("Modifiée")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Rapport de comparaison" })).toHaveAttribute(
+      "value",
+      expect.stringContaining("#00000000000d"),
+    );
+    expect(within(comparison).getByLabelText("Instantanés comparés")).toHaveTextContent(
+      "#000000000004",
+    );
+    expect(within(comparison).getByLabelText("Instantanés comparés")).toHaveTextContent(
+      "#00000000000d",
+    );
     expect(within(comparison).getByText("Exécutions actives").parentElement).toHaveTextContent(
       "1 → 0",
     );
     expect(within(comparison).getByText("Exécutions annulées").parentElement).toHaveTextContent(
       "0 → 1",
     );
+    expect(
+      within(comparison).getByLabelText("Bilan de cette page de comparaison"),
+    ).toHaveTextContent("1 section modifiée");
+    expect(within(comparison).getByLabelText("Évolution de Exécutions actives")).toHaveTextContent(
+      "−1",
+    );
+    expect(within(comparison).getByLabelText("Évolution de Exécutions annulées")).toHaveTextContent(
+      "+1",
+    );
+    expect(within(comparison).getByText("Exécutions réussies").parentElement).toHaveTextContent(
+      "Non renseigné → 1",
+    );
+    expect(
+      within(comparison).queryByLabelText("Évolution de Exécutions réussies"),
+    ).not.toBeInTheDocument();
     expect(within(comparison).getByText(BEFORE_DIGEST)).not.toBeVisible();
     expect(within(comparison).getByText(AFTER_DIGEST)).not.toBeVisible();
     expect(
       fixture.queries("GetReportSnapshot").map((query) => query.request.payload.report_id),
     ).toEqual(expect.arrayContaining([LEFT, RIGHT]));
+    expect(
+      within(comparison).getByText(
+        "Évolution du rapport ouvert vers le rapport de comparaison, même si ce dernier est plus ancien.",
+      ),
+    ).toBeVisible();
+    const reports = screen.getByRole("region", { name: "Rapports disponibles" });
+    const newer = within(reports).getAllByRole("button", { name: /Rapport du projet Atlas/ })[1];
+    if (!newer) throw new Error("Rapport récent indisponible");
+    await user.click(newer);
+    await user.click(screen.getByText("Comparer avec un autre rapport", { selector: "summary" }));
+    await user.click(screen.getByRole("combobox", { name: "Rapport de comparaison" }));
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: /Rapport du projet Atlas/ }));
+    const reverse = await screen.findByRole("region", { name: "Résultats de la comparaison" });
+    expect(within(reverse).getByText("Exécutions actives").parentElement).toHaveTextContent(
+      "0 → 1",
+    );
+    expect(within(reverse).getByLabelText("Évolution de Exécutions actives")).toHaveTextContent(
+      "+1",
+    );
   });
 
   it("distingue la présence d’une section JSON d’un changement entre rapports au format Markdown", async () => {

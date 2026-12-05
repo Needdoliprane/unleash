@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
 import type { TransportAdapter } from "../ipc/types";
@@ -49,6 +50,7 @@ export function SettingsSpace({
   onMutation?: () => void;
 }) {
   const titleId = useId();
+  const target = useContext(NavigationTargetContext);
   const securityStart = securitySections.find(({ id }) => id === initialSubView);
   const systemStart = systemSections.find(({ id }) => id === initialSubView);
   const [security, setSecurity] = useState(securityStart?.id ?? "guard_isolation");
@@ -60,6 +62,12 @@ export function SettingsSpace({
       : initialSubView === "budgets"
         ? "capacity"
         : "models";
+  const [category, setCategory] = useState<{ id: string; nonce: number | null }>({
+    id: startCategory,
+    nonce: null,
+  });
+  const selectedCategory =
+    target?.kind === "model" && target.nonce !== category.nonce ? "models" : category.id;
 
   return (
     <section className="settings-space" aria-labelledby={titleId}>
@@ -67,7 +75,13 @@ export function SettingsSpace({
         Paramètres
       </h2>
 
-      <Tabs defaultSelectedKey={startCategory} className="settings-tabs">
+      <Tabs
+        selectedKey={selectedCategory}
+        onSelectionChange={(key) => {
+          if (typeof key === "string") setCategory({ id: key, nonce: target?.nonce ?? null });
+        }}
+        className="settings-tabs"
+      >
         <TabList aria-label="Paramètres" className="settings-tablist">
           {categories.map(({ id, label }) => (
             <Tab key={id} id={id} className="settings-tab">

@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.reports-space .catalog-layout {
+  grid-template-columns: minmax(15rem, 1fr) minmax(0, 2.4fr);
+}
+.report-comparison-summary {
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-surface-subtle);
+  border-radius: var(--radius-control);
+  font-weight: 600;
+}
+.report-deltas {
+  margin: 0;
+  display: grid;
+}
+.report-deltas > div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+}
+.report-deltas dt {
+  color: var(--color-text-secondary);
+}
+.report-deltas dd {
+  display: flex;
+  gap: var(--space-3);
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.report-delta {
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-primary);
+  font-weight: 700;
+}
+.report-delta[data-tone="success"] {
+  color: var(--color-success);
+}
+.report-delta[data-tone="danger"] {
+  color: var(--color-danger);
+}
+@media (max-width: 62rem) {
+  .reports-space .catalog-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

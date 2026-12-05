@@ -143,7 +143,7 @@ describe("Exploration et configuration guidées", () => {
     );
     await user.click(screen.getByRole("combobox", { name: "Rapport de comparaison" }));
     await user.keyboard("{ArrowDown}");
-    await user.click(await screen.findByRole("option", { name: "Mardi" }));
+    await user.click(await screen.findByRole("option", { name: /Mardi/ }));
     expect(await screen.findByText("Source retirée")).toBeVisible();
     expect(transport.queries("CompareReports")[0]?.request).toMatchObject({
       project_id: PROJECT,
