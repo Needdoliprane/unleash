@@ -24,6 +24,19 @@ def choose(page, label, reference):
     page.get_by_role("option").first.click()
 
 
+def reveal_agent(page, agent_id):
+    """Reveal the exact ID in a bounded graph and put keyboard focus on its node."""
+    field = page.get_by_role("combobox", name="Rechercher un agent", exact=True)
+    if field.count():
+        field.fill(agent_id)
+        field.press("ArrowDown")
+        page.locator(f'[role="option"][data-key="{agent_id}"]').click()
+    node = page.locator(f'[data-agent-id="{agent_id}"]')
+    expect(node).to_be_visible()
+    node.focus()
+    expect(node).to_be_focused()
+
+
 def exercise(session, out, socket, url):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -69,6 +82,7 @@ def exercise(session, out, socket, url):
             actual = query(socket, "GetAgent", project, {"agent_id":agent_id})
             assert actual.get("organization_parent_id") == parent, actual
             assert actual.get("role_version_id") == setup["roles"][level]["version_id"], actual
+            reveal_agent(page, agent_id)
             expect(page.locator(f'[data-agent-id="{agent_id}"]')).to_have_attribute("data-agent-level", level)
             created.append(agent_id)
             results.append({"level":level,"agent_id":agent_id,"parent_agent_id":parent,"command":recovered,"observed":actual,"recovered_browser_receipt":True})
@@ -105,6 +119,7 @@ def exercise(session, out, socket, url):
         assert actual.get("organization_parent_id") == parent, actual
         assert actual.get("role_version_id") == setup["roles"][level]["version_id"], actual
         node = page.locator(f'[data-agent-id="{agent_id}"]')
+        reveal_agent(page, agent_id)
         node.wait_for(state="visible")
         assert node.get_attribute("data-agent-level") == level
         created.append(agent_id)

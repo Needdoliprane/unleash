@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 from browser_runtime import PROJECT, query, submit
+from mission_picker_qa import select_exact_mission
 
 
 def wait_command(session, suffix, after=0):
@@ -212,12 +213,8 @@ def _exercise(session, out, socket, url, *, visual_only=False, csv_row_id="invoi
     csv_project=query(socket,"GetProject",PROJECT,{})
     scoped_mission=submit(socket,"AssignMission",csv_mission_id,0,{"completion_policy":"mechanical","state":"active","scopes":{"selected.exports":{"kind":"project","revision":csv_project["revision"]}}},PROJECT)
     page.get_by_text("Préparer une exécution",exact=True).click()
-    mission_picker=page.get_by_role("combobox",name="Mission",exact=True)
-    mission_picker.fill(csv_mission_id)
-    page.locator('[role="option"][data-key="' + csv_mission_id + '"]').wait_for(state="attached")
-    mission_picker.press("ArrowDown")
-    mission_picker.press("Enter")
-    page.get_by_text("Périmètre de la mission repris",exact=True).wait_for()
+    mission_selection = select_exact_mission(session, csv_mission_id)
+    assert mission_selection["selected_event"]["aggregate_revision"] == 1
     page.get_by_role("button",name="Préparer l’exécution",exact=True).click()
     page.get_by_role("heading",name="Run créé",exact=True).wait_for()
     run_created=wait_command(session,"create_run")
