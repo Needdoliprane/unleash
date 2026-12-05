@@ -118,6 +118,7 @@ export type WorkflowGraphNode = {
   state?: string;
   inputs?: Record<string, unknown>;
   outputs?: Record<string, unknown>;
+  progress?: Record<string, unknown>;
   technical?: Record<string, unknown>;
   observation?: { attempts?: number; workers: number; actions: number; instances: number };
 };
@@ -133,6 +134,7 @@ export type WorkflowGraphEdge = {
 export type WorkflowGraphData = {
   nodes: readonly WorkflowGraphNode[];
   edges: readonly WorkflowGraphEdge[];
+  fromDefinition?: true;
   truncated?: boolean;
 };
 
@@ -397,6 +399,7 @@ export function buildWorkflowGraph(document: unknown, state = "draft"): Workflow
   return {
     nodes,
     edges: [...edges, ...declaredDataLinks(consumers, producers)],
+    fromDefinition: true,
     truncated: coverage.truncated,
   };
 }
@@ -589,6 +592,7 @@ export function overlayRunObservations(
       const relatedWorkers = workers.filter((worker) => identities.has(worker.step_id));
       const relatedActions = actions.filter((action) => identities.has(action.step_id));
       const relatedCursors = cursors.filter((cursor) => identities.has(cursor.step_id));
+      const cursor = relatedCursors.length === 1 ? relatedCursors[0] : undefined;
       const states = [...new Set(instances.map((step) => readString(step, "state")))];
       const attempts = instances.reduce(
         (maximum, step) =>
@@ -611,15 +615,14 @@ export function overlayRunObservations(
           actions: relatedActions,
           cursors: relatedCursors,
         },
-        outputs: {
-          ...node.outputs,
-          ...(relatedCursors.length === 1
-            ? {
-                "Éléments traités": relatedCursors[0]?.next_index,
-                "Éléments au total": relatedCursors[0]?.item_count,
-              }
-            : {}),
-        },
+        ...(cursor
+          ? {
+              progress: {
+                "Éléments traités": cursor.next_index,
+                "Éléments au total": cursor.item_count,
+              },
+            }
+          : {}),
       };
     }),
   };

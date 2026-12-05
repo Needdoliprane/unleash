@@ -26,9 +26,29 @@ const definition = {
       { id: "lire_source", kind: "task", task_type: "execute_skill" },
       { id: "choix_responsable", kind: "task", task_type: "leader_decision" },
       { id: "valider_rapport", kind: "task", task_type: "execute_skill" },
-      { id: "publier_rapport", kind: "action", operation: { id: "write_report", version: 1 } },
+      {
+        id: "publier_rapport",
+        kind: "action",
+        operation: { id: "write_report", version: 1 },
+        inputs: { format: { source: "literal", value: "PDF" } },
+      },
+      {
+        id: "lots",
+        kind: "for_each",
+        items_path: "/input/lots",
+        body: { id: "archiver_lot", kind: "task", task_type: "execute_skill" },
+      },
     ],
   },
+};
+
+const recordedAction = {
+  action_id: "report",
+  definition_node_id: "publier_rapport",
+  step_id: "replay",
+  replay_worker_id: "worker",
+  action_type: "write_report",
+  state: "observed_success",
 };
 
 function response(result: unknown): QueryResponse {
@@ -171,12 +191,7 @@ describe("Graphe de l’exécution engagée", () => {
       steps: [],
       replay_actions: [
         {
-          action_id: "report",
-          definition_node_id: "publier_rapport",
-          step_id: "replay",
-          replay_worker_id: "worker",
-          action_type: "write_report",
-          state: "observed_success",
+          ...recordedAction,
           duration_ms: 513,
         },
       ],
@@ -189,6 +204,88 @@ describe("Graphe de l’exécution engagée", () => {
     await user.click(action);
     const inspector = screen.getByRole("complementary", { name: "Détail du graphe" });
     expect(within(inspector).getByText(/513 ms/)).toBeVisible();
+  });
+
+  it("distingue les sorties observées de l’action des valeurs déclarées", async () => {
+    const user = userEvent.setup();
+    const reference = { source: "path", path: "/results/source/value" };
+    renderRunGraph({
+      state: "succeeded",
+      steps: [
+        {
+          step_id: "replay",
+          definition_node_id: "traitement",
+          step_attempt: 1,
+          state: "succeeded",
+        },
+      ],
+      replay_actions: [
+        { ...recordedAction, outputs: { mutation_count: 0, reference } },
+        {
+          ...recordedAction,
+          action_id: "archive",
+          definition_node_id: "archiver_lot",
+          action_type: "archive_batch",
+          outputs: { unrelated_count: 99 },
+        },
+      ],
+    });
+
+    await user.click(await screen.findByRole("button", { name: /Publier rapport · Action/ }));
+    const inspector = within(screen.getByRole("complementary", { name: "Détail du graphe" }));
+    const summary = inspector.getByText("Sorties observées", { selector: "summary" });
+    const action = summary.closest("li");
+    if (!action) throw new Error("Résultat attendu sous l’action enregistrée");
+    expect(action).toHaveTextContent("write_report");
+    const outputs = within(action);
+    expect(outputs.getByText("mutation_count")).not.toBeVisible();
+    await user.click(summary);
+    expect(outputs.getByText("mutation_count", { selector: "dt" })).toBeVisible();
+    expect(outputs.getByText("0", { selector: "dd" })).toBeVisible();
+    expect(outputs.getByText(JSON.stringify(reference), { selector: "dd" })).toBeVisible();
+    expect(outputs.queryByText("unrelated_count")).not.toBeInTheDocument();
+    expect(inspector.getByRole("heading", { name: "Entrées déclarées" })).toBeVisible();
+    expect(inspector.getByText("PDF")).toBeVisible();
+    expect(inspector.getByRole("heading", { name: "Sorties déclarées" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Traitement · Séquence · Terminé" }));
+    expect(inspector.queryByText("Sorties observées")).not.toBeInTheDocument();
+  });
+
+  it.each([undefined, {}])(
+    "signale une sortie d’action indisponible lorsque GetRun livre %j",
+    async (outputs) => {
+      const user = userEvent.setup();
+      renderRunGraph({
+        state: "succeeded",
+        steps: [],
+        replay_actions: [{ ...recordedAction, outputs }],
+      });
+
+      await user.click(await screen.findByRole("button", { name: /Publier rapport · Action/ }));
+      const inspector = within(screen.getByRole("complementary", { name: "Détail du graphe" }));
+      expect(inspector.getByText("Aucune sortie disponible dans cette observation.")).toBeVisible();
+      expect(inspector.queryByText("Sorties observées")).not.toBeInTheDocument();
+    },
+  );
+
+  it("attribue le compteur de boucle à l’avancement observé", async () => {
+    const user = userEvent.setup();
+    renderRunGraph({
+      state: "running",
+      steps: [{ step_id: "lot", definition_node_id: "lots", step_attempt: 1, state: "running" }],
+      for_each_cursors: [{ step_id: "lot", next_index: 0, item_count: 3 }],
+    });
+
+    await user.click(await screen.findByRole("button", { name: /Lots · Boucle/ }));
+    const inspector = within(screen.getByRole("complementary", { name: "Détail du graphe" }));
+    const progress = inspector.getByRole("heading", { name: "Avancement observé" }).parentElement;
+    if (!progress) throw new Error("Section d’avancement attendue");
+    expect(within(progress).getByText("Éléments traités", { selector: "dt" })).toBeVisible();
+    expect(within(progress).getByText("0", { selector: "dd" })).toBeVisible();
+    const declared = inspector.getByRole("heading", { name: "Sorties déclarées" }).parentElement;
+    if (!declared) throw new Error("Section de sorties déclarées attendue");
+    expect(within(declared).queryByText("Éléments traités")).not.toBeInTheDocument();
   });
 
   it("distingue l’échec du run de la réussite de son étape terminale", async () => {

@@ -122,11 +122,23 @@ function valueLabel(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function NodeValues({ title, values }: { title: string; values: Record<string, unknown> }) {
+function observedValueLabel(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+function NodeValues({
+  title,
+  values,
+  formatValue = valueLabel,
+}: {
+  title?: string;
+  values: Record<string, unknown>;
+  formatValue?: (value: unknown) => string;
+}) {
   const entries = Object.entries(values);
   return (
     <div>
-      <h5>{title}</h5>
+      {title ? <h5>{title}</h5> : null}
       {entries.length === 0 ? (
         <p className="space-muted">Aucune information disponible.</p>
       ) : (
@@ -134,7 +146,7 @@ function NodeValues({ title, values }: { title: string; values: Record<string, u
           {entries.map(([key, value]) => (
             <div key={key}>
               <dt>{key}</dt>
-              <dd>{valueLabel(value)}</dd>
+              <dd>{formatValue(value)}</dd>
             </div>
           ))}
         </dl>
@@ -176,6 +188,34 @@ function activitySummary({ attempts, actions }: ReturnType<typeof nodeActivity>)
   return durationLabel(actions[0]);
 }
 
+function ObservedActionOutputs({
+  action,
+  node,
+}: {
+  action: Record<string, unknown>;
+  node: WorkflowGraphNode;
+}) {
+  const definitionId = node.technical?.id;
+  if (
+    node.kind !== "action" ||
+    typeof definitionId !== "string" ||
+    action.definition_node_id !== definitionId ||
+    action.state !== "observed_success"
+  ) {
+    return null;
+  }
+  const outputs = asOptionalRecord(action.outputs);
+  if (!outputs || Object.keys(outputs).length === 0) {
+    return <p className="space-muted">Aucune sortie disponible dans cette observation.</p>;
+  }
+  return (
+    <details className="q20-tech-details">
+      <summary>Sorties observées</summary>
+      <NodeValues values={outputs} formatValue={observedValueLabel} />
+    </details>
+  );
+}
+
 function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
   const terminal = asOptionalRecord(node.technical?.terminal_observation);
   const terminalState = terminal ? readOptionalString(terminal, "state") : null;
@@ -193,6 +233,7 @@ function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
           }}
         />
       ) : null}
+      {node.progress ? <NodeValues title="Avancement observé" values={node.progress} /> : null}
       {attempts.length ? (
         <div className="workflow-graph-activity">
           <h5>Tentatives observées</h5>
@@ -241,6 +282,7 @@ function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
                 {readString(action, "action_type")} ·{" "}
                 {workflowStateLabel(readString(action, "state"))} ·{" "}
                 {durationLabel(action) ?? "Durée non observée"}
+                <ObservedActionOutputs action={action} node={node} />
               </li>
             ))}
           </ul>
@@ -837,8 +879,14 @@ export function WorkflowGraph({
                   </span>
                 ) : null}
                 <ObservedActivity node={selectedNode} />
-                <NodeValues title="Entrées" values={selectedNode.inputs ?? {}} />
-                <NodeValues title="Sorties" values={selectedNode.outputs ?? {}} />
+                <NodeValues
+                  title={graph.fromDefinition ? "Entrées déclarées" : "Entrées"}
+                  values={selectedNode.inputs ?? {}}
+                />
+                <NodeValues
+                  title={graph.fromDefinition ? "Sorties déclarées" : "Sorties"}
+                  values={selectedNode.outputs ?? {}}
+                />
                 {actionsForNode?.(selectedNode)}
                 {selectedNode.technical ? (
                   <details className="q20-tech-details">

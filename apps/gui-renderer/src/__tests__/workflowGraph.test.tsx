@@ -506,7 +506,7 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     action.focus();
     await user.keyboard("{Enter}");
     const inspector = screen.getByTestId("workflow-graph-inspector");
-    expect(within(inspector).getByText("Entrées", { exact: true })).toBeVisible();
+    expect(within(inspector).getByText("Entrées déclarées", { exact: true })).toBeVisible();
     expect(within(inspector).getByText("factures.csv")).toBeVisible();
     await user.keyboard("{Escape}");
     expect(screen.queryByTestId("workflow-graph-inspector")).not.toBeInTheDocument();
