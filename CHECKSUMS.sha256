@@ -207,7 +207,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 feae51ee15a1e7a8cfaa6a6a470d87642b3d43602f19af5b6e1642029c23f43e  .claude/catalog/design-catalog.json
 a315a92a18c8b9883e0e046db309139a31e6de1b21b74c94f291b312994a6995  .claude/catalog/operations.json
-f1a7095f7b8d0f1cdae372da042de9c4daa2ff2d1a1b5b73e6f4c4f0233bdf06  .claude/catalog/package-manifest.json
+69715b360c98353f485c7036d34190c978f07cfda7305d321189d190636f1f6c  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -372,7 +372,7 @@ de17567fb64e8555ee55e5bba50dd688d05246d52471dd20e526219b57d0bfc8  .claude/featur
 1ab9b8c95c1e7ccd36db0de4d8811b0c8a64e8b100a0d597db27c7f0a5d50557  .claude/features/F007-skill-studio-registry/README.md
 c58fb53458d30d578b3651befe023cd74de6b2085a9619c97da9f4da4b3e0d40  .claude/features/F007-skill-studio-registry/acceptance.md
 082d266299fc9e7a3dcd5edd33b3abadfcbfb8399e1cee0e25db6fd5ebbb80fb  .claude/features/F007-skill-studio-registry/dependencies.md
-31a3903946074957d62f309745ffc103cd3572c9b5bbfc42bd6c73faef834fbc  .claude/features/F007-skill-studio-registry/interfaces.md
+f6dc82bf81709db0cfdebb72eb4fa44ad7851823734edff19e6de3ccab86bead  .claude/features/F007-skill-studio-registry/interfaces.md
 fe80a4cf690255b208f610644984a18f2a01eeca4c5eca6dfcc9a3619002374b  .claude/features/F007-skill-studio-registry/requirements.md
 b4c9355eae394bca7583a480431b63ae4eeea14ded1430df9dbc3987cf41876e  .claude/features/F007-skill-studio-registry/technical-design.md
 f8e99b6844ecdaee08567a099172ae7b2ba969f6dd254a5dfeed68e8d9f63351  .claude/features/F007-skill-studio-registry/tests.md

@@ -28,6 +28,16 @@ Le retour expose binding_id, digest de rôle, digests des skills, contrat effect
 
 `GetRoleVersion` lit la version exacte du rôle retenu par `ListAgents` ou `GetAgent` via `registry_version_id` sous la portée de l’agent. Pour un rôle publié ou déprécié, la [projection](../../schemas/ipc-query-response.schema.json#/$defs/registry_version_response) peut exposer le champ `model_policy` vérifié dans son bundle immuable. Il contient `policy_ref` (`id`, `version`), `required_capabilities` et `fallback_allowed`. Le champ est omis quand aucune déclaration exploitable n’est disponible. La référence conserve le namespace du rôle. L’autorité d’exécution résout la politique applicable, le profil et les restrictions à l’invocation.
 
+`GetSkillVersion` rend les métadonnées de la version exacte et de sa portée dans
+la même projection de registre. Le Store vérifie la disponibilité de l'objet CAS
+et le SHA-256 de ses octets avant de répondre. Cette lecture ne convertit pas un
+document publié `unleash.skill.v1` ou `unleash.skill.v2` dans le format d'édition
+du Studio et ne réécrit aucun contenu historique. Un objet absent ou altéré est
+refusé. Les instructions, outils, schémas, contrat et ACL du contenu métier se
+consultent par `ExportBundle`, puis `ReadArtifact`, sous leurs contrôles existants.
+La lecture des métadonnées ne remplace ni ces contrôles ni la validation du format
+et des permissions à la publication ou à l'exécution.
+
 `GetVersionDiff` compare toutes les composantes du bundle, pas seulement le Markdown. `ListVersionUsages` liste runs, slots et invocations autorisés à l'acteur. `GetEvaluationReport` distingue validation structurelle, fixtures, mesure métier et jugement. `ExportBundle` respecte ACL, licence et redaction ; les secrets ne sont jamais embarqués dans le bundle.
 
 Le protocole de publication retourne le digest et un rapport attaché. Les codes d'erreur sont structurés avec règle, champ, dépendance et remédiation possible. `MISSING_DEPENDENCY` ne déclenche aucun téléchargement automatique. `PERMISSION_EXPANSION_DENIED` ne peut être contourné par la création d'une version numériquement supérieure. La liste canonique des reason_code est dans le [design technique](technical-design.md). Les schemas du dossier sont des contrats internes proposés, pas un format de fournisseur déjà pris en charge.
