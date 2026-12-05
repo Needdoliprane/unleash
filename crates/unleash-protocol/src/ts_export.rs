@@ -81,6 +81,16 @@ fn insert_automation_data_types(files: &mut BTreeMap<String, String>, config: &C
         "AutomationDataValidationPolicy",
     );
     insert_ts_type::<crate::dto::workflows_auto::AutomationMode>(files, config, "AutomationMode");
+    insert_ts_type::<crate::workflow_action_catalogue::WorkflowActionCatalogueEntry>(
+        files,
+        config,
+        "WorkflowActionCatalogueEntry",
+    );
+    insert_ts_type::<crate::workflow_action_catalogue::WorkflowActionExecutionSupport>(
+        files,
+        config,
+        "WorkflowActionExecutionSupport",
+    );
 }
 
 /// Génère l'ensemble des fichiers TypeScript avec leur nom et contenu formaté.
@@ -173,6 +183,12 @@ pub fn generate_all_ts_files() -> BTreeMap<String, String> {
         &mut files,
         &config,
         "AgentGovernanceProjection",
+    );
+    insert_ts_type::<crate::dto::RoleModelPolicyRef>(&mut files, &config, "RoleModelPolicyRef");
+    insert_ts_type::<crate::dto::RoleModelPolicyProjection>(
+        &mut files,
+        &config,
+        "RoleModelPolicyProjection",
     );
 
     insert_automation_data_types(&mut files, &config);

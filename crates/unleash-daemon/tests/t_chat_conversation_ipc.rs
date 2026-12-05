@@ -16,8 +16,10 @@ use std::{
 };
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{CommandId, RequestId, Revision};
-use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode};
+use unleash_domain::{CommandId, RequestId, Revision, Sha256Digest};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 type ResultT<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -71,6 +73,80 @@ fn query(id: u128, kind: &str, payload: &Value) -> QueryEnvelope {
         payload: payload.as_object().unwrap().clone(),
     }
 }
+
+// T-F004-005 / REQ-ORCH-005 — fidélité des références durables du message.
+#[tokio::test]
+async fn t_chat_typed_attachments_keep_version_and_digest_across_restart() -> ResultT {
+    let sandbox = local_test_dir("chat-attachments")?;
+    let data = sandbox.path().join("data");
+    let rdv = sandbox.path().join("rdv");
+    let (handle, mut client) = start(&data, &rdv).await?;
+    let conversation_id = Uuid::from_u128(0x100);
+    let digest = Sha256Digest::from_bytes(b"workflow version fixture").as_prefixed_str();
+    let citation = "evidence:qualification-snapshot";
+    let attachments = json!([
+        {"kind":"workflow_version", "id":"workflow:fixture:7", "version":"7", "digest":digest},
+        {"kind":"evidence", "id":"report:fixture", "digest":digest},
+        {"kind":"workflow_version", "id":"workflow:fixture:8", "version":digest},
+        {"kind":"project", "id":"project:fixture"},
+    ]);
+    let request = command(
+        &client,
+        0x101,
+        "SendHumanMessage",
+        conversation_id,
+        0,
+        &json!({
+            "conversation_id": conversation_id,
+            "body": "Références versionnées promises avec leurs empreintes",
+            "audience": "project",
+            "attachments": attachments,
+            "citations": [citation],
+        }),
+    );
+    let receipt = client.send_command(&request).await?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    let message_id: Uuid = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .parse()?;
+    let mut expected = attachments;
+    expected.as_array_mut().unwrap().push(json!({
+        "kind": "citation", "id": citation, "version": citation,
+    }));
+    let first = client
+        .query(&query(
+            0x102,
+            "GetConversation",
+            &json!({"conversation_id":conversation_id}),
+        ))
+        .await?;
+    assert_eq!(
+        first.result["messages"][0]["message_id"],
+        message_id.to_string()
+    );
+    assert_eq!(first.result["messages"][0]["attachments"], expected);
+    assert_eq!(first.result["assistant_turns"], json!([]));
+    handle.shutdown_graceful("chat attachments restart").await?;
+
+    let (handle, mut client) = start(&data, &rdv).await?;
+    let restored = client
+        .query(&query(
+            0x103,
+            "GetMessage",
+            &json!({"message_id":message_id,"conversation_id":conversation_id}),
+        ))
+        .await?;
+    assert_eq!(restored.result, first.result["messages"][0]);
+    handle
+        .shutdown_graceful("chat attachments complete")
+        .await?;
+    Ok(())
+}
+
 async fn start(
     data: &std::path::Path,
     rdv: &std::path::Path,

@@ -282,7 +282,7 @@ pub use evidence_claims::{
 pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
 pub use workflow_late_binding::{LateSlotBindingCommit, LateSlotBindingRequest};
-pub use workflow_publication::PreparedWorkflowPublication;
+pub use workflow_publication::{PreparedWorkflowPublication, qualified_local_workflow_actions};
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::{
     AutomationRunMetadataProjection, ForEachCursorProjection, ReplayActionProjection,

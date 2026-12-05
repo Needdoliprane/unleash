@@ -696,6 +696,10 @@ pub struct ListWorkflowsResponse {
     /// Curseur de page suivante.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Read-only qualified action coordinates, present for the draft-list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_catalogue:
+        Option<Vec<crate::workflow_action_catalogue::WorkflowActionCatalogueEntry>>,
 }
 
 /// Requête fermée `GetWorkflowSimulation` (F006).

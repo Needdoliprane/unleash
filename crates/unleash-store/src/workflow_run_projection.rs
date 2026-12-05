@@ -23,6 +23,9 @@ use unleash_protocol::workflow_step::{
 
 use crate::{DaemonStateRow, StoreConfig, StoreError, commands, workflow_run_plan};
 
+#[path = "workflow_run_step_facts.rs"]
+mod step_facts;
+
 /// Durable automation binding metadata associated with an operational run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutomationRunMetadataProjection {
@@ -110,6 +113,9 @@ pub struct ReplayActionProjection {
     pub fence: i64,
     /// Action revision.
     pub revision: i64,
+    /// Elapsed milliseconds from retained dispatch to the observed result of this same action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Durable run coordinates and immutable preparation, read in one snapshot.
@@ -142,7 +148,7 @@ pub struct WorkflowRunProjection {
     pub steps: Vec<WorkflowStepProjection>,
     /// Completeness and bound of the included durable activations.
     pub steps_coverage: WorkflowStepsCoverage,
-    /// Retained local terminal event that explicitly identifies a definition node.
+    /// Retained run outcome that explicitly identifies a definition node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_observation: Option<WorkflowTerminalObservation>,
     /// Durable `for_each` iteration cursors when active on the run.
@@ -211,9 +217,10 @@ pub(crate) fn get_run_conn(
             bundle_hash: effective_bundle_hash,
         },
     )?;
-    let replay = load_replay_run_projection_details(conn, run)?;
-    let (steps, steps_coverage) = load_step_projection(conn, run)?;
-    let terminal_observation = load_terminal_observation(conn, run)?;
+    let replay = load_replay_run_projection_details(conn, run, project)?;
+    let (mut steps, steps_coverage) = load_step_projection(conn, run)?;
+    step_facts::project_facts(conn, run, project, &mut steps)?;
+    let terminal_observation = load_terminal_observation(conn, run, project)?;
     Ok(WorkflowRunProjection {
         run_id: run,
         project_id: project,
@@ -277,6 +284,9 @@ fn load_step_projection(
                 StoreError::InvariantViolation(format!("État d'étape stocké invalide : {error}"))
             })?,
             revision: projection_revision(row.get(6)?)?,
+            duration_ms: None,
+            approval_required: None,
+            failure_code: None,
         };
         step.validate_wire().map_err(|error| {
             StoreError::InvariantViolation(format!("Activation d'étape stockée invalide : {error}"))
@@ -307,15 +317,16 @@ fn projection_revision(value: i64) -> Result<Revision, StoreError> {
 fn load_terminal_observation(
     conn: &Connection,
     run: RunId,
+    project: ProjectId,
 ) -> Result<Option<WorkflowTerminalObservation>, StoreError> {
     let row = conn
         .query_row(
             "SELECT event_id,aggregate_revision,occurred_at_ms,payload_json
-         FROM events WHERE aggregate_type='workflow_run' AND aggregate_id=?1
+         FROM events WHERE aggregate_type='workflow_run' AND aggregate_id=?1 AND project_id=?2
            AND event_type='RunTerminated' AND payload_state='full'
            AND json_type(payload_json,'$.definition_node_id')='text'
          ORDER BY sequence DESC LIMIT 1",
-            [run.to_string()],
+            params![run.to_string(), project.to_string()],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -359,6 +370,7 @@ fn load_terminal_observation(
         code: payload
             .get("code")
             .and_then(Value::as_str)
+            .or_else(|| payload.get("reason").and_then(Value::as_str))
             .map(str::to_owned),
         message: payload
             .get("message")
@@ -381,6 +393,7 @@ struct ReplayRunProjectionDetails {
 fn load_replay_run_projection_details(
     conn: &Connection,
     run: RunId,
+    project: ProjectId,
 ) -> Result<ReplayRunProjectionDetails, StoreError> {
     let run_str = run.to_string();
     let automation = conn
@@ -455,7 +468,7 @@ fn load_replay_run_projection_details(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let replay_actions = load_replay_action_projection(conn, &run_str)?;
+    let replay_actions = load_replay_action_projection(conn, &run_str, project)?;
     Ok(ReplayRunProjectionDetails {
         automation,
         for_each_cursors,
@@ -467,22 +480,36 @@ fn load_replay_run_projection_details(
 fn load_replay_action_projection(
     conn: &Connection,
     run: &str,
+    project: ProjectId,
 ) -> Result<Vec<ReplayActionProjection>, StoreError> {
     let mut act_stmt = conn.prepare(
         "SELECT a.action_id, COALESCE(a.step_id, ''), COALESCE(a.replay_worker_id, ''), a.action_type,
                 a.provider_idempotency_key, a.state, a.fence, a.revision,
-                (SELECT json_extract(e.payload_json,'$.definition_node_id')
-                 FROM events e WHERE e.aggregate_type='action' AND e.aggregate_id=a.action_id
-                   AND e.event_type='ActionDispatchStarted' AND e.payload_state='full'
-                   AND json_extract(e.payload_json,'$.run_id')=a.run_id
-                   AND json_extract(e.payload_json,'$.step_id')=a.step_id
-                   AND json_type(e.payload_json,'$.definition_node_id')='text'
-                   AND length(trim(json_extract(e.payload_json,'$.definition_node_id')))>0
-                 ORDER BY e.sequence LIMIT 1)
-         FROM actions a WHERE a.run_id = ?1 AND a.origin_kind = 'replay' ORDER BY a.rowid",
+                CASE WHEN json_type(d.payload_json,'$.definition_node_id')='text'
+                          AND length(trim(json_extract(d.payload_json,'$.definition_node_id')))>0
+                     THEN json_extract(d.payload_json,'$.definition_node_id') END,
+                d.occurred_at_ms, e.occurred_at_ms
+         FROM actions a
+         LEFT JOIN events d ON d.aggregate_type='action' AND d.aggregate_id=a.action_id
+           AND d.aggregate_revision=1 AND d.event_ordinal=0 AND d.project_id=?2
+           AND d.event_type='ActionDispatchStarted' AND d.payload_state='full'
+           AND json_extract(d.payload_json,'$.run_id')=a.run_id
+           AND json_extract(d.payload_json,'$.step_id')=a.step_id
+         LEFT JOIN events e ON e.aggregate_type='action' AND e.aggregate_id=a.action_id
+           AND e.aggregate_revision=a.revision AND e.event_ordinal=0 AND e.project_id=?2
+           AND e.stream_id=d.stream_id AND e.sequence>d.sequence AND e.payload_state='full'
+           AND (e.event_type='ActionObservedSuccess' AND a.state='observed_success'
+                OR e.event_type='ActionObservedFailure' AND a.state='observed_failure')
+           AND json_extract(e.payload_json,'$.run_id')=a.run_id
+           AND json_extract(e.payload_json,'$.step_id')=a.step_id
+           AND json_extract(e.payload_json,'$.state')=a.state
+           AND json_extract(d.payload_json,'$.fence')=a.fence
+         WHERE a.run_id=?1 AND a.origin_kind='replay' ORDER BY a.rowid",
     )?;
     let mut replay_actions = act_stmt
-        .query_map([run], |row| {
+        .query_map(params![run, project.to_string()], |row| {
+            let started_at: Option<i64> = row.get(9)?;
+            let finished_at: Option<i64> = row.get(10)?;
             Ok(ReplayActionProjection {
                 outputs: None,
                 definition_node_id: row.get(8)?,
@@ -494,6 +521,9 @@ fn load_replay_action_projection(
                 state: row.get(5)?,
                 fence: row.get(6)?,
                 revision: row.get(7)?,
+                duration_ms: started_at
+                    .zip(finished_at)
+                    .and_then(|(started, finished)| step_facts::elapsed_ms(started, finished)),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

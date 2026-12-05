@@ -32,6 +32,7 @@ pub mod strict_json;
 pub mod terminal_reconcile;
 pub mod ts_export;
 mod wire_object;
+pub mod workflow_action_catalogue;
 pub mod workflow_draft;
 pub mod workflow_publication;
 pub mod workflow_run;

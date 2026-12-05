@@ -30,4 +30,16 @@ state: "ready" | "queued" | "running" | "waiting_evidence" | "awaiting_decision"
 /**
  * Revision of this activation in the same snapshot as the run.
  */
-revision: number, };
+revision: number, 
+/**
+ * Elapsed milliseconds between a retained start and finish of the same execution attempt.
+ */
+duration_ms?: number, 
+/**
+ * A broker action linked to this step is currently awaiting human approval.
+ */
+approval_required?: true, 
+/**
+ * Public code retained for a failure of this exact activation.
+ */
+failure_code?: string, };

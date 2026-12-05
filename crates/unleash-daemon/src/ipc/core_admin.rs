@@ -3656,6 +3656,7 @@ fn read_discover_terminals_conn(
 ) -> Result<Result<DiscoverTerminalsResponse, IpcError>, StoreError> {
     let include_exited_flag = i64::from(input.include_exited == Some(true));
     let mission_str = input.mission_id.map(|id| id.to_string());
+    let agent_str = input.agent_id.map(|id| id.to_string());
     let mut stmt = conn.prepare(
         "SELECT t.terminal_id, t.process_id, p.process_run_uuid, t.mission_id,
                 t.owner_agent_id, t.purpose_key, t.rows, t.cols, t.lease_id,
@@ -3667,9 +3668,23 @@ fn read_discover_terminals_conn(
          JOIN resource_leases l ON l.lease_id = t.lease_id
          WHERE (?1 IS NULL OR t.mission_id = ?1)
            AND (?2 = 1 OR t.state NOT IN ('exited', 'unavailable'))
+           AND (?3 IS NULL OR EXISTS (
+               SELECT 1 FROM agents a
+                WHERE a.agent_id = ?3 AND a.project_id = m.project_id
+                  AND (t.owner_agent_id = a.agent_id OR EXISTS (
+                      SELECT 1 FROM mission_assignments ma
+                       WHERE ma.agent_id = a.agent_id
+                         AND ma.mission_id = t.mission_id
+                         AND ma.state = 'active'
+                  ))
+           ))
          ORDER BY t.terminal_id ASC",
     )?;
-    let mut rows = stmt.query(rusqlite::params![mission_str, include_exited_flag])?;
+    let mut rows = stmt.query(rusqlite::params![
+        mission_str,
+        include_exited_flag,
+        agent_str
+    ])?;
     let mut filtered = Vec::new();
     while let Some(r) = rows.next()? {
         let proj_s: String = r.get(16)?;

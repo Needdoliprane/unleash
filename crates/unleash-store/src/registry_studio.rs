@@ -20,6 +20,7 @@ use unleash_domain::{
     ActorId, AuthorityGeneration, CommandId, DiscoveryReceiptId, DraftId, ProjectId, RequestId,
     Revision, Sha256Digest, TimestampMs,
 };
+use unleash_protocol::dto::RoleModelPolicyProjection;
 use unleash_protocol::{CommandReceipt, ReasonCode, ReceiptState, Sensitivity, canonical_sha256};
 use uuid::Uuid;
 
@@ -969,6 +970,32 @@ impl UnleashStore {
         let config = self.config().clone();
         self.project_snapshot(move |conn| {
             read_version_detail_conn(conn, &config, &query, StudioEntryKind::Role)
+        })
+    }
+
+    /// Lit les métadonnées et la politique modèle déclarée par la version exacte du rôle.
+    ///
+    /// # Errors
+    /// Retourne une erreur de lecture si la version ou le contenu vérifié est inaccessible.
+    pub fn get_role_version_model_policy(
+        &self,
+        registry_version_id: String,
+    ) -> Result<
+        SnapshotProjection<(RegistryVersionRecord, Option<RoleModelPolicyProjection>)>,
+        StoreError,
+    > {
+        let config = self.config().clone();
+        self.project_snapshot(move |conn| {
+            let version =
+                read_version_record_conn(conn, &registry_version_id, Some(StudioEntryKind::Role))?;
+            let policy = if version.publication_state == PublicationState::Revoked {
+                None
+            } else {
+                let document =
+                    crate::task_assignment::read_document(conn, &config, version.content_hash)?;
+                crate::role_model_policy::project_declared_role_policy(&document)
+            };
+            Ok((version, policy))
         })
     }
 

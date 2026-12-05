@@ -24,6 +24,33 @@ fn t_f005_008_step_wire_accepts_exact_coordinates() {
 }
 
 #[test]
+fn t_f005_008_step_wire_accepts_retained_facts() {
+    let mut source = step();
+    let fields = source.as_object_mut().expect("workflow step object");
+    fields.insert("state".into(), json!("failed"));
+    fields.insert("duration_ms".into(), json!(0));
+    fields.insert("failure_code".into(), json!("CONTRACT_VIOLATION"));
+    let parsed = serde_json::from_value::<WorkflowStepProjection>(source.clone())
+        .expect("exact same-attempt duration and observed failure");
+    assert_eq!(
+        serde_json::to_value(parsed).expect("serializable observation"),
+        source
+    );
+
+    let mut pending = step();
+    pending
+        .as_object_mut()
+        .expect("workflow step object")
+        .insert("approval_required".into(), json!(true));
+    let parsed = serde_json::from_value::<WorkflowStepProjection>(pending.clone())
+        .expect("observed broker approval requirement");
+    assert_eq!(
+        serde_json::to_value(parsed).expect("serializable observation"),
+        pending
+    );
+}
+
+#[test]
 fn t_f005_008_step_wire_rejects_unknown_fields_and_invalid_coordinates() {
     for (field, value) in [
         ("extra", json!(true)),
@@ -33,6 +60,13 @@ fn t_f005_008_step_wire_rejects_unknown_fields_and_invalid_coordinates() {
         ("revision", json!(9_007_199_254_740_992_u64)),
         ("step_id", json!("00000000-0000-0000-0000-000000000000")),
         ("definition_node_id", json!(" ")),
+        ("duration_ms", json!(-1)),
+        ("duration_ms", json!(null)),
+        ("duration_ms", json!(9_007_199_254_740_992_u64)),
+        ("approval_required", json!(false)),
+        ("approval_required", json!(null)),
+        ("failure_code", json!(" ")),
+        ("failure_code", json!(null)),
     ] {
         let mut source = step();
         source

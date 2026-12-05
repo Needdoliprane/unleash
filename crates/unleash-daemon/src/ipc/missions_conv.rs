@@ -1983,11 +1983,12 @@ fn project_message(rec: ConversationMessageRecord) -> ConversationMessageProject
         .attachments
         .into_iter()
         .map(|att| {
-            let digest = att.label.parse::<Sha256Digest>().ok();
-            let version = if digest.is_none() && !att.label.is_empty() {
-                Some(att.label)
+            let (version, digest) = if att.version.is_some() || att.digest.is_some() {
+                (att.version, att.digest)
             } else {
-                None
+                let digest = att.label.parse::<Sha256Digest>().ok();
+                let version = (digest.is_none() && !att.label.is_empty()).then_some(att.label);
+                (version, digest)
             };
             TypedRef {
                 kind: att.kind,
@@ -4531,11 +4532,9 @@ fn build_message_attachments(payload: &SendHumanMessagePayload) -> Vec<MessageAt
         .map(|att| MessageAttachment {
             kind: att.kind.clone(),
             target_ref: att.id.clone(),
-            label: att
-                .digest
-                .map(|d| d.as_prefixed_str())
-                .or_else(|| att.version.clone())
-                .unwrap_or_default(),
+            label: String::new(),
+            version: att.version.clone(),
+            digest: att.digest,
         })
         .collect();
     for cit in &payload.citations {
@@ -4543,6 +4542,8 @@ fn build_message_attachments(payload: &SendHumanMessagePayload) -> Vec<MessageAt
             kind: String::from("citation"),
             target_ref: cit.clone(),
             label: cit.clone(),
+            version: None,
+            digest: None,
         });
     }
     attachments
@@ -6461,6 +6462,44 @@ mod tests {
     use unleash_testkit::local_test_dir;
 
     use super::*;
+
+    #[test]
+    fn t_chat_attachment_projection_reads_existing_and_exact_records()
+    -> Result<(), serde_json::Error> {
+        let digest = Sha256Digest::from_bytes(b"attachment fixture").as_prefixed_str();
+        let stored = json!([
+            {"kind":"workflow_version", "target_ref":"workflow:old", "label":digest},
+            {"kind":"evidence", "target_ref":"report:old", "label":"2"},
+            {"kind":"workflow_version", "target_ref":"workflow:new", "label":"",
+                "version":"7", "digest":digest},
+        ]);
+        let attachments: Vec<MessageAttachment> = serde_json::from_value(stored.clone())?;
+        assert_eq!(serde_json::to_value(&attachments)?, stored);
+        let message = project_message(ConversationMessageRecord {
+            message_id: Uuid::from_u128(1),
+            conversation_id: Uuid::from_u128(2),
+            sender_principal_id: String::from("uid:0"),
+            recipient_agent_id: None,
+            audience: StoreMessageAudience::Project,
+            body_text: String::from("Références persistées"),
+            attachments,
+            visible_to_n2: false,
+            needs_processing: false,
+            scheduled_invocation_id: None,
+            causation_event_id: None,
+            command_receipt_id: None,
+            created_at_ms: unleash_domain::TimestampMs::new(1),
+        });
+        assert_eq!(
+            serde_json::to_value(message.attachments)?,
+            json!([
+                {"kind":"workflow_version", "id":"workflow:old", "digest":digest},
+                {"kind":"evidence", "id":"report:old", "version":"2"},
+                {"kind":"workflow_version", "id":"workflow:new", "version":"7", "digest":digest},
+            ])
+        );
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct FailOnPrepPinCutpoint(AtomicBool);

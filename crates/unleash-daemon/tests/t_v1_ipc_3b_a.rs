@@ -671,6 +671,9 @@ struct CoreFixtureIds {
     wt_b_dir: PathBuf,
     mission_a: MissionId,
     mission_b: MissionId,
+    assigned_a: AgentId,
+    superseded_a: AgentId,
+    assigned_b: AgentId,
     run_a: RunId,
     sess_a: SessionId,
     man_a1: ManifestId,
@@ -916,6 +919,25 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
                 )?;
             }
 
+            for (assignment_id, mission_id, agent_id, project_id, state) in [
+                (0x3ba2_0044, mission_a, n1_a, PROJECT_A, "active"),
+                (0x3ba2_0045, mission_a, n2_a, PROJECT_A, "superseded"),
+                (0x3ba2_0046, mission_b, n1_b, PROJECT_B, "active"),
+            ] {
+                tx.execute(
+                    "INSERT INTO mission_assignments(assignment_id, mission_id, agent_id, role_version_id,
+                        scope_id, scope_revision, assignment_epoch, state, revision)
+                     VALUES(?1, ?2, ?3, 'role:dev:v1', ?4, 1, 1, ?5, 1)",
+                    params![
+                        Uuid::from_u128(assignment_id).to_string(),
+                        mission_id.to_string(),
+                        agent_id.to_string(),
+                        project_id.to_string(),
+                        state,
+                    ],
+                )?;
+            }
+
             tx.execute(
                 "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, selection_reason, effective_bundle_hash, state, revision, started_at_ms)
                  VALUES(?1, ?2, 'wfv-core-1', 'fixture', ?3, 'running', 1, ?4)",
@@ -1037,6 +1059,9 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
         wt_b_dir,
         mission_a,
         mission_b,
+        assigned_a: n1_a,
+        superseded_a: n2_a,
+        assigned_b: n1_b,
         run_a,
         sess_a,
         man_a1: manifest_left_a1,
@@ -1246,6 +1271,45 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         .await;
     assert!(discovered_b.items.is_empty());
     assert!(discovered_b.next_cursor.is_none());
+
+    let (_, by_agent): (_, DiscoverTerminalsResponse) = h
+        .query_ok(
+            false,
+            "DiscoverTerminals",
+            Some(PROJECT_A),
+            json!({"agent_id": fx.assigned_a, "page_size": 1}),
+        )
+        .await;
+    assert_eq!(by_agent.items.len(), 1);
+    assert_eq!(by_agent.items[0].terminal_id, term_a.to_string());
+    assert!(by_agent.items[0].owner_agent_id.is_none());
+    assert!(by_agent.next_cursor.is_none());
+    for agent_id in [
+        fx.superseded_a,
+        fx.assigned_b,
+        AgentId::from_u128(0x3ba2_ffff),
+    ] {
+        let (_, unrelated): (_, DiscoverTerminalsResponse) = h
+            .query_ok(
+                false,
+                "DiscoverTerminals",
+                None,
+                json!({"agent_id": agent_id}),
+            )
+            .await;
+        assert!(unrelated.items.is_empty());
+        assert!(unrelated.next_cursor.is_none());
+    }
+    let (_, admin_b): (_, DiscoverTerminalsResponse) = h
+        .query_ok(
+            true,
+            "DiscoverTerminals",
+            Some(PROJECT_B),
+            json!({"agent_id": fx.assigned_b}),
+        )
+        .await;
+    assert_eq!(admin_b.items.len(), 1);
+    assert_eq!(admin_b.items[0].terminal_id, term_b.to_string());
 
     // 9. GetWorktree
     let (_, wt_clean_r): (_, GetWorktreeResponse) = h

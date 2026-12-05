@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use unleash_domain::{
-    DaemonMode, LeaseId, MissionId, OperationId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId,
-    Sha256Digest, TerminalId,
+    AgentId, DaemonMode, LeaseId, MissionId, OperationId, ProcessId, ProcessRunUuid, ProjectId,
+    ReceiptId, Sha256Digest, TerminalId,
 };
 
 use crate::dto::{IsolationMode, ScopeKind};
@@ -684,6 +684,9 @@ pub struct DiscoverTerminalsQuery {
     /// Filtre mission optionnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission_id: Option<MissionId>,
+    /// Agent propriétaire du terminal ou activement affecté à sa mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
     /// Inclure les sessions de terminal déjà terminées.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_exited: Option<bool>,

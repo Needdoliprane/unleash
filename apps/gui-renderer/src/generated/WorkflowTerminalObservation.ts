@@ -30,10 +30,10 @@ observed_at_ms: number,
  */
 revision: number, 
 /**
- * Machine-readable error code retained by a failing local entry.
+ * Machine-readable code or reason retained by the terminal event.
  */
 code?: string | null, 
 /**
- * Inert diagnostic text retained by the local entry.
+ * Inert diagnostic text retained by the terminal event.
  */
 message?: string | null, };

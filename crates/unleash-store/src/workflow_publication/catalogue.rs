@@ -470,6 +470,15 @@ const QUALIFIED_LOCAL_ACTIONS: &[&str] = &[
     "workflow.step.execute",
 ];
 
+/// Exact local action coordinates recognized by publication (`REQ-COMP-003`).
+///
+/// Recognition does not establish implementation availability or authorize dispatch.
+pub fn qualified_local_workflow_actions() -> impl Iterator<Item = (&'static str, u64)> {
+    QUALIFIED_LOCAL_ACTIONS
+        .iter()
+        .map(|operation_id| (*operation_id, 1))
+}
+
 fn ensure_intent_questions_resolved(
     conn: &Connection,
     project: ProjectId,
@@ -549,11 +558,10 @@ fn supports_bindingless_builtin_action(definition: &Definition, node: &Value) ->
         WorkflowValidationProfile::V1_1 | WorkflowValidationProfile::V1_2
     ) && definition.bindings.is_empty()
         && definition.model_policy.as_deref() == Some("forbidden")
-        && node.pointer("/operation/version").and_then(Value::as_u64) == Some(1)
-        && node
-            .pointer("/operation/id")
-            .and_then(Value::as_str)
-            .is_some_and(|op_id| QUALIFIED_LOCAL_ACTIONS.contains(&op_id))
+        && qualified_local_workflow_actions().any(|(operation_id, version)| {
+            node.pointer("/operation/version").and_then(Value::as_u64) == Some(version)
+                && node.pointer("/operation/id").and_then(Value::as_str) == Some(operation_id)
+        })
 }
 
 fn verify_nodes(definition: &Definition) -> Result<(), StoreError> {

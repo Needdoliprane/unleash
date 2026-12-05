@@ -3898,6 +3898,9 @@ fn tx_fail_replay_run(
             "state": failed.to_string(),
             "code": code,
             "message": message,
+            "step_id": row.step_id,
+            "replay_worker_id": row.replay_worker_id,
+            "fence": reservation_lease.map(|(_, _, fence)| fence),
             "ended_at_ms": now,
         }),
     )

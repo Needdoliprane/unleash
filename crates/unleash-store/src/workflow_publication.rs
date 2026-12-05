@@ -5,6 +5,7 @@ mod catalogue;
 mod history;
 
 pub(crate) use catalogue::Manifest;
+pub use catalogue::qualified_local_workflow_actions;
 
 use std::collections::HashSet;
 

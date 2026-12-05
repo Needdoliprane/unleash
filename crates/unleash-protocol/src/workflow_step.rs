@@ -35,6 +35,18 @@ pub struct WorkflowStepProjection {
     /// Revision of this activation in the same snapshot as the run.
     #[ts(type = "number")]
     pub revision: Revision,
+    /// Elapsed milliseconds between a retained start and finish of the same execution attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub duration_ms: Option<u64>,
+    /// A broker action linked to this step is currently awaiting human approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "true", optional)]
+    pub approval_required: Option<bool>,
+    /// Public code retained for a failure of this exact activation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failure_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -48,13 +60,26 @@ struct RawWorkflowStepProjection {
     step_attempt: u32,
     state: StepState,
     revision: Revision,
+    #[serde(default, deserialize_with = "present")]
+    duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    approval_required: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    failure_code: Option<String>,
+}
+
+// Optional observation fields are omitted when absent. Explicit null is outside the wire contract.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl WorkflowStepProjection {
     /// Checks exact JSON integer bounds and the durable activation coordinates.
     ///
     /// # Errors
-    /// Refuses nil identifiers, an empty node identity, a zero attempt or an inexact revision.
+    /// Refuses invalid coordinates, inexact JSON integers and inconsistent observations.
     pub fn validate_wire(&self) -> Result<(), &'static str> {
         if self.step_id.as_uuid().is_nil()
             || self.iteration_id.is_some_and(|id| id.as_uuid().is_nil())
@@ -69,6 +94,22 @@ impl WorkflowStepProjection {
         }
         if self.revision.as_u64() > MAX_WIRE_REVISION {
             return Err("revision must be at most 2^53 - 1");
+        }
+        if self
+            .duration_ms
+            .is_some_and(|duration| duration > MAX_WIRE_REVISION)
+        {
+            return Err("duration_ms must be at most 2^53 - 1");
+        }
+        if self.approval_required == Some(false) {
+            return Err("approval_required must be true when present");
+        }
+        if self
+            .failure_code
+            .as_deref()
+            .is_some_and(|code| self.state != StepState::Failed || code.trim().is_empty())
+        {
+            return Err("failure_code requires an observed failure and a non-empty code");
         }
         Ok(())
     }
@@ -88,6 +129,9 @@ impl TryFrom<WireObject<RawWorkflowStepProjection>> for WorkflowStepProjection {
             step_attempt: raw.step_attempt,
             state: raw.state,
             revision: raw.revision,
+            duration_ms: raw.duration_ms,
+            approval_required: raw.approval_required,
+            failure_code: raw.failure_code,
         };
         value.validate_wire()?;
         Ok(value)
@@ -125,9 +169,9 @@ pub enum WorkflowStepsCoverageStatus {
     Truncated,
 }
 
-/// Durable terminal observation for a local entry that did not create an activation.
+/// Run outcome from a retained terminal event that identifies a definition node.
 ///
-/// The identity belongs to the event ledger. It is never presented as a step identity.
+/// Its event identity refers to the durable ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "WireObject<RawWorkflowTerminalObservation>")]
 pub struct WorkflowTerminalObservation {
@@ -147,11 +191,11 @@ pub struct WorkflowTerminalObservation {
     /// Aggregate revision carried by the observation event.
     #[ts(type = "number")]
     pub revision: Revision,
-    /// Machine-readable error code retained by a failing local entry.
+    /// Machine-readable code or reason retained by the terminal event.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub code: Option<String>,
-    /// Inert diagnostic text retained by the local entry.
+    /// Inert diagnostic text retained by the terminal event.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub message: Option<String>,

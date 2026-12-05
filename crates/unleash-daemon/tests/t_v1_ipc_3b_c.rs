@@ -86,6 +86,82 @@ fn obj(val: Value) -> Map<String, Value> {
     }
 }
 
+// T-F006-003 / REQ-COMP-003: Removing the daemon catalogue or confusing publication
+// support with a runtime implementation must fail through the real IPC query.
+#[tokio::test]
+async fn t_f006_003_empty_workflow_list_exposes_read_only_qualified_action_catalogue() {
+    let root = local_test_dir("action-catalogue").expect("local catalogue test directory");
+    let (handle, mut client) = start_daemon_with_verifier(
+        &root.path().join("data"),
+        &root.path().join("rendezvous"),
+        None,
+    )
+    .await;
+    let query = qry_env(
+        980,
+        None,
+        "ListWorkflows",
+        json!({"visibility": "draft", "page_size": 1}),
+    );
+    let before = client.query(&query).await.expect("empty draft list");
+    let result = serde_json::to_value(&before).expect("serializable catalogue response");
+    assert_eq!(result["result"]["items"], json!([]));
+    let catalogue = result["result"]["action_catalogue"]
+        .as_array()
+        .expect("catalogue available before any draft exists");
+    let observation = catalogue
+        .iter()
+        .find(|item| item["operation_id"] == "demo.data.observe")
+        .expect("real local observation action");
+    assert_eq!(observation["operation_version"], json!(1));
+    assert_eq!(
+        observation["execution_support"],
+        json!("qualified_local_replay")
+    );
+    let publication_only = catalogue
+        .iter()
+        .find(|item| item["operation_id"] == "workflow.input.acquire")
+        .expect("publication catalogue action");
+    assert_eq!(
+        publication_only["execution_support"],
+        json!("publication_only")
+    );
+    let render = catalogue
+        .iter()
+        .find(|item| item["operation_id"] == "demo.data.render")
+        .expect("render availability is explicit");
+    assert_eq!(render["execution_support"], json!("unavailable"));
+    assert!(
+        !render["unavailable_reason"]
+            .as_str()
+            .expect("observed restriction")
+            .is_empty()
+    );
+    assert!(
+        !catalogue
+            .iter()
+            .any(|item| item["operation_id"] == "workflow.clarify.specify")
+    );
+    assert!(
+        !catalogue
+            .iter()
+            .any(|item| item["operation_id"] == "shell.execute")
+    );
+    let after = client.query(&query).await.expect("repeated read-only list");
+    assert_eq!(
+        before.watermark, after.watermark,
+        "catalogue read writes no event"
+    );
+    assert_eq!(
+        before.result, after.result,
+        "stable catalogue independent of pagination"
+    );
+    handle
+        .shutdown_graceful("action catalogue test")
+        .await
+        .expect("shutdown");
+}
+
 fn cmd_id(n: u128) -> CommandId {
     CommandId::from_uuid(Uuid::from_u128(0x3BC0_0000_0000_0000 + n))
 }

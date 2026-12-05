@@ -866,6 +866,10 @@ async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
     );
     let r_cr = cli.send_command(&create_role).await.unwrap();
 
+    let mut role_document: Value =
+        serde_json::from_str(include_str!("../../../.claude/examples/role.json")).unwrap();
+    role_document["role_id"] = json!("role.reviewer");
+    role_document["scope"] = json!({"kind": "project", "owner_id": proj_a});
     let save_role = cmd_env(
         &cli,
         0x122,
@@ -873,7 +877,7 @@ async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
         role_draft_id,
         r_cr.new_revision,
         "SaveRoleDraft",
-        json!({"role_id": "role.reviewer", "content": "Rôle de revue complet"}),
+        json!({"role_id": "role.reviewer", "content": role_document.to_string()}),
     );
     let r_sr = cli.send_command(&save_role).await.unwrap();
 
@@ -938,18 +942,36 @@ async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
         .unwrap()
         .to_owned();
 
-    let gv_role: RegistryVersionProjection = serde_json::from_value(
-        cli.query(&query_env(
+    let gv_role = scoped_a
+        .query(&query_env(
             0x126,
             Some(proj_a),
             "GetRoleVersion",
-            json!({"role_id": "role.reviewer", "version": 1}),
+            json!({"registry_version_id": role_uuid}),
         ))
         .await
         .unwrap()
-        .result,
-    )
-    .unwrap();
+        .result;
+    assert_eq!(
+        gv_role.get("model_policy"),
+        role_document.get("model_policy")
+    );
+    assert!(
+        gv_role.get("instructions_markdown").is_none(),
+        "read the pinned policy without exporting the role"
+    );
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x1261,
+                Some(proj_b),
+                "GetRoleVersion",
+                json!({"registry_version_id": role_uuid}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+    let gv_role: RegistryVersionProjection = serde_json::from_value(gv_role).unwrap();
     assert_eq!(gv_role.version_id, role_uuid);
 
     // SearchRoles + DeprecateRoleVersion + RevokeRoleVersion

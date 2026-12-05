@@ -228,6 +228,96 @@ fn publish_cas_fixture(store: &UnleashStore, bytes: &[u8]) -> Result<Sha256Diges
     Ok(hash)
 }
 
+fn seed_reassignment_role(env: &TestEnv, project: ProjectId) -> Result<String, Box<dyn Error>> {
+    let hash = publish_cas_fixture(&env.store, br#"{"title":"Pinned role"}"#)?;
+    let discovery = seed_discovery_receipt(env, 0x7e001)?;
+    let author = env.user_principal.clone();
+    let role = format!("role:project:{project}:reassignment@1");
+    let version = role.clone();
+    env.store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute("INSERT INTO registry_entries(entry_kind,scope_kind,scope_owner_key,entry_id,state,revision) VALUES('role','project',?1,'reassignment','active',1)", [project.to_string()])?;
+        tx.execute("INSERT INTO evaluation_reports(evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,result,content_hash,created_at_ms) VALUES('reassignment-eval','role','reassignment','[]','fixture','passed',?1,?2)", params![hash.to_string(),now.as_i64()])?;
+        tx.execute("INSERT INTO registry_versions(registry_version_id,entry_kind,scope_kind,scope_owner_key,entry_id,version,schema_version,content_hash,publication_state,author_principal_id,discovery_receipt_id,evaluation_report_id,published_at_ms) VALUES(?1,'role','project',?2,'reassignment',1,1,?3,'published',?4,?5,'reassignment-eval',?6)", params![version,project.to_string(),hash.to_string(),author,discovery.to_string(),now.as_i64()])?;
+        tx.execute("INSERT INTO object_references(reference_id,object_hash,owner_kind,owner_id,source_field,state) VALUES('reassignment-role-ref',?1,'registry_version',?2,'content_hash','live')", params![hash.to_string(),version])?;
+        Ok(())
+    })?;
+    Ok(role)
+}
+
+// T-F004-007 / REQ-ORCH-007: an owner/scope change preserves the exact retained role.
+#[test]
+#[expect(clippy::too_many_lines, reason = "Exercise both role authorities and atomic negative cases on the real Store")]
+fn t_f004_007_reassignment_preserves_role_and_rejects_unavailable_authority() -> TestResult {
+    for mode in ["active", "bootstrap", "deprecated", "revoked", "foreign", "ambiguous", "unretained", "foreign-to-destination", "source-to-foreign", "absent", "unassigned"] {
+        let env = open_test_env()?;
+        let (project, _, mission, _, _, agent) = seed_project_goal_mission_agents(&env)?;
+        let role = seed_reassignment_role(&env, project)?;
+        let role_for_seed = role.clone();
+        env.store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            if mode == "bootstrap" {
+                tx.execute("INSERT INTO object_references(reference_id,object_hash,owner_kind,owner_id,source_field,state) SELECT 'reassignment-bootstrap',content_hash,'agent',?1,'bootstrap_role','live' FROM registry_versions WHERE registry_version_id=?2", params![agent.to_string(),role_for_seed])?;
+            } else if mode != "absent" {
+                let pinned_role = if mode == "unassigned" { "role.unassigned@1" } else { &role_for_seed };
+                tx.execute("INSERT INTO mission_assignments(assignment_id,mission_id,agent_id,role_version_id,scope_id,scope_revision,assignment_epoch,state,revision) VALUES('old-reassignment',?1,?2,?3,'old-scope',7,4,'active',1)",params![mission.to_string(),agent.to_string(),pinned_role])?;
+            }
+            match mode {
+                "deprecated" | "revoked" => { tx.execute("UPDATE registry_versions SET publication_state=?1 WHERE registry_version_id=?2", params![mode,role_for_seed])?; }
+                "foreign" | "foreign-to-destination" => {
+                    let foreign_project = ProjectId::from_u128(0x7e004);
+                    tx.execute("INSERT INTO registry_entries(entry_kind,scope_kind,scope_owner_key,entry_id,state,revision) VALUES('role','project',?1,'reassignment','active',1)",[foreign_project.to_string()])?;
+                    tx.execute("UPDATE registry_versions SET scope_owner_key=?1 WHERE registry_version_id=?2",params![foreign_project.to_string(),role_for_seed])?;
+                }
+                "unretained" => { tx.execute("UPDATE object_references SET state='tombstone' WHERE owner_kind='registry_version' AND owner_id=?1",[&role_for_seed])?; }
+                "ambiguous" => { tx.execute("INSERT INTO missions SELECT 'second-reassignment-mission',goal_id,project_id,owner_kind,owner_user_id,owner_agent_id,completion_policy,leader_agent_id,worktree_id,state,revision FROM missions WHERE mission_id=?1",[mission.to_string()])?; tx.execute("INSERT INTO mission_assignments(assignment_id,mission_id,agent_id,role_version_id,scope_id,scope_revision,assignment_epoch,state,revision) VALUES('ambiguous-reassignment','second-reassignment-mission',?1,'different-role','old-scope',7,5,'active',1)",[agent.to_string()])?; }
+                _ => {}
+            }
+            if matches!(mode,"foreign-to-destination" | "source-to-foreign") {
+                tx.execute("INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms,updated_at_ms) SELECT ?1,'Destination',weight,state,revision,created_at_ms,updated_at_ms FROM projects WHERE project_id=?2",params![ProjectId::from_u128(0x7e004).to_string(),project.to_string()])?;
+                tx.execute("INSERT INTO missions(mission_id,goal_id,project_id,owner_kind,owner_user_id,owner_agent_id,completion_policy,leader_agent_id,worktree_id,state,revision) SELECT ?1,goal_id,?2,owner_kind,owner_user_id,owner_agent_id,completion_policy,NULL,worktree_id,state,revision FROM missions WHERE mission_id=?3",params![MissionId::from_u128(0x7e005).to_string(),ProjectId::from_u128(0x7e004).to_string(),mission.to_string()])?;
+            }
+            Ok(())
+        })?;
+        let before = env.store.get_agent_snapshot(agent, Some(project), None)?.value.role_version_id;
+        let request = RequestAgentReassignmentRequest {
+            actor_id: env.actor.clone(), command_id: CommandId::from_u128(0x7e002),
+            request_id: RequestId::from_u128(0x7e003), authority_generation: env.auth,
+            agent_id: agent, expected_revision: Revision::new(1),
+            new_organization_parent_id: None, new_project_id: Some(if matches!(mode,"foreign-to-destination" | "source-to-foreign") { ProjectId::from_u128(0x7e004) } else { project }),
+            target_mission_id: Some(if matches!(mode,"foreign-to-destination" | "source-to-foreign") { MissionId::from_u128(0x7e005) } else { mission }), role_version_id: None,
+            scope_id: Some("destination-scope".to_owned()), scope_revision: Some(Revision::new(9)),
+            drain_policy: ReassignmentDrainPolicy::SafePoint, reason: "Preserve exact role".to_owned(),
+        };
+        let result = env.store.request_agent_reassignment(request.clone());
+        if matches!(mode, "active" | "bootstrap" | "deprecated" | "absent" | "unassigned") {
+            let result = result?;
+            assert_eq!(result.agent.role_version_id, before, "{mode}: public role changed");
+            assert_eq!(result.agent.revision, Revision::new(2));
+            let expected_epoch = if matches!(mode,"active" | "deprecated" | "unassigned") { 5 } else { 1 };
+            assert_eq!(result.assignment_epoch, Some(expected_epoch));
+            let (stored_role, scope, revision): (String,String,i64) = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT role_version_id,scope_id,scope_revision FROM mission_assignments WHERE agent_id=?1 AND state='active'",[agent.to_string()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?))?;
+            assert_eq!(stored_role, if matches!(mode,"absent" | "unassigned") { "role.unassigned@1" } else { &role });
+            assert_eq!(scope,"destination-scope");
+            assert_eq!(revision,9);
+            let replay = env.store.request_agent_reassignment(request)?;
+            assert!(replay.replayed);
+            assert_eq!(replay.receipt,result.receipt);
+            assert_eq!(replay.agent.role_version_id,before);
+        } else {
+            assert!(matches!(result,Err(StoreError::ContractViolation { .. })),"{mode}: {result:?}");
+            let unchanged = env.store.get_agent_snapshot(agent, Some(project), None)?.value;
+            assert_eq!(unchanged.revision,1);
+            assert_eq!(unchanged.project_id,Some(project));
+            assert_eq!(unchanged.role_version_id,before);
+            let superseded: i64 = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT COUNT(*) FROM mission_assignments WHERE agent_id=?1 AND state='superseded'",[agent.to_string()],|r| r.get(0))?))?;
+            assert_eq!(superseded,0,"{mode}: refusal changed old assignment");
+            let receipts: i64 = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT COUNT(*) FROM command_receipts WHERE command_id=?1",[CommandId::from_u128(0x7e002).to_string()],|r| r.get(0))?))?;
+            assert_eq!(receipts,0,"{mode}: refusal committed a receipt");
+        }
+        env.store.shutdown()?;
+    }
+    Ok(())
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -258,6 +348,8 @@ fn t_f004_conversations_goals_missions_agents_14_ops() -> TestResult {
             kind: "file".to_owned(),
             target_ref: "csv:batch-01".to_owned(),
             label: "Batch 01".to_owned(),
+            version: None,
+            digest: None,
         }],
         visible_to_n2: false,
         needs_processing: true,

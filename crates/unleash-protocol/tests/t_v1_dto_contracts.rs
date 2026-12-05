@@ -396,10 +396,13 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
     // 11. DiscoverTerminals
     assert_roundtrip_and_reject_unknown(&DiscoverTerminalsQuery {
         mission_id: Some(mid),
+        agent_id: Some(AgentId::from_u128(13)),
         include_exited: Some(false),
         page_size: Some(20),
         opaque_cursor: None,
     });
+    let default_filter = serde_json::from_value::<DiscoverTerminalsQuery>(json!({})).unwrap();
+    assert_eq!(default_filter, DiscoverTerminalsQuery::default());
     assert_roundtrip_and_reject_unknown(&DiscoverTerminalsResponse {
         items: vec![TerminalSummaryProjection {
             terminal_id: tid.to_string(),
@@ -1207,6 +1210,7 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
             digest: sample_digest(),
         }],
         next_cursor: None,
+        action_catalogue: None,
     });
     assert_roundtrip_and_reject_unknown(&GetWorkflowSimulationQuery {
         simulation_id: Some(String::from("sim-1")),
@@ -1471,6 +1475,7 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
         discovery_receipt_id: disc_id,
         evaluation_report_id: String::from("er-1"),
         published_at_ms: 1_700_000_000_000,
+        model_policy: None,
     });
     assert_roundtrip_and_reject_unknown(&RegistrySearchResponse {
         items: vec![RegistrySearchItem {

@@ -1179,6 +1179,33 @@ fn seed_native_publication(
     }
 }
 
+/// Précharge le catalogue natif de qualification réutilisé par l’exemple GUI.
+#[allow(dead_code, reason = "Point d’entrée de l’exemple gui_agent_link_catalogue")]
+pub(crate) fn prepare_gui_agent_run_link_catalogue(data_root: &Path) -> Value {
+    let fixture = seed_native_publication(
+        fixture_store_config(data_root),
+        FixtureSkillContract::NativeJsonSha256(1),
+        NativeWorkflowBody::Task,
+    );
+    let document = fixture
+        .draft
+        .payload
+        .get("source")
+        .and_then(|source| source.get("text"))
+        .and_then(Value::as_str)
+        .expect("texte du workflow attaché au brouillon de fixture");
+    json!({
+        "kind": "gui_agent_link_native_catalogue",
+        "project_id": PROJECT,
+        "workflow_document": serde_json::from_str::<Value>(document)
+            .expect("workflow de fixture valide"),
+        "normalized_digest": fixture.digest,
+        "catalogue": fixture.catalogue,
+        "model_policy_id": NATIVE_MODEL_POLICY_ID,
+        "exit_code": 0,
+    })
+}
+
 async fn validate_native_publication(
     data: &Path,
     rendezvous: &Path,
@@ -1401,6 +1428,123 @@ async fn t_f005_001_starts_a_run_with_a_pinned_native_skill() {
     })
     .await
     .expect("relire la tâche et son activation engagées");
+}
+
+#[tokio::test]
+async fn t_f005_008_get_run_follows_the_resolution_of_a_step_approval() {
+    let rendezvous = local_test_dir("f005-approval-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-approval-data").expect("données de fixture");
+    let PreparedNativeRun {
+        config,
+        daemon,
+        mut client,
+        create,
+        receipt: prepared,
+        ..
+    } = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let run = RunId::from_uuid(create.aggregate_id);
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0xa6c0),
+        command_id: CommandId::from_u128(0xa6c0),
+        command_type: "StartRun".to_owned(),
+        expected_revision: prepared.new_revision,
+        payload: Map::new(),
+        ..create.clone()
+    };
+    client.send_command(&start).await.expect("activer la tâche");
+    drop(client);
+    daemon
+        .shutdown_graceful("préparation de l'approbation")
+        .await
+        .expect("arrêter l'incarnation de préparation");
+    drop(daemon);
+
+    let action_id = Uuid::from_u128(0xa6c1);
+    let payload_digest = Sha256Digest::from_bytes(b"fixture workflow approval");
+    let store_config = fixture_store_config(data.path());
+    let step = tokio::task::spawn_blocking(move || {
+        seed_pending_step_approval(store_config, run, action_id, payload_digest)
+    })
+    .await
+    .expect("retenir l'action d'approbation de fixture");
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let pending = client
+        .get_run(RequestId::from_u128(0xa6c2), PROJECT, run)
+        .await
+        .expect("GetRun pendant l'attente de l'accord");
+    let pending = observed_steps(&pending).first().expect("étape activée");
+    assert_eq!(pending.get("step_id"), Some(&json!(step)));
+    assert_eq!(pending.get("approval_required"), Some(&json!(true)));
+
+    let deny = CommandEnvelope {
+        request_id: RequestId::from_u128(0xa6c3),
+        command_id: CommandId::from_u128(0xa6c3),
+        command_type: "ResolveActionApproval".to_owned(),
+        authority_generation: client.hello().authority_generation,
+        aggregate_id: action_id,
+        expected_revision: Revision::new(1),
+        payload: fixture_payload(json!({
+            "action_id": action_id,
+            "approval_scope": "fixture.workflow-write",
+            "payload_digest": payload_digest,
+            "decision": "deny",
+            "reason": "refus de l'opérateur pendant le test local"
+        })),
+        ..create
+    };
+    let resolution = client
+        .send_command(&deny)
+        .await
+        .expect("refus durable par IPC");
+    assert_eq!(resolution.state, ReceiptState::Completed);
+    let resolved = client
+        .get_run(RequestId::from_u128(0xa6c4), PROJECT, run)
+        .await
+        .expect("GetRun après la résolution");
+    let resolved_step = observed_steps(&resolved).first().expect("étape activée");
+    assert_eq!(resolved_step.get("step_id"), Some(&json!(step)));
+    assert!(resolved_step.get("approval_required").is_none());
+    assert!(resolved.watermark.sequence >= resolution.event_cursor.sequence);
+    drop(client);
+    daemon
+        .shutdown_graceful("approbation d'étape vérifiée")
+        .await
+        .expect("arrêter l'incarnation de lecture");
+}
+
+fn observed_steps(detail: &RunDetail) -> &[Value] {
+    detail
+        .result
+        .get("steps")
+        .and_then(Value::as_array)
+        .expect("projection des activations durables")
+}
+
+fn seed_pending_step_approval(
+    config: StoreConfig,
+    run: RunId,
+    action: Uuid,
+    payload: Sha256Digest,
+) -> String {
+    let store = UnleashStore::open(config).expect("ouvrir le Store de fixture");
+    let step = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        let run = run.to_string();
+        let step: String = tx.query_row("SELECT step_id FROM step_instances WHERE run_id=?1", [&run], |r| r.get(0))?;
+        // Only the pending action is seeded. The run, activation, refusal and both reads use IPC.
+        tx.execute(
+            "INSERT INTO actions(action_id,origin_kind,control_principal_id,run_id,step_id,action_type,
+                payload_hash,policy_revision,authority_generation,daemon_epoch,fence,state,
+                reconcile_strategy,revision,created_at_ms,project_id,approval_scope,updated_at_ms)
+             SELECT ?1,'control_plane',?2,?3,?4,'fixture.workflow-write',?5,1,
+                    authority_generation,daemon_epoch,0,'approval_required','observe_then_decide',1,
+                    ?6,?7,'fixture.workflow-write',?6 FROM daemon_state WHERE singleton=1",
+            rusqlite::params![action.to_string(), format!("uid:{}", effective_uid()), run, step,
+                payload.as_prefixed_str(), now.as_i64(), PROJECT.to_string()],
+        )?;
+        Ok(step)
+    }).expect("inscrire une action en attente sur l'étape exacte");
+    store.shutdown().expect("fermer le Store de fixture");
+    step
 }
 
 #[expect(
@@ -2764,6 +2908,19 @@ fn assert_native_sequence_end<'a>(
         task.payload.get("output_sha256"),
         verdict.payload.get("output_sha256")
     );
+    let task_started = single_event("TaskStarted", assignment.task);
+    assert_eq!(
+        task_started.payload.get("attempt_id"),
+        Some(&json!(attempt))
+    );
+    let elapsed = (task.occurred_at - task_started.occurred_at).num_milliseconds();
+    let step = observed_steps(detail)
+        .iter()
+        .find(|step| step.get("step_id") == task.payload.get("step_id"))
+        .expect("GetRun relit le step exact de la tentative");
+    assert_eq!(step.get("duration_ms"), Some(&json!(elapsed)));
+    assert_eq!(step.get("state"), Some(&json!("succeeded")));
+    assert!(step.get("failure_code").is_none());
     let terminal = single_event("RunTerminated", verdict.aggregate_id);
     assert!(
         verdict.sequence < completed.sequence
@@ -2777,6 +2934,14 @@ fn assert_native_sequence_end<'a>(
     );
     assert_eq!(
         terminal.payload.get("reason").and_then(Value::as_str),
+        expected_reason
+    );
+    assert_eq!(
+        detail
+            .result
+            .get("terminal_observation")
+            .and_then(|observation| observation.get("code"))
+            .and_then(Value::as_str),
         expected_reason
     );
     assert_eq!(

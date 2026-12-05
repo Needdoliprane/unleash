@@ -759,6 +759,65 @@ async fn send_query<T: serde::de::DeserializeOwned>(
     (resp, typed)
 }
 
+// T-F004-007 / REQ-ORCH-007: the wire does not choose a new role on reassignment.
+#[tokio::test]
+async fn t_f004_007_reassignment_retains_exact_role_over_ipc_and_restart() {
+    let source = MissionId::from_u128(0x7e100);
+    let destination = MissionId::from_u128(0x7e101);
+    let role = format!("role:project:{PROJECT_A}:reassignment@1");
+    let role_for_seed = role.clone();
+    let mut env = TestDaemon::start_with_seed(SeedMode::FullFixture)
+        .await
+        .restart_with_store_mutation(move |store| {
+            let hash = publish_cas(store, "reassignment-role", br#"{"title":"Pinned role"}"#);
+            let auth = store.active_authority_generation().unwrap();
+            let author = format!("uid:{}",effective_uid());
+            store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                for mission in [source,destination] {
+                    tx.execute("INSERT INTO missions(mission_id,project_id,owner_kind,owner_user_id,completion_policy,leader_agent_id,state,revision) VALUES(?1,?2,'user',?3,'human',?4,'active',1)",params![mission.to_string(),PROJECT_A.to_string(),author,N1_A.to_string()])?;
+                }
+                tx.execute("INSERT INTO discovery_receipts(discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms) VALUES('reassignment-discovery',?1,'create',?2,?3)",params![auth.to_string(),hash.to_string(),now.as_i64()])?;
+                tx.execute("INSERT INTO registry_entries(entry_kind,scope_kind,scope_owner_key,entry_id,state,revision) VALUES('role','project',?1,'reassignment','active',1)",[PROJECT_A.to_string()])?;
+                tx.execute("INSERT INTO evaluation_reports(evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,result,content_hash,created_at_ms) VALUES('reassignment-eval','role','reassignment','[]','fixture','passed',?1,?2)",params![hash.to_string(),now.as_i64()])?;
+                tx.execute("INSERT INTO registry_versions(registry_version_id,entry_kind,scope_kind,scope_owner_key,entry_id,version,schema_version,content_hash,publication_state,author_principal_id,discovery_receipt_id,evaluation_report_id,published_at_ms) VALUES(?1,'role','project',?2,'reassignment',1,1,?3,'published',?4,'reassignment-discovery','reassignment-eval',?5)",params![role_for_seed,PROJECT_A.to_string(),hash.to_string(),author,now.as_i64()])?;
+                tx.execute("INSERT INTO object_references(reference_id,object_hash,owner_kind,owner_id,source_field,state) VALUES('reassignment-role-ref',?1,'registry_version',?2,'content_hash','live')",params![hash.to_string(),role_for_seed])?;
+                tx.execute("INSERT INTO mission_assignments(assignment_id,mission_id,agent_id,role_version_id,scope_id,scope_revision,assignment_epoch,state,revision) VALUES('original-reassignment',?1,?2,?3,'original-scope',7,4,'active',1)",params![source.to_string(),N0_A.to_string(),role_for_seed])?;
+                Ok(())
+            }).unwrap();
+        })
+        .await;
+    let mut client = env.connect(ClientKind::Tui).await;
+    let (_, before): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
+    let expected_role = before["role_version_id"].clone();
+    assert!(!expected_role.is_null());
+    let command = env.cmd("RequestAgentReassignment",Some(PROJECT_A),N0_A.as_uuid(),1,json!({
+        "destination_mission_id":destination,"destination_scope_id":"destination-scope",
+        "drain_policy":"safe_point","reason":"Keep the exact pinned role"
+    }));
+    let receipt = client.send_command(&command).await.unwrap();
+    assert_eq!(receipt.state,ReceiptState::Accepted);
+    let (_, after): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
+    assert_eq!(after["role_version_id"],expected_role,"reassignment lost the retained role");
+    let (_, listed): (_, ListAgentsResponse) = send_query(&mut client,&env.query("ListAgents",Some(PROJECT_A),json!({}))).await;
+    let moved = listed.items.iter().find(|agent|agent.agent_id==N0_A).unwrap();
+    assert_eq!(serde_json::to_value(moved.role_version_id).unwrap(),expected_role);
+    let assignment: (String,String,i64) = {
+        let conn = Connection::open_with_flags(StoreConfig::new(env.data_root()).db_path,OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.query_row("SELECT role_version_id,scope_id,assignment_epoch FROM mission_assignments WHERE agent_id=?1 AND state='active'",[N0_A.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
+    };
+    assert_eq!(assignment,(role,"destination-scope".to_owned(),5));
+    assert_eq!(client.send_command(&command).await.unwrap(),receipt);
+    drop(client);
+    env = env.restart_with_store_mutation(|_| {}).await;
+    let mut client = env.connect(ClientKind::Tui).await;
+    assert_eq!(client.send_command(&command).await.unwrap(),receipt);
+    let (_, reopened): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
+    assert_eq!(reopened["role_version_id"],expected_role);
+    assert_eq!(read_only_query_i64(env.data_root(),"SELECT COUNT(*) FROM mission_assignments WHERE agent_id=?1",&N0_A.to_string()),2);
+    drop(client);
+    env.shutdown().await;
+}
+
 fn expect_remote_err<T: std::fmt::Debug>(res: Result<T, ClientError>) -> IpcError {
     match res {
         Err(ClientError::Remote(err)) => err,

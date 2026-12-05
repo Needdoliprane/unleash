@@ -147,6 +147,12 @@ pub struct MessageAttachment {
     pub target_ref: String,
     /// Libellé affichable.
     pub label: String,
+    /// Version exacte fournie avec la référence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Empreinte exacte fournie avec la référence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<Sha256Digest>,
 }
 
 /// Politique de clôture d'un goal ou d'une mission (`goals`/`missions.completion_policy`).
@@ -415,6 +421,7 @@ pub struct RequestAgentReassignmentRequest {
     /// Nouvelle mission cible éventuelle (crée une nouvelle affectation avec `assignment_epoch` incrémenté).
     pub target_mission_id: Option<MissionId>,
     /// Version de rôle associée à la nouvelle affectation de mission.
+    /// Si omise, conserve la référence exacte déjà retenue par l'agent.
     pub role_version_id: Option<String>,
     /// Identifiant de portée de la nouvelle affectation de mission.
     pub scope_id: Option<String>,
@@ -1854,6 +1861,9 @@ where
                 ),
             });
         }
+        // REQ-ORCH-007: resolve the existing authority before superseding its assignment.
+        let role_version_id =
+            reassignment_role_version_conn(tx, req, current.project_id, next_project)?;
         let prev_epoch: i64 = tx.query_row(
             "SELECT COALESCE(MAX(assignment_epoch), 0)
                FROM mission_assignments
@@ -1869,11 +1879,6 @@ where
             [req.agent_id.to_string()],
         )?;
         let assignment_id = config.id_generator.new_uuid();
-        let role_version_id = req
-            .role_version_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("role.unassigned@1");
         let scope_id = req
             .scope_id
             .as_deref()
@@ -1962,6 +1967,49 @@ where
         reconciling_action_ids,
         replayed: false,
     })
+}
+
+fn reassignment_role_version_conn(
+    conn: &Connection,
+    req: &RequestAgentReassignmentRequest,
+    source_project_id: Option<ProjectId>,
+    destination_project_id: Option<ProjectId>,
+) -> Result<String, StoreError> {
+    if let Some(role) = req.role_version_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Ok(role.to_owned());
+    }
+    if let Some(role) = crate::agent_role_projection::read_agent_role_binding(
+        conn,
+        req.agent_id,
+        source_project_id,
+    )?
+        && (role.scope_kind == "global"
+            || destination_project_id.is_some_and(|project| role.scope_owner_key == project.to_string()))
+    {
+        return Ok(role.registry_version_id);
+    }
+
+    // An unavailable pin is not evidence that the agent had no role. The existing
+    // unassigned marker remains an absence of authority across later moves.
+    let has_role_link: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM mission_assignments
+             WHERE agent_id = ?1 AND state = 'active' AND role_version_id != 'role.unassigned@1'
+         ) OR EXISTS(
+             SELECT 1 FROM object_references
+             WHERE owner_kind = 'agent' AND owner_id = ?1 AND source_field = 'bootstrap_role'
+         )",
+        [req.agent_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if has_role_link {
+        return Err(StoreError::ContractViolation {
+            reason: None,
+            message: "La référence exacte du rôle déjà lié est indisponible dans les portées source et destination"
+                .to_owned(),
+        });
+    }
+    Ok("role.unassigned@1".to_owned())
 }
 
 fn compute_descendant_hierarchy_tx(

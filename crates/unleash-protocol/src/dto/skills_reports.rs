@@ -544,6 +544,29 @@ pub struct RegistryDraftProjection {
     pub revision: u64,
 }
 
+/// Référence exacte de la politique modèle déclarée dans un rôle publié.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct RoleModelPolicyRef {
+    /// Identifiant de politique dans le namespace du rôle.
+    pub id: String,
+    /// Version de politique exigée par ce rôle.
+    #[ts(type = "number")]
+    pub version: u64,
+}
+
+/// Exigences modèle déclarées par une version exacte de rôle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct RoleModelPolicyProjection {
+    /// Politique versionnée de référence.
+    pub policy_ref: RoleModelPolicyRef,
+    /// Capacités demandées par le rôle.
+    pub required_capabilities: Vec<String>,
+    /// Le rôle permet un repli sous réserve des autres politiques applicables.
+    pub fallback_allowed: bool,
+}
+
 /// Projection commune d'une version immuable de registre (`registry_versions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -574,6 +597,9 @@ pub struct RegistryVersionProjection {
     pub evaluation_report_id: String,
     /// Horodatage UTC de publication (millisecondes).
     pub published_at_ms: i64,
+    /// Politique déclarée dans le contenu vérifié d'un rôle publié ou déprécié, si présente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_policy: Option<RoleModelPolicyProjection>,
 }
 
 /// Entrée résumée de recherche de skill ou de rôle (`SearchSkills` / `SearchRoles`).

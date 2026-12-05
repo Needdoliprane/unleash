@@ -12,6 +12,7 @@ use unleash_domain::{
 use unleash_harness::ast::{
     self, ChoiceNode, Definition, ForEachNode, Guard, Node, NodeKind, RepeatNode,
 };
+use unleash_harness::engine::automation::builtin_replay_capabilities;
 use unleash_harness::intent_compiler::{
     IntentCompilationRequest, IntentCompilerError, IntentContextRef, IntentModelConstraint,
     IntentProfileLocality, IntentSynthesisPort, StructuredIntentCompiler,
@@ -24,6 +25,9 @@ use unleash_protocol::dto::workflows_auto::{
     WorkflowListItem, WorkflowSimulationProjection, WorkflowSimulationStatus,
     WorkflowVersionProjection,
 };
+use unleash_protocol::workflow_action_catalogue::{
+    WorkflowActionCatalogueEntry, WorkflowActionExecutionSupport,
+};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, IpcError, MAX_WORKFLOW_DRAFT_BYTES, QueryEnvelope,
     QueryResponse, ReasonCode,
@@ -33,7 +37,9 @@ use unleash_store::workflow_simulations::{
     NormalizeWorkflowDraftRequest, PauseRunRequest, ResumeRunRequest, SimulateWorkflowRequest,
     WorkflowSimulationRecord, WorkflowSimulationStatus as StoreSimStatus, WorkflowSimulationTarget,
 };
-use unleash_store::{SnapshotProjection, StoreError, UnleashStore};
+use unleash_store::{
+    SnapshotProjection, StoreError, UnleashStore, qualified_local_workflow_actions,
+};
 
 use super::MAX_SIMULATION_PATHS;
 use super::common::{
@@ -120,6 +126,8 @@ pub(super) async fn query_list_workflows(
                 ListWorkflowsResponse {
                     items: slice,
                     next_cursor,
+                    action_catalogue: (visibility_filter.as_deref() == Some("draft"))
+                        .then(workflow_action_catalogue),
                 },
                 watermark,
             ))
@@ -136,6 +144,36 @@ pub(super) async fn query_list_workflows(
             cursor,
         },
     )
+}
+
+fn workflow_action_catalogue() -> Vec<WorkflowActionCatalogueEntry> {
+    let replay_capabilities = builtin_replay_capabilities();
+    qualified_local_workflow_actions()
+        .map(|(operation_id, operation_version)| {
+            let (execution_support, unavailable_reason) = if replay_capabilities
+                .iter()
+                .any(|cap| cap.operation_id == operation_id && cap.version == operation_version)
+            {
+                match super::replay_driver::validate_builtin_replay_action_implementation(
+                    operation_id,
+                ) {
+                    Ok(()) => (WorkflowActionExecutionSupport::QualifiedLocalReplay, None),
+                    Err(error) => (
+                        WorkflowActionExecutionSupport::Unavailable,
+                        Some(error.to_string()),
+                    ),
+                }
+            } else {
+                (WorkflowActionExecutionSupport::PublicationOnly, None)
+            };
+            WorkflowActionCatalogueEntry {
+                operation_id: operation_id.to_owned(),
+                operation_version,
+                execution_support,
+                unavailable_reason,
+            }
+        })
+        .collect()
 }
 
 fn list_workflow_draft_items_conn(

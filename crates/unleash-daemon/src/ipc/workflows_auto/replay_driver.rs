@@ -1095,16 +1095,22 @@ impl<'a> DurableReplayPort<'a> {
     }
 }
 
+/// Reuse the dispatch implementation check for the descriptive editor catalogue.
+pub(super) fn validate_builtin_replay_action_implementation(
+    operation_id: &str,
+) -> Result<(), AutomationError> {
+    if operation_id == "demo.data.render" {
+        return Err(AutomationError::ContractViolation {
+            reason: "demo.data.render v1 : aucun producteur de rendu local disponible ; aucun artefact produit".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl ReplayActionPort for DurableReplayPort<'_> {
     fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
-        if self
-            .node_operations
-            .get(leaf_id)
-            .is_some_and(|operation| operation == "demo.data.render")
-        {
-            return Err(AutomationError::ContractViolation {
-                reason: "demo.data.render v1 : aucun producteur de rendu local disponible ; aucun artefact produit".to_owned(),
-            });
+        if let Some(operation) = self.node_operations.get(leaf_id) {
+            validate_builtin_replay_action_implementation(operation)?;
         }
         Ok(())
     }

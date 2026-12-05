@@ -48,10 +48,11 @@ use unleash_protocol::dto::{
     RegistrySearchItem, RegistrySearchResponse, RegistryVersionProjection, ReportDiffEntry,
     ReportFormat as WireReportFormat, ReportRowProjection, ReportSnapshotProjection,
     ReportSummaryItem, RequestSkillEvaluationPayload, RevokeRoleVersionPayload,
-    RevokeSkillVersionPayload, RoleBindingProjection, SaveRoleDraftPayload, SaveSkillDraftPayload,
-    ScopeKind, SearchKnowledgeQuery as WireSearchKnowledgeQuery, SearchKnowledgeResponse,
-    SearchRolesQuery, SearchSkillsQuery, TypedRef, ValidateRolePayload, ValidateSkillPayload,
-    VersionArtifactKind, VersionDiffEntry, VersionDiffResponse, VersionUsageItem,
+    RevokeSkillVersionPayload, RoleBindingProjection, RoleModelPolicyProjection,
+    SaveRoleDraftPayload, SaveSkillDraftPayload, ScopeKind,
+    SearchKnowledgeQuery as WireSearchKnowledgeQuery, SearchKnowledgeResponse, SearchRolesQuery,
+    SearchSkillsQuery, TypedRef, ValidateRolePayload, ValidateSkillPayload, VersionArtifactKind,
+    VersionDiffEntry, VersionDiffResponse, VersionUsageItem,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, GitObjectFormat,
@@ -68,7 +69,7 @@ use unleash_store::knowledge_index::{
 };
 use unleash_store::registry_studio::{
     CreateRegistryDraftRequest, PublicationState, RegistryBundleDocument, RegistryDraftDetail,
-    RegistryScopeKind, RegistryVersionDetail, RegistryVersionRecord, RequestSkillEvaluationRequest,
+    RegistryScopeKind, RegistryVersionRecord, RequestSkillEvaluationRequest,
     SaveRegistryDraftRequest, StudioEntryKind, ValidateRegistryDraftRequest,
 };
 use unleash_store::reports::{
@@ -489,28 +490,31 @@ async fn query_get_studio_version(
                 explicit_project,
             )
         })?;
-        let store_q = unleash_store::registry_studio::GetRegistryVersionQuery {
-            registry_version_id: resolved_id,
-            reject_if_revoked: false,
-            reject_if_deprecated: false,
-        };
-        let detail = if kind == StudioEntryKind::Role {
-            store.get_role_version(store_q)?
+        let (version, model_policy, cursor) = if kind == StudioEntryKind::Role {
+            let snapshot = store.get_role_version_model_policy(resolved_id)?;
+            (snapshot.value.0, snapshot.value.1, snapshot.cursor)
         } else {
-            store.get_skill_version(store_q)?
+            let snapshot = store.get_skill_version(
+                unleash_store::registry_studio::GetRegistryVersionQuery {
+                    registry_version_id: resolved_id,
+                    reject_if_revoked: false,
+                    reject_if_deprecated: false,
+                },
+            )?;
+            (snapshot.value.version, None, snapshot.cursor)
         };
         store.read_snapshot(|conn, _| {
             enforce_registry_read_scope(
                 conn,
-                detail.value.version.scope_kind,
-                &detail.value.version.scope_owner_key,
+                version.scope_kind,
+                &version.scope_owner_key,
                 explicit_project,
                 allowed.as_ref(),
             )
         })?;
         Ok::<_, StoreError>(unleash_store::SnapshotProjection {
-            value: map_version_detail_to_wire(&detail.value),
-            cursor: detail.cursor,
+            value: map_version_to_wire(&version, model_policy),
+            cursor,
         })
     })
     .await
@@ -5441,8 +5445,10 @@ fn map_draft_detail_to_wire(detail: &RegistryDraftDetail) -> RegistryDraftProjec
     }
 }
 
-fn map_version_detail_to_wire(detail: &RegistryVersionDetail) -> RegistryVersionProjection {
-    let v = &detail.version;
+fn map_version_to_wire(
+    v: &RegistryVersionRecord,
+    model_policy: Option<RoleModelPolicyProjection>,
+) -> RegistryVersionProjection {
     RegistryVersionProjection {
         version_id: RegistryVersionId::from_uuid(deterministic_version_uuid(
             &v.registry_version_id,
@@ -5463,6 +5469,7 @@ fn map_version_detail_to_wire(detail: &RegistryVersionDetail) -> RegistryVersion
         discovery_receipt_id: v.discovery_receipt_id,
         evaluation_report_id: v.evaluation_report_id.to_string(),
         published_at_ms: v.published_at_ms.as_i64(),
+        model_policy,
     }
 }
 

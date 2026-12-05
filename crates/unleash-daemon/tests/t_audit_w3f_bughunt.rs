@@ -1904,6 +1904,7 @@ async fn publish_replay_rows_automation(
 struct TestRunProjectionView {
     state: String,
     automation: Option<Value>,
+    steps: Vec<unleash_protocol::workflow_step::WorkflowStepProjection>,
     #[serde(default)]
     for_each_cursors: Vec<TestCursorView>,
     #[serde(default)]
@@ -1922,6 +1923,8 @@ struct TestCursorView {
 
 #[derive(Deserialize)]
 struct TestReplayWorkerView {
+    replay_worker_id: String,
+    step_id: String,
     attempt_ordinal: i64,
     fence: i64,
     state: String,
@@ -1930,6 +1933,7 @@ struct TestReplayWorkerView {
 #[derive(Deserialize)]
 struct TestReplayActionView {
     action_id: String,
+    duration_ms: Option<u64>,
     state: String,
     revision: i64,
     provider_idempotency_key: Option<String>,
@@ -2128,6 +2132,42 @@ async fn t_auto01_publish_import_create_run_start_and_execute_two_rows_via_ipc()
         .unwrap();
     assert_eq!(inv_cnt, 0, "zero agent invocations under mechanical replay");
     assert_eq!(mc_cnt, 0, "zero model calls under model_policy=forbidden");
+    let elapsed = |aggregate: &str, start: &str, end: &str| {
+        let milliseconds = ro
+            .query_row(
+                "SELECT e.occurred_at_ms-s.occurred_at_ms FROM events s JOIN events e
+             ON s.aggregate_id=e.aggregate_id AND s.project_id=e.project_id
+             WHERE s.aggregate_id=?1 AND s.event_type=?2 AND e.event_type=?3",
+                params![aggregate, start, end],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        u64::try_from(milliseconds).unwrap()
+    };
+    let worker = &final_proj.replay_workers[0];
+    let step = final_proj
+        .steps
+        .iter()
+        .find(|step| step.step_id.to_string() == worker.step_id)
+        .unwrap();
+    assert_eq!(
+        step.duration_ms,
+        Some(elapsed(
+            &worker.replay_worker_id,
+            "ReplayWorkerStarted",
+            "ReplayWorkerEnded"
+        ))
+    );
+    for action in &final_proj.replay_actions {
+        assert_eq!(
+            action.duration_ms,
+            Some(elapsed(
+                &action.action_id,
+                "ActionDispatchStarted",
+                "ActionObservedSuccess"
+            ))
+        );
+    }
 }
 
 #[tokio::test]

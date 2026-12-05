@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{AgentId, AuthorityGeneration, ProjectId, Revision, Sha256Digest};
-use unleash_protocol::{CommandEnvelope, ReasonCode, canonical_sha256};
+use unleash_protocol::dto::{RoleModelPolicyProjection, RoleModelPolicyRef};
+use unleash_protocol::{CommandEnvelope, MAX_WIRE_REVISION, ReasonCode, canonical_sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -78,6 +79,45 @@ struct RolePolicy {
     policy_ref: PolicyRef,
     required_capabilities: Vec<String>,
     fallback_allowed: bool,
+}
+
+fn declared_role_policy(document: &Value) -> Result<Option<RolePolicy>, StoreError> {
+    let canonical = document
+        .get("instructions_markdown")
+        .and_then(Value::as_str)
+        .map(unleash_protocol::parse_json_value_strict)
+        .transpose()
+        .map_err(|_| conflict("source role canonical document is unavailable"))?;
+    let outer = document.get("model_policy");
+    let inner = canonical
+        .as_ref()
+        .and_then(|value| value.get("model_policy"));
+    if outer.is_some() && inner.is_some() && outer != inner {
+        return Err(conflict("source role model policies are ambiguous"));
+    }
+    inner
+        .or(outer)
+        .map(|raw| {
+            serde_json::from_value(raw.clone())
+                .map_err(|_| conflict("source role model policy is invalid"))
+        })
+        .transpose()
+}
+
+/// Project the pinned declaration from the verified role, without resolving settings or routing.
+pub(crate) fn project_declared_role_policy(document: &Value) -> Option<RoleModelPolicyProjection> {
+    let policy = declared_role_policy(document).ok().flatten()?;
+    let version = policy.policy_ref.version;
+    (1..=MAX_WIRE_REVISION)
+        .contains(&version)
+        .then(|| RoleModelPolicyProjection {
+            policy_ref: RoleModelPolicyRef {
+                id: policy.policy_ref.id.as_str().to_owned(),
+                version,
+            },
+            required_capabilities: policy.required_capabilities,
+            fallback_allowed: policy.fallback_allowed,
+        })
 }
 
 pub(crate) struct PinnedRolePolicy {
@@ -594,22 +634,8 @@ pub(crate) fn resolve_conversation_role_source(
     let binding = crate::agent_role_projection::read_agent_role_binding(conn, agent, project)?
         .ok_or_else(|| conflict("source role binding is unavailable"))?;
     let document = read_document(conn, config, binding.content_hash)?;
-    let canonical = document
-        .get("instructions_markdown")
-        .and_then(Value::as_str)
-        .map(serde_json::from_str::<Value>)
-        .transpose()
-        .map_err(|_| conflict("source role canonical document is unavailable"))?;
-    let outer = document.get("model_policy");
-    let inner = canonical.as_ref().and_then(|v| v.get("model_policy"));
-    if outer.is_some() && inner.is_some() && outer != inner {
-        return Err(conflict("source role model policies are ambiguous"));
-    }
-    let raw = inner
-        .or(outer)
+    let rule = declared_role_policy(&document)?
         .ok_or_else(|| conflict("source role has no pinned model policy"))?;
-    let rule: RolePolicy = serde_json::from_value(raw.clone())
-        .map_err(|_| conflict("source role model policy is invalid"))?;
     let (scope, scope_id) = match binding.scope_kind.as_str() {
         "global" if binding.scope_owner_key == "global" => {
             (SettingsScopeKind::User, "default".to_owned())
