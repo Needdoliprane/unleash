@@ -323,6 +323,11 @@ pub fn verify_process_identity(
 pub fn verify_process_termination(expected: &OsProcessIdentity) -> Result<bool, PlatformError> {
     match verify_process_identity(expected)? {
         ProcessVerification::Match => {}
+        // A UID change can invalidate control authority while the same kernel
+        // process remains alive. It does not prove physical termination.
+        ProcessVerification::IdentityMismatch { observed }
+            if observed.boot_identity == expected.boot_identity
+                && observed.start_identity == expected.start_identity => {}
         ProcessVerification::BootChanged
         | ProcessVerification::Exited
         | ProcessVerification::IdentityMismatch { .. } => return Ok(true),
@@ -330,7 +335,6 @@ pub fn verify_process_termination(expected: &OsProcessIdentity) -> Result<bool, 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match inspect_process_identity_and_state_os(expected.pid) {
         Ok((observed, terminated)) => Ok(observed.start_identity != expected.start_identity
-            || observed.owner_uid != expected.owner_uid
             || observed.boot_identity != expected.boot_identity
             || terminated),
         Err(PlatformError::ProcessNotFound { .. }) => Ok(true),
@@ -644,6 +648,12 @@ mod tests {
         assert!(
             !verify_process_termination(&changed_group).unwrap(),
             "PGID change does not prove process exit"
+        );
+        let mut changed_owner = identity.clone();
+        changed_owner.owner_uid = identity.owner_uid.wrapping_add(1);
+        assert!(
+            !verify_process_termination(&changed_owner).unwrap(),
+            "a UID mismatch does not prove physical termination"
         );
         child.0.kill().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -41,10 +41,22 @@ pub(super) fn resolve(
         return Ok(None);
     };
     let hash:Option<String>=conn.query_row("SELECT effective_bundle_hash FROM invocations WHERE agent_id=?1 ORDER BY created_at_ms DESC,rowid DESC LIMIT 1",[agent.to_string()],|r|r.get(0)).optional()?;
-    let hash = hash
-        .ok_or_else(|| invalid("source_model_authority_unavailable"))?
-        .parse::<Sha256Digest>()?;
-    let document = crate::task_assignment::read_document(conn, config, hash)?;
+    let (hash, document) = if let Some(hash) = hash {
+        let hash = hash.parse::<Sha256Digest>()?;
+        (
+            hash,
+            crate::task_assignment::read_document(conn, config, hash)?,
+        )
+    } else {
+        let document = crate::role_model_policy::resolve_conversation_role_source(
+            conn,
+            config,
+            agent,
+            req.project_id,
+            profile,
+        )?;
+        (unleash_protocol::canonical_sha256(&document)?, document)
+    };
     let limits: ModelPolicyLimits = serde_json::from_value(
         document
             .get("limits")
@@ -72,6 +84,16 @@ pub(super) fn validate(
     let live:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1 AND project_id IS ?2 AND state IN ('eligible','active','dormant'))",params![source.agent_id.to_string(),project.map(|p|p.to_string())],|r|r.get(0))?;
     if !live {
         return Err(invalid("source_agent_unavailable"));
+    }
+    if source.document.get("kind").and_then(Value::as_str) == Some("conversation_role_source") {
+        let binding =
+            crate::agent_role_projection::read_agent_role_binding(conn, source.agent_id, project)?
+                .ok_or_else(|| invalid("source_role_authority_unavailable"))?;
+        if source.document.get("role_version_id") != Some(&json!(binding.registry_version_id))
+            || source.document.get("role_content_hash") != Some(&json!(binding.content_hash))
+        {
+            return Err(invalid("source_role_authority_changed"));
+        }
     }
     if !crate::role_model_policy::QueuedRolePolicies::default().retained_bundle_is_active(
         conn,

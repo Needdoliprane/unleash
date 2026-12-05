@@ -639,11 +639,15 @@ fn read_queue_snapshot(
         };
         // Recheck the authority carried by workflow task and sealed invocation bundles.
         if let Some(hash) = row.get::<_, Option<String>>(6)? {
-            let allowed = match crate::conversation_turns::admission::bundle_is_active(conn, config, &hash)? {
+            let allowed = match crate::conversation_turns::admission::bundle_is_active(
+                conn, config, &hash,
+            )? {
                 Some(allowed) => allowed,
                 None => policies.allows_admission(conn, config, &hash, candidate.project_id)?,
             };
-            if !allowed { continue; }
+            if !allowed {
+                continue;
+            }
         }
         if matches!(unit, AdmissionUnit::Probe(_)) {
             // The same resolver supplies queued and active scope projections.
@@ -1425,10 +1429,23 @@ where
             amount: 1,
         },
     )?;
-    crate::conversation_turns::admission::on_admitted(tx, config, now, daemon, &AdmissionCommit {
-        unit, revision: next, reservation_id, attempt_id, lease: lease.clone(),
-        event_cursor: EventCursor { stream_id: daemon.stream_id, sequence: Sequence::new(0) },
-    })?;
+    crate::conversation_turns::admission::on_admitted(
+        tx,
+        config,
+        now,
+        daemon,
+        &AdmissionCommit {
+            unit,
+            revision: next,
+            reservation_id,
+            attempt_id,
+            lease: lease.clone(),
+            event_cursor: EventCursor {
+                stream_id: daemon.stream_id,
+                sequence: Sequence::new(0),
+            },
+        },
+    )?;
     for budget in &budgets {
         validate_budget_owner(tx, unit, budget)?;
         tx_reserve_budgets(tx, config.id_generator.as_ref(), budget)?;
@@ -1854,8 +1871,8 @@ pub(crate) fn ensure_no_inflight_local_model_call(
                   JOIN actions a ON a.action_id = m.action_id
                  WHERE m.{column} = ?1
                    AND (
-                       m.state IN ('dispatching', 'in_flight', 'streaming', 'running')
-                       OR a.state IN ('dispatching', 'in_flight', 'cancel_requested')
+                       m.state IN ('dispatching', 'in_flight', 'streaming', 'running', 'outcome_unknown')
+                       OR a.state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
                    )
             )"
         ),

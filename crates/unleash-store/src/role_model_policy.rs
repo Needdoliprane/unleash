@@ -788,3 +788,71 @@ mod tests {
         }
     }
 }
+
+/// Retain the exact source role's model authority for an explicit human conversation.
+/// No invocation, skill preference, fallback or permission is created by this read.
+pub(crate) fn resolve_conversation_role_source(
+    conn: &Connection,
+    config: &StoreConfig,
+    agent: AgentId,
+    project: Option<ProjectId>,
+    profile: &ConfiguredProviderProfile,
+) -> Result<Value, StoreError> {
+    let binding = crate::agent_role_projection::read_agent_role_binding(conn, agent, project)?
+        .ok_or_else(|| conflict("source role binding is unavailable"))?;
+    let document = read_document(conn, config, binding.content_hash)?;
+    let canonical = document
+        .get("instructions_markdown")
+        .and_then(Value::as_str)
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+        .map_err(|_| conflict("source role canonical document is unavailable"))?;
+    let outer = document.get("model_policy");
+    let inner = canonical.as_ref().and_then(|v| v.get("model_policy"));
+    if outer.is_some() && inner.is_some() && outer != inner {
+        return Err(conflict("source role model policies are ambiguous"));
+    }
+    let raw = inner
+        .or(outer)
+        .ok_or_else(|| conflict("source role has no pinned model policy"))?;
+    let rule: RolePolicy = serde_json::from_value(raw.clone())
+        .map_err(|_| conflict("source role model policy is invalid"))?;
+    let (scope, scope_id) = match binding.scope_kind.as_str() {
+        "global" if binding.scope_owner_key == "global" => {
+            (SettingsScopeKind::User, "default".to_owned())
+        }
+        "project" if project.is_some_and(|id| binding.scope_owner_key == id.to_string()) => {
+            (SettingsScopeKind::Project, binding.scope_owner_key)
+        }
+        _ => {
+            return Err(conflict(
+                "source role model policy namespace is unavailable",
+            ));
+        }
+    };
+    let published = resolve_active_version(
+        conn,
+        (scope, &scope_id),
+        &rule.policy_ref.id,
+        rule.policy_ref.version,
+    )?;
+    let policy = PinnedRolePolicy {
+        scope,
+        scope_id,
+        rule,
+        published,
+    };
+    if !policy.allows_profile(profile) {
+        return Err(conflict(
+            "conversation profile is not allowed by the pinned source role",
+        ));
+    }
+    Ok(json!({
+        "kind":"conversation_role_source",
+        "source_agent_id":agent,
+        "role_version_id":binding.registry_version_id,
+        "role_content_hash":binding.content_hash,
+        "role_model_policy":policy.snapshot(),
+        "limits":policy.published.limits()
+    }))
+}

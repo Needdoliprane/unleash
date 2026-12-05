@@ -154,6 +154,14 @@ pub struct ActionInvocationOutcome {
 
 /// Port pur abstrait d'exécution des feuilles `action` d'un replay `for_each`.
 pub trait ReplayActionPort {
+    /// Vérifie que le port sait réellement produire l'opération atteinte, y compris à la reprise.
+    ///
+    /// # Errors
+    /// Retourne une erreur explicite plutôt qu'un succès pour une opération indisponible.
+    fn validate_action_implementation(&self, _leaf_id: &str) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
     /// Sorties métier observées pour cette clé exacte, conservées par le producteur.
     /// Une absence ne transforme jamais le seul état d'effet en résultat métier.
     fn observed_outputs(&self, _effect_key: &str) -> Option<Value> {
@@ -1650,6 +1658,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let key = frame.item_barrier_key(self.workflow_id, leaf_id);
         match self.effect_barrier.state(&key) {
             Some(ActionState::ObservedSuccess) => {
+                self.action_port.validate_action_implementation(leaf_id)?;
                 let mut out = match frame {
                     ExecutionFrame::AfterBatch { summary, .. } => serde_json::json!({
                         "status": "succeeded",
@@ -1663,7 +1672,6 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                         "status": "succeeded",
                         "outputs": {
                             "replayed_confirmed": true,
-                            "mutation_count": 1,
                         },
                     }),
                 };
@@ -1697,6 +1705,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             ) => {}
         }
 
+        self.action_port.validate_action_implementation(leaf_id)?;
         match frame {
             ExecutionFrame::AfterBatch {
                 summary,

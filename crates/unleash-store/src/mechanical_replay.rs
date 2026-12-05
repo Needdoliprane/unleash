@@ -530,6 +530,26 @@ impl UnleashStore {
         self.finish_mechanical_item_action_result(req, None)
     }
 
+    /// Conserve des sorties effectivement observées avec le succès de l'action, sans artefact implicite.
+    ///
+    /// # Errors
+    /// Refuse une sortie non objet, hors borne ou un bail/fence obsolète.
+    pub fn finish_mechanical_item_action_with_outputs(
+        &self,
+        req: FinishMechanicalItemActionRequest,
+        outputs: Value,
+    ) -> Result<EventCursor, StoreError> {
+        if req.outcome_state != "observed_success" || !outputs.is_object() {
+            return Err(invalid(
+                "des sorties observées exigent un succès et un objet",
+            ));
+        }
+        if canonicalize_to_vec(&outputs)?.len() > 64 * 1024 {
+            return Err(invalid("sorties mécaniques au-delà de 64 KiB"));
+        }
+        self.finish_mechanical_item_action_result(req, Some((outputs, None)))
+    }
+
     /// Publie le rapport CAS et ses sorties dans la même transaction que le succès de l'action.
     ///
     /// # Errors
@@ -566,17 +586,17 @@ impl UnleashStore {
             let _ = self.release_pin(&prepared.pin_id);
             return Err(error);
         }
-        self.finish_mechanical_item_action_result(req, Some((outputs, prepared)))
+        self.finish_mechanical_item_action_result(req, Some((outputs, Some(prepared))))
     }
 
     fn finish_mechanical_item_action_result(
         &self,
         req: FinishMechanicalItemActionRequest,
-        result: Option<(Value, PreparedObjectHandle)>,
+        result: Option<(Value, Option<PreparedObjectHandle>)>,
     ) -> Result<EventCursor, StoreError> {
         validate_terminal_action_outcome(&req.outcome_state)?;
         let cfg = self.config().clone();
-        if let Some((_, handle)) = result.as_ref() {
+        if let Some((_, Some(handle))) = result.as_ref() {
             if let Err(error) =
                 verify_object_file_before_publish(&cfg, &handle.relative_path, handle.object_hash)
             {
@@ -584,11 +604,13 @@ impl UnleashStore {
                 return Err(error);
             }
         }
-        let pin = result.as_ref().map(|(_, handle)| handle.pin_id.clone());
+        let pin = result
+            .as_ref()
+            .and_then(|(_, handle)| handle.as_ref().map(|handle| handle.pin_id.clone()));
         let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            if let Some((_, handle)) = result.as_ref() {
+            if let Some((_, Some(handle))) = result.as_ref() {
                 tx_publish_owned_reference(
                     tx,
                     cfg.id_generator.as_ref(),

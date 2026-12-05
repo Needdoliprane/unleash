@@ -56,7 +56,7 @@ fn runtime_at_socket_bytes(root: &Path, bytes: usize) -> PathBuf {
     let root = root.canonicalize().unwrap();
     let padding =
         bytes - root.as_os_str().as_encoded_bytes().len() - HOST_SOCKET_FILENAME.len() - 2;
-    let name = format!("{}{}", "é".repeat(padding / 2), "a".repeat(padding % 2));
+    let name = format!("{}{}", "Ж".repeat(padding / 2), "a".repeat(padding % 2));
     let runtime = root.join(name);
     assert_eq!(
         runtime

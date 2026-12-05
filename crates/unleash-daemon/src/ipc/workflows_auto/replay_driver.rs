@@ -1096,6 +1096,19 @@ impl<'a> DurableReplayPort<'a> {
 }
 
 impl ReplayActionPort for DurableReplayPort<'_> {
+    fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
+        if self
+            .node_operations
+            .get(leaf_id)
+            .is_some_and(|operation| operation == "demo.data.render")
+        {
+            return Err(AutomationError::ContractViolation {
+                reason: "demo.data.render v1 : aucun producteur de rendu local disponible ; aucun artefact produit".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     fn observed_outputs(&self, effect_key: &str) -> Option<Value> {
         self.observed_outputs.get(effect_key).cloned()
     }
@@ -1151,6 +1164,12 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         scope_key: &str,
         effect_key: &str,
     ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.validate_action_implementation(leaf_id)?;
+        let is_observation = self
+            .node_operations
+            .get(leaf_id)
+            .is_some_and(|operation| operation == "demo.data.observe");
+        let mutation_count = u64::from(!is_observation);
         if self.abandoned_keys.contains(effect_key) {
             return Err(AutomationError::PermissionDenied {
                 reason: format!(
@@ -1168,7 +1187,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     business_identity: format!("row-{index}"),
                 },
                 effect: EffectStatus::Succeeded,
-                mutation_count: 1,
+                mutation_count,
             });
         }
         let BeginMechanicalActionOutcome::Dispatched { action_id, .. } =
@@ -1181,31 +1200,39 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     business_identity: format!("row-{index}"),
                 },
                 effect: EffectStatus::Succeeded,
-                mutation_count: 1,
+                mutation_count,
             });
         };
 
-        let cursor_res =
+        let request = FinishMechanicalItemActionRequest {
+            action_id,
+            replay_worker_id: self.worker_id,
+            lease_id: self.lease_id,
+            fence: self.fence,
+            outcome_state: "observed_success".to_owned(),
+            advance_item: None,
+        };
+        let observed_outputs = is_observation.then(|| serde_json::json!({"mutation_count": 0}));
+        let cursor_res = if let Some(outputs) = observed_outputs.as_ref() {
             self.runtime
                 .store
-                .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
-                    action_id,
-                    replay_worker_id: self.worker_id,
-                    lease_id: self.lease_id,
-                    fence: self.fence,
-                    outcome_state: "observed_success".to_owned(),
-                    advance_item: None,
-                });
+                .finish_mechanical_item_action_with_outputs(request, outputs.clone())
+        } else {
+            self.runtime.store.finish_mechanical_item_action(request)
+        };
         let cursor = self.handle_finish_action_result(action_id, cursor_res)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
+        if let Some(outputs) = observed_outputs {
+            self.observed_outputs.insert(effect_key.to_owned(), outputs);
+        }
         Ok(ActionInvocationOutcome {
             target: TargetObservation::UniqueMatch {
                 target_id: format!("replay:{leaf_id}:{index}"),
                 business_identity: format!("row-{index}"),
             },
             effect: EffectStatus::Succeeded,
-            mutation_count: 1,
+            mutation_count,
         })
     }
 
@@ -1262,6 +1289,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         batch: &BatchSummary,
         effect_key: &str,
     ) -> Result<(), AutomationError> {
+        self.validate_action_implementation(leaf_id)?;
         self.checkpoint_poll()?;
         if self.abandoned_keys.contains(effect_key) {
             return Err(AutomationError::PermissionDenied {

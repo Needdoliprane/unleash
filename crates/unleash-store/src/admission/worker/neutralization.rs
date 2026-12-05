@@ -389,8 +389,8 @@ fn has_inflight_model_or_action_conn(
             SELECT 1 FROM model_calls m
             JOIN actions a ON a.action_id = m.action_id
             WHERE m.invocation_id = ?1
-              AND (m.state IN ('dispatching', 'in_flight', 'streaming', 'running')
-                   OR a.state IN ('dispatching', 'in_flight', 'cancel_requested'))
+              AND (m.state IN ('dispatching', 'in_flight', 'streaming', 'running', 'outcome_unknown')
+                   OR a.state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown'))
         )",
         [&inv_s],
         |r| r.get(0),

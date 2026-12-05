@@ -200,7 +200,7 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
         mode,
         stream_id,
     };
-    let mut bench = DriverTestBench {
+    let bench = DriverTestBench {
         _dir,
         caller,
         project,
@@ -367,3 +367,5 @@ fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
         );
     }
 }
+
+include!("replay_demo_truth_tests.rs");

@@ -30,7 +30,7 @@ pub(crate) fn validate_intent(
         || intent.policy_revision.as_u64() != context.policy_revision
         || intent.action_deadline != context.deadline_ms
         || !matches!(intent.cause,BrokerCause::CommandReceipt{receipt_id} if receipt_id.to_string()==receipt)
-        || intent.manifest.get("provenance") != Some(&json!("engine_internal"))
+        || intent.manifest.get("provenance") != Some(&json!({"origin":"engine_internal"}))
         || intent.manifest.get("effects_class") != Some(&json!("model_dispatch"))
     {
         return Err(invalid("conversation_intent_authority_mismatch"));
