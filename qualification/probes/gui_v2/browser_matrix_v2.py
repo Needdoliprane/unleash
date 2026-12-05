@@ -214,6 +214,10 @@ def campaign(args):
                                     settle(session)
                                     session.page.evaluate("document.activeElement?.blur();window.scrollTo(0,0)")
                                     row["dom"]=measure(session.page)
+                                    if row["dom"]["shellTheme"]!=theme:
+                                        raise AssertionError("Rendered theme differs from the requested matrix case")
+                                    if args.renderer_version=="v2" and row["dom"]["observedUiScale"]!=str(scale):
+                                        raise AssertionError("Rendered text scale differs from the requested matrix case")
                                     row["keyboard_walk"]=focus_walk(session.page)
                                     session.page.evaluate("document.activeElement?.blur();window.scrollTo(0,0)")
                                     row["status"]="measured"

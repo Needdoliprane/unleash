@@ -3,7 +3,7 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 
-from browser_measure import measure
+from browser_measure import contrast_text, measure
 from browser_runtime import close_browser
 
 
@@ -16,9 +16,9 @@ class BrowserMeasureTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cleanup=close_browser(cls.browser)
-        if cleanup.get("status") not in ("closed", "already_disconnected"):
-            raise AssertionError(cleanup)
         cls.playwright.stop()
+        if cleanup.get('status')!='closed' or not cleanup.get('os_process_absent'):
+            raise AssertionError('Owned browser cleanup failed: '+str(cleanup))
 
     def setUp(self):
         self.page=self.browser.new_page()
@@ -99,6 +99,38 @@ class BrowserMeasureTests(unittest.TestCase):
         self.assertEqual(len(result["contrastFailures"]),1)
         self.assertEqual(result["contrastFailures"][0]["name"],"Low contrast SVG text")
         self.assertEqual(result["contrastFailures"][0]["foreground"],[170,170,170,1])
+
+    def test_scoped_text_keeps_passing_samples_and_fixed_large_text_threshold(self):
+        self.page.set_content('''<style>body{background:white;color:black}
+            dd{font-size:32px}.translucent{color:rgba(0,0,0,.5)}</style>
+            <section class="proof"><dl><dd>Passing identifier</dd>
+            <dd><code class="translucent">Failing enlarged identifier</code></dd></dl></section>''')
+        global_result=measure(self.page)
+        self.assertEqual(global_result['contrastFailures'],[])
+        scoped=contrast_text(self.page,'.proof dd')
+        self.assertEqual(scoped['matched_elements'],2)
+        self.assertEqual(len(scoped['samples']),2)
+        self.assertEqual(scoped['skipped'],[])
+        self.assertEqual(scoped['samples'][0]['ratio'],21)
+        failing=scoped['samples'][1]
+        self.assertEqual(failing['tag'],'CODE')
+        self.assertEqual(failing['required'],4.5)
+        self.assertFalse(failing['passed'])
+        self.assertEqual(failing['effectiveForeground'],[127.5,127.5,127.5])
+        self.assertGreater(failing['ratio'],3)
+        self.assertLess(failing['ratio'],4.5)
+
+    def test_scoped_text_reports_hidden_and_unresolved_samples_without_passing_them(self):
+        self.page.set_content('''<style>body{background:white;color:black}
+            .faded{opacity:.5}</style><details><summary>Closed</summary><dd>Hidden ID</dd></details>
+            <dl class="faded"><dd>Unresolved ancestor opacity</dd></dl>''')
+        result=contrast_text(self.page,'dd')
+        self.assertEqual(result['matched_elements'],2)
+        self.assertEqual(result['samples'],[])
+        self.assertEqual(len(result['skipped']),2)
+        self.assertEqual(contrast_text(self.page,'.absent')['matched_elements'],0)
+        with self.assertRaises(ValueError):
+            contrast_text(self.page,'dd',0)
 
 
 if __name__=="__main__":

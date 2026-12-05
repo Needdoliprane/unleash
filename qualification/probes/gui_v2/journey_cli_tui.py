@@ -13,6 +13,7 @@ import subprocess
 import termios
 import time
 import tty
+import uuid
 
 from browser_runtime import ARTIFACTS, BENCH, BIN, PATH, PROJECT, RTK, require_runtime_config
 from terminal_screen import terminal_lines
@@ -72,7 +73,7 @@ def wait_assistant(socket, binary, project, conversation, body, timeout=120, pum
     raise TimeoutError("Assistant outcome not terminal; do not resend this human message")
 
 
-def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False, inspect_workspaces=False, preferred_profile=False):
+def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False, inspect_workspaces=False, preferred_profile=False, new_conversation=False, tui_send_only=False):
     require_runtime_config()
     binary = binary or f"{BIN}/unleash"
     if binary != f"{BIN}/unleash":
@@ -119,32 +120,40 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
     project_detail = result_value(cli(socket, binary, "project", "show", project))
     project_name = project_detail.get("name", "")
     assert project_name, "Project identity must be readable before opening the TUI"
-    if conversation:
+    if new_conversation:
+        assert exercise_send and preferred_profile and conversation is None, "A fresh thread requires an explicit send with the retained profile"
+        conversation=str(uuid.uuid4())
+        projection={"conversation":{"conversation_id":conversation,"revision":0},"messages":[],"assistant_turns":[]}
+        retained=profile
+        receipts["new_conversation_id"]=conversation
+    elif conversation:
         projection = result_value(cli(socket, binary, "conversation", "show", conversation, "--project-id", project))
         turns = projection.get("assistant_turns", [])
         assert any(t["state"] == "succeeded" for t in turns), "No durable successful assistant turn"
         assert any(m["author"] == "assistant" and m["body"].strip() for m in projection["messages"])
         assert all(t.get("profile_version") and t.get("invocation_id") for t in turns)
         receipts["conversation"] = projection
+        retained=next(t for t in reversed(turns) if t["state"]=="succeeded")
+    if conversation:
         if exercise_send:
-            retained=next(t for t in reversed(turns) if t["state"]=="succeeded")
             assert retained["data_locality"]=="local_only", "This replay only authorizes the actual local model"
-            body="CLI"+str(time.time_ns())[-9:]+" : OK"
+            body="CLI"+str(time.time_ns())[-9:]+" : Combien font un plus un ? Réponds en un mot."
             revision=projection["conversation"]["revision"]
-            receipts["cli_send"]={"body":body,"state":"dispatch_intent"}
+            receipts["cli_send"]={"body":body,"conversation_id":conversation,"max_output_tokens":512,"state":"dispatch_intent"}
             (out/"commands.json").write_text(json.dumps(receipts["cli_send"],ensure_ascii=False,indent=2))
             command_receipt=cli(socket,binary,"conversation","send","--conversation-id",conversation,
                 "--project-id",project,"--expected-revision",str(revision),"--body",body,
                 "--profile-id",retained["profile_id"],"--profile-version",str(retained["profile_version"]),
-                "--max-output-tokens","64","--timeout-ms","60000")
-            receipts["cli_send"]={"body":body,"receipt":command_receipt}
+                "--max-output-tokens","512","--timeout-ms","60000")
+            receipts["cli_send"]["receipt"]=command_receipt
             (out/"commands.json").write_text(json.dumps(receipts["cli_send"],ensure_ascii=False,indent=2))
             projection,turn=wait_assistant(socket,binary,project,conversation,body)
             assert (turn["profile_id"],turn["profile_version"])==(retained["profile_id"],retained["profile_version"]), "CLI exact profile/version was substituted"
             receipts["cli_send"]["assistant_turn"]=turn
             receipts["conversation"]=projection
+            (out/"cli-positive.json").write_text(json.dumps(receipts,ensure_ascii=False,indent=2))
 
-        rows = result_value(cli(socket, binary, "conversation", "list", "--project-id", project))["conversations"]
+        rows = result_value(cli(socket, binary, "conversation", "list", "--project-id", project))["items"]
         conversation_index = next(i for i,row in enumerate(rows) if row["conversation_id"]==conversation)
     master, slave = pty.openpty()
     tty.setraw(slave)
@@ -200,20 +209,20 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
             data.extend(read_screen(master,process,2))
             chat_screen="\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
             (out/"conversation-tui.json").write_text(json.dumps({"screen":chat_screen},ensure_ascii=False,indent=2)+"\n")
-            assert rows[conversation_index]["title"] in chat_screen, f"Selected conversation title absent: {chat_screen}"
+            assert rows[conversation_index]["title"][:24] in chat_screen, f"Selected conversation title absent: {chat_screen}"
             if exercise_send:
                 assert receipts["cli_send"]["body"].split(" :")[0] in chat_screen, "Unique durable CLI message absent in this TUI conversation"
             assert "IA [succeeded]" in chat_screen, f"Assistant provenance absent: {chat_screen}"
             receipts["tui_conversation"]={"conversation_id":conversation,"assistant_state":"succeeded"}
-            if exercise_send:
+            if exercise_send or tui_send_only:
                 retained=next(t for t in reversed(projection["assistant_turns"]) if t["state"]=="succeeded")
                 assert retained["data_locality"]=="local_only"
-                body="TUI"+str(time.time_ns())[-9:]+" : OK"
+                body="TUI"+str(time.time_ns())[-9:]+" : Quelle couleur a le ciel par temps clair ? Réponds en un mot."
                 receipts["tui_send"]={"body":body,"profile_id":retained["profile_id"],"profile_version":retained["profile_version"]}
                 (out/"commands.json").write_text(json.dumps({k:v for k,v in receipts.items() if k.endswith("_send")},ensure_ascii=False,indent=2))
                 os.write(master,b"a")
                 data.extend(read_screen(master,process,.5))
-                fields=[conversation,body,retained["profile_id"],str(retained["profile_version"]),None,"64","60000",""]
+                fields=[conversation,body,retained["profile_id"],str(retained["profile_version"]),None,"512","60000",""]
                 for value in fields:
                     if value is not None:
                         os.write(master,b"\r\x1b[F"+b"\x7f"*256+value.encode()+b"\r")
@@ -265,6 +274,8 @@ if __name__=="__main__":
     parser.add_argument("--project",default=PROJECT)
     parser.add_argument("--conversation")
     parser.add_argument("--exercise-send",action="store_true")
+    parser.add_argument("--tui-send-only",action="store_true",help="Read an existing successful thread and submit only its TUI turn")
+    parser.add_argument("--new-conversation",action="store_true",help="Send one new question in a fresh thread at revision zero")
     parser.add_argument("--inspect-workspaces",action="store_true")
     parser.add_argument("--preferred-profile",action="store_true")
     parser.add_argument("--out",type=Path,required=True)
@@ -273,4 +284,4 @@ if __name__=="__main__":
         parser.error("--container/--rtk must match the explicit qualification configuration")
     CONTAINER=args.container
     PREFIX=[args.rtk,"proxy","docker","exec"]
-    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send,args.inspect_workspaces,args.preferred_profile),ensure_ascii=False))
+    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send,args.inspect_workspaces,args.preferred_profile,args.new_conversation,args.tui_send_only),ensure_ascii=False))

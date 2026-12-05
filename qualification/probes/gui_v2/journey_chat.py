@@ -414,3 +414,55 @@ def review_restored_attribution(session, out, socket, conversation_id, project=P
     observation = {"conversation_id": conversation_id, "message_id": own["message_id"], "author": own["author"], "operator_uid": operator_uid, "source": "authenticated local daemon GetDaemonStatus.owner_uid", "before_after_label": "Vous", "before_after_data_mine": True, "expanded_provenance_turn": expanded_turn, "inference_triggered": False}
     write_result(out, "chat-restored-attribution-result.json", observation)
     return observation
+
+
+def review_provenance_accessibility(session, out, socket, conversation_id, project=PROJECT):
+    from browser_measure import contrast_text, measure
+    detail = review_restored_attribution(session, out, socket, conversation_id, project, True)
+    turn = detail["expanded_provenance_turn"]
+    selector = ".chat-message[data-message-id=" + json.dumps(turn["response_message_id"]) + "] .chat-provenance details"
+    panel = session.page.locator(selector)
+    shell = session.page.locator(".app-shell")
+    if shell.get_attribute("data-theme") != session.theme:
+        session.page.get_by_test_id("theme-toggle").click()
+    assert shell.get_attribute("data-theme") == session.theme
+    summary = panel.locator("summary")
+    summary.focus()
+    session.page.keyboard.press("Enter")
+    assert panel.get_attribute("open") is None
+    session.page.keyboard.press("Enter")
+    assert panel.get_attribute("open") is not None
+    expect(summary).to_be_focused()
+    keyboard_measure = measure(session.page)
+    panel.scroll_into_view_if_needed()
+    session.capture("chat-provenance-200-full")
+    value_captures = []
+    for index, value in enumerate(panel.locator("dd").all()):
+        value.scroll_into_view_if_needed()
+        session.capture(f"chat-provenance-value-{index + 1}")
+        session.page.screenshot(path=str(out / f"chat-provenance-viewport-value-{index + 1}.png"), full_page=False)
+        value_captures.append({"text":value.inner_text(),"screenshot":f"chat-provenance-value-{index + 1}.png"})
+    session.page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    summary.focus()
+    session.page.keyboard.press("Meta+a")
+    selected = session.page.evaluate("() => window.getSelection().toString()")
+    session.page.keyboard.press("Meta+c")
+    clipboard = session.page.evaluate("() => navigator.clipboard.readText()")
+    expected_values = [value.inner_text() for value in panel.locator("dd").all()]
+    for value in expected_values:
+        assert value in selected, (value,selected)
+        assert value in clipboard, (value,clipboard)
+    session.page.keyboard.press("ArrowRight")
+    session.page.evaluate("() => window.getSelection().removeAllRanges()")
+    keyboard_copy = {"method":"Keyboard Enter collapses/reopens native details; Meta+A then Meta+C copies rendered page text including complete provenance values. Browser clipboard read-back, no per-value copy control claimed.","expected_values":expected_values,"all_values_in_selection":True,"all_values_in_clipboard":True,"clipboard_length":len(clipboard),"focus_measure":keyboard_measure.get("focusIndicator")}
+
+    panel.screenshot(path=str(out / "chat-provenance-panel.png"))
+    contrast = contrast_text(session.page, selector + " dd", minimum=4.5)
+    geometry = panel.locator("dd").evaluate_all("els => els.map(el => ({text:el.textContent,scrollWidth:el.scrollWidth,clientWidth:el.clientWidth,rect:el.getBoundingClientRect().toJSON(),overflow:getComputedStyle(el).overflow,textOverflow:getComputedStyle(el).textOverflow}))")
+    assert contrast["samples"] and all(sample["passed"] for sample in contrast["samples"]), contrast
+    assert not contrast["skipped"], contrast
+    assert all(value["scrollWidth"] <= value["clientWidth"] and value["rect"]["x"] >= 0 and value["rect"]["right"] <= session.width for value in geometry), geometry
+    assert not [call for call in session.bridge.calls if call["command"] == "op_send_human_message"]
+    observation = {"restored":detail,"contrast":contrast,"values":geometry,"measure":measure(session.page),"copy_buttons":panel.get_by_role("button").all_text_contents(),"keyboard_copy":keyboard_copy,"value_captures":value_captures,"inference_triggered":False}
+    write_result(out,"chat-provenance-accessibility.json",observation)
+    return observation

@@ -94,6 +94,7 @@ MEASURE = r"""() => {
  }
  return {innerWidth,scrollWidth:document.documentElement.scrollWidth,height:innerHeight,
    shellTheme:document.querySelector('.app-shell')?.getAttribute('data-theme'),
+   observedUiScale:document.documentElement.getAttribute('data-ui-scale'),
    panel:document.querySelector('main > [role=tabpanel]:not([hidden]),[id^=space-panel-]:not([hidden])')?.id,
    headings:[...document.querySelectorAll('main h1,main h2,main h3')].filter(shown).map(name),
    alerts:[...document.querySelectorAll('[role=alert]')].filter(shown).map(name),
@@ -108,3 +109,35 @@ MEASURE = r"""() => {
 
 def measure(page):
     return page.evaluate(MEASURE)
+
+
+# Keep precisely the same visibility, colour and background compositing helpers.
+CONTRAST_TEXT = MEASURE.split(" const textNodes=", 1)[0].replace(
+    "() => {", "({selector, minimum}) => {", 1) + r"""
+ const roots=[...document.querySelectorAll(selector)];
+ const samples=[],skipped=[];
+ for(const root of roots) {
+   const candidates=[root,...root.querySelectorAll('*')].filter(el=>
+     [...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim()));
+   for(const el of candidates) {
+     if(!shown(el)) {skipped.push({name:name(el),reason:'not rendered',rect:box(el)});continue;}
+     const s=getComputedStyle(el),fg=colour(el.namespaceURI==='http://www.w3.org/2000/svg'?s.fill:s.color),bg=background(el);
+     if(!fg||!bg) {skipped.push({name:name(el),reason:'unresolved colour/image/opacity',rect:box(el)});continue;}
+     const effective=blend(fg,bg),pair=[lum(effective),lum(bg)].sort((a,b)=>a-b);
+     const ratio=(pair[1]+.05)/(pair[0]+.05);
+     samples.push({name:name(el),tag:el.tagName,foreground:fg,effectiveForeground:effective,
+       background:bg,fontSize:parseFloat(s.fontSize),fontWeight:s.fontWeight,
+       ratio:Math.round(ratio*1000)/1000,required:minimum,passed:ratio+.00001>=minimum,
+       rect:box(el),selectedRootRect:box(root)});
+   }
+ }
+ return {selector,minimum,matched_elements:roots.length,samples,skipped,
+   coverage:'Selected rendered text with the same flat-background compositing as measure; fixed caller threshold without a large-text exception. Unresolved image/ancestor-opacity cases remain skipped.'};
+}"""
+
+
+def contrast_text(page, selector, minimum=4.5):
+    """Return every scoped text ratio, including passing samples and explicit skips."""
+    if not isinstance(minimum, (int, float)) or not 1 <= minimum <= 21:
+        raise ValueError("Contrast threshold must be between 1 and 21")
+    return page.evaluate(CONTRAST_TEXT, {"selector": selector, "minimum": minimum})

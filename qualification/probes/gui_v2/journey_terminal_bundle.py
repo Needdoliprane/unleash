@@ -144,6 +144,7 @@ def exercise(session, out, socket, url):
         "fixture":launched,"geometry":[]}
     (out/"terminal-launch.json").write_text(json.dumps(launched,ensure_ascii=False,indent=2)+"\n")
     stopped = False
+    gui_stop_attempted = False
     try:
         session.tab("overview")
         summary = page.get_by_text("État du système et activité détaillée",exact=True)
@@ -200,7 +201,7 @@ def exercise(session, out, socket, url):
         # Keyboard reaches the scrollable emulator, then its text equivalent.
         page.locator(".terminal-emulator").focus()
         page.keyboard.press("Tab")
-        assert page.evaluate("() => document.activeElement?.textContent === 'Sortie en texte'")
+        assert page.evaluate("() => document.activeElement?.textContent === 'Sortie en texte'"), "Named terminal region must lead to text mirror; see active_element_at_failure"
         page.keyboard.press("Enter")
         mirror = page.get_by_label("Journal textuel borné du terminal")
         assert "TraceGUIV2" in mirror.inner_text()
@@ -215,7 +216,9 @@ def exercise(session, out, socket, url):
         page.get_by_test_id("terminals-pty-input").wait_for(state="visible")
         stop_button = page.get_by_role("button",name="Arrêter le processus",exact=True)
         assert stop_button.is_enabled()
-        stop_button.focus();stop_button.press("Enter")
+        stop_button.focus()
+        gui_stop_attempted = True
+        stop_button.press("Enter")
         def ended():
             v=query(socket,"ListProcesses",PROJECT)
             rows=v if isinstance(v,list) else v.get("items",v.get("processes",[]))
@@ -233,6 +236,10 @@ def exercise(session, out, socket, url):
         assert "TraceGUIV2" in history.locator("pre").inner_text()
         assert history.get_by_role("button",name="Page suivante",exact=True).is_disabled()
         receipt["history_after_stop_same_terminal"] = True
+        mirror_summary = page.get_by_text("Sortie en texte",exact=True)
+        if mirror_summary.locator("..").get_attribute("open") is None:
+            mirror_summary.focus();mirror_summary.press("Enter")
+        exercise_disclosures_geometry(session, receipt)
         page.wait_for_timeout(1300)
         log_reads = lambda: sum(c.get("command") == "op_read_terminal_log" for c in session.bridge.calls)
         before_closed = log_reads()
@@ -245,6 +252,7 @@ def exercise(session, out, socket, url):
         return receipt
     except BaseException as error:
         receipt["failure"] = str(error)
+        receipt["active_element_at_failure"] = page.evaluate("() => ({tag:document.activeElement?.tagName,text:document.activeElement?.textContent?.slice(0,200),html:document.activeElement?.outerHTML?.slice(0,1000)})")
         receipt["dom_at_failure"] = page.locator(".terminal-emulator").evaluate("e=>({text:e.querySelector('.xterm-rows')?.textContent,scrollTop:e.querySelector('.xterm-viewport')?.scrollTop,scrollHeight:e.querySelector('.xterm-viewport')?.scrollHeight,host:e.outerHTML})")
         session.capture("terminal-failure")
         raise
@@ -253,7 +261,10 @@ def exercise(session, out, socket, url):
             values=query(socket,"ListProcesses",PROJECT)
             rows=values if isinstance(values,list) else values.get("items",values.get("processes",[]))
             current=next((p for p in rows if p.get("terminal_id")==launched["terminal_id"]),None)
-            if current and current.get("state")=="live":
+            if gui_stop_attempted:
+                receipt["stop_final_observation"] = current
+                receipt["stop_requires_reconciliation"] = bool(current and current.get("state")=="live")
+            if current and current.get("state")=="live" and not gui_stop_attempted:
                 receipt["cleanup_stop"]=submit(socket,"StopProcess",launched["terminal_id"],current["revision"],
                     {"terminal_id":launched["terminal_id"],"process_run_uuid":current["process_run_uuid"]},PROJECT)
         command(["docker","exec",BENCH,"python3","-c",
@@ -330,3 +341,38 @@ def exercise_network(session, out):
         "diagnostics_added_encoded_bytes":sum(e["encodedBytes"] for e in opened)}
     Path(out,"bundle-network.json").write_text(json.dumps(result,ensure_ascii=False,indent=2)+"\n")
     return result
+
+
+def exercise_disclosures_geometry(session, receipt):
+    """Both retained text disclosures stay inside the page; long lines scroll locally."""
+    page=session.page
+    receipt["open_disclosures_geometry"]=[]
+    history=page.get_by_text("Historique du terminal",exact=True).locator("..")
+    for width in [320,1440]:
+        page.set_viewport_size({"width":width,"height":1000})
+        for theme in ["dark","light"]:
+            if page.locator(".app-shell").get_attribute("data-theme")!=theme:
+                page.get_by_test_id("theme-toggle").click()
+            for scale in [100,200]:
+                page.evaluate("scale=>{localStorage.setItem('unleash.gui.uiScale',String(scale));window.dispatchEvent(new CustomEvent('unleash:preferences-changed'));}",scale)
+                page.wait_for_function("n=>document.querySelector('.terminal-emulator')?.dataset.terminalFontSize===String(n)",arg=15*scale/100)
+                page.wait_for_timeout(120)
+                measure=page.evaluate("()=>({viewport:innerWidth,documentWidth:document.documentElement.scrollWidth})")
+                measure.update(width=width,theme=theme,scale=scale)
+                receipt["open_disclosures_geometry"].append(measure)
+                session.capture(f"terminal-disclosures-{width}-{theme}-text{scale}")
+                assert measure["documentWidth"]<=width,measure
+                if width==320 and scale==200:
+                    mirror=page.get_by_label("Journal textuel borné du terminal")
+                    mirror.evaluate("e=>e.scrollTop=0");mirror.focus();page.keyboard.press("End");page.wait_for_timeout(200)
+                    top=mirror.evaluate("e=>e.scrollTop")
+                    assert top>0,"Text mirror must remain readable by keyboard inside its own scroll region"
+                    measure["mirror_keyboard_scroll"]=top
+                    page.keyboard.press("Home");page.wait_for_timeout(100)
+                    pre=history.locator("pre")
+                    if pre.evaluate("e=>e.scrollWidth>e.clientWidth"):
+                        pre.evaluate("e=>e.scrollLeft=0")
+                        pre.focus();page.keyboard.press("ArrowRight");page.wait_for_timeout(200)
+                        after=pre.evaluate("e=>e.scrollLeft")
+                        assert after>0,"Long history lines must remain reachable by keyboard inside their own scroll region"
+                        measure["long_line_keyboard_scroll"]=after

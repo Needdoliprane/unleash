@@ -115,7 +115,21 @@ def exercise(session, out, socket, url):
         raise
 
 
-def exercise_prepared(session, out, socket, url, run_id, document, receipts, previous=None, include_invalid_structure=True, invalid_evidence_ref=None):
+def wait_running_worker(socket, run_id, timeout=10):
+    """Observe an admitted replay worker before the caller may cancel; query only."""
+    import time
+    deadline = time.monotonic() + timeout
+    while True:
+        snapshot = query(socket, "GetRun", PROJECT, {"run_id": run_id})
+        assert snapshot["state"] == "running", snapshot
+        if any(worker.get("state") == "running" for worker in snapshot.get("replay_workers", [])):
+            return snapshot
+        if time.monotonic() >= deadline:
+            raise AssertionError({"reason":"No running replay worker observed before Cancel", "snapshot":snapshot})
+        time.sleep(.025)
+
+
+def exercise_prepared(session, out, socket, url, run_id, document, receipts, previous=None, include_invalid_structure=True, invalid_evidence_ref=None, capture_running_before_pause=True, require_running_worker_before_cancel=False):
     page = session.page
     session.tab("workflows")
     page.get_by_role("button", name="Exécutions", exact=True).click()
@@ -153,13 +167,17 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
     if previous is None:
         detail.get_by_role("button", name="Démarrer le run", exact=True).click()
         check_state("running", "En cours")
-        expect(detail.locator("[data-workflow-node='/body/steps/0']")).to_have_attribute("data-state", "observed_success", timeout=5000)
-        session.capture("run-running-live-overlay")
+        if capture_running_before_pause:
+            expect(detail.locator("[data-workflow-node='/body/steps/0']")).to_have_attribute("data-state", "observed_success", timeout=5000)
+            session.capture("run-running-live-overlay")
         detail.get_by_role("button", name="Pause Run", exact=True).click()
         check_state("paused", "En pause")
         session.capture("run-paused-unified")
         detail.get_by_role("button", name="Reprendre Run", exact=True).click()
         check_state("running", "En cours")
+        if require_running_worker_before_cancel:
+            admitted = wait_running_worker(socket, run_id)
+            evidence.append({"state":"worker_running_before_cancel", "snapshot":admitted})
         detail.get_by_role("button", name="Annuler Run", exact=True).click()
         final = check_state("cancelled", "Annulé")
     else:
