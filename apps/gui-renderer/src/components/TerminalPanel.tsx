@@ -50,12 +50,65 @@ function terminalFontMetrics(host: HTMLElement) {
   };
 }
 
+type ScrollAnchor = { terminalKey: string; historyKey: string; line: number; atBottom: boolean };
+type TerminalOutput = { text: string; historyKey: string };
+type TerminalView = {
+  instance: Terminal;
+  terminalKey: string;
+  historyKey: string;
+  rendered: string;
+  pending: TerminalOutput | null;
+  writing: boolean;
+  disposed: boolean;
+  anchor: ScrollAnchor | null;
+};
+
+function readScrollAnchor(view: TerminalView): ScrollAnchor {
+  const active = view.instance.buffer.active;
+  return {
+    terminalKey: view.terminalKey,
+    historyKey: view.historyKey,
+    line: active.viewportY,
+    atBottom: active.viewportY === active.baseY,
+  };
+}
+
+/** Coalesce reads while xterm parses, without disposing a live scroll viewport. */
+function flushTerminalOutput(view: TerminalView) {
+  if (view.disposed || view.writing || !view.pending) return;
+  const output = view.pending;
+  view.pending = null;
+  if (output.text === view.rendered && output.historyKey === view.historyKey) return;
+  const changedPage = output.historyKey !== view.historyKey;
+  const anchor = changedPage
+    ? { terminalKey: view.terminalKey, historyKey: output.historyKey, line: 0, atBottom: false }
+    : (view.anchor ?? readScrollAnchor(view));
+  const appending = !changedPage && output.text.startsWith(view.rendered);
+  const text = appending ? output.text.slice(view.rendered.length) : output.text;
+  view.anchor = anchor;
+  view.writing = true;
+  if (!appending) view.instance.reset();
+  const complete = () => {
+    if (view.disposed) return;
+    view.rendered = output.text;
+    view.historyKey = output.historyKey;
+    if (anchor.atBottom) view.instance.scrollToBottom();
+    else view.instance.scrollToLine(anchor.line);
+    view.anchor = null;
+    view.writing = false;
+    flushTerminalOutput(view);
+  };
+  if (text.length > 0) view.instance.write(text, complete);
+  else complete();
+}
+
 type TerminalPanelProps = {
   terminal: TerminalProjection | null;
   transport: TransportAdapter;
   emptyLabel?: string;
   showInput?: boolean;
   onInputSent?: () => void;
+  historyKey?: string;
 };
 
 export function TerminalPanel({
@@ -64,15 +117,12 @@ export function TerminalPanel({
   emptyLabel = "Aucun terminal PTY actif rattaché au daemon.",
   showInput = true,
   onInputSent,
+  historyKey = "live",
 }: TerminalPanelProps) {
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
-  const terminalInstanceRef = useRef<Terminal | null>(null);
+  const terminalViewRef = useRef<TerminalView | null>(null);
   const [rendererEpoch, setRendererEpoch] = useState(0);
-  const scrollAnchorRef = useRef<{
-    terminalKey: string;
-    line: number;
-    atBottom: boolean;
-  } | null>(null);
+  const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [commandInput, setCommandInput] = useState("");
   const [inputSeq, setInputSeq] = useState<number>(terminal?.nextInputSeq ?? 1);
@@ -93,13 +143,19 @@ export function TerminalPanel({
     return [...base, ...extra].slice(-2000);
   }, [extraLinesState, terminal, terminalKey]);
 
+  const output = useMemo(() => ({ text: lines.join("\r\n"), historyKey }), [lines, historyKey]);
+  const latestOutputRef = useRef(output);
+  useEffect(() => {
+    latestOutputRef.current = output;
+  }, [output]);
+
   useEffect(() => {
     setInputSeq(terminal?.nextInputSeq ?? 1);
   }, [terminalKey, terminal?.nextInputSeq]);
 
   useEffect(() => {
     const host = xtermHostRef.current;
-    if (!host || !terminal) {
+    if (!host || terminalKey === "none") {
       return;
     }
 
@@ -107,7 +163,7 @@ export function TerminalPanel({
     let resizeObserver: ResizeObserver | null = null;
     let scaleObserver: MutationObserver | null = null;
     let disposed = false;
-    let replaying = terminal.initialLines.length > 0;
+    let view: TerminalView | null = null;
     let measureContext: CanvasRenderingContext2D | null = null;
     const fonts = Reflect.get(host.ownerDocument, "fonts") as FontFaceSet | undefined;
     const fit = () => {
@@ -173,23 +229,23 @@ export function TerminalPanel({
       // must not interrupt keyboard access from the scroll region to its mirror.
       if (instance.textarea) instance.textarea.tabIndex = -1;
       fit();
-      const anchor = scrollAnchorRef.current;
-      const restoreScroll = () => {
-        if (disposed || !instance) return;
-        if (!anchor || anchor.terminalKey !== terminalKey || anchor.atBottom) {
-          instance.scrollToBottom();
-        } else {
-          instance.scrollToLine(anchor.line);
-        }
-        replaying = false;
+      const initial = latestOutputRef.current;
+      const saved = scrollAnchorRef.current;
+      view = {
+        instance,
+        terminalKey,
+        historyKey: initial.historyKey,
+        rendered: "",
+        pending: initial,
+        writing: false,
+        disposed: false,
+        anchor:
+          saved?.terminalKey === terminalKey && saved.historyKey === initial.historyKey
+            ? saved
+            : null,
       };
-      for (const [index, line] of terminal.initialLines.entries()) {
-        instance.writeln(
-          line,
-          index === terminal.initialLines.length - 1 ? restoreScroll : undefined,
-        );
-      }
-      terminalInstanceRef.current = instance;
+      terminalViewRef.current = view;
+      flushTerminalOutput(view);
       if (typeof ResizeObserver === "function") {
         resizeObserver = new ResizeObserver(fit);
         resizeObserver.observe(host);
@@ -204,29 +260,30 @@ export function TerminalPanel({
       void fonts?.ready.then(fit);
     } catch {
       // Environnement headless sans Canvas 2D (ex: jsdom) : le miroir texte accessible prend le relais.
-      terminalInstanceRef.current = null;
+      terminalViewRef.current = null;
     }
 
     return () => {
       disposed = true;
-      // An interrupted asynchronous replay has transient buffer positions. Keep
-      // the last completed view's anchor instead of treating its top as intent.
-      if (instance && !replaying) {
-        const active = instance.buffer.active;
-        scrollAnchorRef.current = {
-          terminalKey,
-          line: active.viewportY,
-          atBottom: active.viewportY === active.baseY,
-        };
+      if (view) {
+        scrollAnchorRef.current = view.writing ? view.anchor : readScrollAnchor(view);
+        view.disposed = true;
       }
       resizeObserver?.disconnect();
       scaleObserver?.disconnect();
       window.removeEventListener("resize", fit);
       fonts?.removeEventListener("loadingdone", fit);
-      terminalInstanceRef.current = null;
+      terminalViewRef.current = null;
       instance?.dispose();
     };
-  }, [terminal, terminalKey, rendererEpoch]);
+  }, [terminalKey, rendererEpoch]);
+
+  useEffect(() => {
+    const view = terminalViewRef.current;
+    if (!view || view.terminalKey !== terminalKey) return;
+    view.pending = output;
+    flushTerminalOutput(view);
+  }, [output, terminalKey, rendererEpoch]);
 
   if (!terminal) {
     return (
@@ -270,7 +327,6 @@ export function TerminalPanel({
       setLastReceipt(receipt);
       if (receipt.state === "accepted" || receipt.state === "completed") {
         const echoLine = `> [SendTerminalInput seq=${String(effectiveSeq)}] ${commandInput.trim()}`;
-        terminalInstanceRef.current?.writeln(echoLine);
         setExtraLinesState((prev) => ({
           key: terminalKey,
           lines: prev.key === terminalKey ? [...prev.lines, echoLine].slice(-2000) : [echoLine],

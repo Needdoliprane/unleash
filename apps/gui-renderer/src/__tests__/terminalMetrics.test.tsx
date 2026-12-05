@@ -10,6 +10,8 @@ import type { TerminalProjection } from "../ipc/types";
 const mock = vi.hoisted(() => ({
   instances: [] as {
     textarea: HTMLTextAreaElement;
+    write: ReturnType<typeof vi.fn>;
+    reset: ReturnType<typeof vi.fn>;
     options: ITerminalOptions;
     cols: number;
     rows: number;
@@ -18,6 +20,7 @@ const mock = vi.hoisted(() => ({
     buffer: { active: { viewportY: number; baseY: number } };
     scrollToLine: ReturnType<typeof vi.fn>;
   }[],
+  pendingWrites: [] as (() => void)[],
   deferWrites: false,
   fontSize: "15px",
   width: 252,
@@ -34,7 +37,14 @@ vi.mock("@xterm/xterm", () => ({
     dispose = vi.fn();
     buffer = { active: { viewportY: 0, baseY: 0 } };
     scrollToLine = vi.fn();
-    scrollToBottom = vi.fn();
+    scrollToBottom = vi.fn(() => {
+      this.buffer.active.viewportY = this.buffer.active.baseY;
+    });
+    reset = vi.fn();
+    write = vi.fn((_text: string, callback?: () => void) => {
+      if (mock.deferWrites && callback) mock.pendingWrites.push(callback);
+      else callback?.();
+    });
     writeln = vi.fn((_line: string, callback?: () => void) => {
       if (!mock.deferWrites) callback?.();
     });
@@ -185,6 +195,7 @@ it("exclut la saisie interne inactive xterm du parcours clavier", async () => {
 
 it("préserve le suivi du bas si une lecture remplace un replay encore en cours", async () => {
   mock.deferWrites = false;
+  mock.pendingWrites.length = 0;
   const { rerender } = render(
     <TerminalPanel terminal={terminal} transport={new FixtureTransport()} />,
   );
@@ -206,7 +217,68 @@ it("préserve le suivi du bas si une lecture remplace un replay encore en cours"
       transport={new FixtureTransport()}
     />,
   );
+  act(() => {
+    for (const complete of mock.pendingWrites.splice(0)) complete();
+  });
   await waitFor(() => {
     expect(mock.instances.at(-1)?.scrollToLine).not.toHaveBeenCalled();
   });
+});
+
+it("conserve l’émulateur et le focus quand le journal avance pour la même session", () => {
+  const transport = new FixtureTransport();
+  const { rerender } = render(<TerminalPanel terminal={terminal} transport={transport} />);
+  const first = mock.instances.at(-1);
+  screen.getByRole("region", { name: "Vue émulateur terminal" }).focus();
+  rerender(
+    <TerminalPanel
+      terminal={{ ...terminal, initialLines: [...terminal.initialLines, "FluxAutoV2 001 ÉTÉ"] }}
+      transport={transport}
+    />,
+  );
+  expect(mock.instances.at(-1)).toBe(first);
+  expect(first?.dispose).not.toHaveBeenCalled();
+  expect(screen.getByRole("region", { name: "Vue émulateur terminal" })).toHaveFocus();
+});
+
+it("sérialise les écritures et remplace correctement une page ou une rotation", () => {
+  mock.deferWrites = false;
+  mock.pendingWrites.length = 0;
+  const transport = new FixtureTransport();
+  const { rerender } = render(
+    <TerminalPanel terminal={{ ...terminal, initialLines: ["abc"] }} transport={transport} />,
+  );
+  const view = mock.instances.at(-1);
+  mock.deferWrites = true;
+  rerender(
+    <TerminalPanel terminal={{ ...terminal, initialLines: ["abcd"] }} transport={transport} />,
+  );
+  const count = view?.write.mock.calls.length;
+  rerender(
+    <TerminalPanel terminal={{ ...terminal, initialLines: ["abcdef"] }} transport={transport} />,
+  );
+  expect(view?.write).toHaveBeenCalledTimes(count ?? 0);
+  mock.deferWrites = false;
+  act(() => {
+    for (const complete of mock.pendingWrites.splice(0)) complete();
+  });
+  expect(view?.write).toHaveBeenLastCalledWith("ef", expect.any(Function));
+  rerender(
+    <TerminalPanel
+      terminal={{ ...terminal, initialLines: ["historique"] }}
+      transport={transport}
+      historyKey="page:4096"
+    />,
+  );
+  expect(view?.reset).toHaveBeenCalledTimes(1);
+  expect(view?.write).toHaveBeenLastCalledWith("historique", expect.any(Function));
+  rerender(
+    <TerminalPanel
+      terminal={{ ...terminal, initialLines: ["rotation"] }}
+      transport={transport}
+      historyKey="page:4096"
+    />,
+  );
+  expect(view?.reset).toHaveBeenCalledTimes(2);
+  expect(mock.instances.at(-1)).toBe(view);
 });

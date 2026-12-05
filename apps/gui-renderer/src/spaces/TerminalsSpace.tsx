@@ -344,6 +344,7 @@ export function TerminalsSpace({
         </div>
 
         <TerminalPanel
+          historyKey={browsingHistory ? `page:${String(logOffset)}` : "live"}
           terminal={terminal}
           transport={transport}
           showInput={false}
