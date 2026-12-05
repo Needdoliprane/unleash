@@ -263,10 +263,22 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
 async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_retry() -> ResultT {
     let endpoint = std::env::var("UNLEASH_CHAT_LOCAL_ENDPOINT")?;
     let model = std::env::var("UNLEASH_CHAT_LOCAL_MODEL")?;
-    let data = local_test_dir("chat-real-data")?;
+    let ledger_root = std::env::var_os("UNLEASH_CHAT_KEEP_TEST_LEDGER_DIR");
+    let keep_ledger = ledger_root.is_some();
+    let (data, _cleanup) = if let Some(root) = ledger_root {
+        let directory = tempfile::Builder::new()
+            .prefix("chat-real-data")
+            .tempdir_in(std::path::PathBuf::from(root).canonicalize()?)?;
+        let path = directory.keep();
+        println!("chat_test_ledger_retained={}", path.display());
+        (path, None)
+    } else {
+        let directory = local_test_dir("chat-real-data")?;
+        (directory.path().to_path_buf(), Some(directory))
+    };
     let rdv = local_test_dir("chat-real-rdv")?;
     std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700))?;
-    let (handle, mut client) = start(data.path(), rdv.path()).await?;
+    let (handle, mut client) = start(&data, rdv.path()).await?;
     configure(&mut client, &endpoint, &model).await?;
     let conversation = Uuid::from_u128(13);
     let success = ask(
@@ -311,7 +323,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
  loop{
   let view=client.query(&query(505,"GetConversation",json!({"conversation_id":second}))).await?;
   if view.result["assistant_turns"][0]["state"]=="running"{
-   let db=rusqlite::Connection::open_with_flags(data.path().join("unleash-authority.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+   let db=rusqlite::Connection::open_with_flags(data.join("unleash-authority.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
    let dispatched:i64=db.query_row("SELECT count(*) FROM broker_dispatches d JOIN conversation_turns t USING(action_id) WHERE t.conversation_id=?1",[second.to_string()],|r|r.get(0))?;
    if dispatched==1{return Ok::<_,Box<dyn Error+Send+Sync>>(view.result["assistant_turns"][0]["invocation_id"].as_str().unwrap().parse::<Uuid>()?);}
   }
@@ -346,7 +358,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     assert_eq!(stopped["messages"].as_array().unwrap().len(), 1);
     drop(client);
     handle.shutdown_graceful("chat unknown restart").await?;
-    let (handle, mut client) = start(data.path(), rdv.path()).await?;
+    let (handle, mut client) = start(&data, rdv.path()).await?;
     let reopened = client
         .query(&query(
             507,
@@ -359,7 +371,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         "outcome_unknown"
     );
     let db = rusqlite::Connection::open_with_flags(
-        data.path().join("unleash-authority.db"),
+        &data.join("unleash-authority.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let attempts: i64 = db.query_row(
@@ -396,7 +408,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     );
     assert_eq!(blocked["messages"].as_array().unwrap().len(), 1);
     let db = rusqlite::Connection::open_with_flags(
-        data.path().join("unleash-authority.db"),
+        &data.join("unleash-authority.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let (keys,dispatches):(i64,i64)=db.query_row(
@@ -418,5 +430,8 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     drop(db);
     drop(client);
     handle.shutdown_graceful("chat real complete").await?;
+    if keep_ledger {
+        println!("chat_test_result=passed_with_unknown_retained_no_retry");
+    }
     Ok(())
 }

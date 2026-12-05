@@ -210,6 +210,10 @@ impl ProgressDecoder {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent wire facts preserve final-marker, usage presence/coherence and parser poisoning"
+)]
 struct CompletionStream {
     framing: SseDecoder,
     id: Option<String>,
@@ -260,7 +264,7 @@ impl CompletionStream {
             return Err(StreamError::LimitExceeded);
         }
         for event in self.framing.push(bytes)? {
-            self.accept(event)?;
+            self.accept(&event)?;
         }
         Ok(())
     }
@@ -268,7 +272,7 @@ impl CompletionStream {
         clippy::too_many_lines,
         reason = "Closed completion events retain identity, terminal and disjoint usage checks in wire order"
     )]
-    fn accept(&mut self, event: crate::SseEvent) -> Result<(), StreamError> {
+    fn accept(&mut self, event: &crate::SseEvent) -> Result<(), StreamError> {
         if self.done || event.event != "message" {
             return Err(StreamError::InvalidEvent);
         }
