@@ -257,7 +257,10 @@ export function ChatModelPicker({
   const unavailable = sources.some((source) => source.state === "error");
   const nextPersonal = personal.state === "ready" ? personal.data.next : null;
   const nextProject = forProject.state === "ready" ? forProject.data.next : null;
-  const observed = probeId !== null && exact?.latestProbeOutcome?.probeId === probeId;
+  const observed =
+    probeId !== null &&
+    exact?.latestProbeOutcome?.probeId === probeId &&
+    exact.latestProbeOutcome.outcome !== "pending";
 
   useEffect(() => {
     if (!probeId || observed || !open) return;

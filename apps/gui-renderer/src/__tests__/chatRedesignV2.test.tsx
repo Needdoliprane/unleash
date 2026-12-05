@@ -343,6 +343,7 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
   it("qualifie en un clic avec un mandat exact et affiche seulement le résultat relu", async () => {
     const user = userEvent.setup();
     let completedProbe: string | null = null;
+    let pendingReads = 0;
     const mandate = {
       mandate_ref: "provider-mandate:inventory",
       principal_id: "operator",
@@ -360,19 +361,21 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
       queries: {
         ...profileQueries(),
         ReadPolicySummary: ok({ provider_probe_mandates: [mandate] }),
-        GetProviderProfile: () =>
-          ok({
+        GetProviderProfile: () => {
+          if (completedProbe) pendingReads += 1;
+          return ok({
             ...profile,
             latest_probe_outcome: completedProbe
               ? {
                   probe_id: completedProbe,
                   phase: "inventory",
-                  state: "succeeded",
-                  outcome: "succeeded",
+                  state: pendingReads === 1 ? "running" : "succeeded",
+                  outcome: pendingReads === 1 ? "pending" : "succeeded",
                   observed_at_ms: at,
                 }
               : null,
-          }),
+          });
+        },
       },
       commands: {
         TestProviderProfile: (input) => {
@@ -400,7 +403,9 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
       locality: "local_only",
       limits: { max_calls: 0, max_output_tokens: 0 },
     });
-    expect(await screen.findByText("Sonde réussie")).toBeVisible();
+    expect(await screen.findByText("Sonde en cours")).toBeVisible();
+    expect(await screen.findByText("Sonde réussie", {}, { timeout: 3500 })).toBeVisible();
+    expect(pendingReads).toBeGreaterThanOrEqual(2);
     expect(transport.commands("SetPolicy")).toHaveLength(0);
   });
 
