@@ -93,7 +93,7 @@
 
 .workflow-stages {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14em), 1fr));
   gap: var(--space-2);
   margin: var(--space-4) 0;
   padding: 0;
@@ -104,7 +104,8 @@
 .workflow-stages > li {
   padding: var(--space-2);
   border-block-end: 2px solid var(--color-border);
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .workflow-stages > li[aria-current="step"] {
