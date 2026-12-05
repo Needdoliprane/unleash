@@ -12,6 +12,8 @@ mod publication_fixture;
 
 #[cfg(not(test))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
     let mut args = std::env::args_os().skip(1);
     let Some(root) = args.next().map(std::path::PathBuf::from) else {
         return Err("Indiquer la racine absolue de la fixture Agents".into());
@@ -23,6 +25,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seed = publication_fixture::prepare_gui_agent_run_link_catalogue(&root.join("data"));
     let receipt = root.join("seed.json");
     std::fs::write(&receipt, serde_json::to_vec_pretty(&seed)?)?;
-    println!("{}", receipt.display());
+    writeln!(std::io::stdout().lock(), "{}", receipt.display())?;
     Ok(())
 }

@@ -105,9 +105,10 @@ async fn t_f006_003_empty_workflow_list_exposes_read_only_qualified_action_catal
     );
     let before = client.query(&query).await.expect("empty draft list");
     let result = serde_json::to_value(&before).expect("serializable catalogue response");
-    assert_eq!(result["result"]["items"], json!([]));
-    let catalogue = result["result"]["action_catalogue"]
-        .as_array()
+    assert_eq!(result.pointer("/result/items"), Some(&json!([])));
+    let catalogue = result
+        .pointer("/result/action_catalogue")
+        .and_then(Value::as_array)
         .expect("catalogue available before any draft exists");
     let observation = catalogue
         .iter()
