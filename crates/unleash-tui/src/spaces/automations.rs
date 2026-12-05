@@ -376,6 +376,8 @@ pub struct AutomationsState {
     pub csv_revision_id: Option<String>,
     /// Résumé/empreinte de contenu de la révision de données `CSV` (`content_hash`).
     pub csv_revision_digest: Option<String>,
+    /// Rapport CSV et liaison exacte observés dans la projection du daemon.
+    pub csv_validation_report: Option<Value>,
     /// Diagnostics de lignes/colonnes `CSV` (sans correction LLM cachée).
     pub csv_diagnostics: Vec<String>,
     /// Dernière évaluation `dry-run` ou checkpoint humain en attente.
@@ -398,6 +400,7 @@ impl Default for AutomationsState {
             published_automations: Vec::new(),
             csv_revision_id: None,
             csv_revision_digest: None,
+            csv_validation_report: None,
             csv_diagnostics: Vec::new(),
             dry_run: None,
             workflow_draft: WorkflowDraftState {
@@ -631,6 +634,10 @@ impl AutomationsState {
     }
 
     fn project_data_revision(&mut self, result: &Value) {
+        self.csv_validation_report = result
+            .get("validation_report")
+            .filter(|value| value.is_object())
+            .cloned();
         self.csv_revision_id = result
             .get("data_revision_id")
             .and_then(Value::as_str)
@@ -1190,6 +1197,14 @@ fn draft_csv_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
         "{csv_lbl} : {}",
         auto.csv_revision_digest.as_deref().unwrap_or(&no_csv)
     )));
+    lines.push(Line::from(format!(
+        "ID révision CSV : {}",
+        auto.csv_revision_id.as_deref().unwrap_or("non fourni")
+    )));
+    lines.extend(csv_validation_report_lines(
+        auto.csv_validation_report.as_ref(),
+        ascii,
+    ));
     for err in auto.csv_diagnostics.iter().take(4) {
         lines.push(Line::from(format!("  CSV err: {err}")));
     }
@@ -1199,6 +1214,56 @@ fn draft_csv_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
         auto.published_automations.len()
     )));
     lines
+}
+
+pub(crate) fn csv_validation_report_lines(
+    report: Option<&Value>,
+    ascii: bool,
+) -> Vec<Line<'static>> {
+    let Some(report) = report.filter(|value| value.is_object()) else {
+        return vec![Line::from("Rapport CSV : non fourni")];
+    };
+    let text = |value: &Value, key| {
+        value.get(key).map_or_else(
+            || String::from("non fourni"),
+            |value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            },
+        )
+    };
+    let empty = Value::Null;
+    let binding = report.get("validated_binding").unwrap_or(&empty);
+    [
+        format!("Rapport CSV : {}", text(report, "evaluation_report_id")),
+        format!("Verdict natif : {}", text(report, "result")),
+        format!(
+            "Version automatisation : {}",
+            text(binding, "automation_version_id")
+        ),
+        format!(
+            "Mode du rapport : {} · modèle {}",
+            text(binding, "automation_mode"),
+            text(binding, "model_policy")
+        ),
+        format!("Politique validation : {}", text(report, "judge_policy")),
+        format!(
+            "Sujet : {} / {}",
+            text(report, "subject_kind"),
+            text(report, "subject_id")
+        ),
+        format!("Empreinte rapport : {}", text(report, "content_hash")),
+        format!(
+            "Rapport schéma {} · liaison schéma {} · date(ms) {}",
+            text(report, "schema_version"),
+            text(binding, "schema_version"),
+            text(report, "created_at_ms")
+        ),
+    ]
+    .into_iter()
+    .map(|line| Line::from(ascii_fold_opt(ascii, &sanitize_single_line(&line))))
+    .collect()
 }
 
 fn dry_run_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
@@ -1274,4 +1339,73 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     lines.extend(draft_csv_lines(auto, ascii));
     lines.extend(dry_run_lines(auto, ascii));
     lines
+}
+
+#[cfg(test)]
+mod validation_report_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn t_v2_tui_csv_validation_report_is_observed_and_cleared() {
+        let mut auto = AutomationsState::default();
+        auto.project_data_revision(&json!({
+            "data_revision_id":"dr-exact",
+            "content_hash":"sha256:data",
+            "validation_report":{
+                "schema_version":1,
+                "evaluation_report_id":"aer-data-exact",
+                "subject_kind":"automation_data_revision",
+                "subject_id":"dr-exact",
+                "judge_policy":"deterministic.csv.v1",
+                "result":"invalid",
+                "content_hash":"sha256:report",
+                "created_at_ms":42,
+                "validated_binding":{
+                    "schema_version":1,
+                    "automation_version_id":"av-exact",
+                    "automation_mode":"replay",
+                    "model_policy":"forbidden"
+                }
+            }
+        }));
+        let backend = ratatui::backend::TestBackend::new(160, 28);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(draft_csv_lines(&auto, false)),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        for expected in [
+            "dr-exact",
+            "aer-data-exact",
+            "av-exact",
+            "replay",
+            "forbidden",
+            "invalid",
+            "sha256:report",
+        ] {
+            assert!(screen.contains(expected), "{expected}: {screen}");
+        }
+        auto.project_data_revision(&json!({
+            "data_revision_id":"dr-other","content_hash":"sha256:other","validation_report":null
+        }));
+        let text = draft_csv_lines(&auto, false)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("aer-data-exact"));
+        assert!(text.contains("Rapport CSV : non fourni"));
+    }
 }

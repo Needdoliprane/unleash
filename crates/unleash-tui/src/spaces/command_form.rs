@@ -1579,6 +1579,14 @@ fn validate_command_preconditions(
             "cible réelle manquante dans le contexte actif",
         ));
     }
+    if op == OperationName::CreateRun
+        && str_or(&map, "source_kind", "workflow_version") == "automation_version"
+        && opt_str(&map, "data_revision_ref").is_none()
+    {
+        return Err(String::from(
+            "Référence CSV immuable requise pour automation_version",
+        ));
+    }
     if op == OperationName::CreateAgent {
         let keys: &[&str] = match str_or(&map, "mode", "task_worker").as_str() {
             "bootstrap_project_leader" => &["role_binding_ref", "objective"],
@@ -3736,6 +3744,13 @@ fn spec_run_lifecycle(state: &TuiState, op: OperationName) -> Option<CommandSpec
             expected_revision: Revision::INITIAL,
             requires_confirmation: false,
             fields: vec![
+                enum_f(
+                    "source_kind",
+                    "Source publiée",
+                    "workflow_version",
+                    &["workflow_version", "automation_version"],
+                    "Choix explicite du type de version publiée",
+                ),
                 uuid_f(
                     "mission_id",
                     "Mission",
@@ -3745,10 +3760,10 @@ fn spec_run_lifecycle(state: &TuiState, op: OperationName) -> Option<CommandSpec
                 ),
                 txt(
                     "workflow_id",
-                    "ID workflow publié",
+                    "ID source publiée",
                     &wf.workflow_id,
                     true,
-                    "Identifiant workflow",
+                    "Workflow ou automation_version_id exact selon la source",
                 ),
                 int_f(
                     "version",
@@ -3760,6 +3775,25 @@ fn spec_run_lifecycle(state: &TuiState, op: OperationName) -> Option<CommandSpec
                     "Numéro de version",
                 ),
                 sha_f("digest", "Digest version", dig, true, "sha256:..."),
+                txt(
+                    "data_revision_ref",
+                    "Révision CSV (automatisation)",
+                    state
+                        .spaces
+                        .automations
+                        .csv_revision_id
+                        .as_deref()
+                        .unwrap_or(""),
+                    false,
+                    "Référence immuable requise pour automation_version",
+                ),
+                enum_f(
+                    "automation_mode",
+                    "Mode automatisation",
+                    "replay",
+                    &["replay", "supervised"],
+                    "Mode publié ; vérifié par le daemon",
+                ),
                 txt(
                     "selection_reason",
                     "Motif sélection",
@@ -7009,15 +7043,27 @@ fn payload_workflow_runs(
                 String::from("mission_id"),
                 Value::String(str_or(map, "mission_id", "")),
             );
-            payload.insert(
-                String::from("source"),
-                json!({
-                    "kind": "workflow_version",
-                    "id": str_or(map, "workflow_id", "demo.workflow"),
-                    "version": u64_or(map, "version", 1),
-                    "digest": str_or(map, "digest", ""),
-                }),
-            );
+            let source_kind = str_or(map, "source_kind", "workflow_version");
+            let mut source = serde_json::Map::from_iter([
+                ("kind".into(), json!(source_kind)),
+                (
+                    "id".into(),
+                    json!(str_or(map, "workflow_id", "demo.workflow")),
+                ),
+                ("version".into(), json!(u64_or(map, "version", 1))),
+                ("digest".into(), json!(str_or(map, "digest", ""))),
+            ]);
+            if source_kind == "automation_version" {
+                source.insert(
+                    "automation_mode".into(),
+                    json!(str_or(map, "automation_mode", "replay")),
+                );
+                source.insert(
+                    "data_revision_ref".into(),
+                    json!(str_or(map, "data_revision_ref", "")),
+                );
+            }
+            payload.insert("source".into(), Value::Object(source));
             payload.insert(
                 String::from("purpose"),
                 Value::String(String::from("operational")),
@@ -8857,6 +8903,59 @@ mod tests {
     use crate::terminal::TerminalCapabilities;
     use unleash_protocol::{OperationKind, OperationName};
 
+    #[test]
+    fn t_v2_tui_csv_create_run_retains_exact_automation_source() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.spaces.automations.csv_revision_id = Some("dr-exact".into());
+        let mut form = CommandFormState::open_operation(&state, OperationName::CreateRun).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (key, value) in [
+            ("source_kind", "automation_version"),
+            ("mission_id", "00000000-0000-4000-8000-000000000101"),
+            ("workflow_id", "av-exact"),
+            ("version", "4"),
+            ("digest", digest.as_str()),
+            ("scope_ref", digest.as_str()),
+            ("automation_mode", "replay"),
+        ] {
+            form.fields.iter_mut().find(|f| f.key == key).unwrap().value = value.to_owned();
+        }
+        let (_, _, _, payload) = super::build_command_envelope_parts(
+            &super::ExecutionPoolView::default(),
+            &form,
+            OperationName::CreateRun,
+        );
+        let value = serde_json::json!(payload);
+        assert_eq!(
+            value.get("source").unwrap(),
+            &serde_json::json!({
+                "kind":"automation_version","id":"av-exact","version":4,"digest":digest,
+                "automation_mode":"replay","data_revision_ref":"dr-exact"
+            })
+        );
+        let parsed: unleash_protocol::CreateRunPayload =
+            serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            parsed.source,
+            unleash_protocol::CreateRunSource::AutomationVersion { .. }
+        ));
+        assert!(!value.to_string().contains("evaluation_report_id"));
+        assert!(!value.to_string().contains("model_policy"));
+        form.fields
+            .iter_mut()
+            .find(|f| f.key == "source_kind")
+            .unwrap()
+            .value = "workflow_version".into();
+        let (_, _, _, workflow_payload) = super::build_command_envelope_parts(
+            &super::ExecutionPoolView::default(),
+            &form,
+            OperationName::CreateRun,
+        );
+        let source = workflow_payload.get("source").unwrap();
+        assert_eq!(source.get("kind").unwrap(), "workflow_version");
+        assert!(source.get("automation_mode").is_none());
+        assert!(source.get("data_revision_ref").is_none());
+    }
     #[test]
     fn t_v2_operator_delegation_has_explicit_parent_role_and_scope_without_fake_evidence() {
         let mut map = std::collections::BTreeMap::new();

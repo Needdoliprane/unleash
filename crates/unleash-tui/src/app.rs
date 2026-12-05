@@ -695,6 +695,26 @@ fn dispatch_palette_target_query(
             }
             emit_palette_query(state, op, selected_project, payload, tx);
         }
+        OperationName::GetAutomationDataRevision => {
+            let reference = if state.filter_query.trim().is_empty() {
+                state.spaces.automations.csv_revision_id.clone()
+            } else {
+                Some(state.filter_query.trim().to_owned())
+            };
+            if let Some(reference) = reference.filter(|value| !value.is_empty()) {
+                emit_palette_query(
+                    state,
+                    op,
+                    selected_project,
+                    Map::from_iter([("data_revision_id".into(), Value::String(reference))]),
+                    tx,
+                );
+            } else {
+                state.status_line = String::from(
+                    "Révision CSV requise : saisir son ID dans le filtre / puis relancer GetAutomationDataRevision",
+                );
+            }
+        }
         OperationName::GetAutomationEvaluation => {
             let mut payload = Map::new();
             if let Some(draft_id) = state.spaces.automations.workflow_draft.draft_id.clone() {
@@ -1624,6 +1644,27 @@ pub fn apply_backend_update(state: &mut TuiState, update: BackendUpdate) {
 }
 
 fn format_query_inspector_lines(op: OperationName, result: &Value) -> Vec<String> {
+    if op == OperationName::GetAutomationDataRevision {
+        let mut lines = vec![
+            format!("Opération : {}", op.as_str()),
+            format!(
+                "Révision CSV : {}",
+                result
+                    .get("data_revision_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("non fournie")
+            ),
+        ];
+        lines.extend(
+            spaces::automations::csv_validation_report_lines(
+                result.get("validation_report"),
+                false,
+            )
+            .into_iter()
+            .map(|line| line.to_string()),
+        );
+        return lines;
+    }
     let mut lines = vec![format!("Opération : {}", op.as_str())];
     match result {
         Value::Object(map) => {
@@ -2055,5 +2096,53 @@ mod tests {
         assert!(run_stop_signal_command("true", &[]).await);
         assert!(!run_stop_signal_command("false", &[]).await);
         assert!(!run_stop_signal_command("/nonexistent/unleash-missing-kill", &[]).await);
+    }
+}
+
+#[cfg(test)]
+mod csv_validation_query_tests {
+    use super::*;
+
+    #[test]
+    fn t_v2_tui_csv_query_reads_an_explicit_reference_and_report() {
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        let project = unleash_domain::ProjectId::from_u128(12);
+        state.spaces.overview.selected_project = Some(project);
+        state.filter_query = "dr-exact".into();
+        let (tx, mut rx) = mpsc::channel(4);
+        dispatch_palette_query(&mut state, OperationName::GetAutomationDataRevision, &tx);
+        let BackendCommand::Query {
+            operation,
+            project_id,
+            payload,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("Expected a read-only query");
+        };
+        assert_eq!(operation, OperationName::GetAutomationDataRevision);
+        assert_eq!(project_id, Some(project));
+        assert_eq!(
+            serde_json::Value::Object(payload),
+            serde_json::json!({"data_revision_id":"dr-exact"})
+        );
+        let output = format_query_inspector_lines(
+            OperationName::GetAutomationDataRevision,
+            &serde_json::json!({
+                "data_revision_id":"dr-exact",
+                "validation_report":{"evaluation_report_id":"aer-data-exact",
+                    "result":"invalid","validated_binding":{"automation_version_id":"av-exact",
+                    "automation_mode":"replay","model_policy":"forbidden"}}
+            }),
+        )
+        .join("\n");
+        for expected in [
+            "aer-data-exact",
+            "av-exact",
+            "invalid",
+            "replay",
+            "forbidden",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
     }
 }
