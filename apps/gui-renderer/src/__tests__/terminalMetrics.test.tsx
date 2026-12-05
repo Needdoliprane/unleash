@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ITerminalInitOnlyOptions, ITerminalOptions } from "@xterm/xterm";
 import { TerminalPanel } from "../components/TerminalPanel";
 import { FixtureTransport } from "../test/fixtureTransport";
 import type { TerminalProjection } from "../ipc/types";
+
+type MockActiveBuffer = {
+  viewportY: number;
+  baseY: number;
+  length?: number;
+  getLine?: (index: number) => { isWrapped: boolean } | undefined;
+};
 
 const mock = vi.hoisted(() => ({
   instances: [] as {
@@ -18,10 +25,18 @@ const mock = vi.hoisted(() => ({
     rows: number;
     dispose: ReturnType<typeof vi.fn>;
     resize: ReturnType<typeof vi.fn>;
-    buffer: { active: { viewportY: number; baseY: number } };
+    buffer: { active: MockActiveBuffer };
     scrollToLine: ReturnType<typeof vi.fn>;
+    scrollPages: ReturnType<typeof vi.fn>;
+    scrollLines: ReturnType<typeof vi.fn>;
+    scrollToTop: ReturnType<typeof vi.fn>;
+    scrollToBottom: ReturnType<typeof vi.fn>;
   }[],
   pendingWrites: [] as (() => void)[],
+  logicalBuffer: false,
+  deferRender: false,
+  viewportHeight: 230,
+  render: () => {},
   deferWrites: false,
   fontSize: "15px",
   width: 252,
@@ -37,12 +52,24 @@ vi.mock("@xterm/xterm", () => ({
     element: HTMLElement | undefined;
     textarea = document.createElement("textarea");
     dispose = vi.fn();
-    buffer = { active: { viewportY: 0, baseY: 0 } };
-    scrollToLine = vi.fn();
+    buffer: { active: MockActiveBuffer } = {
+      active: { viewportY: 0, baseY: 0, getLine: () => undefined },
+    };
+    scrollToLine = vi.fn((line: number) => {
+      this.buffer.active.viewportY = line;
+    });
     scrollToBottom = vi.fn(() => {
       this.buffer.active.viewportY = this.buffer.active.baseY;
     });
+    scrollPages = vi.fn();
+    scrollLines = vi.fn();
+    scrollToTop = vi.fn();
     reset = vi.fn();
+    onRender = vi.fn((callback: () => void) => {
+      mock.render = callback;
+      if (!mock.deferRender) callback();
+      return { dispose: vi.fn() };
+    });
     onScroll = vi.fn((callback: () => void) => {
       mock.scroll = callback;
       return { dispose: vi.fn() };
@@ -62,6 +89,14 @@ vi.mock("@xterm/xterm", () => ({
       this.options = options;
       this.cols = options.cols ?? 80;
       this.rows = options.rows ?? 24;
+      if (mock.logicalBuffer)
+        this.buffer.active = {
+          viewportY: 0,
+          baseY: 20,
+          length: 40,
+          getLine: (index) =>
+            index < 40 ? { isWrapped: this.options.fontSize === 30 && index % 2 === 1 } : undefined,
+        };
       mock.instances.push(this);
     }
     open(host: HTMLElement) {
@@ -74,7 +109,10 @@ vi.mock("@xterm/xterm", () => ({
           width: (this.options.fontSize ?? 15) * 0.6 * 32,
           height: this.options.fontSize,
         }) as DOMRect;
-      this.element.append(measure, this.textarea);
+      const viewport = document.createElement("div");
+      viewport.className = "xterm-viewport";
+      Object.defineProperty(viewport, "clientHeight", { get: () => mock.viewportHeight });
+      this.element.append(measure, this.textarea, viewport);
       host.append(this.element);
     }
   },
@@ -92,6 +130,9 @@ const terminal: TerminalProjection = {
 describe("F-01 / T-F014-010 — métriques du terminal", () => {
   beforeEach(() => {
     mock.instances.length = 0;
+    mock.deferRender = false;
+    mock.viewportHeight = 230;
+    mock.logicalBuffer = false;
     mock.fontSize = "15px";
     mock.width = 252;
     const getComputedStyle = window.getComputedStyle.bind(window);
@@ -141,7 +182,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     expect(instance.options.fontSize).toBe(15);
     expect(instance.options.lineHeight).toBeCloseTo(1.4);
     expect(instance.cols).toBe(26);
-    instance.buffer.active = { viewportY: 4, baseY: 20 };
+    instance.buffer.active = { ...instance.buffer.active, viewportY: 4, baseY: 20 };
     mock.scroll();
 
     act(() => {
@@ -167,7 +208,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
     const instance = mock.instances[0];
     if (!instance) throw new Error("Émulateur absent");
-    instance.buffer.active = { viewportY: 20, baseY: 20 };
+    instance.buffer.active = { ...instance.buffer.active, viewportY: 20, baseY: 20 };
     mock.scroll();
     act(() => {
       document.documentElement.setAttribute("data-ui-scale", "200");
@@ -192,6 +233,80 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
       expect(mock.instances.at(-1)?.options.fontSize).toBe(30);
     });
     expect(mock.instances.at(-1)?.element?.style.fontSize).toBe("30px");
+  });
+
+  it("attend le premier rendu public avant de rejouer le journal dans la vue neuve", () => {
+    mock.deferRender = true;
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    expect(mock.instances[0]?.write).not.toHaveBeenCalled();
+    act(() => {
+      mock.render();
+    });
+    expect(mock.instances[0]?.write).toHaveBeenCalled();
+    mock.deferRender = false;
+  });
+
+  it("attend une hauteur physique non nulle même si le premier onRender est déjà émis", () => {
+    mock.viewportHeight = 0;
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    expect(mock.instances[0]?.write).not.toHaveBeenCalled();
+    act(() => {
+      mock.viewportHeight = 230;
+      mock.resize();
+    });
+    expect(mock.instances[0]?.write).toHaveBeenCalledOnce();
+  });
+
+  it("restaure la même ligne logique lorsque la nouvelle fonte double son repli", async () => {
+    mock.logicalBuffer = true;
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    instance.buffer.active.viewportY = 4;
+    mock.scroll();
+    act(() => {
+      document.documentElement.setAttribute("data-ui-scale", "200");
+    });
+    await waitFor(() => {
+      expect(mock.instances.at(-1)?.options.fontSize).toBe(30);
+    });
+    expect(mock.instances.at(-1)?.scrollToLine).toHaveBeenCalledWith(8);
+  });
+
+  it("restaure l’intention du bas après un resize de largeur qui déplace le viewport", () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    instance.buffer.active = { ...instance.buffer.active, viewportY: 20, baseY: 20 };
+    mock.scroll();
+    instance.resize.mockImplementation((cols: number, rows: number) => {
+      instance.cols = cols;
+      instance.rows = rows;
+      instance.buffer.active.viewportY = 9;
+      instance.buffer.active.baseY = 24;
+      mock.scroll();
+    });
+    act(() => {
+      mock.width = 390;
+      mock.resize();
+    });
+    expect(instance.buffer.active.viewportY).toBe(24);
+  });
+
+  it("permet de lire et retrouver le bas au clavier depuis la région de défilement", () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const host = screen.getByRole("region", { name: "Vue émulateur terminal" });
+    const instance = mock.instances[0];
+    host.focus();
+    fireEvent.keyDown(host, { key: "PageUp" });
+    expect(instance?.scrollPages).toHaveBeenCalledWith(-1);
+    fireEvent.keyDown(host, { key: "ArrowDown" });
+    expect(instance?.scrollLines).toHaveBeenCalledWith(1);
+    fireEvent.keyDown(host, { key: "Home" });
+    expect(instance?.scrollToTop).toHaveBeenCalledOnce();
+    fireEvent.keyDown(host, { key: "End" });
+    expect(instance?.scrollToBottom).toHaveBeenCalled();
+    expect(host).toHaveFocus();
   });
 
   it("refait la mise en page sur redimensionnement avec la métrique de caractère observée", async () => {

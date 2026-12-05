@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- Named overflow region needs keyboard scrolling (WCAG 2.1.1). */
+/* eslint-disable jsx-a11y/no-noninteractive-tabindex, jsx-a11y/no-noninteractive-element-interactions -- Named overflow region supports native reading keys (WCAG 2.1.1), without application-mode semantics. */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
@@ -50,7 +50,14 @@ function terminalFontMetrics(host: HTMLElement) {
   };
 }
 
-type ScrollAnchor = { terminalKey: string; historyKey: string; line: number; atBottom: boolean };
+type ScrollAnchor = {
+  terminalKey: string;
+  historyKey: string;
+  line: number;
+  atBottom: boolean;
+  logicalLine?: number;
+  logicalColumn?: number;
+};
 type TerminalOutput = { text: string; historyKey: string };
 type TerminalView = {
   host: HTMLElement;
@@ -60,6 +67,8 @@ type TerminalView = {
   rendered: string;
   pending: TerminalOutput | null;
   writing: boolean;
+  ready: boolean;
+  renderedOnce: boolean;
   disposed: boolean;
   anchor: ScrollAnchor | null;
   lastAnchor: ScrollAnchor | null;
@@ -69,12 +78,49 @@ function readScrollAnchor(view: TerminalView): ScrollAnchor {
   const active = view.instance.buffer.active;
   view.host.dataset.terminalViewportY = String(active.viewportY);
   view.host.dataset.terminalBaseY = String(active.baseY);
-  return {
+  const anchor: ScrollAnchor = {
     terminalKey: view.terminalKey,
     historyKey: view.historyKey,
     line: active.viewportY,
     atBottom: active.viewportY === active.baseY,
   };
+  if (!anchor.atBottom && active.getLine(0)) {
+    let logicalLine = 0;
+    let start = 0;
+    for (let row = 1; row <= active.viewportY; row += 1) {
+      if (!active.getLine(row)?.isWrapped) {
+        logicalLine += 1;
+        start = row;
+      }
+    }
+    anchor.logicalLine = logicalLine;
+    anchor.logicalColumn = (active.viewportY - start) * view.instance.cols;
+  }
+  return anchor;
+}
+
+function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
+  if (anchor.atBottom) {
+    view.instance.scrollToBottom();
+    return;
+  }
+  const buffer = view.instance.buffer.active;
+  let target = anchor.line;
+  if (anchor.logicalLine !== undefined && buffer.getLine(0)) {
+    target = 0;
+    let logicalLine = 0;
+    while (target + 1 < buffer.length && logicalLine < anchor.logicalLine) {
+      target += 1;
+      if (!buffer.getLine(target)?.isWrapped) logicalLine += 1;
+    }
+    let end = target + 1;
+    while (end < buffer.length && buffer.getLine(end)?.isWrapped) end += 1;
+    target = Math.min(
+      end - 1,
+      target + Math.floor((anchor.logicalColumn ?? 0) / view.instance.cols),
+    );
+  }
+  view.instance.scrollToLine(target);
 }
 
 // A root font change can emit scroll events before the old renderer is disposed.
@@ -96,7 +142,7 @@ function stableScrollAnchor(view: TerminalView): ScrollAnchor {
 
 /** Coalesce reads while xterm parses, without disposing a live scroll viewport. */
 function flushTerminalOutput(view: TerminalView) {
-  if (view.disposed || view.writing || !view.pending) return;
+  if (view.disposed || !view.ready || view.writing || !view.pending) return;
   const output = view.pending;
   view.pending = null;
   if (output.text === view.rendered && output.historyKey === view.historyKey) return;
@@ -113,8 +159,7 @@ function flushTerminalOutput(view: TerminalView) {
     if (view.disposed) return;
     view.rendered = output.text;
     view.historyKey = output.historyKey;
-    if (anchor.atBottom) view.instance.scrollToBottom();
-    else view.instance.scrollToLine(anchor.line);
+    restoreScrollAnchor(view, anchor);
     stableScrollAnchor(view);
     view.anchor = null;
     view.writing = false;
@@ -184,11 +229,20 @@ export function TerminalPanel({
     let instance: Terminal | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let scrollSubscription: { dispose: () => void } | null = null;
+    let renderSubscription: { dispose: () => void } | null = null;
     let scaleObserver: MutationObserver | null = null;
     let disposed = false;
+    let resizing = false;
     let view: TerminalView | null = null;
     let measureContext: CanvasRenderingContext2D | null = null;
     const fonts = Reflect.get(host.ownerDocument, "fonts") as FontFaceSet | undefined;
+    const flushWhenMeasured = () => {
+      if (!view || view.disposed || view.ready || !view.renderedOnce) return;
+      const viewport = view.instance.element?.querySelector(".xterm-viewport");
+      if (!(viewport instanceof HTMLElement) || viewport.clientHeight <= 0) return;
+      view.ready = true;
+      flushTerminalOutput(view);
+    };
     const fit = () => {
       if (!instance || disposed) return;
       const hostWidth = host.clientWidth;
@@ -215,11 +269,24 @@ export function TerminalPanel({
       const width = hostWidth - padding;
       if (width > 0) {
         const cols = Math.max(2, Math.min(120, Math.floor(width / cellWidth)));
-        if (instance.cols !== cols) instance.resize(cols, 10);
+        if (instance.cols !== cols) {
+          const anchor = view ? (view.anchor ?? stableScrollAnchor(view)) : null;
+          resizing = true;
+          try {
+            instance.resize(cols, 10);
+            if (view && anchor) {
+              restoreScrollAnchor(view, anchor);
+              stableScrollAnchor(view);
+            }
+          } finally {
+            resizing = false;
+          }
+        }
       }
       host.dataset.terminalFontSize = String(instance.options.fontSize);
       host.dataset.terminalLineHeight = String(instance.options.lineHeight);
       host.dataset.terminalCols = String(instance.cols);
+      flushWhenMeasured();
     };
     try {
       measureContext = host.ownerDocument.createElement("canvas").getContext("2d");
@@ -269,6 +336,8 @@ export function TerminalPanel({
         rendered: "",
         pending: initial,
         writing: false,
+        ready: false,
+        renderedOnce: false,
         disposed: false,
         lastAnchor: null,
         anchor:
@@ -277,8 +346,16 @@ export function TerminalPanel({
             : null,
       };
       terminalViewRef.current = view;
+      // Complete xterm's initial render/dimension pass before replaying history.
+      // Earlier writes let the viewport compute its scroll area before that pass.
+      renderSubscription = instance.onRender(() => {
+        if (view && !view.disposed && !view.ready) {
+          view.renderedOnce = true;
+          flushWhenMeasured();
+        }
+      });
       scrollSubscription = instance.onScroll(() => {
-        if (view && !view.disposed) stableScrollAnchor(view);
+        if (view && !view.disposed && !view.writing && !resizing) stableScrollAnchor(view);
       });
       stableScrollAnchor(view);
       flushTerminalOutput(view);
@@ -302,9 +379,11 @@ export function TerminalPanel({
     return () => {
       disposed = true;
       if (view) {
-        scrollAnchorRef.current = view.writing ? view.anchor : stableScrollAnchor(view);
+        scrollAnchorRef.current =
+          view.writing || !view.ready ? view.anchor : stableScrollAnchor(view);
         view.disposed = true;
       }
+      renderSubscription?.dispose();
       scrollSubscription?.dispose();
       resizeObserver?.disconnect();
       scaleObserver?.disconnect();
@@ -414,6 +493,40 @@ export function TerminalPanel({
         role="region"
         aria-label="Vue émulateur terminal"
         tabIndex={0}
+        onKeyDown={(event) => {
+          if (
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.target !== event.currentTarget
+          )
+            return;
+          const instance = terminalViewRef.current?.instance;
+          if (!instance) return;
+          switch (event.key) {
+            case "ArrowUp":
+              instance.scrollLines(-1);
+              break;
+            case "ArrowDown":
+              instance.scrollLines(1);
+              break;
+            case "PageUp":
+              instance.scrollPages(-1);
+              break;
+            case "PageDown":
+              instance.scrollPages(1);
+              break;
+            case "Home":
+              instance.scrollToTop();
+              break;
+            case "End":
+              instance.scrollToBottom();
+              break;
+            default:
+              return;
+          }
+          event.preventDefault();
+        }}
       />
 
       <details className="local-disclosure terminal-text-view">
