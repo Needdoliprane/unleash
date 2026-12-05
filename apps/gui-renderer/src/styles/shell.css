@@ -26,8 +26,8 @@
   gap: 14px;
 }
 .shell-identity h1 {
-  font-size: 1.15rem;
-  letter-spacing: -0.04em;
+  font-size: 1.25rem;
+  letter-spacing: -0.055em;
 }
 .shell-identity h1 span {
   font-size: 0.72em;
@@ -133,12 +133,12 @@
 .nav-list {
   flex-direction: column;
   flex-wrap: nowrap;
-  gap: 20px;
+  gap: 18px;
 }
 .nav-group-title {
   margin: 0 12px 6px;
   color: var(--color-nav-muted);
-  font: 0.69rem/1.5 var(--font-mono);
+  font: 600 0.6875rem/1.5 var(--font-sans);
   text-transform: uppercase;
   letter-spacing: 0.075em;
 }
@@ -332,4 +332,196 @@
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* Align the desktop identity with its navigation rail. Both collapse together. */
+.app-shell:not([data-compact-nav="true"]) {
+  --rail-width: 220px;
+}
+.app-shell:not([data-compact-nav="true"]):has(.redesigned-grid[data-collapsed="true"]) {
+  --rail-width: 64px;
+}
+.app-shell:not([data-compact-nav="true"]) > .project-topbar:has(.shell-context-v2) {
+  grid-template-columns: var(--rail-width) minmax(0, 1fr) max-content;
+  min-height: 64px;
+  padding: 0 clamp(16px, 2.4vw, 36px) 0 0;
+  gap: clamp(14px, 2.2vw, 32px);
+}
+.app-shell:not([data-compact-nav="true"]) .shell-identity {
+  align-self: stretch;
+  min-height: 64px;
+  padding: 0 14px;
+  background: var(--color-nav-bg);
+  color: var(--color-nav-text);
+}
+.app-shell:not([data-compact-nav="true"]) .shell-identity h1 span {
+  color: var(--color-accent);
+  font: 700 0.65em/1 var(--font-mono);
+  letter-spacing: 0.035em;
+}
+.app-shell:not([data-compact-nav="true"]) .shell-identity button {
+  color: inherit;
+}
+.app-shell:not([data-compact-nav="true"]) .shell-identity button:hover {
+  background: var(--color-nav-surface-active);
+}
+.app-shell:not([data-compact-nav="true"]) .shell-identity button:focus-visible {
+  outline-color: var(--color-nav-focus);
+}
+.app-shell:has(.redesigned-grid[data-collapsed="true"]):not([data-compact-nav="true"])
+  .shell-identity
+  h1 {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.project-topbar .shell-context-v2 {
+  display: grid;
+  align-items: center;
+  max-inline-size: 52rem;
+}
+.project-topbar .shell-context-choice {
+  align-items: center;
+}
+.project-topbar .shell-context-choice .smart-field {
+  gap: 0;
+}
+.project-topbar .shell-context-choice .smart-field-label {
+  padding-inline: 8px;
+  color: var(--color-text-secondary);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.project-topbar .shell-context-choice .smart-field-control {
+  min-block-size: max(1.75rem, 32px);
+  border-color: transparent;
+  background: transparent;
+}
+.project-topbar .shell-context-choice .smart-field-control:is(:hover, :focus-within) {
+  background: var(--color-surface-subtle);
+}
+.project-topbar .shell-context-choice .smart-field-input {
+  padding: 2px 7px;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.project-topbar .shell-context-choice .smart-field-button {
+  min-inline-size: max(1.4rem, 28px);
+  color: var(--color-text-secondary);
+}
+.project-topbar .shell-context-choice .shell-icon-button {
+  margin: 0;
+  align-self: end;
+  width: 30px;
+  height: 34px;
+  color: var(--color-text-secondary);
+}
+.project-topbar .shell-git-status {
+  align-self: center;
+  padding: 0;
+}
+.app-shell:not([data-compact-nav="true"]) .shell-context-choice + .shell-context-choice {
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--color-border);
+}
+.nav-section .nav-button[data-selected="true"] {
+  border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--color-accent);
+}
+.redesigned-grid .space-tabpanel > .space-panel.panel-card,
+.redesigned-grid .space-tabpanel > .space-stack > .space-panel.panel-card:first-child {
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.redesigned-grid .orchestration-header .panel-title,
+.redesigned-grid .catalog-header h2,
+.redesigned-grid .local-page-heading {
+  font-size: clamp(1.7rem, 1.35rem + 1.4vw, 2.65rem);
+  line-height: 1.08;
+  letter-spacing: -0.046em;
+  text-wrap: balance;
+}
+.redesigned-grid .main-column {
+  padding: clamp(20px, 2.8vw, 44px);
+}
+.redesigned-grid .control-button {
+  line-height: 1.35;
+}
+.redesigned-grid .control-button:enabled:not(.control-button-primary):is(:hover, [data-hovered]) {
+  background-color: var(--color-surface);
+  border-color: var(--color-text-primary);
+}
+.app-shell .connection-popover summary .badge {
+  min-block-size: 27px;
+  padding-inline: 10px;
+  border-radius: 1.5rem;
+  white-space: normal;
+}
+@media (max-width: 800px) {
+  .redesigned-grid .orchestration-header .panel-title,
+  .redesigned-grid .catalog-header h2,
+  .redesigned-grid .local-page-heading {
+    font-size: clamp(1.35rem, 1.2rem + 1.6vw, 1.95rem);
+  }
+  .app-shell[data-compact-nav="true"] .redesigned-grid .main-column {
+    padding: clamp(12px, 3.2vw, 24px);
+  }
+}
+
+/* Let the text scale, not a fixed device breakpoint, determine when selectors stack. */
+.app-shell[data-compact-nav="true"] .project-topbar .shell-context-v2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 4px 12px;
+}
+.app-shell[data-compact-nav="true"] .project-topbar .shell-context-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+.app-shell[data-compact-nav="true"] .shell-git-status {
+  grid-column: 1 / -1;
+  padding-inline: 8px;
+  overflow-wrap: normal;
+}
+.app-shell[data-compact-nav="true"] .project-topbar .brand-title {
+  position: static;
+  inline-size: auto;
+  block-size: auto;
+  margin: 0;
+  clip-path: none;
+  overflow: visible;
+  font-size: 1rem;
+}
+html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] > .project-topbar {
+  position: relative;
+}
+
+/* At large text sizes the project choices and application tools need separate space. */
+@media (max-width: 390px) {
+  html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] .shell-identity .brand-title span {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  html[data-ui-scale="200"] .project-topbar .shell-context-choice {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  html[data-ui-scale="200"] .project-topbar .shell-context-choice .smart-field-label {
+    display: flex;
+    align-items: center;
+    min-block-size: 36px;
+    padding-inline-end: 40px;
+  }
+  html[data-ui-scale="200"] .project-topbar .shell-context-choice > .shell-icon-button {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+  }
 }

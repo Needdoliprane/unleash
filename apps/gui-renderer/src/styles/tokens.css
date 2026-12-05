@@ -27,7 +27,7 @@
   --color-accent-contrast: var(--ovpt-accent-text);
   --color-accent-border: #576114;
   --color-nav-bg: var(--ovpt-nav);
-  --color-nav-surface-active: #262822;
+  --color-nav-surface-active: #303422;
   --color-nav-text: #f5f5f0;
   --color-nav-muted: #c2c2ba;
   --color-nav-focus: #8a8aff;
@@ -53,19 +53,19 @@
 }
 
 [data-theme="dark"] {
-  --color-background: #11151d;
-  --color-surface: #1a202b;
-  --color-surface-subtle: #222b39;
-  --color-text-primary: #edf1f7;
-  --color-text-secondary: #aab7cb;
-  --color-border: #354156;
-  --color-control-border: #8a94a6;
+  --color-background: #151713;
+  --color-surface: #1c1f19;
+  --color-surface-subtle: #272b23;
+  --color-text-primary: #f2f4eb;
+  --color-text-secondary: #b9bfaf;
+  --color-border: #41463a;
+  --color-control-border: #868e7d;
   --color-accent: var(--ovpt-accent);
   --color-accent-hover: var(--ovpt-accent-hover);
   --color-accent-contrast: var(--ovpt-accent-text);
   --color-accent-border: var(--ovpt-accent);
   --color-nav-bg: var(--ovpt-nav);
-  --color-nav-surface-active: #262822;
+  --color-nav-surface-active: #303422;
   --color-nav-text: #f5f5f0;
   --color-nav-muted: #c2c2ba;
   --color-nav-focus: #8a8aff;
