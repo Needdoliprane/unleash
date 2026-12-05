@@ -70,19 +70,21 @@ type TerminalView = {
   ready: boolean;
   renderedOnce: boolean;
   disposed: boolean;
-  anchor: ScrollAnchor | null;
-  lastAnchor: ScrollAnchor | null;
+  // Only reading gestures or an explicit history-page change update this intent.
+  // xterm notifications describe layout/parser state and cannot replace it.
+  intent: ScrollAnchor;
+  restoring: boolean;
 };
 
-function readScrollAnchor(view: TerminalView): ScrollAnchor {
+function readScrollAnchor(view: TerminalView, atBottom?: boolean): ScrollAnchor {
   const active = view.instance.buffer.active;
   view.host.dataset.terminalViewportY = String(active.viewportY);
   view.host.dataset.terminalBaseY = String(active.baseY);
   const anchor: ScrollAnchor = {
     terminalKey: view.terminalKey,
-    historyKey: view.historyKey,
+    historyKey: view.intent.historyKey,
     line: active.viewportY,
-    atBottom: active.viewportY === active.baseY,
+    atBottom: atBottom ?? active.viewportY === active.baseY,
   };
   if (!anchor.atBottom && active.getLine(0)) {
     let logicalLine = 0;
@@ -100,44 +102,34 @@ function readScrollAnchor(view: TerminalView): ScrollAnchor {
 }
 
 function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
-  if (anchor.atBottom) {
-    view.instance.scrollToBottom();
-    return;
-  }
-  const buffer = view.instance.buffer.active;
-  let target = anchor.line;
-  if (anchor.logicalLine !== undefined && buffer.getLine(0)) {
-    target = 0;
-    let logicalLine = 0;
-    while (target + 1 < buffer.length && logicalLine < anchor.logicalLine) {
-      target += 1;
-      if (!buffer.getLine(target)?.isWrapped) logicalLine += 1;
+  if (view.restoring) return;
+  view.restoring = true;
+  try {
+    if (anchor.atBottom) {
+      view.instance.scrollToBottom();
+      return;
     }
-    let end = target + 1;
-    while (end < buffer.length && buffer.getLine(end)?.isWrapped) end += 1;
-    target = Math.min(
-      end - 1,
-      target + Math.floor((anchor.logicalColumn ?? 0) / view.instance.cols),
-    );
+    const buffer = view.instance.buffer.active;
+    let target = anchor.line;
+    if (anchor.logicalLine !== undefined && buffer.getLine(0)) {
+      target = 0;
+      let logicalLine = 0;
+      while (target + 1 < buffer.length && logicalLine < anchor.logicalLine) {
+        target += 1;
+        if (!buffer.getLine(target)?.isWrapped) logicalLine += 1;
+      }
+      let end = target + 1;
+      while (end < buffer.length && buffer.getLine(end)?.isWrapped) end += 1;
+      target = Math.min(
+        end - 1,
+        target + Math.floor((anchor.logicalColumn ?? 0) / view.instance.cols),
+      );
+    }
+    view.instance.scrollToLine(target);
+  } finally {
+    view.restoring = false;
+    readScrollAnchor(view);
   }
-  view.instance.scrollToLine(target);
-}
-
-// A root font change can emit scroll events before the old renderer is disposed.
-// Those positions describe mismatched cells and must not replace the last anchor.
-function stableScrollAnchor(view: TerminalView): ScrollAnchor {
-  const metrics = terminalFontMetrics(view.host);
-  if (
-    view.lastAnchor &&
-    (view.instance.options.fontSize !== metrics.fontSize ||
-      view.instance.options.lineHeight !== metrics.lineHeight ||
-      view.instance.options.fontFamily !== (metrics.style.fontFamily || '"Courier New", monospace'))
-  ) {
-    return view.lastAnchor;
-  }
-  const anchor = readScrollAnchor(view);
-  view.lastAnchor = anchor;
-  return anchor;
 }
 
 /** Coalesce reads while xterm parses, without disposing a live scroll viewport. */
@@ -147,21 +139,22 @@ function flushTerminalOutput(view: TerminalView) {
   view.pending = null;
   if (output.text === view.rendered && output.historyKey === view.historyKey) return;
   const changedPage = output.historyKey !== view.historyKey;
-  const anchor = changedPage
-    ? { terminalKey: view.terminalKey, historyKey: output.historyKey, line: 0, atBottom: false }
-    : (view.anchor ?? stableScrollAnchor(view));
+  if (changedPage)
+    view.intent = {
+      terminalKey: view.terminalKey,
+      historyKey: output.historyKey,
+      line: 0,
+      atBottom: false,
+    };
   const appending = !changedPage && output.text.startsWith(view.rendered);
   const text = appending ? output.text.slice(view.rendered.length) : output.text;
-  view.anchor = anchor;
   view.writing = true;
   if (!appending) view.instance.reset();
   const complete = () => {
     if (view.disposed) return;
     view.rendered = output.text;
     view.historyKey = output.historyKey;
-    restoreScrollAnchor(view, anchor);
-    stableScrollAnchor(view);
-    view.anchor = null;
+    restoreScrollAnchor(view, view.intent);
     view.writing = false;
     flushTerminalOutput(view);
   };
@@ -190,6 +183,11 @@ export function TerminalPanel({
   const terminalViewRef = useRef<TerminalView | null>(null);
   const [rendererEpoch, setRendererEpoch] = useState(0);
   const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
+  const userScrollRef = useRef(false);
+  const captureUserScroll = (atBottom?: boolean) => {
+    const view = terminalViewRef.current;
+    if (view && !view.disposed && !view.restoring) view.intent = readScrollAnchor(view, atBottom);
+  };
   const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [commandInput, setCommandInput] = useState("");
   const [inputSeq, setInputSeq] = useState<number>(terminal?.nextInputSeq ?? 1);
@@ -235,6 +233,45 @@ export function TerminalPanel({
     let resizing = false;
     let view: TerminalView | null = null;
     let measureContext: CanvasRenderingContext2D | null = null;
+    const endPointerScroll = () => {
+      if (view && !view.disposed && userScrollRef.current) view.intent = readScrollAnchor(view);
+      userScrollRef.current = false;
+    };
+    let gestureRemainder = 0;
+    let touchY: number | null = null;
+    const rowHeight = () => {
+      const row = instance?.element?.querySelector<HTMLElement>(".xterm-rows > div");
+      const metrics = terminalFontMetrics(host);
+      return row?.getBoundingClientRect().height || metrics.fontSize * metrics.lineHeight;
+    };
+    const scrollFromGesture = (lines: number) => {
+      if (!view || view.disposed) return;
+      gestureRemainder += lines;
+      const wholeLines = Math.trunc(gestureRemainder);
+      if (!wholeLines) return;
+      gestureRemainder -= wholeLines;
+      userScrollRef.current = true;
+      try {
+        view.instance.scrollLines(wholeLines);
+        view.intent = readScrollAnchor(view);
+      } finally {
+        userScrollRef.current = false;
+      }
+    };
+    const touchStart = (event: TouchEvent) => {
+      touchY = event.touches.length === 1 ? (event.touches[0]?.clientY ?? null) : null;
+    };
+    const touchMove = (event: TouchEvent) => {
+      const current = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
+      if (touchY === null || current === undefined) return;
+      scrollFromGesture((touchY - current) / rowHeight());
+      touchY = current;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const touchEnd = () => {
+      touchY = null;
+    };
     const fonts = Reflect.get(host.ownerDocument, "fonts") as FontFaceSet | undefined;
     const flushWhenMeasured = () => {
       if (!view || view.disposed || view.ready || !view.renderedOnce) return;
@@ -270,13 +307,13 @@ export function TerminalPanel({
       if (width > 0) {
         const cols = Math.max(2, Math.min(120, Math.floor(width / cellWidth)));
         if (instance.cols !== cols) {
-          const anchor = view ? (view.anchor ?? stableScrollAnchor(view)) : null;
+          const anchor = view?.intent;
           resizing = true;
           try {
             instance.resize(cols, 10);
             if (view && anchor) {
               restoreScrollAnchor(view, anchor);
-              stableScrollAnchor(view);
+              readScrollAnchor(view);
             }
           } finally {
             resizing = false;
@@ -343,25 +380,49 @@ export function TerminalPanel({
         ready: false,
         renderedOnce: false,
         disposed: false,
-        lastAnchor: null,
-        anchor:
+        restoring: false,
+        intent:
           saved?.terminalKey === terminalKey && saved.historyKey === initial.historyKey
             ? saved
-            : null,
+            : { terminalKey, historyKey: initial.historyKey, line: 0, atBottom: true },
       };
       terminalViewRef.current = view;
+      // Native wheel scrolling is asynchronous. Apply the public xterm scroll
+      // operation and its reading intent together instead of guessing its timing.
+      instance.attachCustomWheelEventHandler((event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY) return true;
+        const lines =
+          event.deltaMode === 1
+            ? event.deltaY
+            : event.deltaMode === 2
+              ? event.deltaY * (instance?.rows ?? 10)
+              : event.deltaY / rowHeight();
+        scrollFromGesture(lines);
+        event.preventDefault();
+        return false;
+      });
+      host.addEventListener("touchstart", touchStart, { passive: true });
+      host.addEventListener("touchmove", touchMove, { passive: false, capture: true });
+      host.addEventListener("touchend", touchEnd);
+      host.addEventListener("touchcancel", touchEnd);
       // Complete xterm's initial render/dimension pass before replaying history.
       // Earlier writes let the viewport compute its scroll area before that pass.
       renderSubscription = instance.onRender(() => {
         if (view && !view.disposed && !view.ready) {
           view.renderedOnce = true;
           flushWhenMeasured();
+        } else if (view && !view.disposed && !view.writing && !resizing) {
+          restoreScrollAnchor(view, view.intent);
         }
       });
       scrollSubscription = instance.onScroll(() => {
-        if (view && !view.disposed && !view.writing && !resizing) stableScrollAnchor(view);
+        if (!view || view.disposed) return;
+        if (userScrollRef.current && !view.restoring) view.intent = readScrollAnchor(view);
+        else if (view.ready && !view.writing && !resizing && !view.restoring)
+          restoreScrollAnchor(view, view.intent);
+        else readScrollAnchor(view);
       });
-      stableScrollAnchor(view);
+      readScrollAnchor(view);
       flushTerminalOutput(view);
       if (typeof ResizeObserver === "function") {
         resizeObserver = new ResizeObserver(fit);
@@ -373,6 +434,8 @@ export function TerminalPanel({
         attributeFilter: ["data-ui-scale", "style", "class"],
       });
       window.addEventListener("resize", fit);
+      window.addEventListener("pointerup", endPointerScroll);
+      window.addEventListener("pointercancel", endPointerScroll);
       fonts?.addEventListener("loadingdone", fit);
       void fonts?.ready.then(fit);
     } catch {
@@ -383,15 +446,20 @@ export function TerminalPanel({
     return () => {
       disposed = true;
       if (view) {
-        scrollAnchorRef.current =
-          view.writing || !view.ready ? view.anchor : stableScrollAnchor(view);
+        scrollAnchorRef.current = view.intent;
         view.disposed = true;
       }
       renderSubscription?.dispose();
+      host.removeEventListener("touchstart", touchStart);
+      host.removeEventListener("touchmove", touchMove, true);
+      host.removeEventListener("touchend", touchEnd);
+      host.removeEventListener("touchcancel", touchEnd);
       scrollSubscription?.dispose();
       resizeObserver?.disconnect();
       scaleObserver?.disconnect();
       window.removeEventListener("resize", fit);
+      window.removeEventListener("pointerup", endPointerScroll);
+      window.removeEventListener("pointercancel", endPointerScroll);
       fonts?.removeEventListener("loadingdone", fit);
       terminalViewRef.current = null;
       instance?.dispose();
@@ -505,31 +573,59 @@ export function TerminalPanel({
             event.target !== event.currentTarget
           )
             return;
-          const instance = terminalViewRef.current?.instance;
-          if (!instance) return;
-          switch (event.key) {
-            case "ArrowUp":
-              instance.scrollLines(-1);
-              break;
-            case "ArrowDown":
-              instance.scrollLines(1);
-              break;
-            case "PageUp":
-              instance.scrollPages(-1);
-              break;
-            case "PageDown":
-              instance.scrollPages(1);
-              break;
-            case "Home":
-              instance.scrollToTop();
-              break;
-            case "End":
-              instance.scrollToBottom();
-              break;
-            default:
-              return;
+          const view = terminalViewRef.current;
+          if (
+            !view ||
+            !["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)
+          )
+            return;
+          const instance = view.instance;
+          userScrollRef.current = true;
+          try {
+            switch (event.key) {
+              case "ArrowUp":
+                instance.scrollLines(-1);
+                break;
+              case "ArrowDown":
+                instance.scrollLines(1);
+                break;
+              case "PageUp":
+                instance.scrollPages(-1);
+                break;
+              case "PageDown":
+                instance.scrollPages(1);
+                break;
+              case "Home":
+                instance.scrollToTop();
+                break;
+              case "End":
+                instance.scrollToBottom();
+                break;
+              default:
+                return;
+            }
+            const atBottom =
+              event.key === "End"
+                ? true
+                : ["Home", "ArrowUp", "PageUp"].includes(event.key)
+                  ? false
+                  : undefined;
+            captureUserScroll(atBottom);
+          } finally {
+            userScrollRef.current = false;
           }
           event.preventDefault();
+        }}
+        onPointerDownCapture={() => {
+          userScrollRef.current = true;
+        }}
+        onPointerUpCapture={() => {
+          captureUserScroll();
+          userScrollRef.current = false;
+        }}
+        onPointerCancel={() => {
+          captureUserScroll();
+          userScrollRef.current = false;
         }}
       />
 

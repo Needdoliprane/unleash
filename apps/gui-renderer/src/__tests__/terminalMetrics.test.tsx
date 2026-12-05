@@ -42,6 +42,7 @@ const mock = vi.hoisted(() => ({
   width: 252,
   resize: () => {},
   scroll: () => {},
+  wheel: (event: WheelEvent): boolean => !event.defaultPrevented,
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -64,6 +65,9 @@ vi.mock("@xterm/xterm", () => ({
     scrollPages = vi.fn();
     scrollLines = vi.fn();
     scrollToTop = vi.fn();
+    attachCustomWheelEventHandler(callback: (event: WheelEvent) => boolean) {
+      mock.wheel = callback;
+    }
     reset = vi.fn();
     onRender = vi.fn((callback: () => void) => {
       mock.render = callback;
@@ -127,10 +131,19 @@ const terminal: TerminalProjection = {
   initialLines: ["Glyphes lisibles à 200 %", "Été — fenêtre étroite"],
 };
 
+function userScroll() {
+  const host = screen.getByRole("region", { name: "Vue émulateur terminal" });
+  fireEvent.pointerDown(host);
+  mock.scroll();
+  fireEvent.pointerUp(host);
+}
+
 describe("F-01 / T-F014-010 — métriques du terminal", () => {
   beforeEach(() => {
     mock.instances.length = 0;
     mock.deferRender = false;
+    mock.deferWrites = false;
+    mock.pendingWrites.length = 0;
     mock.viewportHeight = 230;
     mock.logicalBuffer = false;
     mock.fontSize = "15px";
@@ -183,7 +196,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     expect(instance.options.lineHeight).toBeCloseTo(1.4);
     expect(instance.cols).toBe(26);
     instance.buffer.active = { ...instance.buffer.active, viewportY: 4, baseY: 20 };
-    mock.scroll();
+    userScroll();
 
     act(() => {
       document.documentElement.setAttribute("data-ui-scale", "200");
@@ -263,7 +276,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     const instance = mock.instances[0];
     if (!instance) throw new Error("Émulateur absent");
     instance.buffer.active.viewportY = 4;
-    mock.scroll();
+    userScroll();
     act(() => {
       document.documentElement.setAttribute("data-ui-scale", "200");
     });
@@ -326,6 +339,80 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     });
     expect(instance.cols * 18).toBeLessThanOrEqual(mock.width - 16);
   });
+
+  it.each(["wheel", "touch"])("applique le geste %s et sa position de lecture ensemble", (kind) => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    instance.buffer.active = { ...instance.buffer.active, viewportY: 20, baseY: 20 };
+    instance.scrollLines.mockImplementation((lines: number) => {
+      instance.buffer.active.viewportY = Math.max(
+        0,
+        Math.min(20, instance.buffer.active.viewportY + lines),
+      );
+      mock.scroll();
+    });
+    if (kind === "wheel") {
+      const event = new WheelEvent("wheel", { deltaY: -23, cancelable: true });
+      expect(mock.wheel(event)).toBe(false);
+      expect(event.defaultPrevented).toBe(true);
+    } else {
+      const host = screen.getByRole("region", { name: "Vue émulateur terminal" });
+      fireEvent.touchStart(host, { touches: [{ clientY: 100 }] });
+      fireEvent.touchMove(host, { touches: [{ clientY: 123 }] });
+    }
+    expect(instance.buffer.active.viewportY).toBe(19);
+  });
+
+  it("ne transforme pas un clamp interne de viewport en intention de lire le haut", () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    instance.buffer.active = { ...instance.buffer.active, viewportY: 20, baseY: 20 };
+    fireEvent.keyDown(screen.getByRole("region", { name: "Vue émulateur terminal" }), {
+      key: "End",
+    });
+    instance.buffer.active.viewportY = 0;
+    mock.scroll();
+    expect(instance.buffer.active.viewportY).toBe(20);
+  });
+
+  it.each(["Home", "End"])(
+    "respecte la nouvelle intention %s pendant une écriture en cours",
+    (key) => {
+      const transport = new FixtureTransport();
+      const { rerender } = render(<TerminalPanel terminal={terminal} transport={transport} />);
+      const instance = mock.instances[0];
+      if (!instance) throw new Error("Émulateur absent");
+      instance.buffer.active = {
+        ...instance.buffer.active,
+        viewportY: key === "Home" ? 20 : 0,
+        baseY: 20,
+      };
+      userScroll();
+      instance.scrollToTop.mockImplementation(() => {
+        instance.buffer.active.viewportY = 0;
+        mock.scroll();
+      });
+      instance.scrollToBottom.mockImplementation(() => {
+        instance.buffer.active.viewportY = 20;
+        mock.scroll();
+      });
+      mock.deferWrites = true;
+      rerender(
+        <TerminalPanel
+          terminal={{ ...terminal, initialLines: [...terminal.initialLines, "Flux nouveau"] }}
+          transport={transport}
+        />,
+      );
+      fireEvent.keyDown(screen.getByRole("region", { name: "Vue émulateur terminal" }), { key });
+      act(() => {
+        for (const complete of mock.pendingWrites.splice(0)) complete();
+      });
+      mock.deferWrites = false;
+      expect(instance.buffer.active.viewportY).toBe(key === "Home" ? 0 : 20);
+    },
+  );
 
   it("réajuste aussi les cellules lorsque les frames d’animation sont suspendues", () => {
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(123);
