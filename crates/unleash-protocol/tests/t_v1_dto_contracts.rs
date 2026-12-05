@@ -1247,6 +1247,7 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
         row_count: 120,
         validation_receipt_id: rid,
         validation_report_id: None,
+        validation_report: None,
         created_at_ms: 1_700_000_000_000,
     });
     assert_roundtrip_and_reject_unknown(&GetAutomationDraftQuery {

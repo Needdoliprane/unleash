@@ -4,6 +4,11 @@
 
 export * from "./AgentGovernanceProjection";
 export * from "./AgentGovernanceStatus";
+export * from "./AutomationDataRevisionProjection";
+export * from "./AutomationDataValidationBinding";
+export * from "./AutomationDataValidationPolicy";
+export * from "./AutomationDataValidationReportProjection";
+export * from "./AutomationMode";
 export * from "./ChatDefaultProfile";
 export * from "./ChatDefaultProfileChange";
 export * from "./ClientKind";
@@ -19,6 +24,7 @@ export * from "./EventCausation";
 export * from "./EventCausationKind";
 export * from "./EventCursor";
 export * from "./EventEnvelope";
+export * from "./GetAutomationDataRevisionQuery";
 export * from "./HelloRequest";
 export * from "./HelloResponse";
 export * from "./IpcError";

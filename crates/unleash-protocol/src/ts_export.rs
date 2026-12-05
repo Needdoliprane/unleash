@@ -53,6 +53,36 @@ fn insert_ts_type<T: TS + 'static>(
     files.insert(format!("{name}.ts"), content);
 }
 
+fn insert_automation_data_types(files: &mut BTreeMap<String, String>, config: &Config) {
+    // Bounded CSV revision and retained validation summary, without source data.
+    insert_ts_type::<crate::dto::workflows_auto::GetAutomationDataRevisionQuery>(
+        files,
+        config,
+        "GetAutomationDataRevisionQuery",
+    );
+    insert_ts_type::<crate::dto::workflows_auto::AutomationDataRevisionProjection>(
+        files,
+        config,
+        "AutomationDataRevisionProjection",
+    );
+    insert_ts_type::<crate::dto::workflows_auto::AutomationDataValidationReportProjection>(
+        files,
+        config,
+        "AutomationDataValidationReportProjection",
+    );
+    insert_ts_type::<crate::dto::workflows_auto::AutomationDataValidationBinding>(
+        files,
+        config,
+        "AutomationDataValidationBinding",
+    );
+    insert_ts_type::<crate::dto::workflows_auto::AutomationDataValidationPolicy>(
+        files,
+        config,
+        "AutomationDataValidationPolicy",
+    );
+    insert_ts_type::<crate::dto::workflows_auto::AutomationMode>(files, config, "AutomationMode");
+}
+
 /// Génère l'ensemble des fichiers TypeScript avec leur nom et contenu formaté.
 #[must_use]
 pub fn generate_all_ts_files() -> BTreeMap<String, String> {
@@ -144,6 +174,8 @@ pub fn generate_all_ts_files() -> BTreeMap<String, String> {
         &config,
         "AgentGovernanceProjection",
     );
+
+    insert_automation_data_types(&mut files, &config);
 
     // Génération de l'index.ts réexportant l'ensemble
     let mut index_content = String::from(

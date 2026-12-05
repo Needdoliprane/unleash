@@ -1219,6 +1219,71 @@ async fn t_3bc_runs_lifecycle_pause_resume_cancel_accept_step_outcome_unknown() 
         .expect("arrêt propre");
 }
 
+fn assert_csv_validation_report(
+    revision: &Value,
+    receipt_ref: &str,
+    data_revision_id: &str,
+    automation_version_id: &str,
+    automation_mode: &str,
+) {
+    let report_id = receipt_ref
+        .strip_prefix("evaluation-report:")
+        .expect("validation receipt identifies an evaluation report");
+    assert!(
+        report_id.starts_with("aer-data-"),
+        "retain the actual CSV validation producer namespace"
+    );
+    assert_eq!(
+        revision.get("validation_report_id"),
+        Some(&json!(report_id))
+    );
+    let report = revision
+        .get("validation_report")
+        .expect("validated CSV revision includes its sealed report");
+    let hash = report
+        .get("content_hash")
+        .and_then(Value::as_str)
+        .expect("report content hash");
+    let _: Sha256Digest = hash.parse().expect("valid SHA-256 report digest");
+    let created_at_ms = report
+        .get("created_at_ms")
+        .and_then(Value::as_i64)
+        .expect("report timestamp");
+    assert!(created_at_ms > 0);
+    assert_eq!(
+        report,
+        &json!({
+            "schema_version": 1,
+            "evaluation_report_id": report_id,
+            "subject_kind": "automation_data_revision",
+            "subject_id": data_revision_id,
+            "judge_policy": "deterministic.csv.v1",
+            "result": "valid",
+            "content_hash": hash,
+            "created_at_ms": created_at_ms,
+            "validated_binding": {
+                "schema_version": 1,
+                "automation_version_id": automation_version_id,
+                "automation_mode": automation_mode,
+                "model_policy": "forbidden"
+            }
+        }),
+        "the public summary is closed and retains the exact validated binding"
+    );
+    let summary = report.to_string();
+    for raw_data in [
+        "Facture A",
+        "Facture B",
+        "id,label,amount",
+        "id;label;amount",
+    ] {
+        assert!(
+            !summary.contains(raw_data),
+            "summary must not expose CSV rows"
+        );
+    }
+}
+
 async fn assert_import_data_gates(
     client: &mut UnleashClient,
     auth: AuthorityGeneration,
@@ -1339,17 +1404,21 @@ async fn assert_import_data_gates(
         ErrorCode::IdempotencyConflict
     );
 
-    let rev_proj: AutomationDataRevisionProjection = decode_query(
-        client
-            .query(&qry_env(
-                205,
-                Some(pid),
-                "GetAutomationDataRevision",
-                json!({ "data_revision_id": dr_1 }),
-            ))
-            .await
-            .expect("GetAutomationDataRevision par data_revision_id"),
+    let revision_response = client
+        .query(&qry_env(
+            205,
+            Some(pid),
+            "GetAutomationDataRevision",
+            json!({ "data_revision_id": dr_1 }),
+        ))
+        .await
+        .expect("GetAutomationDataRevision par data_revision_id");
+    assert_eq!(
+        revision_response.result.get("validation_report"),
+        Some(&Value::Null),
+        "unvalidated revision explicitly has no sealed report"
     );
+    let rev_proj: AutomationDataRevisionProjection = decode_query(revision_response);
     assert_eq!(rev_proj.row_count, 2);
     assert!(rev_proj.validation_report_id.is_none());
 
@@ -1415,9 +1484,16 @@ async fn t_3bc_automations_full_lifecycle_q20_and_guards() {
     .expect("write right.csv");
     std::fs::write(proj_root.path().join(".env.local"), b"SECRET=nope\n").expect("write .env");
 
-    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
-    let auth = client.hello().authority_generation;
     let pid = ProjectId::from_u128(0xC101);
+    let (handle, mut client) = start_daemon_with_verifier(
+        data.path(),
+        rdv.path(),
+        Some(Arc::new(ScopedTestAuthVerifier {
+            allowed_project: pid,
+        })),
+    )
+    .await;
+    let auth = client.hello().authority_generation;
     create_project(
         &mut client,
         auth,
@@ -1843,6 +1919,94 @@ async fn t_3bc_automations_full_lifecycle_q20_and_guards() {
             .receipt_id,
         val_data_rcpt.receipt_id
     );
+
+    let validated_revision = client
+        .query(&qry_env(
+            226_010,
+            Some(pid),
+            "GetAutomationDataRevision",
+            json!({ "data_revision_id": dr_1 }),
+        ))
+        .await
+        .expect("read publicly validated CSV revision")
+        .result;
+    assert_csv_validation_report(
+        &validated_revision,
+        val_data_rcpt
+            .result_ref
+            .as_deref()
+            .expect("CSV report receipt"),
+        &dr_1,
+        &av_id,
+        "replay",
+    );
+    let mut scoped = UnleashClient::connect(
+        ClientConfig::new(handle.socket_path().to_path_buf(), ClientKind::Cli, "0.1.0")
+            .with_capabilities(vec!["scope:restricted".to_owned()]),
+    )
+    .await
+    .expect("project-scoped CSV reader");
+    assert_eq!(
+        scoped
+            .query(&qry_env(
+                226_011,
+                Some(pid),
+                "GetAutomationDataRevision",
+                json!({ "data_revision_id": dr_1 }),
+            ))
+            .await
+            .expect("normal project read includes the same report")
+            .result,
+        validated_revision
+    );
+    let foreign_pid = ProjectId::from_u128(0xC102);
+    for (reader, expected) in [
+        (&mut client, ErrorCode::NotFoundOrHidden),
+        (&mut scoped, ErrorCode::ScopeDenied),
+    ] {
+        assert_eq!(
+            remote_err(
+                reader
+                    .query(&qry_env(
+                        226_012,
+                        Some(foreign_pid),
+                        "GetAutomationDataRevision",
+                        json!({ "data_revision_id": dr_1 }),
+                    ))
+                    .await
+            )
+            .code,
+            expected,
+            "report remains subject to project scope"
+        );
+    }
+    for (payload, expected) in [
+        (
+            json!({ "data_revision_id": "dr-unknown-csv-report" }),
+            ErrorCode::NotFoundOrHidden,
+        ),
+        (
+            json!({ "data_revision_id": dr_1, "unexpected": true }),
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        assert_eq!(
+            remote_err(
+                client
+                    .query(&qry_env(
+                        226_013,
+                        Some(pid),
+                        "GetAutomationDataRevision",
+                        payload,
+                    ))
+                    .await
+            )
+            .code,
+            expected,
+            "ordinary lookup and closed payload errors remain errors"
+        );
+    }
+    drop(scoped);
 
     let second_val_data = client
         .send_command(&cmd_env(
@@ -3432,6 +3596,63 @@ async fn t_3bc_search_pagination_multimode_client_upload_and_path_confinement() 
         ))
         .await
         .expect("ValidateAutomationData semicolon + schema réussi");
+
+    // The existing published dual-mode fixture also supports deterministic
+    // data validation in supervised mode, without permitting a model dispatch.
+    let supervised_import = admin
+        .send_command(&cmd_env(
+            auth,
+            704,
+            704,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF704),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({
+                "source": { "kind": "project_file", "path": "data/semi.csv" },
+                "parser_profile": "csv_semicolon"
+            }),
+        ))
+        .await
+        .expect("public import for supervised validation");
+    let supervised_revision_id = supervised_import
+        .result_ref
+        .as_deref()
+        .and_then(|value| value.strip_prefix("automation-data:"))
+        .expect("supervised imported revision");
+    let supervised_validation = admin
+        .send_command(&cmd_env(
+            auth, 705_010, 705_010, Some(allowed_pid), Uuid::from_u128(0xF705),
+            Revision::INITIAL, "ValidateAutomationData",
+            json!({
+                "data_revision_id": supervised_revision_id,
+                "automation_version_id": "av-allowed-dual",
+                "automation_mode": "supervised",
+                "parameters": { "join_key": "id", "amount_columns": ["amount"], "separator": "semicolon", "duplicate_policy": "block" }
+            }),
+        ))
+        .await
+        .expect("public supervised data validation remains deterministic");
+    let supervised_projection = admin
+        .query(&qry_env(
+            706,
+            Some(allowed_pid),
+            "GetAutomationDataRevision",
+            json!({ "data_revision_id": supervised_revision_id }),
+        ))
+        .await
+        .expect("read supervised validation report")
+        .result;
+    assert_csv_validation_report(
+        &supervised_projection,
+        supervised_validation
+            .result_ref
+            .as_deref()
+            .expect("supervised report receipt"),
+        supervised_revision_id,
+        "av-allowed-dual",
+        "supervised",
+    );
 
     // Rejet .claude/ interne et symlink sortant
     for (idx, forbidden_rel) in [".claude/secret.csv", "data/symlink_out.csv"]

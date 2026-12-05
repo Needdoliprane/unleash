@@ -3,6 +3,7 @@
 //! (29 opérations : 20 commandes, 9 requêtes).
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use unleash_domain::{
     DraftId, EvidenceId, InvocationId, ModelPolicy, ProjectId, ReceiptId, RegistryVersionId, RunId,
     Sha256Digest, StepId,
@@ -15,7 +16,7 @@ use crate::dto::ScopeKind;
 // ---------------------------------------------------------------------------
 
 /// Mode d'exécution d'une automatisation F019 (`automation_runs.automation_mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AutomationMode {
@@ -755,19 +756,21 @@ pub struct WorkflowSimulationProjection {
 }
 
 /// Requête fermée `GetAutomationDataRevision` (F019).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct GetAutomationDataRevisionQuery {
     /// Identifiant exact de révision de données.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub data_revision_id: Option<String>,
     /// Identifiant de source binding optionnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub source_binding_id: Option<String>,
 }
 
 /// Projection d'une révision immuable de données d'automatisation (`automation_data_revisions`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationDataRevisionProjection {
     /// Identifiant immuable de révision de données.
@@ -776,25 +779,86 @@ pub struct AutomationDataRevisionProjection {
     pub source_binding_id: String,
     /// Révision parente éventuelle en cas de correction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub parent_data_revision_id: Option<String>,
     /// Provenance de correction éventuelle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub correction_provenance_ref: Option<String>,
     /// Empreinte du schéma.
     pub schema_hash: String,
     /// Empreinte du profil de parser.
     pub parser_profile_hash: String,
     /// Empreinte SHA-256 du contenu stocké.
+    #[ts(type = "string")]
     pub content_hash: Sha256Digest,
     /// Nombre de lignes importées.
+    #[ts(type = "number")]
     pub row_count: u64,
     /// Reçu de validation associé.
+    #[ts(type = "string")]
     pub validation_receipt_id: ReceiptId,
     /// Rapport de validation éventuel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub validation_report_id: Option<String>,
+    /// Rapport retenu et vérifié dans le même snapshot, sans contenu CSV.
+    /// Présent avec null tant que `ValidateAutomationData` n'a pas retenu de rapport.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub validation_report: Option<AutomationDataValidationReportProjection>,
     /// Horodatage UTC de création (millisecondes).
+    #[ts(type = "number")]
     pub created_at_ms: i64,
+}
+
+/// Politique de la validation CSV déterministe, indépendante du mode d'exécution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationDataValidationPolicy {
+    /// La validation CSV ne lance aucun modèle, y compris pour le mode supervised.
+    Forbidden,
+}
+
+/// Liaison extraite des contrôles complets après vérification de leur digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationDataValidationBinding {
+    /// Version du contrat des contrôles, actuellement 1.
+    pub schema_version: u32,
+    /// Version publiée exacte évaluée.
+    pub automation_version_id: String,
+    /// Mode publié exact évalué.
+    pub automation_mode: AutomationMode,
+    /// Politique effectivement appliquée par le validateur.
+    pub model_policy: AutomationDataValidationPolicy,
+}
+
+/// Résumé du véritable rapport retenu par `ValidateAutomationData`.
+/// Cette observation historique n'autorise pas une exécution et ne contient
+/// ni lignes CSV, ni en-têtes, ni paramètres fournis à la validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationDataValidationReportProjection {
+    /// Version de cette projection, actuellement 1.
+    pub schema_version: u32,
+    /// Identifiant natif exact du rapport, sans conversion en UUID.
+    pub evaluation_report_id: String,
+    /// Type réel du sujet, vérifié `automation_data_revision` à la lecture.
+    pub subject_kind: String,
+    /// Révision de données effectivement liée au rapport.
+    pub subject_id: String,
+    /// Juge natif qualifié pour la validation CSV.
+    pub judge_policy: String,
+    /// Verdict natif conservé sans convertir un verdict négatif en corruption.
+    pub result: String,
+    /// Digest RFC 8785 du `required_checks` COMPLET stocké, pas de ce résumé.
+    #[ts(type = "string")]
+    pub content_hash: Sha256Digest,
+    /// Horodatage réel du rapport.
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    /// Liaison minimale validée, sans exposer les contrôles source.
+    pub validated_binding: AutomationDataValidationBinding,
 }
 
 /// Requête fermée `GetAutomationDraft` (F019).

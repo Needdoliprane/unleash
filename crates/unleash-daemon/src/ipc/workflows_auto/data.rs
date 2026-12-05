@@ -67,9 +67,8 @@ pub(super) async fn query_automation_data_revision(
     let store = Arc::clone(&state.store);
     let allowed = session.allowed_projects.clone();
     let req_project = query.project_id;
-    let (snap, owner_project) = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-        resolve_scoped_data_revision(
-            &store,
+    let snap = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        store.get_automation_data_revision_validation(
             rev_id_opt.as_deref(),
             sb_id_opt.as_deref(),
             req_project,
@@ -80,9 +79,9 @@ pub(super) async fn query_automation_data_revision(
     .map_err(|_| internal_ipc_error("Lecture révision données interrompue", None))?
     .map_err(|e| store_error_to_ipc_error(&e, None))?;
 
-    check_query_resource_scope(session, query.project_id, Some(owner_project))?;
-
-    let rec = snap.value;
+    check_query_resource_scope(session, query.project_id, Some(snap.value.project_id))?;
+    let validation_report = snap.value.validation_report;
+    let rec = snap.value.revision;
     let proj = AutomationDataRevisionProjection {
         data_revision_id: rec.data_revision_id,
         source_binding_id: rec.source_binding_id,
@@ -94,6 +93,7 @@ pub(super) async fn query_automation_data_revision(
         row_count: rec.row_count,
         validation_receipt_id: rec.validation_receipt_id,
         validation_report_id: rec.validation_report_id,
+        validation_report,
         created_at_ms: rec.created_at_ms.as_i64(),
     };
     query_projection_response(
@@ -120,80 +120,6 @@ fn clean_optional_ref(raw: Option<&str>) -> Result<Option<String>, IpcError> {
             }
         }
     }
-}
-
-fn resolve_scoped_data_revision(
-    store: &UnleashStore,
-    rev_id_opt: Option<&str>,
-    sb_id_opt: Option<&str>,
-    req_project: Option<ProjectId>,
-    allowed: Option<&HashSet<ProjectId>>,
-) -> Result<(SnapshotProjection<AutomationDataRevisionRecord>, ProjectId), StoreError> {
-    let target_rev_id = store.read_snapshot(|conn, _| {
-        if let Some(rev_id) = rev_id_opt {
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT sb.project_id, adr.source_binding_id
-                     FROM automation_data_revisions adr
-                     JOIN source_bindings sb ON sb.source_binding_id = adr.source_binding_id
-                     WHERE adr.data_revision_id = ?1",
-                    [rev_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((proj_s, sb_actual)) = row else {
-                return Err(hidden_resource_store());
-            };
-            let owner: ProjectId = proj_s.parse()?;
-            if allowed.is_some_and(|set| !set.contains(&owner))
-                || req_project.is_some_and(|p| p != owner)
-                || sb_id_opt.is_some_and(|sb| sb != sb_actual)
-            {
-                return Err(hidden_resource_store());
-            }
-            return Ok((rev_id.to_owned(), owner));
-        }
-
-        let Some(sb_id) = sb_id_opt else {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "data_revision_id ou source_binding_id requis".to_owned(),
-            });
-        };
-        let proj_opt: Option<String> = conn
-            .query_row(
-                "SELECT project_id FROM source_bindings WHERE source_binding_id = ?1",
-                [sb_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(proj_s) = proj_opt else {
-            return Err(hidden_resource_store());
-        };
-        let owner: ProjectId = proj_s.parse()?;
-        if allowed.is_some_and(|set| !set.contains(&owner))
-            || req_project.is_some_and(|p| p != owner)
-        {
-            return Err(hidden_resource_store());
-        }
-        let rev_id: Option<String> = conn
-            .query_row(
-                "SELECT data_revision_id FROM automation_data_revisions
-                 WHERE source_binding_id = ?1
-                 ORDER BY created_at_ms DESC, rowid DESC
-                 LIMIT 1",
-                [sb_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = rev_id else {
-            return Err(hidden_resource_store());
-        };
-        Ok((id, owner))
-    })?;
-
-    let snap = store.get_automation_data_revision(&target_rev_id.0)?;
-    Ok((snap, target_rev_id.1))
 }
 
 /// Import immuable d'un jeu de données CSV borné RFC 4180 (`ImportAutomationData`).

@@ -4,6 +4,9 @@
 //! Fournit également les helpers `pub(crate)` partagés d'idempotence, de contrôle de lignée
 //! d'autorité (`REQ-REC-005`/`007`) et d'écriture d'événements/reçus pour les modules Wave 2F.
 
+mod data_validation;
+pub use data_validation::AutomationDataRevisionValidationRecord;
+
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
