@@ -281,7 +281,7 @@ pub(crate) fn publish_scoped_fixture_version(
         kind,
         scope,
         entry,
-        FixtureRegistryVersion {
+        &FixtureRegistryVersion {
             version_id,
             version,
             discovery_receipt_id: &format!("{version_id}-discovery"),
@@ -305,7 +305,7 @@ pub(crate) fn publish_scoped_fixture_version_with_references(
     kind: &str,
     scope: (&str, &str),
     entry: &str,
-    identity: FixtureRegistryVersion<'_>,
+    identity: &FixtureRegistryVersion<'_>,
     document: &Value,
 ) -> Sha256Digest {
     let FixtureRegistryVersion {
@@ -313,7 +313,7 @@ pub(crate) fn publish_scoped_fixture_version_with_references(
         version,
         discovery_receipt_id,
         evaluation_report_id,
-    } = identity;
+    } = *identity;
     let bytes = canonicalize_to_vec(document).unwrap();
     let digest = Sha256Digest::from_bytes(&bytes);
     fixture.retain_object(&bytes, "registry_version", version_id, "content_hash");

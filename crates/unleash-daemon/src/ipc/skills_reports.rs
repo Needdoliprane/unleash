@@ -494,14 +494,8 @@ async fn query_get_studio_version(
             let snapshot = store.get_role_version_model_policy(resolved_id)?;
             (snapshot.value.0, snapshot.value.1, snapshot.cursor)
         } else {
-            let snapshot = store.get_skill_version(
-                unleash_store::registry_studio::GetRegistryVersionQuery {
-                    registry_version_id: resolved_id,
-                    reject_if_revoked: false,
-                    reject_if_deprecated: false,
-                },
-            )?;
-            (snapshot.value.version, None, snapshot.cursor)
+            let snapshot = store.get_skill_version_metadata(resolved_id)?;
+            (snapshot.value, None, snapshot.cursor)
         };
         store.read_snapshot(|conn, _| {
             enforce_registry_read_scope(

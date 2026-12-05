@@ -995,7 +995,7 @@ fn publish_fixture_registry_pin(
         kind,
         (scope_kind, scope_owner),
         id,
-        workflow_run::FixtureRegistryVersion {
+        &workflow_run::FixtureRegistryVersion {
             version_id: key,
             version: seed_version,
             discovery_receipt_id: &discovery_receipt_id,

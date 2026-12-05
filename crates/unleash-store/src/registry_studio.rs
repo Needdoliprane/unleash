@@ -1026,7 +1026,33 @@ impl UnleashStore {
         })
     }
 
-    /// Lit une version exacte de skill sans jamais replier vers `latest` (`GetSkillVersion`).
+    /// Lit les métadonnées exactes d'une skill après vérification de son objet CAS.
+    ///
+    /// La projection `GetSkillVersion` ne rend pas le contenu métier du bundle. Ce port
+    /// conserve les formats publiés sans les décoder comme un document de draft Studio.
+    /// La portée reste vérifiée par l'autorité IPC avant de rendre ces métadonnées.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si la version exacte n'est pas une skill connue,
+    /// et refuse un objet absent, non disponible ou dont les octets divergent du digest.
+    pub fn get_skill_version_metadata(
+        &self,
+        registry_version_id: String,
+    ) -> Result<SnapshotProjection<RegistryVersionRecord>, StoreError> {
+        let config = self.config().clone();
+        self.project_snapshot(move |conn| {
+            let version =
+                read_version_record_conn(conn, &registry_version_id, Some(StudioEntryKind::Skill))?;
+            drop(read_verified_object_bytes_conn(
+                conn,
+                &config,
+                version.content_hash,
+            )?);
+            Ok(version)
+        })
+    }
+
+    /// Lit le détail d'un bundle Studio de skill sans jamais replier vers `latest`.
     ///
     /// # Errors
     /// Retourne [`StoreError::NotFound`] si absente, `DEFINITION_REVOKED` si révoquée avec
