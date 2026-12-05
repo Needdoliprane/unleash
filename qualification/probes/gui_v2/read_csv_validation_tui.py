@@ -11,12 +11,17 @@ from pathlib import Path
 import struct
 import sys
 import termios
+import time
+
+
+def focused_field_value(screen, label):
+    match = re.search(r">[ \t]*" + re.escape(label) + r"\*?:[ \t]*([^│|\r\n]*)", screen)
+    assert match is not None, f"Focused form field not observed: {label}"
+    return match.group(1).rstrip()
 
 
 def visible_field_value(screen, label, expected):
-    match = re.search(r">[ \t]*" + re.escape(label) + r"\*?:[ \t]*([^│|\r\n]*)", screen)
-    assert match is not None, f"Focused form field not observed: {label}"
-    visible = match.group(1).rstrip()
+    visible = focused_field_value(screen, label)
     if visible != expected:
         assert visible.startswith("<") or visible.endswith(">"), (
             label,
@@ -26,6 +31,45 @@ def visible_field_value(screen, label, expected):
         fragment = visible.removeprefix("<").removesuffix(">")
         assert fragment and fragment in expected, (label, visible, expected)
     return visible
+
+
+def wait_for_field(
+    read_screen,
+    pump,
+    label,
+    expected=None,
+    *,
+    editing=False,
+    timeout=10,
+    clock=time.monotonic,
+):
+    """Drain output until the focused value and actual edit mode are observed."""
+    deadline = clock() + timeout
+    last = "No frame"
+    while True:
+        text = read_screen()
+        try:
+            visible = focused_field_value(text, label)
+            active = "SAISIE ACTIVE" in text
+            assert active == editing, "Field edit mode has not settled"
+            if editing:
+                assert visible == "_", "The field is not empty yet"
+            else:
+                assert "Tab/Haut/Bas: champ" in text, "Form navigation footer absent"
+                if expected is not None:
+                    visible = visible_field_value(text, label, expected)
+            return text, visible
+        except AssertionError as error:
+            last = str(error)
+        assert clock() < deadline, f"Timed out waiting for {label}: {last}"
+        pump(0.1)
+
+
+def clear_key_count(visible):
+    """Count only a complete visible value; a clipped value keeps a bounded fallback."""
+    if visible.startswith("<") or visible.endswith(">"):
+        return 256
+    return len(visible)
 
 
 def csv_panel_lines(screen):
@@ -239,9 +283,21 @@ def main():
     observed_fields = []
     project_switch = None
 
+    def current_screen():
+        return "\n".join(j.terminal_lines(data.decode("utf-8", "strict"), 180, 50))
+
+    def pump(seconds):
+        data.extend(j.read_screen(master, proc, seconds))
+
     def observe_field(key, label, typed):
-        text = screen("prepared-field-" + key)
-        visible = visible_field_value(text, label, typed)
+        try:
+            text, visible = wait_for_field(current_screen, pump, label, typed)
+        except AssertionError:
+            screen("prepared-field-" + key + "-timeout")
+            raise
+        (out / ("prepared-field-" + key + ".json")).write_text(
+            json.dumps({"screen": text}, ensure_ascii=False, indent=2) + "\n"
+        )
         full = visible == typed
         observed_fields.append(
             {
@@ -376,7 +432,13 @@ def main():
                     send(b"\x1b[C", 0.1)
                 expected = binding["automation_mode"]
             else:
-                send(b"\r\x1b[F" + b"\x7f" * 256 + value.encode() + b"\r", 0.1)
+                _, initial = wait_for_field(current_screen, pump, label)
+                send(b"\r", 0.1)
+                send(b"\x1b[F" + b"\x7f" * clear_key_count(initial), 0.1)
+                wait_for_field(current_screen, pump, label, editing=True)
+                # Normal bracketed paste is supported by the production TUI.
+                send(b"\x1b[200~" + value.encode() + b"\x1b[201~", 0.1)
+                send(b"\r", 0.1)
                 expected = value
             fully_observed = observe_field(key, label, expected)
             if key in ("mission_id", "version", "automation_mode"):

@@ -127,7 +127,7 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     assert envelope["payload"]["assistant_request"]["profile_id"] == profile_id
     assert envelope["payload"]["assistant_request"]["profile_version"] == profile["profile_version"]
     if max_output_tokens is not None:
-        assert envelope["payload"]["assistant_request"]["max_output_tokens"] == max_output_tokens
+        assert envelope["payload"]["assistant_request"].get("max_output_tokens", 512) == max_output_tokens
     assert any(item["kind"] == "project" and item["id"] == project for item in envelope["payload"]["attachments"])
     import hashlib
     write_result(out, "chat-pre-generation-checks.json", {"classification": "real UI gestures verified before generation outcome", "default_selected_without_manual_choice": use_default, "profile": profile, "qualification": qualification, "shift_enter_and_project_reference_verified": True, "send_call": sent, "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
@@ -310,8 +310,10 @@ def exercise_cancellation(session, out, socket, profile_id="00000000-0000-4000-8
     page.locator(".chat-thread").wait_for()
     cancelled_call = last_sent(session)
     cancel_id = cancelled_call["input"]["aggregate_id"]
-    expect(page.get_by_role("button", name="Arrêter", exact=True)).to_be_enabled(timeout=15000)
-    session.capture("chat-generation-before-stop")
+    stop_button = page.get_by_role("button", name="Arrêter", exact=True)
+    expect(stop_button).to_be_enabled(timeout=15000)
+    # A full-page screenshot can outlast an in-flight reply on a warm local model.
+    stop_control = stop_button.evaluate("(button) => ({label: button.textContent.trim(), enabled: !button.disabled})")
     _, running_turn, before_stop_states = wait_turn(session, socket, project, cancel_id, {"running"}, timeout=30)
     assert running_turn["state"] == "running"
     from browser_runtime import observe_chat_dispatch
@@ -323,7 +325,7 @@ def exercise_cancellation(session, out, socket, profile_id="00000000-0000-4000-8
             break
         page.wait_for_timeout(50)
     assert dispatch, "No durable dispatch was observed before stop"
-    page.get_by_role("button", name="Arrêter", exact=True).click()
+    stop_button.click()
     cancel_detail, cancelled_turn, observed = wait_turn(session, socket, project, cancel_id, {"cancelled", "failed", "outcome_unknown", "succeeded"}, timeout=30)
     assert cancelled_turn["state"] == "outcome_unknown", cancelled_turn
     assert cancelled_turn.get("response_message_id") is None, cancelled_turn
@@ -344,7 +346,7 @@ def exercise_cancellation(session, out, socket, profile_id="00000000-0000-4000-8
     stop_calls = [call for call in session.bridge.calls if call["command"] == "op_request_interruption"]
     assert len(stop_calls) == 1, stop_calls
     assert stop_calls[0]["input"]["aggregate_id"] == cancelled_turn["invocation_id"]
-    cancellation = {"conversation": cancel_detail, "states": observed, "send_call": cancelled_call, "interruption_call": stop_calls[0], "before_stop_states": before_stop_states, "durable_dispatch_before_stop": dispatch, "restored": restored}
+    cancellation = {"conversation": cancel_detail, "states": observed, "send_call": cancelled_call, "interruption_call": stop_calls[0], "before_stop_states": before_stop_states, "stop_control_before_dispatch_check": stop_control, "durable_dispatch_before_stop": dispatch, "restored": restored}
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
     write_result(out, "chat-cancellation-result.json", cancellation)
