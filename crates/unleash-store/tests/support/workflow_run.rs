@@ -275,6 +275,45 @@ pub(crate) fn publish_scoped_fixture_version(
     document: &Value,
 ) -> Sha256Digest {
     let (version_id, version) = identity;
+    publish_scoped_fixture_version_with_references(
+        fixture,
+        principal,
+        kind,
+        scope,
+        entry,
+        FixtureRegistryVersion {
+            version_id,
+            version,
+            discovery_receipt_id: &format!("{version_id}-discovery"),
+            evaluation_report_id: &format!("{version_id}-evaluation"),
+        },
+        document,
+    )
+}
+
+pub(crate) struct FixtureRegistryVersion<'a> {
+    pub(crate) version_id: &'a str,
+    pub(crate) version: u32,
+    pub(crate) discovery_receipt_id: &'a str,
+    pub(crate) evaluation_report_id: &'a str,
+}
+
+/// Installe les références synthétiques de la fixture avec leurs identifiants wire.
+pub(crate) fn publish_scoped_fixture_version_with_references(
+    fixture: &Fixture,
+    principal: &str,
+    kind: &str,
+    scope: (&str, &str),
+    entry: &str,
+    identity: FixtureRegistryVersion<'_>,
+    document: &Value,
+) -> Sha256Digest {
+    let FixtureRegistryVersion {
+        version_id,
+        version,
+        discovery_receipt_id,
+        evaluation_report_id,
+    } = identity;
     let bytes = canonicalize_to_vec(document).unwrap();
     let digest = Sha256Digest::from_bytes(&bytes);
     fixture.retain_object(&bytes, "registry_version", version_id, "content_hash");
@@ -282,9 +321,9 @@ pub(crate) fn publish_scoped_fixture_version(
     let (scope_kind, scope_owner) = (scope.0.to_owned(), scope.1.to_owned());
     let (kind, entry, version_id) = (kind.to_owned(), entry.to_owned(), version_id.to_owned());
     let principal = principal.to_owned();
+    let discovery = discovery_receipt_id.to_owned();
+    let evaluation = evaluation_report_id.to_owned();
     fixture.store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, time| {
-        let discovery = format!("{version_id}-discovery");
-        let evaluation = format!("{version_id}-evaluation");
         tx.execute(
             "INSERT INTO discovery_receipts
               (discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms)

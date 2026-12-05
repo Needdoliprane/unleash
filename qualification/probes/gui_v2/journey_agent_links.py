@@ -7,6 +7,7 @@ by gui_agent_link_catalogue. Replays always use the retained preparation.
 """
 import json
 from pathlib import Path
+import re
 import uuid
 
 from playwright.sync_api import expect
@@ -102,16 +103,12 @@ def prepare_terminal_fixture(socket, out, project, role_id):
     missions = {}
     for side in ("Alpha", "Beta"):
         mission = new_id()
-        receipt = perform(socket, path, state, "AssignMission", mission, 0, {
+        perform(socket, path, state, "AssignMission", mission, 0, {
             "completion_policy": "human",
             "state": "active",
             "scopes": {"implementation": {"kind": "project", "revision": project_state["revision"]}},
         })
-        title = f"Mission témoin {side}"
-        perform(socket, path, state, "ReviseMission", mission, receipt["new_revision"], {
-            "title": title, "reason": "Identifier la mission de recette Agents V2",
-        })
-        missions[side] = {"id": mission, "title": title}
+        missions[side] = {"id": mission}
     agent = new_id()
     created = perform(socket, path, state, "CreateAgent", agent, 0, {
         "mode": "bootstrap_project_leader",
@@ -305,9 +302,34 @@ def exercise_reassignment(
     }
 
 
+def exercise_visible_agent_count(session, socket, prepared):
+    """Reopen the retained strategic agent and verify the live graph count."""
+    state = json.loads(evidence_path(prepared).read_text())
+    assert state["kind"] == "terminal_reassignment", state["kind"]
+    generation = query(socket, "GetDaemonStatus")["authority_generation"]
+    assert generation == state["authority_generation"], generation
+    project = state["project_id"]
+    agent_id = state["agent_id"]
+    page = session.page
+    choose_project(page, socket, project)
+    session.tab("agents")
+    count = page.locator(".hierarchy-graph-footer > span")
+    expect(count).to_have_text(re.compile(r"^\d+ agents affichés sur \d+$"))
+    plural = count.inner_text()
+    session.capture("agents-count-plural")
+    select_agent(session, socket, project, agent_id)
+    expect(count).to_have_text(re.compile(r"^1 agent affiché sur \d+$"))
+    singular = count.inner_text()
+    assert not any("command_id" in call["input"] for call in session.bridge.calls)
+    assert not session.errors and not session.console_errors
+    session.capture("agent-count-singular")
+    return {"status": "passed", "agent_id": agent_id, "before_search": plural, "after_search": singular}
+
+
 def prepare_run_fixture(socket, out, catalogue):
     seed = json.loads(evidence_path(catalogue).read_text())
     assert seed["kind"] == "gui_agent_link_native_catalogue", seed["kind"]
+    assert seed["catalogue_origin"] == "testkit_preloaded", seed["catalogue_origin"]
     project = seed["project_id"]
     path, state = new_preparation(socket, out, project, "native_invocation_run")
     document = seed["workflow_document"]
@@ -393,7 +415,8 @@ def prepare_run_fixture(socket, out, catalogue):
     state.update(
         agent_id=agent, run_id=run, mission_id=mission, invocation_id=invocation,
         workflow_version_id=published["result_ref"].removeprefix("workflow-version:"),
-        catalogue=seed["catalogue"], model_call_limit=0,
+        catalogue=seed["catalogue"], catalogue_origin=seed["catalogue_origin"],
+        model_policy_id=seed["model_policy_id"], model_call_limit=0,
     )
     write_json(path, state)
     return state
@@ -418,8 +441,14 @@ def exercise_run_link(session, out, socket, catalogue=None, prepared=None):
     before = query(socket, "GetRun", project, {"run_id": run_id})
     assert before["mission_id"] == state["mission_id"], before
     assert before["workflow_version_id"] == state["workflow_version_id"], before
+    agent = query(socket, "GetAgent", project, {"agent_id": agent_id})
+    role = get_role(socket, project, agent["role_version_id"])
+    declared_policy = role["model_policy"]["policy_ref"]
+    assert declared_policy == {"id": state["model_policy_id"], "version": 1}, declared_policy
 
     inspector = select_agent(session, socket, project, agent_id)
+    expect(inspector.get_by_text(policy_caption(role), exact=True)).to_be_visible()
+    expect(inspector.get_by_text(role["version_id"], exact=True)).to_be_visible()
     button = inspector.get_by_role("button", name="Ouvrir le run lié", exact=True)
     expect(button).to_have_count(1)
     expect(button).to_be_visible()
@@ -437,10 +466,13 @@ def exercise_run_link(session, out, socket, catalogue=None, prepared=None):
                   and call["input"]["project_id"] == project
                   and call["input"]["payload"]["run_id"] == run_id)
     assert not any("command_id" in call["input"] for call in calls), calls
+    errors = [call for call in session.bridge.calls if not call["response"].get("ok")]
+    assert not errors, errors
     assert not session.errors and not session.console_errors
     session.capture("run-linked-from-agent")
     return {
         "status": "passed", "published_catalogue_preparation": state["catalogue"],
+        "catalogue_origin": state["catalogue_origin"], "role": role,
         "invocation": link, "expected_run": before, "browser_request": target["input"],
         "model_call_limit": state["model_call_limit"],
     }

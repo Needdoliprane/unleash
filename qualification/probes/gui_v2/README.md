@@ -168,14 +168,18 @@ only verifies the reusable entry and real transport in read-only mode.
 
 Agents exercise requires a fresh fixture ledger and a fresh output directory: it creates three agents and permanently revokes the worker. agents-progress only reconciles an interrupted attempt; it does not make a completed mutating journey idempotent. For a new renderer preview over those retained resources use --call journey_agents:exercise_layout --options '{"resources":"/absolute/evidence/agents-result.json"}' and the runner width/theme/scale flags. This read-only helper replaces a second browser harness.
 
-The Agents link replay has two explicit entry points. `exercise_reassignment`
-creates two named missions, a synthetic agent and two short-lived PTYs in the
+`exercise_reassignment` creates two missions, a synthetic agent and two short-lived PTYs in the
 selected disposable project. It needs the existing `terminal-v2` environment
 profile, two available PTY slots and an isolated mutation window. The fixture
 authorizes no model calls. The browser checks the exact role and policy,
 opens the terminal of the initial mission, then reassigns the agent and opens
 the other terminal. A separate agent in the same project supplies the
 negative case. The PTYs exit on their own after 120 seconds.
+
+`exercise_visible_agent_count` reads that existing preparation, selects its
+strategic agent and records the graph labels before and after the search.
+Pass `{"prepared":"/absolute/evidence/preparation.json"}` to run it after the
+PTYs have exited. This check issues only reads.
 
 For `exercise_run_link`, prepare the native catalogue in the shared Docker
 bench before starting an isolated daemon. Use a fresh absolute fixture root
@@ -184,12 +188,14 @@ with no prior data and the same binaries as the renderer qualification.
     cargo run -p unleash-daemon --example gui_agent_link_catalogue \
       --all-features --locked --offline -- /owned/runtime/agent-links
 
-The helper writes `seed.json` and the catalogue store without starting a
-daemon. Keep the catalogue receipt under evidence_root for the option
+The helper writes `seed.json` and the synthetic catalogue store without starting
+a daemon. Its seeded discovery and evaluation references are fixture data.
+Keep the catalogue receipt under evidence_root for the option
 `{"catalogue":"/absolute/evidence/seed.json"}`. The journey publishes the
 workflow, starts the run, creates the worker agent and queues the native
-task through public IPC. Its model policy allows zero calls. Chromium
-opens the exact run from the invocation. After successful preparation,
+task through public IPC. Its model policy allows zero calls. Chromium verifies
+the published role and its policy, then opens the exact run from the invocation.
+After successful preparation,
 `{"prepared":"/absolute/evidence/preparation.json"}` repeats the run-link
 read and navigation without these mutations. The runtime owner starts
 and closes the isolated daemon through the usual fixture lifecycle.
@@ -217,7 +223,15 @@ receipts, terminal UI state and elapsed time against the daemon.
 
 Use the mutating exercise with a fresh output directory and exclusive access
 to the runtime. Inspect its `workflow-chain.json` and `exchanges.json` before
-any continuation. To capture a different viewport or theme against the same
+any continuation. `early_completion_witness` uses the exact prior publication
+and mission only after reconciling a terminal `succeeded` run and any recorded
+cancellation refusal. It prepares a distinct run with a fresh output directory.
+Choose `control_label_variant: "8b87"` only for the historical renderer that
+uses the original control labels. The probe observes the running graph with a
+passive DOM listener and keeps directory writes, CLI and TUI reads at the
+stable boundaries where possible.
+
+To capture a different viewport or theme against the same
 cancelled run, use `journey_workflow_continuous:readback` with
 `--options '{"witness_path":"/absolute/evidence/workflow-chain.json"}'`.
 The readback opens the same graph by run ID and records the data and control

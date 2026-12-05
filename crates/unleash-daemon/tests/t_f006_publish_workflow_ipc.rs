@@ -60,6 +60,10 @@ const REPORT: Uuid = Uuid::from_u128(0x6904);
 const WORKFLOW_ID: &str = "workflow.publication-fixture";
 const VERSION: u32 = 1;
 const NATIVE_MODEL_POLICY_ID: &str = "policy.native-json";
+const ROLE_DISCOVERY: Uuid = Uuid::from_u128(0x6991);
+const ROLE_EVALUATION: Uuid = Uuid::from_u128(0x6992);
+const SKILL_DISCOVERY: Uuid = Uuid::from_u128(0x6993);
+const SKILL_EVALUATION: Uuid = Uuid::from_u128(0x6994);
 
 fn definition_fixture() -> Value {
     // Le profil v1.1 autorise un workflow sans liaison de rôle ni opération.
@@ -944,7 +948,7 @@ fn add_native_role_metadata(role: &mut Value, actor: &ActorId) {
             },
             "provenance": {
                 "author": actor.as_str(),
-                "discovery_receipt_id": "publication-role-v2-discovery", "derived_from": []
+                "discovery_receipt_id": ROLE_DISCOVERY, "derived_from": []
             }
         })));
 }
@@ -965,7 +969,7 @@ fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
                 "author": "fixture",
                 "source_uri": null,
                 "license": "Apache-2.0",
-                "discovery_receipt_id": "publication-skill-v2-discovery",
+                "discovery_receipt_id": SKILL_DISCOVERY,
                 "derived_from": []
             }
         })));
@@ -980,13 +984,23 @@ fn publish_fixture_registry_pin(
     document: &Value,
 ) -> Value {
     let seed_version = u32::try_from(version).unwrap_or(u32::MAX);
-    let digest = workflow_run::publish_scoped_fixture_version(
+    let (discovery_receipt_id, evaluation_report_id) = match kind {
+        "role" => (ROLE_DISCOVERY.to_string(), ROLE_EVALUATION.to_string()),
+        "skill" => (SKILL_DISCOVERY.to_string(), SKILL_EVALUATION.to_string()),
+        _ => (format!("{key}-discovery"), format!("{key}-evaluation")),
+    };
+    let digest = workflow_run::publish_scoped_fixture_version_with_references(
         fixture,
         actor.as_str(),
         kind,
         (scope_kind, scope_owner),
         id,
-        (key, seed_version),
+        workflow_run::FixtureRegistryVersion {
+            version_id: key,
+            version: seed_version,
+            discovery_receipt_id: &discovery_receipt_id,
+            evaluation_report_id: &evaluation_report_id,
+        },
         document,
     );
     if u64::from(seed_version) != version {
@@ -1180,7 +1194,6 @@ fn seed_native_publication(
 }
 
 /// Précharge le catalogue natif de qualification réutilisé par l’exemple GUI.
-#[allow(dead_code, reason = "Point d’entrée de l’exemple gui_agent_link_catalogue")]
 pub(crate) fn prepare_gui_agent_run_link_catalogue(data_root: &Path) -> Value {
     let fixture = seed_native_publication(
         fixture_store_config(data_root),
@@ -1196,6 +1209,7 @@ pub(crate) fn prepare_gui_agent_run_link_catalogue(data_root: &Path) -> Value {
         .expect("texte du workflow attaché au brouillon de fixture");
     json!({
         "kind": "gui_agent_link_native_catalogue",
+        "catalogue_origin": "testkit_preloaded",
         "project_id": PROJECT,
         "workflow_document": serde_json::from_str::<Value>(document)
             .expect("workflow de fixture valide"),
@@ -1204,6 +1218,85 @@ pub(crate) fn prepare_gui_agent_run_link_catalogue(data_root: &Path) -> Value {
         "model_policy_id": NATIVE_MODEL_POLICY_ID,
         "exit_code": 0,
     })
+}
+
+async fn query_gui_agent_link_catalogue(
+    operation: &str,
+    payload: Value,
+) -> Result<Value, ClientError> {
+    let data = local_test_dir("gui-agent-link-catalogue").expect("store de fixture");
+    let rendezvous = local_test_dir("gui-agent-link-rdv").expect("socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le rendez-vous de fixture");
+    let data_root = data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_gui_agent_run_link_catalogue(&data_root))
+        .await
+        .expect("précharger le catalogue isolé");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let response = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x6995),
+            query_type: operation.to_owned(),
+            project_id: Some(PROJECT),
+            payload: fixture_payload(payload),
+        })
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("Témoin des références du catalogue Agents")
+        .await
+        .expect("arrêter le daemon de fixture");
+    response.map(|response| response.result)
+}
+
+#[tokio::test]
+async fn t_gui_agent_link_catalogue_projects_the_exact_role() {
+    let role = query_gui_agent_link_catalogue(
+        "GetRoleVersion",
+        json!({"role_id": "role.publication", "version": 2}),
+    )
+    .await
+    .expect("relire le rôle préchargé par IPC");
+    assert_eq!(
+        role.get("discovery_receipt_id"),
+        Some(&json!(ROLE_DISCOVERY))
+    );
+    assert_eq!(
+        role.get("evaluation_report_id"),
+        Some(&json!(ROLE_EVALUATION))
+    );
+    assert_eq!(
+        role.pointer("/model_policy/policy_ref"),
+        Some(&json!({"id": NATIVE_MODEL_POLICY_ID, "version": 1})),
+    );
+}
+
+#[tokio::test]
+async fn t_gui_agent_link_catalogue_projects_the_exact_skill() {
+    let skill = query_gui_agent_link_catalogue(
+        "GetSkillVersion",
+        json!({"skill_id": "skill.publication", "version": 2}),
+    )
+    .await
+    .expect("relire la compétence native préchargée par IPC");
+    assert_eq!(skill.get("id"), Some(&json!("skill.publication")));
+    assert_eq!(skill.get("version"), Some(&json!(2)));
+    assert_eq!(skill.get("status"), Some(&json!("published")));
+    assert_eq!(
+        skill.get("discovery_receipt_id"),
+        Some(&json!(SKILL_DISCOVERY))
+    );
+    assert_eq!(
+        skill.get("evaluation_report_id"),
+        Some(&json!(SKILL_EVALUATION))
+    );
 }
 
 async fn validate_native_publication(
