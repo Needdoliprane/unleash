@@ -144,6 +144,29 @@ it("V2-40 conserve un nom court publié sans le remplacer par sa référence", a
   expect(labels[0]).toBeVisible();
 });
 
+it("V2-44 garde une liste accessible et un repère décoratif pour le dépliage des identités", async () => {
+  const user = userEvent.setup();
+  setup({ name: "factures" });
+  const history = await screen.findByRole("region", { name: "Runs du projet" });
+  const list = await within(history).findByRole("list");
+  expect(list).toHaveAttribute("role", "list");
+  const rows = within(list).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  const first = rows[0];
+  if (!first) throw new Error("Première exécution attendue");
+  const title = await within(first).findByText("Factures · v1");
+  const summary = title.closest("summary");
+  if (!summary) throw new Error("Dépliage d’identité attendu");
+  expect(summary).toHaveAccessibleName("Factures · v1");
+  expect(summary.querySelector(".workflow-run-identity-marker")).toHaveAttribute(
+    "aria-hidden",
+    "true",
+  );
+  await user.click(summary);
+  expect(summary).toHaveFocus();
+  expect(within(first).getByText(ids[0], { exact: true })).toBeVisible();
+});
+
 it("V2-40 amène le focus au détail demandé depuis une ligne de l’historique", async () => {
   const transport = setup();
   transport.hold("GetRun");

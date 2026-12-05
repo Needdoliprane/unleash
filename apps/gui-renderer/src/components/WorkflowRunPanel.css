@@ -9,13 +9,45 @@
   scroll-margin-block-start: calc(var(--shell-header-height, 60px) + var(--space-3));
 }
 
+.workflow-run-list .workflow-run-rows {
+  padding-inline-start: 0;
+  list-style: none;
+}
+
 .workflow-run-identity {
   min-inline-size: 0;
 }
 
 .workflow-run-identity > summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-2);
   cursor: pointer;
   overflow-wrap: anywhere;
+  list-style: none;
+}
+
+.workflow-run-identity > summary::-webkit-details-marker {
+  display: none;
+}
+
+.workflow-run-identity-marker {
+  inline-size: 0.5em;
+  block-size: 0.5em;
+  margin-block-start: calc((1lh - 0.5em) / 2);
+  margin-inline-start: 0.15em;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+
+.workflow-run-identity-marker:dir(rtl) {
+  scale: -1 1;
+}
+
+.workflow-run-identity[open] .workflow-run-identity-marker {
+  transform: rotate(45deg);
 }
 
 .workflow-run-identity > summary:focus-visible {

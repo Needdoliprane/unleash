@@ -736,13 +736,15 @@ function WorkflowRunList({
         </p>
       ) : null}
       {page && rows.length > 0 ? (
-        <ul className="workflow-run-rows">
+        // eslint-disable-next-line jsx-a11y/no-redundant-roles -- WebKit omet les listes sans puces de l’arbre d’accessibilité.
+        <ul className="workflow-run-rows" role="list">
           {rows.map((run, index) => (
             <li key={run.id}>
               <div className="workflow-run-row">
                 <div className="workflow-run-row-text">
                   <details className="workflow-run-identity">
                     <summary>
+                      <span className="workflow-run-identity-marker" aria-hidden="true" />
                       <strong>
                         {names?.get(run.version) ??
                           (isValidUuid(run.version)
