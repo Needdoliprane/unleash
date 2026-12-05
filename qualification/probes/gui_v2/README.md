@@ -1,0 +1,166 @@
+# Chromium qualification replays
+
+These development probes exercise the production renderer, the real Rust
+GuiAppState and an isolated seeded daemon. They are outside the distributed
+application. Nothing starts or stops a daemon, installs a dependency, reads an
+.env or creates a model mandate implicitly.
+
+## Inputs and launch
+
+Use the project's existing Python Playwright installation and installed Chrome.
+Build the renderer normally. Build the unique STDIO adapter with the same Rust
+source and toolchain as the daemon, under the shared build owner's lock:
+
+    cargo build -p unleash-gui --example gui_qualification_bridge --all-features --locked --offline
+
+The adapter is an example, never a second product binary or a network IPC
+endpoint. Chromium route interception fulfils the synthetic native invoke
+requests in-process; the HTTP server serves static renderer assets only.
+The adapter calls GuiAppState and its exposed operation catalog, preserving
+the real GUI client's daemon authentication and authorization.
+
+Supply UNLEASH_GUI_QA_CONFIG=/absolute/path/inputs.json (or the same JSON in
+UNLEASH_GUI_QA_CONFIG_JSON). Required keys: bench (Docker container), bin
+(immutable daemon/CLI directory inside it), runtime (owned runtime parent),
+evidence_root (absolute host output root). Also provide dist (host renderer
+bundle), bridge (the compiled example inside Docker), project (the public seed
+project UUID when different), mission (the active terminal fixture mission), agents_setup and role_source when using Agents.
+binary_manifest can instead name the explicit immutable build receipt: its runtime_bin_dir and bridge_binary_relativepath populate bin/bridge, and the complete receipt is retained in runtime evidence. Explicit bin must agree with that manifest. rtk and path can override host tool locations without changing a replay.
+The CLI remains subject to the operator's required shell/RTK wrapper.
+
+The owned runtime must retain owner.json and ready.json beside its rdv directory.
+Replays check the requested socket against that ownership receipt, the daemon
+instance, process start identity, executable hashes and renderer hashes before
+and after. Point bin/bridge to the immutable copies actually serving that
+runtime, not a mutable Cargo output directory. Capture the input JSON and the
+source SHA/build label beside results; a WIP build label is not a release SHA.
+
+    python3 -B qualification/probes/gui_v2/run_journey.py --help
+    python3 -B qualification/probes/gui_v2/run_journey.py \
+      --socket /absolute/container/runtime/rdv/daemon.sock \
+      --dist /absolute/host/renderer/dist --sha VERIFIED_SHA_OR_WIP_LABEL \
+      --call journey_smoke:exercise --out /absolute/evidence/run
+
+All --out paths must remain beneath evidence_root. The representative smoke
+only reads Reports/Settings through Chromium and rejects any business command
+envelope. Other journeys below MUTATE the disposable fixture: coordinate their
+resource owners first. --options supplies named JSON arguments to the function;
+it never contains credentials or secrets.
+
+## Maintained paths
+
+| Module | Entry points and preparation |
+| --- | --- |
+| journey_smoke | exercise: read-only boundary check. |
+| journey_chat | exercise, exercise_refusal, inspect_model_layout: explicit profile_id/project and real local provider/policy prepared by owner. Chat may invoke that model. |
+| journey_run | exercise, exercise_readback, matrix_readbacks, complete_previous: model-forbidden public workflow and its lifecycle; completion resumes observation, never silently repeats a mutation. |
+| journey_draft_csv | exercise: public CSV import/draft validation; visual_only can inspect the prepared view. |
+| journey_agents | exercise: published role manifest agents_setup, public AssignMission and GUI hierarchy creation. prepare_agents_roles.prepare publishes those roles from an explicit role_source using public operations. |
+| journey_knowledge_workspace | exercise: fresh roots, adoption/configuration/index/search; exercise_git needs an owned Git checkout at runtime/workspace-fixture, on main with a tracked README.md modified by the line «Modification suivie pour vérifier le diff depuis la GUI.»; exercise_published_role needs the public coordination role; exercise_connector and exercise_knowledge_scope verify mobile scope selection on those prepared resources. No OAuth. |
+| journey_terminal_bundle | exercise, exercise_geometry, exercise_shortcuts, exercise_network: exclusive terminal_runtime settings writer and available PTY/process slots; socket path at most 103 bytes. No retry after unknown acquisition. |
+| journey_topbar_overview | exercise: public seeded dashboard navigation and two existing real configured workspaces with distinct names and two seeded projects. |
+| journey_profiles_reports | exercise_reports, exercise_profiles, exercise_default, exercise_capacity: exact mandate supplied by owner, preference and settings scopes serialized. before_report compares with a real earlier snapshot on the SAME daemon. |
+
+browser_matrix_v2.py captures the root/secondary views at 320/390/768/1440,
+light/dark and 100/200 percent. Its --only/--widths/--themes/--scales flags bound
+a diagnostic. browser_measure.py records measurable DOM contrast, geometry and
+focus; test_browser_measure.py retains the measurement witnesses. SVG, images
+and focus still require visual inspection; a successful screenshot is not
+proof of a business mutation.
+
+The runner emits result.json with bundle/runtime identity, JS errors, DOM
+measurements and returned assertions. BrowserSession emits exchanges.json and
+captures; bridge.log is diagnostic working material. A returned function is
+labelled function_returned, never an unconditional overall PASS. A function reporting status failed/error gives a failing exit. Browser cleanup is recorded separately.
+
+## Evidence lifecycle
+
+Keep maintained .py/.rs sources here/in crates/unleash-gui/examples, not in the
+final audit delivery. Keep active diagnostic logs in the working evidence pack
+until their last consumer. After review, the final report directory can contain
+only Markdown reports, PNG captures and JSON receipts. ROOT owns import, cleanup
+and final acceptance; these probes do not delete another campaign's material.
+Lifecycle controllers, model installers, protocol fixtures and one-off audits
+are intentionally excluded from this package.
+
+Domain modules deliberately have no duplicate browser CLI. For a graph readback use --call journey_run:exercise_readback --options '{"run_id":"EXISTING_RUN_UUID"}'. For a retained run observation use --call journey_run:complete_previous --options '{"previous":"/absolute/working/result.json"}'. A new call to exercise creates a new run; it is never a substitute for completion or reconciliation.
+
+## Public preparation, no implicit server or model start
+
+Start from an isolated current-schema daemon prepared by its runtime owner with
+the official unleash dev seed command. Record that seed receipt and the daemon's
+authority_generation. The default synthetic IDs are those of this maintained
+seed; project, second_project and mission in the input JSON override them.
+Never hand-edit SQLite, assign a role or mission in a fake client response, or
+reuse an old receipt after an authority-generation change.
+
+Prepare roots before publishing roles, assigning missions or starting a run.
+The runtime owner supplies an existing real Git fixture on main with the
+tracked README change described above. prepare_workspace_fixture.py then checks
+the exact served binary hash, declares the repository/source and adopts exactly
+two roots through ReviseProject, GetWorkspace and ListWorkspaces. It preserves
+Beta without an adopted workspace and refuses unexpected identities.
+
+    python3 -B qualification/probes/gui_v2/prepare_workspace_fixture.py --help
+    python3 -B qualification/probes/gui_v2/prepare_workspace_fixture.py \
+      --socket /container/owned-runtime/rdv/daemon.sock \
+      --repo-root /container/owned-runtime/workspace-fixture \
+      --directory-root /container/owned-runtime/documents \
+      --expected-binary-sha256 HASH_FROM_THE_IMMUTABLE_MANIFEST \
+      --out /host/evidence/workspace-preparation
+
+prepare_agents_roles.py publishes actual roles from role_source and records the
+published version UUIDs in agents_setup. The Agents/run journeys create a new
+public AssignMission using the current GetProject revision, then use the exact
+scope returned by MissionAssigned. A prepared-but-refused run is retained; a
+changed scope requires a fresh authorized preparation, never a hidden retry.
+The terminal fixture additionally requires the explicit active seed mission and
+an exclusive terminal_runtime settings/PTY writer.
+
+For local model paths, a separate owner must already provide a genuine Ollama
+process and an installed real model in the daemon's namespace. No installer,
+server controller, synthetic protocol server or startup command is included.
+Record its official executable/version, same-user OS process identity and the
+real /api/show model metadata. A server mimicking the protocol does not prove
+an Ollama identity or positive local_only attestation.
+
+prepare_local_profile.py reuses the public profile/mandate recipe. Its setup
+subcommand requires explicit input JSON fields model_endpoint (origin only,
+without /api/chat or credentials), model_name, principal_id (the daemon's actual
+authenticated OS principal), model_isolation_mode (the fixture policy approved
+by its owner), and optional model_profile_id. It writes one local_only,
+user_managed, none_local profile and two exact project mandates: inventory with
+zero generation calls/tokens, generation_probe with one call, 64 tokens, 30s and
+zero monetary cost. Grants expire after one hour. The policy writer must be
+exclusive during setup. The helper never starts a provider or probes on setup.
+
+    python3 -B qualification/probes/gui_v2/prepare_local_profile.py --help
+    python3 -B qualification/probes/gui_v2/prepare_local_profile.py \
+      --socket /container/owned-runtime/rdv/daemon.sock setup \
+      --out /host/evidence/local-profile.json
+
+The explicit probe subcommand takes --setup, --out and --phase. inventory
+observes the genuine server catalogue; generation_probe invokes the real local
+model and remains subject to daemon attestation, policy, budget and admission.
+Do not infer qualification from a successful probe or a persisted default.
+Existing or uncertain receipts require inspection; these helpers refuse
+blindly repeating their mutations.
+
+journey_cli_tui.py is a maintained read witness for the same immutable CLI and
+an actual TUI PTY. It defaults to read-only. An existing durable successful
+conversation can be supplied; --exercise-send explicitly sends once through
+each client and invokes the prepared local model. terminal_screen.py supplies
+one ANSI screen parser shared with graph/TUI checks; no historical audit file
+is loaded. Screen witnesses are JSON receipts.
+
+    python3 -B qualification/probes/gui_v2/journey_cli_tui.py --help
+    python3 -B qualification/probes/gui_v2/journey_cli_tui.py \
+      --socket /container/owned-runtime/rdv/daemon.sock \
+      --project PROJECT_UUID --out /host/evidence/cli-tui-reads
+
+These preparation utilities are MUTATING fixture tools and have not been
+implicitly executed by the packaging smoke. Full domain results remain tied to
+their authors' matching source hashes and runtime receipts; the packaging smoke
+only verifies the reusable entry and real transport in read-only mode.
+
+Agents exercise requires a fresh fixture ledger and a fresh output directory: it creates three agents and permanently revokes the worker. agents-progress only reconciles an interrupted attempt; it does not make a completed mutating journey idempotent. For a new renderer preview over those retained resources use --call journey_agents:exercise_layout --options '{"resources":"/absolute/evidence/agents-result.json"}' and the runner width/theme/scale flags. This read-only helper replaces a second browser harness.
