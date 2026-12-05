@@ -135,7 +135,17 @@ async fn run(
     activity: Arc<BrokerActivityGuard>,
 ) -> Result<(), StoreError> {
     let store = Arc::clone(&state.store);
-    let (context, _) = blocking(move || store.conversation_turn_context(turn)).await?;
+    let (context, queue_expires) = blocking(move || {
+        let (context, _) = store.conversation_turn_context(turn)?;
+        Ok((context, store.conversation_turn_queue_deadline(turn)?))
+    })
+    .await?;
+    let now = state.store.config().clock.now_ms();
+    let queue_remaining = u64::try_from(queue_expires.as_i64().saturating_sub(now.as_i64()))
+        .map_err(|_| invalid("conversation_queue_timeout"))?;
+    if queue_remaining == 0 {
+        return Err(invalid("conversation_queue_timeout"));
+    }
     let remaining = u64::try_from(
         context
             .deadline_ms
@@ -146,33 +156,53 @@ async fn run(
     if remaining == 0 {
         return Err(invalid("conversation_deadline_expired"));
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(remaining);
+    let queue_deadline = started + Duration::from_millis(queue_remaining.min(remaining));
     if context.profile.payload.locality() == DataLocality::LocalOnly {
-        observe_local_server(state, turn, &context.profile.payload).await?;
+        tokio::time::timeout_at(
+            queue_deadline,
+            observe_local_server(state, turn, &context.profile.payload),
+        )
+        .await
+        .map_err(|_| invalid("conversation_queue_timeout"))??;
     }
     let mut changes = state.subscriptions.observe_internal();
     let mut draining = state.drain_started_tx.subscribe();
     let admitted = loop {
+        if tokio::time::Instant::now() >= queue_deadline {
+            return Err(invalid("conversation_queue_timeout"));
+        }
         let store = Arc::clone(&state.store);
         let cancelled = blocking(move || store.conversation_turn_cancelled(turn)).await?;
         if cancelled || *draining.borrow() {
             return Err(invalid("conversation_cancelled_before_dispatch"));
         }
         let store = Arc::clone(&state.store);
-        let step = blocking(move || {
-            store.admit_conversation_turn(turn, |snapshot, unit, budgets| {
-                let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
-                inputs.budgets.insert(unit, budgets);
-                crate::execution_scheduler::decision_for_executor(
-                    snapshot,
-                    &mut inputs,
-                    |selected| selected == unit,
-                )
-            })
-        })
-        .await;
+        let step = tokio::time::timeout_at(
+            queue_deadline,
+            blocking(move || {
+                store.admit_conversation_turn(turn, |snapshot, unit, budgets| {
+                    let mut inputs =
+                        crate::execution_scheduler::ExecutionSchedulingInputs::default();
+                    inputs.budgets.insert(unit, budgets);
+                    crate::execution_scheduler::decision_for_executor(
+                        snapshot,
+                        &mut inputs,
+                        |selected| selected == unit,
+                    )
+                })
+            }),
+        )
+        .await
+        .map_err(|_| invalid("conversation_queue_timeout"))?;
         match step {
-            Ok((Some(admitted), _)) => break admitted,
+            Ok((Some(admitted), _)) => {
+                if tokio::time::Instant::now() >= queue_deadline {
+                    return Err(invalid("conversation_queue_timeout"));
+                }
+                break admitted;
+            }
             Ok((None, _)) | Err(StoreError::CapacityBlocked(_)) => {}
             Err(StoreError::RevisionConflict { .. }) => {
                 tokio::task::yield_now().await;
@@ -181,7 +211,7 @@ async fn run(
             Err(error) => return Err(error),
         }
         tokio::select! {
-         _=tokio::time::sleep_until(deadline)=>return Err(invalid("conversation_queue_timeout")),
+         _=tokio::time::sleep_until(queue_deadline)=>return Err(invalid("conversation_queue_timeout")),
          _=draining.changed()=>return Err(invalid("conversation_daemon_draining")),
          _=changes.changed()=>{},
         }
@@ -196,8 +226,9 @@ async fn run(
     tokio::pin!(execute);
     loop {
         tokio::select! {
-         result=&mut execute=>return result,
+         biased;
          _=tokio::time::sleep_until(deadline)=>return Err(invalid("conversation_generation_timeout")),
+         result=&mut execute=>return result,
          _=draining.changed()=>return Err(invalid("conversation_daemon_draining")),
          _=changes.changed()=>{
           let store=Arc::clone(&state.store);
@@ -343,6 +374,9 @@ async fn prepare_request(
             .connect_timeout_ms
             .min(remaining - 1),
         total_ms: remaining,
+        load_ms: context.profile.payload.limits().load_timeout_ms,
+        first_token_ms: context.profile.payload.limits().first_token_timeout_ms,
+        generation_ms: context.profile.payload.limits().generation_timeout_ms,
         output_tokens: context.max_output_tokens,
     };
     let profile = ProfileRef::new(

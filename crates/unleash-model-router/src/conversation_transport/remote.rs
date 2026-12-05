@@ -1,3 +1,4 @@
+use super::timing::PhaseClock;
 use super::{
     ActionId, BoxFuture, ConversationDialect, ConversationExecution, ConversationObservation,
     ConversationObservationPort, ConversationResult, DispatchId, FrozenRemoteConversationRequest,
@@ -5,7 +6,9 @@ use super::{
     canonical_sha256,
 };
 use crate::provider_answer::{ProviderAnswer, RefusedByProvider, classify_provider_answer};
-use crate::transport::{BrokerDispatch, RateLimited, https_client_builder, parse_retry_after};
+use crate::transport::{
+    BrokerDispatch, RateLimited, https_client_builder_without_read_timeout, parse_retry_after,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -178,6 +181,10 @@ impl RemoteExecutor<'_> {
             .filter(|v| *v > 0)
             .ok_or_else(denied)?;
         let budget = remaining.min(self.request.limits.total_ms);
+        let started = Instant::now();
+        let total_deadline = started
+            .checked_add(Duration::from_millis(budget))
+            .ok_or_else(unknown)?;
         let mut credential = None;
         if let Some(secret) = secrets.first() {
             if secret.expose_for_transport().is_empty() {
@@ -192,9 +199,9 @@ impl RemoteExecutor<'_> {
             header.set_sensitive(true);
             credential = Some(header);
         }
-        let builder = https_client_builder(budget).connect_timeout(Duration::from_millis(
-            self.request.limits.connect_ms.min(budget),
-        ));
+        let builder = https_client_builder_without_read_timeout(budget).connect_timeout(
+            Duration::from_millis(self.request.limits.connect_ms.min(budget)),
+        );
         #[cfg(test)]
         let builder = if let Some(ca) = &self.ca {
             builder.tls_certs_only([ca.clone()])
@@ -202,10 +209,11 @@ impl RemoteExecutor<'_> {
             builder
         };
         let client = builder.build().map_err(|_| denied())?;
-        let started = Instant::now();
-        tokio::time::timeout(
-            Duration::from_millis(budget),
-            self.exchange(
+        // Reqwest exposes no connect-complete or load-complete event here. The
+        // opaque startup ceiling includes connection and headers from POST invocation.
+        let phase = PhaseClock::new(self.request.limits, total_deadline).map_err(|()| unknown())?;
+        phase
+            .bound(self.exchange(
                 dispatch_id,
                 intent,
                 decision,
@@ -213,10 +221,10 @@ impl RemoteExecutor<'_> {
                 client,
                 credential,
                 started,
-            ),
-        )
-        .await
-        .map_err(|_| unknown())?
+                &phase,
+            ))
+            .await
+            .map_err(|()| unknown())?
     }
     #[expect(
         clippy::too_many_arguments,
@@ -235,6 +243,7 @@ impl RemoteExecutor<'_> {
         client: reqwest::Client,
         credential: Option<reqwest::header::HeaderValue>,
         started: Instant,
+        phase: &PhaseClock,
     ) -> Result<ActionExecutionResult, ActionExecutionFailure> {
         let unknown = || ActionExecutionFailure::OutcomeUnknown {
             dispatch_id,
@@ -306,12 +315,22 @@ impl RemoteExecutor<'_> {
             })
             .map(str::to_owned);
         let mut received = Vec::new();
+        let mut progress =
+            super::decoder::ProgressDecoder::new(self.request.dialect).map_err(|_| unknown())?;
         while let Some(chunk) = response.chunk().await.map_err(|_| unknown())? {
             if received.len().saturating_add(chunk.len()) > MAX_CONVERSATION_RESPONSE_BYTES {
                 return Err(unknown());
             }
+            phase.ensure_live().map_err(|()| unknown())?;
+            progress.push(&chunk).map_err(|_| unknown())?;
+            phase.ensure_live().map_err(|()| unknown())?;
+            if progress.observed_content() {
+                phase.content_observed().map_err(|()| unknown())?;
+            }
             received.extend_from_slice(&chunk);
         }
+        drop(progress);
+        phase.ensure_live().map_err(|()| unknown())?;
         let outcome =
             super::decoder::decode(self.request.dialect, &received).map_err(|_| unknown())?;
         let outcome_digest = canonical_sha256(&outcome).map_err(|_| unknown())?;
@@ -324,12 +343,13 @@ impl RemoteExecutor<'_> {
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             observed_at_ms: self.clock.now_ms(),
         };
+        phase.ensure_live().map_err(|()| unknown())?;
         // Persistence belongs to the durable runtime, never to this in-memory staging area.
         self.port
             .persist(&observation, &outcome)
             .await
             .map_err(|_| unknown())?;
-        if !self.bound(intent, decision, secrets) {
+        if phase.ensure_live().is_err() || !self.bound(intent, decision, secrets) {
             return Err(unknown());
         }
         let observed_at_ms = observation.observed_at_ms;
@@ -341,6 +361,7 @@ impl RemoteExecutor<'_> {
             observation,
             outcome,
         });
+        phase.ensure_live().map_err(|()| unknown())?;
         Ok(ActionExecutionResult {
             dispatch_id,
             provider_request_id,

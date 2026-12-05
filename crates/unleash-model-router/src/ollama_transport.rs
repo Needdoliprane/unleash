@@ -8,7 +8,8 @@ use crate::MAX_TOOLS;
 use crate::connect_transport::{
     FrozenConnectRequest, OwnedLoopbackPeer, SystemResolver, resolve_loopback_peer,
 };
-use crate::inventory_transport::http::read_ndjson_body;
+use crate::conversation_transport::{ConversationLimits, timing::PhaseClock};
+use crate::inventory_transport::http::{read_ndjson_body, read_ndjson_body_observed};
 use crate::ollama::{OllamaNativeDurations, OllamaOutcome, OllamaStream};
 use crate::transport::{BrokerDispatch, ProfileRef};
 use serde_json::{Value, json};
@@ -86,6 +87,7 @@ pub struct FrozenOllamaChatRequest {
     generation_ms: u64,
     digest: Sha256Digest,
     placement_expiry: Option<TimestampMs>,
+    conversation_limits: Option<ConversationLimits>,
     decoder: Mutex<Option<OllamaStream>>,
 }
 
@@ -140,12 +142,16 @@ impl FrozenOllamaChatRequest {
             body,
             BTreeMap::new(),
         )?;
+        request.digest = canonical_sha256(&json!({
+            "schema":"unleash.ollama_conversation.v1",
+            "native_request_digest":request.digest,
+            "limits":limits
+        }))
+        .map_err(|_| OllamaChatError::DigestUnavailable)?;
         request.digest = admitted_ollama_chat_digest(request.digest, placement)
             .map_err(|_| OllamaChatError::DigestUnavailable)?;
         request.placement_expiry = Some(placement.valid_until_ms);
-        // Existing probe transport counts generation after connection. Conversation
-        // budgets include connection, so reserve that entire bound in advance.
-        request.generation_ms = limits.total_ms - limits.connect_ms;
+        request.conversation_limits = Some(limits);
         Ok(request)
     }
 
@@ -317,6 +323,7 @@ impl FrozenOllamaChatRequest {
             generation_ms: limits.total_ms,
             digest,
             placement_expiry: None,
+            conversation_limits: None,
             decoder: Mutex::new(Some(decoder)),
         })
     }
@@ -620,6 +627,7 @@ impl Executor<'_> {
         live: &(dyn Fn() -> bool + Sync),
         mut channel: Channel,
         mut decoder: OllamaStream,
+        phase: Option<&PhaseClock>,
     ) -> Result<OllamaChatResult, OllamaChatError> {
         let head = format!(
             "POST /api/chat HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/x-ndjson\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -635,17 +643,40 @@ impl Executor<'_> {
             .write_all(&wire)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        let bytes = read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|_| OllamaChatError::Unavailable)?;
+        let bytes = if let Some(clock) = phase {
+            let mut observer = |chunk: &[u8]| {
+                use crate::inventory_transport::InventoryError;
+                clock
+                    .ensure_live()
+                    .map_err(|()| InventoryError::Unavailable)?;
+                decoder
+                    .push(chunk)
+                    .map_err(|_| InventoryError::InvalidResponse)?;
+                if decoder.observed_content() {
+                    clock
+                        .content_observed()
+                        .map_err(|()| InventoryError::Unavailable)?;
+                }
+                clock
+                    .ensure_live()
+                    .map_err(|()| InventoryError::Unavailable)
+            };
+            read_ndjson_body_observed(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES, &mut observer)
+                .await
+        } else {
+            read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES).await
+        }
+        .map_err(|_| OllamaChatError::Unavailable)?;
         channel
             .shutdown()
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
         drop(channel);
-        decoder
-            .push(&bytes)
-            .map_err(|_| OllamaChatError::Unavailable)?;
+        if phase.is_none() {
+            decoder
+                .push(&bytes)
+                .map_err(|_| OllamaChatError::Unavailable)?;
+        }
         let outcome = decoder.finish().map_err(|_| OllamaChatError::Unavailable)?;
         if matches!(outcome, OllamaOutcome::Failed { .. }) {
             return Err(OllamaChatError::Unavailable);
@@ -669,7 +700,17 @@ impl Executor<'_> {
         if !live() {
             return Err(OllamaChatError::Unavailable);
         }
+        if let Some(clock) = phase {
+            clock
+                .ensure_live()
+                .map_err(|()| OllamaChatError::Unavailable)?;
+        }
         self.port.persist(&observation, &outcome).await?;
+        if let Some(clock) = phase {
+            clock
+                .ensure_live()
+                .map_err(|()| OllamaChatError::Unavailable)?;
+        }
         Ok(OllamaChatResult {
             observation,
             outcome,
@@ -685,14 +726,42 @@ impl Executor<'_> {
         decision: &AuthorizationDecision,
         authority_deadline: Instant,
         decoder: OllamaStream,
-    ) -> Result<OllamaChatResult, OllamaChatError> {
+    ) -> Result<(OllamaChatResult, Option<Instant>), OllamaChatError> {
+        let total_deadline = if let Some(limits) = self.request.conversation_limits {
+            authority_deadline.min(Instant::now() + Duration::from_millis(limits.total_ms))
+        } else {
+            authority_deadline
+        };
         let connect_deadline =
-            authority_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
+            total_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         let can_send = || self.live(intent, decision) && Instant::now() < connect_deadline;
         if !can_send() {
             return Err(OllamaChatError::Unavailable);
         }
         let channel = self.channel(connect_deadline, &can_send).await?;
+        if let Some(limits) = self.request.conversation_limits {
+            // No load-complete event exists on this channel. Until validated text,
+            // load and first-content ceilings conservatively bound the same interval.
+            let phase = PhaseClock::new(limits, total_deadline)
+                .map_err(|()| OllamaChatError::Unavailable)?;
+            let generate = || self.authorized(intent, decision) && phase.ensure_live().is_ok();
+            let transfer = self.transfer(
+                dispatch_id,
+                &can_send,
+                &generate,
+                channel,
+                decoder,
+                Some(&phase),
+            );
+            let observed = phase
+                .bound(transfer)
+                .await
+                .map_err(|()| OllamaChatError::Unavailable)??;
+            let deadline = phase
+                .deadline()
+                .map_err(|()| OllamaChatError::Unavailable)?;
+            return Ok((observed, Some(deadline)));
+        }
 
         // REQ-MODEL-016 : le canal qualifié ouvre le budget propre à la génération.
         let generation_start = Instant::now();
@@ -706,7 +775,7 @@ impl Executor<'_> {
             .ok_or(OllamaChatError::Unavailable)?
             .min(authority_deadline);
         let generate = || self.authorized(intent, decision) && Instant::now() < generation_deadline;
-        let transfer = self.transfer(dispatch_id, &can_send, &generate, channel, decoder);
+        let transfer = self.transfer(dispatch_id, &can_send, &generate, channel, decoder, None);
         let observed = tokio::select! {
             biased;
             () = self.timer.sleep(generation_window) => return Err(OllamaChatError::Unavailable),
@@ -715,7 +784,7 @@ impl Executor<'_> {
         if !generate() {
             return Err(OllamaChatError::Unavailable);
         }
-        Ok(observed)
+        Ok((observed, None))
     }
 }
 
@@ -761,14 +830,17 @@ impl ActionExecutorPort for Executor<'_> {
             let authority_deadline = Instant::now()
                 .checked_add(Duration::from_millis(window))
                 .ok_or_else(unknown)?;
-            let observed = tokio::time::timeout_at(
+            let (observed, phase_deadline) = tokio::time::timeout_at(
                 authority_deadline,
                 self.exchange(dispatch_id, intent, decision, authority_deadline, decoder),
             )
             .await
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;
-            if !self.authorized(intent, decision) || Instant::now() >= authority_deadline {
+            if !self.authorized(intent, decision)
+                || Instant::now() >= authority_deadline
+                || phase_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 return Err(unknown());
             }
             let execution = ActionExecutionResult {

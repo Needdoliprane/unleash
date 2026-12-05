@@ -201,6 +201,11 @@ impl fmt::Debug for OllamaStream {
 }
 
 impl OllamaStream {
+    /// Whether an accepted complete native frame supplied nonempty assistant text.
+    pub(crate) fn observed_content(&self) -> bool {
+        !self.failed && !self.text.is_empty()
+    }
+
     /// Create a decoder for an expected model and the caller's tool contracts.
     ///
     /// # Errors

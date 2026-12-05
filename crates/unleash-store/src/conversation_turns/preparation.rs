@@ -216,15 +216,11 @@ impl UnleashStore {
             ),
             deadline_ms: TimestampMs::new(
                 now.as_i64().saturating_add(
-                    i64::try_from(
-                        request
-                            .timeout_ms
-                            .unwrap_or(60_000)
-                            .min(profile.configuration.payload.limits().generation_timeout_ms)
-                            .min(source_policy.as_ref().map_or(60_000, |s| {
-                                s.limits.max_duration_seconds.saturating_mul(1000)
-                            })),
-                    )
+                    i64::try_from(request.timeout_ms.unwrap_or(60_000).min(
+                        source_policy.as_ref().map_or(60_000, |s| {
+                            s.limits.max_duration_seconds.saturating_mul(1000)
+                        }),
+                    ))
                     .map_err(|_| invalid("invalid deadline"))?,
                 ),
             ),

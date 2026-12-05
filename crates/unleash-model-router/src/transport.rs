@@ -98,6 +98,12 @@ pub struct ProfileRef {
 
 // Shared security policy only; native request bodies, credentials and parsers stay distinct.
 pub(crate) fn https_client_builder(remaining_ms: u64) -> reqwest::ClientBuilder {
+    https_client_builder_without_read_timeout(remaining_ms).read_timeout(Duration::from_secs(10))
+}
+
+pub(crate) fn https_client_builder_without_read_timeout(
+    remaining_ms: u64,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_backend_rustls()
         .https_only(true)
@@ -105,7 +111,6 @@ pub(crate) fn https_client_builder(remaining_ms: u64) -> reqwest::ClientBuilder 
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(2))
-        .read_timeout(Duration::from_secs(10))
         .timeout(Duration::from_millis(remaining_ms.min(60_000)))
 }
 

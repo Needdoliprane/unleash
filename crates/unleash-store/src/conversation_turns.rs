@@ -212,6 +212,19 @@ pub(crate) fn read_turns(
     Ok(turns)
 }
 
+fn queue_deadline(
+    context: &ConversationTurnContext,
+    created_at_ms: i64,
+) -> unleash_domain::TimestampMs {
+    let queue_ms =
+        i64::try_from(context.profile.payload.limits().queue_timeout_ms).unwrap_or(i64::MAX);
+    unleash_domain::TimestampMs::new(
+        created_at_ms
+            .saturating_add(queue_ms)
+            .min(context.deadline_ms.as_i64()),
+    )
+}
+
 impl UnleashStore {
     /// Read all queued chat work belonging to this daemon incarnation.
     /// # Errors
@@ -239,6 +252,25 @@ impl UnleashStore {
                 |r| r.get(0),
             )?;
             Ok((context, receipt.parse()?))
+        })
+    }
+
+    /// Read the queue deadline from its durable enqueue time and the pinned profile.
+    /// The caller/source deadline remains an independent, stricter ceiling.
+    /// # Errors
+    /// Refuses a missing turn or inconsistent retained context.
+    pub fn conversation_turn_queue_deadline(
+        &self,
+        turn: Uuid,
+    ) -> Result<unleash_domain::TimestampMs, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let context = read_context(conn, turn)?;
+            let created: i64 = conn.query_row(
+                "SELECT created_at_ms FROM conversation_turns WHERE turn_id=?1",
+                [turn.to_string()],
+                |row| row.get(0),
+            )?;
+            Ok(queue_deadline(&context, created))
         })
     }
 

@@ -23,6 +23,18 @@ pub(crate) fn check_live(
     if !human {
         return Err(invalid("conversation_operator_unavailable"));
     }
+
+    let queued_at: Option<i64> = conn
+        .query_row(
+            "SELECT created_at_ms FROM conversation_turns WHERE invocation_id=?1 AND state='queued'",
+            [context.invocation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if queued_at.is_some_and(|created| super::queue_deadline(context, created) <= now) {
+        return Err(invalid("conversation_queue_timeout"));
+    }
+
     let daemon = crate::commands::read_daemon_state_conn(conn)?;
     if context.authority_generation != daemon.authority_generation
         || context.daemon_epoch != daemon.daemon_epoch

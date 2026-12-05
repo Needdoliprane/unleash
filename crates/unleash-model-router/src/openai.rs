@@ -432,6 +432,18 @@ impl OpenAiStream {
         })
     }
 
+    /// Whether a validated event supplied nonempty assistant text or refusal content.
+    pub(crate) fn observed_content(&self) -> bool {
+        !self.failed
+            && self.items.values().any(|state| {
+                state
+                    .part
+                    .as_ref()
+                    .and_then(|part| part.content().ok())
+                    .is_some_and(|text| !text.is_empty())
+            })
+    }
+
     /// Model named by the provider's response objects, once one named it.
     ///
     /// It is the reported identity, kept as it came (REQ-MODEL-017). Comparing it with the

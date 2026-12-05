@@ -12,8 +12,17 @@ use unleash_store::conversations::{
 use unleash_store::{StoreConfig, UnleashStore};
 use uuid::Uuid;
 fn setup() -> (UnleashStore, tempfile::TempDir) {
+    setup_with_clock(None)
+}
+fn setup_with_clock(
+    clock: Option<std::sync::Arc<unleash_testkit::ManualClock>>,
+) -> (UnleashStore, tempfile::TempDir) {
     let dir = unleash_testkit::local_test_dir("chat-common-admission").unwrap();
-    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let mut config = StoreConfig::new(dir.path());
+    if let Some(clock) = clock {
+        config.clock = clock;
+    }
+    let store = UnleashStore::open(config).unwrap();
     store
         .configure_execution_pool(unleash_store::ExecutionPoolParams::default())
         .unwrap();
@@ -216,5 +225,64 @@ fn t_chat_local_server_excludes_alias_and_preserves_unknown_occupation() {
         blocked,
         Err(unleash_store::StoreError::CapacityBlocked(_))
     ));
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn t_chat_profile_queue_timeout_prevents_late_admission_without_effect() {
+    let clock = std::sync::Arc::new(unleash_testkit::ManualClock::new(1_800_000_000_000));
+    let (store, _dir) = setup_with_clock(Some(std::sync::Arc::clone(&clock)));
+    for id in 500..505 {
+        let turn = queued(&store, id);
+        assert!(admit(&store, turn).is_some());
+    }
+    let waiting = queued(&store, 505);
+    clock.advance(std::time::Duration::from_millis(999));
+    assert!(admit(&store, waiting).is_none());
+    clock.advance(std::time::Duration::from_millis(1));
+    let result = store.admit_conversation_turn(waiting, |snapshot, unit, budgets| {
+        let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
+        inputs.budgets.insert(unit, budgets);
+        crate::execution_scheduler::decision_for_executor(snapshot, &mut inputs, |selected| {
+            selected == unit
+        })
+    });
+    assert!(matches!(
+        result,
+        Err(unleash_store::StoreError::InvalidArgument { message, .. })
+            if message == "conversation_queue_timeout"
+    ));
+    store
+        .finish_conversation_turn(waiting, "conversation_queue_timeout".into())
+        .unwrap();
+    let detail = store
+        .get_conversation(unleash_store::conversations::GetConversationQuery {
+            conversation_id: Uuid::from_u128(505),
+            limit: None,
+            offset: None,
+        })
+        .unwrap()
+        .value;
+    assert_eq!(detail.assistant_turns.len(), 1);
+    let expired = &detail.assistant_turns[0];
+    assert_eq!(
+        expired.state,
+        unleash_protocol::ConversationTurnState::Failed
+    );
+    assert_eq!(
+        expired.reason.as_deref(),
+        Some("conversation_queue_timeout")
+    );
+    assert!(expired.attempt_id.is_none());
+    assert!(expired.response_message_id.is_none());
+    assert_eq!(detail.messages.len(), 1);
+    assert_eq!(
+        store
+            .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+            .unwrap()
+            .pool
+            .current_occupation,
+        5
+    );
     store.shutdown().unwrap();
 }

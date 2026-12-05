@@ -92,6 +92,9 @@ fn request(
             connect_ms: 2000,
             total_ms: 60000,
             output_tokens: 4096,
+            load_ms: 60_000,
+            first_token_ms: 60_000,
+            generation_ms: 60_000,
         },
     )
 }
@@ -487,6 +490,9 @@ async fn total_deadline_includes_blocked_result_persistence() -> TestResult {
             connect_ms: 100,
             total_ms: 500,
             output_tokens: 4096,
+            load_ms: 60_000,
+            first_token_ms: 60_000,
+            generation_ms: 60_000,
         },
     )?;
     let start = tokio::time::Instant::now();
@@ -579,6 +585,9 @@ fn local_history_binding_preserves_q09_placement_and_4096_bound() -> TestResult 
         connect_ms: 2000,
         total_ms: 60000,
         output_tokens: 4096,
+        load_ms: 60_000,
+        first_token_ms: 60_000,
+        generation_ms: 60_000,
     };
     let request = FrozenOllamaChatRequest::from_conversation(
         &placement,

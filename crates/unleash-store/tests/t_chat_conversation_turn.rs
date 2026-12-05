@@ -65,7 +65,7 @@ fn request(store: &UnleashStore, id: u128) -> SendHumanMessageRequest {
     }
 }
 fn assistant() -> ConversationAssistantRequest {
-    serde_json::from_value(json!({"profile_id":profile::PROFILE,"profile_version":1,"model_policy":"allowed_bounded","max_output_tokens":64,"timeout_ms":60000})).unwrap()
+    serde_json::from_value(json!({"profile_id":profile::PROFILE,"profile_version":1,"model_policy":"allowed_bounded","max_output_tokens":64,"timeout_ms":60_000})).unwrap()
 }
 fn send(
     store: &UnleashStore,

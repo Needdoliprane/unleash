@@ -8,6 +8,8 @@ const MAX_HEAD: usize = 16_384;
 const MAX_HEADERS: usize = 64;
 const MAX_CHUNK_LINE: usize = 128;
 
+type BodyObserver<'a> = dyn FnMut(&[u8]) -> Result<(), InventoryError> + Send + 'a;
+
 pub(super) struct Response {
     pub status: u16,
     pub body: Vec<u8>,
@@ -116,6 +118,7 @@ async fn exact_bytes<S: AsyncRead + Unpin + ?Sized>(
     body: &mut Vec<u8>,
     length: usize,
     bound: usize,
+    observer: &mut BodyObserver<'_>,
 ) -> Result<(), InventoryError> {
     let end = body
         .len()
@@ -124,21 +127,30 @@ async fn exact_bytes<S: AsyncRead + Unpin + ?Sized>(
         .ok_or(InventoryError::ResponseTooLarge)?;
     body.try_reserve(length)
         .map_err(|_| InventoryError::Unavailable)?;
-    let start = body.len();
-    body.resize(end, 0);
-    stream
-        .read_exact(
-            body.get_mut(start..end)
-                .ok_or(InventoryError::InvalidResponse)?,
-        )
-        .await
-        .map_err(|_| InventoryError::InvalidResponse)?;
+    let mut buffer = [0; 4096];
+    while body.len() < end {
+        let take = (end - body.len()).min(buffer.len());
+        let target = buffer
+            .get_mut(..take)
+            .ok_or(InventoryError::InvalidResponse)?;
+        let read = stream
+            .read(target)
+            .await
+            .map_err(|_| InventoryError::InvalidResponse)?;
+        if read == 0 {
+            return Err(InventoryError::InvalidResponse);
+        }
+        let bytes = buffer.get(..read).ok_or(InventoryError::InvalidResponse)?;
+        observer(bytes)?;
+        body.extend_from_slice(bytes);
+    }
     Ok(())
 }
 
 async fn chunks<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
+    observer: &mut BodyObserver<'_>,
 ) -> Result<Vec<u8>, InventoryError> {
     let mut body = Vec::new();
     loop {
@@ -158,7 +170,7 @@ async fn chunks<S: AsyncRead + Unpin + ?Sized>(
             }
             return Ok(body);
         }
-        exact_bytes(stream, &mut body, length, bound).await?;
+        exact_bytes(stream, &mut body, length, bound, observer).await?;
         let mut delimiter = [0; 2];
         stream
             .read_exact(&mut delimiter)
@@ -174,15 +186,26 @@ pub(super) async fn read_response<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
 ) -> Result<Response, InventoryError> {
-    read_with_media(stream, bound, None).await
+    let mut ignore = |_: &[u8]| Ok(());
+    read_with_media(stream, bound, None, &mut ignore).await
 }
 
 pub(crate) async fn read_ndjson_body<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
 ) -> Result<Vec<u8>, InventoryError> {
+    let mut ignore = |_: &[u8]| Ok(());
+    read_ndjson_body_observed(stream, bound, &mut ignore).await
+}
+
+/// Report only decoded HTTP body fragments; framing bytes never become model content.
+pub(crate) async fn read_ndjson_body_observed<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    bound: usize,
+    observer: &mut BodyObserver<'_>,
+) -> Result<Vec<u8>, InventoryError> {
     Ok(
-        read_with_media(stream, bound, Some(b"application/x-ndjson"))
+        read_with_media(stream, bound, Some(b"application/x-ndjson"), observer)
             .await?
             .body,
     )
@@ -192,6 +215,7 @@ async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
     media: Option<&[u8]>,
+    observer: &mut BodyObserver<'_>,
 ) -> Result<Response, InventoryError> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -209,10 +233,10 @@ async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
     let body = match framing {
         Framing::Length(length) => {
             let mut body = Vec::new();
-            exact_bytes(stream, &mut body, length, bound).await?;
+            exact_bytes(stream, &mut body, length, bound, observer).await?;
             body
         }
-        Framing::Chunked => chunks(stream, bound).await?,
+        Framing::Chunked => chunks(stream, bound, observer).await?,
         Framing::UntilClosed => {
             let mut body = Vec::new();
             let mut buffer = [0; 4096];
@@ -234,6 +258,7 @@ async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
                 {
                     return Err(InventoryError::ResponseTooLarge);
                 }
+                observer(bytes)?;
                 body.extend_from_slice(bytes);
             }
             body

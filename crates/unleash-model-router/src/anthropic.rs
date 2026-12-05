@@ -228,6 +228,15 @@ pub struct AnthropicStream {
 }
 
 impl AnthropicStream {
+    /// Whether a validated native text block contains nonempty assistant content.
+    pub(crate) fn observed_content(&self) -> bool {
+        !self.failed
+            && self
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text { value, .. } if !value.is_empty()))
+    }
+
     /// Model named by the message start, once a valid one has been accepted.
     ///
     /// It is the reported identity, kept as it came (REQ-MODEL-017). Comparing it with the

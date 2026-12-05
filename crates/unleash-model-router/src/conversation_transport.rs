@@ -2,6 +2,7 @@
 //! No tools, continuation identifiers, model retry or provider fallback are supported.
 mod decoder;
 mod remote;
+pub(crate) mod timing;
 use crate::transport::{ProfileRef, TransportError, parse_https_route};
 pub use remote::execute_remote;
 use serde::Serialize;
@@ -104,6 +105,12 @@ pub struct ConversationLimits {
     pub total_ms: u64,
     /// Maximum native output tokens, from 1 through 4096.
     pub output_tokens: u64,
+    /// Opaque server-startup ceiling; load completion is not independently observable.
+    pub load_ms: u64,
+    /// Ceiling until the first validated nonempty assistant content, never HTTP headers.
+    pub first_token_ms: u64,
+    /// Maximum interval from the first observed content through result adoption.
+    pub generation_ms: u64,
 }
 impl ConversationLimits {
     pub(crate) fn validate(self) -> Result<(), TransportError> {
@@ -111,6 +118,9 @@ impl ConversationLimits {
             || self.connect_ms >= self.total_ms
             || self.total_ms > 60_000
             || !(1..=4096).contains(&self.output_tokens)
+            || self.load_ms == 0
+            || self.first_token_ms == 0
+            || self.generation_ms == 0
         {
             return Err(TransportError::InvalidRequest);
         }
@@ -352,3 +362,6 @@ fn private_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod timing_tests;

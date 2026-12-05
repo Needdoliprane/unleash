@@ -27,6 +27,9 @@ fn limits() -> ConversationLimits {
         connect_ms: 2000,
         total_ms: 60000,
         output_tokens: 4096,
+        load_ms: 60_000,
+        first_token_ms: 60_000,
+        generation_ms: 60_000,
     }
 }
 fn profile() -> Result<ProfileRef, unleash_model_router::transport::TransportError> {

@@ -164,33 +164,120 @@ struct OutputDetails {
     #[serde(rename = "rejected_prediction_tokens")]
     rejected_prediction: Option<u64>,
 }
-#[allow(
-    clippy::too_many_lines,
-    reason = "Closed native completion stream validation is kept in wire order"
-)]
 fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
-    let mut framing = SseDecoder::new();
-    let events = framing.push(bytes)?;
-    framing.finish()?;
-    let mut id = None;
-    let mut model = None;
-    let mut text = String::new();
-    let mut refusal = String::new();
-    let mut terminal = None;
-    let mut done = false;
-    let mut usage = None;
-    let mut usage_seen = false;
-    let mut incoherent = false;
-    for event in events {
-        if done || event.event != "message" {
+    let mut stream = CompletionStream::new();
+    stream.push(bytes)?;
+    stream.finish()
+}
+
+pub(super) struct ProgressDecoder {
+    inner: ProgressKind,
+}
+enum ProgressKind {
+    Responses(OpenAiStream),
+    Messages(AnthropicStream),
+    Completions(CompletionStream),
+}
+impl ProgressDecoder {
+    pub(super) fn new(dialect: ConversationDialect) -> Result<Self, StreamError> {
+        Ok(Self {
+            inner: match dialect {
+                ConversationDialect::OpenaiResponses => {
+                    ProgressKind::Responses(OpenAiStream::new(BTreeMap::new())?)
+                }
+                ConversationDialect::AnthropicMessages => {
+                    ProgressKind::Messages(AnthropicStream::new(BTreeMap::new())?)
+                }
+                ConversationDialect::OpenaiChatCompletions => {
+                    ProgressKind::Completions(CompletionStream::new())
+                }
+            },
+        })
+    }
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        match &mut self.inner {
+            ProgressKind::Responses(v) => v.push(bytes),
+            ProgressKind::Messages(v) => v.push(bytes),
+            ProgressKind::Completions(v) => v.push(bytes),
+        }
+    }
+    pub(super) fn observed_content(&self) -> bool {
+        match &self.inner {
+            ProgressKind::Responses(v) => v.observed_content(),
+            ProgressKind::Messages(v) => v.observed_content(),
+            ProgressKind::Completions(v) => v.observed_content(),
+        }
+    }
+}
+
+struct CompletionStream {
+    framing: SseDecoder,
+    id: Option<String>,
+    model: Option<String>,
+    text: String,
+    refusal: String,
+    terminal: Option<ConversationTerminal>,
+    done: bool,
+    usage: Option<ConversationUsage>,
+    usage_seen: bool,
+    incoherent: bool,
+    failed: bool,
+    received: usize,
+}
+impl CompletionStream {
+    fn new() -> Self {
+        Self {
+            framing: SseDecoder::new(),
+            id: None,
+            model: None,
+            text: String::new(),
+            refusal: String::new(),
+            terminal: None,
+            done: false,
+            usage: None,
+            usage_seen: false,
+            incoherent: false,
+            failed: false,
+            received: 0,
+        }
+    }
+    fn observed_content(&self) -> bool {
+        !self.failed && (!self.text.is_empty() || !self.refusal.is_empty())
+    }
+    fn push(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        if self.failed {
+            return Err(StreamError::InvalidEvent);
+        }
+        let result = self.push_inner(bytes);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+    fn push_inner(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
+        self.received = self.received.saturating_add(bytes.len());
+        if self.received > super::MAX_CONVERSATION_RESPONSE_BYTES {
+            return Err(StreamError::LimitExceeded);
+        }
+        for event in self.framing.push(bytes)? {
+            self.accept(event)?;
+        }
+        Ok(())
+    }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Closed completion events retain identity, terminal and disjoint usage checks in wire order"
+    )]
+    fn accept(&mut self, event: crate::SseEvent) -> Result<(), StreamError> {
+        if self.done || event.event != "message" {
             return Err(StreamError::InvalidEvent);
         }
         if event.data == "[DONE]" {
-            if terminal.is_none() {
+            if self.terminal.is_none() {
                 return Err(StreamError::Interrupted);
             }
-            done = true;
-            continue;
+            self.done = true;
+            return Ok(());
         }
         let chunk: Chunk = unleash_protocol::from_json_str_strict(&event.data)
             .map_err(|_| StreamError::InvalidEvent)?;
@@ -199,19 +286,19 @@ fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
             || chunk.id.len() > 256
             || !is_valid_reported_model(&chunk.model)
             || chunk.choices.len() > 1
-            || id.as_ref().is_some_and(|v| v != &chunk.id)
-            || model.as_ref().is_some_and(|v| v != &chunk.model)
+            || self.id.as_ref().is_some_and(|v| v != &chunk.id)
+            || self.model.as_ref().is_some_and(|v| v != &chunk.model)
         {
             return Err(StreamError::InvalidEvent);
         }
         let _ = (chunk.created, chunk.system_fingerprint, chunk.service_tier);
-        id = Some(chunk.id);
-        model = Some(chunk.model);
+        self.id = Some(chunk.id);
+        self.model = Some(chunk.model);
         if let Some(u) = chunk.usage {
-            if usage_seen || terminal.is_none() || !chunk.choices.is_empty() {
+            if self.usage_seen || self.terminal.is_none() || !chunk.choices.is_empty() {
                 return Err(StreamError::InvalidEvent);
             }
-            usage_seen = true;
+            self.usage_seen = true;
             let cache = u
                 .prompt_tokens_details
                 .as_ref()
@@ -230,12 +317,12 @@ fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
                         || d.rejected_prediction.is_some_and(|n| n > 0)
                 });
             let input = u.prompt_tokens.checked_sub(cache.unwrap_or(0));
-            incoherent = input.is_none()
+            self.incoherent = input.is_none()
                 || u.prompt_tokens.checked_add(u.completion_tokens) != Some(u.total_tokens)
                 || reasoning.is_some_and(|r| r > u.completion_tokens)
                 || unsupported;
-            if !incoherent {
-                usage = Some(ConversationUsage {
+            if !self.incoherent {
+                self.usage = Some(ConversationUsage {
                     input,
                     cached_input: cache,
                     cache_write: None,
@@ -245,7 +332,7 @@ fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
             }
         }
         for choice in chunk.choices {
-            if terminal.is_some()
+            if self.terminal.is_some()
                 || choice.index != 0
                 || choice.logprobs.is_some()
                 || choice
@@ -257,18 +344,20 @@ fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
                 return Err(StreamError::InvalidEvent);
             }
             if let Some(value) = choice.delta.content {
-                text.push_str(&value);
+                self.text.push_str(&value);
             }
             if let Some(value) = choice.delta.refusal {
-                refusal.push_str(&value);
+                self.refusal.push_str(&value);
             }
-            if text.len().saturating_add(refusal.len()) > super::MAX_CONVERSATION_RESPONSE_BYTES {
+            if self.text.len().saturating_add(self.refusal.len())
+                > super::MAX_CONVERSATION_RESPONSE_BYTES
+            {
                 return Err(StreamError::LimitExceeded);
             }
             if let Some(reason) = choice.finish_reason {
-                terminal = Some(match reason.as_str() {
+                self.terminal = Some(match reason.as_str() {
                     "stop" => {
-                        if refusal.is_empty() {
+                        if self.refusal.is_empty() {
                             ConversationTerminal::Complete
                         } else {
                             ConversationTerminal::Refusal
@@ -280,20 +369,27 @@ fn completions(bytes: &[u8]) -> Result<ConversationOutcome, StreamError> {
                 });
             }
         }
+        Ok(())
     }
-    if !done {
-        return Err(StreamError::Interrupted);
+    fn finish(mut self) -> Result<ConversationOutcome, StreamError> {
+        if self.failed {
+            return Err(StreamError::InvalidEvent);
+        }
+        self.framing.finish()?;
+        if !self.done {
+            return Err(StreamError::Interrupted);
+        }
+        let terminal = self.terminal.ok_or(StreamError::Interrupted)?;
+        if terminal == ConversationTerminal::Refusal && !self.refusal.is_empty() {
+            self.text = self.refusal;
+        }
+        Ok(ConversationOutcome {
+            terminal,
+            text: self.text,
+            reported_model: self.model,
+            usage: self.usage,
+            usage_incoherent: self.incoherent,
+            locality: DataLocality::ApprovedRemote,
+        })
     }
-    let terminal = terminal.ok_or(StreamError::Interrupted)?;
-    if terminal == ConversationTerminal::Refusal && !refusal.is_empty() {
-        text = refusal;
-    }
-    Ok(ConversationOutcome {
-        terminal,
-        text,
-        reported_model: model,
-        usage,
-        usage_incoherent: incoherent,
-        locality: DataLocality::ApprovedRemote,
-    })
 }
