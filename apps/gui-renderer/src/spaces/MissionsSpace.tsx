@@ -285,6 +285,7 @@ export function MissionsSpace({
       </div>
 
       <HierarchyPanel
+        compactOrganization
         transport={transport}
         projectId={projectId}
         mission={missionsRead.state === "ready" ? mission : null}
