@@ -31,6 +31,21 @@ def choose_project(page, socket, project):
     return name
 
 
+def select_report_choice(page, report_id):
+    """The report search exists only with multiple choices; the row always identifies one."""
+    reference = "#" + report_id[-12:]
+    row = page.get_by_role("region", name="Rapports disponibles", exact=True).get_by_role(
+        "button", name=re.compile(re.escape(reference)))
+    expect(row).to_be_visible()
+    if row.get_attribute("aria-pressed") != "true":
+        row.click()
+    expect(row).to_have_attribute("aria-pressed", "true")
+    search = page.get_by_role("combobox", name="Rechercher un rapport", exact=True)
+    if search.count():
+        expect(search).to_have_value(re.compile("^" + re.escape(reference)))
+    return {"report_id":report_id,"reference":reference,"search_available":search.count()==1}
+
+
 def exercise_reports(session, out, socket, project=PROJECT, before_report=None):
     page = session.page
     out = Path(out)
@@ -55,12 +70,13 @@ def exercise_reports(session, out, socket, project=PROJECT, before_report=None):
         else:
             raise AssertionError('Report snapshot not observed after the UI command')
         page.get_by_test_id('markdown-ast-report').wait_for(state='visible')
-        expect(page.get_by_role('combobox', name='Rechercher un rapport', exact=True)).to_have_value(re.compile('^#'+re.escape(created[-1][-12:])))
+        select_report_choice(page, created[-1])
         expect(create).to_be_enabled()
     second = query(socket, 'GetReportSnapshot', project, {'report_id': created[1]})
     first = query(socket, 'GetReportSnapshot', project, {'report_id': created[0]})
     assert first['report_id'] != second['report_id']
     assert first['content_hash'] and second['content_hash']
+    assert first['content_hash'] != second['content_hash'], 'Distinct immutable snapshot content hashes are required'
     page.get_by_text('Comparer avec un autre rapport', exact=True).click()
     field = page.get_by_role('combobox', name='Rapport de comparaison', exact=True)
     field.click()
