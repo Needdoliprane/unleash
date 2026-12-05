@@ -92,6 +92,41 @@ const ASSIGNMENT: EventEnvelope = {
 };
 
 describe("T-F014 — organisation et échanges alimentés par les projections du daemon", () => {
+  it("accorde le nombre d’agents visibles avec la recherche", async () => {
+    const user = userEvent.setup();
+    const items = Array.from({ length: 4 }, (_, index) => ({
+      agent_id: `00000000-0000-4000-8000-00000000040${String(index + 1)}`,
+      level: "n_plus2",
+      project_id: PROJECT,
+      revision: 1,
+      state: "dormant",
+    }));
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [] }),
+        ListInvocations: okQuery({ items: [] }),
+        GetAgent: ({ payload }) =>
+          okQuery({ agent_id: payload.agent_id, project_id: PROJECT, revision: 1 }),
+        DiscoverTerminals: okQuery({ items: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(await screen.findByText("3 agents affichés sur 4")).toBeVisible();
+    const search = screen.getByRole("combobox", { name: "Rechercher un agent" });
+    await user.type(search, "Stratège 1");
+    await user.click(await screen.findByRole("option", { name: /^Stratège 1/u }));
+    expect(await screen.findByText("1 agent affiché sur 4")).toBeVisible();
+  });
+
   it("V2-43 — accorde le compteur d’exécutions et le masque avant la lecture", async () => {
     const transport = new FixtureTransport({
       queries: {

@@ -274,7 +274,9 @@ function ScopedHierarchyPanel({
         {visibleAgents.length < allAgents.length ? (
           <div className="hierarchy-graph-footer">
             <span>
-              {visibleAgents.length} agents affichés sur {allAgents.length}
+              {visibleAgents.length}{" "}
+              {visibleAgents.length === 1 ? "agent affiché" : "agents affichés"} sur{" "}
+              {allAgents.length}
             </span>
             {focusedAgent ? (
               <Button
