@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bounded projection of the retained activation ledger.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "Assertions on an in-memory projection fixture"
-)]
-
 use super::*;
 
 fn steps_fixture() -> Connection {

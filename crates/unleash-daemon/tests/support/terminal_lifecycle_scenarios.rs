@@ -204,9 +204,7 @@ impl unleash_store::CutpointObserver for RetireCrash {
 struct ExactLifecycleHost;
 impl unleash_daemon::terminal_host_launcher::TerminalHostLauncher for ExactLifecycleHost {
     fn spawn(&self, _packaged: &Path, bootstrap: &Path) -> std::io::Result<Child> {
-        use unleash_daemon::terminal_host_launcher::{
-            PackagedTerminalHostLauncher, TerminalHostLauncher as _,
-        };
+        use unleash_daemon::terminal_host_launcher::PackagedTerminalHostLauncher;
         let exact = Path::new(env!("CARGO_BIN_EXE_unleashd"))
             .parent()
             .unwrap()

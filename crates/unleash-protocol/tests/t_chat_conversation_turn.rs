@@ -59,7 +59,7 @@ fn t_chat_compatible_origin_routes_without_extending_probe_qualification()
                     "load_timeout_ms":1000,"first_token_timeout_ms":1000,"generation_timeout_ms":1000},
                 "declared_capabilities":["text"],"pricing":{"kind":"user_declared","entry":{"currency":"USD",
                     "input_micros_per_million":1,"output_micros_per_million":1,"cached_input_micros_per_million":null,
-                    "cache_write_micros_per_million":null,"observed_at_ms":0,"valid_until_ms":99999999999_u64,"source_url":null},
+                    "cache_write_micros_per_million":null,"observed_at_ms":0,"valid_until_ms":99_999_999_999_u64,"source_url":null},
                     "stale_policy":"block"}
             }),
         )?;

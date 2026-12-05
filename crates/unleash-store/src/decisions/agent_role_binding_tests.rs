@@ -1,8 +1,3 @@
-#![expect(
-    clippy::unwrap_used,
-    reason = "Deterministic SQLite fixtures and assertions"
-)]
-
 use super::*;
 
 fn catalogue() -> Connection {

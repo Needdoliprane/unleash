@@ -247,6 +247,10 @@ fn verify_pending_authorizing_record(
     Ok(evaluation)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The closed broker manifest is validated as one authority boundary"
+)]
 pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError> {
     const KEYS: &[&str] = &[
         "action_id",

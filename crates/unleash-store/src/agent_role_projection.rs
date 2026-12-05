@@ -128,7 +128,6 @@ fn read_live_role(
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, reason = "Deterministic SQLite role-pin fixtures")]
     use super::*;
     use unleash_domain::Sha256Digest;
 
