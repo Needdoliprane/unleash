@@ -207,7 +207,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 feae51ee15a1e7a8cfaa6a6a470d87642b3d43602f19af5b6e1642029c23f43e  .claude/catalog/design-catalog.json
 a315a92a18c8b9883e0e046db309139a31e6de1b21b74c94f291b312994a6995  .claude/catalog/operations.json
-69715b360c98353f485c7036d34190c978f07cfda7305d321189d190636f1f6c  .claude/catalog/package-manifest.json
+3c3e6b918052060fc5b2a37f5d28ae4a2587f949561cd09cdaee0e037476dd2d  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -375,7 +375,7 @@ c58fb53458d30d578b3651befe023cd74de6b2085a9619c97da9f4da4b3e0d40  .claude/featur
 f6dc82bf81709db0cfdebb72eb4fa44ad7851823734edff19e6de3ccab86bead  .claude/features/F007-skill-studio-registry/interfaces.md
 fe80a4cf690255b208f610644984a18f2a01eeca4c5eca6dfcc9a3619002374b  .claude/features/F007-skill-studio-registry/requirements.md
 b4c9355eae394bca7583a480431b63ae4eeea14ded1430df9dbc3987cf41876e  .claude/features/F007-skill-studio-registry/technical-design.md
-f8e99b6844ecdaee08567a099172ae7b2ba969f6dd254a5dfeed68e8d9f63351  .claude/features/F007-skill-studio-registry/tests.md
+bfbe38e036260a39c30fe680a738cb69c3aca5f2eb2a16ebcaea95a1f0ed1548  .claude/features/F007-skill-studio-registry/tests.md
 cad85652c3825aa6bb2412fab6555f7f2923e9e38d983dad32bcd9c966198e95  .claude/features/F008-contract-engine/README.md
 cb11af8cca577eee704136342e8dabc198f9151f77247a2fd4e4af78c61e8200  .claude/features/F008-contract-engine/acceptance.md
 98da3bace93e801bebe7808c2d9499ce3ac77bdc887561c6e659016d11254917  .claude/features/F008-contract-engine/dependencies.md
@@ -400,7 +400,7 @@ f0adc9686bbfe597e052887d3d09299b22cce6f2b4987c81465dab17486a6286  .claude/featur
 bf59eaa15d7376552e9b974fbaf4f7304e005e6a10c763015a3ebacf8ec11bd3  .claude/features/F011-terminal-pool/README.md
 a1c4ab1ab5adcdfca2cb885b0c38cdcedb55bf543e55e028308ecad266b6a2f5  .claude/features/F011-terminal-pool/acceptance.md
 2dc6f32dac6f7e1ed975b31267a14a21a4177da431db037edc77ed222c45e302  .claude/features/F011-terminal-pool/dependencies.md
-40b3ea9ee90a197bcdd975a9bee15f585fa1e7c103c97b4cad62316bc22b51a0  .claude/features/F011-terminal-pool/interfaces.md
+b35a8b2bbb7131a47cde5a07be71689681afb7eeb3445dc2402063fb5e979515  .claude/features/F011-terminal-pool/interfaces.md
 b85a03aa29a31be6b4b1bd2c71551c6eef762e124533f404db91c2ac698e0b4a  .claude/features/F011-terminal-pool/requirements.md
 73e761dbf3d5ade7b1b45d17974aefca2fdf03dd015bed648d8cf6a7603d2542  .claude/features/F011-terminal-pool/technical-design.md
 24bf4fe2c325159c6d5db417d6e9bc175bbf71fb923752a88e569cdbe19a1b6e  .claude/features/F011-terminal-pool/tests.md

@@ -22,3 +22,11 @@
 | T-F007-018 | AC-F007-018 | Purge autorisée avec usages historiques. | EV-F007-018 : tombstones et inspection honnête. |
 
 Cette campagne inclut concurrence, panne et sécurité. Les fixtures de registres doivent être versionnées avec leurs attentes ; un index est supprimé puis reconstruit pour vérifier qu'il n'est pas source unique de vérité. Les tests sur capacités fournisseur utilisent des réponses connues et distinctes des modèles réellement disponibles. Aucun de ces tests n'est annoncé comme réalisé sur Unleash ; les schémas et exemples joints font l'objet d'un contrôle documentaire séparé.
+
+Pour T-F007-006, relire les métadonnées exactes par `GetSkillVersion` pour une
+version issue du Studio et pour une compétence native publiée. Conserver les
+octets et le digest des contenus `unleash.skill.v1` et `unleash.skill.v2`, sans
+les convertir dans le document d'édition du Studio. Vérifier le refus d'un CAS
+absent ou altéré et d'une version ou catégorie différente, sans repli. La
+relecture ne crée aucun événement. Les références de découverte et d'évaluation
+des semis utilisés pour cette lecture stricte respectent leurs UUID wire.

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "026c8692534cc9c9c1de2dae87127be4021398a335c1e2a5f0dda8b2d997b2ac",
+  "source_tree_digest": "1028eb97261edc92e56bdb8891f49086d9c2128a7875209343e184cd82b6963e",
   "files": [
     {
       "path": "INDEX.md",
@@ -1770,8 +1770,8 @@
     },
     {
       "path": "features/F007-skill-studio-registry/tests.md",
-      "sha256": "f8e99b6844ecdaee08567a099172ae7b2ba969f6dd254a5dfeed68e8d9f63351",
-      "bytes": 2995,
+      "sha256": "bfbe38e036260a39c30fe680a738cb69c3aca5f2eb2a16ebcaea95a1f0ed1548",
+      "bytes": 3557,
       "media_type": "text/markdown"
     },
     {
@@ -1920,8 +1920,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "40b3ea9ee90a197bcdd975a9bee15f585fa1e7c103c97b4cad62316bc22b51a0",
-      "bytes": 37690,
+      "sha256": "b35a8b2bbb7131a47cde5a07be71689681afb7eeb3445dc2402063fb5e979515",
+      "bytes": 38178,
       "media_type": "text/markdown"
     },
     {
