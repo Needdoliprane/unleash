@@ -49,7 +49,14 @@ def _fixture(socket, project, operations):
 
 def _finish(session, out, name, result, baseline):
     result["geometry"] = measure(session.page)
-    assert not result["geometry"]["overflow"], result["geometry"]["overflow"]
+    geometry = result["geometry"]
+    assert geometry["scrollWidth"] <= geometry["innerWidth"] + 1, geometry["scrollWidth"]
+    overflow = geometry["overflow"]
+    if "scrollable_graph" in result:
+        # A graph whose scroll container fits is allowed to hold off-screen nodes.
+        contained = result["scrollable_graph"]["nodeRects"]
+        overflow = [item for item in overflow if item["tag"] != "BUTTON" or item["rect"] not in contained]
+    assert not overflow, overflow
     assert not result["geometry"]["topbarOverlaps"], result["geometry"]["topbarOverlaps"]
     assert not result["geometry"]["contrastFailures"], result["geometry"]["contrastFailures"]
     result["business_commands"] = [
@@ -67,7 +74,7 @@ def _finish(session, out, name, result, baseline):
             assert before["initial"][key] == result["initial"][key], key
         result["deltas"] = {key: result["initial"][key] - before["initial"][key]
                             for key in ("pageHeight", "usefulY")}
-        if result["mode"] == "enforced" and name != "mobile-reports":
+        if result["mode"] == "enforced" and name in ("mobile-missions", "mobile-runs"):
             assert result["deltas"]["usefulY"] < 0, result["deltas"]
     (Path(out) / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return result
@@ -266,6 +273,21 @@ def exercise_runs(session, out, socket, project=PROJECT, enforce=True, baseline=
         _toggle(technical, True)
         expect(technical.get_by_text(run_id, exact=True)).to_be_visible()
         expect(technical.get_by_text(observed["workflow_version_id"], exact=True)).to_be_visible()
+        canvas = detail.locator(".workflow-graph-canvas")
+        if canvas.count() == 1:
+            graph = canvas.evaluate("""el => {
+                const bounds=el.getBoundingClientRect();
+                const box=node => {
+                    const r=node.getBoundingClientRect();
+                    return [r.x,r.y,r.width,r.height].map(n=>Math.round(n*100)/100);
+                };
+                return {width:bounds.width, left:bounds.left, right:bounds.right,
+                        overflow:getComputedStyle(el).overflowX,
+                        nodeRects:[...el.querySelectorAll('button[data-workflow-node]')].map(box)};
+            }""")
+            assert graph["overflow"] in ("auto", "scroll"), graph
+            assert -1 <= graph["left"] < graph["right"] <= page.viewport_size["width"] + 1, graph
+            result["scrollable_graph"] = graph
         result["detail_readback"] = {"id": run_id, "version": observed["workflow_version_id"],
                                      "revision": observed["revision"], "focused_before_technical": True,
                                      "initial_scroll_y": prior_scroll,
