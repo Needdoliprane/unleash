@@ -389,7 +389,40 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     },
   );
 
-  it("attend la convergence du scroll programmatique avant d'adopter une nouvelle position native", () => {
+  it("ne crée pas d'attente sur le rendu sans mouvement précédant le premier drag natif rapide", () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    const viewport = instance?.element?.querySelector<HTMLElement>(".xterm-viewport");
+    if (!instance || !viewport) throw new Error("Émulateur absent");
+    instance.buffer.active.baseY = 20;
+    instance.buffer.active.viewportY = 0;
+    instance.scrollToTop.mockImplementation(() => {
+      instance.buffer.active.viewportY = 0;
+    });
+    fireEvent.keyDown(screen.getByRole("region", { name: "Vue émulateur terminal" }), {
+      key: "Home",
+    });
+    // xterm consumes one previously flagged DOM notification without moving ydisp.
+    viewport.scrollTop = 4 * 23 + 5;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    // The following native notification updates ydisp, suppressing public onScroll.
+    instance.buffer.active.viewportY = 8;
+    viewport.scrollTop = 8 * 23 + 5;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    expect(instance.buffer.active.viewportY).toBe(8);
+    act(() => {
+      mock.resize();
+    });
+    expect(instance.buffer.active.viewportY).toBe(8);
+  });
+
+  it("conserve End seul devant un scroll DOM interne avant une nouvelle position native", () => {
     render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
     const instance = mock.instances[0];
     if (!instance) throw new Error("Émulateur absent");
@@ -402,6 +435,43 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     act(() => {
       mock.render();
     });
+    // A delayed internal scroll can still describe the old top during reflow.
+    instance.buffer.active.viewportY = 0;
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    expect(instance.buffer.active.viewportY).toBe(20);
+    viewport.scrollTop = 20 * 23;
+    fireEvent.scroll(viewport);
+    // Once the requested position is observed, a native drag owns the new anchor.
+    instance.buffer.active.viewportY = 8;
+    viewport.scrollTop = 8 * 23;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    expect(instance.buffer.active.viewportY).toBe(8);
+  });
+
+  it("attend la convergence du scroll programmatique avant d'adopter une nouvelle position native", () => {
+    const transport = new FixtureTransport();
+    const { rerender } = render(<TerminalPanel terminal={terminal} transport={transport} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    const viewport = instance.element?.querySelector<HTMLElement>(".xterm-viewport");
+    if (!viewport) throw new Error("Viewport absent");
+    instance.buffer.active.baseY = 20;
+    fireEvent.keyDown(screen.getByRole("region", { name: "Vue émulateur terminal" }), {
+      key: "End",
+    });
+    rerender(
+      <TerminalPanel
+        terminal={{ ...terminal, initialLines: [...terminal.initialLines, "Flux nouveau"] }}
+        transport={transport}
+      />,
+    );
     // A delayed internal scroll can still describe the old top during reflow.
     instance.buffer.active.viewportY = 0;
     viewport.scrollTop = 0;

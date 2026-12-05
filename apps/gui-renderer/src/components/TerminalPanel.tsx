@@ -111,8 +111,9 @@ function viewportMatchesBuffer(view: TerminalView): boolean {
   return Math.round(viewport.scrollTop / rowHeight) === view.instance.buffer.active.viewportY;
 }
 
-function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
+function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor, knownTransition = false) {
   if (view.restoring) return;
+  const previousY = view.instance.buffer.active.viewportY;
   view.restoring = true;
   try {
     if (anchor.atBottom) {
@@ -138,9 +139,12 @@ function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
     view.instance.scrollToLine(target);
   } finally {
     view.restoring = false;
-    view.expectedViewportY = viewportMatchesBuffer(view)
-      ? null
-      : view.instance.buffer.active.viewportY;
+    const currentY = view.instance.buffer.active.viewportY;
+    // A passive render can observe the first native thumb event before xterm
+    // updates ydisp. A no-op scroll must not invent a programmatic wait that
+    // would reject the next valid native event. Writes/reflows still own sync.
+    if (knownTransition || currentY !== previousY || view.expectedViewportY !== null)
+      view.expectedViewportY = viewportMatchesBuffer(view) ? null : currentY;
     readScrollAnchor(view);
   }
 }
@@ -167,7 +171,7 @@ function flushTerminalOutput(view: TerminalView) {
     if (view.disposed) return;
     view.rendered = output.text;
     view.historyKey = output.historyKey;
-    restoreScrollAnchor(view, view.intent);
+    restoreScrollAnchor(view, view.intent, true);
     view.writing = false;
     flushTerminalOutput(view);
   };
@@ -342,7 +346,7 @@ export function TerminalPanel({
           try {
             instance.resize(cols, 10);
             if (view && anchor) {
-              restoreScrollAnchor(view, anchor);
+              restoreScrollAnchor(view, anchor, true);
               readScrollAnchor(view);
             }
           } finally {
@@ -614,6 +618,7 @@ export function TerminalPanel({
           )
             return;
           const instance = view.instance;
+          const previousY = instance.buffer.active.viewportY;
           userScrollRef.current = true;
           try {
             switch (event.key) {
@@ -645,6 +650,10 @@ export function TerminalPanel({
                   ? false
                   : undefined;
             captureUserScroll(atBottom);
+            if (instance.buffer.active.viewportY !== previousY)
+              view.expectedViewportY = viewportMatchesBuffer(view)
+                ? null
+                : instance.buffer.active.viewportY;
           } finally {
             userScrollRef.current = false;
           }
