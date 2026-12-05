@@ -154,6 +154,16 @@ pub(super) fn load(
     {
         return Ok(unknown);
     }
+    identity_from_start(conn, b, &start, &reconciliation)
+}
+
+fn identity_from_start(
+    conn: &Connection,
+    b: &Binding<'_>,
+    start: &Event,
+    reconciliation: &Event,
+) -> Result<LedgerProcessIdentity, StoreError> {
+    let unknown = LedgerProcessIdentity::default();
     let Some(identity) = start.payload.get("process_identity") else {
         return Ok(unknown);
     };
@@ -191,7 +201,7 @@ pub(super) fn load(
         return Ok(unknown);
     }
     Ok(LedgerProcessIdentity {
-        start_sequence: u64::try_from(sequence).ok().map(Sequence::new),
+        start_sequence: u64::try_from(start.sequence).ok().map(Sequence::new),
         never_started: false,
         pid,
         owner_uid: uid,

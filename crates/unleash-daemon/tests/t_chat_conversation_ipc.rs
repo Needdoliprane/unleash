@@ -266,10 +266,18 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     let ledger_root = std::env::var_os("UNLEASH_CHAT_KEEP_TEST_LEDGER_DIR");
     let keep_ledger = ledger_root.is_some();
     let (data, _cleanup) = if let Some(root) = ledger_root {
+        let runtime_root = std::path::PathBuf::from(root).canonicalize()?;
         let directory = tempfile::Builder::new()
             .prefix("chat-real-data")
-            .tempdir_in(std::path::PathBuf::from(root).canonicalize()?)?;
+            .tempdir_in(&runtime_root)?;
+        let canonical_path = directory.path().canonicalize()?;
+        assert_eq!(
+            canonical_path.parent(),
+            Some(runtime_root.as_path()),
+            "retained ledger must stay directly under the benchmark runtime"
+        );
         let path = directory.keep();
+        assert_eq!(path, canonical_path);
         println!("chat_test_ledger_retained={}", path.display());
         (path, None)
     } else {
@@ -371,7 +379,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         "outcome_unknown"
     );
     let db = rusqlite::Connection::open_with_flags(
-        &data.join("unleash-authority.db"),
+        data.join("unleash-authority.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let attempts: i64 = db.query_row(
@@ -408,7 +416,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     );
     assert_eq!(blocked["messages"].as_array().unwrap().len(), 1);
     let db = rusqlite::Connection::open_with_flags(
-        &data.join("unleash-authority.db"),
+        data.join("unleash-authority.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let (keys,dispatches):(i64,i64)=db.query_row(
