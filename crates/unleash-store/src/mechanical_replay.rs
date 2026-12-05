@@ -87,7 +87,7 @@ pub struct MechanicalReplayWorkerRow {
 /// Action mécanique durable journalisée dans `actions` (`origin_kind='replay'`).
 #[derive(Debug, Clone)]
 pub struct ReplayActionRecord {
-    /// Sorties métier réellement retenues avec ActionObservedSuccess.
+    /// Sorties métier réellement retenues avec `ActionObservedSuccess`.
     pub outputs: Option<Value>,
     /// Identité d'action.
     pub action_id: ActionId,
@@ -558,19 +558,22 @@ impl UnleashStore {
         &self,
         req: FinishMechanicalItemActionRequest,
         mut outputs: Value,
-        report: Value,
+        report: &Value,
     ) -> Result<EventCursor, StoreError> {
         if req.outcome_state != "observed_success" || !outputs.is_object() {
             return Err(invalid(
                 "un rapport exige une observation de succès et des sorties objet",
             ));
         }
-        let bytes = canonicalize_to_vec(&report)?;
+        let bytes = canonicalize_to_vec(report)?;
         if bytes.len() > 32 * 1024 * 1024 {
             return Err(invalid("rapport mécanique au-delà de 32 MiB"));
         }
         let hash = Sha256Digest::from_bytes(&bytes);
-        outputs["report_content_hash"] = json!(hash);
+        let object = outputs
+            .as_object_mut()
+            .ok_or_else(|| invalid("les sorties du rapport exigent un objet"))?;
+        object.insert("report_content_hash".to_owned(), json!(hash));
         if canonicalize_to_vec(&outputs)?.len() > 64 * 1024 {
             return Err(invalid("sorties mécaniques au-delà de 64 KiB"));
         }
@@ -596,13 +599,12 @@ impl UnleashStore {
     ) -> Result<EventCursor, StoreError> {
         validate_terminal_action_outcome(&req.outcome_state)?;
         let cfg = self.config().clone();
-        if let Some((_, Some(handle))) = result.as_ref() {
-            if let Err(error) =
+        if let Some((_, Some(handle))) = result.as_ref()
+            && let Err(error) =
                 verify_object_file_before_publish(&cfg, &handle.relative_path, handle.object_hash)
-            {
-                let _ = self.release_pin(&handle.pin_id);
-                return Err(error);
-            }
+        {
+            let _ = self.release_pin(&handle.pin_id);
+            return Err(error);
         }
         let pin = result
             .as_ref()
@@ -1784,7 +1786,10 @@ fn tx_mark_replay_action_finished(
         "action_id": action_id, "run_id": run_str, "step_id": step_str, "state": outcome_state,
     });
     if let Some(outputs) = outputs {
-        payload["outputs"] = outputs.clone();
+        let object = payload
+            .as_object_mut()
+            .ok_or_else(|| invalid("observation d'action attendue comme objet"))?;
+        object.insert("outputs".to_owned(), outputs.clone());
     }
     let cursor = append_internal_event(
         tx,

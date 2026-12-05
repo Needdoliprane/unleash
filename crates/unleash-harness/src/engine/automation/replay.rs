@@ -1659,23 +1659,18 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         match self.effect_barrier.state(&key) {
             Some(ActionState::ObservedSuccess) => {
                 self.action_port.validate_action_implementation(leaf_id)?;
-                let mut out = match frame {
+                let fallback_outputs = match frame {
                     ExecutionFrame::AfterBatch { summary, .. } => serde_json::json!({
-                        "status": "succeeded",
-                        "outputs": {
-                            "replayed_confirmed": true,
-                            "batch_start": summary.start_index,
-                            "batch_end": summary.end_exclusive,
-                        },
+                        "replayed_confirmed": true,
+                        "batch_start": summary.start_index,
+                        "batch_end": summary.end_exclusive,
                     }),
                     ExecutionFrame::Root | ExecutionFrame::Item { .. } => serde_json::json!({
-                        "status": "succeeded",
-                        "outputs": {
-                            "replayed_confirmed": true,
-                        },
+                        "replayed_confirmed": true,
                     }),
                 };
-                out["outputs"] = self.action_outputs(&key, out["outputs"].clone())?;
+                let outputs = self.action_outputs(&key, fallback_outputs)?;
+                let out = serde_json::json!({"status": "succeeded", "outputs": outputs});
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 return Ok(out);
             }

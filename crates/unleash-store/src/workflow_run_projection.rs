@@ -455,6 +455,19 @@ fn load_replay_run_projection_details(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let replay_actions = load_replay_action_projection(conn, &run_str)?;
+    Ok(ReplayRunProjectionDetails {
+        automation,
+        for_each_cursors,
+        replay_workers,
+        replay_actions,
+    })
+}
+
+fn load_replay_action_projection(
+    conn: &Connection,
+    run: &str,
+) -> Result<Vec<ReplayActionProjection>, StoreError> {
     let mut act_stmt = conn.prepare(
         "SELECT a.action_id, COALESCE(a.step_id, ''), COALESCE(a.replay_worker_id, ''), a.action_type,
                 a.provider_idempotency_key, a.state, a.fence, a.revision,
@@ -469,7 +482,7 @@ fn load_replay_run_projection_details(
          FROM actions a WHERE a.run_id = ?1 AND a.origin_kind = 'replay' ORDER BY a.rowid",
     )?;
     let mut replay_actions = act_stmt
-        .query_map([&run_str], |row| {
+        .query_map([run], |row| {
             Ok(ReplayActionProjection {
                 outputs: None,
                 definition_node_id: row.get(8)?,
@@ -488,12 +501,7 @@ fn load_replay_run_projection_details(
         action.outputs =
             crate::mechanical_replay::read_replay_action_outputs_conn(conn, &action.action_id)?;
     }
-    Ok(ReplayRunProjectionDetails {
-        automation,
-        for_each_cursors,
-        replay_workers,
-        replay_actions,
-    })
+    Ok(replay_actions)
 }
 
 /// Length, in bytes, of a run page cursor before its hexadecimal rendering.

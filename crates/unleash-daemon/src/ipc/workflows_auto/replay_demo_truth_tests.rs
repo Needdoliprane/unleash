@@ -25,13 +25,20 @@ fn demo_truth_bench(
     MechanicalReplayState,
     unleash_store::ActiveMechanicalReservation,
 ) {
+    demo_truth_bench_with_definition(label, demo_truth_definition(operation, guard))
+}
+
+fn demo_truth_bench_with_definition(
+    label: &str,
+    definition: Value,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
     let dir = local_test_dir(label).unwrap();
     let cfg = StoreConfig::new(dir.path());
-    let mut bench = DriverTestBench::new_with_definition(
-        dir,
-        cfg,
-        Some(demo_truth_definition(operation, guard)),
-    );
+    let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
     let run = RunId::from_u128(0xD019_1601);
     bench.create_and_start_run(run);
     let (worker, active) = bench.admit_worker(run);
@@ -187,4 +194,88 @@ fn t_f019_demo_confirmed_without_outputs_keeps_mutation_guard_unknown() {
             .len(),
         1
     );
+}
+
+#[test]
+fn t_f019_demo_unreached_render_does_not_block_empty_loop() {
+    let mut definition = demo_truth_definition(
+        "demo.data.render",
+        json!({"op":"eq","path":"/results/rows/outputs/all_items_completed","value":true}),
+    );
+    let render = definition["body"].take();
+    definition["body"] = json!({
+        "id":"rows","kind":"for_each",
+        "items":{"source":"path","path":"/input/rows"},
+        "max_items":1,"batch_size":1,"body":render
+    });
+    let (bench, state, active) =
+        demo_truth_bench_with_definition("f019-demo-unreached-render", definition);
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    assert!(
+        matches!(
+            outcome,
+            BlockingReplayOutcome::Completed {
+                done: GuardTruth::True,
+                ..
+            }
+        ),
+        "an empty loop never reaches the renderer and needs no renderer implementation"
+    );
+    assert!(
+        bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(state.run_id)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
+fn t_f019_demo_render_in_flight_remains_unresolved() {
+    let (bench, state, active) = demo_truth_bench(
+        "f019-demo-render-unknown",
+        "demo.data.render",
+        json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+    );
+    let begun = bench
+        .runtime
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            definition_node_id: Some("probe".to_owned()),
+            run_id: state.run_id,
+            step_id: state.step_id,
+            replay_worker_id: state.worker.replay_worker_id,
+            lease_id: active.lease_id,
+            fence: active.fence,
+            action_type: "demo.data.render".to_owned(),
+            scope_key: "selected.exports".to_owned(),
+            provider_idempotency_key: "wf.demo.truth:probe:root".to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"pending renderer"),
+        })
+        .unwrap();
+    let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = begun else {
+        panic!("fresh dispatched intention expected");
+    };
+    let retained = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &retained, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(outcome, BlockingReplayOutcome::Unresolved { .. }));
+    let after = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    assert_eq!(after.actions.len(), 1);
+    assert_eq!(after.actions[0].action_id, action_id);
+    assert_eq!(after.actions[0].state, retained.actions[0].state);
+    assert!(after.actions[0].outputs.is_none());
 }

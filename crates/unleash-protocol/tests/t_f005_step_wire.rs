@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F005-008 — strict wire coordinates for observed workflow activations.
 
-#![expect(
-    clippy::expect_used,
-    reason = "Assertions on closed workflow wire objects"
-)]
-
 use serde_json::{Value, json};
 use unleash_protocol::workflow_step::WorkflowStepProjection;
 

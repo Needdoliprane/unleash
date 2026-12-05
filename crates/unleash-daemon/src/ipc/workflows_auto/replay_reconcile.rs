@@ -81,7 +81,7 @@ impl DurableReplayPort<'_> {
         let result = self
             .runtime
             .store
-            .finish_mechanical_item_action_with_report(request, outputs.clone(), report);
+            .finish_mechanical_item_action_with_report(request, outputs.clone(), &report);
         let cursor = self.handle_finish_action_result(action_id, result)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let outcome = reconciliation_outcome(&outputs)?;
@@ -250,12 +250,14 @@ fn reconciliation_outcome(outputs: &Value) -> Result<ActionInvocationOutcome, Au
     let unavailable = || AutomationError::GuardUnknown {
         reason: "référence du rapport retenu ou révision engagée indisponible".to_owned(),
     };
-    let hash = outputs["report_content_hash"]
-        .as_str()
+    let hash = outputs
+        .get("report_content_hash")
+        .and_then(Value::as_str)
         .ok_or_else(unavailable)?;
     let _: Sha256Digest = hash.parse().map_err(|_| unavailable())?;
-    let revision = outputs["data_revision_id"]
-        .as_str()
+    let revision = outputs
+        .get("data_revision_id")
+        .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(unavailable)?;
     Ok(ActionInvocationOutcome {
