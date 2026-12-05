@@ -53,6 +53,7 @@ function terminalFontMetrics(host: HTMLElement) {
 type ScrollAnchor = { terminalKey: string; historyKey: string; line: number; atBottom: boolean };
 type TerminalOutput = { text: string; historyKey: string };
 type TerminalView = {
+  host: HTMLElement;
   instance: Terminal;
   terminalKey: string;
   historyKey: string;
@@ -65,6 +66,8 @@ type TerminalView = {
 
 function readScrollAnchor(view: TerminalView): ScrollAnchor {
   const active = view.instance.buffer.active;
+  view.host.dataset.terminalViewportY = String(active.viewportY);
+  view.host.dataset.terminalBaseY = String(active.baseY);
   return {
     terminalKey: view.terminalKey,
     historyKey: view.historyKey,
@@ -94,6 +97,7 @@ function flushTerminalOutput(view: TerminalView) {
     view.historyKey = output.historyKey;
     if (anchor.atBottom) view.instance.scrollToBottom();
     else view.instance.scrollToLine(anchor.line);
+    readScrollAnchor(view);
     view.anchor = null;
     view.writing = false;
     flushTerminalOutput(view);
@@ -161,6 +165,7 @@ export function TerminalPanel({
 
     let instance: Terminal | null = null;
     let resizeObserver: ResizeObserver | null = null;
+    let scrollSubscription: { dispose: () => void } | null = null;
     let scaleObserver: MutationObserver | null = null;
     let disposed = false;
     let view: TerminalView | null = null;
@@ -232,6 +237,7 @@ export function TerminalPanel({
       const initial = latestOutputRef.current;
       const saved = scrollAnchorRef.current;
       view = {
+        host,
         instance,
         terminalKey,
         historyKey: initial.historyKey,
@@ -245,6 +251,10 @@ export function TerminalPanel({
             : null,
       };
       terminalViewRef.current = view;
+      scrollSubscription = instance.onScroll(() => {
+        if (view && !view.disposed) readScrollAnchor(view);
+      });
+      readScrollAnchor(view);
       flushTerminalOutput(view);
       if (typeof ResizeObserver === "function") {
         resizeObserver = new ResizeObserver(fit);
@@ -269,6 +279,7 @@ export function TerminalPanel({
         scrollAnchorRef.current = view.writing ? view.anchor : readScrollAnchor(view);
         view.disposed = true;
       }
+      scrollSubscription?.dispose();
       resizeObserver?.disconnect();
       scaleObserver?.disconnect();
       window.removeEventListener("resize", fit);

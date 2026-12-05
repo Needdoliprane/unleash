@@ -139,7 +139,11 @@ export function decodeTerminalLog(value: unknown): LogPage {
       : logObj && typeof logObj.next_offset === "number"
         ? logObj.next_offset
         : lastSegment && typeof lastSegment.end_offset === "number"
-          ? lastSegment.end_offset
+          ? logObj &&
+            typeof logObj.volatile_head_offset === "number" &&
+            lastSegment.end_offset >= logObj.volatile_head_offset
+            ? null
+            : lastSegment.end_offset
           : null;
   const headOffset =
     logObj && typeof logObj.volatile_head_offset === "number" ? logObj.volatile_head_offset : null;

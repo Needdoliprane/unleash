@@ -61,3 +61,12 @@ it("utilise les octets retournés comme curseur, jamais la séquence de segment"
     }),
   ).toMatchObject({ nextOffset: 65536, headOffset: 70000 });
 });
+
+it("désactive la page suivante lorsque le dernier octet disponible a été lu", () => {
+  expect(
+    decodeTerminalLog({
+      text: "fin",
+      log: { volatile_head_offset: 30, segments: [{ end_offset: 30 }] },
+    }).nextOffset,
+  ).toBeNull();
+});

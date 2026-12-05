@@ -41,6 +41,7 @@ vi.mock("@xterm/xterm", () => ({
       this.buffer.active.viewportY = this.buffer.active.baseY;
     });
     reset = vi.fn();
+    onScroll = vi.fn(() => ({ dispose: vi.fn() }));
     write = vi.fn((_text: string, callback?: () => void) => {
       if (mock.deferWrites && callback) mock.pendingWrites.push(callback);
       else callback?.();
