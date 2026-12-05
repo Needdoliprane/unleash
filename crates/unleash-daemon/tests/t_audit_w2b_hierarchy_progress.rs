@@ -894,12 +894,16 @@ async fn t_v2_agent_delegation_resolves_public_role_uuid_and_rejects_unavailable
             .await
             .unwrap(),
     );
-    let role_uuid = search["items"]
+    let role_uuid = search
+        .get("items")
+        .expect("projection contains items")
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["id"] == "integrator")
-        .unwrap()["version_id"]
+        .find(|item| item.get("id").expect("projection contains id") == "integrator")
+        .unwrap()
+        .get("version_id")
+        .expect("role contains version_id")
         .as_str()
         .unwrap()
         .to_owned();
@@ -1034,15 +1038,32 @@ async fn t_v2_agent_bootstrap_is_human_scoped_idempotent_and_dormant() {
             .await
             .unwrap(),
     );
-    assert_eq!(agent["level"], "N+2");
-    assert_eq!(agent["state"], "dormant");
     assert_eq!(
-        agent["role_version_id"],
+        agent.get("level").expect("projection contains level"),
+        "N+2"
+    );
+    assert_eq!(
+        agent.get("state").expect("projection contains state"),
+        "dormant"
+    );
+    assert_eq!(
+        agent
+            .get("role_version_id")
+            .expect("projection contains role_version_id")
+            .as_str()
+            .expect("role_version_id is a string"),
         Uuid::from_bytes(bytes).to_string()
     );
-    assert!(agent["organization_parent_id"].is_null());
     assert!(
-        agent["session_id"]
+        agent
+            .get("organization_parent_id")
+            .expect("projection contains organization_parent_id")
+            .is_null()
+    );
+    assert!(
+        agent
+            .get("session_id")
+            .expect("projection contains session_id")
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
@@ -1066,9 +1087,32 @@ async fn t_v2_agent_governance_roundtrip_has_exact_scope_and_revision() {
             .await
             .unwrap(),
     );
-    assert_eq!(initial["governance"]["status"], "active");
-    assert_eq!(initial["governance"]["revision"], 0);
-    assert_eq!(initial["governance"]["scope_id"], PROJECT_A.to_string());
+    assert_eq!(
+        initial
+            .get("governance")
+            .expect("projection contains governance")
+            .get("status")
+            .expect("governance contains status"),
+        "active"
+    );
+    assert_eq!(
+        initial
+            .get("governance")
+            .expect("projection contains governance")
+            .get("revision")
+            .expect("governance contains revision"),
+        0
+    );
+    assert_eq!(
+        initial
+            .get("governance")
+            .expect("projection contains governance")
+            .get("scope_id")
+            .expect("governance contains scope_id")
+            .as_str()
+            .expect("scope_id is a string"),
+        PROJECT_A.to_string()
+    );
     let mut agent_caller = daemon.connect(ClientKind::Cli, "agent-n2").await;
     for operation in ["SuspendSubject", "ResumeSubject", "RevokeSubject"] {
         let denied=agent_caller.send_command(&daemon.cmd(operation,Some(PROJECT_A),N1_AGENT.as_uuid(),0,json!({
@@ -1105,22 +1149,57 @@ async fn t_v2_agent_governance_roundtrip_has_exact_scope_and_revision() {
                 .await
                 .unwrap(),
         );
-        assert_eq!(current["revision"], initial["revision"]);
-        assert_eq!(current["governance"]["status"], status);
-        assert_eq!(current["governance"]["revision"], revision + 1);
+        assert_eq!(
+            current
+                .get("revision")
+                .expect("projection contains revision"),
+            initial
+                .get("revision")
+                .expect("projection contains revision")
+        );
+        assert_eq!(
+            current
+                .get("governance")
+                .expect("projection contains governance")
+                .get("status")
+                .expect("governance contains status"),
+            status
+        );
+        assert_eq!(
+            current
+                .get("governance")
+                .expect("projection contains governance")
+                .get("revision")
+                .expect("governance contains revision"),
+            revision + 1
+        );
         let listed: Value = decode_query(
             operator
                 .query(&daemon.query("ListAgents", Some(PROJECT_A), json!({"page_size":50})))
                 .await
                 .unwrap(),
         );
-        let item = listed["items"]
+        let item = listed
+            .get("items")
+            .expect("projection contains items")
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["agent_id"] == N1_AGENT.to_string())
+            .find(|item| {
+                item.get("agent_id")
+                    .expect("projection contains agent_id")
+                    .as_str()
+                    .expect("agent_id is a string")
+                    == N1_AGENT.to_string()
+            })
             .unwrap();
-        assert_eq!(item["governance"], current["governance"]);
+        assert_eq!(
+            item.get("governance")
+                .expect("projection contains governance"),
+            current
+                .get("governance")
+                .expect("projection contains governance")
+        );
     }
     let revoked_resume = operator
         .send_command(&daemon.cmd(
@@ -1169,7 +1248,9 @@ async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() 
         .await;
     assert_eq!(expect_remote_error(spoof).code, ErrorCode::CapabilityDenied);
     let mut stale = payload.clone();
-    stale["mission_revision"] = json!(99);
+    *stale
+        .get_mut("mission_revision")
+        .expect("payload contains mission_revision") = json!(99);
     assert_eq!(
         expect_remote_error(
             operator
@@ -1186,7 +1267,10 @@ async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() 
         ErrorCode::RevisionConflict
     );
     let mut forged = payload.clone();
-    forged["evidence_bundle_id"] = json!(EV_AVAIL);
+    forged
+        .as_object_mut()
+        .expect("operator payload is an object")
+        .insert("evidence_bundle_id".to_owned(), json!(EV_AVAIL));
     assert_eq!(
         expect_remote_error(
             operator
@@ -1219,7 +1303,9 @@ async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() 
         ErrorCode::NotFoundOrHidden | ErrorCode::ScopeDenied
     ));
     let mut wrong_level = payload.clone();
-    wrong_level["level"] = json!("N");
+    *wrong_level
+        .get_mut("level")
+        .expect("payload contains level") = json!("N");
     assert_eq!(
         expect_remote_error(
             operator
@@ -1236,7 +1322,10 @@ async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() 
         ErrorCode::ContractViolation
     );
     let mut forged_null = payload.clone();
-    forged_null["evidence_bundle_id"] = Value::Null;
+    forged_null
+        .as_object_mut()
+        .expect("operator payload is an object")
+        .insert("evidence_bundle_id".to_owned(), Value::Null);
     assert_eq!(
         expect_remote_error(
             operator
@@ -1270,7 +1359,11 @@ async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() 
             .unwrap(),
     );
     assert_eq!(
-        agent["role_version_id"],
+        agent
+            .get("role_version_id")
+            .expect("projection contains role_version_id")
+            .as_str()
+            .expect("role_version_id is a string"),
         Uuid::from_bytes(bytes).to_string()
     );
     let count_after:(i64,i64)=open_ro(daemon.data_root()).query_row(
@@ -4297,7 +4390,11 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
             .await
             .unwrap(),
     );
-    let project_revision = project["revision"].as_u64().unwrap();
+    let project_revision = project
+        .get("revision")
+        .expect("projection contains revision")
+        .as_u64()
+        .unwrap();
     let mission = MissionId::from_u128(0x72b0_9880);
     let assign = operator
         .send_command(&daemon.cmd(
@@ -4345,7 +4442,13 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
         "repositories",
         "settings_json",
     ] {
-        revised.insert(field.to_owned(), project[field].clone());
+        revised.insert(
+            field.to_owned(),
+            project
+                .get(field)
+                .expect("GetProject contains copied metadata field")
+                .clone(),
+        );
     }
     revised.insert(
         "description".to_owned(),
@@ -4365,9 +4468,13 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
         .unwrap();
     let n = AgentId::from_u128(0x72b0_9882);
     let mut child = payload;
-    child["level"] = json!("N");
-    child["organization_parent_id"] = json!(n1);
-    child["role_binding_ref"] = json!("binding-integrator-1");
+    *child.get_mut("level").expect("payload contains level") = json!("N");
+    *child
+        .get_mut("organization_parent_id")
+        .expect("payload contains organization_parent_id") = json!(n1);
+    *child
+        .get_mut("role_binding_ref")
+        .expect("payload contains role_binding_ref") = json!("binding-integrator-1");
     assert_eq!(
         expect_remote_error(
             operator
@@ -4398,7 +4505,9 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
         ))
         .await
         .unwrap();
-    child["scope_ref"] = json!(
+    *child
+        .get_mut("scope_ref")
+        .expect("payload contains scope_ref") = json!(
         assigned
             .result_ref
             .as_deref()
@@ -4421,7 +4530,9 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
         .code,
         ErrorCode::ContractViolation
     );
-    child["mission_id"] = json!(fresh);
+    *child
+        .get_mut("mission_id")
+        .expect("payload contains mission_id") = json!(fresh);
     operator
         .send_command(&daemon.cmd("CreateAgent", Some(PROJECT_A), n.as_uuid(), 0, child))
         .await
@@ -4432,8 +4543,15 @@ async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_s
             .await
             .unwrap(),
     );
-    assert_eq!(agent["level"], "N");
-    assert_eq!(agent["organization_parent_id"], n1.to_string());
+    assert_eq!(agent.get("level").expect("projection contains level"), "N");
+    assert_eq!(
+        agent
+            .get("organization_parent_id")
+            .expect("projection contains organization_parent_id")
+            .as_str()
+            .expect("organization_parent_id is a string"),
+        n1.to_string()
+    );
     drop(operator);
     daemon.shutdown().await;
 }
