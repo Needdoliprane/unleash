@@ -20,6 +20,8 @@ pub mod anthropic_transport;
 pub mod connect_transport;
 /// Context v2 validation, anti-continuation guard, lineage enforcement, and serialization.
 pub mod context_v2;
+/// Explicit text-only conversations through an authorized action broker.
+pub mod conversation_transport;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Bounded decoder for the native Ollama Chat response stream.

@@ -98,6 +98,64 @@ impl fmt::Debug for FrozenOllamaChatRequest {
 }
 
 impl FrozenOllamaChatRequest {
+    /// Freeze explicit conversational history using a real admitted local placement.
+    ///
+    /// The caller must obtain placement evidence from the application authority and
+    /// the peer identity from its OS process owner. No probe prompt is substituted.
+    /// The verified socket path rechecks the actual process before transmitting.
+    /// # Errors
+    /// Rejects invalid history, limits, peer identity, canonical body or placement.
+    pub fn from_conversation(
+        placement: &OllamaChatPlacement,
+        profile: ProfileRef,
+        peer: OwnedLoopbackPeer,
+        model: &str,
+        history: &crate::conversation_transport::ConversationHistory,
+        limits: crate::conversation_transport::ConversationLimits,
+    ) -> Result<Self, OllamaChatError> {
+        limits
+            .validate()
+            .map_err(|_| OllamaChatError::InvalidRequest)?;
+        let native = peer.process_identity();
+        if placement.process_id != native.pid
+            || placement.boot_identity != native.boot_identity.as_str()
+            || placement.process_start_identity != native.start_identity.as_str()
+        {
+            return Err(OllamaChatError::InvalidRequest);
+        }
+        let body = history
+            .ollama_body(model, limits)
+            .map_err(|_| OllamaChatError::InvalidRequest)?;
+        let body = canonicalize_to_vec(&body).map_err(|_| OllamaChatError::DigestUnavailable)?;
+        let mut request = Self::freeze(
+            &placement.endpoint,
+            profile,
+            peer,
+            model,
+            OllamaChatLimits {
+                connect_ms: limits.connect_ms,
+                total_ms: limits.total_ms,
+                output_tokens: limits.output_tokens,
+            },
+            body,
+            BTreeMap::new(),
+        )?;
+        request.digest = admitted_ollama_chat_digest(request.digest, placement)
+            .map_err(|_| OllamaChatError::DigestUnavailable)?;
+        request.placement_expiry = Some(placement.valid_until_ms);
+        // Existing probe transport counts generation after connection. Conversation
+        // budgets include connection, so reserve that entire bound in advance.
+        request.generation_ms = limits.total_ms - limits.connect_ms;
+        Ok(request)
+    }
+
+    /// Exact canonical body, without process or secret material.
+    /// # Errors
+    /// Returns an error if frozen canonical bytes cannot be decoded.
+    pub fn request_body(&self) -> Result<Value, OllamaChatError> {
+        serde_json::from_slice(&self.body).map_err(|_| OllamaChatError::InvalidRequest)
+    }
+
     /// Freeze a request for the placement selected by a durable admission.
     /// The caller obtains the peer from the managed process owner and the
     /// placement from the Store. The binding does not grant a dispatch permit.
@@ -148,7 +206,8 @@ impl FrozenOllamaChatRequest {
         body: Vec<u8>,
         expected_body_hash: Sha256Digest,
     ) -> Result<Self, OllamaChatError> {
-        if body.is_empty()
+        if !(1..=512).contains(&limits.output_tokens)
+            || body.is_empty()
             || body.len() > MAX_BODY
             || Sha256Digest::from_bytes(&body) != expected_body_hash
         {
@@ -189,7 +248,11 @@ impl FrozenOllamaChatRequest {
         limits: OllamaChatLimits,
         contracts: BTreeMap<String, Value>,
     ) -> Result<Self, OllamaChatError> {
-        if contracts.len() > MAX_TOOLS || prompt.trim().is_empty() || prompt.len() > MAX_BODY {
+        if !(1..=512).contains(&limits.output_tokens)
+            || contracts.len() > MAX_TOOLS
+            || prompt.trim().is_empty()
+            || prompt.len() > MAX_BODY
+        {
             return Err(OllamaChatError::InvalidRequest);
         }
         let body = canonicalize_to_vec(&ollama_chat_body(
@@ -199,6 +262,9 @@ impl FrozenOllamaChatRequest {
             &contracts,
         ))
         .map_err(|_| OllamaChatError::DigestUnavailable)?;
+        if body.len() > MAX_BODY {
+            return Err(OllamaChatError::InvalidRequest);
+        }
         Self::freeze(endpoint, profile, peer, model, limits, body, contracts)
     }
 
@@ -214,9 +280,9 @@ impl FrozenOllamaChatRequest {
         let url = reqwest::Url::parse(endpoint).map_err(|_| OllamaChatError::InvalidRequest)?;
         if url.scheme() != "http"
             || url.path() != "/api/chat"
-            || !(1..=512).contains(&limits.output_tokens)
+            || !(1..=4096).contains(&limits.output_tokens)
             || !(1..=limits.total_ms).contains(&limits.connect_ms)
-            || body.len() > MAX_BODY
+            || body.len() > crate::transport::MAX_EXPLICIT_BODY
         {
             return Err(OllamaChatError::InvalidRequest);
         }

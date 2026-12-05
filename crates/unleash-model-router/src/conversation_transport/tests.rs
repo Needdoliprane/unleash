@@ -1,0 +1,624 @@
+//! Fixtures are ordinary local TLS servers, never attested Ollama or provider identity.
+use super::*;
+use crate::transport::{BrokerDispatch, ProfileRef, RetryAfter};
+use crate::transport_tests::{BrokerFixture, TlsFixture, response, serve};
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::net::TcpListener;
+use unleash_action_broker::{
+    ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationOutcome,
+    EffectsClass, IsolationMode, IsolationRequirements, ScopeKind, compute_effective_authority,
+};
+use unleash_domain::{ActionState, ActorId, ModelPolicy, ReconcileStrategy, Revision};
+type TestResult = Result<(), Box<dyn Error>>;
+const COMPLETIONS: &str = concat!(
+    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+    "data: [DONE]\n\n"
+);
+struct Adoption {
+    calls: AtomicUsize,
+    reject: bool,
+    digest: Mutex<Option<Sha256Digest>>,
+}
+impl Adoption {
+    fn new(reject: bool) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            reject,
+            digest: Mutex::new(None),
+        }
+    }
+}
+impl ConversationObservationPort for Adoption {
+    fn persist<'a>(
+        &'a self,
+        o: &'a ConversationObservation,
+        result: &'a ConversationOutcome,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                canonical_sha256(result).map_err(|_| TransportError::Digest)?,
+                o.outcome_digest
+            );
+            *self
+                .digest
+                .lock()
+                .map_err(|_| TransportError::StagingUnavailable)? = Some(o.outcome_digest);
+            if self.reject {
+                Err(TransportError::StagingUnavailable)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+fn history() -> Result<ConversationHistory, TransportError> {
+    ConversationHistory::new(vec![
+        ConversationMessage {
+            role: ConversationRole::User,
+            content: "first user turn".into(),
+        },
+        ConversationMessage {
+            role: ConversationRole::Assistant,
+            content: "observed assistant turn".into(),
+        },
+        ConversationMessage {
+            role: ConversationRole::User,
+            content: "current user turn".into(),
+        },
+    ])
+}
+fn request(
+    port: u16,
+    dialect: ConversationDialect,
+) -> Result<FrozenRemoteConversationRequest, TransportError> {
+    FrozenRemoteConversationRequest::new(
+        &format!("https://localhost:{port}{}", dialect.path()),
+        "explicit-tls-fixture",
+        dialect,
+        "fixture-model",
+        ProfileRef::new("fixture-profile", 1, Sha256Digest::from_bytes(b"fixture"))?,
+        None,
+        DataLocality::ApprovedRemote,
+        &history()?,
+        ConversationLimits {
+            connect_ms: 2000,
+            total_ms: 60000,
+            output_tokens: 4096,
+        },
+    )
+}
+fn authority(allow: bool) -> unleash_action_broker::EffectiveAuthority {
+    compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: "explicit-conversation-tls-fixture".into(),
+            allowed_effects: Some(if allow {
+                BTreeSet::from([EffectsClass::ModelDispatch])
+            } else {
+                BTreeSet::new()
+            }),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([REMOTE_CONVERSATION_VERB.into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![]),
+            allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::AllowedBounded,
+            data_locality: DataLocality::ApprovedRemote,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    )
+}
+fn intent(
+    b: &BrokerFixture,
+    r: &FrozenRemoteConversationRequest,
+    a: &unleash_action_broker::EffectiveAuthority,
+) -> Result<ActionIntent, Box<dyn Error>> {
+    Ok(ActionIntent {
+        action_id: ActionId::from_u128(100),
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("conversation-fixture")?,
+            "explicit-tls-fixture".into(),
+        )?,
+        project_id: None,
+        verb: REMOTE_CONVERSATION_VERB.into(),
+        resource_refs: r.resources(),
+        payload_digest: r.payload_digest()?,
+        reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+        effects_class: EffectsClass::ModelDispatch,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: b.fence,
+        action_deadline: TimestampMs::new(1_767_225_660_000),
+        isolation_requirements: IsolationRequirements::from_authority(a),
+        secret_refs: vec![],
+        provenance: ActionProvenance::EngineInternal,
+    })
+}
+async fn run(
+    b: &BrokerFixture,
+    r: FrozenRemoteConversationRequest,
+    port: &dyn ConversationObservationPort,
+    ca: reqwest::Certificate,
+) -> Result<ConversationExecution, Box<dyn Error>> {
+    let a = authority(true);
+    let action = intent(b, &r, &a)?;
+    let AuthorizationOutcome::Authorized(d) = b.broker.authorize_action(action.clone(), &a).await?
+    else {
+        return Err("unexpected fixture approval".into());
+    };
+    Ok(super::remote::execute_fixture(
+        r,
+        BrokerDispatch {
+            broker: &b.broker,
+            action: action.action_id,
+            decision: &d.decision_ref,
+            fence: b.fence,
+            authority: &a,
+            clock: b.clock.clone(),
+            secrets: &b.secrets,
+        },
+        port,
+        ca,
+    )
+    .await?)
+}
+#[test]
+fn completions_decoder_requires_one_terminal_and_preserves_native_usage() -> TestResult {
+    let out = decoder::decode(
+        ConversationDialect::OpenaiChatCompletions,
+        COMPLETIONS.as_bytes(),
+    )?;
+    assert_eq!(out.text, "Hello");
+    assert_eq!(out.terminal, ConversationTerminal::Complete);
+    assert_eq!(out.usage.ok_or("fixture usage absent")?.input, Some(4));
+    assert_eq!(out.reported_model.as_deref(), Some("fixture-model"));
+    assert!(
+        decoder::decode(
+            ConversationDialect::OpenaiChatCompletions,
+            COMPLETIONS.replace("data: [DONE]\n\n", "").as_bytes()
+        )
+        .is_err()
+    );
+    assert!(
+        decoder::decode(
+            ConversationDialect::OpenaiChatCompletions,
+            COMPLETIONS
+                .replace(
+                    "\"role\":\"assistant\"",
+                    "\"role\":\"assistant\",\"tool_calls\":[]"
+                )
+                .as_bytes()
+        )
+        .is_err()
+    );
+    let out = decoder::decode(
+        ConversationDialect::OpenaiChatCompletions,
+        COMPLETIONS
+            .replace("\"cached_tokens\":1", "\"cached_tokens\":6")
+            .as_bytes(),
+    )?;
+    assert!(out.usage_incoherent);
+    assert!(out.usage.is_none());
+    Ok(())
+}
+#[tokio::test]
+async fn tls_native_dialects_preserve_roles_and_persist_before_receipt() -> TestResult {
+    let tls = TlsFixture::new()?;
+    for (dialect, body, key) in [
+        (
+            ConversationDialect::OpenaiResponses,
+            include_str!("../../fixtures/openai-responses-2026-11-18-text.sse"),
+            "input",
+        ),
+        (
+            ConversationDialect::AnthropicMessages,
+            include_str!("../../fixtures/anthropic-messages-2026-11-18-text.sse"),
+            "messages",
+        ),
+        (
+            ConversationDialect::OpenaiChatCompletions,
+            COMPLETIONS,
+            "messages",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let worker = serve(
+            listener,
+            tls.server.clone(),
+            response(
+                "200 OK",
+                "Content-Type: text/event-stream\r\n",
+                body,
+                body.len(),
+            ),
+        );
+        let broker = BrokerFixture::new()?;
+        let adopt = Adoption::new(false);
+        let result = run(&broker, request(port, dialect)?, &adopt, tls.ca.clone()).await?;
+        let receipt = result.receipt?;
+        let output = result.result.ok_or("fixture output not released")?;
+        assert_eq!(receipt.state, ActionState::ObservedSuccess);
+        assert_eq!(
+            receipt.output_digest,
+            Some(output.observation.outcome_digest)
+        );
+        assert_eq!(adopt.calls.load(Ordering::SeqCst), 1);
+        assert!(!output.outcome.text.is_empty());
+        assert!(output.outcome.usage.is_some());
+        let capture = worker.await??;
+        assert!(!capture.second_socket);
+        let start = capture
+            .request
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("missing fixture HTTP separator")?
+            + 4;
+        let encoded: Value =
+            serde_json::from_slice(capture.request.get(start..).ok_or("missing fixture body")?)?;
+        assert_eq!(
+            encoded
+                .pointer(&format!("/{key}/0/content"))
+                .and_then(Value::as_str),
+            Some("first user turn")
+        );
+        assert_eq!(
+            encoded
+                .pointer(&format!("/{key}/1/role"))
+                .and_then(Value::as_str),
+            Some("assistant")
+        );
+        assert_eq!(
+            encoded
+                .pointer(&format!("/{key}/2/content"))
+                .and_then(Value::as_str),
+            Some("current user turn")
+        );
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn tls_refusals_are_certain_and_never_adopted() -> TestResult {
+    let tls = TlsFixture::new()?;
+    for status in [
+        "400 Bad Request",
+        "401 Unauthorized",
+        "403 Forbidden",
+        "404 Not Found",
+        "413 Too Large",
+        "415 Unsupported",
+        "422 Unprocessable",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let worker = serve(listener, tls.server.clone(), response(status, "", "", 0));
+        let broker = BrokerFixture::new()?;
+        let adopt = Adoption::new(false);
+        let result = run(
+            &broker,
+            request(port, ConversationDialect::OpenaiChatCompletions)?,
+            &adopt,
+            tls.ca.clone(),
+        )
+        .await?;
+        assert!(matches!(
+            result.receipt,
+            Err(ActionBrokerError::ContractViolation { .. })
+        ));
+        assert!(result.refusal.is_some());
+        assert!(result.result.is_none());
+        assert_eq!(adopt.calls.load(Ordering::SeqCst), 0);
+        assert!(!worker.await??.second_socket);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn tls_ambiguous_status_and_interruption_keep_unknown_without_retry() -> TestResult {
+    let tls = TlsFixture::new()?;
+    for (status, headers, body, declared) in [
+        ("429 Too Many Requests", "Retry-After: 7\r\n", "", 0),
+        ("500 Failed", "", "", 0),
+        (
+            "302 Found",
+            "Location: https://unreachable.invalid/\r\n",
+            "",
+            0,
+        ),
+        (
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            "data: invalid\n\n",
+            15,
+        ),
+        (
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            "",
+            MAX_CONVERSATION_RESPONSE_BYTES + 1,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let worker = serve(
+            listener,
+            tls.server.clone(),
+            response(status, headers, body, declared),
+        );
+        let broker = BrokerFixture::new()?;
+        let adopt = Adoption::new(false);
+        let result = run(
+            &broker,
+            request(port, ConversationDialect::OpenaiChatCompletions)?,
+            &adopt,
+            tls.ca.clone(),
+        )
+        .await?;
+        assert!(matches!(
+            result.receipt,
+            Err(ActionBrokerError::OutcomeUnknown { .. })
+        ));
+        assert!(result.result.is_none());
+        assert_eq!(adopt.calls.load(Ordering::SeqCst), 0);
+        if status.starts_with("429") {
+            assert_eq!(
+                result
+                    .rate_limited
+                    .ok_or("rate-limit hint absent")?
+                    .retry_after,
+                RetryAfter::Seconds(7)
+            );
+        }
+        assert!(!worker.await??.second_socket);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn persistence_failure_never_releases_model_output() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let adopt = Adoption::new(true);
+    let result = run(
+        &broker,
+        request(port, ConversationDialect::OpenaiChatCompletions)?,
+        &adopt,
+        tls.ca.clone(),
+    )
+    .await?;
+    assert!(matches!(
+        result.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { .. })
+    ));
+    assert!(result.result.is_none());
+    assert_eq!(adopt.calls.load(Ordering::SeqCst), 1);
+    assert!(!worker.await??.second_socket);
+    Ok(())
+}
+#[tokio::test]
+async fn denied_authority_prevents_any_socket() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let broker = BrokerFixture::new()?;
+    let request = request(port, ConversationDialect::OpenaiChatCompletions)?;
+    let a = authority(false);
+    assert!(
+        broker
+            .broker
+            .authorize_action(intent(&broker, &request, &a)?, &a)
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+struct BlockingAdoption(tokio::sync::Notify);
+impl ConversationObservationPort for BlockingAdoption {
+    fn persist<'a>(
+        &'a self,
+        _: &'a ConversationObservation,
+        _: &'a ConversationOutcome,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+#[tokio::test]
+async fn total_deadline_includes_blocked_result_persistence() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let adopt = BlockingAdoption(tokio::sync::Notify::new());
+    let mut request = request(port, ConversationDialect::OpenaiChatCompletions)?;
+    // Freeze again with a short explicit total, rather than altering a frozen manifest.
+    request = FrozenRemoteConversationRequest::new(
+        request.endpoint.as_str(),
+        "explicit-tls-fixture",
+        request.dialect,
+        "fixture-model",
+        ProfileRef::new("fixture-profile", 1, Sha256Digest::from_bytes(b"fixture"))?,
+        None,
+        DataLocality::ApprovedRemote,
+        &history()?,
+        ConversationLimits {
+            connect_ms: 100,
+            total_ms: 500,
+            output_tokens: 4096,
+        },
+    )?;
+    let start = tokio::time::Instant::now();
+    let result = run(&broker, request, &adopt, tls.ca.clone()).await?;
+    assert!(matches!(
+        result.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { .. })
+    ));
+    assert!(result.result.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), adopt.0.notified())
+            .await
+            .is_ok()
+    );
+    assert!(!worker.await??.second_socket);
+    Ok(())
+}
+#[tokio::test]
+async fn cancellation_after_dispatch_keeps_reconciliation_required() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let adopt = BlockingAdoption(tokio::sync::Notify::new());
+    {
+        let future = run(
+            &broker,
+            request(port, ConversationDialect::OpenaiChatCompletions)?,
+            &adopt,
+            tls.ca.clone(),
+        );
+        tokio::pin!(future);
+        tokio::select! {
+         ()=adopt.0.notified()=>{},
+         result=&mut future=>return Err(format!("fixture completed before cancellation: {}",result.is_ok()).into()),
+         ()=tokio::time::sleep(std::time::Duration::from_secs(3))=>return Err("fixture did not reach persistence".into()),
+        }
+        // Drop the exact in-flight broker future. No synthetic cancellation receipt.
+    }
+    assert!(matches!(
+        broker.broker.action_state(ActionId::from_u128(100)),
+        Some(ActionState::Dispatching | ActionState::InFlight)
+    ));
+    assert!(!worker.await??.second_socket);
+    Ok(())
+}
+#[test]
+fn local_history_binding_preserves_q09_placement_and_4096_bound() -> TestResult {
+    use crate::connect_transport::OwnedLoopbackPeer;
+    use crate::ollama_transport::FrozenOllamaChatRequest;
+    use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
+    use unleash_protocol::provider_probe::OllamaChatPlacement;
+    let process = OsProcessIdentity {
+        pid: 301,
+        pgid: 301,
+        owner_uid: 501,
+        boot_identity: BootIdentity::new("explicit-memory-fixture-boot")?,
+        start_identity: StartIdentity::new("explicit-memory-fixture-start")?,
+        backend: IdentityBackend::LinuxProcfs,
+    };
+    let endpoint: std::net::SocketAddr = "127.0.0.1:11434".parse()?;
+    let placement = OllamaChatPlacement {
+        endpoint: format!("http://{endpoint}/api/chat"),
+        boot_identity: process.boot_identity.as_str().into(),
+        process_id: process.pid,
+        process_start_identity: process.start_identity.as_str().into(),
+        evidence_digest: Sha256Digest::from_bytes(b"explicit memory fixture, not attested"),
+        admission_digest: Sha256Digest::from_bytes(b"explicit fixture admission"),
+        valid_until_ms: TimestampMs::new(1_767_225_660_000),
+    };
+    let make_profile = || {
+        ProfileRef::new(
+            "explicit-memory-fixture-profile",
+            1,
+            Sha256Digest::from_bytes(b"fixture"),
+        )
+    };
+    let make_limits = || ConversationLimits {
+        connect_ms: 2000,
+        total_ms: 60000,
+        output_tokens: 4096,
+    };
+    let request = FrozenOllamaChatRequest::from_conversation(
+        &placement,
+        make_profile()?,
+        OwnedLoopbackPeer::new(endpoint, process.clone())?,
+        "fixture-model",
+        &history()?,
+        make_limits(),
+    )?;
+    let body = request.request_body()?;
+    assert_eq!(
+        body.pointer("/messages/1/content").and_then(Value::as_str),
+        Some("observed assistant turn")
+    );
+    assert_eq!(
+        body.pointer("/options/num_predict").and_then(Value::as_u64),
+        Some(4096)
+    );
+    let mut changed = placement.clone();
+    changed.evidence_digest = Sha256Digest::from_bytes(b"other explicit fixture evidence");
+    let other = FrozenOllamaChatRequest::from_conversation(
+        &changed,
+        make_profile()?,
+        OwnedLoopbackPeer::new(endpoint, process.clone())?,
+        "fixture-model",
+        &history()?,
+        make_limits(),
+    )?;
+    assert_ne!(request.payload_digest(), other.payload_digest());
+    changed.process_id += 1;
+    assert!(
+        FrozenOllamaChatRequest::from_conversation(
+            &changed,
+            make_profile()?,
+            OwnedLoopbackPeer::new(endpoint, process)?,
+            "fixture-model",
+            &history()?,
+            make_limits()
+        )
+        .is_err()
+    );
+    Ok(())
+}

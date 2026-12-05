@@ -1,0 +1,362 @@
+use super::{
+    ActionId, BoxFuture, ConversationDialect, ConversationExecution, ConversationObservation,
+    ConversationObservationPort, ConversationResult, DispatchId, FrozenRemoteConversationRequest,
+    MAX_CONVERSATION_RESPONSE_BYTES, REMOTE_CONVERSATION_VERB, Sha256Digest, TransportError,
+    canonical_sha256,
+};
+use crate::provider_answer::{ProviderAnswer, RefusedByProvider, classify_provider_answer};
+use crate::transport::{BrokerDispatch, RateLimited, https_client_builder, parse_retry_after};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio::time::Instant;
+use unleash_action_broker::{
+    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
+    AuthorizationDecision, EffectsClass, ExecutorKind, ResolvedSecret,
+};
+use unleash_domain::{ActionState, ClockPort};
+use zeroize::Zeroizing;
+
+/// Execute once through the caller's durable action broker.
+/// # Errors
+/// Returns an error for an invalid frozen identity or unavailable result staging.
+/// # Cancellation safety
+/// Dropping this future after dispatch leaves an unknown issue for durable reconciliation.
+/// Neither cancellation nor timeout retries a model request.
+pub async fn execute_remote(
+    request: FrozenRemoteConversationRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ConversationObservationPort,
+) -> Result<ConversationExecution, TransportError> {
+    execute_inner(
+        request,
+        dispatch,
+        port,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+#[cfg(test)]
+pub(super) async fn execute_fixture(
+    request: FrozenRemoteConversationRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ConversationObservationPort,
+    ca: reqwest::Certificate,
+) -> Result<ConversationExecution, TransportError> {
+    execute_inner(request, dispatch, port, Some(ca)).await
+}
+async fn execute_inner(
+    request: FrozenRemoteConversationRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ConversationObservationPort,
+    #[cfg(test)] ca: Option<reqwest::Certificate>,
+) -> Result<ConversationExecution, TransportError> {
+    let digest = request.payload_digest()?;
+    let executor = RemoteExecutor {
+        request,
+        action: dispatch.action,
+        digest,
+        clock: dispatch.clock,
+        port,
+        consumed: AtomicBool::new(false),
+        staged: Mutex::new(None),
+        refusal: Mutex::new(None),
+        rate_limited: Mutex::new(None),
+        #[cfg(test)]
+        ca,
+    };
+    let receipt = dispatch
+        .broker
+        .execute_authorized(
+            dispatch.action,
+            dispatch.decision,
+            dispatch.fence,
+            dispatch.authority,
+            &executor,
+            dispatch.secrets,
+        )
+        .await;
+    let mut slot = executor
+        .staged
+        .lock()
+        .map_err(|_| TransportError::StagingUnavailable)?;
+    let result = if let (Ok(receipt), Some(staged)) = (&receipt, slot.as_ref()) {
+        if receipt.state == ActionState::ObservedSuccess
+            && receipt.action_id == staged.observation.action_id
+            && receipt.dispatch_id == staged.observation.dispatch_id
+            && receipt.output_digest == Some(staged.observation.outcome_digest)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let refusal = *executor
+        .refusal
+        .lock()
+        .map_err(|_| TransportError::StagingUnavailable)?;
+    let rate_limited = *executor
+        .rate_limited
+        .lock()
+        .map_err(|_| TransportError::StagingUnavailable)?;
+    Ok(ConversationExecution {
+        receipt,
+        result,
+        refusal,
+        rate_limited,
+    })
+}
+struct RemoteExecutor<'a> {
+    request: FrozenRemoteConversationRequest,
+    action: ActionId,
+    digest: Sha256Digest,
+    clock: Arc<dyn ClockPort>,
+    port: &'a dyn ConversationObservationPort,
+    consumed: AtomicBool,
+    staged: Mutex<Option<ConversationResult>>,
+    refusal: Mutex<Option<RefusedByProvider>>,
+    rate_limited: Mutex<Option<RateLimited>>,
+    #[cfg(test)]
+    ca: Option<reqwest::Certificate>,
+}
+impl RemoteExecutor<'_> {
+    fn bound(
+        &self,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secrets: &[ResolvedSecret],
+    ) -> bool {
+        intent.action_id == self.action
+            && decision.action_id == self.action
+            && intent.payload_digest == self.digest
+            && decision.payload_digest == self.digest
+            && intent.scope_revision == decision.scope_revision
+            && intent.policy_revision == decision.policy_revision
+            && intent.effects_class == EffectsClass::ModelDispatch
+            && intent.verb == REMOTE_CONVERSATION_VERB
+            && decision.executor == ExecutorKind::Unleash
+            && intent.resource_refs == self.request.resources()
+            && intent.secret_refs == self.request.secret_refs()
+            && secrets.len() == self.request.secret_refs().len()
+            && self.clock.now_ms() < intent.action_deadline
+            && decision.expiry.is_none_or(|v| self.clock.now_ms() < v)
+    }
+    async fn run(
+        &self,
+        dispatch_id: DispatchId,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secrets: &[ResolvedSecret],
+    ) -> Result<ActionExecutionResult, ActionExecutionFailure> {
+        let denied = || ActionExecutionFailure::ConfirmedFailureNoEffect {
+            dispatch_id,
+            reason: "conversation_request_binding_rejected".into(),
+        };
+        let unknown = || ActionExecutionFailure::OutcomeUnknown {
+            dispatch_id,
+            reason: "conversation_transport_outcome_unknown".into(),
+        };
+        if !self.bound(intent, decision, secrets) {
+            return Err(denied());
+        }
+        if self.consumed.swap(true, Ordering::SeqCst) {
+            return Err(unknown());
+        }
+        let deadline = decision
+            .expiry
+            .map_or(intent.action_deadline.as_i64(), |expiry| {
+                expiry.as_i64().min(intent.action_deadline.as_i64())
+            });
+        let remaining = deadline
+            .checked_sub(self.clock.now_ms().as_i64())
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(denied)?;
+        let budget = remaining.min(self.request.limits.total_ms);
+        let mut credential = None;
+        if let Some(secret) = secrets.first() {
+            if secret.expose_for_transport().is_empty() {
+                return Err(denied());
+            }
+            let value = Zeroizing::new(match self.request.dialect {
+                ConversationDialect::AnthropicMessages => secret.expose_for_transport().to_owned(),
+                _ => format!("Bearer {}", secret.expose_for_transport()),
+            });
+            let mut header =
+                reqwest::header::HeaderValue::from_str(value.as_str()).map_err(|_| denied())?;
+            header.set_sensitive(true);
+            credential = Some(header);
+        }
+        let builder = https_client_builder(budget).connect_timeout(Duration::from_millis(
+            self.request.limits.connect_ms.min(budget),
+        ));
+        #[cfg(test)]
+        let builder = if let Some(ca) = &self.ca {
+            builder.tls_certs_only([ca.clone()])
+        } else {
+            builder
+        };
+        let client = builder.build().map_err(|_| denied())?;
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(budget),
+            self.exchange(
+                dispatch_id,
+                intent,
+                decision,
+                secrets,
+                client,
+                credential,
+                started,
+            ),
+        )
+        .await
+        .map_err(|_| unknown())?
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit authorization is revalidated at the result boundary"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One linear exchange retains the authorization, observation and persistence boundary"
+    )]
+    async fn exchange(
+        &self,
+        dispatch_id: DispatchId,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secrets: &[ResolvedSecret],
+        client: reqwest::Client,
+        credential: Option<reqwest::header::HeaderValue>,
+        started: Instant,
+    ) -> Result<ActionExecutionResult, ActionExecutionFailure> {
+        let unknown = || ActionExecutionFailure::OutcomeUnknown {
+            dispatch_id,
+            reason: "conversation_transport_outcome_unknown".into(),
+        };
+        let mut request = client
+            .post(self.request.endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(self.request.encoded.clone());
+        if self.request.dialect == ConversationDialect::AnthropicMessages {
+            request = request.header(
+                "anthropic-version",
+                crate::anthropic_transport::ANTHROPIC_VERSION,
+            );
+            if let Some(credential) = credential {
+                request = request.header("x-api-key", credential);
+            }
+        } else if let Some(credential) = credential {
+            request = request.header(reqwest::header::AUTHORIZATION, credential);
+        }
+        let mut response = request.send().await.map_err(|_| unknown())?;
+        let status = response.status().as_u16();
+        if status == 429 {
+            *self.rate_limited.lock().map_err(|_| unknown())? = Some(RateLimited {
+                action_id: self.action,
+                dispatch_id,
+                retry_after: parse_retry_after(response.headers()),
+            });
+            return Err(unknown());
+        }
+        if let ProviderAnswer::Refused { refusal, status } = classify_provider_answer(status) {
+            *self.refusal.lock().map_err(|_| unknown())? = Some(RefusedByProvider {
+                action_id: self.action,
+                dispatch_id,
+                status,
+                refusal,
+            });
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: refusal.reason().into(),
+            });
+        }
+        if !response.status().is_success() {
+            return Err(unknown());
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+        if !content_type
+            || response
+                .content_length()
+                .is_some_and(|v| v > MAX_CONVERSATION_RESPONSE_BYTES as u64)
+        {
+            return Err(unknown());
+        }
+        let provider_request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 256
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                    && !secrets.iter().any(|s| v.contains(s.expose_for_transport()))
+            })
+            .map(str::to_owned);
+        let mut received = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unknown())? {
+            if received.len().saturating_add(chunk.len()) > MAX_CONVERSATION_RESPONSE_BYTES {
+                return Err(unknown());
+            }
+            received.extend_from_slice(&chunk);
+        }
+        let outcome =
+            super::decoder::decode(self.request.dialect, &received).map_err(|_| unknown())?;
+        let outcome_digest = canonical_sha256(&outcome).map_err(|_| unknown())?;
+        let observation = ConversationObservation {
+            action_id: self.action,
+            dispatch_id,
+            request_digest: self.digest,
+            response_digest: Sha256Digest::from_bytes(&received),
+            outcome_digest,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            observed_at_ms: self.clock.now_ms(),
+        };
+        // Persistence belongs to the durable runtime, never to this in-memory staging area.
+        self.port
+            .persist(&observation, &outcome)
+            .await
+            .map_err(|_| unknown())?;
+        if !self.bound(intent, decision, secrets) {
+            return Err(unknown());
+        }
+        let observed_at_ms = observation.observed_at_ms;
+        let mut slot = self.staged.lock().map_err(|_| unknown())?;
+        if slot.is_some() {
+            return Err(unknown());
+        }
+        *slot = Some(ConversationResult {
+            observation,
+            outcome,
+        });
+        Ok(ActionExecutionResult {
+            dispatch_id,
+            provider_request_id,
+            output_digest: outcome_digest,
+            observed_at_ms,
+        })
+    }
+}
+impl ActionExecutorPort for RemoteExecutor<'_> {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        Box::pin(self.run(dispatch_id, intent, decision, secrets))
+    }
+}
