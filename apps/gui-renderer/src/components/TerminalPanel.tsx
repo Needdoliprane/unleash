@@ -107,6 +107,7 @@ export function TerminalPanel({
     let resizeObserver: ResizeObserver | null = null;
     let scaleObserver: MutationObserver | null = null;
     let disposed = false;
+    let replaying = terminal.initialLines.length > 0;
     let measureContext: CanvasRenderingContext2D | null = null;
     const fonts = Reflect.get(host.ownerDocument, "fonts") as FontFaceSet | undefined;
     const fit = () => {
@@ -174,9 +175,13 @@ export function TerminalPanel({
       fit();
       const anchor = scrollAnchorRef.current;
       const restoreScroll = () => {
-        if (disposed || !instance || anchor?.terminalKey !== terminalKey) return;
-        if (anchor.atBottom) instance.scrollToBottom();
-        else instance.scrollToLine(anchor.line);
+        if (disposed || !instance) return;
+        if (!anchor || anchor.terminalKey !== terminalKey || anchor.atBottom) {
+          instance.scrollToBottom();
+        } else {
+          instance.scrollToLine(anchor.line);
+        }
+        replaying = false;
       };
       for (const [index, line] of terminal.initialLines.entries()) {
         instance.writeln(
@@ -204,7 +209,9 @@ export function TerminalPanel({
 
     return () => {
       disposed = true;
-      if (instance) {
+      // An interrupted asynchronous replay has transient buffer positions. Keep
+      // the last completed view's anchor instead of treating its top as intent.
+      if (instance && !replaying) {
         const active = instance.buffer.active;
         scrollAnchorRef.current = {
           terminalKey,

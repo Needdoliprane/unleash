@@ -7,6 +7,7 @@ import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflo
 import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
 import {
   buildWorkflowGraph,
+  buildRunObservationGraph,
   overlayRunObservations,
 } from "../components/workflows/workflowGraphModel";
 import type { CommandReceipt, QueryResponse } from "../ipc/types";
@@ -123,6 +124,22 @@ function exportBlock(offset: number, scopeProject = projectId) {
 }
 
 describe("T-F014-004 — graphe de workflow et inspecteur", () => {
+  it("traduit ended sur la carte de traitement et dans son inspecteur", async () => {
+    const graph = buildRunObservationGraph({
+      state: "running",
+      replay_workers: [{ replay_worker_id: "worker-1", state: "ended" }],
+    });
+    render(<WorkflowGraph graph={graph} title="Run observé" />);
+    const worker = screen.getByRole("button", { name: /^Traitement 1 ·/ });
+    expect(worker).toHaveAttribute("data-state", "ended");
+    expect(within(worker).getByText("Terminé")).toBeVisible();
+    await userEvent.setup().click(worker);
+    expect(
+      within(screen.getByTestId("workflow-graph-inspector")).getByText("Terminé"),
+    ).toBeVisible();
+    expect(screen.queryByText("Ended", { exact: true })).not.toBeInTheDocument();
+  });
+
   it("accepte une définition absente ou en cours de rédaction", () => {
     expect(buildWorkflowGraph(null)).toBeNull();
     expect(buildWorkflowGraph({ name: "Factures" })).toBeNull();

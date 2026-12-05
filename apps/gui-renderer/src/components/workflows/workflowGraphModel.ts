@@ -51,6 +51,7 @@ const stateLabels: ReadonlyMap<string, string> = new Map([
   ["cancelled", "Annulé"],
   ["succeeded", "Terminé"],
   ["completed", "Terminé"],
+  ["ended", "Terminé"],
   ["failed", "En erreur"],
   ["awaiting_approval", "En attente d’approbation"],
   ["approval_pending", "En attente d’approbation"],

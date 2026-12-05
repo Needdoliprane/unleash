@@ -112,7 +112,12 @@ export function AgentGovernanceActions({
         </>
       ) : null}
       {governance.guardPropagationState ? (
-        <p className="space-muted">Propagation AI-Guard · {governance.guardPropagationState}</p>
+        <p className="space-muted">
+          Propagation AI-Guard ·{" "}
+          {governance.guardPropagationState === "local_only"
+            ? "locale uniquement"
+            : governance.guardPropagationState}
+        </p>
       ) : null}
     </section>
   );

@@ -265,7 +265,7 @@ export function HierarchyInspector({
             </dd>
           </div>
           <div>
-            <dt>État</dt>
+            <dt>État d’activité</dt>
             <dd>{formatEnumLabel(agent.node.logicalState)}</dd>
           </div>
           {detail?.roleVersionId || agent.roleVersionId ? (

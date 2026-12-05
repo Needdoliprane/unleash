@@ -92,6 +92,32 @@ const ASSIGNMENT: EventEnvelope = {
 };
 
 describe("T-F014 — organisation et échanges alimentés par les projections du daemon", () => {
+  it("permet de distinguer un type encore inconnu sans masquer son fait technique", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: [] }),
+        ListInvocations: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({
+          sequence: 2,
+          recent_events: [{ ...ASSIGNMENT, event_type: "FutureInternalEvent" }],
+        }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+      />,
+    );
+    const type = await screen.findByText("FutureInternalEvent");
+    expect(type).not.toBeVisible();
+    await user.click(screen.getByText("Type de l’événement"));
+    expect(type).toBeVisible();
+  });
   it("nomme en français les faits d’action et conserve un titre français pour les types inconnus", () => {
     const item = (eventType: string) => ({
       envelope: { ...ASSIGNMENT, event_type: eventType },

@@ -230,6 +230,14 @@
   gap: 0.5rem;
   min-width: 0;
 }
+.hierarchy-timeline ol > li:has(.hierarchy-event-type) {
+  flex-wrap: wrap;
+}
+.hierarchy-event-type {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .hierarchy-reassignment-fields {
   display: grid;
   justify-items: start;

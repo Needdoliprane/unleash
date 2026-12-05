@@ -890,8 +890,11 @@ export function AutomationDataTools({
             role="status"
             data-testid="csv-revision-summary"
           >
-            <strong>Révision de données enregistrée</strong>
-            <span>{String(csvRevisionView.rowCount)} lignes enregistrées</span>
+            <strong>Révision de données enregistrée</strong>{" "}
+            <p className="space-mt-2">
+              {String(csvRevisionView.rowCount)}{" "}
+              {csvRevisionView.rowCount === 1 ? "ligne enregistrée" : "lignes enregistrées"}
+            </p>
             <details className="q20-tech-details">
               <summary>Détails de la révision</summary>
               <div className="mono space-muted">

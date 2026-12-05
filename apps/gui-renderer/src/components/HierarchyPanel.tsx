@@ -470,6 +470,12 @@ function ScopedHierarchyPanel({
                         ) : null}
                       </span>
                     </button>
+                    {eventLabel(item) === "Événement du projet" ? (
+                      <details className="space-muted hierarchy-event-type">
+                        <summary>Type de l’événement</summary>
+                        <code>{envelope.event_type}</code>
+                      </details>
+                    ) : null}
                     {onOpenRelated ? (
                       <button
                         type="button"

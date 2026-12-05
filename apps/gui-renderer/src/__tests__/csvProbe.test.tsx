@@ -104,6 +104,8 @@ describe("T-F019-005 — probe sur la base", () => {
       source: { csv_utf8: "\uFEFFid;qty\n0012;1\n" },
     });
     const summary = await screen.findByTestId("csv-revision-summary");
+    expect(summary).toHaveTextContent("Révision de données enregistrée 1 ligne enregistrée");
+    expect(screen.getByText("1 ligne enregistrée").tagName).toBe("P");
     expect(summary).toHaveTextContent(`parent=${PARENT_ID}`);
     expect(summary).toHaveTextContent("provenance=fixture:correction");
     expect(summary).toHaveTextContent("liaison=source:fixture");

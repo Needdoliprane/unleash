@@ -18,6 +18,7 @@ const mock = vi.hoisted(() => ({
     buffer: { active: { viewportY: number; baseY: number } };
     scrollToLine: ReturnType<typeof vi.fn>;
   }[],
+  deferWrites: false,
   fontSize: "15px",
   width: 252,
   resize: () => {},
@@ -35,7 +36,7 @@ vi.mock("@xterm/xterm", () => ({
     scrollToLine = vi.fn();
     scrollToBottom = vi.fn();
     writeln = vi.fn((_line: string, callback?: () => void) => {
-      callback?.();
+      if (!mock.deferWrites) callback?.();
     });
     resize = vi.fn((cols: number, rows: number) => {
       this.cols = cols;
@@ -179,5 +180,33 @@ it("exclut la saisie interne inactive xterm du parcours clavier", async () => {
   render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
   await waitFor(() => {
     expect(mock.instances.at(-1)?.textarea.tabIndex).toBe(-1);
+  });
+});
+
+it("préserve le suivi du bas si une lecture remplace un replay encore en cours", async () => {
+  mock.deferWrites = false;
+  const { rerender } = render(
+    <TerminalPanel terminal={terminal} transport={new FixtureTransport()} />,
+  );
+  mock.deferWrites = true;
+  rerender(
+    <TerminalPanel
+      terminal={{ ...terminal, initialLines: ["nouvelle sortie"] }}
+      transport={new FixtureTransport()}
+    />,
+  );
+  const pending = mock.instances.at(-1);
+  if (!pending) throw new Error("Émulateur en attente absent");
+  pending.buffer.active.baseY = 100;
+  pending.buffer.active.viewportY = 0;
+  mock.deferWrites = false;
+  rerender(
+    <TerminalPanel
+      terminal={{ ...terminal, initialLines: ["sortie suivante"] }}
+      transport={new FixtureTransport()}
+    />,
+  );
+  await waitFor(() => {
+    expect(mock.instances.at(-1)?.scrollToLine).not.toHaveBeenCalled();
   });
 });
