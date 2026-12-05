@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 use unleash_client::ClientConfig;
+use unleash_domain::AgentId;
 use unleash_protocol::{OperationKind, OperationName};
 
 pub use crate::backend::{
@@ -80,6 +81,15 @@ pub fn handle_terminal_event(
             );
         }
         Event::FocusGained | Event::FocusLost | Event::Mouse(_) => {}
+    }
+    if previous_space == Space::Agents
+        && state.active_space != Space::Agents
+        && state
+            .query_inspector
+            .as_ref()
+            .is_some_and(|(op, _)| *op == OperationName::DiscoverTerminals)
+    {
+        state.query_inspector = None;
     }
     if previous_space != Space::Workflows
         && state.active_space == Space::Workflows
@@ -430,7 +440,9 @@ fn handle_palette_enter(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<B
     let Some((space, op, label, par_group, csv_repair)) = chosen else {
         return;
     };
-    state.active_space = space;
+    if state.active_space != Space::Agents || op != OperationName::DiscoverTerminals {
+        state.active_space = space;
+    }
     state.mode = InputMode::Navigation;
     if csv_repair {
         state.command_drawer = None;
@@ -473,18 +485,15 @@ fn handle_palette_enter(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<B
     }
     if op == OperationName::SubscribeEvents {
         state.command_drawer = None;
-        if let Some(tx) = backend_tx
-            && tx
-                .try_send(BackendCommand::SubscribeEvents {
-                    project_id: state.spaces.overview.selected_project,
-                    aggregate_id: None,
-                })
-                .is_ok()
-        {
-            state.status_line = String::from("Abonnement flux SubscribeEvents actif");
+        let command = BackendCommand::SubscribeEvents {
+            project_id: state.spaces.overview.selected_project,
+            aggregate_id: None,
+        };
+        state.status_line = if spaces::emit(backend_tx, command) == spaces::Emission::Sent {
+            String::from("Abonnement flux SubscribeEvents actif")
         } else {
-            state.status_line = String::from("Transport indisponible : SubscribeEvents non émis");
-        }
+            String::from("Transport indisponible : SubscribeEvents non émis")
+        };
         return;
     }
     if op.kind() == OperationKind::Command {
@@ -596,6 +605,9 @@ fn dispatch_palette_query(
                 emit_palette_query(state, op, Some(project_id), Map::new(), tx);
             }
         }
+        OperationName::DiscoverTerminals if state.active_space == Space::Agents => {
+            dispatch_agent_terminal_discovery(state, tx);
+        }
         OperationName::ListAgents
         | OperationName::ListInvocations
         | OperationName::ListConversations
@@ -633,6 +645,43 @@ fn dispatch_palette_query(
             emit_palette_query(state, op, selected_project, payload, tx);
         }
         _ => dispatch_palette_target_query(state, op, selected_project, tx),
+    }
+}
+
+fn selected_terminal_agent(state: &TuiState) -> Option<AgentId> {
+    state
+        .spaces
+        .agents
+        .selected_visible_agent(&state.filter_query)?
+        .agent_id
+        .parse()
+        .ok()
+}
+
+fn dispatch_agent_terminal_discovery(state: &mut TuiState, tx: &mpsc::Sender<BackendCommand>) {
+    state.last_palette_query = None;
+    state.query_inspector = None;
+    let Some(agent_id) = selected_terminal_agent(state) else {
+        state.status_line = String::from("Sélectionnez un agent visible pour lire ses terminaux");
+        return;
+    };
+    if matches!(state.connection, ConnectionBanner::Disconnected { .. }) {
+        state.status_line =
+            String::from("Connexion au daemon indisponible pour lire les terminaux");
+        return;
+    }
+    let payload = Map::from_iter([
+        ("agent_id".into(), Value::String(agent_id.to_string())),
+        ("page_size".into(), Value::from(50)),
+    ]);
+    if !emit_palette_query(
+        state,
+        OperationName::DiscoverTerminals,
+        state.spaces.overview.selected_project,
+        payload,
+        tx,
+    ) {
+        state.status_line = String::from("La lecture des terminaux n’a pas pu être envoyée");
     }
 }
 
@@ -1919,6 +1968,15 @@ fn handle_other_backend_update(
     let Some(other) = correlate_csv_update(state, other) else {
         return;
     };
+    if let BackendUpdate::AgentTerminals {
+        agent_id,
+        project_id,
+        ref result,
+    } = other
+    {
+        show_agent_terminals(state, agent_id, project_id, result);
+        return;
+    }
     if let BackendUpdate::Receipt { receipt } = &other
         && receipt.state == unleash_protocol::ReceiptState::Completed
         && state
@@ -1949,7 +2007,10 @@ fn handle_other_backend_update(
         ) {
             state.workflows.apply_query_answered(operation, result);
         }
-        if state.last_palette_query == Some(operation) {
+        if state.last_palette_query == Some(operation)
+            && !(operation == OperationName::DiscoverTerminals
+                && state.active_space == Space::Agents)
+        {
             state.last_palette_query = None;
             let lines = format_query_inspector_lines(operation, result);
             state.query_inspector = Some((operation, lines));
@@ -1960,6 +2021,66 @@ fn handle_other_backend_update(
         }
     }
     spaces::apply_update(state, other, backend_tx);
+}
+
+fn show_agent_terminals(
+    state: &mut TuiState,
+    agent_id: AgentId,
+    project_id: Option<unleash_domain::ProjectId>,
+    result: &Result<Value, String>,
+) {
+    let operation = OperationName::DiscoverTerminals;
+    if state.active_space != Space::Agents
+        || state.last_palette_query != Some(operation)
+        || selected_terminal_agent(state) != Some(agent_id)
+        || state.spaces.overview.selected_project != project_id
+    {
+        return;
+    }
+    state.last_palette_query = None;
+    let ascii = state.capabilities.ascii_only;
+    let heading = ascii_fold_opt(ascii, "Terminaux de l’agent sélectionné");
+    let id = agent_id.to_string();
+    let mut lines = vec![heading.clone(), format!("Agent : {id}")];
+    match result {
+        Ok(projection) => append_discovered_terminals(&mut lines, projection, &id, ascii),
+        Err(error) => lines.push(format!(
+            "{} : {error}",
+            ascii_fold_opt(ascii, "Lecture refusée")
+        )),
+    }
+    state.query_inspector = Some((operation, lines));
+    state.status_line = heading;
+}
+
+fn append_discovered_terminals(lines: &mut Vec<String>, projection: &Value, id: &str, ascii: bool) {
+    let Some(items) = projection.get("items").and_then(Value::as_array) else {
+        lines.push(ascii_fold_opt(ascii, "Réponse de découverte illisible"));
+        return;
+    };
+    if items.is_empty() {
+        lines.push(ascii_fold_opt(
+            ascii,
+            "Aucun terminal visible pour cet agent.",
+        ));
+    }
+    for terminal in items {
+        let label = if terminal.get("owner_agent_id").and_then(Value::as_str) == Some(id) {
+            "Terminal de l’agent"
+        } else {
+            "Terminal de la mission"
+        };
+        let purpose = terminal
+            .get("purpose_key")
+            .and_then(Value::as_str)
+            .unwrap_or("Terminal");
+        let terminal_id = terminal
+            .get("terminal_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        lines.push(format!("{} : {purpose}", ascii_fold_opt(ascii, label)));
+        lines.push(format!("  {terminal_id}"));
+    }
 }
 
 /// Reçoit la prochaine mise à jour du worker I/O ou bascule en attente passive dès que le
@@ -2218,6 +2339,161 @@ mod tests {
 }
 
 #[cfg(test)]
+mod terminal_discovery_tests {
+    use super::*;
+    use serde_json::json;
+    use unleash_domain::ProjectId;
+
+    const VISIBLE_AGENT: &str = "00000000-0000-4000-8000-000000000022";
+    const OTHER_AGENT: &str = "00000000-0000-4000-8000-000000000011";
+
+    fn agents() -> (TuiState, ProjectId) {
+        let project = ProjectId::from_u128(10);
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Agents;
+        state.spaces.overview.selected_project = Some(project);
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListAgents,
+                result: json!({"items":[
+                    {"agent_id":OTHER_AGENT,"name":"Premier"},
+                    {"agent_id":VISIBLE_AGENT,"name":"Agent recherché"}
+                ]}),
+                watermark: None,
+            },
+        );
+        state.filter_query = "recherché".into();
+        (state, project)
+    }
+
+    fn choose_discover_terminals(state: &mut TuiState, tx: &mpsc::Sender<BackendCommand>) {
+        let palette = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        handle_terminal_event(state, Event::Key(palette), Some(tx));
+        for ch in OperationName::DiscoverTerminals.as_str().chars() {
+            handle_terminal_event(state, Event::Key(KeyCode::Char(ch).into()), Some(tx));
+        }
+        handle_terminal_event(state, Event::Key(KeyCode::Enter.into()), Some(tx));
+    }
+
+    #[test]
+    fn t_v2_agent_terminal_palette_filters_the_visible_agent_and_can_clear_the_filter() {
+        let (mut state, project) = agents();
+        let (tx, mut rx) = mpsc::channel(8);
+        choose_discover_terminals(&mut state, &tx);
+        let BackendCommand::Query {
+            operation,
+            project_id,
+            payload,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("Lecture des terminaux attendue");
+        };
+        assert_eq!(operation, OperationName::DiscoverTerminals);
+        assert_eq!(project_id, Some(project));
+        assert_eq!(payload.get("agent_id"), Some(&json!(VISIBLE_AGENT)));
+        assert_eq!(state.active_space, Space::Agents);
+
+        state.filter_query = "aucun résultat".into();
+        choose_discover_terminals(&mut state, &tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "Une sélection vide ne doit rien lire"
+        );
+
+        state.active_space = Space::Activity;
+        choose_discover_terminals(&mut state, &tx);
+        let BackendCommand::Query {
+            operation,
+            project_id,
+            payload,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("Lecture projet des terminaux attendue");
+        };
+        assert_eq!(operation, OperationName::DiscoverTerminals);
+        assert_eq!(project_id, Some(project));
+        assert!(payload.get("agent_id").is_none());
+    }
+
+    #[test]
+    fn t_v2_agent_terminal_palette_projects_only_the_matching_result() {
+        let (mut state, project) = agents();
+        let (tx, mut rx) = mpsc::channel(8);
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListProcesses,
+                result: json!({"items":[{"terminal_id":"project-terminal"}]}),
+                watermark: None,
+            },
+        );
+        choose_discover_terminals(&mut state, &tx);
+        assert!(rx.try_recv().is_ok());
+        let candidate = json!({"items":[
+            {"terminal_id":"terminal-de-la-mission","purpose_key":"Essai PTY réel","owner_agent_id":null},
+            {"terminal_id":"terminal-direct","purpose_key":"Observation directe","owner_agent_id":VISIBLE_AGENT}
+        ]});
+        for (agent, scope) in [
+            (OTHER_AGENT, project),
+            (VISIBLE_AGENT, ProjectId::from_u128(11)),
+        ] {
+            apply_backend_update(
+                &mut state,
+                BackendUpdate::AgentTerminals {
+                    agent_id: agent.parse().unwrap(),
+                    project_id: Some(scope),
+                    result: Ok(candidate.clone()),
+                },
+            );
+            assert!(state.query_inspector.is_none());
+        }
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::AgentTerminals {
+                agent_id: VISIBLE_AGENT.parse().unwrap(),
+                project_id: Some(project),
+                result: Ok(candidate),
+            },
+        );
+        assert_eq!(
+            state
+                .spaces
+                .terminals
+                .processes
+                .first()
+                .unwrap()
+                .terminal_id,
+            "project-terminal"
+        );
+        for linear in [false, true] {
+            state.capabilities.linear_reader_mode = linear;
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            render_once(&mut terminal, &mut state).unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            for expected in [
+                VISIBLE_AGENT,
+                "Terminal de la mission",
+                "Essai PTY réel",
+                "terminal-direct",
+            ] {
+                assert!(screen.contains(expected), "{expected} : {screen}");
+            }
+        }
+        handle_terminal_event(&mut state, Event::Key(KeyCode::Char('8').into()), Some(&tx));
+        assert_eq!(state.active_space, Space::Activity);
+        assert!(state.query_inspector.is_none());
+    }
+}
+
+#[cfg(test)]
 mod role_version_query_tests {
     use super::*;
     use serde_json::json;
@@ -2246,7 +2522,6 @@ mod role_version_query_tests {
     }
 
     #[test]
-    #[expect(clippy::unwrap_used, clippy::panic, reason = "Oracle du payload exact")]
     fn t_v2_role_version_palette_requests_the_selected_uuid() {
         let (mut state, project) = studio();
         let (tx, mut rx) = mpsc::channel(4);
@@ -2268,7 +2543,6 @@ mod role_version_query_tests {
     }
 
     #[test]
-    #[expect(clippy::unwrap_used, reason = "Oracle de la projection Studio")]
     fn t_v2_role_version_palette_displays_policy_omission_refusal_and_stale_scope() {
         let (mut state, project) = studio();
         let (tx, mut rx) = mpsc::channel(4);
@@ -2281,10 +2555,13 @@ mod role_version_query_tests {
             "evaluation_report_id":"00000000-0000-4000-8000-000000000077", "published_at_ms":1
         });
         let mut with_policy = role.clone();
-        with_policy["model_policy"] = json!({
-            "policy_ref":{"id":"model-policy.exact", "version":2},
-            "required_capabilities":["structured_output"], "fallback_allowed":false
-        });
+        with_policy.as_object_mut().unwrap().insert(
+            "model_policy".into(),
+            json!({
+                "policy_ref":{"id":"model-policy.exact", "version":2},
+                "required_capabilities":["structured_output"], "fallback_allowed":false
+            }),
+        );
         for (result, expected) in [
             (
                 with_policy.clone(),

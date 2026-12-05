@@ -273,6 +273,13 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         lines.extend(help_text().lines().map(|l| Line::from(l.to_owned())));
     } else if state.fixture {
         lines.extend(shell::linear_lines(state));
+    } else if state.mode == InputMode::Navigation
+        && state.active_space == Space::Agents
+        && let Some((unleash_protocol::OperationName::DiscoverTerminals, inspector)) =
+            &state.query_inspector
+    {
+        lines.extend(inspector.iter().cloned().map(Line::from));
+        lines.push(Line::from("Esc : fermer"));
     } else {
         lines.extend(spaces::linear_lines(state, area));
         if state.mode == InputMode::Navigation
@@ -400,7 +407,14 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         let par_suffix = cmd
             .par_group
             .map_or_else(String::new, |par| format!(" [{par}]"));
-        let label_clean = spaces::theme::ascii_fold_opt(state.capabilities.ascii_only, cmd.label);
+        let label = if state.active_space == Space::Agents
+            && cmd.operation == unleash_protocol::OperationName::DiscoverTerminals
+        {
+            "Terminaux de l’agent sélectionné"
+        } else {
+            cmd.label
+        };
+        let label_clean = spaces::theme::ascii_fold_opt(state.capabilities.ascii_only, label);
         items.push(ListItem::new(format!(
             "{marker} [{}] {label_clean} ({}){par_suffix}",
             cmd.shortcut,

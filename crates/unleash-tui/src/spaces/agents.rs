@@ -214,6 +214,12 @@ impl Default for AgentsState {
 }
 
 impl AgentsState {
+    pub(crate) fn selected_visible_agent(&self, filter: &str) -> Option<&AgentProjection> {
+        self.visible_entries(filter)
+            .get(self.selected_agent)
+            .copied()
+    }
+
     fn visible_entries(&self, filter: &str) -> Vec<&AgentProjection> {
         let needle = filter.trim().to_lowercase();
         self.entries

@@ -516,14 +516,16 @@ impl ConversationsState {
         if emit(transport, command) == Emission::Sent {
             None
         } else {
-            Some(self.fail_history(String::from("Transport indisponible pour lire le fil")))
+            Some(self.fail_history("Transport indisponible pour lire le fil"))
         }
     }
 
-    fn fail_history(&mut self, message: String) -> String {
+    fn fail_history(&mut self, message: &str) -> String {
+        let message = sanitize_single_line(message);
+        let note = format!("Lecture du fil : {message}");
         self.history_read = None;
-        self.history_error = Some(message.clone());
-        format!("Lecture du fil : {message}")
+        self.history_error = Some(message);
+        note
     }
 
     fn project_history_page(
@@ -550,8 +552,8 @@ impl ConversationsState {
             {
                 page
             }
-            Ok(_) => return Some(self.fail_history("Identité du fil divergente".into())),
-            Err(error) => return Some(self.fail_history(sanitize_single_line(error))),
+            Ok(_) => return Some(self.fail_history("Identité du fil divergente")),
+            Err(error) => return Some(self.fail_history(error)),
         };
         match read.append(page) {
             Ok(Some(cursor)) => {
@@ -570,7 +572,7 @@ impl ConversationsState {
                     None
                 }
             }
-            Err(error) => Some(self.fail_history(error.into())),
+            Err(error) => Some(self.fail_history(error)),
         }
     }
 
@@ -1649,7 +1651,10 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect::<String>();
-        assert!(screen.contains("[CONFIRMATION] RequestInterruption"), "{screen}");
+        assert!(
+            screen.contains("[CONFIRMATION] RequestInterruption"),
+            "{screen}"
+        );
         assert!(screen.contains("n/Esc: annuler"), "{screen}");
     }
 

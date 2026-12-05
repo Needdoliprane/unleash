@@ -21,7 +21,8 @@ use unleash_client::{
     UnleashClient,
 };
 use unleash_domain::{
-    AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, RunId, Sequence,
+    AgentId, AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sequence,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, OperationName,
@@ -175,6 +176,15 @@ pub enum BackendUpdate {
         /// Identité locale de la lecture.
         ticket: u64,
         /// Projection reçue ou erreur de lecture.
+        result: Result<Value, String>,
+    },
+    /// Résultat de la découverte demandée pour l’agent sélectionné dans la palette.
+    AgentTerminals {
+        /// Agent qui a servi de filtre à la lecture.
+        agent_id: AgentId,
+        /// Projet envoyé avec la requête.
+        project_id: Option<ProjectId>,
+        /// Projection du daemon ou motif du refus.
         result: Result<Value, String>,
     },
     /// Lecture refusée par le daemon, restituée telle quelle.
@@ -534,9 +544,7 @@ async fn dispatch(
             run_upload_and_command(session, upd_tx, envelope, payload_bytes).await;
             return;
         }
-        (BackendCommand::ReadConversationPage { ticket, .. }, None) => {
-            Ok(conversation_read_offline(ticket))
-        }
+        (BackendCommand::ReadConversationPage { ticket, .. }, None) => Ok(offline_page(ticket)),
         (_, None) => return,
         (
             BackendCommand::SubscribeEvents {
@@ -578,15 +586,7 @@ async fn dispatch(
                 payload,
             },
             Some(client),
-        ) => match query(client, operation, project_id, payload).await {
-            Ok(response) => Ok(BackendUpdate::QueryAnswered {
-                operation,
-                result: response.result,
-                watermark: response.watermark,
-            }),
-            Err(ClientError::Remote(error)) => Ok(BackendUpdate::QueryRefused { operation, error }),
-            Err(error) => Err(error),
-        },
+        ) => dispatch_query(client, operation, project_id, payload).await,
         (
             BackendCommand::ListRuns {
                 project_id,
@@ -620,6 +620,44 @@ async fn dispatch(
     }
 }
 
+async fn dispatch_query(
+    client: &mut UnleashClient,
+    operation: OperationName,
+    project_id: Option<ProjectId>,
+    payload: Map<String, Value>,
+) -> Result<BackendUpdate, ClientError> {
+    let terminal_agent = if operation == OperationName::DiscoverTerminals {
+        payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok())
+    } else {
+        None
+    };
+    let response = match query(client, operation, project_id, payload).await {
+        Ok(response) => Ok(response),
+        Err(ClientError::Remote(error)) => Err(error),
+        Err(error) => return Err(error),
+    };
+    if let Some(agent_id) = terminal_agent {
+        return Ok(BackendUpdate::AgentTerminals {
+            agent_id,
+            project_id,
+            result: response
+                .map(|response| response.result)
+                .map_err(|error| crate::spaces::theme::format_ipc_error(&error)),
+        });
+    }
+    Ok(match response {
+        Ok(response) => BackendUpdate::QueryAnswered {
+            operation,
+            result: response.result,
+            watermark: response.watermark,
+        },
+        Err(error) => BackendUpdate::QueryRefused { operation, error },
+    })
+}
+
 async fn dispatch_conversation_read(
     client: &mut UnleashClient,
     project_id: Option<ProjectId>,
@@ -642,7 +680,7 @@ async fn dispatch_conversation_read(
     Ok(BackendUpdate::ConversationPage { ticket, result })
 }
 
-fn conversation_read_offline(ticket: u64) -> BackendUpdate {
+fn offline_page(ticket: u64) -> BackendUpdate {
     BackendUpdate::ConversationPage {
         ticket,
         result: Err(String::from("Connexion au daemon indisponible")),
@@ -1064,7 +1102,7 @@ async fn run_offline_live_worker(
         }
         match cmd {
             BackendCommand::ReadConversationPage { ticket, .. } => {
-                announce(&upd_tx, conversation_read_offline(ticket)).await;
+                announce(&upd_tx, offline_page(ticket)).await;
             }
             BackendCommand::SendCommand { envelope }
             | BackendCommand::UploadAndSendCommand { envelope, .. } => {

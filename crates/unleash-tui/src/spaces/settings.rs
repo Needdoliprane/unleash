@@ -3527,7 +3527,7 @@ mod tests {
         assert!(output.contains("42 ms"), "{output}");
         assert!(!output.contains("ancien:1b"), "{output}");
 
-        detail["latest_probe_outcome"]["outcome"] = json!("refused");
+        *detail.pointer_mut("/latest_probe_outcome/outcome").unwrap() = json!("refused");
         state.spaces.settings.project_provider_detail(&detail);
         let output = linear_lines(&state)
             .into_iter()
