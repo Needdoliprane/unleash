@@ -174,7 +174,10 @@ profile, two available PTY slots and an isolated mutation window. The fixture
 authorizes no model calls. The browser checks the exact role and policy,
 opens the terminal of the initial mission, then reassigns the agent and opens
 the other terminal. A separate agent in the same project supplies the
-negative case. The PTYs exit on their own after 120 seconds.
+negative case. The child processes exit after 120 seconds. After the last
+consumer, close each fixture allocation via `StopProcess` for its exact
+terminal and run identities and check `TerminalCapacityReleased` before
+reusing the capacity.
 
 `exercise_visible_agent_count` reads that existing preparation, selects its
 strategic agent and records the graph labels before and after the search.

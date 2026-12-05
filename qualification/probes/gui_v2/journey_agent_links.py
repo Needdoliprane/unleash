@@ -476,3 +476,65 @@ def exercise_run_link(session, out, socket, catalogue=None, prepared=None):
         "invocation": link, "expected_run": before, "browser_request": target["input"],
         "model_call_limit": state["model_call_limit"],
     }
+
+
+def readback_terminal_choices(session, socket, previous):
+    """Distinguish two retained PTYs from the same directory without acting on them."""
+    retained = json.loads(evidence_path(previous).read_text())
+    witness = retained["observation"]
+    assert witness["status"] == "passed", witness["status"]
+    terminals = [witness["terminal_a"], witness["terminal_b"]]
+    project = terminals[0]["log_request"]["project_id"]
+    assert all(terminal["log_request"]["project_id"] == project for terminal in terminals)
+    authority = retained["runtime_after"]["observed_status"]["authority_generation"]
+    assert query(socket, "GetDaemonStatus")["authority_generation"] == authority
+
+    processes = query(socket, "ListProcesses", project, {})["items"]
+    by_terminal = {process["terminal_id"]: process for process in processes if process.get("terminal_id")}
+    targets = [by_terminal[terminal["terminal_id"]] for terminal in terminals]
+    assert targets[0]["cwd_canonical"] == targets[1]["cwd_canonical"], targets
+    directory = Path(targets[0]["cwd_canonical"]).name
+
+    page = session.page
+    choose_project(page, socket, project)
+    session.tab("activity")
+    picker = page.get_by_role("combobox", name="Session", exact=True)
+    button = page.get_by_role("button", name="Afficher les choix Session", exact=True)
+
+    def open_choices():
+        if picker.get_attribute("aria-expanded") != "true":
+            button.click()
+        expect(page.get_by_role("listbox")).to_be_visible()
+
+    open_choices()
+    session.capture_viewport("terminal-session-choices")
+    labels = []
+    for target in targets:
+        process_id = str(uuid.UUID(target["process_run_uuid"]))
+        option = page.get_by_role("option").and_(page.locator(f'[data-key="{process_id}"]'))
+        labels.append(option.locator("span").first.inner_text())
+    assert len(set(labels)) == len(targets), {"directory": directory, "labels": labels}
+
+    selected = []
+    for index, (terminal, target, label) in enumerate(zip(terminals, targets, labels)):
+        base, _, suffix = label.rpartition(" · ")
+        terminal_id = uuid.UUID(terminal["terminal_id"])
+        assert base == directory and len(suffix) >= 8 and terminal_id.hex.startswith(suffix), label
+        open_choices()
+        option = page.get_by_role("option", name=label, exact=True)
+        expect(option).to_have_count(1)
+        expect(option).to_have_attribute("data-key", target["process_run_uuid"])
+        option.click()
+        expect(picker).to_have_value(label)
+        expect(page.locator(".terminal-emulator .xterm-rows")).to_contain_text(terminal["witness"])
+        request = next(call["input"] for call in session.bridge.calls
+                       if call["command"] == "op_read_terminal_log" and call["response"].get("ok")
+                       and call["input"]["project_id"] == project
+                       and call["input"]["payload"]["terminal_id"] == str(terminal_id))
+        session.capture_viewport(f"terminal-session-{index + 1}")
+        selected.append({"label": label, "process_state": target["state"],
+                         "process_run_uuid": target["process_run_uuid"], "terminal_id": str(terminal_id),
+                         "log_request": request, "witness": terminal["witness"]})
+    assert not any("command_id" in call["input"] for call in session.bridge.calls)
+    assert not session.errors and not session.console_errors
+    return {"status": "passed", "project_id": project, "directory": directory, "sessions": selected}
