@@ -13,7 +13,16 @@ from browser_runtime import BENCH, BIN, PROJECT, command, query, submit
 TUI_SOURCE = 'import fcntl,json,os,pty,re,select,struct,subprocess,sys,termios,time\n__TERMINAL_SCREEN_SOURCE__\ndef inspect(socket, run_id, expected, version):\n    master, slave = pty.openpty()\n    raw = bytearray()\n    child = None\n    size = (45, 170)\n    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))\n\n    def screen():\n        return "\\n".join(terminal_lines(raw.decode("utf-8", "replace"), size[1], size[0]))\n\n    def wait(match):\n        deadline = time.monotonic() + 4\n        while time.monotonic() < deadline and child.poll() is None:\n            current = screen()\n            if match(current):\n                return current\n            if select.select([master], [], [], 0.05)[0]:\n                raw.extend(os.read(master, 65536))\n        visible = "\\n".join(line for line in screen().splitlines() if line)\n        raise RuntimeError(visible[:2200])\n\n    try:\n        child = subprocess.Popen(\n            ["__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", "--socket", socket, "tui"],\n            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,\n            env={**os.environ, "TERM": "xterm-256color"},\n        )\n        os.close(slave)\n        slave = None\n        wait(lambda screen: "Vue d’ensemble" in screen or "Vue d\'ensemble" in screen or "Projets" in screen)\n        os.write(master, b"5")\n        current = wait(lambda screen: "Choisir un projet" in screen and \'__PROJECT_ID__\' in screen)\n\n        def contents(frame):\n            return (line.removeprefix("│").removesuffix("│").strip()\n                    for line in frame.splitlines())\n\n        def selected(frame, value):\n            return any(line.startswith("> ") and value in line for line in contents(frame))\n\n        if not selected(current, \'__PROJECT_ID__\'):\n            os.write(master, b"j")\n            wait(lambda frame: selected(frame, \'__PROJECT_ID__\'))\n        os.write(master, b"\\r")\n\n        def rows(frame):\n            return [(match[1], match[2]) for line in contents(frame) if\n                    (match := re.match(r"^(> )?([0-9a-f-]{36}) [·|] ", line))]\n\n        current = wait(lambda frame: any(value == run_id for _, value in rows(frame)))\n        run_rows = rows(current)\n        cursor = next(index for index, (marker, _) in enumerate(run_rows) if marker)\n        target = next(index for index, (_, value) in enumerate(run_rows) if value == run_id)\n        for index in range(cursor, target, 1 if cursor <= target else -1):\n            step = 1 if index < target else -1\n            os.write(master, b"j" if step == 1 else b"k")\n            next_run = run_rows[index + step][1]\n            wait(lambda frame: selected(frame, next_run))\n        os.write(master, b"\\r")\n        final = wait(lambda frame: "Run : " + run_id in frame and\n                     expected + " · mission" in frame and\n                     "Version engagée : " + version in frame)\n        os.write(master, b"q")\n        child.wait(timeout=4)\n        print(json.dumps({"socket":socket,"run_id":run_id,"expected":expected,"version":version,\n            "state_read":True,"exit":child.returncode,"screen":final},ensure_ascii=False))\n        return 0 if child.returncode == 0 else 1\n    finally:\n        if child is not None and child.poll() is None:\n            child.terminate()\n            try:\n                child.wait(timeout=3)\n            except subprocess.TimeoutExpired:\n                child.kill()\n                child.wait()\n        os.close(master)\n        if slave is not None:\n            os.close(slave)\nraise SystemExit(inspect(*sys.argv[1:]))\n'.replace("__TERMINAL_SCREEN_SOURCE__", inspect.getsource(terminal_lines)).replace("__PROJECT_ID__", PROJECT)
 
 
-def prepare(socket, count=200):
+def prepare(socket, count=200, *, expected_result="succeeded", record_command=None,
+            selection_reason="Recette V2, démarrage pause reprise annulation"):
+    def submit_preparation(name, aggregate_id, revision, payload):
+        if record_command is not None:
+            record_command(name, aggregate_id, None)
+        receipt = submit(socket, name, aggregate_id, revision, payload, PROJECT)
+        if record_command is not None:
+            record_command(name, aggregate_id, receipt)
+        return receipt
+
     draft, report, run = [str(uuid.uuid4()) for _ in range(3)]
     workflow = "audit.v2.controls." + draft
     steps = [{"id": f"observe_{i}", "kind": "action",
@@ -31,37 +40,37 @@ def prepare(socket, count=200):
                            "max_concurrent_action_executions": 1},
                 "body": {"id": "controls", "kind": "sequence", "steps": steps},
                 "completion": {"success_when": {"op": "eq", "path": "/results/controls/status",
-                                               "value": "succeeded"}}}
-    receipts = [submit(socket, "CreateWorkflowDraft", draft, 0,
-                       {"source": {"kind": "text", "text": json.dumps(document)}}, PROJECT)]
-    receipts.append(submit(socket, "ValidateWorkflowDraft", report, 0,
-                           {"draft_id": draft, "draft_revision": 1,
-                            "catalogue_snapshot_ref": None}, PROJECT))
+                                               "value": expected_result}}}
+    receipts = [submit_preparation("CreateWorkflowDraft", draft, 0,
+                                   {"source": {"kind": "text", "text": json.dumps(document)}})]
+    receipts.append(submit_preparation("ValidateWorkflowDraft", report, 0,
+                                       {"draft_id": draft, "draft_revision": 1,
+                                        "catalogue_snapshot_ref": None}))
     validation = query(socket, "GetWorkflowValidation", PROJECT, {"validation_report_id": report})
     assert validation["status"] == "valid", validation
     digest = validation["normalized_digest"]
-    receipts.append(submit(socket, "PublishWorkflowVersion", draft, 1,
-                           {"draft_id": draft, "draft_revision": 1, "validation_report_id": report,
-                            "normalized_digest": digest, "workflow_id": workflow,
-                            "expected_previous_version": 0}, PROJECT))
+    receipts.append(submit_preparation("PublishWorkflowVersion", draft, 1,
+                                       {"draft_id": draft, "draft_revision": 1, "validation_report_id": report,
+                                        "normalized_digest": digest, "workflow_id": workflow,
+                                        "expected_previous_version": 0}))
     project = query(socket, "GetProject", PROJECT, {})
     mission = str(uuid.uuid4())
-    receipts.append(submit(socket, "AssignMission", mission, 0,
-                           {"completion_policy": "mechanical", "state": "active",
-                            "scopes": {"implementation": {"kind": "project", "revision": project["revision"]}}}, PROJECT))
+    receipts.append(submit_preparation("AssignMission", mission, 0,
+                                       {"completion_policy": "mechanical", "state": "active",
+                                        "scopes": {"implementation": {"kind": "project", "revision": project["revision"]}}}))
     mission_snapshot = query(socket, "GetMission", PROJECT, {"mission_id": mission})
     assignment_events = query(socket, "SearchEvents", PROJECT,
                               {"aggregate_id": mission, "event_type": "MissionAssigned", "page_size": 5})
     assignment = next(event for event in assignment_events["items"]
                       if event["aggregate_revision"] == mission_snapshot["revision"] and event["project_id"] == PROJECT)
     scope_ref = assignment["payload"]["scope_ref"]
-    receipts.append(submit(socket, "CreateRun", run, 0,
-                           {"mission_id": mission,
-                            "source": {"kind": "workflow_version", "id": workflow,
-                                       "version": 1, "digest": digest},
-                            "purpose": "operational", "predecessor_run_id": None,
-                            "selection_reason": "Recette V2, démarrage pause reprise annulation",
-                            "scope_ref": scope_ref}, PROJECT))
+    receipts.append(submit_preparation("CreateRun", run, 0,
+                                       {"mission_id": mission,
+                                        "source": {"kind": "workflow_version", "id": workflow,
+                                                   "version": 1, "digest": digest},
+                                        "purpose": "operational", "predecessor_run_id": None,
+                                        "selection_reason": selection_reason,
+                                        "scope_ref": scope_ref}))
     return run, document, receipts
 
 

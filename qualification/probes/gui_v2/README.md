@@ -56,6 +56,7 @@ it never contains credentials or secrets.
 | journey_run | exercise, exercise_prepared, exercise_readback, matrix_readbacks, complete_previous, graph_label_case, graph_label_matrix: model-forbidden public workflow and its lifecycle; completion resumes observation, never silently repeats a mutation. |
 | journey_draft_csv | exercise: public CSV import/draft validation; visual_only can inspect the prepared view. |
 | journey_agents | exercise: published role manifest agents_setup, public AssignMission and GUI hierarchy creation. prepare_agents_roles.prepare publishes those roles from an explicit role_source using public operations. |
+| journey_agent_links | exercise_reassignment on the owned terminal fixture. exercise_run_link on a fresh isolated fixture with the native catalogue receipt. |
 | journey_knowledge_workspace | exercise: fresh roots, adoption/configuration/index/search; exercise_git needs an owned Git checkout at runtime/workspace-fixture, on main with a tracked README.md modified by the line «Modification suivie pour vérifier le diff depuis la GUI.»; exercise_published_role needs the public coordination role; exercise_connector and exercise_knowledge_scope verify mobile scope selection on those prepared resources. No OAuth. |
 | journey_terminal_scrollbar | exercise: read an existing terminal and drag its native scrollbar with `--native-scrollbars`. The receipt records the foreground text, buffer row, scroll position and diagnostic scrollbar styling. |
 | journey_terminal_bundle | exercise, exercise_geometry, exercise_shortcuts, exercise_network: exclusive terminal_runtime settings writer and available PTY/process slots; socket path at most 103 bytes. No retry after unknown acquisition. |
@@ -167,6 +168,32 @@ only verifies the reusable entry and real transport in read-only mode.
 
 Agents exercise requires a fresh fixture ledger and a fresh output directory: it creates three agents and permanently revokes the worker. agents-progress only reconciles an interrupted attempt; it does not make a completed mutating journey idempotent. For a new renderer preview over those retained resources use --call journey_agents:exercise_layout --options '{"resources":"/absolute/evidence/agents-result.json"}' and the runner width/theme/scale flags. This read-only helper replaces a second browser harness.
 
+The Agents link replay has two explicit entry points. `exercise_reassignment`
+creates two named missions, a synthetic agent and two short-lived PTYs in the
+selected disposable project. It needs the existing `terminal-v2` environment
+profile, two available PTY slots and an isolated mutation window. The fixture
+authorizes no model calls. The browser checks the exact role and policy,
+opens the terminal of the initial mission, then reassigns the agent and opens
+the other terminal. A separate agent in the same project supplies the
+negative case. The PTYs exit on their own after 120 seconds.
+
+For `exercise_run_link`, prepare the native catalogue in the shared Docker
+bench before starting an isolated daemon. Use a fresh absolute fixture root
+with no prior data and the same binaries as the renderer qualification.
+
+    cargo run -p unleash-daemon --example gui_agent_link_catalogue \
+      --all-features --locked --offline -- /owned/runtime/agent-links
+
+The helper writes `seed.json` and the catalogue store without starting a
+daemon. Keep the catalogue receipt under evidence_root for the option
+`{"catalogue":"/absolute/evidence/seed.json"}`. The journey publishes the
+workflow, starts the run, creates the worker agent and queues the native
+task through public IPC. Its model policy allows zero calls. Chromium
+opens the exact run from the invocation. After successful preparation,
+`{"prepared":"/absolute/evidence/preparation.json"}` repeats the run-link
+read and navigation without these mutations. The runtime owner starts
+and closes the isolated daemon through the usual fixture lifecycle.
+
 For an already indexed workspace, journey_knowledge_workspace:exercise_index accepts project_id, workspace_id and expected_generation in --options. Supplying the exact existing generation makes this a read-only persistence/search witness and records rebuild_executed=false. Omitting expected_generation clicks RebuildIndex once and requires the fixture mutation window. Never reuse the mutating form merely to refresh screenshots.
 
 Chat cancellation uses observe_chat_dispatch only as a qualification oracle: it opens the owned synthetic runtime ledger read-only/query_only and reads dispatch identifiers, epoch and fence for the running turn. It never reads prompts, outputs or capabilities. A durable dispatch intent does not prove that the provider received an HTTP request; Stop and outcome_unknown remain public daemon observations. This oracle is outside the product client.
@@ -178,6 +205,23 @@ To continue an already prepared workflow, use journey_run:exercise_prepared with
 Final replay additions keep existing calls compatible: CLI/TUI appends new_conversation=false and tui_send_only=false. --new-conversation requires --exercise-send and --preferred-profile with no existing conversation; the explicit fresh CLI/TUI questions are bounded to 512 output tokens. After a durable CLI success, --conversation ID --tui-send-only sends only once from TUI. Read-only calls omit every send flag. The historical 64-token failure remains a separate bounded witness; never retry it or promote it to a positive result.
 
 exercise_prepared appends capture_running_before_pause=true and require_running_worker_before_cancel=false. The short running-worker checkpoint case explicitly sets false/true: pause without the active screenshot, resume, query GetRun until a replay worker is genuinely running, retain that snapshot, then click Cancel. A terminal run or a timeout fails before that click. Existing workflow archives need no argument migration; they do not prove this newly selected checkpoint.
+
+`journey_workflow_continuous:exercise` creates a draft from an intent, adds and
+links a local observation action with the canvas and publishes the resulting
+workflow. It prepares the exact published version from Chromium and drives
+Start, Pause, Resume and Cancel. A bounded sequence of synthetic observations
+is inserted through the advanced editor after the visual edit to leave time
+for the controls. The mission is a dedicated CLI fixture and the workflow
+bans model calls. The witness verifies the exact version, run, scope, command
+receipts, terminal UI state and elapsed time against the daemon.
+
+Use the mutating exercise with a fresh output directory and exclusive access
+to the runtime. Inspect its `workflow-chain.json` and `exchanges.json` before
+any continuation. To capture a different viewport or theme against the same
+cancelled run, use `journey_workflow_continuous:readback` with
+`--options '{"witness_path":"/absolute/evidence/workflow-chain.json"}'`.
+The readback opens the same graph by run ID and records the data and control
+curves, their keyboard focus, and the correlated action duration.
 
 review_provenance_accessibility is an optional read-only Chat helper. Terminal adds exercise_disclosures_geometry for retained output/history. contrast_text(page, selector, minimum=4.5) records every selected text ratio; collector self-tests now cover eight cases. The matrix rejects a rendered theme or V2 data-ui-scale that differs from the requested case; earlier captures retain their original scope.
 
