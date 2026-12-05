@@ -8,7 +8,9 @@ use unleash_store::conversations::{
 use unleash_store::{StoreConfig, UnleashStore};
 use uuid::Uuid;
 fn setup() -> (UnleashStore, tempfile::TempDir) {
-    setup_with_clock(None)
+    setup_with_clock(Some(std::sync::Arc::new(
+        unleash_testkit::ManualClock::new(1_800_000_000_000),
+    )))
 }
 fn setup_with_clock(
     clock: Option<std::sync::Arc<unleash_testkit::ManualClock>>,

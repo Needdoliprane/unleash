@@ -53,9 +53,17 @@ pub(super) fn observe(
     let deadline = Instant::now() + INSPECTION_BUDGET;
     for _ in 0..MAX_ATTEMPTS {
         verify_identity(expected)?;
-        let first_fds = socket_fds(expected.pid, deadline)?;
+        let first_fds = match socket_fds(expected.pid, deadline) {
+            Ok(fds) => fds,
+            Err(TcpListenerError::IncompleteDescriptorList) => continue,
+            Err(err) => return Err(err),
+        };
         let first_matches = listener_candidates(&first_fds, endpoint)?;
-        let last_fds = socket_fds(expected.pid, deadline)?;
+        let last_fds = match socket_fds(expected.pid, deadline) {
+            Ok(fds) => fds,
+            Err(TcpListenerError::IncompleteDescriptorList) => continue,
+            Err(err) => return Err(err),
+        };
         if first_fds != last_fds {
             continue;
         }
@@ -121,21 +129,26 @@ pub(super) fn observe_loopback_owner(
         if meta.uid() != my_uid {
             continue;
         }
-        match socket_fds(pid, deadline) {
-            Ok(fds) => {
-                if fds.iter().any(|(_, inode)| *inode == first.inode) {
-                    matching_pids.push(pid);
+        let mut matched_fds = None;
+        for _ in 0..MAX_ATTEMPTS {
+            match socket_fds(pid, deadline) {
+                Ok(fds) => {
+                    matched_fds = Some(fds);
+                    break;
                 }
+                Err(TcpListenerError::IncompleteDescriptorList) => {}
+                Err(TcpListenerError::IdentityChanged | TcpListenerError::AccessDenied) => {
+                    // Process exited or non-dumpable same-UID sibling PID
+                    // (e.g. ssh-agent) denied /proc/<pid>/fd; keep fail-closed check on matched PID.
+                    break;
+                }
+                Err(err) => return Err(err),
             }
-            Err(
-                TcpListenerError::IdentityChanged
-                | TcpListenerError::IncompleteDescriptorList
-                | TcpListenerError::AccessDenied,
-            ) => {
-                // Process exited, descriptor churned, or non-dumpable same-UID sibling PID
-                // (e.g. ssh-agent) denied /proc/<pid>/fd; keep fail-closed check on matched PID.
-            }
-            Err(err) => return Err(err),
+        }
+        if let Some(fds) = matched_fds
+            && fds.iter().any(|(_, inode)| *inode == first.inode)
+        {
+            matching_pids.push(pid);
         }
     }
 
@@ -247,9 +260,17 @@ fn stable_accepted_connection(
 ) -> Result<u64, TcpListenerError> {
     for _ in 0..MAX_ATTEMPTS {
         verify_identity(expected)?;
-        let first_fds = socket_fds(expected.pid, deadline)?;
+        let first_fds = match socket_fds(expected.pid, deadline) {
+            Ok(fds) => fds,
+            Err(TcpListenerError::IncompleteDescriptorList) => continue,
+            Err(err) => return Err(err),
+        };
         let first = accepted_connection_inodes(&first_fds, client_local, client_peer)?;
-        let last_fds = socket_fds(expected.pid, deadline)?;
+        let last_fds = match socket_fds(expected.pid, deadline) {
+            Ok(fds) => fds,
+            Err(TcpListenerError::IncompleteDescriptorList) => continue,
+            Err(err) => return Err(err),
+        };
         if first_fds != last_fds {
             continue;
         }
