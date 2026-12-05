@@ -3,7 +3,7 @@
 #[path = "conversation_service_tests.rs"]
 mod tests;
 use crate::provider_probe_generation_service::local_ollama::{
-    LoopbackPeerObserver, SystemLoopbackPeerObserver,
+    LoopbackPeerObserver, ObservedLoopbackPeer, SystemLoopbackPeerObserver,
 };
 use crate::{
     broker_activity::BrokerActivityGuard,
@@ -123,7 +123,7 @@ pub(crate) fn start_for_receipt(
         match blocking(move || store.finish_conversation_turn(turn, reason)).await {
             Ok(cursor) => publish(&state, cursor).await,
             Err(error) => {
-                tracing::warn!(code=%error.error_code(),"Conversation finalization requires recovery")
+                tracing::warn!(code=%error.error_code(),"Conversation finalization requires recovery");
             }
         }
     }));
@@ -178,32 +178,17 @@ async fn run(
         if cancelled || *draining.borrow() {
             return Err(invalid("conversation_cancelled_before_dispatch"));
         }
-        let store = Arc::clone(&state.store);
-        let step = tokio::time::timeout_at(
-            queue_deadline,
-            blocking(move || {
-                store.admit_conversation_turn(turn, |snapshot, unit, budgets| {
-                    let mut inputs =
-                        crate::execution_scheduler::ExecutionSchedulingInputs::default();
-                    inputs.budgets.insert(unit, budgets);
-                    crate::execution_scheduler::decision_for_executor(
-                        snapshot,
-                        &mut inputs,
-                        |selected| selected == unit,
-                    )
-                })
-            }),
-        )
-        .await
-        .map_err(|_| invalid("conversation_queue_timeout"))?;
+        let step = tokio::time::timeout_at(queue_deadline, admit_once(state, turn))
+            .await
+            .map_err(|_| invalid("conversation_queue_timeout"))?;
         match step {
-            Ok((Some(admitted), _)) => {
+            Ok(Some(admitted)) => {
                 if tokio::time::Instant::now() >= queue_deadline {
                     return Err(invalid("conversation_queue_timeout"));
                 }
                 break admitted;
             }
-            Ok((None, _)) | Err(StoreError::CapacityBlocked(_)) => {}
+            Ok(None) | Err(StoreError::CapacityBlocked(_)) => {}
             Err(StoreError::RevisionConflict { .. }) => {
                 tokio::task::yield_now().await;
                 continue;
@@ -211,7 +196,7 @@ async fn run(
             Err(error) => return Err(error),
         }
         tokio::select! {
-         _=tokio::time::sleep_until(queue_deadline)=>return Err(invalid("conversation_queue_timeout")),
+         ()=tokio::time::sleep_until(queue_deadline)=>return Err(invalid("conversation_queue_timeout")),
          _=draining.changed()=>return Err(invalid("conversation_daemon_draining")),
          _=changes.changed()=>{},
         }
@@ -220,14 +205,14 @@ async fn run(
         store: Arc::clone(&state.store),
         turn,
         model: context.profile.payload.model().into(),
-        _activity: activity,
+        activity,
     };
     let execute = execute_admitted(state, &admitted, &sink);
     tokio::pin!(execute);
     loop {
         tokio::select! {
          biased;
-         _=tokio::time::sleep_until(deadline)=>return Err(invalid("conversation_generation_timeout")),
+         ()=tokio::time::sleep_until(deadline)=>return Err(invalid("conversation_generation_timeout")),
          result=&mut execute=>return result,
          _=draining.changed()=>return Err(invalid("conversation_daemon_draining")),
          _=changes.changed()=>{
@@ -239,11 +224,31 @@ async fn run(
         }
     }
 }
-async fn observe_local_server(
+
+async fn admit_once(
     state: &Arc<DaemonRuntimeState>,
     turn: Uuid,
+) -> Result<Option<AdmittedConversationTurn>, StoreError> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        store
+            .admit_conversation_turn(turn, |snapshot, unit, budgets| {
+                let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
+                inputs.budgets.insert(unit, budgets);
+                crate::execution_scheduler::decision_for_executor(
+                    snapshot,
+                    &mut inputs,
+                    |selected| selected == unit,
+                )
+            })
+            .map(|(admitted, _)| admitted)
+    })
+    .await
+}
+
+async fn observe_loopback_peer(
     payload: &unleash_protocol::SetProviderProfilePayload,
-) -> Result<(), StoreError> {
+) -> Result<ObservedLoopbackPeer, StoreError> {
     let destination = payload
         .endpoint_destination()
         .map_err(|_| invalid("inference_locality_unknown"))?;
@@ -274,12 +279,20 @@ async fn observe_local_server(
     .await
     .map_err(|_| invalid("inference_locality_unknown"))?
     .map_err(invalid)?;
+
+    Ok(observed)
+}
+
+fn peer_observation(
+    observed: ObservedLoopbackPeer,
+    now: unleash_domain::TimestampMs,
+) -> Result<UserManagedLocalPeerObservation, StoreError> {
     let backend = match observed.identity.backend {
         unleash_platform::IdentityBackend::LinuxProcfs => "linux_procfs",
         unleash_platform::IdentityBackend::MacosProcPidinfo => "macos_proc_pidinfo",
         _ => return Err(invalid("inference_locality_unknown")),
     };
-    let identity = observed.identity.clone();
+    let identity = observed.identity;
     let peer_observation = UserManagedLocalPeerObservation {
         endpoint: observed.endpoint,
         process: ProviderServiceProcessIdentity {
@@ -292,16 +305,26 @@ async fn observe_local_server(
         identity_backend: backend.into(),
         executable_basename: observed.executable_basename,
         executable_digest: observed.executable_digest,
-        observed_at_ms: state.store.config().clock.now_ms(),
+        observed_at_ms: now,
     };
 
+    Ok(peer_observation)
+}
+
+async fn observe_local_server(
+    state: &Arc<DaemonRuntimeState>,
+    turn: Uuid,
+    payload: &unleash_protocol::SetProviderProfilePayload,
+) -> Result<(), StoreError> {
+    let observed = observe_loopback_peer(payload).await?;
+    let peer = peer_observation(observed, state.store.config().clock.now_ms())?;
     let store = Arc::clone(&state.store);
-    blocking(move || store.bind_conversation_local_server(turn, peer_observation)).await
+    blocking(move || store.bind_conversation_local_server(turn, peer)).await
 }
 
 enum Request {
-    Local(FrozenOllamaChatRequest),
-    Remote(FrozenRemoteConversationRequest),
+    Local(Box<FrozenOllamaChatRequest>),
+    Remote(Box<FrozenRemoteConversationRequest>),
 }
 impl Request {
     fn digest(&self) -> Result<unleash_domain::Sha256Digest, StoreError> {
@@ -386,117 +409,97 @@ async fn prepare_request(
     )
     .map_err(|_| invalid("conversation_profile"))?;
     let payload = &context.profile.payload;
+    if payload.locality() == DataLocality::LocalOnly {
+        return prepare_local_request(state, admitted, profile, &history, limits).await;
+    }
+    prepare_remote_request(payload, profile, &history, limits)
+}
+
+async fn prepare_local_request(
+    state: &Arc<DaemonRuntimeState>,
+    admitted: &AdmittedConversationTurn,
+    profile: ProfileRef,
+    history: &ConversationHistory,
+    limits: ConversationLimits,
+) -> Result<Request, StoreError> {
+    let context = &admitted.context;
+    let payload = &context.profile.payload;
     let destination = payload
         .endpoint_destination()
         .map_err(|_| invalid("conversation_endpoint"))?;
-    if payload.locality() == DataLocality::LocalOnly {
-        if payload.provider_kind() != ProviderKind::Ollama
-            || payload.dialect().kind != ProviderDialectKind::OllamaChat
-            || !matches!(payload.auth(), ProviderAuthentication::None)
-        {
-            return Err(invalid("inference_locality_unknown"));
-        }
-        let candidates = if destination.host() == "localhost" {
-            vec![
-                SocketAddr::new(
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    destination.port(),
-                ),
-                SocketAddr::new(
-                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                    destination.port(),
-                ),
-            ]
-        } else {
-            let ip: IpAddr = destination
-                .host()
-                .parse()
-                .map_err(|_| invalid("inference_locality_unknown"))?;
-            if !ip.is_loopback() {
-                return Err(invalid("inference_locality_unknown"));
-            }
-            vec![SocketAddr::new(ip, destination.port())]
-        };
-        let observed = tokio::task::spawn_blocking(move || {
-            SystemLoopbackPeerObserver.observe_loopback_peer(&candidates)
-        })
-        .await
-        .map_err(|_| invalid("inference_locality_unknown"))?
-        .map_err(invalid)?;
-        let peer = unleash_model_router::connect_transport::OwnedLoopbackPeer::new(
-            observed.endpoint,
-            observed.identity.clone(),
-        )
-        .map_err(|_| invalid("inference_locality_unknown"))?;
-        let endpoint = destination
-            .user_managed_local_ollama_chat_endpoint()
-            .ok_or_else(|| invalid("inference_locality_unknown"))?;
-        let show_endpoint = destination
-            .user_managed_local_ollama_show_endpoint()
-            .ok_or_else(|| invalid("inference_locality_unknown"))?;
-        let show = unleash_model_router::ollama_transport::verify_local_ollama_show(
-            &show_endpoint,
-            observed.endpoint,
-            payload.model(),
-            Duration::from_millis(limits.connect_ms.min(5_000)),
-        )
-        .await
-        .map_err(|_| invalid("inference_locality_unknown"))?;
-        let backend = match observed.identity.backend {
-            unleash_platform::IdentityBackend::LinuxProcfs => "linux_procfs",
-            unleash_platform::IdentityBackend::MacosProcPidinfo => "macos_proc_pidinfo",
-            _ => return Err(invalid("inference_locality_unknown")),
-        };
-        let identity = observed.identity.clone();
-        let peer_observation = UserManagedLocalPeerObservation {
-            endpoint: observed.endpoint,
-            process: ProviderServiceProcessIdentity {
-                pid: identity.pid,
-                pgid: identity.pgid,
-                owner_uid: identity.owner_uid,
-                boot_identity: identity.boot_identity.as_str().into(),
-                start_identity: identity.start_identity.as_str().into(),
-            },
-            identity_backend: backend.into(),
-            executable_basename: observed.executable_basename,
-            executable_digest: observed.executable_digest,
-            observed_at_ms: state.store.config().clock.now_ms(),
-        };
-        let store = Arc::clone(&state.store);
-        let turn = admitted.turn_id;
-        let evidence = blocking(move || {
-            store.adopt_conversation_local_attestation(
-                turn,
-                peer_observation,
-                UserManagedLocalShowEvidence {
-                    show_endpoint: show.show_endpoint,
-                    response_digest: show.response_digest,
-                },
-            )
-        })
-        .await?;
-        let placement = unleash_protocol::provider_probe::OllamaChatPlacement {
-            endpoint,
-            boot_identity: identity.boot_identity.as_str().into(),
-            process_id: identity.pid,
-            process_start_identity: identity.start_identity.as_str().into(),
-            evidence_digest: evidence,
-            admission_digest: canonical_sha256(
-                &serde_json::json!({"invocation_id":context.invocation_id,"attempt_id":admitted.admission.attempt_id,"reservation_id":admitted.admission.reservation_id,"fence":admitted.admission.lease.fence}),
-            )?,
-            valid_until_ms: context.deadline_ms,
-        };
-        return FrozenOllamaChatRequest::from_conversation(
-            &placement,
-            profile,
-            peer,
-            payload.model(),
-            &history,
-            limits,
-        )
-        .map(Request::Local)
-        .map_err(|_| invalid("conversation_local_request_invalid"));
+    if payload.provider_kind() != ProviderKind::Ollama
+        || payload.dialect().kind != ProviderDialectKind::OllamaChat
+        || !matches!(payload.auth(), ProviderAuthentication::None)
+    {
+        return Err(invalid("inference_locality_unknown"));
     }
+    let observed = observe_loopback_peer(payload).await?;
+    let peer = unleash_model_router::connect_transport::OwnedLoopbackPeer::new(
+        observed.endpoint,
+        observed.identity.clone(),
+    )
+    .map_err(|_| invalid("inference_locality_unknown"))?;
+    let endpoint = destination
+        .user_managed_local_ollama_chat_endpoint()
+        .ok_or_else(|| invalid("inference_locality_unknown"))?;
+    let show_endpoint = destination
+        .user_managed_local_ollama_show_endpoint()
+        .ok_or_else(|| invalid("inference_locality_unknown"))?;
+    let show = unleash_model_router::ollama_transport::verify_local_ollama_show(
+        &show_endpoint,
+        observed.endpoint,
+        payload.model(),
+        Duration::from_millis(limits.connect_ms.min(5_000)),
+    )
+    .await
+    .map_err(|_| invalid("inference_locality_unknown"))?;
+    let identity = observed.identity.clone();
+    let peer_observation = peer_observation(observed, state.store.config().clock.now_ms())?;
+    let store = Arc::clone(&state.store);
+    let turn = admitted.turn_id;
+    let evidence = blocking(move || {
+        store.adopt_conversation_local_attestation(
+            turn,
+            peer_observation,
+            UserManagedLocalShowEvidence {
+                show_endpoint: show.show_endpoint,
+                response_digest: show.response_digest,
+            },
+        )
+    })
+    .await?;
+    let placement = unleash_protocol::provider_probe::OllamaChatPlacement {
+        endpoint,
+        boot_identity: identity.boot_identity.as_str().into(),
+        process_id: identity.pid,
+        process_start_identity: identity.start_identity.as_str().into(),
+        evidence_digest: evidence,
+        admission_digest: canonical_sha256(
+            &serde_json::json!({"invocation_id":context.invocation_id,"attempt_id":admitted.admission.attempt_id,"reservation_id":admitted.admission.reservation_id,"fence":admitted.admission.lease.fence}),
+        )?,
+        valid_until_ms: context.deadline_ms,
+    };
+    FrozenOllamaChatRequest::from_conversation(
+        &placement,
+        profile,
+        peer,
+        payload.model(),
+        history,
+        limits,
+    )
+    .map(|request| Request::Local(Box::new(request)))
+    .map_err(|_| invalid("conversation_local_request_invalid"))
+}
+
+fn prepare_remote_request(
+    payload: &unleash_protocol::SetProviderProfilePayload,
+    profile: ProfileRef,
+    history: &ConversationHistory,
+    limits: ConversationLimits,
+) -> Result<Request, StoreError> {
+    let destination = payload
+        .endpoint_destination()
+        .map_err(|_| invalid("conversation_endpoint"))?;
     let (dialect, provider) = match payload.dialect().kind {
         ProviderDialectKind::OpenaiResponses => (ConversationDialect::OpenaiResponses, "openai"),
         ProviderDialectKind::AnthropicMessages => {
@@ -533,44 +536,24 @@ async fn prepare_request(
         profile,
         secret,
         payload.locality(),
-        &history,
+        history,
         limits,
     )
-    .map(Request::Remote)
+    .map(|request| Request::Remote(Box::new(request)))
     .map_err(|_| invalid("conversation_remote_request_invalid"))
 }
-async fn execute_admitted(
-    state: &Arc<DaemonRuntimeState>,
+fn text_only_authority(
     admitted: &AdmittedConversationTurn,
-    sink: &Sink,
-) -> Result<(), StoreError> {
-    let request = prepare_request(state, admitted).await?;
+    request: &Request,
+    isolation: IsolationMode,
+    fence: LineageFence,
+    digest: unleash_domain::Sha256Digest,
+) -> Result<(ActionIntent, unleash_action_broker::EffectiveAuthority), StoreError> {
     let context = &admitted.context;
-    let digest = request.digest()?;
-    let store = Arc::clone(&state.store);
-    let turn = admitted.turn_id;
-    blocking(move || store.bind_conversation_request(turn, digest)).await?;
-    let store = Arc::clone(&state.store);
-    let project = context.project_id;
-    let policy = blocking(move || store.read_policy_summary(project)).await?;
-    if unleash_store::policies_secrets::engaged_policy_digest(&policy)?
-        != context.security_policy_digest
-    {
-        return Err(invalid("conversation_policy_changed"));
-    }
-    let isolation = match policy.effective_isolation_mode {
-        PolicyIsolationMode::Standard => IsolationMode::Standard,
-        PolicyIsolationMode::Strict => IsolationMode::Strict,
-    };
     let attempt = admitted
         .admission
         .attempt_id
         .ok_or_else(|| invalid("conversation_attempt_missing"))?;
-    let fence = LineageFence::new(
-        context.authority_generation,
-        context.daemon_epoch,
-        admitted.admission.lease.fence,
-    );
     let intent = ActionIntent {
         action_id: context.action_id,
         subject: ActionSubject::new_invocation(
@@ -638,6 +621,39 @@ async fn execute_admitted(
             allow_cross_repository: false,
         }],
     );
+
+    Ok((intent, authority))
+}
+
+async fn execute_admitted(
+    state: &Arc<DaemonRuntimeState>,
+    admitted: &AdmittedConversationTurn,
+    sink: &Sink,
+) -> Result<(), StoreError> {
+    let request = prepare_request(state, admitted).await?;
+    let context = &admitted.context;
+    let digest = request.digest()?;
+    let store = Arc::clone(&state.store);
+    let turn = admitted.turn_id;
+    blocking(move || store.bind_conversation_request(turn, digest)).await?;
+    let store = Arc::clone(&state.store);
+    let project = context.project_id;
+    let policy = blocking(move || store.read_policy_summary(project)).await?;
+    if unleash_store::policies_secrets::engaged_policy_digest(&policy)?
+        != context.security_policy_digest
+    {
+        return Err(invalid("conversation_policy_changed"));
+    }
+    let isolation = match policy.effective_isolation_mode {
+        PolicyIsolationMode::Standard => IsolationMode::Standard,
+        PolicyIsolationMode::Strict => IsolationMode::Strict,
+    };
+    let fence = LineageFence::new(
+        context.authority_generation,
+        context.daemon_epoch,
+        admitted.admission.lease.fence,
+    );
+    let (intent, authority) = text_only_authority(admitted, &request, isolation, fence, digest)?;
     let broker = crate::guard_runtime::build_action_broker_for_executor(
         crate::guard_runtime::ExecutorBrokerSpec {
             state,
@@ -680,13 +696,13 @@ async fn execute_admitted(
     };
     match request {
         Request::Local(request) => {
-            let _ = unleash_model_router::ollama_transport::execute(request, dispatch, sink)
+            let _ = unleash_model_router::ollama_transport::execute(*request, dispatch, sink)
                 .await
                 .map_err(|_| invalid("conversation_local_exchange_failed"))?;
         }
         Request::Remote(request) => {
             let _ = unleash_model_router::conversation_transport::execute_remote(
-                request, dispatch, sink,
+                *request, dispatch, sink,
             )
             .await
             .map_err(|_| invalid("conversation_remote_exchange_failed"))?;
@@ -698,7 +714,7 @@ struct Sink {
     store: Arc<UnleashStore>,
     turn: Uuid,
     model: String,
-    _activity: Arc<BrokerActivityGuard>,
+    activity: Arc<BrokerActivityGuard>,
 }
 impl OllamaChatObservationPort for Sink {
     fn persist<'a>(
@@ -729,7 +745,7 @@ impl OllamaChatObservationPort for Sink {
             };
             let store = Arc::clone(&self.store);
             let turn = self.turn;
-            let activity = Arc::clone(&self._activity);
+            let activity = Arc::clone(&self.activity);
             blocking(move || {
                 let _activity = activity;
                 store.record_conversation_response(turn, retained)
@@ -763,7 +779,7 @@ impl ConversationObservationPort for Sink {
             };
             let store = Arc::clone(&self.store);
             let turn = self.turn;
-            let activity = Arc::clone(&self._activity);
+            let activity = Arc::clone(&self.activity);
             blocking(move || {
                 let _activity = activity;
                 store.record_conversation_response(turn, retained)

@@ -1,5 +1,5 @@
 //! Chat invocations share the global pool and reserve their bounded cost atomically.
-//! Synthetic SQLite evidence only: no provider, socket, credential or billable dispatch.
+//! Synthetic `SQLite` evidence only: no provider, socket, credential or billable dispatch.
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -10,13 +10,10 @@
 
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
-use unleash_store as fixture_store;
 #[allow(dead_code, reason = "Existing shared synthetic admission fixture")]
 #[path = "common/admission_fixture.rs"]
 mod pool;
-#[allow(dead_code, reason = "Existing shared immutable profile fixture")]
-#[path = "support/provider_probe_generation_fixture.rs"]
-mod profile;
+use pool::probe_bench::generation as profile;
 
 use unleash_domain::{
     AccountId, AgentId, CommandId, InvocationId, MicrosAmount, ProjectId, RequestId, Revision,
@@ -534,7 +531,7 @@ fn source_policy(store: &UnleashStore, id: u128, revision: u64, change: Value) {
   events:vec![],capacity_reservations:vec![],budget_reservations:vec![]
  }).unwrap();
 }
-fn publish_source(store: &UnleashStore, limits: Value) {
+fn publish_source(store: &UnleashStore, limits: &Value) {
     let digest = store
         .get_provider_profile_snapshot(profile::PROFILE, 1, Some(PROJECT))
         .unwrap()
@@ -574,7 +571,7 @@ fn t_v2_chat_source_token_time_cost_caps_and_revocation_are_retained() {
     budgets(&store, 1_000_000);
     publish_source(
         &store,
-        json!({"max_llm_calls":1,"max_output_tokens":7,"max_cost_microusd":1,"max_duration_seconds":2}),
+        &json!({"max_llm_calls":1,"max_output_tokens":7,"max_cost_microusd":1,"max_duration_seconds":2}),
     );
     let turn = queue(&store, 0xcb41, true, 64, 60_000);
     let (context, _) = store.conversation_turn_context(turn).unwrap();
@@ -606,7 +603,7 @@ fn t_v2_chat_active_source_revocation_releases_once_without_dispatch_then_new_tu
     budgets(&store, 1_000_000);
     publish_source(
         &store,
-        json!({
+        &json!({
             "max_llm_calls":1,"max_output_tokens":7,
             "max_cost_microusd":1_000_000,"max_duration_seconds":2
         }),

@@ -31,7 +31,7 @@ fn envelope(
     id: u128,
     kind: &str,
     target: Uuid,
-    payload: Value,
+    payload: &Value,
     revision: u64,
 ) -> CommandEnvelope {
     CommandEnvelope {
@@ -61,10 +61,10 @@ fn policy(store: &UnleashStore, allowed: bool, forbidden: bool) {
     };
     let change = json!({"operation":"publish","policy_id":"chat.bootstrap",
         "allowed_profiles":profiles,"allowed_capabilities":["text"],"fallback_profiles":[],
-        "limits":{"max_llm_calls":if forbidden {0}else{1},"max_output_tokens":if forbidden {0}else{32},"max_cost_microusd":1000000,"max_duration_seconds":5}});
+        "limits":{"max_llm_calls":u64::from(!forbidden),"max_output_tokens":if forbidden {0}else{32},"max_cost_microusd":1_000_000,"max_duration_seconds":5}});
     store.commit_command(CommitCommandRequest{
         actor_id:profile::actor(),envelope:envelope(store,20,"SetSettings",PROJECT.as_uuid(),
-            json!({"scope_kind":"project","scope_id":PROJECT,"patch":{"model_policy_version":change}}),0),
+            &json!({"scope_kind":"project","scope_id":PROJECT,"patch":{"model_policy_version":change}}),0),
         target_aggregate:AggregateKind::Settings,operation_id:None,receipt_state:ReceiptState::Completed,result_ref:None,
         retention_days_override:None,fence_assertion:None,
         mutation:CommandMutation::SetSettingsWithModelConfiguration{scope_kind:SettingsScopeKind::Project,
@@ -119,7 +119,7 @@ fn setup_with_forbidden(
     let digest = unleash_domain::Sha256Digest::from_bytes(ROLE.as_bytes());
     let bytes = digest.as_raw_bytes().first_chunk::<16>().copied().unwrap();
     store.bootstrap_project_leader(envelope(&store,40,"CreateAgent",AGENT.as_uuid(),
-        json!({"mode":"bootstrap_project_leader","level":"N+2","role_binding_ref":Uuid::from_bytes(bytes),"objective":"Bounded conversation source"}),0),
+        &json!({"mode":"bootstrap_project_leader","level":"N+2","role_binding_ref":Uuid::from_bytes(bytes),"objective":"Bounded conversation source"}),0),
         CallerAuthority{actor_id:profile::actor(),role:CallerRole::HumanOperator},|_|Ok(())).unwrap();
     (store, dir)
 }
