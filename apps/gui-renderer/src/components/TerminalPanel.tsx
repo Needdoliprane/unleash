@@ -248,6 +248,13 @@ export function TerminalPanel({
         cols: 64,
       });
       instance.open(host);
+      // Keep old cells physically stable until the replacement view is ready.
+      // The global rem change must not resize an existing DOM renderer first.
+      if (instance.element) {
+        instance.element.style.fontSize = `${String(fontSize)}px`;
+        instance.element.style.fontFamily = instance.options.fontFamily ?? "monospace";
+        instance.element.style.lineHeight = String(lineHeight);
+      }
       // Input is exposed by our labelled field; the disabled internal textarea
       // must not interrupt keyboard access from the scroll region to its mirror.
       if (instance.textarea) instance.textarea.tabIndex = -1;

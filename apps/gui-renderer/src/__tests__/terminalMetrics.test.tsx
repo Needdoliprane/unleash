@@ -10,6 +10,7 @@ import type { TerminalProjection } from "../ipc/types";
 const mock = vi.hoisted(() => ({
   instances: [] as {
     textarea: HTMLTextAreaElement;
+    element: HTMLElement | undefined;
     write: ReturnType<typeof vi.fn>;
     reset: ReturnType<typeof vi.fn>;
     options: ITerminalOptions;
@@ -177,6 +178,20 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
       expect(mock.instances.at(-1)?.options.fontSize).toBe(30);
     });
     expect(mock.instances.at(-1)?.scrollToLine).not.toHaveBeenCalled();
+  });
+
+  it("garde la fonte physique de chaque vue égale à ses cellules pendant le changement global", async () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    expect(instance?.element?.style.fontSize).toBe("15px");
+    act(() => {
+      document.documentElement.setAttribute("data-ui-scale", "200");
+      expect(instance?.element?.style.fontSize).toBe("15px");
+    });
+    await waitFor(() => {
+      expect(mock.instances.at(-1)?.options.fontSize).toBe(30);
+    });
+    expect(mock.instances.at(-1)?.element?.style.fontSize).toBe("30px");
   });
 
   it("refait la mise en page sur redimensionnement avec la métrique de caractère observée", async () => {
