@@ -34,6 +34,7 @@ import { SmartField } from "../SmartField";
 import { PublishedWorkflowGraph } from "./PublishedWorkflowGraph";
 import { workflowLabel } from "./workflowGraphModel";
 import { modeBadge } from "./automationLabels";
+import "./automationDataTools.css";
 
 type AutomationRow = {
   readonly id: string;
@@ -668,6 +669,12 @@ export function AutomationDataTools({
       <div className="space-form-grid">
         <SmartField
           label="Version à examiner"
+          className="csv-version-picker"
+          {...(selectedVersion
+            ? {
+                description: `${workflowLabel(selectedVersion.id)} · Version ${String(selectedVersion.version)}`,
+              }
+            : {})}
           options={catalog
             .filter((item) => item.status !== "draft")
             .map((item) => ({

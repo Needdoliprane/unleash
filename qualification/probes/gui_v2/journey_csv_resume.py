@@ -72,6 +72,7 @@ def exercise(
     automation_mode="replay",
     model_policy="forbidden",
     create_run=False,
+    verify_version_label=False,
 ):
     assert type(create_run) is bool, "create_run must be an explicit JSON boolean"
     assert isinstance(expected_summary, dict) and expected_summary
@@ -143,6 +144,59 @@ def exercise(
         "option": exact_key,
         "projection": projection,
     }
+    if verify_version_label:
+        summary = page.locator(".csv-version-picker > .smart-field-description")
+        summary.wait_for(state="attached")
+        label = f"{version.input_value()} · Version {entry_version}"
+        assert summary.text_content() == label, label
+        version.evaluate("el => el.blur()")
+        input_fit = version.evaluate("""el => {
+            const style = getComputedStyle(el);
+            const canvas = document.createElement('canvas').getContext('2d');
+            canvas.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+            const letterSpacing = parseFloat(style.letterSpacing) || 0;
+            return {
+                textWidth: canvas.measureText(el.value).width + Math.max(0, el.value.length - 1) * letterSpacing,
+                availableWidth: el.clientWidth - padding,
+                textOverflow: style.textOverflow,
+                clientWidth: el.clientWidth,
+                scrollWidth: el.scrollWidth,
+            };
+        }""")
+        input_fit["full_value_fits"] = input_fit["textWidth"] <= input_fit["availableWidth"] + 1
+        width = page.viewport_size["width"]
+        details = {"label": label, "width": width, "input_fit": input_fit}
+        if width < 768:
+            summary.wait_for(state="visible")
+            summary.scroll_into_view_if_needed()
+            geometry = summary.evaluate("""el => {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const box = el.getBoundingClientRect();
+                return {
+                    clientWidth: el.clientWidth,
+                    scrollWidth: el.scrollWidth,
+                    fragments: [...range.getClientRects()].map(rect => ({
+                        width: rect.width,
+                        leftClearance: rect.left - box.left,
+                        rightClearance: box.right - rect.right,
+                    })),
+                };
+            }""")
+            assert 0 < geometry["clientWidth"] and geometry["scrollWidth"] <= geometry["clientWidth"] + 1
+            assert geometry["fragments"] and all(
+                item["width"] > 0 and item["leftClearance"] >= -1 and item["rightClearance"] >= -1
+                for item in geometry["fragments"]
+            ), geometry
+            details["geometry"] = geometry
+        else:
+            summary.wait_for(state="hidden")
+            assert input_fit["full_value_fits"], input_fit
+            details["summary_hidden"] = True
+            version.scroll_into_view_if_needed()
+        session.capture_viewport("resume-catalog-version-selected")
+        result["cases"]["version_label"] = {"status": "satisfied", **details}
     persist()
     page.get_by_text("Reprendre une révision CSV enregistrée", exact=True).click()
     ref = page.get_by_role(

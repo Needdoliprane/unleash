@@ -14,12 +14,11 @@ function fixture(
   reportOverrides: Record<string, unknown> = {},
   revisionOverrides: Record<string, unknown> = {},
   mode: "replay" | "supervised" = "replay",
+  catalogue = [{ automation_id: "auto.csv", version: 1, status: "published", mode }],
 ) {
   return new FixtureTransport({
     queries: {
-      SearchAutomations: ok({
-        items: [{ automation_id: "auto.csv", version: 1, status: "published", mode }],
-      }),
+      SearchAutomations: ok({ items: catalogue }),
       GetAutomationVersion: ok({
         automation_version_id: versionId,
         content_hash: digest,
@@ -85,6 +84,38 @@ async function open(transport: FixtureTransport) {
   );
   return user;
 }
+it("T-F019-CSV — affiche la version CSV sélectionnée et actualise la relecture au changement ou à l’effacement", async () => {
+  const t = fixture({}, {}, "replay", [
+    { automation_id: "auto.csv", version: 1, status: "published", mode: "replay" },
+    { automation_id: "auto.reprise-csv-ventes", version: 12, status: "published", mode: "replay" },
+  ]);
+  const user = await open(t);
+  const version = screen.getByRole("combobox", { name: "Version à examiner" });
+  const restore = screen.getByRole("button", { name: "Relire et vérifier la révision" });
+  expect(version).toHaveValue("Auto csv");
+  expect(screen.getByText("Auto csv · Version 1")).toBeVisible();
+  await user.click(restore);
+  expect(await screen.findByTestId("csv-restored-revision")).toBeVisible();
+
+  await user.click(screen.getByRole("button", { name: /Afficher les choix Version à examiner/ }));
+  await user.click(await screen.findByRole("option", { name: "Auto reprise csv ventes" }));
+  expect(version).toHaveValue("Auto reprise csv ventes");
+  expect(screen.getByText("Auto reprise csv ventes · Version 12")).toBeVisible();
+  expect(screen.queryByText("Auto csv · Version 1")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("csv-restored-revision")).not.toBeInTheDocument();
+  expect(t.queries("GetAutomationVersion").at(-1)?.request).toEqual({
+    project_id: project,
+    payload: { entry_id: "auto.reprise-csv-ventes", version: 12 },
+  });
+
+  await user.click(screen.getByRole("button", { name: "Effacer Version à examiner" }));
+  expect(version).toHaveValue("");
+  expect(screen.queryByText("Auto reprise csv ventes · Version 12")).not.toBeInTheDocument();
+  expect(restore).toBeDisabled();
+  expect(t.queries("GetAutomationDataRevision")).toHaveLength(1);
+  expect(t.calls.filter((call) => call.method === "submitCommand")).toHaveLength(0);
+});
+
 it("T-F019-CSV — reprend après rechargement une révision scellée relue avec son rapport sans réimport ni revalidation", async () => {
   const t = fixture();
   const u = await open(t);
