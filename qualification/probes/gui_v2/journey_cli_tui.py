@@ -144,7 +144,7 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
             command_receipt=cli(socket,binary,"conversation","send","--conversation-id",conversation,
                 "--project-id",project,"--expected-revision",str(revision),"--body",body,
                 "--profile-id",retained["profile_id"],"--profile-version",str(retained["profile_version"]),
-                "--max-output-tokens","512","--timeout-ms","60000")
+                "--max-output-tokens","512","--assistant-timeout-ms","60000")
             receipts["cli_send"]["receipt"]=command_receipt
             (out/"commands.json").write_text(json.dumps(receipts["cli_send"],ensure_ascii=False,indent=2))
             projection,turn=wait_assistant(socket,binary,project,conversation,body)

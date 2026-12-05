@@ -3,9 +3,117 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "op_harness.rs"]
+mod op_harness;
+
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use op_harness::{TestDaemon, run_unleash, run_unleash_timeout, single_document, v4};
+use serde_json::{Value, json};
+
+#[test]
+fn t_v2_cli_conversation_show_reads_cursor_page() {
+    let daemon = TestDaemon::start();
+    let conversation_id = v4(0x102).to_string();
+    let summary = json!({
+        "conversation_id": conversation_id,
+        "subject_kind": "global",
+        "subject_id": conversation_id,
+        "title": "Conversation paginée",
+        "participants": [],
+        "state": "open",
+        "revision": 42,
+        "created_at_ms": 1,
+        "updated_at_ms": 42,
+    });
+    daemon.set_query_result(
+        "GetConversation",
+        json!({ "conversation": summary, "messages": [], "next_cursor": "page-suivante" }),
+    );
+    let show = ["conversation", "show", &conversation_id, "--page-size", "40"];
+    let first = run_unleash(daemon.socket_path(), &show);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let first = single_document(&first.stdout);
+    let next = first["result"]["next_cursor"].as_str().unwrap();
+    daemon.set_query_result(
+        "GetConversation",
+        json!({
+            "conversation": summary,
+            "messages": [{
+                "message_id": v4(0x103),
+                "conversation_id": conversation_id,
+                "author": "assistant",
+                "audience": "project",
+                "body": "Réponse récente du fil",
+                "attachments": [],
+                "visible_to_n2": false,
+                "needs_processing": false,
+                "created_at_ms": 42,
+            }],
+        }),
+    );
+    let later_args: Vec<_> = show.into_iter().chain(["--cursor", next]).collect();
+    let later = run_unleash(daemon.socket_path(), &later_args);
+    assert_eq!(later.code, Some(0), "{}", later.stderr);
+    let later = single_document(&later.stdout);
+    assert_eq!(later["result"]["messages"][0]["body"], "Réponse récente du fil");
+    assert!(later["watermark"].is_object());
+    let queries = daemon.queries();
+    assert_eq!(queries.len(), 2);
+    assert!(!queries[0].payload.contains_key("opaque_cursor"));
+    assert_eq!(queries[1].payload["opaque_cursor"], "page-suivante");
+    assert_eq!(queries[1].payload["page_size"], 40);
+    assert!(daemon.commands().is_empty());
+}
+
+#[test]
+fn t_v2_cli_conversation_binary_distinguishes_deadlines() {
+    let daemon = TestDaemon::start();
+    let help = run_unleash(daemon.socket_path(), &["conversation", "send", "--help"]);
+    assert_eq!(help.code, Some(0), "{}", help.stderr);
+    assert!(help.stdout.contains("--timeout-ms"));
+    assert!(help.stdout.contains("--assistant-timeout-ms"));
+
+    let conversation_id = v4(0x102).to_string();
+    let profile_id = v4(0x103).to_string();
+    let base = [
+        "conversation",
+        "send",
+        "--conversation-id",
+        &conversation_id,
+        "--expected-revision",
+        "0",
+        "--body",
+        "Question",
+        "--profile-id",
+        &profile_id,
+        "--profile-version",
+        "2",
+    ];
+    let valid: Vec<_> = base
+        .into_iter()
+        .chain(["--max-output-tokens", "4096", "--assistant-timeout-ms", "60000"])
+        .collect();
+    let accepted = run_unleash_timeout(daemon.socket_path(), 80_000, &valid);
+    assert_eq!(accepted.code, Some(0), "{}", accepted.stderr);
+    let commands = daemon.commands();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].command_type, "SendHumanMessage");
+    let request = &commands[0].payload["assistant_request"];
+    assert_eq!(request["max_output_tokens"], 4096);
+    assert_eq!(request["timeout_ms"], 60_000);
+
+    for (flag, value) in [
+        ("--max-output-tokens", "4097"),
+        ("--assistant-timeout-ms", "60001"),
+    ] {
+        let invalid: Vec<_> = base.into_iter().chain([flag, value]).collect();
+        let refused = run_unleash_timeout(daemon.socket_path(), 80_000, &invalid);
+        assert_eq!(refused.code, Some(2), "{}", refused.stderr);
+        assert!(refused.stderr.contains("invalid value"), "{}", refused.stderr);
+    }
+    assert_eq!(daemon.commands().len(), 1);
+}
 
 #[test]
 fn cli_binary_exposes_explicit_binary_terminal_input() {

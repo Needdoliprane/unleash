@@ -27,6 +27,24 @@ impl UnleashClient {
             page_size: None,
             opaque_cursor: None,
         };
+        self.get_conversation_page(request_id, project_id, &payload)
+            .await
+    }
+
+    /// Lit une page de messages, de tours IA et son watermark transactionnel.
+    /// Transmet le curseur opaque de la page précédente sans l'interpréter.
+    ///
+    /// # Errors
+    /// Propage un refus du daemon ou une erreur de protocole et de transport.
+    ///
+    /// # Sûreté à l'annulation
+    /// Voir [`Self::query`].
+    pub async fn get_conversation_page(
+        &mut self,
+        request_id: RequestId,
+        project_id: Option<ProjectId>,
+        payload: &GetConversationQuery,
+    ) -> Result<(ConversationDetailResponse, EventCursor), ClientError> {
         let response = self
             .query(&QueryEnvelope {
                 protocol_version: ProtocolVersion,
@@ -39,7 +57,7 @@ impl UnleashClient {
             .await?;
         let projection: ConversationDetailResponse =
             serde_json::from_value(response.result).map_err(ProtocolError::Json)?;
-        if projection.conversation.conversation_id != conversation_id
+        if projection.conversation.conversation_id != payload.conversation_id
             || projection.conversation.project_id != project_id
         {
             return Err(ClientError::UnexpectedResponse {

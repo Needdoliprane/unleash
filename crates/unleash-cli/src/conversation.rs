@@ -5,6 +5,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use unleash_client::UnleashClient;
 use unleash_domain::{AuthorityGeneration, ProjectId, RequestId, Revision};
+use unleash_protocol::dto::GetConversationQuery;
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, QueryEnvelope};
 use uuid::Uuid;
 
@@ -46,6 +47,12 @@ pub struct ConversationShowArgs {
     /// Projet propriétaire du fil.
     #[arg(long)]
     project_id: Option<Uuid>,
+    /// Taille de la page de messages, 50 par défaut.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+    page_size: Option<u32>,
+    /// Curseur opaque `next_cursor` renvoyé pour la page suivante du fil.
+    #[arg(long)]
+    cursor: Option<String>,
 }
 
 /// Message et demande d'inférence explicite.
@@ -75,12 +82,12 @@ pub struct ConversationSendArgs {
     /// Politique modèle vérifiée par le daemon.
     #[arg(long, default_value = "allowed_bounded", value_parser = ["allowed_bounded", "forbidden"])]
     model_policy: String,
-    /// Borne de sortie appliquée par le daemon.
-    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    /// Borne de sortie en jetons, entre 1 et 4096.
+    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=4096))]
     max_output_tokens: u32,
-    /// Échéance maximale du tour en millisecondes.
-    #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..=600_000))]
-    timeout_ms: u64,
+    /// Échéance du tour assistant, file et génération comprises, entre 1 et 60 000 ms.
+    #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    assistant_timeout_ms: u64,
     #[command(flatten)]
     identity: ConfigurationCommandIdentity,
 }
@@ -140,7 +147,7 @@ impl ConversationSendArgs {
                 json!({
                     "profile_id":profile_id, "profile_version":profile_version,
                     "model_policy":self.model_policy, "max_output_tokens":self.max_output_tokens,
-                    "timeout_ms":self.timeout_ms,
+                    "timeout_ms":self.assistant_timeout_ms,
                 }),
             );
         }
@@ -178,11 +185,16 @@ pub(super) async fn run_conversation_command(
             Ok(json!({"result":response.result,"watermark":response.watermark}))
         }
         ConversationCommand::Show(args) => {
+            let page = GetConversationQuery {
+                conversation_id: args.conversation_id.to_string(),
+                page_size: args.page_size,
+                opaque_cursor: args.cursor.clone(),
+            };
             let (result, watermark) = client
-                .get_conversation(
+                .get_conversation_page(
                     RequestId::from_uuid(next_uuid()),
                     args.project_id.map(ProjectId::from_uuid),
-                    &args.conversation_id.to_string(),
+                    &page,
                 )
                 .await?;
             Ok(json!({"result":result,"watermark":watermark}))
@@ -263,9 +275,99 @@ mod tests {
             vec!["--profile-id", "00000000-0000-4000-8000-000000000103"],
             vec!["--profile-version", "2"],
             vec!["--model-policy", "cloud_fallback"],
-            vec!["--timeout-ms", "0"],
+            vec!["--assistant-timeout-ms", "0"],
         ] {
             assert!(Cli::try_parse_from(base.into_iter().chain(args)).is_err());
         }
+    }
+
+    #[test]
+    fn t_v2_cli_conversation_enforces_assistant_request_bounds() {
+        let base = [
+            "unleash",
+            "conversation",
+            "send",
+            "--conversation-id",
+            "00000000-0000-4000-8000-000000000102",
+            "--expected-revision",
+            "0",
+            "--body",
+            "Question",
+            "--profile-id",
+            "00000000-0000-4000-8000-000000000103",
+            "--profile-version",
+            "2",
+        ];
+        let parsed = Cli::try_parse_from(base.into_iter().chain([
+            "--max-output-tokens",
+            "4096",
+            "--assistant-timeout-ms",
+            "60000",
+        ]))
+        .unwrap();
+        let Commands::Conversation {
+            action: ConversationCommand::Send(args),
+        } = parsed.command
+        else {
+            panic!("send attendu");
+        };
+        let envelope = args.command(AuthorityGeneration::from_u128(1)).unwrap();
+        let request = &envelope.payload["assistant_request"];
+        assert_eq!(request["max_output_tokens"], 4096);
+        assert_eq!(request["timeout_ms"], 60_000);
+
+        for invalid in [
+            ["--max-output-tokens", "4097"],
+            ["--assistant-timeout-ms", "60001"],
+        ] {
+            let error = Cli::try_parse_from(base.into_iter().chain(invalid)).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
+    fn t_v2_cli_conversation_keeps_ipc_and_assistant_deadlines_distinct() {
+        let parsed = Cli::try_parse_from([
+            "unleash",
+            "--timeout-ms",
+            "80000",
+            "conversation",
+            "send",
+            "--conversation-id",
+            "00000000-0000-4000-8000-000000000102",
+            "--expected-revision",
+            "0",
+            "--body",
+            "Question",
+            "--profile-id",
+            "00000000-0000-4000-8000-000000000103",
+            "--profile-version",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(parsed.timeout_ms, 80_000);
+        let Commands::Conversation {
+            action: ConversationCommand::Send(args),
+        } = parsed.command
+        else {
+            panic!("send attendu");
+        };
+        let envelope = args.command(AuthorityGeneration::from_u128(1)).unwrap();
+        assert_eq!(envelope.payload["assistant_request"]["timeout_ms"], 60_000);
+    }
+
+    #[test]
+    fn t_v2_cli_conversation_show_accepts_daemon_cursor() {
+        Cli::try_parse_from([
+            "unleash",
+            "conversation",
+            "show",
+            "00000000-0000-4000-8000-000000000102",
+            "--page-size",
+            "40",
+            "--cursor",
+            "p_40",
+        ])
+        .unwrap();
     }
 }
