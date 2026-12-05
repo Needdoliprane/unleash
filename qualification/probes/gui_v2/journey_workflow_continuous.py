@@ -269,7 +269,40 @@ def load_run_action_events(socket, run_id, action):
     return {"started": started, "ended": ended, "duration_ms": elapsed // timedelta(milliseconds=1)}
 
 
-def collect_runtime_observation(graph, terminal_snapshot, session, socket, require_durations):
+def collect_observed_outputs(inspector, action, session):
+    declared = ["Entrées déclarées", "Sorties déclarées"]
+    for label in declared:
+        expect(inspector.get_by_role("heading", name=label, exact=True)).to_be_visible()
+
+    actions = inspector.locator(".workflow-graph-activity").filter(
+        has=session.page.get_by_role("heading", name="Actions enregistrées", exact=True)
+    )
+    row = actions.get_by_role("listitem").filter(has_text=action["action_type"])
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text("Succès observé")
+    summary = row.get_by_text("Sorties observées", exact=True)
+    disclosure = summary.locator("xpath=parent::details")
+    key = disclosure.locator("dt").filter(has_text=re.compile(r"^mutation_count$"))
+    value = key.locator("xpath=following-sibling::dd[1]")
+    expected = action["outputs"]["mutation_count"]
+    assert type(expected) is int and expected == 0, action
+    expect(summary).to_be_visible()
+    assert not disclosure.evaluate("details => details.open")
+    expect(value).to_be_hidden()
+    summary.click()
+    expect(value).to_be_visible()
+    expect(value).to_have_text(str(expected))
+    assert disclosure.evaluate("details => details.open")
+    value.scroll_into_view_if_needed()
+    session.capture_viewport("run-observed-action-outputs")
+    return {"action_id": action["action_id"], "step_id": action["step_id"],
+            "definition_node_id": action["definition_node_id"], "state": action["state"],
+            "declared_sections": declared, "gui_value": value.inner_text(),
+            "get_run_outputs": action["outputs"]}
+
+
+def collect_runtime_observation(graph, terminal_snapshot, session, socket, require_durations, *,
+                                verify_observed_outputs=False):
     observations = []
     for index, node_id in enumerate((PRODUCER, CONSUMER)):
         action, = [row for row in terminal_snapshot["replay_actions"] if row["definition_node_id"] == node_id]
@@ -278,6 +311,7 @@ def collect_runtime_observation(graph, terminal_snapshot, session, socket, requi
         observations.append(action)
     action = observations[0]
     producer = graph_node(graph, "/body/steps/0")
+    inspector = graph.get_by_test_id("workflow-graph-inspector")
     evidence = {"observations": observations, "duration_status": "not_observed"}
     if "duration_ms" in action or require_durations:
         duration = action["duration_ms"]
@@ -287,7 +321,6 @@ def collect_runtime_observation(graph, terminal_snapshot, session, socket, requi
         text = f"{duration} ms"
         expect(producer).to_contain_text(text)
         producer.click()
-        inspector = graph.get_by_test_id("workflow-graph-inspector")
         expect(inspector).to_contain_text(text)
         inspector.scroll_into_view_if_needed()
         descriptions = inspector.locator("dl.workflow-graph-values").evaluate_all("""lists => lists.map(list => ({
@@ -302,6 +335,10 @@ def collect_runtime_observation(graph, terminal_snapshot, session, socket, requi
         session.capture_viewport("run-duration-correlated")
         evidence.update(duration_status="observed", duration_text=text, events=events,
                         descriptions=descriptions)
+    elif verify_observed_outputs:
+        producer.click()
+    if verify_observed_outputs:
+        evidence["observed_outputs"] = collect_observed_outputs(inspector, action, session)
     return evidence
 
 
@@ -549,7 +586,8 @@ def exercise(session, out, socket, *, require_catalogue=True, require_durations=
             "run_id": run_id, "witness": witness.name}
 
 
-def readback(session, socket, *, witness_path, require_durations=True, verify_advanced_labels=False):
+def readback(session, socket, *, witness_path, require_durations=True, verify_advanced_labels=False,
+             verify_observed_outputs=False):
     """Reopen the exact completed journey on the requested viewport in read-only mode."""
     known = json.loads(Path(witness_path).read_text())
     run_id = known["run_id"]
@@ -570,7 +608,8 @@ def readback(session, socket, *, witness_path, require_durations=True, verify_ad
     links = open_data_link(graph, session, "published-data-link")
     result = {"status": "passed", "source_witness": witness_path, "run_id": run_id,
               "workflow_version_id": published["workflow_version_id"], "data_link": links,
-              "overlay": collect_runtime_observation(graph, snapshot, session, socket, require_durations)}
+              "overlay": collect_runtime_observation(graph, snapshot, session, socket, require_durations,
+                                                     verify_observed_outputs=verify_observed_outputs)}
     if verify_advanced_labels:
         page.get_by_role("button", name="Brouillons & Validation", exact=True).click()
         page.get_by_text("Édition JSON avancée et contrôle des exécutions", exact=True).click()
@@ -581,6 +620,10 @@ def readback(session, socket, *, witness_path, require_durations=True, verify_ad
         advanced.get_by_role("button", name=RUN_CONTROL_LABELS[-1], exact=True).scroll_into_view_if_needed()
         session.capture_viewport("advanced-run-controls-fr")
         result["advanced_run_controls"] = list(RUN_CONTROL_LABELS)
+    if verify_observed_outputs:
+        assert query(socket, "GetRun", PROJECT, {"run_id": run_id}) == snapshot
+        assert all("receipt_id" not in (call["response"].get("value") or {}) for call in session.bridge.calls)
+        result["run_unchanged"] = True
     return result
 
 

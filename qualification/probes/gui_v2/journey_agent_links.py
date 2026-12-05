@@ -6,6 +6,7 @@ loopback-free PTYs. The run case uses the isolated native catalogue prepared
 by gui_agent_link_catalogue. Replays always use the retained preparation.
 """
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import uuid
@@ -465,20 +466,43 @@ def exercise_run_link(session, out, socket, catalogue=None, prepared=None):
                   if call["command"] == "op_get_run" and call["response"].get("ok")
                   and call["input"]["project_id"] == project
                   and call["input"]["payload"]["run_id"] == run_id)
-    assert not any("command_id" in call["input"] for call in calls), calls
+    session.capture("run-linked-from-agent")
+
+    skill = next(entry for entry in state["catalogue"] if entry["entry_kind"] == "skill")
+    native_skill = query(socket, "GetSkillVersion", project, {
+        "skill_id": skill["entry_id"], "version": skill["version"],
+    })
+    assert native_skill["content_hash"] == skill["content_hash"], native_skill
+    assert native_skill["status"] == "published" and native_skill["scope_kind"] == "project", native_skill
+    session.tab("skills")
+    catalogue = session.page.get_by_role("region", name="Catalogue des compétences", exact=True)
+    card = catalogue.get_by_role("listitem").filter(
+        has=session.page.get_by_text(skill["entry_id"], exact=True),
+    ).filter(has_text=f'Version {skill["version"]} ·')
+    offset = len(session.bridge.calls)
+    card.get_by_role("button", name="Voir les consignes et le contrat", exact=True).click()
+    expect(card.get_by_role("button", name="Créer l’aperçu local", exact=True)).to_be_visible()
+    skill_request = next(call for call in session.bridge.calls[offset:]
+                         if call["command"] == "op_get_skill_version" and call["response"].get("ok")
+                         and call["input"]["project_id"] == project
+                         and call["input"]["payload"]["registry_version_id"] == native_skill["version_id"])
+    assert skill_request["response"]["value"]["result"] == native_skill, skill_request
+    session.capture("native-skill-version")
+
+    assert not any("command_id" in call["input"] for call in session.bridge.calls)
     errors = [call for call in session.bridge.calls if not call["response"].get("ok")]
     assert not errors, errors
     assert not session.errors and not session.console_errors
-    session.capture("run-linked-from-agent")
     return {
         "status": "passed", "published_catalogue_preparation": state["catalogue"],
         "catalogue_origin": state["catalogue_origin"], "role": role,
         "invocation": link, "expected_run": before, "browser_request": target["input"],
+        "native_skill": native_skill, "skill_browser_request": skill_request["input"],
         "model_call_limit": state["model_call_limit"],
     }
 
 
-def readback_terminal_choices(session, socket, previous):
+def readback_terminal_choices(session, socket, previous, require_observed_time=False):
     """Distinguish two retained PTYs from the same directory without acting on them."""
     retained = json.loads(evidence_path(previous).read_text())
     witness = retained["observation"]
@@ -494,6 +518,10 @@ def readback_terminal_choices(session, socket, previous):
     targets = [by_terminal[terminal["terminal_id"]] for terminal in terminals]
     assert targets[0]["cwd_canonical"] == targets[1]["cwd_canonical"], targets
     directory = Path(targets[0]["cwd_canonical"]).name
+    log_requests = [terminal["log_request"]["payload"] for terminal in terminals]
+    original_logs = [query(socket, "ReadTerminalLog", project, payload)["text"]
+                     for payload in log_requests]
+    assert all(terminal["witness"] in log for terminal, log in zip(terminals, original_logs))
 
     page = session.page
     choose_project(page, socket, project)
@@ -527,14 +555,32 @@ def readback_terminal_choices(session, socket, previous):
         option.click()
         expect(picker).to_have_value(label)
         expect(page.locator(".terminal-emulator .xterm-rows")).to_contain_text(terminal["witness"])
+        observed_time = None
+        if require_observed_time:
+            assert target["state"] == "exited", target["state"]
+            status = page.get_by_role("status", name="État de la session", exact=True)
+            expect(status).to_contain_text("Dernier état observé : Terminé")
+            milliseconds = target["last_observed_at_ms"]
+            instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
+            iso = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            timestamp = status.locator("time")
+            expect(timestamp).to_be_visible()
+            expect(timestamp).to_have_attribute("datetime", iso)
+            expect(timestamp).to_have_text(iso.replace("T", " ").removesuffix("Z") + " UTC")
+            observed_time = {"last_observed_at_ms": milliseconds, "datetime": iso,
+                             "visible_label": timestamp.inner_text()}
         request = next(call["input"] for call in session.bridge.calls
                        if call["command"] == "op_read_terminal_log" and call["response"].get("ok")
                        and call["input"]["project_id"] == project
                        and call["input"]["payload"]["terminal_id"] == str(terminal_id))
         session.capture_viewport(f"terminal-session-{index + 1}")
         selected.append({"label": label, "process_state": target["state"],
+                         "last_observed_time": observed_time,
                          "process_run_uuid": target["process_run_uuid"], "terminal_id": str(terminal_id),
                          "log_request": request, "witness": terminal["witness"]})
     assert not any("command_id" in call["input"] for call in session.bridge.calls)
     assert not session.errors and not session.console_errors
-    return {"status": "passed", "project_id": project, "directory": directory, "sessions": selected}
+    assert [query(socket, "ReadTerminalLog", project, payload)["text"]
+            for payload in log_requests] == original_logs
+    return {"status": "passed", "project_id": project, "directory": directory,
+            "sessions": selected, "logs_unchanged": True}

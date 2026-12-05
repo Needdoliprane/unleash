@@ -198,6 +198,8 @@ Keep the catalogue receipt under evidence_root for the option
 workflow, starts the run, creates the worker agent and queues the native
 task through public IPC. Its model policy allows zero calls. Chromium verifies
 the published role and its policy, then opens the exact run from the invocation.
+It expands the published skill in Studio and checks the metadata for that
+exact version.
 After successful preparation,
 `{"prepared":"/absolute/evidence/preparation.json"}` repeats the run-link
 read and navigation without these mutations. The runtime owner starts

@@ -195,17 +195,28 @@ def exercise(session, out, socket, conversation_id, profile_id=None, project=PRO
         composer.fill(QUESTION)
         expect(page.get_by_role("button", name="Envoyer", exact=True)).to_be_enabled()
         peer_before = counters()
+        write_result(out, "chat-long-intent.json", {
+            "conversation_id": conversation_id,
+            "project_id": project,
+            "conversation_revision": seeded["conversation"]["revision"],
+            "question_verbatim": QUESTION,
+            "profile": selected,
+            "peer_before": peer_before,
+            "expected_completed_requests": 1,
+        })
         composer.press("Enter")
-        expect(transcript.get_by_text(QUESTION, exact=True)).to_be_visible(timeout=15000)
+        expect(composer).to_have_value("", timeout=15000)
         sends = chat_sends(session)
         assert len(sends) == 1, sends
         send = sends[0]
+        write_result(out, "chat-long-send-receipt.json", send)
         assert send["response"]["ok"] is True, send
         assert send["input"]["aggregate_id"] == conversation_id, send
         request = send["input"]["payload"]["assistant_request"]
         assert (request["profile_id"], request["profile_version"]) == (
             profile_id, profile["profile_version"]
         ), request
+        expect(transcript.get_by_text(QUESTION, exact=True)).to_be_visible(timeout=15000)
         latest, turn, states = wait_turn(session, socket, project, conversation_id, {
             "succeeded", "failed", "cancelled", "outcome_unknown"
         })
