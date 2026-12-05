@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import { TerminalPanel } from "../components/TerminalPanel";
@@ -37,6 +37,8 @@ export function TerminalsSpace({
   demoMode = false,
   daemonReady = true,
   onMutation,
+  selectedTerminalId: requestedTerminalId = null,
+  selectionRequest = 0,
 }: {
   transport: TransportAdapter;
   terminal?: TerminalProjection | null;
@@ -44,12 +46,31 @@ export function TerminalsSpace({
   demoMode?: boolean;
   daemonReady?: boolean;
   onMutation?: () => void;
+  selectedTerminalId?: string | null;
+  selectionRequest?: number;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [selectedProcessUuid, setSelectedProcessUuid] = useState<string | null>(null);
+  const [externalSelection, setExternalSelection] = useState({
+    id: requestedTerminalId,
+    request: selectionRequest,
+    target: requestedTerminalId,
+  });
+  if (
+    externalSelection.id !== requestedTerminalId ||
+    externalSelection.request !== selectionRequest
+  ) {
+    setExternalSelection({
+      id: requestedTerminalId,
+      request: selectionRequest,
+      target: requestedTerminalId,
+    });
+    setSelectedProcessUuid(null);
+  }
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
   const [logs, setLogs] = useState<{ key: string; offset: number } | null>(null);
+  const [tail, setTail] = useState<{ key: string; head: number } | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [inputSeqs, setInputSeqs] = useState<Record<string, number>>({});
   const [backupsOpened, setBackupsOpened] = useState(false);
@@ -95,6 +116,9 @@ export function TerminalsSpace({
   const selectedProcess = useMemo(() => {
     const processes =
       processesRead.state === "ready" ? processesRead.data : (processesRead.previousData ?? []);
+    if (externalSelection.target) {
+      return processes.find((process) => process.terminalId === externalSelection.target) ?? null;
+    }
     if (selectedProcessUuid) {
       const match = processes.find((p) => p.processRunUuid === selectedProcessUuid);
       if (match) {
@@ -107,13 +131,16 @@ export function TerminalsSpace({
       processes[0] ??
       null
     );
-  }, [processesRead, selectedProcessUuid]);
+  }, [processesRead, selectedProcessUuid, externalSelection.target]);
 
   const terminalKey = selectedProcess
     ? `${activeProject ?? ""}:${selectedProcess.processRunUuid}:${String(selectedProcess.fence)}`
     : "";
   const ptyInput = drafts[terminalKey] ?? "";
-  const logOffset = logs?.key === terminalKey ? logs.offset : 0;
+  const browsingHistory = logs?.key === terminalKey;
+  const logOffset = browsingHistory
+    ? logs.offset
+    : Math.max(0, (tail?.key === terminalKey ? tail.head : 0) - 65536);
   const selectedTerminalId = selectedProcess?.terminalId ?? null;
   const logReq = useMemo<GuiQueryInput | null>(() => {
     if (!activeProject || !selectedTerminalId) return null;
@@ -122,10 +149,10 @@ export function TerminalsSpace({
       payload: {
         terminal_id: selectedTerminalId,
         after_offset: logOffset,
-        max_bytes: 4096,
+        max_bytes: browsingHistory ? 4096 : 65536,
       },
     };
-  }, [activeProject, logOffset, selectedTerminalId]);
+  }, [activeProject, browsingHistory, logOffset, selectedTerminalId]);
   const decodeLogPage = useCallback(
     (value: unknown) => ({
       ...decodeTerminalLog(value),
@@ -141,9 +168,41 @@ export function TerminalsSpace({
       ? recentLog.lines
       : EMPTY_TERMINAL_LINES;
 
+  useEffect(() => {
+    if (
+      !browsingHistory &&
+      logRead.state === "ready" &&
+      logRead.data.requestedTerminalId === selectedTerminalId &&
+      logRead.data.headOffset !== undefined
+    ) {
+      const head = logRead.data.headOffset;
+      setTail((previous) =>
+        previous?.key === terminalKey && previous.head === head
+          ? previous
+          : { key: terminalKey, head },
+      );
+    }
+  }, [browsingHistory, logRead, selectedTerminalId, terminalKey]);
+
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
+  // The event stream does not publish volatile PTY bytes. Read only while this
+  // selected process is live, and wait for each response before scheduling again.
+  useEffect(() => {
+    if (
+      !daemonReady ||
+      !selectedTerminalId ||
+      !selectedProcess ||
+      !isActiveProcessState(selectedProcess.state) ||
+      processesRead.state !== "ready" ||
+      logRead.state === "loading"
+    )
+      return;
+    const timer = window.setTimeout(refresh, 1000);
+    return () => { window.clearTimeout(timer); };
+  }, [daemonReady, selectedTerminalId, selectedProcess, processesRead.state, logRead, refresh]);
+
   const cmd = useSpaceCommand(transport, (op) => {
     if (op === "ReconcileAction" || op === "ResolveActionOutcome" || op === "StopProcess") {
       onMutation?.();
@@ -234,6 +293,9 @@ export function TerminalsSpace({
           Actualiser les sessions
         </Button>
       </div>
+      {externalSelection.target && processesRead.state === "ready" && !selectedProcess && (
+        <p role="status">Le terminal demandé n’est pas présent dans les sessions de ce projet.</p>
+      )}
       <section className="panel-card space-panel terminals-workbench">
         <div className="terminal-target">
           {daemonReady &&
@@ -258,7 +320,10 @@ export function TerminalsSpace({
                     keywords: [proc.worktree, proc.processRunUuid, proc.directory],
                   }))}
                   onValueChange={(id) => {
-                    if (id) setSelectedProcessUuid(id);
+                    if (id) {
+                      setExternalSelection((selection) => ({ ...selection, target: null }));
+                      setSelectedProcessUuid(id);
+                    }
                   }}
                 />
               )}

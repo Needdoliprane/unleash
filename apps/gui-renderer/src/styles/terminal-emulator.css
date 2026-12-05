@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+.xterm-host.terminal-emulator {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+
+.xterm-host.terminal-emulator .xterm {
+  min-height: 0;
+}
+
+.xterm-host.terminal-emulator .xterm-screen {
+  max-width: none;
+}
+
+.xterm-host.terminal-emulator .xterm-viewport {
+  min-height: 0;
+}
+
+/* CSP-safe counterpart of xterm's generated font rules. The same computed
+   metrics are passed to Terminal.options before any column or row is fitted. */
+.xterm-host.terminal-emulator .xterm-rows {
+  font-family: inherit;
+  font-size: inherit;
+}

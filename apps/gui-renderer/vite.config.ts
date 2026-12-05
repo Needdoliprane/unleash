@@ -29,6 +29,35 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          if (!id.includes("/node_modules/")) return;
+          if (id.includes("/@xterm/")) return "terminal-emulator";
+          if (
+            id.includes("/@codemirror/") ||
+            id.includes("/style-mod/") ||
+            id.includes("/crelt/")
+          ) {
+            return "code-editor";
+          }
+          if (id.includes("/react-aria-components/")) return "accessible-controls";
+          if (
+            id.includes("/@react-aria/") ||
+            id.includes("/@react-stately/") ||
+            id.includes("/react-aria/") ||
+            id.includes("/react-stately/")
+          ) {
+            return "accessible-behavior";
+          }
+          if (id.includes("/@internationalized/")) return "internationalization";
+          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
+            return "react-runtime";
+          }
+        },
+      },
+    },
   },
   test: {
     environment: "jsdom",

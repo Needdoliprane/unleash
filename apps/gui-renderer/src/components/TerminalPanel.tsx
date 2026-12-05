@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- Named overflow region needs keyboard scrolling (WCAG 2.1.1). */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import "../styles/terminal-emulator.css";
 import { Button } from "react-aria-components";
 import { buildSendTerminalInputCommand } from "../ipc/terminalInput";
 import type { CommandReceipt, TerminalProjection, TransportAdapter } from "../ipc/types";
@@ -35,11 +37,17 @@ export function createCspSafeXtermDocument(baseDocument: Document): Document {
   });
 }
 
-function fitColsForWidth(hostWidthPx: number): number {
-  if (!Number.isFinite(hostWidthPx) || hostWidthPx <= 0) {
-    return 64;
-  }
-  return Math.max(18, Math.min(120, Math.floor((hostWidthPx - 24) / 9)));
+function terminalFontMetrics(host: HTMLElement) {
+  const style = window.getComputedStyle(host);
+  const cssFontSize = parseFloat(style.fontSize) || 15;
+  const scale = Number(host.ownerDocument.documentElement.dataset.uiScale);
+  return {
+    style,
+    // The shell's active setting is already committed when this observer runs,
+    // while a rem-dependent computed style can still reflect the prior layout.
+    fontSize: [100, 125, 150, 200].includes(scale) ? (15 * scale) / 100 : cssFontSize,
+    lineHeight: (parseFloat(style.lineHeight) || cssFontSize * 1.4) / cssFontSize,
+  };
 }
 
 type TerminalPanelProps = {
@@ -59,6 +67,12 @@ export function TerminalPanel({
 }: TerminalPanelProps) {
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const terminalInstanceRef = useRef<Terminal | null>(null);
+  const [rendererEpoch, setRendererEpoch] = useState(0);
+  const scrollAnchorRef = useRef<{
+    terminalKey: string;
+    line: number;
+    atBottom: boolean;
+  } | null>(null);
   const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [commandInput, setCommandInput] = useState("");
   const [inputSeq, setInputSeq] = useState<number>(terminal?.nextInputSeq ?? 1);
@@ -91,16 +105,54 @@ export function TerminalPanel({
 
     let instance: Terminal | null = null;
     let resizeObserver: ResizeObserver | null = null;
+    let scaleObserver: MutationObserver | null = null;
+    let disposed = false;
+    let measureContext: CanvasRenderingContext2D | null = null;
+    const fonts = Reflect.get(host.ownerDocument, "fonts") as FontFaceSet | undefined;
+    const fit = () => {
+      if (!instance || disposed) return;
+      const hostWidth = host.clientWidth;
+      const { style, fontSize, lineHeight } = terminalFontMetrics(host);
+      const fontFamily = style.fontFamily || '"Courier New", monospace';
+      if (
+        instance.options.fontSize !== fontSize ||
+        instance.options.fontFamily !== fontFamily ||
+        instance.options.lineHeight !== lineHeight
+      ) {
+        // The CSP-safe DOM renderer cannot invalidate its private glyph-spacing
+        // cache through xterm's public API. Rebuild only this view with the new
+        // font. The process, lease, input sequence and focusable host are retained.
+        setRendererEpoch((epoch) => epoch + 1);
+        return;
+      }
+      // Measure one cell with the exact configured font. xterm's DOM width cache
+      // contains multi-character samples and may still describe its prior font.
+      if (measureContext)
+        measureContext.font = `${String(fontSize)}px ${instance.options.fontFamily}`;
+      const measuredWidth = measureContext?.measureText("W").width;
+      const cellWidth = measuredWidth && measuredWidth > 0 ? measuredWidth : fontSize * 0.6;
+      const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const width = hostWidth - padding;
+      if (width > 0) {
+        const cols = Math.max(2, Math.min(120, Math.floor(width / cellWidth)));
+        if (instance.cols !== cols) instance.resize(cols, 10);
+      }
+      host.dataset.terminalFontSize = String(instance.options.fontSize);
+      host.dataset.terminalLineHeight = String(instance.options.lineHeight);
+      host.dataset.terminalCols = String(instance.cols);
+    };
     try {
-      const initialCols = fitColsForWidth(host.clientWidth);
+      measureContext = host.ownerDocument.createElement("canvas").getContext("2d");
+      const { style, fontSize, lineHeight } = terminalFontMetrics(host);
       instance = new Terminal({
         convertEol: true,
         disableStdin: true,
         scrollback: 2000,
         allowProposedApi: false,
         documentOverride: createCspSafeXtermDocument(host.ownerDocument),
-        fontFamily: '"Courier New", monospace',
-        fontSize: 15,
+        fontFamily: style.fontFamily || '"Courier New", monospace',
+        fontSize,
+        lineHeight,
         theme: {
           background: "#11151d",
           foreground: "#f5f5f0",
@@ -113,34 +165,58 @@ export function TerminalPanel({
           activate: () => {},
         },
         rows: 10,
-        cols: initialCols,
+        cols: 64,
       });
       instance.open(host);
-      for (const line of terminal.initialLines) {
-        instance.writeln(line);
+      fit();
+      const anchor = scrollAnchorRef.current;
+      const restoreScroll = () => {
+        if (disposed || !instance || anchor?.terminalKey !== terminalKey) return;
+        if (anchor.atBottom) instance.scrollToBottom();
+        else instance.scrollToLine(anchor.line);
+      };
+      for (const [index, line] of terminal.initialLines.entries()) {
+        instance.writeln(
+          line,
+          index === terminal.initialLines.length - 1 ? restoreScroll : undefined,
+        );
       }
       terminalInstanceRef.current = instance;
       if (typeof ResizeObserver === "function") {
-        resizeObserver = new ResizeObserver((entries) => {
-          const width = entries[0]?.contentRect.width ?? host.clientWidth;
-          const nextCols = fitColsForWidth(width);
-          if (instance && instance.cols !== nextCols) {
-            instance.resize(nextCols, 10);
-          }
-        });
+        resizeObserver = new ResizeObserver(fit);
         resizeObserver.observe(host);
       }
+      scaleObserver = new MutationObserver(fit);
+      scaleObserver.observe(host.ownerDocument.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-ui-scale", "style", "class"],
+      });
+      window.addEventListener("resize", fit);
+      fonts?.addEventListener("loadingdone", fit);
+      void fonts?.ready.then(fit);
     } catch {
       // Environnement headless sans Canvas 2D (ex: jsdom) : le miroir texte accessible prend le relais.
       terminalInstanceRef.current = null;
     }
 
     return () => {
+      disposed = true;
+      if (instance) {
+        const active = instance.buffer.active;
+        scrollAnchorRef.current = {
+          terminalKey,
+          line: active.viewportY,
+          atBottom: active.viewportY === active.baseY,
+        };
+      }
       resizeObserver?.disconnect();
+      scaleObserver?.disconnect();
+      window.removeEventListener("resize", fit);
+      fonts?.removeEventListener("loadingdone", fit);
       terminalInstanceRef.current = null;
       instance?.dispose();
     };
-  }, [terminal]);
+  }, [terminal, terminalKey, rendererEpoch]);
 
   if (!terminal) {
     return (
@@ -230,10 +306,11 @@ export function TerminalPanel({
 
       <div
         ref={xtermHostRef}
-        className="xterm-host"
+        className="xterm-host terminal-emulator"
         data-testid="xterm-container"
         role="region"
         aria-label="Vue émulateur terminal"
+        tabIndex={0}
       />
 
       <details className="local-disclosure terminal-text-view">

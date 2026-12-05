@@ -29,6 +29,7 @@ export type ProcessRow = {
 type LogPage = {
   readonly offset: number;
   readonly nextOffset: number | null;
+  readonly headOffset?: number;
   readonly lines: string[];
 };
 
@@ -129,20 +130,24 @@ export function decodeTerminalLog(value: unknown): LogPage {
     throw new Error("Journal terminal illisible");
   }
 
+  // Cursor units are bytes. durable_log_seq is a segment sequence, not an offset.
+  const segments = logObj && Array.isArray(logObj.segments) ? logObj.segments : [];
+  const lastSegment = asOptionalRecord(segments.at(-1));
   const nextOffset =
     typeof rec.next_offset === "number"
       ? rec.next_offset
       : logObj && typeof logObj.next_offset === "number"
         ? logObj.next_offset
-        : typeof rec.durable_log_seq === "number"
-          ? rec.durable_log_seq
-          : logObj && typeof logObj.durable_watermark_seq === "number"
-            ? logObj.durable_watermark_seq
-            : null;
+        : lastSegment && typeof lastSegment.end_offset === "number"
+          ? lastSegment.end_offset
+          : null;
+  const headOffset =
+    logObj && typeof logObj.volatile_head_offset === "number" ? logObj.volatile_head_offset : null;
 
   return {
     offset: readNumber(rec, "offset", readNumber(rec, "after_offset", 0)),
     nextOffset,
+    ...(headOffset === null ? {} : { headOffset }),
     lines,
   };
 }
