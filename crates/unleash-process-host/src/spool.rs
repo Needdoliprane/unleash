@@ -628,90 +628,37 @@ impl LogSpool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if strict_cursor && after_offset < guard.index.oldest_available_offset {
-            return Err(ProcessHostError::LogCursorExpired {
-                requested_seq: after_offset,
-                oldest_available_seq: guard.index.oldest_available_offset,
-            });
-        }
+        read_log_page(
+            &guard.spool_dir,
+            &guard.index,
+            &guard.volatile_tail,
+            after_offset,
+            max_bytes,
+            strict_cursor,
+        )
+    }
 
-        let mut remaining = max_bytes;
-        let mut segments_out = Vec::new();
-        let effective_start = after_offset.max(guard.index.oldest_available_offset);
-
-        for seg in &guard.index.segments {
-            if remaining == 0 {
-                break;
-            }
-            if seg.end_offset <= effective_start {
-                continue;
-            }
-            let seg_path = guard.spool_dir.join(&seg.filename);
-            let raw_bytes = fs::read(&seg_path)?;
-            let skip = usize::try_from(effective_start.saturating_sub(seg.start_offset))
-                .unwrap_or(usize::MAX);
-            let available = raw_bytes.get(skip..).unwrap_or(&[]);
-            let take = available.len().min(remaining);
-            if take == 0 {
-                continue;
-            }
-            let slice = available.get(..take).unwrap_or(&[]);
-            let start_off = seg
-                .start_offset
-                .saturating_add(u64::try_from(skip).unwrap_or(u64::MAX));
-            let end_off = start_off.saturating_add(u64::try_from(slice.len()).unwrap_or(u64::MAX));
-            segments_out.push(LogReadSegment {
-                segment_seq: Some(seg.segment_seq),
-                start_offset: start_off,
-                end_offset: end_off,
-                sha256: Some(seg.sha256),
-                is_volatile: false,
-                bytes: slice.to_vec(),
-            });
-            remaining = remaining.saturating_sub(take);
-        }
-
-        let durable_head = guard.index.durable_watermark_offset;
-        let volatile_len_u64 = u64::try_from(guard.volatile_tail.len()).unwrap_or(u64::MAX);
-        let volatile_head = durable_head.saturating_add(volatile_len_u64);
-
-        if remaining > 0 && !guard.volatile_tail.is_empty() && effective_start < volatile_head {
-            let skip = usize::try_from(effective_start.saturating_sub(durable_head)).unwrap_or(0);
-            let available = guard.volatile_tail.get(skip..).unwrap_or(&[]);
-            let take = available.len().min(remaining);
-            if take > 0 {
-                let slice = available.get(..take).unwrap_or(&[]);
-                let start_off = durable_head.saturating_add(u64::try_from(skip).unwrap_or(0));
-                let end_off =
-                    start_off.saturating_add(u64::try_from(slice.len()).unwrap_or(u64::MAX));
-                segments_out.push(LogReadSegment {
-                    segment_seq: None,
-                    start_offset: start_off,
-                    end_offset: end_off,
-                    sha256: None,
-                    is_volatile: true,
-                    bytes: slice.to_vec(),
-                });
-            }
-        }
-
-        let relevant_gaps: Vec<LogGap> = guard
-            .index
-            .gaps
-            .iter()
-            .filter(|g| g.to_offset > after_offset)
-            .cloned()
-            .collect();
-
-        Ok(LogReadResult {
-            durable_watermark_seq: guard.index.durable_watermark_seq,
-            durable_watermark_offset: guard.index.durable_watermark_offset,
-            oldest_available_offset: guard.index.oldest_available_offset,
-            volatile_head_offset: volatile_head,
-            redaction_count: guard.index.redaction_count,
-            gaps: relevant_gaps,
-            segments: segments_out,
-        })
+    /// Read and verify retained durable output without opening a writer,
+    /// creating files, flushing an index or requiring a live process-host.
+    ///
+    /// # Errors
+    /// Refuses corrupt/missing segments and reports expired cursors as usual.
+    pub fn read_durable_log(
+        spool_dir: impl AsRef<Path>,
+        after_offset: u64,
+        max_bytes: usize,
+        strict_cursor: bool,
+    ) -> Result<LogReadResult, ProcessHostError> {
+        let spool_dir = spool_dir.as_ref();
+        let index = Self::verify_durable_segments(spool_dir)?;
+        read_log_page(
+            spool_dir,
+            &index,
+            &[],
+            after_offset,
+            max_bytes,
+            strict_cursor,
+        )
     }
 
     /// Relit chaque segment durable encore enregistré et vérifie l'intégrité SHA-256 sur disque.
@@ -738,6 +685,98 @@ impl LogSpool {
         }
         Ok(index)
     }
+}
+
+fn read_log_page(
+    spool_dir: &Path,
+    index: &SpoolIndex,
+    volatile_tail: &[u8],
+    after_offset: u64,
+    max_bytes: usize,
+    strict_cursor: bool,
+) -> Result<LogReadResult, ProcessHostError> {
+    if strict_cursor && after_offset < index.oldest_available_offset {
+        return Err(ProcessHostError::LogCursorExpired {
+            requested_seq: after_offset,
+            oldest_available_seq: index.oldest_available_offset,
+        });
+    }
+
+    let mut remaining = max_bytes;
+    let mut segments_out = Vec::new();
+    let effective_start = after_offset.max(index.oldest_available_offset);
+
+    for seg in &index.segments {
+        if remaining == 0 {
+            break;
+        }
+        if seg.end_offset <= effective_start {
+            continue;
+        }
+        let seg_path = spool_dir.join(&seg.filename);
+        let raw_bytes = fs::read(&seg_path)?;
+        let skip =
+            usize::try_from(effective_start.saturating_sub(seg.start_offset)).unwrap_or(usize::MAX);
+        let available = raw_bytes.get(skip..).unwrap_or(&[]);
+        let take = available.len().min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let slice = available.get(..take).unwrap_or(&[]);
+        let start_off = seg
+            .start_offset
+            .saturating_add(u64::try_from(skip).unwrap_or(u64::MAX));
+        let end_off = start_off.saturating_add(u64::try_from(slice.len()).unwrap_or(u64::MAX));
+        segments_out.push(LogReadSegment {
+            segment_seq: Some(seg.segment_seq),
+            start_offset: start_off,
+            end_offset: end_off,
+            sha256: Some(seg.sha256),
+            is_volatile: false,
+            bytes: slice.to_vec(),
+        });
+        remaining = remaining.saturating_sub(take);
+    }
+
+    let durable_head = index.durable_watermark_offset;
+    let volatile_len_u64 = u64::try_from(volatile_tail.len()).unwrap_or(u64::MAX);
+    let volatile_head = durable_head.saturating_add(volatile_len_u64);
+
+    if remaining > 0 && !volatile_tail.is_empty() && effective_start < volatile_head {
+        let skip = usize::try_from(effective_start.saturating_sub(durable_head)).unwrap_or(0);
+        let available = volatile_tail.get(skip..).unwrap_or(&[]);
+        let take = available.len().min(remaining);
+        if take > 0 {
+            let slice = available.get(..take).unwrap_or(&[]);
+            let start_off = durable_head.saturating_add(u64::try_from(skip).unwrap_or(0));
+            let end_off = start_off.saturating_add(u64::try_from(slice.len()).unwrap_or(u64::MAX));
+            segments_out.push(LogReadSegment {
+                segment_seq: None,
+                start_offset: start_off,
+                end_offset: end_off,
+                sha256: None,
+                is_volatile: true,
+                bytes: slice.to_vec(),
+            });
+        }
+    }
+
+    let relevant_gaps: Vec<LogGap> = index
+        .gaps
+        .iter()
+        .filter(|g| g.to_offset > after_offset)
+        .cloned()
+        .collect();
+
+    Ok(LogReadResult {
+        durable_watermark_seq: index.durable_watermark_seq,
+        durable_watermark_offset: index.durable_watermark_offset,
+        oldest_available_offset: index.oldest_available_offset,
+        volatile_head_offset: volatile_head,
+        redaction_count: index.redaction_count,
+        gaps: relevant_gaps,
+        segments: segments_out,
+    })
 }
 
 impl Drop for LogSpool {

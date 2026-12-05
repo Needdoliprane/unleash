@@ -90,7 +90,7 @@ pub use peer_cred::{
 pub use process_identity::{
     BootIdentity, IdentityBackend, OsProcessIdentity, ProcessVerification, StartIdentity,
     current_boot_identity, current_process_identity, inspect_process_executable,
-    inspect_process_identity, verify_process_identity,
+    inspect_process_identity, verify_process_identity, verify_process_termination,
 };
 pub use rendezvous::{
     ADMIN_PROOF_FILENAME, MACOS_SUN_LEN, MAX_UNIX_SOCKET_PATH_BYTES, bind_private_unix_listener,

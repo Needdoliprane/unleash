@@ -10,6 +10,7 @@
 //! - la persistance atomique de [`HostManifest`] et la réconciliation après perte du host ou reboot.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +23,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use unleash_domain::{AuthorityGeneration, DaemonEpoch, Fence, ProcessRunUuid};
 use unleash_platform::{
     PlatformError, ProcessVerification, assert_not_under_claude, bind_private_unix_listener,
-    ensure_private_rendezvous_dir, validate_rendezvous_dir, verify_same_uid_peer,
+    ensure_private_rendezvous_dir, validate_rendezvous_dir, validate_unix_socket_path_len,
+    verify_same_uid_peer,
 };
 use unleash_protocol::codec::{read_frame, write_frame};
 use zeroize::Zeroize;
@@ -54,6 +56,10 @@ pub const HOST_READY_PREFIX: &str = "UNLEASH_HOST_READY:";
 #[cfg(test)]
 #[path = "host_control_tests.rs"]
 mod control_tests;
+
+#[cfg(test)]
+#[path = "host_startup_tests.rs"]
+mod startup_tests;
 
 #[path = "host_release.rs"]
 mod release;
@@ -158,10 +164,33 @@ impl std::fmt::Debug for ProcessHostServer {
     }
 }
 
+// Own only the socket just bound by this launch. Failed preparation must not leave
+// a stale address or unlink a replacement installed by another owner.
+struct StartupSocketCleanup {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    armed: bool,
+}
+
+impl Drop for StartupSocketCleanup {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(metadata) = std::fs::symlink_metadata(&self.path)
+            && metadata.file_type().is_socket()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 impl ProcessHostServer {
     /// Démarre le host : qualifie `SIGCHLD`, applique `IsolationMode::Strict` (fail-closed),
-    /// écrit le manifeste durable `Prepared`, ouvre le PTY/service (`setsid`), capture l'ancrage
-    /// direct non récolté, lance les threads de drainage continu et lie le socket privé `0600`.
+    /// lie le socket privé `0600` avant tout enfant, écrit le manifeste durable `Prepared`,
+    /// ouvre le PTY/service (`setsid`), capture l'ancrage direct non récolté et lance le drainage.
+    /// La présence du socket ne prouve pas la disponibilité du host avant son manifeste `Running`.
     ///
     /// # Errors
     /// Retourne [`ProcessHostError`] (incluant `IsolationBackendMissing` /
@@ -177,8 +206,20 @@ impl ProcessHostServer {
         cutpoint_observer: Option<Arc<dyn HostCutpointObserver>>,
     ) -> Result<Self, ProcessHostError> {
         assert_not_under_claude(&spec.runtime_dir)?;
+        let socket_path = spec.runtime_dir.join(HOST_SOCKET_FILENAME);
+        validate_unix_socket_path_len(&socket_path)?;
         ensure_private_rendezvous_dir(&spec.runtime_dir)?;
         validate_rendezvous_dir(&spec.runtime_dir)?;
+        // Bind before probes, manifests, PTYs or configured children. An occupied address
+        // belongs to its current owner and is never unlinked to make this launch succeed.
+        let listener = bind_private_unix_listener(&socket_path)?;
+        let socket_metadata = std::fs::symlink_metadata(&socket_path)?;
+        let mut socket_cleanup = StartupSocketCleanup {
+            path: socket_path.clone(),
+            device: socket_metadata.dev(),
+            inode: socket_metadata.ino(),
+            armed: true,
+        };
 
         let sigchld = ensure_sigchld_qualified()?;
         let initial_secret = load_control_secret(&spec.control_secret_path)?;
@@ -224,7 +265,6 @@ impl ProcessHostServer {
         };
 
         let command_digest = spec.compute_command_digest()?;
-        let socket_path = spec.runtime_dir.join(HOST_SOCKET_FILENAME);
         let spool_dir = spec.runtime_dir.join("spool");
         let manifest_path = spec.runtime_dir.join(HOST_MANIFEST_FILENAME);
         let owner_uid = unleash_platform::effective_uid();
@@ -419,11 +459,7 @@ impl ProcessHostServer {
         manifest.launch_state = HostLaunchState::Running;
         manifest.save_atomic(&manifest_path)?;
 
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-        let listener = bind_private_unix_listener(&socket_path)?;
-
+        socket_cleanup.armed = false;
         let shared = Arc::new(ServerShared {
             operation_gate: Mutex::new(()),
             last_transfer: Mutex::new(None),

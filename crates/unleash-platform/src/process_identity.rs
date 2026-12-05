@@ -313,6 +313,43 @@ pub fn verify_process_identity(
     }
 }
 
+/// Observe whether the exact process incarnation has terminated. A kernel
+/// zombie is terminated even while its parent has not reaped its PID; the
+/// existing identity verifier intentionally continues to recognize that PID.
+/// This observation never grants permission to signal any process.
+///
+/// # Errors
+/// Propagates unavailable or denied native observations instead of guessing exit.
+pub fn verify_process_termination(expected: &OsProcessIdentity) -> Result<bool, PlatformError> {
+    match verify_process_identity(expected)? {
+        ProcessVerification::Match => {}
+        ProcessVerification::BootChanged
+        | ProcessVerification::Exited
+        | ProcessVerification::IdentityMismatch { .. } => return Ok(true),
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match inspect_process_identity_and_state_os(expected.pid) {
+        Ok((observed, terminated)) => Ok(observed.start_identity != expected.start_identity
+            || observed.owner_uid != expected.owner_uid
+            || observed.boot_identity != expected.boot_identity
+            || terminated),
+        Err(PlatformError::ProcessNotFound { .. }) => Ok(true),
+        Err(error) => Err(error),
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(PlatformError::OsCall {
+            op: "process_termination_unsupported_os",
+            source: std::io::Error::from_raw_os_error(libc::ENOSYS),
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inspect_process_identity_os(pid: u32) -> Result<OsProcessIdentity, PlatformError> {
+    inspect_process_identity_and_state_os(pid).map(|(identity, _)| identity)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn current_boot_identity_os() -> Result<BootIdentity, PlatformError> {
@@ -348,7 +385,9 @@ fn current_boot_identity_os() -> Result<BootIdentity, PlatformError> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn inspect_process_identity_os(pid: u32) -> Result<OsProcessIdentity, PlatformError> {
+fn inspect_process_identity_and_state_os(
+    pid: u32,
+) -> Result<(OsProcessIdentity, bool), PlatformError> {
     use std::mem::{MaybeUninit, size_of};
 
     let pid_i32 = libc::pid_t::try_from(pid).map_err(|_| PlatformError::ProcessNotFound { pid })?;
@@ -401,14 +440,17 @@ fn inspect_process_identity_os(pid: u32) -> Result<OsProcessIdentity, PlatformEr
         bsd.pbi_start_tvsec, bsd.pbi_start_tvusec
     ))?;
 
-    Ok(OsProcessIdentity {
-        pid,
-        pgid: bsd.pbi_pgid,
-        owner_uid: bsd.pbi_uid,
-        boot_identity,
-        start_identity,
-        backend: IdentityBackend::MacosProcPidinfo,
-    })
+    Ok((
+        OsProcessIdentity {
+            pid,
+            pgid: bsd.pbi_pgid,
+            owner_uid: bsd.pbi_uid,
+            boot_identity,
+            start_identity,
+            backend: IdentityBackend::MacosProcPidinfo,
+        },
+        bsd.pbi_status == 5,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -435,7 +477,9 @@ fn current_boot_identity_os() -> Result<BootIdentity, PlatformError> {
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_process_identity_os(pid: u32) -> Result<OsProcessIdentity, PlatformError> {
+fn inspect_process_identity_and_state_os(
+    pid: u32,
+) -> Result<(OsProcessIdentity, bool), PlatformError> {
     use std::os::unix::fs::MetadataExt;
 
     let proc_dir = format!("/proc/{pid}");
@@ -465,14 +509,21 @@ fn inspect_process_identity_os(pid: u32) -> Result<OsProcessIdentity, PlatformEr
     let boot_identity = current_boot_identity_os()?;
     let start_identity = StartIdentity::new(format!("linux-proc:{pid}:{start_ticks}"))?;
 
-    Ok(OsProcessIdentity {
-        pid,
-        pgid: process_group_id,
-        owner_uid: proc_meta.uid(),
-        boot_identity,
-        start_identity,
-        backend: IdentityBackend::LinuxProcfs,
-    })
+    let terminated = stat_content
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .is_some_and(|state| matches!(state, "Z" | "X"));
+    Ok((
+        OsProcessIdentity {
+            pid,
+            pgid: process_group_id,
+            owner_uid: proc_meta.uid(),
+            boot_identity,
+            start_identity,
+            backend: IdentityBackend::LinuxProcfs,
+        },
+        terminated,
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -539,7 +590,7 @@ fn inspect_process_identity_os(_pid: u32) -> Result<OsProcessIdentity, PlatformE
 mod tests {
     use super::{
         BootIdentity, StartIdentity, current_process_identity, inspect_process_executable,
-        parse_linux_proc_stat,
+        inspect_process_identity, parse_linux_proc_stat, verify_process_termination,
     };
 
     #[test]
@@ -567,5 +618,44 @@ mod tests {
         let mut dead = identity;
         dead.boot_identity = BootIdentity::new("wrong-boot-identity").expect("valid");
         assert!(inspect_process_executable(&dead).is_err());
+    }
+    #[test]
+    fn termination_observation_distinguishes_live_and_unreaped_owned_process() {
+        struct Owned(std::process::Child);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Owned(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let identity = inspect_process_identity(child.0.id()).unwrap();
+        assert!(!verify_process_termination(&identity).unwrap());
+        let mut changed_group = identity.clone();
+        changed_group.pgid = identity.pgid.wrapping_add(1);
+        assert!(
+            !verify_process_termination(&changed_group).unwrap(),
+            "PGID change does not prove process exit"
+        );
+        child.0.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !verify_process_termination(&identity).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned process did not terminate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The observation did not reap or alter the owned handle.
+        child.0.wait().unwrap();
+        assert!(verify_process_termination(&identity).unwrap());
     }
 }
