@@ -42,6 +42,20 @@ def mutations(session):
     ]
 
 
+def catalog_has_version(calls, entry_id, entry_version):
+    return any(
+        call["command"] == "op_search_automations"
+        and call["response"].get("ok")
+        and any(
+            item.get("automation_id") == entry_id
+            and item.get("version") == entry_version
+            and item.get("status") == "published"
+            for item in call["response"]["value"]["result"].get("items", [])
+        )
+        for call in calls
+    )
+
+
 def exercise(
     session,
     out,
@@ -76,9 +90,17 @@ def exercise(
     page.get_by_text(
         "Préparer les données CSV et évaluer une automatisation", exact=True
     ).click()
+    deadline = time.monotonic() + 10
+    while not catalog_has_version(session.bridge.calls, entry_id, entry_version):
+        assert time.monotonic() < deadline, (
+            "Exact published version absent from public catalog"
+        )
+        page.wait_for_timeout(50)
+    session.wait_view()
     version = page.get_by_role("combobox", name="Version à examiner", exact=True)
     version.fill(entry_id)
-    version.press("ArrowDown")
+    if version.get_attribute("aria-expanded") != "true":
+        version.press("ArrowDown")
     option = page.locator(f'[role="option"][data-key="{entry_id}@{entry_version}"]')
     option.wait_for(state="visible")
     require_exact_option(
@@ -87,7 +109,16 @@ def exercise(
         ),
         entry_id + "@" + str(entry_version),
     )
-    option.click()
+    exact_key = f"{entry_id}@{entry_version}"
+    for _ in range(page.locator('[role="option"]').count() + 1):
+        focused_key = version.evaluate(
+            "el => document.getElementById(el.getAttribute('aria-activedescendant'))?.getAttribute('data-key')"
+        )
+        if focused_key == exact_key:
+            break
+        version.press("ArrowDown")
+    assert focused_key == exact_key, (focused_key, exact_key)
+    version.press("Enter")
     page.get_by_text("Reprendre une révision CSV enregistrée", exact=True).click()
     ref = page.get_by_role(
         "textbox", name="Référence de révision CSV enregistrée", exact=True

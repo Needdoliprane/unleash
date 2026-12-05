@@ -4,7 +4,11 @@ import copy
 import inspect
 import unittest
 
-from journey_csv_resume import assert_validation_binding as verify, exercise
+from journey_csv_resume import (
+    assert_validation_binding as verify,
+    catalog_has_version,
+    exercise,
+)
 
 
 from read_csv_validation_tui import visible_field_value
@@ -99,6 +103,41 @@ class ResumeQualificationOracle(unittest.TestCase):
             "expected_summary",
         ):
             self.assertIs(arguments[key].default, inspect.Parameter.empty)
+
+    def test_catalog_readiness_requires_exact_published_version(self):
+        def response(items):
+            return {
+                "command": "op_search_automations",
+                "response": {"ok": True, "value": {"result": {"items": items}}},
+            }
+
+        exact = {"automation_id": "exact", "version": 2, "status": "published"}
+        self.assertFalse(catalog_has_version([], "exact", 2))
+        self.assertFalse(
+            catalog_has_version(
+                [
+                    response(
+                        [
+                            {**exact, "automation_id": "other"},
+                            {**exact, "version": 1},
+                            {**exact, "status": "draft"},
+                        ]
+                    )
+                ],
+                "exact",
+                2,
+            )
+        )
+        self.assertFalse(
+            catalog_has_version(
+                [{"command": "op_search_automations", "response": {"ok": False}}],
+                "exact",
+                2,
+            )
+        )
+        self.assertTrue(
+            catalog_has_version([response([]), response([exact])], "exact", 2)
+        )
 
 
 class CsvTuiFormReadbackTests(unittest.TestCase):
