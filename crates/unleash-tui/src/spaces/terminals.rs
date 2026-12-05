@@ -2242,7 +2242,6 @@ mod observation_tests {
         state
     }
 
-    #[expect(clippy::unwrap_used)]
     fn terminal_screen(state: &mut TuiState, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         render_once(&mut terminal, state).unwrap();
