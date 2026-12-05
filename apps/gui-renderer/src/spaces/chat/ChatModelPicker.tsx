@@ -14,6 +14,7 @@ import { LocalProviderProfileForm } from "../../components/LocalProviderProfileF
 import { ProviderProbeOutcome } from "../../components/ProviderProbeOutcome";
 import { SmartField } from "../../components/SmartField";
 import {
+  currentProviderInventory,
   profileDetail,
   profilePage,
   transportProbeMandates,
@@ -220,18 +221,7 @@ export function ChatModelPicker({
       detail.data.configurationDigest === preference.preference.configurationDigest)
       ? detail.data
       : null;
-  const latestProbe = exact?.latestProbeOutcome;
-  const inventory =
-    latestProbe?.phase === "inventory" &&
-    latestProbe.state === "ended" &&
-    latestProbe.outcome === "succeeded"
-      ? exact?.observations.find(
-          (item) =>
-            item.id === latestProbe.probeId &&
-            item.observedAt === latestProbe.observedAt &&
-            item.models !== null,
-        )?.models
-      : null;
+  const inventory = currentProviderInventory(exact);
   const detectedModels = inventory ? [...new Set(inventory.map((model) => model.name))] : null;
   const exactId = exact?.id;
   const exactVersion = exact?.version;

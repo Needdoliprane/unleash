@@ -2,6 +2,7 @@ import { useCallback, useContext, useMemo, useRef, useState } from "react";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import {
+  currentProviderInventory,
   profileDetail,
   profilePage,
   transportProbeMandates,
@@ -500,6 +501,7 @@ function SelectedProfile({
 }
 
 function ProfileObservations({ profile }: { profile: ProfileDetail }) {
+  const currentInventory = currentProviderInventory(profile);
   const observations = [...profile.observations].sort((a, b) =>
     b.observedAt.localeCompare(a.observedAt),
   );
@@ -508,6 +510,9 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
       <section aria-label="Dernière sonde">
         <h4>Dernière sonde</h4>
         <ProviderProbeOutcome outcome={profile.latestProbeOutcome} />
+        {currentInventory === null ? null : (
+          <InventoryModels key={profile.latestProbeOutcome?.probeId} models={currentInventory} />
+        )}
       </section>
       <h4>Observations enregistrées</h4>
       {observations.length === 0 ? (
@@ -522,7 +527,9 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
                 {index === 0 && !profile.latestProbeOutcome ? (
                   <small>Dernière observation</small>
                 ) : null}
-                {models === null ? null : <InventoryModels models={models} />}
+                {models === null || models === currentInventory ? null : (
+                  <InventoryModels models={models} />
+                )}
               </li>
             ),
           )}

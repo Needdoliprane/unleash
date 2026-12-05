@@ -154,3 +154,23 @@ export function profileDetail(value: unknown) {
     latestProbeOutcome: latestProbeOutcome(fields.latest_probe_outcome),
   };
 }
+
+export function currentProviderInventory(
+  profile: ReturnType<typeof profileDetail> | null,
+): InventoryModel[] | null {
+  const probe = profile?.latestProbeOutcome;
+  if (
+    !profile ||
+    probe?.phase !== "inventory" ||
+    probe.state !== "ended" ||
+    probe.outcome !== "succeeded"
+  ) {
+    return null;
+  }
+  return (
+    profile.observations.find(
+      (item) =>
+        item.id === probe.probeId && item.observedAt === probe.observedAt && item.models !== null,
+    )?.models ?? null
+  );
+}
