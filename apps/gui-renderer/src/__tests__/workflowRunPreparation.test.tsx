@@ -278,3 +278,111 @@ it("laisse choisir une publication suivante et ne propose que les prédécesseur
     predecessor_run_id: endRun,
   });
 });
+
+it("épingle la version automation et la révision CSV validée sans réouvrir la sélection workflow", async () => {
+  const user = userEvent.setup();
+  const transport = new FixtureTransport({
+    queries: {
+      ListMissions: response({ items: [mandate] }),
+      SearchEvents: response({ items: [assignment] }),
+    },
+  });
+  render(
+    <WorkflowRunCreateForm
+      projectId={project}
+      transport={transport}
+      onConsult={() => {}}
+      onConfirmed={() => {}}
+      automationSource={{
+        id: "av-published",
+        version: 3,
+        digest,
+        mode: "replay",
+        dataRevisionRef: "dr-repaired",
+        workflowVersionId: version,
+        workflowDigest: digest,
+        label: "Rapprochement validé",
+      }}
+    />,
+  );
+  await openPreparation(user);
+  await screen.findByText("Périmètre de la mission repris");
+  expect(screen.queryByRole("combobox", { name: "Version publiée" })).toBeNull();
+  expect(screen.getByText("Rapprochement validé")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Préparer l’exécution" }));
+  await waitFor(() => {
+    expect(transport.commands("CreateRun")).toHaveLength(1);
+  });
+  expect(transport.commands("CreateRun")[0]?.request.payload).toMatchObject({
+    mission_id: mission,
+    scope_ref: scope,
+    source: {
+      kind: "automation_version",
+      id: "av-published",
+      version: 3,
+      digest,
+      automation_mode: "replay",
+      data_revision_ref: "dr-repaired",
+    },
+  });
+  expect(transport.queries("ListWorkflows")).toHaveLength(0);
+});
+
+it.each(["dr-repaired", "dr-other"])(
+  "confirme uniquement la révision CSV épinglée, relecture %s",
+  async (observedData) => {
+    const user = userEvent.setup();
+    const confirmed = vi.fn();
+    const transport = new FixtureTransport({
+      queries: {
+        ListMissions: response({ items: [mandate] }),
+        SearchEvents: response({ items: [assignment] }),
+        GetRun: ({ payload }) =>
+          response({
+            run_id: payload.run_id,
+            project_id: project,
+            mission_id: mission,
+            definition_hash: digest,
+            purpose: "operational",
+            workflow_version_id: version,
+            plan: { mission_id: mission, mission_revision: 1, scope_manifest_hash: scope },
+            automation: {
+              automation_version_id: "av-published",
+              data_revision_id: observedData,
+              automation_mode: "replay",
+            },
+          }),
+      },
+    });
+    render(
+      <WorkflowRunCreateForm
+        projectId={project}
+        transport={transport}
+        onConsult={() => {}}
+        onConfirmed={confirmed}
+        automationSource={{
+          id: "av-published",
+          version: 3,
+          digest,
+          mode: "replay",
+          dataRevisionRef: "dr-repaired",
+          workflowVersionId: version,
+          workflowDigest: digest,
+          label: "Rapprochement validé",
+        }}
+      />,
+    );
+    await openPreparation(user);
+    await screen.findByText("Périmètre de la mission repris");
+    await user.click(screen.getByRole("button", { name: "Préparer l’exécution" }));
+    if (observedData === "dr-repaired") {
+      await screen.findByRole("heading", { name: "Run créé" });
+      expect(confirmed).toHaveBeenCalledOnce();
+    } else {
+      await screen.findByText(/Préparation non confirmée/);
+      expect(confirmed).not.toHaveBeenCalled();
+      expect(screen.queryByRole("heading", { name: "Run créé" })).toBeNull();
+    }
+    expect(transport.commands("CreateRun")).toHaveLength(1);
+  },
+);

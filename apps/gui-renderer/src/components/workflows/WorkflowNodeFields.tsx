@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+import { useState } from "react";
+import { Button } from "react-aria-components";
+import { SmartField, type SmartFieldOption } from "../SmartField";
+import { asOptionalRecord, readString } from "../../spaces/shared";
+import type { WorkflowDocument } from "./visualWorkflowEditorModel";
+
+export function WorkflowTextField({
+  label,
+  value,
+  onChange,
+  type = "text",
+  commitOnBlur = false,
+}: {
+  label: string;
+  value: string | number;
+  onChange: (value: string) => void;
+  type?: "text" | "number";
+  commitOnBlur?: boolean;
+}) {
+  const [draft, setDraft] = useState<{ source: string | number; value: string } | null>(null);
+  return (
+    <label className="space-field">
+      <span>{label}</span>
+      <input
+        className="control-input"
+        type={type}
+        value={draft?.source === value ? draft.value : value}
+        required={commitOnBlur}
+        pattern={commitOnBlur ? "[a-z0-9]+([._\\-][a-z0-9]+)*" : undefined}
+        onChange={(event) => {
+          if (commitOnBlur) setDraft({ source: value, value: event.currentTarget.value });
+          else onChange(event.currentTarget.value);
+        }}
+        onBlur={(event) => {
+          if (!commitOnBlur || !draft) return;
+          if (!event.currentTarget.reportValidity()) return;
+          onChange(draft.value);
+          setDraft(null);
+        }}
+      />
+    </label>
+  );
+}
+
+export function WorkflowGuardFields({
+  value,
+  onChange,
+  label = "Condition",
+}: {
+  value: unknown;
+  onChange: (guard: WorkflowDocument) => void;
+  label?: string;
+}) {
+  const guard = asOptionalRecord(value) ?? {};
+  const op = readString(guard, "op", "exists");
+  if ((op === "all" || op === "any") && Array.isArray(guard.terms)) {
+    const terms: unknown[] = guard.terms;
+    return (
+      <fieldset className="visual-workflow-group">
+        <legend>
+          {label} · {op === "all" ? "Toutes les conditions" : "Au moins une condition"}
+        </legend>
+        {terms.map((term, index) => (
+          <WorkflowGuardFields
+            key={index}
+            value={term}
+            label={`Condition ${String(index + 1)}`}
+            onChange={(next) => {
+              onChange({ ...guard, terms: terms.map((entry, i) => (i === index ? next : entry)) });
+            }}
+          />
+        ))}
+      </fieldset>
+    );
+  }
+  if (op === "not")
+    return (
+      <WorkflowGuardFields
+        label={`${label} inversée`}
+        value={guard.term}
+        onChange={(term) => {
+          onChange({ ...guard, term });
+        }}
+      />
+    );
+  return (
+    <fieldset className="visual-workflow-group">
+      <legend>{label}</legend>
+      <label className="space-field">
+        <span>Comparaison</span>
+        <select
+          className="control-input"
+          value={op}
+          onChange={(event) => {
+            const next = event.currentTarget.value;
+            onChange(
+              next === "exists"
+                ? { op: next, path: readString(guard, "path", "/input/ready") }
+                : {
+                    op: next,
+                    path: readString(guard, "path", "/input/ready"),
+                    value: guard.value ?? true,
+                  },
+            );
+          }}
+        >
+          <option value="exists">La donnée existe</option>
+          <option value="eq">Est égal à</option>
+          <option value="ne">Est différent de</option>
+          <option value="gt">Est supérieur à</option>
+          <option value="gte">Est supérieur ou égal à</option>
+          <option value="lt">Est inférieur à</option>
+          <option value="lte">Est inférieur ou égal à</option>
+          {!["exists", "eq", "ne", "gt", "gte", "lt", "lte"].includes(op) ? (
+            <option value={op}>{op} · conservée</option>
+          ) : null}
+        </select>
+      </label>
+      <WorkflowTextField
+        label="Chemin de la donnée"
+        value={readString(guard, "path")}
+        onChange={(path) => {
+          onChange({ ...guard, path });
+        }}
+      />
+      {op !== "exists" && op !== "in" ? (
+        <WorkflowScalarField
+          label="Valeur attendue"
+          value={guard.value}
+          onChange={(next) => {
+            onChange({ ...guard, value: next });
+          }}
+        />
+      ) : null}
+      {op === "in" ? (
+        <p className="space-muted">
+          La liste de valeurs est conservée. Ouvrez l’édition avancée pour la modifier.
+        </p>
+      ) : null}
+    </fieldset>
+  );
+}
+
+function WorkflowScalarField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const type = value === null ? "null" : typeof value;
+  const scalar = ["string", "number", "boolean", "null", "undefined"].includes(type);
+  if (!scalar)
+    return (
+      <details className="q20-tech-details">
+        <summary>{label} · donnée structurée conservée</summary>
+        <pre>{JSON.stringify(value, null, 2)}</pre>
+      </details>
+    );
+  return (
+    <div className="visual-workflow-scalar">
+      <label className="space-field">
+        <span>{label}</span>
+        <input
+          className="control-input"
+          aria-label={label}
+          value={
+            typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+              ? String(value)
+              : ""
+          }
+          disabled={type === "null"}
+          onChange={(event) => {
+            const text = event.currentTarget.value;
+            onChange(
+              type === "number" ? Number(text) : type === "boolean" ? text === "true" : text,
+            );
+          }}
+        />
+      </label>
+      <label className="space-field">
+        <span>Type de {label.toLocaleLowerCase("fr")}</span>
+        <select
+          className="control-input"
+          value={type === "undefined" ? "string" : type}
+          onChange={(event) => {
+            const next = event.currentTarget.value;
+            onChange(
+              next === "number" ? 0 : next === "boolean" ? true : next === "null" ? null : "",
+            );
+          }}
+        >
+          <option value="string">Texte</option>
+          <option value="number">Nombre</option>
+          <option value="boolean">Booléen</option>
+          <option value="null">Vide</option>
+        </select>
+      </label>
+    </div>
+  );
+}
+
+export function WorkflowInputFields({
+  value,
+  action,
+  onChange,
+  suggestions,
+}: {
+  value: unknown;
+  action: boolean;
+  onChange: (next: WorkflowDocument) => void;
+  suggestions: readonly SmartFieldOption[];
+}) {
+  const inputs = asOptionalRecord(value) ?? {};
+  const [newKey, setNewKey] = useState("");
+  return (
+    <fieldset className="visual-workflow-group">
+      <legend>Entrées de l’étape</legend>
+      {Object.entries(inputs).map(([key, raw], index) => {
+        const input = asOptionalRecord(raw);
+        const source = action ? readString(input ?? {}, "source", "literal") : "literal";
+        return (
+          <div className="visual-workflow-input" key={index}>
+            <div className="visual-workflow-input-heading">
+              <strong>{key}</strong>
+              <Button
+                className="control-button"
+                aria-label={`Supprimer l’entrée ${key}`}
+                onPress={() => {
+                  onChange(
+                    Object.fromEntries(Object.entries(inputs).filter(([name]) => name !== key)),
+                  );
+                }}
+              >
+                Retirer
+              </Button>
+            </div>
+            {action ? (
+              <label className="space-field">
+                <span>Source de {key}</span>
+                <select
+                  className="control-input"
+                  value={source}
+                  onChange={(event) => {
+                    onChange({
+                      ...inputs,
+                      [key]:
+                        event.currentTarget.value === "path"
+                          ? { source: "path", path: "/input/" }
+                          : { source: "literal", value: "" },
+                    });
+                  }}
+                >
+                  <option value="literal">Valeur fournie</option>
+                  <option value="path">Donnée du workflow</option>
+                  {!["literal", "path"].includes(source) ? (
+                    <option value={source}>{source} · conservée</option>
+                  ) : null}
+                </select>
+              </label>
+            ) : null}
+            {source === "path" ? (
+              <SmartField
+                label={`Donnée pour ${key}`}
+                value={readString(input ?? {}, "path")}
+                options={suggestions}
+                allowCustomValue
+                onValueChange={(path) => {
+                  onChange({ ...inputs, [key]: { ...input, path } });
+                }}
+              />
+            ) : (
+              <WorkflowScalarField
+                label={`Valeur de ${key}`}
+                value={action ? input?.value : raw}
+                onChange={(next) => {
+                  onChange({
+                    ...inputs,
+                    [key]: action ? { ...input, source: "literal", value: next } : next,
+                  });
+                }}
+              />
+            )}
+          </div>
+        );
+      })}
+      {Object.keys(inputs).length === 0 ? (
+        <p className="space-muted">Aucune entrée définie.</p>
+      ) : null}
+      <div className="visual-workflow-add-input">
+        <WorkflowTextField label="Nom de la nouvelle entrée" value={newKey} onChange={setNewKey} />
+        <Button
+          className="control-button"
+          isDisabled={!newKey.trim() || Object.hasOwn(inputs, newKey.trim())}
+          onPress={() => {
+            onChange({
+              ...inputs,
+              [newKey.trim()]: action ? { source: "literal", value: "" } : "",
+            });
+            setNewKey("");
+          }}
+        >
+          Ajouter l’entrée
+        </Button>
+      </div>
+    </fieldset>
+  );
+}

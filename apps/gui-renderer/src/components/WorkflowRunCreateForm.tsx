@@ -7,7 +7,11 @@ import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import { extractErrorDetails } from "../spaces/shared";
-import { type Preparation, WorkflowRunPreparationFields } from "./WorkflowRunPreparationFields";
+import {
+  type Preparation,
+  type AutomationRunSource,
+  WorkflowRunPreparationFields,
+} from "./WorkflowRunPreparationFields";
 import "./workflowRunPreparation.css";
 
 type RunReference = {
@@ -16,6 +20,7 @@ type RunReference = {
   definitionHash: string;
   scope: string;
   published?: Preparation["published"];
+  automation?: AutomationRunSource;
 };
 type Submission =
   { state: "refused"; message: string } | { state: "sending" | "observing"; target: RunReference };
@@ -59,6 +64,16 @@ function readPreparedRun(value: unknown, projectId: string, target: RunReference
   ) {
     throw new Error("Le run relu ne correspond pas à la préparation.");
   }
+  if (target.automation) {
+    const automation = record(fields.automation);
+    if (
+      automation.automation_version_id !== target.automation.id ||
+      automation.data_revision_id !== target.automation.dataRevisionRef ||
+      automation.automation_mode !== target.automation.mode
+    ) {
+      throw new Error("Les données relues ne correspondent pas à la révision CSV préparée.");
+    }
+  }
   const versionId = text(fields.workflow_version_id);
   if (target.published) {
     const plan = record(fields.plan);
@@ -81,8 +96,10 @@ export function WorkflowRunCreateForm({
   onConfirmed,
   onPublishWorkflow,
   onOpenMissions,
+  automationSource,
 }: {
   projectId: string;
+  automationSource?: AutomationRunSource | undefined;
   transport: TransportAdapter;
   onConsult: (runId: string) => void;
   onConfirmed: () => void;
@@ -147,6 +164,7 @@ export function WorkflowRunCreateForm({
       definitionHash: digest,
       scope,
       published,
+      ...(automationSource ? { automation: { ...automationSource } } : {}),
     };
     const commandId = newUuid();
     sending.current.add(projectId);
@@ -161,7 +179,16 @@ export function WorkflowRunCreateForm({
         expected_revision: 0,
         payload: {
           mission_id: missionId,
-          source: { kind: "workflow_version", id: workflowId, version, digest },
+          source: automationSource
+            ? {
+                kind: "automation_version",
+                id: automationSource.id,
+                version: automationSource.version,
+                digest: automationSource.digest,
+                automation_mode: automationSource.mode,
+                data_revision_ref: automationSource.dataRevisionRef,
+              }
+            : { kind: "workflow_version", id: workflowId, version, digest },
           purpose: "operational",
           selection_reason: reason,
           scope_ref: scope,
@@ -236,6 +263,11 @@ export function WorkflowRunCreateForm({
           <section className="workflow-run-detail" aria-labelledby={id}>
             <h3 id={id}>Run créé</h3>
             {target.published ? <p>{target.published.label} · Prêt à consulter</p> : null}
+            {target.automation ? (
+              <p>
+                Révision CSV conservée : <code>{target.automation.dataRevisionRef}</code>
+              </p>
+            ) : null}
             <div className="workflow-run-create-actions">
               <Button
                 className="control-button control-button-primary"
@@ -280,6 +312,7 @@ export function WorkflowRunCreateForm({
         submit={(preparation) => {
           void prepare(preparation);
         }}
+        automationSource={automationSource}
         onOpenMissions={onOpenMissions}
         onPublishWorkflow={onPublishWorkflow}
       />

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
 import { SmartField } from "../components/SmartField";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
-import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
 import {
-  buildWorkflowGraph,
   parseWorkflowSource,
   workflowLabel,
   workflowStateLabel,
 } from "../components/workflows/workflowGraphModel";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -200,21 +200,38 @@ export function WorkflowDraftsSection({
   projectId: activeProject,
   onNavigateRuns,
   onMutation,
+  initialIntent,
+  intentRequest,
+  sourceRef,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
   onNavigateRuns: () => void;
   onMutation?: () => void;
+  initialIntent?: string;
+  intentRequest?: number;
+  sourceRef?: string;
 }) {
+  const navigationTarget = useContext(NavigationTargetContext);
+  const library = useRef<HTMLElement>(null);
+  const handledNavigation = useRef<number | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [draftSource, setDraftSource] = useState(DEFAULT_WORKFLOW_DRAFT_SOURCE);
   const [intent, setIntent] = useState("");
+  const [intentSource, setIntentSource] = useState<string | null>(null);
+  const [pendingIntent, setPendingIntent] = useState<{
+    text: string;
+    source: string | null;
+  } | null>(null);
+  const handledIntent = useRef<string | null>(null);
   const [stage, setStage] = useState<DraftStage>("goal");
   const [draftId, setDraftId] = useState(() => newUuid());
   const [draftReadBusy, setDraftReadBusy] = useState(false);
   const [draftReadError, setDraftReadError] = useState<string | null>(null);
+  const [conflictedSource, setConflictedSource] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [published, setPublished] = useState(false);
+  const [libraryFilter, setLibraryFilter] = useState("");
   const [selectedVersion, setSelectedVersion] = useState<{ id: string; visible: boolean } | null>(
     null,
   );
@@ -237,6 +254,19 @@ export function WorkflowDraftsSection({
     null,
   );
   const [runControlBusy, setRunControlBusy] = useState(false);
+  useEffect(() => {
+    if (!initialIntent?.trim()) return;
+    const key = `${String(intentRequest ?? 0)}:${initialIntent}`;
+    if (handledIntent.current === key) return;
+    handledIntent.current = key;
+    if (draftRevision === 0 && !dirty) {
+      setIntent(initialIntent);
+      setIntentSource(sourceRef ?? null);
+      setStage("goal");
+    } else {
+      setPendingIntent({ text: initialIntent, source: sourceRef ?? null });
+    }
+  }, [initialIntent, intentRequest, sourceRef, draftRevision, dirty]);
 
   const projectReq = useMemo<GuiQueryInput | null>(
     () => (activeProject ? { project_id: activeProject, payload: {} } : null),
@@ -253,6 +283,23 @@ export function WorkflowDraftsSection({
     decodeWorkflows,
     attempt,
   );
+  useEffect(() => {
+    if (
+      navigationTarget?.kind !== "workflow" ||
+      navigationTarget.projectId !== activeProject ||
+      !navigationTarget.id ||
+      workflowsRead.state !== "ready"
+    )
+      return;
+    const matching = workflowsRead.data
+      .filter((row) => row.versionId === navigationTarget.id || row.id === navigationTarget.id)
+      .sort((left, right) => right.version - left.version)[0];
+    if (!matching?.versionId || handledNavigation.current === navigationTarget.nonce) return;
+    handledNavigation.current = navigationTarget.nonce;
+    setLibraryFilter(matching.id);
+    setSelectedVersion({ id: matching.versionId, visible: true });
+    library.current?.focus();
+  }, [navigationTarget, activeProject, workflowsRead]);
   const runsRead = useIpcRead(transport, "ListRuns", runsReq, decodeRuns, attempt);
 
   const refresh = useCallback(() => {
@@ -286,6 +333,8 @@ export function WorkflowDraftsSection({
     setExpectedPrevVersion(0);
     setDirty(false);
     setDraftReadError(null);
+    setConflictedSource(null);
+    setIntentSource(null);
     clearValidation();
   }
 
@@ -426,20 +475,11 @@ export function WorkflowDraftsSection({
       refresh();
     },
     (op, details) => {
-      if (op === "SaveWorkflowDraft" && details.code === "RevisionConflict" && activeProject) {
-        void transport
-          .executeQuery("GetWorkflowDraft", {
-            project_id: activeProject,
-            payload: { draft_id: draftId },
-          })
-          .then((resp) => {
-            const rec = asRecord(resp.result);
-            const rev = readOptionalNumber(rec, "revision");
-            if (rev !== null && rev > 0) {
-              setDraftRevision(rev);
-            }
-          })
-          .catch(() => {});
+      if (op === "SaveWorkflowDraft" && details.code === "RevisionConflict") {
+        setConflictedSource(draftSource);
+        setDraftReadError(
+          "Le brouillon a changé depuis votre ouverture. Relisez sa version enregistrée avant de sauvegarder. Vos modifications locales sont conservées ci-dessous.",
+        );
       }
     },
   );
@@ -505,10 +545,6 @@ export function WorkflowDraftsSection({
     workflowId.trim().length > 0;
 
   const definition = useMemo(() => parseWorkflowSource(draftSource), [draftSource]);
-  const graph = useMemo(
-    () => buildWorkflowGraph(definition, validationPassed ? "valid" : "draft"),
-    [definition, validationPassed],
-  );
   const workflowRows =
     workflowsRead.state === "ready" ? workflowsRead.data : (workflowsRead.previousData ?? []);
   const draftRows =
@@ -585,6 +621,28 @@ export function WorkflowDraftsSection({
           Choisissez un projet dans la barre du haut pour enregistrer un brouillon.
         </p>
       ) : null}
+      {pendingIntent ? (
+        <div className="space-receipt-card" role="status">
+          <p>
+            Une réponse est prête à devenir un workflow.{" "}
+            {dirty
+              ? "Enregistrez vos modifications actuelles pour ouvrir le nouveau brouillon."
+              : "Votre brouillon actuel reste enregistré."}
+          </p>
+          <Button
+            className="control-button"
+            isDisabled={dirty || draftReadBusy || blockingCommand}
+            onPress={() => {
+              resetDraft();
+              setIntent(pendingIntent.text);
+              setIntentSource(pendingIntent.source);
+              setPendingIntent(null);
+            }}
+          >
+            Utiliser la réponse pour un nouveau brouillon
+          </Button>
+        </div>
+      ) : null}
       {stage === "goal" ? (
         <form
           className="workflow-intent"
@@ -598,6 +656,14 @@ export function WorkflowDraftsSection({
             });
           }}
         >
+          {intentSource ? (
+            <details className="q20-tech-details">
+              <summary>Intention issue d’une réponse assistant</summary>
+              <p>
+                Message source · <code>{intentSource}</code>
+              </p>
+            </details>
+          ) : null}
           <label className="space-field">
             <span>Que voulez-vous automatiser ?</span>
             <textarea
@@ -639,29 +705,18 @@ export function WorkflowDraftsSection({
         </form>
       ) : (
         <>
-          {graph ? (
-            <WorkflowGraph
-              key={draftId}
-              title="Étapes du brouillon"
-              description="Sélectionnez une étape pour voir ses entrées ou modifier sa définition."
-              graph={graph}
-              actionsForNode={(node) => (
-                <Button
-                  className="control-button"
-                  onPress={() => {
-                    const nodeId = readOptionalString(node.technical ?? {}, "id");
-                    openEditor(nodeId ?? undefined);
-                  }}
-                >
-                  Modifier la définition
-                </Button>
-              )}
-            />
-          ) : (
-            <p className="space-empty-note">
-              La source est incomplète. Vous pouvez la corriger dans l’éditeur avancé.
-            </p>
-          )}
+          <VisualWorkflowEditor
+            key={draftId}
+            source={draftSource}
+            onSourceChange={updateSource}
+            transport={transport}
+            projectId={activeProject}
+            disabled={draftReadBusy || blockingCommand || stage !== "graph"}
+            validated={validationPassed}
+            onOpenAdvanced={() => {
+              openEditor();
+            }}
+          />
           {stage === "graph" ? (
             <div className="space-actions">
               {typeof definition?.name === "string" ? (
@@ -681,7 +736,7 @@ export function WorkflowDraftsSection({
               ) : null}
               <Button
                 className="control-button control-button-primary"
-                isDisabled={blockingCommand}
+                isDisabled={blockingCommand || conflictedSource !== null}
                 onPress={() => {
                   if (dirty && activeProject) {
                     void cmd
@@ -737,6 +792,33 @@ export function WorkflowDraftsSection({
         <p role="alert" className="space-error-box">
           {draftReadError}
         </p>
+      ) : null}
+      {conflictedSource !== null ? (
+        <div className="space-error-box">
+          <Button
+            className="control-button"
+            isDisabled={draftReadBusy || blockingCommand}
+            onPress={() => {
+              void loadDraft(draftId);
+            }}
+          >
+            Relire la version enregistrée
+          </Button>
+          <details className="q20-tech-details">
+            <summary>Mes modifications avant le conflit</summary>
+            <pre>{conflictedSource}</pre>
+          </details>
+          {!dirty ? (
+            <Button
+              className="control-button"
+              onPress={() => {
+                setConflictedSource(null);
+              }}
+            >
+              J’ai conservé mes modifications
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       {draftRows.length > 0 ? (
         <SmartField
@@ -942,7 +1024,13 @@ export function WorkflowDraftsSection({
           </Button>
           <Button
             className="control-button"
-            isDisabled={!activeProject || draftRevision < 1 || blockingCommand || draftReadBusy}
+            isDisabled={
+              !activeProject ||
+              draftRevision < 1 ||
+              blockingCommand ||
+              draftReadBusy ||
+              conflictedSource !== null
+            }
             onPress={() => {
               if (!activeProject || draftRevision < 1) {
                 return;
@@ -1014,13 +1102,30 @@ export function WorkflowDraftsSection({
       </details>
 
       {activeProject ? (
-        <section className="workflow-catalog" aria-label="Versions publiées">
+        <section
+          ref={library}
+          tabIndex={-1}
+          className="workflow-catalog"
+          aria-label="Versions publiées"
+        >
           <div className="panel-header">
             <h4>Versions publiées</h4>
             <Button className="control-button" onPress={refresh}>
               Actualiser workflows
             </Button>
           </div>
+          <label className="space-field">
+            Rechercher une version publiée
+            <input
+              className="control-input"
+              type="search"
+              value={libraryFilter}
+              onChange={(event) => {
+                setLibraryFilter(event.currentTarget.value);
+              }}
+              placeholder="Nom ou référence du workflow"
+            />
+          </label>
           <QueryStateView
             reading={workflowsRead}
             emptyCheck={(items) => items.length === 0}
@@ -1028,34 +1133,45 @@ export function WorkflowDraftsSection({
             onRetry={refresh}
           >
             {(workflows) => (
-              <ul className="space-list">
-                {workflows.map((wf) => (
-                  <li key={`${wf.id}-${String(wf.version)}`} className="space-list-row">
-                    <strong>
-                      {isValidUuid(wf.id) ? "Workflow publié" : workflowLabel(wf.id)} · v
-                      {String(wf.version)}
-                    </strong>
-                    <span className="badge">{workflowStateLabel(wf.status)}</span>
-                    {wf.versionId ? (
-                      <Button
-                        className="control-button"
-                        aria-pressed={
-                          selectedVersion?.id === wf.versionId && selectedVersion.visible
-                        }
-                        onPress={() => {
-                          setSelectedVersion((current) => ({
-                            id: wf.versionId,
-                            visible: current?.id === wf.versionId ? !current.visible : true,
-                          }));
-                        }}
-                      >
-                        {selectedVersion?.id === wf.versionId && selectedVersion.visible
-                          ? "Masquer le graphe"
-                          : "Voir le graphe"}
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
+              <ul className="space-list workflow-catalog-list">
+                {workflows
+                  .filter((wf) =>
+                    `${workflowLabel(wf.id)} ${wf.id} ${String(wf.version)}`
+                      .toLocaleLowerCase()
+                      .includes(libraryFilter.trim().toLocaleLowerCase()),
+                  )
+                  .map((wf) => (
+                    <li key={`${wf.id}-${String(wf.version)}`} className="space-list-row">
+                      <strong>
+                        {isValidUuid(wf.id) || wf.id.length > 55
+                          ? "Workflow publié"
+                          : workflowLabel(wf.id)}{" "}
+                        · v{String(wf.version)}
+                      </strong>
+                      <span className="space-muted" title={wf.id}>
+                        Référence {wf.id.slice(-8)}
+                      </span>
+                      <span className="badge">{workflowStateLabel(wf.status)}</span>
+                      {wf.versionId ? (
+                        <Button
+                          className="control-button"
+                          aria-pressed={
+                            selectedVersion?.id === wf.versionId && selectedVersion.visible
+                          }
+                          onPress={() => {
+                            setSelectedVersion((current) => ({
+                              id: wf.versionId,
+                              visible: current?.id === wf.versionId ? !current.visible : true,
+                            }));
+                          }}
+                        >
+                          {selectedVersion?.id === wf.versionId && selectedVersion.visible
+                            ? "Masquer le graphe"
+                            : "Voir le graphe"}
+                        </Button>
+                      ) : null}
+                    </li>
+                  ))}
               </ul>
             )}
           </QueryStateView>

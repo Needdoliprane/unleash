@@ -17,6 +17,17 @@ const MAX_VERSION = 4_294_967_295;
 const PAGE_SIZE = 100;
 const TERMINAL_STATES = ["succeeded", "failed", "cancelled"];
 
+export type AutomationRunSource = {
+  id: string;
+  version: number;
+  digest: string;
+  mode: "replay" | "supervised";
+  dataRevisionRef: string;
+  workflowVersionId: string;
+  workflowDigest: string;
+  label: string;
+};
+
 export type Preparation = {
   workflowId: string;
   version: number;
@@ -105,6 +116,7 @@ function useCatalog<T extends Choice>({
   transport: TransportAdapter;
   projectId: string;
   enabled: boolean;
+  automationSource?: AutomationRunSource | undefined;
   readRow: CatalogRow<T>;
   visibility?: "published";
   verifyProject?: boolean;
@@ -316,10 +328,12 @@ export function WorkflowRunPreparationFields({
   submit,
   onPublishWorkflow,
   onOpenMissions,
+  automationSource,
 }: {
   projectId: string;
   transport: TransportAdapter;
   enabled: boolean;
+  automationSource?: AutomationRunSource | undefined;
   submit: (preparation: Preparation) => void;
   onPublishWorkflow?: (() => void) | undefined;
   onOpenMissions?: (() => void) | undefined;
@@ -341,7 +355,7 @@ export function WorkflowRunPreparationFields({
     operation: "ListWorkflows",
     transport,
     projectId,
-    enabled: active,
+    enabled: active && !automationSource,
     readRow: workflowRow,
     visibility: "published",
   });
@@ -352,9 +366,18 @@ export function WorkflowRunPreparationFields({
     enabled: active,
     readRow: readMission,
   });
-  const workflow =
-    selectedWorkflow ??
-    (workflows.complete && workflows.options.length === 1 ? (workflows.options[0] ?? null) : null);
+  const workflow = automationSource
+    ? {
+        value: automationSource.workflowVersionId,
+        workflowId: automationSource.id,
+        version: automationSource.version,
+        digest: automationSource.workflowDigest,
+        label: automationSource.label,
+      }
+    : (selectedWorkflow ??
+      (workflows.complete && workflows.options.length === 1
+        ? (workflows.options[0] ?? null)
+        : null));
   const mission =
     selectedMission ??
     (missions.complete && missions.options.length === 1 ? (missions.options[0] ?? null) : null);
@@ -388,7 +411,8 @@ export function WorkflowRunPreparationFields({
     reasonDraft ??
     (workflow && mission ? `Exécuter ${workflow.label} pour « ${mission.label} »` : "");
   const ready = workflow !== null && mission !== null && scope !== null;
-  const catalogsReady = workflows.state === "ready" && missions.state === "ready";
+  const catalogsReady =
+    (Boolean(automationSource) || workflows.state === "ready") && missions.state === "ready";
 
   function prepare(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -413,34 +437,44 @@ export function WorkflowRunPreparationFields({
         <form className="space-form-stack" onSubmit={prepare}>
           <div className="space-form-grid">
             <div className="space-form-stack">
-              <SmartField
-                label="Version publiée"
-                placeholder="Rechercher un workflow"
-                options={withSelection(workflows.options, workflow)}
-                value={workflow?.value ?? ""}
-                onValueChange={(value) => {
-                  setSelectedWorkflow(
-                    withSelection(workflows.options, workflow).find(
-                      (item) => item.value === value,
-                    ) ?? null,
-                  );
-                }}
-                loading={workflows.state === "loading"}
-                required
-              />
-              <CatalogControls {...workflows} label="versions publiées" />
-              {workflows.complete && workflows.options.length === 0 ? (
-                <div>
-                  <p className="space-empty-note">
-                    Publiez une version du workflow dans ce projet.
-                  </p>
-                  {onPublishWorkflow ? (
-                    <Button className="control-button" onPress={onPublishWorkflow}>
-                      Ouvrir les brouillons
-                    </Button>
+              {automationSource ? (
+                <p>
+                  <strong>{automationSource.label}</strong>
+                  <br />
+                  Données corrigées épinglées à cette exécution.
+                </p>
+              ) : (
+                <>
+                  <SmartField
+                    label="Version publiée"
+                    placeholder="Rechercher un workflow"
+                    options={withSelection(workflows.options, workflow)}
+                    value={workflow?.value ?? ""}
+                    onValueChange={(value) => {
+                      setSelectedWorkflow(
+                        withSelection(workflows.options, workflow).find(
+                          (item) => item.value === value,
+                        ) ?? null,
+                      );
+                    }}
+                    loading={workflows.state === "loading"}
+                    required
+                  />
+                  <CatalogControls {...workflows} label="versions publiées" />
+                  {workflows.complete && workflows.options.length === 0 ? (
+                    <div>
+                      <p className="space-empty-note">
+                        Publiez une version du workflow dans ce projet.
+                      </p>
+                      {onPublishWorkflow ? (
+                        <Button className="control-button" onPress={onPublishWorkflow}>
+                          Ouvrir les brouillons
+                        </Button>
+                      ) : null}
+                    </div>
                   ) : null}
-                </div>
-              ) : null}
+                </>
+              )}
             </div>
             <div className="space-form-stack">
               <SmartField
@@ -575,25 +609,27 @@ export function WorkflowRunPreparationFields({
           </div>
         </form>
       )}
-      <Button
-        className="control-button"
-        onPress={() => {
-          if (!expert) {
-            setExpertDefaults({
-              workflow: workflow?.workflowId ?? "",
-              version: workflow ? String(workflow.version) : "",
-              definition: workflow?.digest ?? "",
-              mission: mission?.value ?? "",
-              scope: scope ?? "",
-              predecessor: linkedRun?.value ?? "",
-              reason,
-            });
-          }
-          setExpert((value) => !value);
-        }}
-      >
-        {expert ? "Retour à la préparation guidée" : "Mode avancé"}
-      </Button>
+      {!automationSource ? (
+        <Button
+          className="control-button"
+          onPress={() => {
+            if (!expert) {
+              setExpertDefaults({
+                workflow: workflow?.workflowId ?? "",
+                version: workflow ? String(workflow.version) : "",
+                definition: workflow?.digest ?? "",
+                mission: mission?.value ?? "",
+                scope: scope ?? "",
+                predecessor: linkedRun?.value ?? "",
+                reason,
+              });
+            }
+            setExpert((value) => !value);
+          }}
+        >
+          {expert ? "Retour à la préparation guidée" : "Mode avancé"}
+        </Button>
+      ) : null}
     </div>
   );
 }

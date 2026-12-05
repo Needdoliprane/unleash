@@ -27,6 +27,9 @@ import {
   readOptionalString,
   readString,
 } from "../../spaces/shared";
+import type { AutomationRunSource } from "../WorkflowRunPreparationFields";
+import { WorkflowRunCreateForm } from "../WorkflowRunCreateForm";
+import { WorkflowRunViewer } from "../WorkflowRunPanel";
 import { SmartField } from "../SmartField";
 import { PublishedWorkflowGraph } from "./PublishedWorkflowGraph";
 import { workflowLabel } from "./workflowGraphModel";
@@ -139,6 +142,21 @@ export function AutomationDataTools({
   parameters: Record<string, unknown>;
   modelPolicy: string | null;
 }) {
+  const publishing = useRef<{ entry: string; version: number } | null>(null);
+  const [discoveryReceipt, setDiscoveryReceipt] = useState("");
+  const [leftSource, setLeftSource] = useState("");
+  const [rightSource, setRightSource] = useState("");
+  const [joinKey, setJoinKey] = useState("id");
+  const [compareColumns, setCompareColumns] = useState("qty,currency");
+  const [validatedData, setValidatedData] = useState<{
+    revision: string;
+    version: string;
+    mode: string;
+  } | null>(null);
+  const validating = useRef<typeof validatedData>(null);
+  const [importedContent, setImportedContent] = useState<string | null>(null);
+  const importingContent = useRef<string | null>(null);
+  const [consultedRun, setConsultedRun] = useState<string | null>(null);
   const [csvPath, setCsvPath] = useState("");
   const [knownPaths, setKnownPaths] = useState<readonly string[]>([]);
   const [csvFileReadError, setCsvFileReadError] = useState<string | null>(null);
@@ -228,6 +246,40 @@ export function AutomationDataTools({
         ? "supervised"
         : "replay";
 
+  const workflowRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      workflowVersionId && projectId
+        ? { project_id: projectId, payload: { workflow_version_id: workflowVersionId } }
+        : null,
+    [projectId, workflowVersionId],
+  );
+  const workflowRead = useIpcRead(transport, "GetWorkflowVersion", workflowRequest, asRecord);
+  const workflowDigest =
+    workflowRead.state === "ready" ? readString(workflowRead.data, "content_hash") : "";
+  const dataReady =
+    validatedData?.revision === dataRevisionId &&
+    validatedData.version === targetVersionId &&
+    validatedData.mode === targetMode &&
+    importedContent === csvContent;
+  const runSource: AutomationRunSource | null =
+    dataReady &&
+    version &&
+    selectedVersion &&
+    workflowVersionId &&
+    workflowDigest &&
+    (targetMode === "replay" || targetMode === "supervised")
+      ? {
+          id: targetVersionId,
+          version: selectedVersion.version,
+          digest: readString(version, "content_hash"),
+          mode: targetMode,
+          dataRevisionRef: dataRevisionId,
+          workflowVersionId,
+          workflowDigest,
+          label: `${workflowLabel(selectedVersion.id)} · v${String(selectedVersion.version)}`,
+        }
+      : null;
+
   const draftRequest = useMemo<GuiQueryInput | null>(
     () =>
       projectId && isValidUuid(automationDraftRef)
@@ -268,6 +320,10 @@ export function AutomationDataTools({
       setAutomationDraftId(receipt.aggregate_id);
       setAutomationDraftRef(receipt.aggregate_id);
       setAutomationId(receipt.aggregate_id);
+    } else if (operation === "PublishAutomationVersion" && publishing.current) {
+      setCatalogVersion(`${publishing.current.entry}@${String(publishing.current.version)}`);
+      setAutomationVersionId("");
+      setModeKey("");
     } else if (operation === "ImportAutomationData") {
       const drId = receipt.result_ref?.startsWith("automation-data:")
         ? receipt.result_ref.slice("automation-data:".length).trim()
@@ -277,6 +333,8 @@ export function AutomationDataTools({
         const imported = csvPath.trim();
         if (!wasInline && imported) setKnownPaths((paths) => [...new Set([...paths, imported])]);
         setDataRevisionId(drId);
+        setImportedContent(importingContent.current);
+        setValidatedData(null);
         if (wasInline) setParentDataRevisionId(drId);
         setCsvRevisionQueryError(null);
         void transport
@@ -296,6 +354,7 @@ export function AutomationDataTools({
           });
       }
     } else if (operation === "ValidateAutomationData" && dataRevisionId) {
+      setValidatedData(validating.current);
       void transport
         .executeQuery("GetAutomationDataRevision", {
           project_id: projectId,
@@ -748,6 +807,7 @@ export function AutomationDataTools({
                     importPayload.correction_provenance_ref = correctionProvenance.trim();
                   }
                   inlineImport.current = true;
+                  importingContent.current = csvContent;
                   void cmd.submit("ImportAutomationData", {
                     projectId,
                     aggregateId: newUuid(),
@@ -924,6 +984,7 @@ export function AutomationDataTools({
               return;
             }
             inlineImport.current = false;
+            importingContent.current = csvContent;
             void cmd.submit("ImportAutomationData", {
               projectId,
               aggregateId: newUuid(),
@@ -942,6 +1003,11 @@ export function AutomationDataTools({
             if (!projectId || !dataRevisionId.trim() || !targetVer) {
               return;
             }
+            validating.current = {
+              revision: dataRevisionId,
+              version: targetVersionId,
+              mode: targetMode,
+            };
             void cmd.submit("ValidateAutomationData", {
               projectId,
               aggregateId: newUuid(),
@@ -985,8 +1051,88 @@ export function AutomationDataTools({
         </Button>
       </div>
 
+      {runSource && projectId ? (
+        <WorkflowRunCreateForm
+          key={`${runSource.id}/${runSource.dataRevisionRef}`}
+          transport={transport}
+          projectId={projectId}
+          automationSource={runSource}
+          onConfirmed={() => {
+            setConsultedRun(null);
+          }}
+          onConsult={setConsultedRun}
+        />
+      ) : null}
+      {consultedRun && projectId ? (
+        <WorkflowRunViewer
+          transport={transport}
+          projectId={projectId}
+          runId={consultedRun}
+          daemonReady
+        />
+      ) : null}
       <details className="q20-tech-details">
         <summary>Brouillon, publication et références avancées</summary>
+        <p>
+          La publication exige une découverte préalable, une validation et une évaluation réussie du
+          brouillon.
+        </p>
+        <label className="space-field">
+          Reçu de découverte préalable
+          <input
+            className="control-input"
+            value={discoveryReceipt}
+            onChange={(event) => {
+              setDiscoveryReceipt(event.currentTarget.value);
+            }}
+          />
+        </label>
+        {template === "template.reconcile-csv" ? (
+          <div className="space-form-grid">
+            <label className="space-field">
+              Source CSV gauche
+              <input
+                className="control-input"
+                value={leftSource}
+                onChange={(event) => {
+                  setLeftSource(event.currentTarget.value);
+                }}
+                placeholder="ventes.csv"
+              />
+            </label>
+            <label className="space-field">
+              Source CSV droite
+              <input
+                className="control-input"
+                value={rightSource}
+                onChange={(event) => {
+                  setRightSource(event.currentTarget.value);
+                }}
+                placeholder="factures.csv"
+              />
+            </label>
+            <label className="space-field">
+              Colonne de rapprochement
+              <input
+                className="control-input"
+                value={joinKey}
+                onChange={(event) => {
+                  setJoinKey(event.currentTarget.value);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              Colonnes à comparer
+              <input
+                className="control-input"
+                value={compareColumns}
+                onChange={(event) => {
+                  setCompareColumns(event.currentTarget.value);
+                }}
+              />
+            </label>
+          </div>
+        ) : null}
         <div className="space-form-grid">
           <SmartField
             label="Identifiant du brouillon"
@@ -1076,11 +1222,31 @@ export function AutomationDataTools({
                 payload: {
                   entry_id: automationEntryId.trim(),
                   origin_kind: "manual",
+                  ...(discoveryReceipt.trim()
+                    ? { discovery_receipt_id: discoveryReceipt.trim() }
+                    : {}),
                   supported_modes: ["replay"],
                   content: JSON.stringify({
                     template_id: template,
                     goal,
-                    parameters,
+                    parameters:
+                      template === "template.reconcile-csv" && leftSource && rightSource
+                        ? {
+                            ...parameters,
+                            left_source: leftSource,
+                            right_source: rightSource,
+                            join_key: joinKey,
+                            compare_columns: compareColumns
+                              .split(",")
+                              .map((column) => column.trim())
+                              .filter(Boolean),
+                            amount_columns: [],
+                            separator: "comma",
+                            duplicate_policy: "block",
+                            max_items: 100,
+                            max_bytes: 1048576,
+                          }
+                        : parameters,
                   }),
                 },
               });
@@ -1090,14 +1256,35 @@ export function AutomationDataTools({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!projectId || !canEvaluateDraft || commandBusy}
+            onPress={() => {
+              if (projectId && canEvaluateDraft)
+                void cmd.submit("ValidateAutomationDraft", {
+                  projectId,
+                  aggregateId: evalId,
+                  expectedRevision: evalRevision,
+                  payload: {},
+                });
+            }}
+          >
+            Valider le brouillon d’automatisation
+          </Button>
+          <Button
+            className="control-button"
             isDisabled={!projectId || !evalId || !evalRevision || commandBusy}
             onPress={() => {
               if (!projectId || !evalId || !evalRevision) return;
+              const entry = readString(evalDraft ?? {}, "entry_id");
+              const previousVersion = Math.max(
+                0,
+                ...catalog.filter((row) => row.id === entry).map((row) => row.version),
+              );
+              publishing.current = { entry, version: previousVersion + 1 };
               void cmd.submit("PublishAutomationVersion", {
                 projectId,
                 aggregateId: evalId,
                 expectedRevision: evalRevision,
-                payload: {},
+                payload: { expected_previous_version: previousVersion },
               });
             }}
           >
