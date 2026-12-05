@@ -123,11 +123,8 @@ fn setup_with_forbidden(
         CallerAuthority{actor_id:profile::actor(),role:CallerRole::HumanOperator},|_|Ok(())).unwrap();
     (store, dir)
 }
-fn ask(
-    store: &UnleashStore,
-    id: u128,
-) -> Result<unleash_store::conversations::SendHumanMessageResult, StoreError> {
-    let request = SendHumanMessageRequest {
+fn message_request(store: &UnleashStore, id: u128) -> SendHumanMessageRequest {
+    SendHumanMessageRequest {
         actor_id: profile::actor(),
         command_id: CommandId::from_u128(id),
         request_id: RequestId::from_u128(id),
@@ -146,7 +143,22 @@ fn ask(
         visible_to_n2: true,
         needs_processing: false,
         scheduled_invocation_id: None,
-    };
+    }
+}
+fn ask(
+    store: &UnleashStore,
+    id: u128,
+) -> Result<unleash_store::conversations::SendHumanMessageResult, StoreError> {
+    ask_with_processing(store, id, false)
+}
+fn ask_with_processing(
+    store: &UnleashStore,
+    id: u128,
+    needs_processing: bool,
+) -> Result<unleash_store::conversations::SendHumanMessageResult, StoreError> {
+    let mut request = message_request(store, id);
+    request.needs_processing = needs_processing;
+    request.audience = MessageAudience::N2Visible;
     let assistant: ConversationAssistantRequest =
         serde_json::from_value(json!({"profile_id":profile::PROFILE,"profile_version":1,
         "model_policy":"allowed_bounded","max_output_tokens":128,"timeout_ms":60000}))
@@ -235,6 +247,24 @@ fn t_chat_dormant_bootstrap_source_zero_calls_overrides_client_allowed() {
         (turns, dispatches),
         (0, 0),
         "client allowed cannot activate a forbidden source"
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn t_chat_explicit_assistant_is_the_only_execution_even_for_notification_audience() {
+    let (store, _dir) = setup(true);
+    let result = ask_with_processing(&store, 53, true).unwrap();
+    assert!(
+        !result.message.needs_processing,
+        "model turn must not also wake the historical worker"
+    );
+    let (turns,invocations,chains):(i64,i64,i64)=store.read_snapshot(|db,_|Ok(db.query_row(
+        "SELECT (SELECT count(*) FROM conversation_turns),(SELECT count(*) FROM invocations),(SELECT count(*) FROM decision_chains)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)).unwrap();
+    assert_eq!(
+        (turns, invocations, chains),
+        (1, 1, 0),
+        "one explicit text request has one durable conversational invocation"
     );
     store.shutdown().unwrap();
 }

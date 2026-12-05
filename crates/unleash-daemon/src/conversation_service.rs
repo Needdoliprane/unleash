@@ -394,10 +394,11 @@ async fn prepare_request(
             observed.identity.clone(),
         )
         .map_err(|_| invalid("inference_locality_unknown"))?;
-        let endpoint = destination.normalized_endpoint().to_owned();
-        let show_endpoint = endpoint
-            .strip_suffix("/api/chat")
-            .map(|base| format!("{base}/api/show"))
+        let endpoint = destination
+            .user_managed_local_ollama_chat_endpoint()
+            .ok_or_else(|| invalid("inference_locality_unknown"))?;
+        let show_endpoint = destination
+            .user_managed_local_ollama_show_endpoint()
             .ok_or_else(|| invalid("inference_locality_unknown"))?;
         let show = unleash_model_router::ollama_transport::verify_local_ollama_show(
             &show_endpoint,
@@ -478,8 +479,20 @@ async fn prepare_request(
         ProviderAuthentication::SecretRef { secret_ref } => Some(secret_ref.clone()),
         _ => return Err(invalid("conversation_auth_unsupported")),
     };
+    let endpoint = match dialect {
+        ConversationDialect::OpenaiResponses => destination.remote_dialect_endpoint(
+            unleash_protocol::provider_probe::RemoteProbeDialect::OpenaiResponses,
+        ),
+        ConversationDialect::AnthropicMessages => destination.remote_dialect_endpoint(
+            unleash_protocol::provider_probe::RemoteProbeDialect::AnthropicMessages,
+        ),
+        ConversationDialect::OpenaiChatCompletions => {
+            destination.remote_chat_completions_endpoint()
+        }
+    }
+    .ok_or_else(|| invalid("conversation_remote_request_invalid"))?;
     FrozenRemoteConversationRequest::new(
-        destination.normalized_endpoint(),
+        &endpoint,
         provider,
         dialect,
         payload.model(),

@@ -4,6 +4,10 @@ use crate::{BrokerCause, BrokerIntent, DaemonStateRow, StoreError};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{ActionOrigin, TimestampMs};
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validate one closed model intent against its pinned context and live execution lease"
+)]
 pub(crate) fn validate_intent(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
@@ -101,16 +105,18 @@ pub(crate) fn validate_intent(
         .get("resource_refs")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("conversation_resources_missing"))?;
-    if resources.len() != 2
-        || resources[0]
-            != json!({"kind":"model_target","value":{"provider":provider,"model_id":context.profile.payload.model(),"locality":context.profile.payload.locality()}})
+    let [model_resource, network_resource] = resources.as_slice() else {
+        return Err(invalid("conversation_model_target_mismatch"));
+    };
+    if model_resource
+        != &json!({"kind":"model_target","value":{"provider":provider,"model_id":context.profile.payload.model(),"locality":context.profile.payload.locality()}})
     {
         return Err(invalid("conversation_model_target_mismatch"));
     }
-    let network = resources[1]
+    let network = network_resource
         .get("value")
         .ok_or_else(|| invalid("conversation_endpoint_missing"))?;
-    if resources[1].get("kind") != Some(&json!("network_endpoint"))
+    if network_resource.get("kind") != Some(&json!("network_endpoint"))
         || network.get("host") != Some(&json!(destination.host()))
         || network.get("port") != Some(&json!(destination.port()))
         || network.as_object().is_none_or(|o| o.len() != 3)

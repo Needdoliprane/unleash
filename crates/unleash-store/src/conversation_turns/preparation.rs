@@ -111,6 +111,10 @@ impl UnleashStore {
     /// # Errors
     /// Refuses forbidden source policy, mismatched scope, unavailable profile, active turn,
     /// oversized history and an obsolete or blocked principal.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Retain source, profile and complete history from one consistent snapshot before publication"
+    )]
     pub fn prepare_conversation_turn(
         &self,
         req: &SendHumanMessageRequest,
@@ -141,10 +145,9 @@ impl UnleashStore {
             let row:Option<(i64,Option<String>,Option<String>)>=conn.query_row(
                 "SELECT revision,project_id,mission_id FROM conversations WHERE conversation_id=?1",
                 [conversation_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            if let Some((_,project,mission))=&row {
-                if project!=&req.project_id.map(|p|p.to_string()) || mission!=&req.mission_id.map(|m|m.to_string()) {
+            if let Some((_,project,mission))=&row
+                && (project!=&req.project_id.map(|p|p.to_string()) || mission!=&req.mission_id.map(|m|m.to_string())) {
                     return Err(StoreError::NotFound("La conversation est hors du contexte demandé.".into()));
-                }
             }
             let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE conversation_id=?1 AND state IN ('queued','running'))",[conversation_id.to_string()],|r|r.get(0))?;
             if active {return Err(StoreError::ContractViolation {reason:None,message:"Une réponse est déjà en cours dans ce fil.".into()});}
@@ -261,12 +264,18 @@ impl UnleashStore {
     /// Atomically append the human message and queue its pinned assistant invocation.
     /// # Errors
     /// Refuses a stale preparation and rolls back the message if any turn invariant fails.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Own the closed command payload at the durable command boundary"
+    )]
     pub fn send_human_message_with_assistant(
         &self,
-        req: SendHumanMessageRequest,
+        mut req: SendHumanMessageRequest,
         request: ConversationAssistantRequest,
         policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
     ) -> Result<SendHumanMessageResult, StoreError> {
+        // The explicit text turn is the sole execution caused by this command.
+        req.needs_processing = false;
         let digest = canonical_sha256(
             &json!({"command_type":"SendHumanMessage","request":req,"assistant_request":request}),
         )?;

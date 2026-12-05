@@ -323,27 +323,32 @@ async fn commit_agent_task_command(
             .resolve_create_agent_caller(&actor_id, &actor_ref)
             .map_err(|e| store_error_to_ipc_error(&e, Some(id)))?;
         if command.command_type == "CreateAgent"
-            && command.payload.get("mode").and_then(Value::as_str) == Some("bootstrap_project_leader")
+            && command.payload.get("mode").and_then(Value::as_str)
+                == Some("bootstrap_project_leader")
         {
             if let Some(allowed_set) = allowed.as_ref()
                 && !command.project_id.is_some_and(|p| allowed_set.contains(&p))
             {
                 return Err(hidden_or_not_found(Some(id)));
             }
-            return store.bootstrap_project_leader(command, authority, |snap| {
-                let creator = orch_hierarchy::CreatorAuthority::HumanOperator;
-                orch_hierarchy::check(&orch_hierarchy::HierarchyMutation::CreateAgent {
-                    new_agent_id: snap.agent_id,
-                    new_level: AgentLevel::NPlus2,
-                    target_project_id: Some(snap.project_id),
-                    organization_parent_id: None,
-                    owner_agent_id: None,
-                    creator: &creator,
-                    mission: None,
-                    ancestor_chain: &[],
-                    proposed_owner_node: None,
-                }).map(|_| ()).map_err(|error| hierarchy_error_to_store(&error))
-            }).map_err(|error| map_store_or_hidden(&error, Some(id)));
+            return store
+                .bootstrap_project_leader(command, authority, |snap| {
+                    let creator = orch_hierarchy::CreatorAuthority::HumanOperator;
+                    orch_hierarchy::check(&orch_hierarchy::HierarchyMutation::CreateAgent {
+                        new_agent_id: snap.agent_id,
+                        new_level: AgentLevel::NPlus2,
+                        target_project_id: Some(snap.project_id),
+                        organization_parent_id: None,
+                        owner_agent_id: None,
+                        creator: &creator,
+                        mission: None,
+                        ancestor_chain: &[],
+                        proposed_owner_node: None,
+                    })
+                    .map(|_| ())
+                    .map_err(|error| hierarchy_error_to_store(&error))
+                })
+                .map_err(|error| map_store_or_hidden(&error, Some(id)));
         }
         if command.command_type == "CreateAgent"
             && looks_like_direct_delegation_payload(&command.payload)
@@ -1995,7 +2000,11 @@ fn project_message(rec: ConversationMessageRecord) -> ConversationMessageProject
     ConversationMessageProjection {
         message_id: rec.message_id.to_string(),
         conversation_id: rec.conversation_id.to_string(),
-        author: if rec.sender_principal_id.starts_with("agent:conversation:") {"assistant".into()} else {rec.sender_principal_id},
+        author: if rec.sender_principal_id.starts_with("agent:conversation:") {
+            "assistant".into()
+        } else {
+            rec.sender_principal_id
+        },
         recipient_agent_id: rec.recipient_agent_id,
         audience: map_message_audience_to_dto(rec.audience),
         body: rec.body_text,
@@ -4509,7 +4518,9 @@ async fn handle_send_human_message(
         .await?;
 
     publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
-    if newly_committed {crate::conversation_service::start_for_receipt(state,receipt.receipt_id);}
+    if newly_committed {
+        crate::conversation_service::start_for_receipt(state, receipt.receipt_id);
+    }
     Ok(receipt)
 }
 
@@ -4627,41 +4638,53 @@ fn execute_send_human_message(
 
     let attachments = build_message_attachments(&payload);
     let visible_to_n2 = store_audience != StoreMessageAudience::Direct;
-    let needs_processing = payload.recipient_agent_id.is_some()
-        || matches!(
-            store_audience,
-            StoreMessageAudience::Direct
-                | StoreMessageAudience::N2Visible
-                | StoreMessageAudience::Mission
-        );
+    let needs_processing = payload.assistant_request.is_none()
+        && (payload.recipient_agent_id.is_some()
+            || matches!(
+                store_audience,
+                StoreMessageAudience::Direct
+                    | StoreMessageAudience::N2Visible
+                    | StoreMessageAudience::Mission
+            ));
 
     if !is_legacy_replay {
         ensure_principal_registered_sync(store, session, cid)?;
     }
     let request = SendHumanMessageRequest {
-                actor_id: session.actor_id.clone(),
-                command_id: cid,
-                request_id: cmd.request_id,
-                authority_generation: cmd.authority_generation,
-                conversation_id: conv_id.or_else(|| payload.assistant_request.as_ref().map(|_| cmd.command_id.as_uuid())),
-                project_id: effective_proj,
-                mission_id: effective_mission,
-                subject_kind,
-                subject_id,
-                title: None,
-                sender_principal_id: session.actor_ref.clone(),
-                recipient_agent_id: payload.recipient_agent_id,
-                audience: store_audience,
-                body_text: payload.body,
-                attachments,
-                visible_to_n2,
-                needs_processing,
-                scheduled_invocation_id: None,
-            };
+        actor_id: session.actor_id.clone(),
+        command_id: cid,
+        request_id: cmd.request_id,
+        authority_generation: cmd.authority_generation,
+        conversation_id: conv_id.or_else(|| {
+            payload
+                .assistant_request
+                .as_ref()
+                .map(|_| cmd.command_id.as_uuid())
+        }),
+        project_id: effective_proj,
+        mission_id: effective_mission,
+        subject_kind,
+        subject_id,
+        title: None,
+        sender_principal_id: session.actor_ref.clone(),
+        recipient_agent_id: payload.recipient_agent_id,
+        audience: store_audience,
+        body_text: payload.body,
+        attachments,
+        visible_to_n2,
+        needs_processing,
+        scheduled_invocation_id: None,
+    };
     let res = match payload.assistant_request {
-        Some(assistant) => store.send_human_message_with_assistant(request, assistant, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY),
-        None => store.send_human_message_with(request, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY),
-    }.map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
+        Some(assistant) => store.send_human_message_with_assistant(
+            request,
+            assistant,
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        ),
+        None => store
+            .send_human_message_with(request, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY),
+    }
+    .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
     let extra_cursors = res.extra_event_cursors;
     let (receipt, newly_committed) =
         finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;

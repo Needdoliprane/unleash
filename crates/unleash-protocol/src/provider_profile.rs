@@ -316,6 +316,22 @@ impl ProviderEndpointDestination {
         self.user_managed_local_ollama_route("/api/show")
     }
 
+    /// Derive the text conversation route of an `OpenAI`-compatible HTTPS origin.
+    /// This grants no probe qualification or dispatch permission.
+    #[must_use]
+    pub fn remote_chat_completions_endpoint(&self) -> Option<String> {
+        if self.scheme != "https" {
+            return None;
+        }
+        let mut endpoint = Url::parse(&self.normalized_endpoint).ok()?;
+        match endpoint.path() {
+            "/" | "/v1" => endpoint.set_path("/v1/chat/completions"),
+            "/v1/chat/completions" => {}
+            _ => return None,
+        }
+        Some(endpoint.to_string())
+    }
+
     /// Dérive la route native d'un dialecte distant qualifié sur l'origine HTTPS exacte.
     ///
     /// Accepte une URL à la racine, au préfixe `/v1` ou déjà sur cette route. Aucune résolution

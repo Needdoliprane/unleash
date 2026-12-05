@@ -63,6 +63,10 @@ fn release_execution(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Conclude receipt, message, budget and execution hold in one atomic writer transaction"
+)]
 pub(crate) fn finish_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -140,10 +144,7 @@ pub(crate) fn finish_tx(
         tx.execute("UPDATE invocation_attempts SET state='reconciling' WHERE invocation_id=?1 AND state IN ('admitted','running')",[context.invocation_id.to_string()])?;
     } else {
         release_execution(tx, now, &context)?;
-        if !dispatched {
-            tx.execute("UPDATE actions SET state='denied',revision=revision+1,updated_at_ms=?2 WHERE action_id=?1 AND state IN ('prepared','authorizing','authorized','approval_required')",params![context.action_id.to_string(),now.as_i64()])?;
-            crate::budgets::tx_release_action_budget_if_open(tx, context.action_id)?;
-        } else {
+        if dispatched {
             // A billable dispatch without an exact native price/usage keeps the conservative reserve
             // charged, rather than inventing zero consumption.
             let maximum:Option<i64>=tx.query_row("SELECT MAX(reserved_micros) FROM budget_reservations WHERE action_id=?1 AND state IN ('held','unknown')",[context.action_id.to_string()],|r|r.get(0))?;
@@ -156,6 +157,9 @@ pub(crate) fn finish_tx(
                     ),
                 )?;
             }
+        } else {
+            tx.execute("UPDATE actions SET state='denied',revision=revision+1,updated_at_ms=?2 WHERE action_id=?1 AND state IN ('prepared','authorizing','authorized','approval_required')",params![context.action_id.to_string(),now.as_i64()])?;
+            crate::budgets::tx_release_action_budget_if_open(tx, context.action_id)?;
         }
         tx.execute("UPDATE invocation_attempts SET state=?2,ended_at_ms=?3 WHERE invocation_id=?1 AND state IN ('admitted','running','reconciling')",
    params![context.invocation_id.to_string(),if success {"ended"}else{"failed"},now.as_i64()])?;
@@ -297,6 +301,10 @@ impl UnleashStore {
     /// This internal Rust port is never exposed as a client command.
     /// # Errors
     /// Refuses an unrelated endpoint, executable identity or stale observation.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Consume the native show evidence at its one-shot durable adoption boundary"
+    )]
     pub fn adopt_conversation_local_attestation(
         &self,
         turn: Uuid,

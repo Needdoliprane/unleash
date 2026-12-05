@@ -38,7 +38,7 @@ pub struct ConversationTurnContext {
     pub conversation_id: Uuid,
     /// Genuine assistant execution identity.
     pub invocation_id: InvocationId,
-    /// Stable chat agent, visible through ListAgents.
+    /// Stable chat agent, visible through `ListAgents`.
     pub agent_id: AgentId,
     /// Durable primary session of that agent.
     pub session_id: SessionId,

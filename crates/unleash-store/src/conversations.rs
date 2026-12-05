@@ -1277,7 +1277,9 @@ pub(crate) fn tx_send_human_message(
         extra_event_cursors,
     };
     if let Some(prepared) = assistant {
-        crate::conversation_turns::preparation::insert_turn(tx, config, now_ms, req, &result, prepared)?;
+        crate::conversation_turns::preparation::insert_turn(
+            tx, config, now_ms, req, &result, prepared,
+        )?;
     }
     Ok(result)
 }
@@ -1402,7 +1404,15 @@ fn upsert_conversation_tx(
         Ok((conv_id, next_rev, conv.project_id))
     } else {
         let initial_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
-        let title = req.title.clone().unwrap_or_else(|| req.body_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
+        let title = req.title.clone().unwrap_or_else(|| {
+            req.body_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect()
+        });
         tx.execute(
             "INSERT INTO conversations(
                 conversation_id, project_id, mission_id, subject_kind, subject_id,
@@ -2271,7 +2281,9 @@ fn read_conversation_conn(
             map_conversation_row,
         )
         .optional()?;
-    let mut record = row.ok_or_else(|| StoreError::NotFound(format!("conversation {conversation_id} introuvable")))?;
+    let mut record = row.ok_or_else(|| {
+        StoreError::NotFound(format!("conversation {conversation_id} introuvable"))
+    })?;
     record.last_message_preview = conversation_preview(conn, conversation_id)?;
     Ok(record)
 }
@@ -2306,7 +2318,10 @@ fn read_conversation_detail_conn(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let next_offset = compute_next_offset(offset, messages.len(), total);
-    let ids = messages.iter().map(|message| message.message_id).collect::<Vec<_>>();
+    let ids = messages
+        .iter()
+        .map(|message| message.message_id)
+        .collect::<Vec<_>>();
     let assistant_turns = crate::conversation_turns::read_turns(conn, query.conversation_id, &ids)?;
     Ok(ConversationDetail {
         assistant_turns,
@@ -2353,7 +2368,9 @@ fn list_conversations_conn(
             map_conversation_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    for item in &mut items { item.last_message_preview = conversation_preview(conn, item.conversation_id)?; }
+    for item in &mut items {
+        item.last_message_preview = conversation_preview(conn, item.conversation_id)?;
+    }
     let next_offset = compute_next_offset(offset, items.len(), total);
     Ok(ConversationPage {
         items,
@@ -2827,8 +2844,10 @@ fn map_agent_row(
     Ok((|| -> Result<AgentSummaryRecord, StoreError> {
         let agent_id: AgentId = agent_id.parse()?;
         let project_id: Option<ProjectId> = project.map(|s| s.parse()).transpose()?;
-        let (governance, global_governance) = crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
-        let role_version_id = crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
+        let (governance, global_governance) =
+            crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
+        let role_version_id =
+            crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
         Ok(AgentSummaryRecord {
             role_version_id,
             governance,
