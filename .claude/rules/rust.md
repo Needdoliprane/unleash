@@ -79,11 +79,11 @@ Voir aussi [les règles de test](testing.md).
 
 ## Exécution locale dans Docker
 
-Exécuter les compilations, tests, commandes `cargo`, `rustc`, `rustfmt`, Clippy, rustdoc et binaires de vérification dans le [banc partagé](../../tools/bench/README.md). Le renderer utilise le même banc. Depuis n’importe quel worktree, appeler le `tools/bench/bench.sh` du dépôt canonique avec le sélecteur `shared`. L’image de référence est `unleash-bench:1.94.1-bookworm-20261124` (Linux ARM64, toolchain Rust 1.94.1). Réutiliser ses volumes `/cargo-home` et `/cargo-target` et son magasin pnpm `/opt/pnpm-store`.
+Exécuter les compilations, tests, commandes `cargo`, `rustc`, `rustfmt`, Clippy, rustdoc et binaires de vérification dans le [banc partagé](../../tools/bench/README.md) (`unleash-bench-m4b-20261125`), en chargeant [tools/bench/env.sh](../../tools/bench/env.sh). Réutiliser **un seul** cache de compilation Rust (`CARGO_TARGET_DIR=/cargo-target/shared`, `CARGO_HOME=/cargo-home`, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`) et un seul magasin pnpm (`/opt/pnpm-store` dans Docker, `/Volumes/Home/MacStudioData/Caches/pnpm-store` sur l’hôte). Ne jamais créer de copies privées `target-*`, de conteneurs QA jetables ni de copies `node_modules` par sous-agent ou sous `~/audits/`.
 
-Donner à chaque chantier un label de source distinct et transférer son commit exact. Grouper les contrôles d’un même SHA et du même profil pour garder les dépendances et les bibliothèques locales chaudes. Le banc sérialise la compilation jusqu’à la fin des tests et invalide les artefacts locaux lors d’un changement d’arbre. Vérifier le SHA et le terminal dans chaque journal. ROOT coordonne les changements du banc et constate la fin d’usage avant tout retrait.
+Donner à chaque chantier un dossier source `/work/<label>` nettoyé immédiatement après usage, tout en partageant `/cargo-target/shared` sérialisé par verrou (`flock /tmp/unleash-cargo.lock` ou verrou `tools/bench/bench.sh`). Vérifier le SHA et l’état propre des caches (`sh tools/bench/clean-caches.sh --status`) avant clôture.
 
-Le dépôt est sur SMB. Placer aussi les bases SQLite, sockets, PTY et dépôts Git de test dans l’espace temporaire du conteneur. Pour les validations propres à Darwin, utiliser un runner macOS dédié. Si l’environnement nécessaire est indisponible, consigner le contrôle comme non exécuté et poursuivre les contrôles indépendants.
+Le dépôt est sur SMB. Placer aussi les bases SQLite, sockets, PTY et dépôts Git de test dans l’espace temporaire du conteneur. Pour les validations propres à Darwin sur l’hôte, utiliser l’unique `CARGO_TARGET_DIR=/Volumes/Home/MacStudioData/Caches/unleash-cargo-target` (jamais `target/` sur SMB ou dans `~/audits/`). Si l’environnement nécessaire est indisponible, consigner le contrôle comme non exécuté et poursuivre les contrôles indépendants.
 
 ## Commandes de vérification obligatoires
 
