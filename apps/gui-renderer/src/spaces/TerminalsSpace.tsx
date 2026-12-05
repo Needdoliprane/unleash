@@ -22,6 +22,7 @@ import {
   decodeProcesses,
   decodeRecovery,
   decodeTerminalLog,
+  formatProcessObservationTime,
   formatProcessState,
   isActiveProcessState,
   processSessionOptions,
@@ -133,6 +134,7 @@ export function TerminalsSpace({
       null
     );
   }, [processesRead, selectedProcessUuid, externalSelection.target]);
+  const lastObservation = formatProcessObservationTime(selectedProcess?.lastObservedAtMs ?? null);
 
   const terminalKey = selectedProcess
     ? `${activeProject ?? ""}:${selectedProcess.processRunUuid}:${String(selectedProcess.fence)}`
@@ -335,10 +337,19 @@ export function TerminalsSpace({
               aria-atomic="true"
               aria-label="État de la session"
             >
-              <span className="badge">{formatProcessState(selectedProcess.state)}</span>
+              <span className="badge">
+                Dernier état observé : {formatProcessState(selectedProcess.state)}
+              </span>
+              {lastObservation ? (
+                <span>
+                  Observé le <time dateTime={lastObservation.iso}>{lastObservation.label}</time>
+                </span>
+              ) : (
+                <span>Heure d’observation inconnue</span>
+              )}
               {isProcessActive ? (
                 <span className={hasControlLease ? "badge" : "badge badge-attention"}>
-                  {hasControlLease ? "Bail référencé" : "Contrôle requis"}
+                  Contrôle terminal : {hasControlLease ? "bail référencé" : "requis"}
                 </span>
               ) : null}
             </div>

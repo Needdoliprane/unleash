@@ -24,6 +24,7 @@ export type ProcessRow = {
   readonly actionRevision: number | null;
   readonly nextInputSeq: number;
   readonly state: string;
+  readonly lastObservedAtMs: number | null;
 };
 
 type LogPage = {
@@ -71,6 +72,16 @@ export function formatProcessState(state: string): string {
   }
 }
 
+export function formatProcessObservationTime(
+  value: number | null,
+): { iso: string; label: string } | null {
+  if (value === null) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  const iso = date.toISOString();
+  return { iso, label: iso.replace("T", " ").replace("Z", " UTC") };
+}
+
 export function decodeProcesses(value: unknown): ProcessRow[] {
   return decodeRecordList(value, ["processes", "items"]).map((rec, idx) => {
     const terminalId = readOptionalString(rec, "terminal_id");
@@ -96,6 +107,7 @@ export function decodeProcesses(value: unknown): ProcessRow[] {
       actionRevision: readOptionalNumber(rec, "revision"),
       nextInputSeq: readNumber(rec, "next_input_seq", 1),
       state: readOptionalString(rec, "state") ?? "unknown",
+      lastObservedAtMs: readOptionalNumber(rec, "last_observed_at_ms"),
     };
   });
 }
@@ -107,7 +119,7 @@ function compactReference(id: string): string {
 export function processSessionOptions(processes: readonly ProcessRow[]) {
   const options = processes.map((process, index) => ({
     label: process.label ?? `Session ${String(index + 1)}`,
-    description: formatProcessState(process.state),
+    description: `Dernier état observé : ${formatProcessState(process.state)}`,
     value: process.processRunUuid,
     keywords: [process.worktree, process.processRunUuid, process.directory],
     reference: compactReference(process.terminalId ?? process.processRunUuid),

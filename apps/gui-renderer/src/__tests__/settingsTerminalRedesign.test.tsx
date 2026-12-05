@@ -473,8 +473,12 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     render(<TerminalsSpace transport={transport} />);
     const sessions = await screen.findByRole("combobox", { name: "Session" });
     expect(sessions).toHaveValue("atelier-actif");
-    expect(screen.getByText("En cours", { exact: true })).toBeVisible();
-    expect(screen.getByText("Bail référencé", { exact: true })).toBeVisible();
+    expect(screen.getByRole("status", { name: "État de la session" })).toHaveTextContent(
+      "Dernier état observé : En cours",
+    );
+    expect(screen.getByRole("status", { name: "État de la session" })).toHaveTextContent(
+      "Contrôle terminal : bail référencé",
+    );
     expect(screen.getByTestId("terminals-pty-input")).toBeEnabled();
     expect(screen.queryByText("Lecture seule", { exact: true })).not.toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Vue émulateur terminal" })).toBeVisible();
@@ -523,13 +527,17 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
 
     await chooseSession("atelier-sans-statut");
-    expect(screen.getByText("État inconnu", { exact: true })).toBeVisible();
+    expect(screen.getByRole("status", { name: "État de la session" })).toHaveTextContent(
+      "Dernier état observé : État inconnu",
+    );
     expect(screen.getByRole("button", { name: "Prendre le contrôle" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Arrêter le processus" })).toBeDisabled();
     expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
 
     await chooseSession("atelier-a-verifier");
-    expect(screen.getByText("Identité à vérifier", { exact: true })).toBeVisible();
+    expect(screen.getByRole("status", { name: "État de la session" })).toHaveTextContent(
+      "Dernier état observé : Identité à vérifier",
+    );
     expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Prendre le contrôle" }));
     expect(transport.commands("AcquireTerminal")).toHaveLength(1);
