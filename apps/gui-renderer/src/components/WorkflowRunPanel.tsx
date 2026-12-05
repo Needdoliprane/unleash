@@ -543,7 +543,7 @@ function RunDetail({
                   void sendRunControl("PauseRun");
                 }}
               >
-                Pause Run
+                Mettre en pause
               </Button>
             ) : (
               <Button
@@ -553,7 +553,7 @@ function RunDetail({
                   void sendRunControl("ResumeRun");
                 }}
               >
-                Reprendre Run
+                Reprendre l’exécution
               </Button>
             )}
             <Button
@@ -563,7 +563,7 @@ function RunDetail({
                 void sendRunControl("CancelRun");
               }}
             >
-              Annuler Run
+              Annuler l’exécution
             </Button>
           </div>
         ) : null}

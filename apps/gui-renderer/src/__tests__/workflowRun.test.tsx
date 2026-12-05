@@ -175,7 +175,7 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
   render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
 
   await consultRun(user);
-  await user.click(await screen.findByRole("button", { name: "Annuler Run" }));
+  await user.click(await screen.findByRole("button", { name: "Annuler l’exécution" }));
 
   await waitFor(() => {
     expect(cancel).toHaveBeenCalledTimes(1);

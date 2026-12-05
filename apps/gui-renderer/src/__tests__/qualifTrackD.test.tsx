@@ -904,7 +904,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
 
     // PauseRun retente automatiquement après RevisionConflict
-    await user.click(screen.getByRole("button", { name: /^Pause Run$/i }));
+    await user.click(screen.getByRole("button", { name: "Mettre en pause" }));
     await waitFor(() => {
       expect(transport.commands("PauseRun")).toHaveLength(3);
     });
@@ -917,7 +917,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
     // PauseRun sur OutcomeUnknown -> classifié Issue inconnue + réconciliation GetCommandReceipt
     triggerOutcomeUnknown = true;
-    await user.click(screen.getByRole("button", { name: /^Pause Run$/i }));
+    await user.click(screen.getByRole("button", { name: "Mettre en pause" }));
     const feedbackBox = await screen.findByTestId("run-control-feedback");
     await waitFor(() => {
       expect(feedbackBox).toHaveTextContent(/Issue inconnue — réconciliation requise/i);

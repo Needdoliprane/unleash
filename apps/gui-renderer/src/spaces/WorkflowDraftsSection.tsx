@@ -1155,7 +1155,7 @@ export function WorkflowDraftsSection({
               void sendRunControlWithRetry("PauseRun", selectedRun);
             }}
           >
-            Pause Run
+            Mettre en pause
           </Button>
           <Button
             className="control-button"
@@ -1167,7 +1167,7 @@ export function WorkflowDraftsSection({
               void sendRunControlWithRetry("ResumeRun", selectedRun);
             }}
           >
-            Reprendre Run
+            Reprendre l’exécution
           </Button>
           <Button
             className="control-button"
@@ -1179,7 +1179,7 @@ export function WorkflowDraftsSection({
               void sendRunControlWithRetry("CancelRun", selectedRun);
             }}
           >
-            Annuler Run
+            Annuler l’exécution
           </Button>
         </div>
       </details>

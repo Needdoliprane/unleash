@@ -10,6 +10,9 @@ from playwright.sync_api import expect
 
 from browser_runtime import BENCH, BIN, PROJECT, command, query, submit
 
+RUN_CONTROL_LABELS = ("Mettre en pause", "Reprendre l’exécution", "Annuler l’exécution")
+BASELINE_RUN_CONTROL_LABELS = ("Pause Run", "Reprendre Run", "Annuler Run")
+
 TUI_SOURCE = 'import fcntl,json,os,pty,re,select,struct,subprocess,sys,termios,time\n__TERMINAL_SCREEN_SOURCE__\ndef inspect(socket, run_id, expected, version):\n    master, slave = pty.openpty()\n    raw = bytearray()\n    child = None\n    size = (45, 170)\n    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))\n\n    def screen():\n        return "\\n".join(terminal_lines(raw.decode("utf-8", "replace"), size[1], size[0]))\n\n    def wait(match):\n        deadline = time.monotonic() + 4\n        while time.monotonic() < deadline and child.poll() is None:\n            current = screen()\n            if match(current):\n                return current\n            if select.select([master], [], [], 0.05)[0]:\n                raw.extend(os.read(master, 65536))\n        visible = "\\n".join(line for line in screen().splitlines() if line)\n        raise RuntimeError(visible[:2200])\n\n    try:\n        child = subprocess.Popen(\n            ["__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", "--socket", socket, "tui"],\n            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,\n            env={**os.environ, "TERM": "xterm-256color"},\n        )\n        os.close(slave)\n        slave = None\n        wait(lambda screen: "Vue d’ensemble" in screen or "Vue d\'ensemble" in screen or "Projets" in screen)\n        os.write(master, b"5")\n        current = wait(lambda screen: "Choisir un projet" in screen and \'__PROJECT_ID__\' in screen)\n\n        def contents(frame):\n            return (line.removeprefix("│").removesuffix("│").strip()\n                    for line in frame.splitlines())\n\n        def selected(frame, value):\n            return any(line.startswith("> ") and value in line for line in contents(frame))\n\n        if not selected(current, \'__PROJECT_ID__\'):\n            os.write(master, b"j")\n            wait(lambda frame: selected(frame, \'__PROJECT_ID__\'))\n        os.write(master, b"\\r")\n\n        def rows(frame):\n            return [(match[1], match[2]) for line in contents(frame) if\n                    (match := re.match(r"^(> )?([0-9a-f-]{36}) [·|] ", line))]\n\n        current = wait(lambda frame: any(value == run_id for _, value in rows(frame)))\n        run_rows = rows(current)\n        cursor = next(index for index, (marker, _) in enumerate(run_rows) if marker)\n        target = next(index for index, (_, value) in enumerate(run_rows) if value == run_id)\n        for index in range(cursor, target, 1 if cursor <= target else -1):\n            step = 1 if index < target else -1\n            os.write(master, b"j" if step == 1 else b"k")\n            next_run = run_rows[index + step][1]\n            wait(lambda frame: selected(frame, next_run))\n        os.write(master, b"\\r")\n        final = wait(lambda frame: "Run : " + run_id in frame and\n                     expected + " · mission" in frame and\n                     "Version engagée : " + version in frame)\n        os.write(master, b"q")\n        child.wait(timeout=4)\n        print(json.dumps({"socket":socket,"run_id":run_id,"expected":expected,"version":version,\n            "state_read":True,"exit":child.returncode,"screen":final},ensure_ascii=False))\n        return 0 if child.returncode == 0 else 1\n    finally:\n        if child is not None and child.poll() is None:\n            child.terminate()\n            try:\n                child.wait(timeout=3)\n            except subprocess.TimeoutExpired:\n                child.kill()\n                child.wait()\n        os.close(master)\n        if slave is not None:\n            os.close(slave)\nraise SystemExit(inspect(*sys.argv[1:]))\n'.replace("__TERMINAL_SCREEN_SOURCE__", inspect.getsource(terminal_lines)).replace("__PROJECT_ID__", PROJECT)
 
 
@@ -106,12 +109,15 @@ def invalid_structure(session, socket, document):
     return {"draft_id": draft, "create_receipt": created, "report": result}
 
 
-def exercise(session, out, socket, url):
+def exercise(session, out, socket, url, *, french_control_labels=True):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     run_id, document, receipts = prepare(socket)
     try:
-        return exercise_prepared(session, out, socket, url, run_id, document, receipts)
+        return exercise_prepared(
+            session, out, socket, url, run_id, document, receipts,
+            french_control_labels=french_control_labels,
+        )
     except Exception:
         try:
             current = query(socket, "GetRun", PROJECT, {"run_id": run_id})
@@ -138,7 +144,11 @@ def wait_running_worker(socket, run_id, timeout=10):
         time.sleep(.025)
 
 
-def exercise_prepared(session, out, socket, url, run_id, document, receipts, previous=None, include_invalid_structure=True, invalid_evidence_ref=None, capture_running_before_pause=True, require_running_worker_before_cancel=False):
+def exercise_prepared(
+    session, out, socket, url, run_id, document, receipts, previous=None,
+    include_invalid_structure=True, invalid_evidence_ref=None, capture_running_before_pause=True,
+    require_running_worker_before_cancel=False, *, french_control_labels=True,
+):
     page = session.page
     session.tab("workflows")
     page.get_by_role("button", name="Exécutions", exact=True).click()
@@ -175,20 +185,23 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
 
     confirmation = {"status": "not_repeated", "reason": "Readback of existing controls"}
     if previous is None:
+        pause_label, resume_label, cancel_label = (
+            RUN_CONTROL_LABELS if french_control_labels else BASELINE_RUN_CONTROL_LABELS
+        )
         detail.get_by_role("button", name="Démarrer le run", exact=True).click()
         check_state("running", "En cours")
         if capture_running_before_pause:
             expect(detail.locator("[data-workflow-node='/body/steps/0']")).to_have_attribute("data-state", "observed_success", timeout=5000)
             session.capture("run-running-live-overlay")
-        detail.get_by_role("button", name="Pause Run", exact=True).click()
+        detail.get_by_role("button", name=pause_label, exact=True).click()
         check_state("paused", "En pause")
         session.capture("run-paused-unified")
-        detail.get_by_role("button", name="Reprendre Run", exact=True).click()
+        detail.get_by_role("button", name=resume_label, exact=True).click()
         check_state("running", "En cours")
         if require_running_worker_before_cancel:
             admitted = wait_running_worker(socket, run_id)
             evidence.append({"state":"worker_running_before_cancel", "snapshot":admitted})
-        detail.get_by_role("button", name="Annuler Run", exact=True).click()
+        detail.get_by_role("button", name=cancel_label, exact=True).click()
         feedback = detail.get_by_test_id("run-control-feedback")
         expect(feedback).to_be_visible()
         expect(feedback).to_contain_text("L’état effectif est affiché dans le détail de l’exécution.")
