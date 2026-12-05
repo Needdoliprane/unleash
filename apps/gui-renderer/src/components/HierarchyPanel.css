@@ -35,6 +35,7 @@
   display: grid;
   align-content: start;
   gap: var(--space-3);
+  container: hierarchy-graph / inline-size;
 }
 .hierarchy-diagram {
   display: grid;
@@ -361,6 +362,12 @@
   }
   .hierarchy-timeline ol > li {
     flex-wrap: wrap;
+  }
+}
+@container hierarchy-graph (max-width: 36em) {
+  .hierarchy-canvas,
+  .hierarchy-empty-organization {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (prefers-reduced-motion: reduce) {
