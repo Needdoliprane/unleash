@@ -17,7 +17,7 @@ La clé de découverte associe projet, mission, repository/worktree lorsqu’ils
 | `SendTerminalInput` | Propriétaire/fence valides, entrée autorisée | action_id, input_seq et receipt durable ; unknown possible après interruption. |
 | `ResizeTerminal` | Contrôle autorisé | Nouvelle taille observée ou erreur ResourceBusy/TERMINAL_UNAVAILABLE. |
 | `ReadTerminalLog` (query) | ACL et curseur valides | Segments et watermark durable, gaps/purge signalés. |
-| `ReleaseTerminal` | Propriétaire actuel | Retour au pool ou fermeture selon contrat de ressource. |
+| `ReleaseTerminal` | Propriétaire actuel | Retrait du contrôle après ACK natif attribuable, avec bail retiré et ressources vivantes conservées. |
 | `StopProcess` | Identité vérifiée et permission | Événement `ProcessStopRequested`, puis `ProcessExited` ou observation d'arrêt partiel/inconnu ; jamais succès sur le seul envoi du signal. |
 | `ReconcileProcess` | Récupération ou état suspect | Observation attribuable sans duplication de spawn. |
 
@@ -44,3 +44,9 @@ Un arrêt valide recontrôle l'identité au moment de la signalisation. PID seul
 Après crash daemon, le host vivant peut être rattaché après nouveau handshake/fence et rapprochement des logs. Après perte du host, le PTY peut être définitivement indisponible ; la reprise ne crée pas un nouveau shell en prétendant poursuivre l'ancien. Après reboot, les anciennes identités OS sont obsolètes et les anciens processus sont clos en `lost` ([supervision](../architecture/process-supervision.md)) : réputés disparus, effets externes non conclus. Les entrées dont l'écriture au PTY est ambiguë ne sont jamais répétées automatiquement, même si le command_id a un receipt local absent.
 
 Les critères F011 portent sur réutilisation réelle, absence de spawn concurrent en double, attribution de ports, résultat des signaux, conservation des logs, redaction et refus hors scope. La compatibilité macOS/Linux et la survie des hosts au restart du service restent des preuves à produire ; la fermeture GUI seule est un scénario séparé et plus simple.
+
+## Achèvement d'une session arrêtée
+
+L'arrêt complet du processus et de son host auxiliaire qualifié suit [le contrat F011](../features/F011-terminal-pool/interfaces.md#fin-du-processus-et-restitution-des-capacités-auxiliaires). La capacité devient disponible après les observations OS et la restitution transactionnelle des réservations concernées. L'inspection peut ensuite lire les journaux retenus. Les arrêts partiels ou inconnus conservent leurs ressources et leurs obligations de réconciliation. Le retrait du contrôle par `ReleaseTerminal` conserve la vie du processus et ses réservations tant que les ressources existent.
+
+Après un arrêt complet attesté, l’allocation est marquée `retired` par le CAS existant avec `terminal_disposition_observations` et sa preuve : la propriété mission/purpose est libérée pour une nouvelle génération, l’historique est conservé. La preuve native distingue un zombie noyau terminé et non récolté d’un PID vivant. La reprise ne rejoue aucun signal au processus ; elle ne termine que le host d’un arrêt complet déjà attesté. Aucun de ces états ne réduit le plafond d’admission.

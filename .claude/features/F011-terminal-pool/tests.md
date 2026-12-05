@@ -73,3 +73,7 @@ d’attestation existants. Les sentinelles natif et outil observent zéro appel.
 Le test vérifie le commit et son rejeu, les refus après changement de
 génération ou d’autorité, l’accès aux faits historiques et la conservation
 des réservations physiques avant, après et lors d’un rollback injecté.
+
+## Complément V2 du cycle complet des PTY
+
+`t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs` ouvre et arrête successivement trois PTY dans un pool borné. Chaque nouvelle acquisition doit réussir après l'observation complète et la restitution effective des capacités de la précédente. Le test confronte les trois types de réservations, la disparition OS de l'hôte exact et la lecture des logs conservés. Une libération de contrôle ou un simple reçu d'arrêt ne satisfait pas cet oracle.

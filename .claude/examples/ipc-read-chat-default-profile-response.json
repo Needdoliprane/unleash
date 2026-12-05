@@ -1,0 +1,17 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000007",
+    "sequence": 27
+  },
+  "result": {
+    "scope_kind": "project",
+    "scope_id": "00000000-0000-4000-8000-000000000004",
+    "revision": 3,
+    "chat_default_profile": {
+      "profile_id": "00000000-0000-4000-8000-000000000006",
+      "profile_version": 1,
+      "configuration_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  }
+}

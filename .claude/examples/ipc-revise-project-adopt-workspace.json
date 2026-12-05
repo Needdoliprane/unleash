@@ -1,0 +1,23 @@
+{
+  "protocol_version": "unleash.ipc.v2",
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "command_id": "00000000-0000-4000-8000-000000000002",
+  "authority_generation": "00000000-0000-4000-8000-000000000003",
+  "actor_ref": null,
+  "project_id": "00000000-0000-4000-8000-000000000004",
+  "aggregate_id": "00000000-0000-4000-8000-000000000004",
+  "expected_revision": 1,
+  "command_type": "ReviseProject",
+  "payload": {
+    "name": "Projet de fixture",
+    "description": "Adoption explicite d’un dossier autorisé",
+    "weight": 1,
+    "primary_root_path": "/fixture/project",
+    "sources": [],
+    "repositories": [],
+    "settings_json": {},
+    "adopt_workspace": {
+      "root_path": "/fixture/project"
+    }
+  }
+}

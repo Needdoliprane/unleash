@@ -162,6 +162,18 @@ try:
             if c is not None:
                 bykey[(key, c)] = rel
     typed_ipc_fixtures = {
+        "examples/ipc-provider-profile-detail-v2-response.json": ("schemas/ipc-query-response.schema.json", "provider_profile_detail_response"),
+        "examples/ipc-list-agents-v2-response.json": ("schemas/ipc-query-response.schema.json", "agent_list_response"),
+        "examples/ipc-leader-agent-delegation.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-stop-process.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-operator-agent-delegation.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-set-chat-default-profile.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-read-chat-default-profile-response.json": ("schemas/ipc-query-response.schema.json", "read_settings_chat_default_response"),
+        "examples/ipc-bootstrap-project-leader.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-send-assistant-question.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-revise-project-adopt-workspace.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-conversation-assistant-response.json": ("schemas/ipc-query-response.schema.json", "conversation_detail_response"),
+        "examples/ipc-get-run-steps-response.json": ("schemas/ipc-query-response.schema.json", "workflow_run_response"),
         "examples/ipc-declare-work-intent.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-discover-resources.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-get-discovery-query-receipt-query.json": ("schemas/ipc-query.schema.json", None),

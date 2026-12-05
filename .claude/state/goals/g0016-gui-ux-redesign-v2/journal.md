@@ -25,3 +25,52 @@ Tous les responsables ci-dessous sont enfants de ROOT dans la même session de d
 | /root/browser_runtime, /root/local_model | Serveur de test isolé, vrai daemon et vrai pair Ollama, parcours et matrice de captures |
 
 Les tests unitaires F-02 révèlent le rendu TUI en erreur avant correction. Pour l’attestation de localité, ROOT a imposé l’identité réelle du fournisseur. Un double de protocole identifié incorrectement a été arrêté avant toute requête de génération. Le reçu de ses compteurs est dans `artifacts/gates/model-fixture-stop.json`. La qualification positive doit passer par le véritable Ollama.
+
+## 5 décembre — premiers parcours et révision du banc
+
+Le daemon a exécuté un inventaire et une sonde sur Ollama officiel local et sur le modèle `smollm2:135m`. Une première configuration de test pointait directement sur `/api/chat`. L’origine de base commune a permis de qualifier l’inventaire et la génération complète de 13 jetons sur le profil révisé. Le reçu `real-model-origin-generation-probe.json` concerne cette sonde. Le parcours du fil attend le dispatch et la relecture du message assistant.
+
+Le fichier de mandat consulté à 04 h 19 UTC donnait une copie SSD et un target de compilation privés. Sa révision à 04 h 31 UTC prescrit le cache SSD commun et `/cargo-target/shared`. Louis a confirmé que la compilation du sous-agent dans `/cargo-target/shared` utilisait la cible voulue. ROOT a corrigé le signalement initial et les consignes transmises au banc. Les exécutions actuelles prennent le verrou `/tmp/unleash-cargo.lock`. Le rendu `artifacts/gates/bench-policy.json` conserve les deux configurations. Les binaires utilisés par le service de test doivent être relevés avant nettoyage de la première copie.
+
+La fusion a préservé les 105 chemins propres à dev et les 125 propres au Round 1, vérifiés par blob. Le tableau de bord a conduit aux quatre destinations et conservé la vue au changement de projet. Le graphe réel a permis de démarrer, suspendre, reprendre et annuler une exécution. Le premier run CSV réparé atteint une action réussie puis une garde indéterminée. La relecture de cette garde et le raccord du résultat restent ouverts.
+
+La revue visuelle à 320 pixels et texte doublé a révélé le chevauchement de la marque avec la palette, une taille fixe de 13,33 pixels dans les commandes de reprise et des instantanés homonymes. Le témoin mesure l’écart entre le dernier glyphe et la commande. Les cartes suivent désormais le corps de texte et l’identité d’un rapport est lisible jusque dans le menu.
+
+### Responsables natifs de cette mission
+
+| Périmètre | Conversation native Codex1 |
+| --- | --- |
+| `/root/agent_binding` | `01a2447b-826e-75c0-a832-e56165b77f36` |
+| `/root/bench_validation` | `01a24493-75a7-7f62-bf95-34f50a712dfe` |
+| `/root/browser_runtime` | `01a24474-08ff-7831-8657-e3a5bd8b386d` |
+| `/root/bundle_terminal` | `01a24475-ab4f-7281-a446-7a6915b6684e` |
+| `/root/chat_backend` | `01a24473-c9f4-7673-89e2-e3afe489dda1` |
+| `/root/chat_transport` | `01a24486-23fe-71f1-bb57-89b36e7fb595` |
+| `/root/chat_ui` | `01a24474-d327-7182-8f5d-3357900667ef` |
+| `/root/cli_tui` | `01a24478-23cf-7af3-80ee-e066012bf888` |
+| `/root/contracts` | `01a2447a-5782-7c80-8b21-88c88e3c24e7` |
+| `/root/dashboard` | `01a24475-8252-7cd0-9d61-28c07357e405` |
+| `/root/hierarchy` | `01a24475-58c1-7760-bf88-b1506cdf4e18` |
+| `/root/integration_review` | `01a2449a-058e-7f92-93c2-8b77c5796fac` |
+| `/root/local_model` | `01a2447d-deef-7130-992f-6ce2a87371fb` |
+| `/root/profile_default` | `01a24483-b1f3-7180-8741-b4630be94ba7` |
+| `/root/pty_lifecycle` | `01a24489-3ea2-7e13-a13b-61f8f0e36376` |
+| `/root/run_projection` | `01a24478-550e-7d63-b315-cc150a1c8f90` |
+| `/root/settings_reports` | `01a24477-1ee8-7303-a9c2-ea7a34d7429e` |
+| `/root/visual_review` | `01a24493-e48a-74f3-8538-3805ae0bc24d` |
+| `/root/workflow_editor` | `01a24475-3322-7511-be2f-710730054ee2` |
+| `/root/workflow_graph` | `01a24475-00c2-7fa2-8e51-9990fb17d9b9` |
+| `/root/workspace_backend` | `01a24478-89aa-71b3-b83a-b04947291035` |
+| `/root/workspaces` | `01a24475-cfff-72a1-ba06-cc646cf148b8` |
+
+### 5 décembre — Qualification du daemon et des écrans composés
+
+Le banc utilise les caches partagés prescrits. Après l’arrêt du daemon initial et des deux processus de test qui tenaient encore son binaire, ROOT a vérifié l’absence de consommateur et supprimé son target initial de 11 019 993 088 octets alloués. La première copie SSD a été retirée après comparaison de 318 sources et contrôle des fichiers ouverts. Les deux caches communs sont présents.
+
+Le premier échange avec le vrai Ollama a produit un message assistant non vide dans le ledger. Le client a relu la localité observée. Le test a ensuite conservé une issue inconnue après interruption et redémarrage, puis révélé une libération injustifiée du serveur lorsqu’un deuxième profil désignait le même pair. La correction est suivie avec la qualification du tour complet. Les six cas de budget et d’admission, les cinq cas du Store conversationnel et les trois contrats de types suivis de leur synchronisation sont passés.
+
+Sur le runtime court, le parcours Chromium a créé les trois niveaux d’agents, filtré la frise, retrouvé un agent depuis son événement et exécuté la suspension, la reprise et la révocation. Le cadrage du run de 200 étapes est vérifié par géométrie et clic aux seize variantes après le défaut décrit dans RETEX-020. Un petit graphe reste visible en entier. Le choix du projet et de l’espace conserve la vue ouverte. La liste de choix reste ouverte lors d’un défilement à 320 pixels et texte doublé.
+
+Les contrôles intermédiaires du renderer rapportent 320 tests réussis, avec formatage, lint et typage réussis. Les preuves correspondantes se trouvent dans le [dossier du mandat](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05). La vérification finale porte sur l’arbre de remise, ses binaires et son rendu.
+
+Le test Rust sur le vrai pair local a ensuite franchi toutes les assertions de la réponse, de l’interruption, de la relecture et du blocage d’un second profil désignant le même serveur. Le rapprochement CSV exécuté depuis Chromium a scellé sa révision de données et un rapport dont `report_complete` vaut vrai et `all_matched` faux. Les quatre réponses publiques successives de `GetRun` ont été soumises au schéma fermé. En application de RETEX-001, le nom `demo.data.observe` de la projection a été confronté aux réponses du daemon avant de figer le test du cas lecture seule.

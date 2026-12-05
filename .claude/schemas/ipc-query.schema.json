@@ -103,6 +103,59 @@
   },
   "allOf": [
     {
+      "if": {
+        "properties": {
+          "query_type": {
+            "const": "GetConversation"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "conversation_id"
+            ],
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                }
+              },
+              "page_size": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "opaque_cursor": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "query_type": { "const": "GetDiscoveryReceipt" } } },
       "then": {
         "properties": {

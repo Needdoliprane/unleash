@@ -1057,7 +1057,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Participants, messages paginés, refs, visible au N+2 vs déjà lu, cause et reçu ; brouillon local explicitement distingué.",
+      "description": "Participants, messages paginés, refs, visible au N+2 vs déjà lu, cause et reçu ; brouillon local explicitement distingué. assistant_turns expose les tours associés à la page, leur invocation/tentative et la provenance observée.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Conversations 01–05"
@@ -1540,7 +1540,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`. steps et steps_coverage exposent les étapes persistées, leur définition, itération, tentative et état ; terminal_observation conserve un arrêt sans étape.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -3273,7 +3273,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Nom, sources et repositories éventuels, paramètres de projet ; racines validées et identité persistante. Un projet généraliste ne requiert pas de dépôt. ReviseProject n’adopte pas une nouvelle racine sans contrôle du chemin et des droits.",
+      "description": "Nom, sources et repositories éventuels, paramètres de projet ; racines validées et identité persistante. Un projet généraliste ne requiert pas de dépôt. ReviseProject n’adopte pas une nouvelle racine sans contrôle du chemin et des droits. adopt_workspace demande explicitement un espace local autorisé et rend result_ref=workspace:<UUID>.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Projets / F001"
@@ -3621,7 +3621,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Destinataire, mission/thread, contenu et références autorisées ; trace visible N+2 atomique pour message N+1. Un texte de message ne vaut pas ReviseMission.",
+      "description": "Destinataire, mission/thread, contenu et références autorisées ; trace visible N+2 atomique pour message N+1. Un texte de message ne vaut pas ReviseMission. Le champ optionnel assistant_request demande un tour borné sur un profil exact, avec provenance et interruption par les opérations existantes.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Messages / F004 F016"

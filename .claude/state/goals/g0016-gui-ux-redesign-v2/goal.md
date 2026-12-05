@@ -17,7 +17,7 @@ Obtenir une réponse de modèle dans un fil durable et consultable depuis chaque
 - Graphe engagé unique et connexité des topologies, édition visuelle, publication, cycle du run, CSV réparé et exécuté. Couplage agents et événements sur les trois niveaux.
 - Treize routes utilisables, sélection du projet et de l’espace, reconstruction/recherche, vérification de modèle, PTY et instantanés comparés.
 - Matrice Chromium 320/390/768/1440, deux thèmes, texte normal et doublé, mesures AA, clavier et revue des images.
-- Gates renderer, Rust, fixtures, ts-rs, dossier, SBOM et outillage sur le commit final, justificatifs et intégrité des chemins, nettoyage des deux copies et du target privé.
+- Gates renderer, Rust, fixtures, ts-rs, dossier, SBOM et outillage sur le commit final, justificatifs et intégrité des chemins, qualification sur les caches communs confirmés par Louis et retrait vérifié des copies de démarrage et du target privé après leur dernier usage.
 
 ## Actions de clôture ouvertes
 

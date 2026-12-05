@@ -1,0 +1,67 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000007",
+    "sequence": 25
+  },
+  "result": {
+    "conversation": {
+      "conversation_id": "00000000-0000-4000-8000-000000000005",
+      "project_id": "00000000-0000-4000-8000-000000000004",
+      "subject_kind": "project",
+      "subject_id": "00000000-0000-4000-8000-000000000004",
+      "title": "Vérifier le workflow",
+      "participants": [
+        "user:fixture"
+      ],
+      "state": "open",
+      "revision": 2,
+      "created_at_ms": 1800000000000,
+      "updated_at_ms": 1800000000120
+    },
+    "messages": [
+      {
+        "message_id": "00000000-0000-4000-8000-000000000008",
+        "conversation_id": "00000000-0000-4000-8000-000000000005",
+        "author": "user:fixture",
+        "audience": "project",
+        "body": "Comment vérifier ce workflow ?",
+        "attachments": [],
+        "visible_to_n2": false,
+        "needs_processing": false,
+        "created_at_ms": 1800000000000
+      },
+      {
+        "message_id": "00000000-0000-4000-8000-000000000009",
+        "conversation_id": "00000000-0000-4000-8000-000000000005",
+        "author": "assistant:00000000-0000-4000-8000-000000000010",
+        "audience": "project",
+        "body": "Vérifiez les entrées, puis lancez la validation.",
+        "attachments": [],
+        "visible_to_n2": false,
+        "needs_processing": false,
+        "created_at_ms": 1800000000120
+      }
+    ],
+    "assistant_turns": [
+      {
+        "turn_id": "00000000-0000-4000-8000-000000000011",
+        "message_id": "00000000-0000-4000-8000-000000000008",
+        "response_message_id": "00000000-0000-4000-8000-000000000009",
+        "invocation_id": "00000000-0000-4000-8000-000000000010",
+        "attempt_id": "00000000-0000-4000-8000-000000000012",
+        "state": "succeeded",
+        "profile_id": "00000000-0000-4000-8000-000000000006",
+        "profile_version": 1,
+        "model_id": "fixture-local",
+        "data_locality": "local_only",
+        "observed_locality": "local_only",
+        "started_at_ms": 1800000000010,
+        "finished_at_ms": 1800000000120,
+        "latency_ms": 110,
+        "input_tokens": 18,
+        "output_tokens": 16
+      }
+    ]
+  }
+}

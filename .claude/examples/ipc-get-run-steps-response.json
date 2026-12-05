@@ -1,0 +1,72 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000007",
+    "sequence": 25
+  },
+  "result": {
+    "run_id": "00000000-0000-4000-8000-000000000013",
+    "project_id": "00000000-0000-4000-8000-000000000004",
+    "mission_id": "00000000-0000-4000-8000-000000000014",
+    "workflow_version_id": "workflow:fixture:1",
+    "definition_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "effective_bundle_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "running",
+    "revision": 3,
+    "purpose": "operational",
+    "plan": null,
+    "steps": [
+      {
+        "step_id": "00000000-0000-4000-8000-000000000015",
+        "definition_node_id": "validate",
+        "iteration_vector": [],
+        "step_attempt": 1,
+        "state": "running",
+        "revision": 1
+      }
+    ],
+    "steps_coverage": {
+      "status": "complete",
+      "limit": 1000
+    },
+    "replay_actions": [
+      {
+        "action_id": "00000000-0000-4000-8000-000000000013",
+        "step_id": "00000000-0000-4000-8000-000000000015",
+        "replay_worker_id": "00000000-0000-4000-8000-000000000013",
+        "definition_node_id": "compare",
+        "action_type": "demo.data.reconcile",
+        "state": "observed_success",
+        "fence": 1,
+        "revision": 2,
+        "outputs": {
+          "report_complete": true,
+          "report_content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "report_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "left_source_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "right_source_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "data_revision_id": "dr-fixture-csv",
+          "summary": {
+            "left_row_count": 2,
+            "right_row_count": 2,
+            "matched_count": 1,
+            "missing_left_count": 0,
+            "missing_right_count": 0,
+            "mismatch_count": 1,
+            "duplicate_count": 0,
+            "amount_totals": [
+              {
+                "column": "amount",
+                "left_total_minor": "170141183460469231731687303715884105727",
+                "right_total_minor": "170141183460469231731687303715884105726",
+                "delta_minor": "1"
+              }
+            ]
+          },
+          "all_matched": false,
+          "mutation_count": 0
+        }
+      }
+    ]
+  }
+}

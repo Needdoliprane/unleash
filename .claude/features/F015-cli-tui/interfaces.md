@@ -80,3 +80,15 @@ Les mêmes identités, versions, événements et erreurs s’appliquent dans les
 project create/revise appelle CreateProject/ReviseProject. report request/show appelle CreateReportSnapshot/GetReportSnapshot ; export appelle ExportReport puis ReadArtifact. process acquire appelle AcquireTerminal (variante enregistrée, mode de contrôle demandé) et rend lease_id/fence/lease_expires_at en JSON ; process attach l’emploie en interactif. process input/resize/release exigent --lease-id et --fence et appellent SendTerminalInput, ResizeTerminal et ReleaseTerminal ; process log utilise ReadTerminalLog. Aucune commande CLI n’acquiert ni ne libère un lease implicitement ; un lease non renouvelé expire selon [F011](../F011-terminal-pool/interfaces.md) sans arrêter le processus. Les préférences locales de taille de panneau ne sont pas un resize PTY implicite.
 
 recovery show/reconcile/resolve/resume utilise InspectRecovery, ReconcileAction, ResolveActionOutcome et ResumeRecoveredInvocation. Une résolution affiche classification, preuves, décision et risque ; elle ne convertit jamais un inconnu en succès observé. backup validate/restore utilise ValidateBackup/RestoreBackup et suit la procédure offline exclusive. Tous ces parcours sont accessibles dans la TUI et la GUI selon les mêmes mandats.
+
+## Parité des parcours V2
+
+La CLI et la TUI envoient le même `SendHumanMessage.assistant_request` avec profil/version explicites, politique et bornes de tour. Elles lisent `GetConversation.assistant_turns`, les messages et les références d'invocation/tentative. L'arrêt emploie `RequestInterruption` sous la révision courante de `GetInvocation`. La CLI propose `conversation list/show/send/stop` et conserve les options d'idempotence et de portée du client commun.
+
+Le formulaire de révision de projet peut demander `adopt_workspace` et relire le reçu exact puis l'espace adopté. La lecture de run expose `steps`, `steps_coverage` et son observation terminale éventuelle. Les résultats de probe du profil affichent `data_locality` et `latest_probe_outcome`, y compris un refus ou une expiration, sans transformer une configuration locale en observation de placement.
+
+## Préférence conversationnelle de modèle
+
+`SetSettings.patch.chat_default_profile` accepte une union fermée. `operation=set` exige `profile_id` UUID non nul et `profile_version` de 1 à 9 007 199 254 740 991. `operation=clear` porte seulement ce discriminant. Le daemon vérifie la configuration exacte retenue et sa portée. Une préférence utilisateur ne référence aucun profil propre à un projet. La révision CAS et les droits des Settings de la portée s'appliquent.
+
+`ReadSettings.chat_default_profile` est toujours présent, `null` ou un objet fermé `{profile_id,profile_version,configuration_digest}`. Une mutation Settings sans ce patch conserve la préférence. Elle sélectionne le modèle proposé au prochain tour et ne qualifie ni n'autorise une inférence. Le tour conserve son profil et sa version exacts déjà engagés.

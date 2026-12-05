@@ -20,7 +20,7 @@ Le registre contient draft mutable révisionné, rapport immuable, définition p
 
 Les schémas sont locaux, bornés et sans accès réseau. La prose et les ressources importées sont traitées comme données. Des champs `code`, `script`, `eval` ou inconnus sont rejetés par le profil ; une chaîne dans une description ne s'exécute jamais. L'autorité vérifie les capacités demandées, sans considérer le rôle auteur comme permission d'élargissement. Les slots tardifs doivent déclarer un contrat minimal et un plafond ; un slot sans contrainte ne peut être publié.
 
-Les diagnostics possèdent code, sévérité, pointeur, source d'intention, règle et correction suggérée. Ils distinguent InvalidSyntax, DuplicateKey, UnknownNode, UnknownBinding, IncompatibleOutput, CrossBranchRead, UnboundedLoop, BoundOverflow, PermissionExpansionDenied et PublicationConflict. Un échec conserve le draft. Un problème fournisseur affecte la génération NL mais n'empêche pas l'édition manuelle ni la compilation d'un draft déjà disponible.
+Les diagnostics possèdent code, sévérité, pointeur, source d'intention, règle et correction suggérée. Ils distinguent InvalidSyntax, InvalidStructure, DuplicateKey, UnknownNode, UnknownBinding, IncompatibleOutput, CrossBranchRead, UnboundedLoop, BoundOverflow, PermissionExpansionDenied et PublicationConflict. Un échec conserve le draft. Un problème fournisseur affecte la génération NL mais n'empêche pas l'édition manuelle ni la compilation d'un draft déjà disponible.
 
 ## Simulation
 
@@ -41,3 +41,9 @@ Les lots génériques utilisent le [profil v1.2 for_each](../../architecture/wor
 Les validateurs claim_predicate_matches et test_execution_matches du catalogue v2 utilisent les [contrats F008](../F008-contract-engine/interfaces.md). Chaque règle déclare un expectation_slot littéral ; compiler/registry dérivent les slots requis et vérifient leur type, sans lire un attendu proposé dans la sortie future du worker. L’admission résout chaque slot depuis une version acceptée du plan/contrat/mandat, puis scelle ExpectedExecutionBinding avec action et digest avant dispatch. Une absence, ambiguïté ou tentative de substitution depuis un log/output bloque l’effet concerné.
 
 Les profils/skills v1 existants gardent leur garantie historique d’intégrité des liens. Exiger la vérité observable d’un claim ou la réussite d’une commande déterminée nécessite les validateurs explicites et une attente scellée ; aucun pass sémantique n’est déduit d’une migration de catalogue. Les changements d’attente passent par révision autorisée, jamais par choix a posteriori d’une suite favorable.
+
+## Diagnostic durable des rejets de décodage
+
+`ValidateWorkflowDraft` conserve un rapport `invalid` pour toute erreur de décodage d'AST, avant les passes qui demandent un catalogue. Le JSON mal formé produit `InvalidSyntax`, une clé dupliquée produit `DuplicateKey`, un dépassement arithmétique produit `BoundOverflow` et une forme ou une borne structurelle DSL invalide produit `InvalidStructure`. Le diagnostic garde son pointeur JSON exact et le profil reconnu lorsqu'il reste disponible. L'absence de catalogue ne transforme pas ces défauts du document en refus de capacité.
+
+Le parcours socket V2 confronte le tableau de 257 étapes au pointeur `/body/steps` et la clé de version dupliquée au pointeur `/schema_version`, puis relit le rapport après redémarrage. Cette preuve complète les tests de décodage et la validation dans le canevas.

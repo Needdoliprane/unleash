@@ -370,3 +370,9 @@ d’action pour un autre effet.
 | `model_catalog_snapshots` | `catalog_id`, `catalog_version`, `digest`, `source_kind`, `published_at_ms`, `valid_until_ms`, `imported_at_ms`, `content_ref` | UNIQUE `(catalog_id,catalog_version)` ; source_kind ovpt_release/user_import/user_declared ; contenu immuable référencé par objet ; import ou saisie seulement par SetProviderProfile, jamais par récupération réseau automatique (Q-14, [F012](../features/F012-model-api-router/technical-design.md)). |
 
 Une réservation garde son `pricing_version` ; un nouveau catalogue ne s'applique qu'aux admissions suivantes. Les `declared_capabilities` du catalogue n'admettent jamais seules une capacité requise.
+
+## Tours assistant des conversations
+
+Le schéma courant pré-V1 ajoute `conversation_turns` pour relier chaque demande explicite au message humain, à sa conversation, au profil exact, à l'invocation et à la tentative admise. La ligne retient l'état du tour, ses bornes et son échéance, la phase du broker, les références de réponse et les observations de provenance. Le staging d'une réponse observée précède sa publication idempotente dans le ledger conversationnel. Les phases de dispatch et d'issue inconnue participent à la récupération. Les contraintes et mutations du writer assurent l'accord de projet et de propriétaire entre ces références. Cette table relève du schéma de création courant selon [ADR-23](adr/ADR-23-current-database-schema.md).
+
+La projection des étapes et l'adoption explicite d'espace réutilisent respectivement les lignes `step_instances` et `workspaces`. La révision du projet et l'adoption sont atomiques. Les opérations `ReviseProject` et `GetRun` conservent les contrôles d'autorité et les watermarks de leurs transactions.

@@ -33,3 +33,11 @@ T-F004-008/011 exercent les deux commandes de clôture en GUI/TUI/CLI : succès 
 ### Parcours croisés R6 — T-F004-012
 
 Sauvegarder une préparation avant création projet/goal, fermer GUI et retrouver en TUI sans cache/ID. Deux clients appliquent la même révision avec command_id distincts : un seul application_id et mêmes objets, zéro StartRun/modèle implicite. Draft appliqué en lecture seule ; copie explicite pour un autre travail. Corriger une quantité invalide avec formulaire intégré, annuler puis importer/valider : nouvelle révision partagée, original et run engagé inchangés, zéro effet avant validation. Preuves de produit attendues, tests not_run.
+
+## Compléments V2 de T-F004-004/005
+
+Les tests `t_chat_*` qualifient le message et le tour assistant sur le socket du daemon avec un serveur HTTP local de fixture. Couvrir réponse persistée et relue après reconnexion, profil/version exacts, invocation/tentative réelles, saturation du pool commun et libération, politique `forbidden` sans requête réseau, pair local non attesté, annulation avant et après dispatch, échéance, idempotence et redémarrage aux frontières du journal. Vérifier la distinction entre `cancelled` et `outcome_unknown` et l'absence de retry aveugle.
+
+Le test de contrat `test_gui_v2_contract.py` vérifie les formes fermées et les bornes du tour, les champs de provenance et les exemples autorisés ou rejetés. Une conformité de schéma complète la preuve du parcours réel. Les résultats exécutés sont conservés par la campagne de qualification de la branche.
+
+Les tests `t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence`, `t_v2_agent_bootstrap_is_human_scoped_idempotent_and_dormant` et `t_v2_agent_governance_roundtrip_has_exact_scope_and_revision` vérifient les variantes opérateur, bootstrap et révision de sujet. Le test `fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_hierarchy` conserve le parcours de délégation de leader avec sa preuve obligatoire. Les exemples typés et tests de contrat distinguent les trois payloads de création et la présence de `role_version_id` même lorsque sa valeur est `null`.

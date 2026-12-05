@@ -158,3 +158,13 @@ Les deux contre-audits croisés menés sur `origin/dev@b8b4fe98` (qualification 
    - Éviter les TTL d'expiration d'une seconde (`expires_at_ms = now + 1_000`) dans les tests Store/IPC exécutés en parallèle sous contention CPU (ex. `t_f012_connect_store` corrigé sur `e39d2431` à `+60_000` avec horloge contrôlée), conformément au principe déterministe de [testing.md](../rules/testing.md).
 
 
+
+## RETEX-019 — Sonde de fournisseur et échange dans le fil
+
+Le démarrage du chat V2 a révélé deux frontières à qualifier. Un double HTTP explicite vérifie le protocole. Le chemin local positif requiert le véritable fournisseur identifié par le daemon. Son origine doit permettre à la fois l’inventaire et la génération. Une sonde réussie est consignée comme sonde. La conversation exige son propre tour, la persistance du message assistant et la relecture après reconnexion. Voir le [journal V2](../state/goals/g0016-gui-ux-redesign-v2/journal.md#5-décembre--premiers-parcours-et-révision-du-banc).
+
+Le polling de qualification a rencontré l’identifiant attendu alors que la sonde était encore en cours. Le test du popover couvre maintenant la succession `pending` puis `succeeded`. Sur le vrai daemon, le même parcours a affiché le résultat terminal avant l’envoi de la question.
+
+## RETEX-020 — Vérifier l’action « Ajuster à la vue » jusque dans le graphe
+
+Sur un run de 200 étapes, les mesures de contraste et de largeur passaient aux seize variantes tandis que le cadrage réduisait les nœuds à une fraction de pixel. La revue des images a découvert le défaut. La recette vérifie désormais la présence d’un nœud dans la partie visible après cadrage, le clic qui ouvre son inspecteur et la possibilité d’atteindre les autres étapes. Elle vérifie aussi qu’un graphe court, arêtes comprises, tient entièrement dans le canevas. Une vue partielle signale son échelle et conserve le défilement.

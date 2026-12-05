@@ -1,0 +1,22 @@
+{
+  "protocol_version": "unleash.ipc.v2",
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "command_id": "00000000-0000-4000-8000-000000000002",
+  "authority_generation": "00000000-0000-4000-8000-000000000003",
+  "actor_ref": null,
+  "project_id": "00000000-0000-4000-8000-000000000004",
+  "aggregate_id": "00000000-0000-4000-8000-000000000030",
+  "expected_revision": 2,
+  "command_type": "SetSettings",
+  "payload": {
+    "scope_kind": "project",
+    "scope_id": "00000000-0000-4000-8000-000000000004",
+    "patch": {
+      "chat_default_profile": {
+        "operation": "set",
+        "profile_id": "00000000-0000-4000-8000-000000000006",
+        "profile_version": 1
+      }
+    }
+  }
+}

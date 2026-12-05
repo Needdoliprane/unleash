@@ -151,3 +151,17 @@ La création/révision de projet, le redimensionnement PTY, la réconciliation e
 ### Métadonnées de qualification de Run
 
 CreateRun porte purpose=operational par défaut ; le chemin d’évaluation F019 autorisé emploie purpose=evaluation avec candidate_ref et snapshot immuable qualification_only. Le serveur contrôle l’autorité et l’éligibilité de la source, y compris lors de StartRun. Le champ n’est pas une permission autoaccordée. GetRun expose purpose, candidat et cible pour différencier la preuve d’une évaluation de celle d’une exécution publiée. La commande publique spécialisée reste EvaluateAutomationDraft ; aucune nouvelle famille de Run n’est ajoutée.
+
+## Tour assistant explicite dans une conversation
+
+L'extension de `SendHumanMessage` et les projections de `GetConversation` sont définies dans [F004](../features/F004-hierarchical-orchestration/interfaces.md#tour-assistant-borné). Le champ optionnel `assistant_request` demande une réponse sur un profil et une version exacts. Lorsqu’il est présent et autorisé, le daemon réserve le tour conversationnel unique du fil avec le message et son invocation ; ce contrôle ne repose pas sur le verrou d’envoi du client. Son absence conserve la sémantique et l’acheminement du message humain ordinaire, y compris les notifications prévues, sans créer ce tour assistant explicite. Le reçu d'envoi atteste la mutation durable. La réponse, l'admission et l'issue externe sont lues séparément dans `assistant_turns`. `RequestInterruption` vise l'invocation réelle et sa révision. Une issue inconnue attend sa réconciliation, sans retransmission automatique vers le fournisseur.
+
+Les schémas fermés de cette extension sont [la commande](../schemas/ipc-command.schema.json) et [la réponse](../schemas/ipc-query-response.schema.json). Les références de profil, d'invocation et de tentative restent distinctes des observations de localité et de consommation.
+
+## Adoption explicite d'un espace de travail
+
+`ReviseProject` accepte le champ optionnel `adopt_workspace` contenant uniquement `root_path`. L'adoption suit [F009](../features/F009-knowledge-engine/interfaces.md#adoption-explicite-dun-espace-local). Elle est atomique avec la révision autorisée du projet et rend `result_ref=workspace:<UUID>`. L'omission ou `null` conserve les effets habituels de la révision du projet. Les clients relisent `GetWorkspace` et `ListWorkspaces` sous la même portée.
+
+## Étapes observées d'un run
+
+`GetRun.steps` et `steps_coverage` suivent [F005](../features/F005-workflow-engine/interfaces.md#projection-des-étapes-observées). Le client rattache `definition_node_id` à la définition engagée du run. Il préserve les vecteurs d'itération et les tentatives distinctes. Les nœuds sans étape observée gardent cet état explicite dans le graphe.

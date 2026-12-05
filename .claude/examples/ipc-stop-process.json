@@ -1,0 +1,17 @@
+{
+  "protocol_version": "unleash.ipc.v2",
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "command_id": "00000000-0000-4000-8000-000000000002",
+  "authority_generation": "00000000-0000-4000-8000-000000000003",
+  "actor_ref": null,
+  "project_id": "00000000-0000-4000-8000-000000000004",
+  "aggregate_id": "00000000-0000-4000-8000-000000000005",
+  "expected_revision": 1,
+  "command_type": "StopProcess",
+  "payload": {
+    "process_id": "00000000-0000-4000-8000-000000000040",
+    "process_run_uuid": "00000000-0000-4000-8000-000000000041",
+    "reason": "Fin de la session de test",
+    "grace_timeout_ms": 1000
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000007",
+    "sequence": 28
+  },
+  "result": {
+    "items": [
+      {
+        "agent_id": "00000000-0000-4000-8000-000000000020",
+        "level": "N+2",
+        "project_id": "00000000-0000-4000-8000-000000000004",
+        "state": "dormant",
+        "revision": 0,
+        "role_version_id": "00000000-0000-4000-8000-000000000021",
+        "governance": {
+          "status": "active",
+          "scope_kind": "project",
+          "scope_id": "00000000-0000-4000-8000-000000000004",
+          "revision": 0,
+          "reason": null,
+          "guard_propagation_state": null
+        },
+        "global_governance": null
+      },
+      {
+        "agent_id": "00000000-0000-4000-8000-000000000023",
+        "level": "N+1",
+        "organization_parent_id": "00000000-0000-4000-8000-000000000020",
+        "project_id": "00000000-0000-4000-8000-000000000004",
+        "state": "dormant",
+        "revision": 0,
+        "role_version_id": null,
+        "governance": {
+          "status": "active",
+          "scope_kind": "project",
+          "scope_id": "00000000-0000-4000-8000-000000000004",
+          "revision": 0,
+          "reason": null,
+          "guard_propagation_state": null
+        },
+        "global_governance": null
+      }
+    ]
+  }
+}

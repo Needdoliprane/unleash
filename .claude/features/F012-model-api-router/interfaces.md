@@ -36,6 +36,10 @@ Le [schéma courant](../../architecture/sqlite-design.md#historique-des-politiqu
 
 Le daemon résout `role.model_policy.policy_ref` dans le namespace de publication du rôle épinglé. Un rôle global lit `user/default`. Un rôle projet lit son projet exact. La résolution repository exige le writer Settings de ce repository. Une version inaccessible, absente ou révoquée rend `ModelConfigurationConflict`. Les politiques de mandat, de workflow et de données continuent de s’intersecter avec la politique référencée. Le mode de workflow `forbidden` rend `CapabilityDenied/MODEL_CALLS_FORBIDDEN` avant activation agente. Le profil configuré et sa préférence servent à la sélection. La politique immuable fournit l’autorisation et ses limites.
 
+Pour l’agent déjà lié, une notification dont le bundle ne contient pas de politique modèle ne remplace ni n’efface le rôle/version et sa politique authentiquement engagés. Le daemon doit retrouver le lien exact conservé, lire le contenu du rôle et la référence de politique dans son namespace, puis contrôler profils/capacités autorisés, plafonds, portée, rétention, ambiguïté, révocation et décisions avant effet. Cette résolution n’invente aucune invocation et ne sélectionne pas une politique libre dans Settings. Une restriction explicite du bundle applicable reste opposable : l’absence de politique dans une notification ne la contourne pas.
+
+Une affectation nouvelle reste limitée à un rôle publié. Pour consommer une liaison existante et immuable, la version déjà épinglée peut être dépréciée sans être remplacée ; draft, révocation, contenu non retenu, portée étrangère ou ambiguïté restent des refus d’autorité. La dépréciation n’accorde ni nouveau profil, ni nouvelle capacité, ni nouvelle affectation. Il s’agit du contrat à vérifier, pas d’une preuve d’exécution de la continuation après notification.
+
 Le bundle conserve l’identité, la version, le digest et la provenance de la politique résolue. Une nouvelle version reste candidate pour une prochaine matérialisation autorisée. Revalider la révocation et les droits effectifs avant dispatch. Conserver les objets et reçus historiques pour la lecture causale. Les politiques des sources de contexte restent des références distinctes.
 
 ## Événements et erreurs
@@ -185,3 +189,15 @@ Pour la version exacte autorisée, `GetProviderProfile` conserve les champs comm
 - `models` est la liste typée observée, complète dans la borne précédente, avec ses métadonnées non qualifiées.
 
 Les deux objets, leur lien au profil, à la phase et à l’action, ainsi que la portée autorisée sont vérifiés dans la même lecture cohérente avec des pins de lecture. La réponse conserve le watermark commun et la borne de trame du codec. Une liste vide observée est `models=[]`. Une preuve absente ou corrompue rend `EvidenceUnavailable`, jamais une liste vide ni un repli vers un ancien succès. L’observation d’inventaire ne réutilise pas le statut `connected` et ne qualifie pas une génération.
+
+## Consommateur conversationnel V2
+
+Le tour assistant décrit dans [F004](../F004-hierarchical-orchestration/interfaces.md#tour-assistant-borné) utilise une invocation réelle, le pool global et les transports du routeur. Sa réponse possède une provenance conversationnelle distincte des observations de qualification du profil. Les probes restent des unités de leur propre type et ne transportent aucun prompt utilisateur. Le tour contrôle la version de profil, les politiques et budgets applicables avant dispatch. Une configuration `local_only` exige l'attestation Q09, et une politique `forbidden` interdit le réseau modèle. Les échecs de qualification restent consultables dans `latest_probe_outcome` et ne sont pas ajoutés aux observations positives.
+
+## Préférence conversationnelle de modèle
+
+`SetSettings.patch.chat_default_profile` accepte une union fermée. `operation=set` exige `profile_id` UUID non nul et `profile_version` de 1 à 9 007 199 254 740 991. `operation=clear` porte seulement ce discriminant. Le daemon vérifie la configuration exacte retenue et sa portée. Une préférence utilisateur ne référence aucun profil propre à un projet. La révision CAS et les droits des Settings de la portée s'appliquent.
+
+`ReadSettings.chat_default_profile` est toujours présent, `null` ou un objet fermé `{profile_id,profile_version,configuration_digest}`. Une mutation Settings sans ce patch conserve la préférence. Elle sélectionne le modèle proposé au prochain tour et ne qualifie ni n'autorise une inférence. Le tour conserve son profil et sa version exacts déjà engagés.
+
+Le [schéma fermé du détail de profil](../../schemas/ipc-query-response.schema.json) et [son exemple V2](../../examples/ipc-provider-profile-detail-v2-response.json) exigent `data_locality` au premier niveau, dérivé exclusivement de la configuration exacte. Un profil déclaré local conserve `qualification=required` et peut avoir `observations=[]` avec une dernière sonde refusée. La préférence `chat_default_profile` épingle cette version sans transformer ces champs de déclaration en placement qualifié.

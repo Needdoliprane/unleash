@@ -93,3 +93,29 @@ la réservation.
 ### Snapshot de qualification
 
 Une évaluation F019 utilise le Run commun de source workflow_version avec purpose=evaluation, candidat/digest et cible autorisée. Le snapshot immuable est marqué qualification_only dans les métadonnées de version ; il n’est pas une version publiée sélectionnable en exécution opérationnelle. Le broker vérifie cette visibilité et l’autorité de qualification avant CreateRun/StartRun. Les colonnes purpose/candidate_ref du Run et visibility du snapshot relient les preuves sans modifier les octets exécutés. Le contrat détaillé est dans [F019](../F019-reusable-automations/technical-design.md).
+
+## Projection des étapes observées
+
+`GetRun` retourne toujours `steps`, au plus 1000 éléments, et `steps_coverage={status,limit:1000}`. `status` vaut `complete` ou `truncated` selon la couverture de la lecture transactionnelle. Le tri est déterministe par nœud de définition, vecteur d'itération, tentative et identifiant d'étape.
+
+Chaque élément fermé contient `step_id`, `definition_node_id`, `iteration_vector`, `step_attempt`, `state` et `revision`, avec `iteration_id` optionnel. Les composantes du vecteur et la tentative sont des uint32, la tentative commence à 1. Les états observés sont `ready`, `queued`, `running`, `waiting_evidence`, `awaiting_decision`, `blocked`, `succeeded`, `failed` et `cancelled`. Les références et révisions sont celles des lignes durables du run autorisé dans le projet de l'enveloppe.
+
+Un arrêt terminal d'entrée qui ne matérialise aucune étape peut fournir `terminal_observation`. Cette forme fermée porte `event_id`, `event_type=RunTerminated`, `definition_node_id`, `state`, `observed_at_ms` et `revision`, plus `code` et `message` optionnels. Elle provient exclusivement de l'événement complet de ce run et de ce projet. Aucun identifiant d'étape ou durée n'est déduit de cet arrêt.
+
+Le graphe relie les observations à la définition engagée. Les étapes absentes, les observations non appariables et la couverture tronquée restent visibles comme limites. Les temps d'étape qui ne sont pas persistés restent absents.
+
+Chaque action mécanique projetée peut aussi porter `replay_actions[].definition_node_id`. Cette coordonnée provient du `leaf_id` déclaré par le driver dans l'événement durable `ActionDispatchStarted`, pour les mêmes action, run et étape. Elle est absente si l'événement complet n'est plus conservé ou si la coordonnée n'est pas attestée. La clé `provider_idempotency_key` n'est jamais analysée pour fabriquer cette liaison. L'état durable de l'action reste lisible lorsque cette provenance a été élaguée.
+
+
+### Sorties observées des actions replay (V2)
+
+`GetRun.replay_actions[].outputs` est optionnel et omis sans objet `outputs` d’un événement complet `ActionObservedSuccess` du même run/action/step. Il n’est jamais `null` et n’est reconstruit ni depuis une clé d’idempotence, ni depuis le seul état `succeeded`/`replayed_confirmed`. Une preuve élaguée ou une ancienne observation dépourvue de sorties laisse les gardes dépendantes en état inconnu.
+
+Les formes publiques actuelles sont fermées et liées au type d’action :
+
+- `demo.data.observe` : exactement `{mutation_count:0}` pour l’observation locale réellement accomplie. Aucun `safe_to_continue`, `effect_state`, artefact ou rapport n’est déduit. Une action `demo.data.render` sans producteur daemon est refusée avant dispatch, sans fausse sortie.
+- `demo.data.reconcile` : exactement `{report_complete:true,report_content_hash,report_digest,left_source_digest,right_source_digest,data_revision_id,summary,all_matched,mutation_count:0}`. Les quatre digests sont `sha256:` suivi de 64 hexadécimaux. `summary` est fermé : compteurs entiers non négatifs `left_row_count`, `right_row_count`, `matched_count`, `missing_left_count`, `missing_right_count`, `mismatch_count`, `duplicate_count` et tableau `amount_totals` d’objets fermés `{column,left_total_minor,right_total_minor,delta_minor}`. Les montants sont des chaînes décimales canoniques i128 exactes, de `-170141183460469231731687303715884105728` à `170141183460469231731687303715884105727`, sans conversion en nombre flottant JSON. Le schéma impose les bornes entières JSON sûres aux compteurs, sans borne métier inférée sur le nombre d’écarts.
+
+`report_complete:true` atteste le calcul et la publication du rapport, même avec écarts (`all_matched:false`). `report_content_hash` est le SHA-256 RFC 8785 du rapport JSON complet dans le CAS ; il est distinct du digest métier `report_digest`. La référence possédée par l’action (`source_field=outputs.report_content_hash`) et `ActionObservedSuccess.outputs` sont publiés atomiquement. Sorties événement : au plus 65536 octets RFC 8785 ; rapport CAS : au plus 33554432 octets, refus explicite au-delà. Une reprise conserve les sorties réellement retenues, sans recalcul ni redispatch d’un rapport déjà confirmé.
+
+Autorités wire : `schemas/ipc-query-response.schema.json` (`replay_observation_outputs`, `replay_csv_outputs`, `replay_csv_summary`, `replay_csv_amount_totals`, `decimal_i128`) ; exemple `examples/ipc-get-run-steps-response.json`. Producteurs : `ipc/workflows_auto/replay_reconcile.rs`, port d’observation locale et projection `workflow_run_projection.rs`. Consommateurs GUI/TUI : projection en lecture, sans autorité déduite des sorties.

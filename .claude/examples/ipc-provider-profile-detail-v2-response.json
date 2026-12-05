@@ -1,0 +1,25 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000007",
+    "sequence": 30
+  },
+  "result": {
+    "profile_id": "00000000-0000-4000-8000-000000000006",
+    "profile_version": 1,
+    "profile_version_ref": "provider-profile:00000000-0000-4000-8000-000000000006:1:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "configuration_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "configuration_receipt_id": "00000000-0000-4000-8000-000000000060",
+    "data_locality": "local_only",
+    "qualification": "required",
+    "observations": [],
+    "latest_probe_outcome": {
+      "probe_id": "00000000-0000-4000-8000-000000000061",
+      "phase": "generation_probe",
+      "state": "ended",
+      "outcome": "refused",
+      "reason": "inference_locality_unknown",
+      "observed_at_ms": 1800000000000
+    }
+  }
+}
