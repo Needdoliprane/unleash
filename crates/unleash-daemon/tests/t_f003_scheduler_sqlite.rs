@@ -1538,3 +1538,6 @@ fn t_f003_004_sigkill_worker_preserves_durable_counts_and_blocks_unproven_releas
     assert_eq!(pool_occ(&reopened), 1);
     assert_eq!(durable_counts(&reopened), (1, 1, 1));
 }
+
+#[path = "support/worker_interruption_scenarios.rs"]
+mod worker_interruption_scenarios;

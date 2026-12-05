@@ -2829,8 +2829,16 @@ fn t_g0011_neutralization_skipped_or_replayed_never_leaks_cas_pin_or_orphan_ref(
     let (seat_one, seat_two) = prepare_two_reconciling_seats(&store);
     let inv1 = InvocationId::from_u128(1);
     let inv2 = InvocationId::from_u128(2);
+    let expected_targets = store
+        .read_reconciling_invocations_for_neutralization(false, None)
+        .unwrap();
     let mk_input = |invocation_id, reservation_id, verification: &str, reason: &str| {
         VerifiedWorkerNeutralization {
+            expected_target: expected_targets
+                .iter()
+                .find(|target| target.invocation_id == invocation_id)
+                .unwrap()
+                .clone(),
             invocation_id,
             reservation_id: Some(reservation_id),
             process_exit_observed: true,

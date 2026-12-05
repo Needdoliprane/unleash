@@ -128,6 +128,94 @@ async fn stop_daemon_reaps_the_admitted_worker_before_reporting_completion() {
 }
 
 #[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn interruption_of_the_exact_running_worker_does_not_block_daemon_drain() {
+    let directory = local_test_dir("stop-interrupted-worker").unwrap();
+    let handle = fixture_daemon(directory.path()).await;
+    let store = Arc::clone(&handle.test_runtime_state().store);
+    let fixture_store = Arc::clone(&store);
+    let (token, inputs, _) = tokio::task::spawn_blocking(move || {
+        worker_admission_fixture::prepare_worker_fixture(&fixture_store)
+    })
+    .await
+    .unwrap();
+    let executable = worker_admission_fixture::worker_test_executable();
+    let InvocationWorkerStep::Admitted { admission, start } = handle
+        .schedule_invocation_worker(admission_fixture::POOL, token, inputs, &executable)
+        .await
+        .unwrap()
+    else {
+        panic!("the ordinary invocation must be admitted");
+    };
+    let (start, identity) = start.unwrap();
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Match
+    );
+    let invocation = admission.unit.id();
+    let fixture_store = Arc::clone(&store);
+    let (revision, project) = tokio::task::spawn_blocking(move || {
+        fixture_store
+            .read_snapshot(|connection, _| {
+                Ok(connection.query_row(
+                    "SELECT i.revision,a.project_id FROM invocations i
+                 JOIN agents a USING(agent_id) WHERE invocation_id=?1 AND i.state='running'",
+                    [invocation.to_string()],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )?)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .unwrap();
+    let receipt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(31),
+            command_id: CommandId::from_u128(31),
+            authority_generation: client.hello().authority_generation,
+            actor_ref: None,
+            project_id: project.map(|value| value.parse().unwrap()),
+            aggregate_id: invocation,
+            expected_revision: Revision::new(u64::try_from(revision).unwrap()),
+            command_type: "RequestInterruption".into(),
+            payload: serde_json::json!({
+                "target_kind": "invocation", "target_id": invocation,
+                "reason": "interrupt the exact ordinary worker before daemon drain"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    drop(client);
+    let database = store.config().db_path.clone();
+    drop(store);
+
+    request_stop(&handle).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(15), handle.wait_stopped()).await;
+    // Native extinction alone must not be confused with durable reconciliation.
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Exited
+    );
+    let report = stopped
+        .expect("an interrupted, reaped worker must not retain daemon drain")
+        .unwrap();
+    assert_eq!(report.outcome, StopOutcome::Complete);
+    assert_reconciliation(database, *admission, start).await;
+}
+
+#[tokio::test]
 async fn unavailable_worker_returns_the_durable_admission_for_reconciliation() {
     let directory = local_test_dir("schedule-unavailable-worker").unwrap();
     let handle = fixture_daemon(directory.path()).await;

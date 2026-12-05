@@ -1,12 +1,15 @@
 //! Vérification durable et complétion de checkpoint pour workers d'invocation neutralisés (`B8-WORKER-CHECKPOINT`, `A01-001`).
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::{Value, json};
+use serde_json::json;
 use unleash_domain::{
     AttemptId, AuthorityGeneration, DaemonEpoch, DaemonMode, Fence, InvocationId, LeaseId,
     ProjectId, ReservationId, Revision, RunId, Sha256Digest, TimestampMs, WaitReason,
 };
 use unleash_protocol::{EventCursor, canonicalize_to_vec};
+
+#[path = "neutralization/process_identity.rs"]
+mod process_identity;
 
 use crate::admission::{
     AdmissionUnit, ExecutionCheckpointObservation, append_event,
@@ -24,7 +27,7 @@ use crate::{PrepareObjectRequest, StoreError, UnleashStore, WriteCriticality};
 pub const WORKER_NEUTRALIZER_PRINCIPAL: &str = "system:worker-neutralizer";
 
 /// Cible d'invocation en réconciliation détenant encore une réservation active.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilingInvocationTarget {
     /// Identifiant de l'invocation en `reconciling`.
     pub invocation_id: InvocationId,
@@ -44,6 +47,10 @@ pub struct ReconcilingInvocationTarget {
     pub boot_identity: String,
     /// Révision courante de l'invocation.
     pub unit_revision: Revision,
+    /// Authenticated durable start, when its full launch chain remains attributable.
+    pub start_sequence: Option<unleash_domain::Sequence>,
+    /// A complete admission history proves no launch preparation or native start happened.
+    pub never_started: bool,
     /// PID OS observé sur les événements d'exécution, s'il existe.
     pub pid: Option<u32>,
     /// UID propriétaire observé, s'il existe.
@@ -63,6 +70,8 @@ pub struct ReconcilingInvocationTarget {
 /// Preuve vérifiée fournie par le daemon après contrôle OS de la neutralisation.
 #[derive(Debug, Clone)]
 pub struct VerifiedWorkerNeutralization {
+    /// Exact target observed before the OS verification; checked again transactionally.
+    pub expected_target: ReconcilingInvocationTarget,
     /// Invocation cible en `reconciling`.
     pub invocation_id: InvocationId,
     /// Réservation cible attendue (optionnelle pour les chemins par `invocation_id`).
@@ -179,7 +188,11 @@ impl UnleashStore {
                     continue;
                 }
                 let invocation_id: InvocationId = inv_s.parse()?;
-                let id_info = load_invocation_process_identity_conn(conn, invocation_id)?;
+                let id_info = process_identity::load(conn, &process_identity::Binding {
+                    invocation: invocation_id, attempt: att_s.parse()?, reservation: res_s.parse()?,
+                    lease: lease_s.parse()?, authority: attempt_auth, epoch: attempt_epoch,
+                    fence: Fence::new(u64::try_from(fence_i).unwrap_or(0)), boot: &boot_id,
+                })?;
                 targets.push(ReconcilingInvocationTarget {
                     invocation_id,
                     attempt_id: att_s.parse()?,
@@ -190,6 +203,8 @@ impl UnleashStore {
                     fence: Fence::new(u64::try_from(fence_i).unwrap_or(0)),
                     boot_identity: boot_id,
                     unit_revision: Revision::new(u64::try_from(rev_i).unwrap_or(0)),
+                    start_sequence: id_info.start_sequence,
+                    never_started: id_info.never_started,
                     pid: id_info.pid,
                     owner_uid: id_info.owner_uid,
                     process_boot_identity: id_info.process_boot_identity,
@@ -223,6 +238,7 @@ impl UnleashStore {
             return Ok(WorkerNeutralizationOutcome::Skipped);
         };
 
+        require_expected_target(&row, &input)?;
         let is_inflight = self.read_snapshot(|conn, _| {
             has_inflight_model_or_action_conn(conn, input.invocation_id)
         })?;
@@ -248,6 +264,8 @@ impl UnleashStore {
 
 #[derive(Default)]
 struct LedgerProcessIdentity {
+    start_sequence: Option<unleash_domain::Sequence>,
+    never_started: bool,
     pid: Option<u32>,
     owner_uid: Option<u32>,
     process_boot_identity: Option<String>,
@@ -255,59 +273,6 @@ struct LedgerProcessIdentity {
     exit_observed_in_ledger: bool,
     exit_code: Option<i32>,
     exit_signal: Option<i32>,
-}
-
-fn load_invocation_process_identity_conn(
-    conn: &rusqlite::Connection,
-    invocation_id: InvocationId,
-) -> Result<LedgerProcessIdentity, StoreError> {
-    let raw_opt: Option<String> = conn
-        .query_row(
-            "SELECT payload_json FROM events
-              WHERE aggregate_type = 'invocation'
-                AND aggregate_id = ?1
-                AND event_type IN ('InvocationReconciling', 'InvocationStarted')
-                AND payload_state = 'full'
-              ORDER BY sequence DESC LIMIT 1",
-            [invocation_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(raw) = raw_opt else {
-        return Ok(LedgerProcessIdentity::default());
-    };
-    let val: Value = serde_json::from_str(&raw)?;
-    let proc = val.get("process_identity");
-    Ok(LedgerProcessIdentity {
-        pid: proc
-            .and_then(|p| p.get("pid"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok()),
-        owner_uid: proc
-            .and_then(|p| p.get("owner_uid"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok()),
-        process_boot_identity: proc
-            .and_then(|p| p.get("boot_identity"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        start_identity: proc
-            .and_then(|p| p.get("start_identity"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        exit_observed_in_ledger: val
-            .get("process_exit_observed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        exit_code: val
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok()),
-        exit_signal: val
-            .get("exit_signal")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok()),
-    })
 }
 
 fn load_live_reconciling_row(
@@ -379,6 +344,30 @@ fn load_live_reconciling_row(
     }))
 }
 
+fn require_expected_target(
+    row: &LiveReconcilingRow,
+    input: &VerifiedWorkerNeutralization,
+) -> Result<(), StoreError> {
+    let target = &input.expected_target;
+    if input.invocation_id != target.invocation_id
+        || input
+            .reservation_id
+            .is_some_and(|id| id != target.reservation_id)
+        || row.invocation_id != target.invocation_id
+        || row.attempt_id != target.attempt_id
+        || row.reservation_id != target.reservation_id
+        || row.lease_id != target.lease_id
+        || row.authority_generation != target.authority_generation
+        || row.daemon_epoch != target.daemon_epoch
+        || row.fence != target.fence
+        || row.boot_identity != target.boot_identity
+        || row.unit_revision != target.unit_revision
+    {
+        return Err(super::continuation::stale());
+    }
+    Ok(())
+}
+
 fn has_inflight_model_or_action_conn(
     conn: &rusqlite::Connection,
     invocation_id: InvocationId,
@@ -414,6 +403,13 @@ fn stage_neutralization_evidence(
         "daemon_epoch": row.daemon_epoch,
         "fence": row.fence,
         "boot_identity": row.boot_identity,
+        "start_sequence": input.expected_target.start_sequence,
+        "never_started": input.expected_target.never_started,
+        "process_identity": {
+            "pid": input.expected_target.pid, "owner_uid": input.expected_target.owner_uid,
+            "boot_identity": input.expected_target.process_boot_identity,
+            "start_identity": input.expected_target.start_identity,
+        },
         "process_exit_observed": input.process_exit_observed,
         "exit_code": input.exit_code,
         "exit_signal": input.exit_signal,
@@ -551,6 +547,23 @@ fn commit_neutralization_tx(
     else {
         return Ok(WorkerNeutralizationOutcome::Skipped);
     };
+    require_expected_target(&row, input)?;
+    let current_identity = process_identity::load(
+        tx,
+        &process_identity::Binding {
+            invocation: row.invocation_id,
+            attempt: row.attempt_id,
+            reservation: row.reservation_id,
+            lease: row.lease_id,
+            authority: row.authority_generation,
+            epoch: row.daemon_epoch,
+            fence: row.fence,
+            boot: &row.boot_identity,
+        },
+    )?;
+    if !current_identity.matches(&input.expected_target) {
+        return Err(super::continuation::stale());
+    }
     if ensure_no_inflight_local_model_call(tx, AdmissionUnit::Invocation(row.invocation_id))
         .is_err()
     {

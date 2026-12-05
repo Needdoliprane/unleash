@@ -61,7 +61,7 @@ pub(crate) fn record_worker_continuation_lost(
         return Err(stale());
     }
     validate_launch_sequence(start)?;
-    let (running_revision, reconciliation_revision) = revisions(preparation.prepared_revision)?;
+    let (running_revision, _) = revisions(preparation.prepared_revision)?;
     let project = start_project(tx, preparation, start, identity, running_revision)?;
     let (reason, process_exit_observed, exit_code, exit_signal) = match loss {
         WorkerContinuationLoss::PermitUnconfirmed {
@@ -107,11 +107,13 @@ pub(crate) fn record_worker_continuation_lost(
         let abnormal_exit = exit_signal.is_some() || exit_code.is_some_and(|c| c != 0);
         obj.insert("abnormal_exit".to_owned(), json!(abnormal_exit));
     }
-    if let Some(cursor) = replay(tx, preparation, &daemon, reconciliation_revision, &payload)? {
+    if let Some(cursor) = replay(tx, preparation, &daemon, start, &payload)? {
         return Ok(cursor);
     }
     require_owned_attempt(tx, &daemon, preparation)?;
-    move_to_reconciling(tx, preparation, running_revision, reconciliation_revision)?;
+    let (observed_revision, reconciliation_revision) =
+        continuation_revision(tx, &daemon, preparation, start, running_revision)?;
+    move_to_reconciling(tx, preparation, observed_revision, reconciliation_revision)?;
     let revision = u64::try_from(reconciliation_revision).map_err(|_| stale())?;
     let cursor = append_event(
         tx,
@@ -179,18 +181,18 @@ fn replay(
     tx: &Transaction<'_>,
     preparation: &WorkerLaunchPreparation,
     daemon: &DaemonStateRow,
-    revision: i64,
+    start: EventCursor,
     payload: &Value,
 ) -> Result<Option<EventCursor>, StoreError> {
     let prior: Option<(i64, Option<String>)> = tx
         .query_row(
             "SELECT sequence,payload_json FROM events WHERE stream_id=?1
-           AND aggregate_type='invocation' AND aggregate_id=?2 AND aggregate_revision=?3
-           AND event_type=?4 AND schema_version=1",
+           AND aggregate_type='invocation' AND aggregate_id=?2 AND sequence>?3
+           AND event_type=?4 AND schema_version=1 ORDER BY sequence LIMIT 1",
             params![
                 daemon.stream_id.to_string(),
                 preparation.invocation_id.to_string(),
-                revision,
+                integer(start.sequence.as_u64())?,
                 RECONCILING
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -207,6 +209,76 @@ fn replay(
     let cursor = EventCursor::new(daemon.stream_id, sequence);
     validate_launch_sequence(cursor)?;
     Ok(Some(cursor))
+}
+
+// Only an authenticated interruption of this still-running invocation may advance
+// its revision without replacing the worker bound to the immutable start event.
+fn continuation_revision(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    preparation: &WorkerLaunchPreparation,
+    start: EventCursor,
+    running: i64,
+) -> Result<(i64, i64), StoreError> {
+    let invocation = preparation.invocation_id.to_string();
+    let current: i64 = tx
+        .query_row(
+            "SELECT revision FROM invocations WHERE invocation_id=?1 AND state='running'",
+            [&invocation],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(stale)?;
+    if !(running..MAX_WIRE_INTEGER).contains(&current) {
+        return Err(stale());
+    }
+    let mut statement = tx.prepare(
+        "SELECT e.aggregate_revision,e.event_type,e.payload_json,e.payload_hash,
+                e.event_ordinal,e.stream_id,e.sequence,
+                (e.schema_version=1 AND e.payload_state='full' AND e.causation_kind='command'
+                 AND EXISTS(SELECT 1 FROM command_receipts r
+                   WHERE r.actor_id=e.command_actor_id AND r.command_id=e.command_id
+                     AND r.receipt_id=e.causation_receipt_id AND e.causation_id=r.receipt_id
+                     AND r.authority_generation=?4 AND r.aggregate_id=e.aggregate_id
+                     AND r.command_type='RequestInterruption' AND r.state='accepted'
+                     AND e.sequence BETWEEN r.first_event_seq AND r.last_event_seq))
+         FROM events e WHERE e.aggregate_type='invocation' AND e.aggregate_id=?1
+           AND e.aggregate_revision>?2 AND e.aggregate_revision<=?3
+         ORDER BY e.aggregate_revision,e.event_ordinal",
+    )?;
+    let mut rows = statement.query(params![
+        invocation,
+        running,
+        current,
+        daemon.authority_generation.to_string()
+    ])?;
+    let mut expected = running + 1;
+    let mut previous_sequence = integer(start.sequence.as_u64())?;
+    while let Some(row) = rows.next()? {
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let sequence: i64 = row.get(6)?;
+        if row.get::<_, i64>(0)? != expected
+            || row.get::<_, String>(1)? != "InterruptionRequested"
+            || row.get::<_, String>(3)? != canonical_sha256(&payload)?.to_string()
+            || row.get::<_, i64>(4)? != 0
+            || row.get::<_, String>(5)? != daemon.stream_id.to_string()
+            || sequence <= previous_sequence
+            || !row.get::<_, bool>(7)?
+            || payload.as_object().map(serde_json::Map::len) != Some(3)
+            || payload.get("target")
+                != Some(&json!({"kind":"invocation", "id":preparation.invocation_id}))
+            || payload.get("observed_state").and_then(Value::as_str) != Some("running")
+            || payload.get("reason").and_then(Value::as_str).is_none()
+        {
+            return Err(stale());
+        }
+        expected += 1;
+        previous_sequence = sequence;
+    }
+    if expected != current + 1 {
+        return Err(stale());
+    }
+    Ok((current, current + 1))
 }
 
 pub(super) fn require_owned_attempt(

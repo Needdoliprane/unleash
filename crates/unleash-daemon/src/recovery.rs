@@ -9,6 +9,7 @@ use unleash_domain::{DaemonInstanceId, DaemonMode, InvocationId, RunId, WaitReas
 use unleash_platform::{
     BootIdentity, OsProcessIdentity, PlatformError, ProcessVerification, StartIdentity,
     current_boot_identity, inspect_process_identity, verify_process_identity,
+    verify_process_termination,
 };
 use unleash_protocol::{EventCursor, EventEnvelope};
 use unleash_store::{
@@ -168,9 +169,9 @@ pub fn has_unresolved_inflight_actions(store: &UnleashStore) -> Result<Vec<Strin
 fn verify_reconciling_target_dead(
     target: &ReconcilingInvocationTarget,
     allow_no_process: bool,
-    current_boot: Option<&str>,
+    _current_boot: Option<&str>,
 ) -> Option<&'static str> {
-    if target.exit_observed_in_ledger {
+    if target.exit_observed_in_ledger && target.start_sequence.is_some() {
         return Some("reaped_child");
     }
     if let (Some(pid), Some(uid), Some(boot), Some(start)) = (
@@ -197,29 +198,43 @@ fn verify_reconciling_target_dead(
                     start_identity,
                     backend: observed.backend,
                 };
-                match verify_process_identity(&expected) {
-                    Ok(ProcessVerification::Exited) => Some("os_process_exited"),
-                    Ok(ProcessVerification::BootChanged) => Some("boot_changed"),
-                    Ok(ProcessVerification::IdentityMismatch { .. }) => Some("pid_reused"),
-                    Ok(_) | Err(_) => None,
-                }
+                verify_process_identity(&expected).ok().and_then(|verdict| {
+                    worker_exit_verdict(&expected, verdict).or_else(|| {
+                        // Reuse the qualified physical-termination observer, which
+                        // never mistakes an ownership change for a dead kernel process.
+                        verify_process_termination(&expected)
+                            .ok()
+                            .filter(|terminated| *terminated)
+                            .map(|_| "os_process_terminated")
+                    })
+                })
             }
         };
     }
-    if let Some(pid) = target.pid {
-        if matches!(
-            inspect_process_identity(pid),
-            Err(PlatformError::ProcessNotFound { .. })
-        ) {
-            return Some("os_process_not_found");
-        }
-        if allow_no_process && current_boot.is_some_and(|cur| cur != target.boot_identity.as_str())
+    (allow_no_process
+        && target.never_started
+        && target.start_sequence.is_none()
+        && target.pid.is_none())
+    .then_some("prior_epoch_never_started")
+}
+
+fn worker_exit_verdict(
+    expected: &OsProcessIdentity,
+    verdict: ProcessVerification,
+) -> Option<&'static str> {
+    match verdict {
+        ProcessVerification::Exited => Some("os_process_exited"),
+        ProcessVerification::BootChanged => Some("boot_changed"),
+        ProcessVerification::IdentityMismatch { observed }
+            if observed.pid == expected.pid
+                && observed.boot_identity == expected.boot_identity
+                && observed.start_identity == expected.start_identity =>
         {
-            return Some("boot_changed");
+            None
         }
-        return None;
+        ProcessVerification::IdentityMismatch { .. } => Some("pid_reused"),
+        _ => None,
     }
-    allow_no_process.then_some("prior_epoch_never_started")
 }
 
 fn neutralize_target_blocking(
@@ -238,6 +253,7 @@ fn neutralize_target_blocking(
     let signal = explicit_signal.or(target.exit_signal);
     let outcome = store.record_verified_worker_neutralization(
         VerifiedWorkerNeutralization {
+            expected_target: target.clone(),
             invocation_id: target.invocation_id,
             reservation_id: Some(target.reservation_id),
             process_exit_observed: target.exit_observed_in_ledger || signal.is_some(),
@@ -353,6 +369,8 @@ mod tests {
             fence: Fence::new(1),
             boot_identity: "boot-1".to_owned(),
             unit_revision: Revision::new(1),
+            start_sequence: None,
+            never_started: false,
             pid: Some(std::process::id()),
             owner_uid: Some(effective_uid()),
             process_boot_identity: Some(String::new()),
@@ -362,5 +380,35 @@ mod tests {
             exit_signal: None,
         };
         assert_eq!(verify_reconciling_target_dead(&target, false, None), None);
+    }
+    #[test]
+    fn t_g0011_uid_change_alone_is_not_worker_termination() {
+        let expected = unleash_platform::OsProcessIdentity {
+            pid: 42,
+            pgid: 42,
+            owner_uid: 1000,
+            boot_identity: unleash_platform::BootIdentity::new("fixture-boot").unwrap(),
+            start_identity: unleash_platform::StartIdentity::new("fixture-start").unwrap(),
+            backend: unleash_platform::IdentityBackend::LinuxProcfs,
+        };
+        let mut observed = expected.clone();
+        observed.owner_uid = 1001;
+        assert_eq!(
+            super::worker_exit_verdict(
+                &expected,
+                unleash_platform::ProcessVerification::IdentityMismatch {
+                    observed: observed.clone()
+                }
+            ),
+            None
+        );
+        observed.start_identity = unleash_platform::StartIdentity::new("different-start").unwrap();
+        assert_eq!(
+            super::worker_exit_verdict(
+                &expected,
+                unleash_platform::ProcessVerification::IdentityMismatch { observed }
+            ),
+            Some("pid_reused")
+        );
     }
 }
