@@ -386,7 +386,13 @@ async fn t_f003_001_get_agent_reads_durable_session_and_filters_agent_relations(
         json!({
             "agent_id": AGENT, "project_id": PROJECT, "level": "N", "state": "dormant",
             "revision": 1, "session_id": session_id,
-            "organization_parent_id": GLOBAL_PARENT, "created_by_agent_id": GLOBAL_PARENT
+            "organization_parent_id": GLOBAL_PARENT, "created_by_agent_id": GLOBAL_PARENT,
+            "governance": {
+                "scope_kind": "project", "scope_id": PROJECT, "status": "active",
+                "revision": 0, "reason": null, "guard_propagation_state": null
+            },
+            "global_governance": null,
+            "role_version_id": null
         })
     );
     // With no intervening writes, an agent read returns the current watermark.

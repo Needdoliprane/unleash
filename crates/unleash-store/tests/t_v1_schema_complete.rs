@@ -1,5 +1,5 @@
-//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 33,
-//! 136 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
+//! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 34,
+//! 137 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use unleash_store::{
 };
 use unleash_testkit::local_test_dir;
 
-const EXPECTED_NEW_V1_TABLES: [&str; 25] = [
+const EXPECTED_NEW_V1_TABLES: [&str; 26] = [
     // A. sqlite-design.md & F008/F009/F010 (6)
     "authorization_evaluations",
     "discovery_uses",
@@ -25,9 +25,10 @@ const EXPECTED_NEW_V1_TABLES: [&str; 25] = [
     "connector_resource_snapshots",
     "connector_assignments",
     "connector_watches",
-    // C. Conversations, décisions, rapports & préparation guidée F004/F016 (6)
+    // C. Conversations, décisions, rapports & préparation guidée F004/F016 (7)
     "conversations",
     "conversation_messages",
+    "conversation_turns",
     "domain_decisions",
     "report_snapshots",
     "guided_setup_validations",
@@ -47,6 +48,90 @@ fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>, rus
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
     rows.collect()
+}
+
+fn assert_conversation_turn_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let columns = table_columns(conn, "conversation_turns")?;
+    let expected: BTreeSet<String> = [
+        "turn_id",
+        "conversation_id",
+        "message_id",
+        "response_message_id",
+        "invocation_id",
+        "agent_id",
+        "session_id",
+        "action_id",
+        "principal_id",
+        "command_receipt_id",
+        "authority_generation",
+        "daemon_epoch",
+        "context_json",
+        "context_hash",
+        "state",
+        "cancel_requested",
+        "reason",
+        "output_json",
+        "transport_digest",
+        "local_server_key",
+        "local_attestation_json",
+        "response_object_hash",
+        "created_at_ms",
+        "started_at_ms",
+        "finished_at_ms",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(columns, expected, "exact durable chat catalog");
+    let mut statement = conn.prepare("PRAGMA index_list(conversation_turns)")?;
+    let indexes: std::collections::BTreeMap<String, (bool, bool)> = statement
+        .query_map([], |row| Ok((row.get(1)?, (row.get(2)?, row.get(4)?))))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        indexes.get("idx_conversation_turns_active"),
+        Some(&(true, true))
+    );
+    assert_eq!(
+        indexes.get("idx_conversation_turns_invocation"),
+        Some(&(false, false))
+    );
+    let mut statement = conn.prepare(
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='conversation_turns'",
+    )?;
+    let triggers: BTreeSet<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        triggers,
+        BTreeSet::from([
+            "conversation_turn_context_immutable".to_owned(),
+            "conversation_turn_response_immutable".to_owned(),
+        ])
+    );
+    let mut statement = conn.prepare("PRAGMA foreign_key_list(conversation_turns)")?;
+    let references: BTreeSet<(String, String, String)> = statement
+        .query_map([], |row| Ok((row.get(3)?, row.get(2)?, row.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    let expected: BTreeSet<(String, String, String)> = [
+        ("conversation_id", "conversations", "conversation_id"),
+        ("message_id", "conversation_messages", "message_id"),
+        ("response_message_id", "conversation_messages", "message_id"),
+        ("invocation_id", "invocations", "invocation_id"),
+        ("agent_id", "agents", "agent_id"),
+        ("session_id", "sessions", "session_id"),
+        ("principal_id", "principals", "principal_id"),
+        ("command_receipt_id", "command_receipts", "receipt_id"),
+        ("context_hash", "object_records", "object_hash"),
+        ("response_object_hash", "object_records", "object_hash"),
+    ]
+    .into_iter()
+    .map(|(from, table, to)| (from.to_owned(), table.to_owned(), to.to_owned()))
+    .collect();
+    assert_eq!(
+        references, expected,
+        "chat references retain their real identities"
+    );
+    Ok(())
 }
 
 fn table_column_defaults(
@@ -148,19 +233,19 @@ fn assert_enriched_and_extended_columns(conn: &Connection) -> Result<(), rusqlit
 }
 
 #[test]
-fn t_v1_schema_complete_version_and_all_136_tables_present()
+fn t_v1_schema_complete_version_and_all_137_tables_present()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 33);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 34);
 
     let directory = local_test_dir("v1-schema-complete-tables")?;
     let config = StoreConfig::new(directory.path().join("store"));
     let store = UnleashStore::open(config.clone())?;
     let identity = store.daemon_state()?;
-    assert_eq!(identity.schema_version, 33);
+    assert_eq!(identity.schema_version, 34);
 
     store.read_snapshot(|conn, _| {
         let user_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(user_version, 33);
+        assert_eq!(user_version, 34);
 
         let has_migrations: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations')",
@@ -182,8 +267,8 @@ fn t_v1_schema_complete_version_and_all_136_tables_present()
             .collect::<Result<_, _>>()?;
         assert_eq!(
             tables.len(),
-            136,
-            "le catalogue V1 complet doit contenir exactement 136 tables applicatives (111 + 25)"
+            137,
+            "le catalogue V1 complet doit contenir exactement 137 tables applicatives (111 + 26)"
         );
 
         for expected in EXPECTED_NEW_V1_TABLES {
@@ -213,6 +298,7 @@ fn t_v1_schema_complete_version_and_all_136_tables_present()
         }
 
         assert_enriched_and_extended_columns(conn)?;
+        assert_conversation_turn_schema(conn)?;
 
         let integrity: String =
             conn.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
@@ -239,7 +325,7 @@ fn t_v1_schema_complete_version_and_all_136_tables_present()
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Couverture exhaustive positive et négative des 25 nouvelles tables, 2 enrichissements, FK et triggers V1"
+    reason = "Couverture exhaustive positive et négative des 26 nouvelles tables, 2 enrichissements, FK et triggers V1"
 )]
 fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -1290,7 +1376,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             [],
         )?;
 
-        // Aucune violation de clé étrangère sur l'ensemble des 136 tables.
+        // Aucune violation de clé étrangère sur l'ensemble des 137 tables.
         let fk_violations: usize = tx
             .prepare("PRAGMA foreign_key_check")?
             .query_map([], |_| Ok(()))?
