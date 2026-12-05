@@ -1,6 +1,6 @@
 # g0016-gui-ux-redesign-v2 — Refonte GUI et parcours locaux
 
-- Statut : in_progress
+- Statut : done
 - Demandé par Louis le 5 décembre 2026.
 - Branche locale `audit/astra-6.2-gui-ux-redesign-v2`, worktree `.claude/worktrees/audit-astra-6-2-gui-redesign-v2`.
 - Base `443ed69704fe96c81200273affbc9d43fca1f4d6`, Round 1 `75bb1e0e4dce29741892868c04d7c4698b05cfeb`. Intégration et publication réservées à Antigravity.
@@ -19,6 +19,6 @@ Obtenir une réponse de modèle dans un fil durable et consultable depuis chaque
 - Matrice Chromium 320/390/768/1440, deux thèmes, texte normal et doublé, mesures AA, clavier et revue des images.
 - Gates renderer, Rust, fixtures, ts-rs, dossier, SBOM et outillage sur le commit final, justificatifs et intégrité des chemins, qualification sur les caches communs confirmés par Louis et retrait vérifié des copies de démarrage et du target privé après leur dernier usage.
 
-## Actions de clôture ouvertes
+## Remise locale à Antigravity
 
-ROOT coordonne les parcours, la synchronisation des copies de travail, la vérification indépendante et les quatre rapports. Le worktree V2 reste disponible jusqu’à la revue et à l’intégration par Antigravity.
+La clôture de cette fiche prend effet lorsque le reçu d’intégrité et les contrôles de la synthèse identifient le même commit. La revue porte sur la tête locale de `audit/astra-6.2-gui-ux-redesign-v2`. La [synthèse de qualification](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05/00-SYNTHESE-REFONTE-V2.md) donne le SHA remis et les résultats effectivement lus. Le [reçu d’intégrité](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05/artifacts/integrity.json) atteste les conditions de sortie pour ce SHA. Antigravity conduit la double revue et décide de l’intégration sur `dev`.
