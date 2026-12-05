@@ -2759,6 +2759,167 @@
       "if": { "properties": { "reused": { "const": true } } },
       "then": { "properties": { "result_ref": { "pattern": "^terminal-control:" } } },
       "else": { "properties": { "result_ref": { "pattern": "^terminal-allocation:" } } }
+    },
+    "automation_data_validation_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "automation_version_id",
+        "automation_mode",
+        "model_policy"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "automation_version_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "automation_mode": {
+          "enum": [
+            "replay",
+            "supervised"
+          ]
+        },
+        "model_policy": {
+          "const": "forbidden"
+        }
+      }
+    },
+    "automation_data_validation_report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "evaluation_report_id",
+        "subject_kind",
+        "subject_id",
+        "judge_policy",
+        "result",
+        "content_hash",
+        "created_at_ms",
+        "validated_binding"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "evaluation_report_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject_kind": {
+          "const": "automation_data_revision"
+        },
+        "subject_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "judge_policy": {
+          "const": "deterministic.csv.v1"
+        },
+        "result": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "\\S",
+          "description": "Verdict natif non blanc ; la borne 1024 octets UTF-8 est vérifiée par le Store."
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "created_at_ms": {
+          "type": "integer"
+        },
+        "validated_binding": {
+          "$ref": "#/$defs/automation_data_validation_binding"
+        }
+      }
+    },
+    "automation_data_revision_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "data_revision_id",
+        "source_binding_id",
+        "schema_hash",
+        "parser_profile_hash",
+        "content_hash",
+        "row_count",
+        "validation_receipt_id",
+        "validation_report",
+        "created_at_ms"
+      ],
+      "properties": {
+        "data_revision_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_binding_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_data_revision_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "correction_provenance_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schema_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "parser_profile_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "row_count": {
+          "$ref": "#/$defs/wire_uint"
+        },
+        "validation_receipt_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "validation_report_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "validation_report": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/automation_data_validation_report"
+            }
+          ]
+        },
+        "created_at_ms": {
+          "type": "integer"
+        }
+      }
+    },
+    "automation_data_revision_response": {
+      "$ref": "#",
+      "required": [
+        "watermark"
+      ],
+      "properties": {
+        "watermark": {
+          "type": "object"
+        },
+        "result": {
+          "$ref": "#/$defs/automation_data_revision_result"
+        }
+      }
     }
   }
 }

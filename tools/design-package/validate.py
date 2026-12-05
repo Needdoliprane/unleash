@@ -174,6 +174,8 @@ try:
         "examples/ipc-revise-project-adopt-workspace.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-conversation-assistant-response.json": ("schemas/ipc-query-response.schema.json", "conversation_detail_response"),
         "examples/ipc-get-run-steps-response.json": ("schemas/ipc-query-response.schema.json", "workflow_run_response"),
+        "examples/ipc-automation-data-validated-response.json": ("schemas/ipc-query-response.schema.json", "automation_data_revision_response"),
+        "examples/ipc-automation-data-unvalidated-response.json": ("schemas/ipc-query-response.schema.json", "automation_data_revision_response"),
         "examples/ipc-declare-work-intent.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-discover-resources.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-get-discovery-query-receipt-query.json": ("schemas/ipc-query.schema.json", None),

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "3a28a066437dfae6bc228df84a47dec0510044a8b5faa886fc10999c22f60702",
+  "source_tree_digest": "af911036e0eba32cf1ced38db1d1feaedd05f90e1d849eedc28521e6dd75e815",
   "files": [
     {
       "path": "INDEX.md",
@@ -336,8 +336,8 @@
     },
     {
       "path": "architecture/client-operation-catalog.md",
-      "sha256": "81fd088e74d0ab993d77bd8d67542fbf6809fecae516594d4739453f3bbff0e5",
-      "bytes": 41852,
+      "sha256": "25889ed08c5fbe9fc937b6213bc9ba3e7bd8336706b35cb8dfce3994602e7abd",
+      "bytes": 42091,
       "media_type": "text/markdown"
     },
     {
@@ -372,8 +372,8 @@
     },
     {
       "path": "architecture/ipc-and-apis.md",
-      "sha256": "3fb877d50137ccf8aec016c9c627a4cfa22c00b9b9c68285e087953c86ab9417",
-      "bytes": 37298,
+      "sha256": "90ec98b2f17faf77ad658fbdd03390d47eb2bd86c50e1b5ed23406ce0887aa6c",
+      "bytes": 38870,
       "media_type": "text/markdown"
     },
     {
@@ -762,8 +762,8 @@
     },
     {
       "path": "catalog/operations.json",
-      "sha256": "9b474ff55ad41a9e82020e6358e1ad9a848fc80fe5ef308b6ae36657ed1d9736",
-      "bytes": 214469,
+      "sha256": "447b884023d542af1e0cde4e90d3fb9e1e153ea37df5abbc8cf5df4b4597000c",
+      "bytes": 214708,
       "media_type": "application/json"
     },
     {
@@ -900,8 +900,8 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "7100301adb30eec091f2ec53881ab4c4d9f80f37df5f57dfb5f4b2b2a8900e63",
-      "bytes": 36782,
+      "sha256": "859f3278281e6a75b29c8764ef08bc2c2b950b97e2486d90cc23eb27559ee994",
+      "bytes": 37973,
       "media_type": "text/markdown"
     },
     {
@@ -1100,6 +1100,18 @@
       "path": "examples/integration-skill.json",
       "sha256": "f8d8824324fdcf53bf685e6c2f0a94a6e4bb61850a5e237444acb2f3310b3aac",
       "bytes": 3374,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-automation-data-unvalidated-response.json",
+      "sha256": "353b3d9e0f8dee67512622221287cb99dc129e1bcbc6a03d29fc301414b14880",
+      "bytes": 698,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-automation-data-validated-response.json",
+      "sha256": "150afde1c17cef71c56d1cada400beb6b9847175ced1a0764a1363b41e42b215",
+      "bytes": 1302,
       "media_type": "application/json"
     },
     {
@@ -2244,8 +2256,8 @@
     },
     {
       "path": "features/F019-reusable-automations/interfaces.md",
-      "sha256": "9eb85b2a6b0aaed9aa4a6c76ddfbd7feeb0ec9668726fff69aece662440e6676",
-      "bytes": 12675,
+      "sha256": "bcb006555f53ab3311f83b82e4cf0391da981fff3ce9bb633ec6860f6db2944d",
+      "bytes": 14309,
       "media_type": "text/markdown"
     },
     {
@@ -2262,8 +2274,8 @@
     },
     {
       "path": "features/F019-reusable-automations/tests.md",
-      "sha256": "d9c97687d56794360328e6afaca0de72368b3f5cb02dca38eb76494b2d2de76e",
-      "bytes": 9020,
+      "sha256": "44eb05621d5c074934cdba78aad5b0236efda92a7ef8b2a2b4d9306a35edeeb1",
+      "bytes": 9941,
       "media_type": "text/markdown"
     },
     {
@@ -2574,8 +2586,8 @@
     },
     {
       "path": "schemas/ipc-query-response.schema.json",
-      "sha256": "26bcb8027047d4bf9076d134bdbdb0675815c2528ee5eda3f5d0d929ffa74596",
-      "bytes": 93599,
+      "sha256": "d626cf6e1b16ab72263b827d7e8ae1ece9c61ebd04396e0fddb3f1b78912f03b",
+      "bytes": 97535,
       "media_type": "application/json"
     },
     {

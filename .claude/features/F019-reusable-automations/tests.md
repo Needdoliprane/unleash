@@ -36,3 +36,7 @@ Même procédure for_each avec 0,1,100,101,300,10 000 lignes, nouveau CSV immuab
 ### T-F019-005 — correction intégrée R6
 
 Une quantité négative doit être corrigible via formulaire GUI/TUI sans LLM ni éditeur externe obligatoire. Vérifier source temporaire autorisée, diff/provenance, nouvelle révision, validation de toutes les lignes, annulation de copie et barrières d’effets inconnus préservées malgré changement d’ordre des lignes. EV-F019-005 conserve l’original et les deux digests.
+
+### T-F019-005/016 — lecture fermée du rapport CSV
+
+`tools/design-package/test_csv_validation_contract.py` valide les enveloppes publiques complètes des exemples avec rapport et null, le vrai type String `aer-data-*`, un verdict natif non valide et le mode supervised conservés. Il rejette absence de `validation_report`, clés inconnues rapport/binding, schéma/version/type/hash/judge/policy/mode invalides. Ces contrôles de forme ne prouvent ni digest RFC8785 ni l’égalité entre références. Les tests Store/IPC vérifient séparément le digest du required_checks complet, sujet exact, rapport lié, projet/audience, version/mode retenus, corruption et refus étranger ; GUI/TUI/CLI relisent le même rapport par GetAutomationDataRevision. GetEvaluationReport skills et GetAutomationEvaluation dry-run ne sont pas substitués. Les fixtures documentaires ne constituent pas une validation runtime acquise.

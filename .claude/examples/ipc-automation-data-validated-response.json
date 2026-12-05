@@ -1,0 +1,34 @@
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "watermark": {
+    "stream_id": "00000000-0000-4000-8000-000000000001",
+    "sequence": 1
+  },
+  "result": {
+    "data_revision_id": "dr-fixture",
+    "source_binding_id": "sb-fixture",
+    "schema_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "parser_profile_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "row_count": 2,
+    "validation_receipt_id": "00000000-0000-4000-8000-000000000001",
+    "validation_report_id": "aer-data-fixture",
+    "validation_report": {
+      "schema_version": 1,
+      "evaluation_report_id": "aer-data-fixture",
+      "subject_kind": "automation_data_revision",
+      "subject_id": "dr-fixture",
+      "judge_policy": "deterministic.csv.v1",
+      "result": "valid",
+      "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "created_at_ms": 1796450000000,
+      "validated_binding": {
+        "schema_version": 1,
+        "automation_version_id": "av-fixture",
+        "automation_mode": "replay",
+        "model_policy": "forbidden"
+      }
+    },
+    "created_at_ms": 1796450000000
+  }
+}

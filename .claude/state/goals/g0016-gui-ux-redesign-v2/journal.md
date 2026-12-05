@@ -108,3 +108,11 @@ La recette versionnée prend en compte l’échelle de texte observée, la navig
 ### 5 décembre — Rejouer les parcours sur un projet déjà utilisé
 
 La sélection du rapport unique et de rapports homonymes a été corrigée dans la recette Chromium. Le rattachement de `15181941` est `REQ-OBS-009` (rapport dérivé des faits et des versions) et `REQ-UI-001` (navigation par projet). Le libellé `REQ-REPORT-001` du sujet Git de ce commit est erroné. Les contrôles portent sur l’instantané immuable et sur le rapport réellement affiché. La campagne utilise les références durables de la mission, de la révision CSV et des agents quand plusieurs créations sont déjà présentes.
+
+### 5 décembre — Reprendre les données CSV après rechargement
+
+La première révision enregistrée et validée est toujours lisible après fermeture de Chromium. L’ancienne interface liait la préparation à son texte CSV en mémoire. Après sélection de la mission par son identifiant, la CLI a préparé un run avec les mêmes révision, version et portée. Chromium l’a démarré puis relu. Son rapport complet contient les écarts réels et zéro mutation. Cette opération prouve la persistance des données et la possibilité d’exécuter le plan. La préparation dans une nouvelle session GUI restait à raccorder.
+
+La première correction du renderer a passé 14 nouveaux tests de composant. Leur double renvoyait un rapport d’évaluation par UUID. Sur le même daemon, la lecture publique de la vraie référence `aer-data-…` par `GetEvaluationReport` a été refusée avec `InvalidArgument`. Le reçu de ces deux lectures figure dans le dossier de qualification sous `artifacts/after/csv-report-native-red-71e33844/receipt.json`. La reprise associe désormais le lecteur de révision au type de rapport effectivement produit par la validation CSV. ROOT vérifie le contrat natif et la préparation dans le navigateur sur le même jeu de données.
+
+Pour le terminal, le parcours physique s’est arrêté au cinquième redimensionnement. Le contrôle sur la session conservée a isolé l’arrivée d’une fin d’écriture après la frappe Début ou Fin. Les essais suivants vérifient l’ancre logique choisie par le lecteur pendant l’écriture puis l’arrêt réel du PTY depuis le navigateur.

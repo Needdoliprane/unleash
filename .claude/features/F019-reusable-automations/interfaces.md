@@ -44,7 +44,7 @@ Il n'existe pas de commande concurrente `CreateAutomationRun` ou `StartAutomatio
 | `SearchAutomations` | Candidats autorisés, modes, version, statut, paramètres, profil d'exécution, provenance et raisons de classement. |
 | `GetAutomationDraft` | Révision éditable, contenu, diagnostics et références de conception accessibles. |
 | `GetAutomationVersion` | Manifest exact, schémas, contrats, workflows par mode, dépendances, qualification et statut de registre actuel. |
-| `GetAutomationDataRevision` | Digest/profil/schema/mapping, lignes paginées autorisées, erreurs et limites ; secrets exclus. |
+| `GetAutomationDataRevision` | Digest/profil/schema/mapping, lignes paginées autorisées, erreurs et limites ; `validation_report` nullable lié à la révision, sans contenu CSV ni secrets. |
 | `GetAutomationEvaluation` | Cible et mode évalués, candidat exact, environnement, oracles, résultats, appels modèle et preuves manquantes. |
 
 ## Projection de run et contrats de driver
@@ -72,3 +72,9 @@ learn et repair décrivent les jobs de conception lancés par leurs commandes so
 ## Corrections de données par nouvelle révision R6
 
 ImportAutomationData peut porter parent_data_revision_ref et correction_provenance_ref en plus de la source autorisée et du parsing/mapping. Le backend vérifie parent lisible, scope, taille et cohérence du diff déclaré avec les données réimportées ; les déclarations de correction ne remplacent pas ce contrôle. Le résultat est une nouvelle révision immuable, validée entièrement par ValidateAutomationData. Aucune commande de mise à jour en place d’une cellule ni de retry automatique d’effets inconnus n’est introduite. La copie de travail GUI/TUI et ses limites sont décrites dans [l’expérience guidée](../../design/guided-automation-experience.md).
+
+## Rapport de validation CSV relu par révision
+
+`GetAutomationDataRevision` conserve son payload, son projet et l’audience héritée du `source_binding`. Sa réponse fermée expose toujours `validation_report`, `null` avant validation, sinon un résumé fermé : `schema_version:1`, `evaluation_report_id:string` (ID réel `aer-data-*`, pas un UUID skills), `subject_kind:automation_data_revision`, `subject_id:string`, `judge_policy:deterministic.csv.v1`, `result:string` natif non blanc (1024 octets UTF-8 maximum, vérifiés au Store), `content_hash:sha256`, `created_at_ms:i64`, et `validated_binding`. Le binding fermé contient `schema_version:1`, `automation_version_id:string`, `automation_mode:replay|supervised`, `model_policy:forbidden`. Un verdict natif non valide reste observable ; le lecteur ne le transforme pas en succès. Les champs antérieurs sont conservés ; `validation_report_id` reste optionnel.
+
+Le Store lit révision et rapport atomiquement et vérifie digest, sujet/révision exacte, lien du rapport, projet/scope, version et mode avant projection. `content_hash` est le digest RFC8785 du `required_checks` COMPLET retenu, pas du résumé public ; les headers, paramètres et contenu CSV ne sont pas projetés. Le client GUI/TUI/CLI relit cette même opération et présente le rapport lié, sans fabriquer de jugement ni autorisation d’exécuter. `GetEvaluationReport` reste le contrat skills UUID/VecString ; `GetAutomationEvaluation` reste l’évaluation dry-run distincte. Aucune nouvelle opération ni autorité n’est créée.

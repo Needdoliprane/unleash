@@ -861,7 +861,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. `GetAutomationDataRevision.validation_report` est présent nullable puis expose le rapport CSV fermé lié à la révision et son binding version/mode/forbidden ; cette lecture partagée GUI/TUI/CLI ne vaut pas autorisation d’exécuter. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
