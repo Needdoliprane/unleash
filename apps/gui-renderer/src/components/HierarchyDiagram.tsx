@@ -150,6 +150,11 @@ export function HierarchyDiagram({
                 .map(({ node, name, governance, globalGovernance, roleVersionId }) => {
                   const parent = agents.find((agent) => agent.node.id === node.parentId);
                   const relatedEvents = events.filter((item) => eventRelatesToAgent(item, node.id));
+                  const invocationCount = invocations?.filter(
+                    (item) => item.agentId === node.id,
+                  ).length;
+                  const invocationLabel =
+                    invocationCount === 1 ? "exécution chargée" : "exécutions chargées";
                   const linkEvents = parent
                     ? relatedEvents.filter((item) => eventRelatesToAgent(item, parent.node.id))
                     : [];
@@ -219,13 +224,14 @@ export function HierarchyDiagram({
                           {relatedEvents.length} événement{relatedEvents.length === 1 ? "" : "s"}{" "}
                           récent{relatedEvents.length === 1 ? "" : "s"}
                         </span>
-                        {invocations ? (
+                        {invocationCount !== undefined ? (
                           <span
                             className="hierarchy-node-detail"
                             title="Exécutions visibles parmi les 100 entrées chargées"
                           >
-                            {invocations.filter((item) => item.agentId === node.id).length}{" "}
-                            exécutions chargées
+                            {invocationCount === 0
+                              ? "Aucune exécution chargée"
+                              : `${String(invocationCount)} ${invocationLabel}`}
                           </span>
                         ) : null}
                         {node.blockedReason ? (

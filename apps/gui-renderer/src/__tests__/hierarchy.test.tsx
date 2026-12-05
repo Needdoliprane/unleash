@@ -92,6 +92,54 @@ const ASSIGNMENT: EventEnvelope = {
 };
 
 describe("T-F014 — organisation et échanges alimentés par les projections du daemon", () => {
+  it("V2-43 — accorde le compteur d’exécutions et le masque avant la lecture", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: AGENTS }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [] }),
+        ListInvocations: okQuery({
+          items: [
+            { invocation_id: INVOCATION, agent_id: MANAGER, revision: 1, state: "running" },
+            {
+              invocation_id: "00000000-0000-4000-8000-000000000212",
+              agent_id: WORKER,
+              revision: 1,
+              state: "running",
+            },
+            {
+              invocation_id: "00000000-0000-4000-8000-000000000213",
+              agent_id: WORKER,
+              revision: 2,
+              state: "succeeded",
+            },
+          ],
+        }),
+      },
+    });
+    transport.hold("ListInvocations");
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+      />,
+    );
+    const graph = within(
+      await screen.findByRole("group", { name: "Graphe des niveaux N+2, N+1 et N" }),
+    );
+    expect(graph.queryByText(/exécutions? chargées?/)).not.toBeInTheDocument();
+
+    await act(() => transport.release("ListInvocations"));
+    const manager = graph.getByRole("button", { name: "Inspecter Responsable 1 — N+1" });
+    expect(within(manager).getByText("1 exécution chargée")).toBeVisible();
+    const strategist = graph.getByRole("button", { name: "Inspecter Stratège 1 — N+2" });
+    expect(within(strategist).getByText("Aucune exécution chargée")).toBeVisible();
+    const worker = graph.getByRole("button", { name: "Inspecter Exécutant 1 — N" });
+    expect(within(worker).getByText("2 exécutions chargées")).toBeVisible();
+  });
+
   it("V2-38 — replie l’organisation remplie de l’accueil sans cacher l’activité et révèle l’agent lié", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
