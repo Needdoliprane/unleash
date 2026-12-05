@@ -2248,3 +2248,6 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
     .await
     .unwrap();
 }
+
+#[path = "support/workflow_validation_diagnostics.rs"]
+mod validation_diagnostics;

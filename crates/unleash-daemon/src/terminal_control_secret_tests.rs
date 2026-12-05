@@ -125,11 +125,34 @@ impl LaunchFixture {
     async fn start_with(
         launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_socket_bytes(launcher, None).await
+    }
+
+    async fn start_with_socket_bytes(
+        launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
+        socket_bytes: Option<usize>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let rendezvous = unleash_testkit::local_test_dir("req-term-003-rdv")?;
         let data = unleash_testkit::local_test_dir("req-term-003-data")?;
         let project_root = unleash_testkit::local_test_dir("req-term-003-project")?;
         std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))?;
-        let data_root = data.path().to_path_buf();
+        let mut data_root = data.path().canonicalize()?;
+        if let Some(bytes) = socket_bytes {
+            let suffix = Path::new("process-hosts")
+                .join(unleash_domain::HostId::from_u128(0).to_string())
+                .join(unleash_process_host::HOST_SOCKET_FILENAME);
+            let padding = bytes - data_root.join(&suffix).as_os_str().as_encoded_bytes().len() - 1;
+            data_root = data_root.join(format!(
+                "{}{}",
+                "Ж".repeat(padding / 2),
+                "a".repeat(padding % 2)
+            ));
+            std::fs::create_dir(&data_root)?;
+            assert_eq!(
+                data_root.join(suffix).as_os_str().as_encoded_bytes().len(),
+                bytes
+            );
+        }
         let socket = rendezvous.path().join("daemon.sock");
         let config = DaemonConfig {
             data_root: Some(data_root),
@@ -710,3 +733,6 @@ fn t_f011_003_effect_failure_keeps_the_cause_of_a_refusal_before_host_dispatch()
         "une erreur à partir de l'envoi reste une issue inconnue, jamais un refus certain"
     );
 }
+
+#[path = "terminal_socket_path_tests.rs"]
+mod socket_path_tests;

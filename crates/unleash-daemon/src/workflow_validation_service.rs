@@ -3,11 +3,10 @@
 
 use std::sync::Arc;
 
-use serde::de::IgnoredAny;
 use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_harness::{
-    ast::{Binding, Definition, ModelPolicy, NodeKind, decode},
+    ast::{Binding, DecodeError, Definition, ModelPolicy, NodeKind, decode},
     compiler::{
         CompilationBounds, CompilationDiagnostic, CompileWorkflowError, LocalReferenceDiagnostic,
         LocalReferenceProblem, compile_workflow,
@@ -314,22 +313,24 @@ fn prepare_validation(
         )
     };
     let bytes = text.as_bytes();
-    let definition = decode(bytes);
-    if let Ok(ref definition) = definition
-        && is_local_bindingless_candidate(definition)
-    {
-        return validate_local_bindingless(bytes, definition, retained.as_deref());
+    let definition = match decode(bytes) {
+        Ok(definition) => definition,
+        Err(error) => {
+            return Ok(validate_decoding_failure(
+                text,
+                error,
+                retained.map_or_else(empty_manifest, Ok)?,
+            ));
+        }
+    };
+    if is_local_bindingless_candidate(&definition) {
+        return validate_local_bindingless(bytes, &definition, retained.as_deref());
     }
-    if entries.is_empty()
-        && !definition
-            .as_ref()
-            .is_ok_and(|definition| definition.profile() == Profile::V1_1)
-    {
-        return validate_syntax(text, retained.map_or_else(empty_manifest, Ok)?);
+    if entries.is_empty() && definition.profile() != Profile::V1_1 {
+        return Err(capability_unavailable(
+            "Les passes de validation du workflow après lecture JSON sont indisponibles",
+        ));
     }
-    let definition = definition.map_err(|_| {
-        capability_unavailable("La validation sur catalogue exige une définition décodable")
-    })?;
     validate_with_catalogue(store, &entries, bytes, &definition, retained)
 }
 
@@ -442,32 +443,54 @@ fn validate_local_bindingless(
     }
 }
 
-fn validate_syntax(
+fn validate_decoding_failure(
     text: &str,
+    error: DecodeError,
     catalogue_manifest_jcs: Vec<u8>,
-) -> Result<PreparedValidation, StoreError> {
-    // La passe syntaxique lit tout le JSON sans convertir ses valeurs ni valider le DSL.
-    let Err(error) = serde_json::from_str::<IgnoredAny>(text) else {
-        return Err(capability_unavailable(
-            "Les passes de validation du workflow après lecture JSON sont indisponibles",
-        ));
+) -> PreparedValidation {
+    let profile = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.get("schema_version").cloned())
+        .and_then(|value| serde_json::from_value::<Profile>(value).ok())
+        .map(report_profile);
+    let (code, pointer, message) = match error {
+        DecodeError::InvalidSyntax { line, column } => (
+            "InvalidSyntax",
+            String::new(),
+            format!("Syntaxe JSON invalide à la ligne {line}, colonne {column}."),
+        ),
+        DecodeError::DuplicateKey {
+            pointer,
+            line,
+            column,
+        } => (
+            "DuplicateKey",
+            pointer,
+            format!("Cette clé apparaît plusieurs fois à la ligne {line}, colonne {column}."),
+        ),
+        DecodeError::InvalidStructure { pointer, reason } => (
+            "InvalidStructure",
+            pointer,
+            format!("Structure du workflow invalide. {reason}."),
+        ),
+        DecodeError::TooLarge { actual, limit } => (
+            "BoundOverflow",
+            String::new(),
+            format!("Le document contient {actual} octets. La limite est de {limit} octets."),
+        ),
+        DecodeError::JsonDepth { line, column } => (
+            "BoundOverflow",
+            String::new(),
+            format!("Imbrication JSON excessive à la ligne {line}, colonne {column}."),
+        ),
     };
-    Ok(PreparedValidation {
+    PreparedValidation {
         catalogue_manifest_jcs,
         outcome: ValidationOutcome::Invalid {
-            profile: None,
-            diagnostic: error_diagnostic(
-                "InvalidSyntax",
-                String::new(),
-                format!(
-                    "Syntaxe JSON invalide à la ligne {}, colonne {}.",
-                    error.line(),
-                    error.column()
-                ),
-                None,
-            ),
+            profile,
+            diagnostic: error_diagnostic(code, pointer, message, None),
         },
-    })
+    }
 }
 
 fn validate_with_catalogue(

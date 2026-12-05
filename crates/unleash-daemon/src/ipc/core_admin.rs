@@ -853,6 +853,7 @@ fn strict_settings_patch(
             "analyzer_paths",
             "terminal_runtime",
             "budget_account",
+            "chat_default_profile",
         ],
     ) {
         return None;
@@ -910,7 +911,13 @@ fn strict_settings_patch(
         .as_object_mut()?
         .remove("budget_account")
         .filter(|v| !v.is_null());
-    if terminal.is_some() || budget_account.is_some() {
+    let chat_default_profile = value
+        .as_object_mut()?
+        .remove("chat_default_profile")
+        .map(serde_json::from_value::<unleash_protocol::dto::ChatDefaultProfileChange>)
+        .transpose()
+        .ok()?;
+    if terminal.is_some() || budget_account.is_some() || chat_default_profile.is_some() {
         value
             .as_object_mut()?
             .entry("confirm_retention_shortening")
@@ -929,6 +936,12 @@ fn strict_settings_patch(
             serde_json::from_value(raw_budget).ok()?;
         typed.validate(scope_kind, scope_id).ok()?;
         extra.insert("budget_account".into(), serde_json::to_value(typed).ok()?);
+    }
+    if let Some(change) = chat_default_profile {
+        extra.insert(
+            "chat_default_profile".into(),
+            serde_json::to_value(change).ok()?,
+        );
     }
     if !extra.is_empty() {
         patch.extra_typed = Some(extra);
@@ -1042,6 +1055,8 @@ struct ReviseProjectPayload {
     sources: Vec<StrictProjectSource>,
     repositories: Vec<StrictProjectRepository>,
     settings_json: Map<String, Value>,
+    #[serde(default)]
+    adopt_workspace: Option<unleash_protocol::dto::core_admin::AdoptWorkspacePayload>,
 }
 
 #[derive(Deserialize)]
@@ -1109,22 +1124,39 @@ fn prepare_revise_project(
             default_branch: r.default_branch,
         })
         .collect();
+    let project = unleash_store::projects_settings::ProjectRevisionSpec {
+        project_id,
+        name: payload.name,
+        description: payload.description,
+        weight: payload.weight,
+        primary_root_path: payload.primary_root_path,
+        sources,
+        repositories,
+        settings_json: Value::Object(payload.settings_json),
+    };
+    let mutation = match payload.adopt_workspace {
+        Some(adoption) => CommandMutation::ReviseProjectWithWorkspace {
+            project,
+            root_path: adoption.root_path,
+        },
+        None => CommandMutation::ReviseProject {
+            project_id: project.project_id,
+            name: project.name,
+            description: project.description,
+            weight: project.weight,
+            primary_root_path: project.primary_root_path,
+            sources: project.sources,
+            repositories: project.repositories,
+            settings_json: project.settings_json,
+        },
+    };
     Ok(simple_prepared_command(
         session,
         cmd,
         AggregateKind::Project,
         ReceiptState::Accepted,
         None,
-        CommandMutation::ReviseProject {
-            project_id,
-            name: payload.name,
-            description: payload.description,
-            weight: payload.weight,
-            primary_root_path: payload.primary_root_path,
-            sources,
-            repositories,
-            settings_json: Value::Object(payload.settings_json),
-        },
+        mutation,
         Vec::new(),
     ))
 }
@@ -3939,17 +3971,48 @@ fn workspace_state_as_str(state: WorkspaceState) -> &'static str {
     }
 }
 
+fn workspace_repository_for_root(
+    repositories_json: &str,
+    root_path: &str,
+) -> Result<Option<String>, StoreError> {
+    let repositories: Vec<unleash_store::ProjectRepositorySpec> =
+        serde_json::from_str(repositories_json).map_err(|_| {
+            StoreError::StorageCorrupt("déclarations de dépôts du projet illisibles".to_owned())
+        })?;
+    let mut matching = repositories.iter().filter(|repo| {
+        std::fs::canonicalize(&repo.root_path)
+            .is_ok_and(|canonical| canonical == Path::new(root_path) && canonical.is_dir())
+    });
+    let Some(first) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.any(|repo| repo.repo_id != first.repo_id) {
+        return Ok(None);
+    }
+    Ok(Some(first.repo_id.clone()))
+}
+
 fn row_to_workspace_projection(r: &rusqlite::Row<'_>) -> Result<WorkspaceProjection, StoreError> {
     let kind_s: String = r.get(2)?;
     let status_s: String = r.get(7)?;
     let proj_s: String = r.get(1)?;
+    let root_path: String = r.get(5)?;
+    let worktree_repo_id: Option<String> = r.get(4)?;
+    let repo_id = match worktree_repo_id {
+        Some(repo_id) => Some(repo_id),
+        None if kind_s == "directory" => {
+            let repositories_json: String = r.get(11)?;
+            workspace_repository_for_root(&repositories_json, &root_path)?
+        }
+        None => None,
+    };
     Ok(WorkspaceProjection {
         workspace_id: r.get(0)?,
         project_id: proj_s.parse()?,
         kind: parse_workspace_kind_str(&kind_s)?,
         worktree_id: r.get(3)?,
-        repo_id: r.get(4)?,
-        root_path: r.get(5)?,
+        repo_id,
+        root_path,
         active_snapshot_id: r.get(6)?,
         status: parse_workspace_state_str(&status_s)?,
         revision: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
@@ -3967,8 +4030,9 @@ fn read_workspace_projection_conn(
     let mut stmt = conn.prepare(
         "SELECT w.workspace_id, w.project_id, w.kind, w.worktree_id, wt.repo_id,
                 w.root_path, w.active_snapshot_id, w.state, w.revision,
-                w.created_at_ms, w.updated_at_ms
+                w.created_at_ms, w.updated_at_ms, p.repositories_json
          FROM workspaces w
+         JOIN projects p ON p.project_id = w.project_id
          LEFT JOIN worktrees wt ON wt.worktree_id = w.worktree_id
          WHERE w.workspace_id = ?1",
     )?;
@@ -4032,8 +4096,9 @@ fn read_workspaces_page_conn(
     let mut stmt = conn.prepare(
         "SELECT w.workspace_id, w.project_id, w.kind, w.worktree_id, wt.repo_id,
                 w.root_path, w.active_snapshot_id, w.state, w.revision,
-                w.created_at_ms, w.updated_at_ms
+                w.created_at_ms, w.updated_at_ms, p.repositories_json
          FROM workspaces w
+         JOIN projects p ON p.project_id = w.project_id
          LEFT JOIN worktrees wt ON wt.worktree_id = w.worktree_id
          WHERE (?1 IS NULL OR w.state = ?1)
            AND (?2 IS NULL OR w.kind = ?2)
@@ -6364,14 +6429,22 @@ async fn signal_process_host_stop_if_present(
 
     let err_detail = match res {
         Ok(Ok(observation)) => {
-            persist_process_stop_observation(
+            let error = persist_process_stop_observation(
                 state,
                 process_id,
                 process_run_uuid,
                 project_id,
                 observation,
             )
-            .await
+            .await;
+            if error.is_none() {
+                crate::terminal_lifecycle::retire_stopped_process(
+                    state,
+                    Some((process_id, process_run_uuid)),
+                )
+                .await;
+            }
+            error
         }
         Ok(Err(detail)) => Some(detail),
         Err(join_err) => Some(format!("tâche signalement hôte interrompue : {join_err}")),
@@ -7587,5 +7660,75 @@ mod tests {
         assert_eq!(e2.0, 13);
         assert_eq!(e2.1.path, "new \"q\" café.txt");
         assert_eq!(e2.1.change_kind, "renamed");
+    }
+}
+
+#[cfg(test)]
+mod workspace_repository_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::workspace_repository_for_root;
+    use serde_json::json;
+
+    #[test]
+    fn t_v2_workspace_repository_requires_exact_unique_root() {
+        let source = unleash_testkit::local_test_dir("workspace-repo-root").unwrap();
+        let other = unleash_testkit::local_test_dir("workspace-repo-other").unwrap();
+        let root = std::fs::canonicalize(source.path()).unwrap();
+        let other_root = std::fs::canonicalize(other.path()).unwrap();
+        let repositories = json!([
+            {"repo_id":"repo-a","root_path":root,"default_branch":null},
+            {"repo_id":"repo-b","root_path":other_root,"default_branch":null}
+        ])
+        .to_string();
+        assert_eq!(
+            workspace_repository_for_root(&repositories, root.to_str().unwrap()).unwrap(),
+            Some("repo-a".to_owned())
+        );
+        assert_eq!(
+            workspace_repository_for_root(&repositories, root.join("nested").to_str().unwrap())
+                .unwrap(),
+            None
+        );
+        let ambiguous = json!([
+            {"repo_id":"repo-a","root_path":root,"default_branch":null},
+            {"repo_id":"repo-b","root_path":root,"default_branch":null}
+        ])
+        .to_string();
+        assert_eq!(
+            workspace_repository_for_root(&ambiguous, root.to_str().unwrap()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn t_v2_workspace_repository_aliases_are_observed_and_retargeting_removes_link() {
+        let source = unleash_testkit::local_test_dir("workspace-repo-alias-source").unwrap();
+        let other = unleash_testkit::local_test_dir("workspace-repo-alias-other").unwrap();
+        let aliases = unleash_testkit::local_test_dir("workspace-repo-alias-links").unwrap();
+        let link = aliases.path().join("repo");
+        let root = std::fs::canonicalize(source.path()).unwrap();
+        std::os::unix::fs::symlink(source.path(), &link).unwrap();
+        let repositories =
+            json!([{"repo_id":"repo-a","root_path":link,"default_branch":null}]).to_string();
+        assert_eq!(
+            workspace_repository_for_root(&repositories, root.to_str().unwrap()).unwrap(),
+            Some("repo-a".to_owned())
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(other.path(), &link).unwrap();
+        assert_eq!(
+            workspace_repository_for_root(&repositories, root.to_str().unwrap()).unwrap(),
+            None
+        );
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(
+            workspace_repository_for_root(&repositories, root.to_str().unwrap()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn t_v2_workspace_repository_corrupt_declarations_are_errors() {
+        assert!(workspace_repository_for_root("{broken", "/project/a").is_err());
     }
 }

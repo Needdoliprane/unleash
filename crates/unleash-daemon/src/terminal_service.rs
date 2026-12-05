@@ -122,7 +122,7 @@ pub(crate) async fn read_log(
     // A read does not acquire/renew a lease or write input. Output is released
     // only after the broker observation and actual process identity committed.
     if record.context.authority_generation != state.authority_generation
-        || binding.epoch != state.daemon_epoch
+        || (!binding.retired && binding.epoch != state.daemon_epoch)
     {
         return Err(hidden());
     }
@@ -157,6 +157,7 @@ pub(crate) async fn read_log(
 }
 
 struct LogReadBinding {
+    retired: bool,
     pid: u32,
     epoch: unleash_domain::DaemonEpoch,
     fence: unleash_domain::Fence,
@@ -181,7 +182,7 @@ fn read_log_binding(
     let c = &record.context;
     let invalid =
         || unleash_store::StoreError::InvariantViolation("terminal epoch or fence invalid".into());
-    conn.query_row("SELECT p.pid,l.daemon_epoch,l.fence FROM processes p JOIN terminal_sessions s ON s.process_id=p.process_id JOIN actions a ON a.action_id=p.action_id JOIN resource_leases l ON l.lease_id=s.lease_id JOIN daemon_state d ON d.singleton=1 JOIN principals owner ON owner.principal_id=l.owner_id AND owner.principal_kind='user' AND owner.state='active' WHERE s.terminal_id=?1 AND p.process_run_uuid=?2 AND p.action_id=?3 AND a.state='observed_success' AND p.authority_generation=d.authority_generation AND l.authority_generation=d.authority_generation AND l.boot_identity=d.boot_identity AND l.resource_kind='terminal' AND l.owner_type='principal' AND l.owner_id=?4 AND l.daemon_epoch=d.daemon_epoch AND ((l.lease_id=?5 AND l.fence=?6 AND l.daemon_epoch=?7) OR EXISTS(SELECT 1 FROM terminal_control_intents control JOIN actions transfer ON transfer.action_id=control.action_id WHERE control.terminal_id=s.terminal_id AND control.next_lease_id=l.lease_id AND control.authority_generation=d.authority_generation AND control.daemon_epoch=l.daemon_epoch AND control.next_fence=l.fence AND control.state='observed' AND control.observation_object_hash IS NOT NULL AND transfer.state='observed_success' AND json_extract(control.context_json,'$.initial_context_digest')=?8))",rusqlite::params![c.terminal_id.to_string(),c.process_run_uuid.to_string(),c.action_id.to_string(),c.principal_id.as_str(),c.lease_id.to_string(),i64::try_from(c.resource_fence.as_u64()).map_err(|_|invalid())?,i64::try_from(c.daemon_epoch.as_u64()).map_err(|_|invalid())?,record.context_digest.to_string()],|row|Ok(LogReadBinding {pid:row.get(0)?,epoch:unleash_domain::DaemonEpoch::new(sql_u64(row,1)?),fence:unleash_domain::Fence::new(sql_u64(row,2)?)})).optional().map_err(unleash_store::StoreError::from)
+    conn.query_row("SELECT p.pid,l.daemon_epoch,l.fence,(p.state='exited' AND EXISTS(SELECT 1 FROM terminal_allocations retired JOIN events ended ON ended.aggregate_type='terminal_allocation' AND ended.aggregate_id=retired.terminal_id AND ended.event_type='TerminalCapacityReleased' WHERE retired.terminal_id=s.terminal_id AND retired.state='retired' AND retired.context_digest=?8 AND json_extract(ended.payload_json,'$.context_digest')=retired.context_digest AND json_extract(ended.payload_json,'$.process_run_uuid')=p.process_run_uuid)) FROM processes p JOIN terminal_sessions s ON s.process_id=p.process_id JOIN actions a ON a.action_id=p.action_id JOIN resource_leases l ON l.lease_id=s.lease_id JOIN daemon_state d ON d.singleton=1 JOIN principals owner ON owner.principal_id=l.owner_id AND owner.principal_kind='user' AND owner.state='active' WHERE s.terminal_id=?1 AND p.process_run_uuid=?2 AND p.action_id=?3 AND a.state='observed_success' AND p.authority_generation=d.authority_generation AND l.authority_generation=d.authority_generation AND l.boot_identity=d.boot_identity AND l.resource_kind='terminal' AND l.owner_type='principal' AND l.owner_id=?4 AND (l.daemon_epoch=d.daemon_epoch OR (p.state='exited' AND EXISTS(SELECT 1 FROM terminal_allocations retired JOIN events ended ON ended.aggregate_type='terminal_allocation' AND ended.aggregate_id=retired.terminal_id AND ended.event_type='TerminalCapacityReleased' WHERE retired.terminal_id=s.terminal_id AND retired.state='retired' AND retired.context_digest=?8 AND json_extract(ended.payload_json,'$.context_digest')=retired.context_digest AND json_extract(ended.payload_json,'$.process_run_uuid')=p.process_run_uuid))) AND ((l.lease_id=?5 AND l.fence=?6 AND l.daemon_epoch=?7) OR EXISTS(SELECT 1 FROM terminal_control_intents control JOIN actions transfer ON transfer.action_id=control.action_id WHERE control.terminal_id=s.terminal_id AND control.next_lease_id=l.lease_id AND control.authority_generation=d.authority_generation AND control.daemon_epoch=l.daemon_epoch AND control.next_fence=l.fence AND control.state='observed' AND control.observation_object_hash IS NOT NULL AND transfer.state='observed_success' AND json_extract(control.context_json,'$.initial_context_digest')=?8))",rusqlite::params![c.terminal_id.to_string(),c.process_run_uuid.to_string(),c.action_id.to_string(),c.principal_id.as_str(),c.lease_id.to_string(),i64::try_from(c.resource_fence.as_u64()).map_err(|_|invalid())?,i64::try_from(c.daemon_epoch.as_u64()).map_err(|_|invalid())?,record.context_digest.to_string()],|row|Ok(LogReadBinding {retired:row.get(3)?,pid:row.get(0)?,epoch:unleash_domain::DaemonEpoch::new(sql_u64(row,1)?),fence:unleash_domain::Fence::new(sql_u64(row,2)?)})).optional().map_err(unleash_store::StoreError::from)
 }
 
 enum HostLogRead {
@@ -205,6 +206,30 @@ fn read_host_log(
         || manifest.action_id != c.action_id
     {
         return Err("terminal manifest binding differs".into());
+    }
+    if binding.retired {
+        if record.state != unleash_store::TerminalAllocationState::Retired
+            || manifest.process_id != c.process_id
+            || manifest.terminal_id != Some(c.terminal_id)
+            || manifest.authority_generation != c.authority_generation
+            || !matches!(
+                manifest.launch_state,
+                unleash_process_host::HostLaunchState::Exited { .. }
+            )
+            || manifest.spool_dir.canonicalize()? != runtime.join("spool").canonicalize()?
+        {
+            return Err("retired terminal output binding differs".into());
+        }
+        return match unleash_process_host::LogSpool::read_durable_log(
+            runtime.join("spool"),
+            raw.after_offset,
+            raw.max_bytes,
+            true,
+        ) {
+            Ok(page) => Ok(HostLogRead::Page(page)),
+            Err(ProcessHostError::LogCursorExpired { .. }) => Ok(HostLogRead::CursorExpired),
+            Err(error) => Err(error.into()),
+        };
     }
     let secret = load_control_secret(&runtime.join(CONTROL_SECRET_FILENAME))?;
     let mut client = HostClient::connect(
@@ -898,6 +923,18 @@ struct HostLaunch {
     expected: unleash_domain::Sha256Digest,
 }
 
+fn validate_terminal_host_address(
+    data_root: &std::path::Path,
+    host: unleash_domain::HostId,
+) -> Result<(), ProcessHostError> {
+    let socket = data_root
+        .join("process-hosts")
+        .join(host.to_string())
+        .join(HOST_SOCKET_FILENAME);
+    unleash_platform::validate_unix_socket_path_len(&socket)?;
+    Ok(())
+}
+
 fn spawn_and_observe(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
@@ -905,7 +942,13 @@ fn spawn_and_observe(
     control_secrets: &dyn ControlSecretSource,
 ) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalEffectError> {
     host_effect(
-        || control_secrets.generate().map_err(Into::into),
+        || {
+            validate_terminal_host_address(
+                &state.store.config().data_root,
+                record.context.host_id,
+            )?;
+            control_secrets.generate().map_err(Into::into)
+        },
         |secret| prepare_launch(state, record, dispatch, secret),
         |launch| launch_host_and_observe(state, record, dispatch, &launch),
     )
@@ -1196,7 +1239,7 @@ fn spawn_registered_host(
     Ok(host_identity)
 }
 
-fn try_wait_spawned_host(
+pub(crate) fn try_wait_spawned_host(
     state: &DaemonRuntimeState,
     pid: u32,
 ) -> Result<Option<std::process::ExitStatus>, TerminalError> {
@@ -1241,13 +1284,29 @@ fn connect_spawned_host(
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(process.readiness_timeout_ms);
     let client = loop {
-        match HostClient::connect(
-            &runtime.join(HOST_SOCKET_FILENAME),
-            c.process_run_uuid,
-            c.authority_generation,
-            c.daemon_epoch,
-            c.resource_fence,
-        ) {
+        // A listener is reserved before child launch. Only the durable post-launch
+        // manifest makes the control channel ready; short commands may already be Exited.
+        let connected = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME)).and_then(
+            |manifest| {
+                if !matches!(
+                    manifest.launch_state,
+                    unleash_process_host::HostLaunchState::Running
+                        | unleash_process_host::HostLaunchState::Exited { .. }
+                ) {
+                    return Err(ProcessHostError::TerminalUnavailable {
+                        reason: "process-host preparation is not complete".into(),
+                    });
+                }
+                HostClient::connect(
+                    &runtime.join(HOST_SOCKET_FILENAME),
+                    c.process_run_uuid,
+                    c.authority_generation,
+                    c.daemon_epoch,
+                    c.resource_fence,
+                )
+            },
+        );
+        match connected {
             Ok(client) => break client,
             Err(error) => {
                 if let Some(status) = try_wait_spawned_host(state, expected_host.pid)? {
@@ -1662,6 +1721,14 @@ pub(crate) async fn prepare_acquisition(
     .map_err(|_| bad())?
     .map_err(|e| crate::error::store_error_to_ipc_error(&e, Some(command.command_id)))?;
     if !is_replay {
+        // Store-generated host UUIDs have the same canonical width. Qualify the exact
+        // address budget before any allocation, receipt, lease or launch is admitted,
+        // without drawing or reserving another identifier.
+        validate_terminal_host_address(
+            &state.store.config().data_root,
+            unleash_domain::HostId::from_u128(0),
+        )
+        .map_err(|error| error.to_ipc_error(Some(command.command_id)))?;
         let canaries = crate::guard_runtime::active_terminal_canary_strings(state);
         unleash_store::terminal_allocations::register_ephemeral_arg_redaction_canaries(
             terminal, canaries,

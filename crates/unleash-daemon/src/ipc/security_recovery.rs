@@ -5026,10 +5026,24 @@ async fn handle_subject_transition(
         &eff_scope_id,
     )
     .await?;
-    let caller = CallerAuthority {
-        actor_id: session.actor_id.clone(),
-        role: CallerRole::PolicyAdmin,
-    };
+    let store = Arc::clone(&state.store);
+    let actor_id = session.actor_id.clone();
+    let actor_ref = session.actor_ref.clone();
+    let caller = tokio::task::spawn_blocking(move || {
+        store.resolve_create_agent_caller(&actor_id, &actor_ref)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Résolution de l’autorité du sujet interrompue", Some(cid)))?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(cid)))?;
+    if caller.role != CallerRole::HumanOperator {
+        return Err(store_error_to_ipc_error(
+            &StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message: "La gouvernance d’un sujet exige un opérateur humain authentifié".into(),
+            },
+            Some(cid),
+        ));
+    }
     let result_ref = Some(format!("subject:{}:{subject_id}", subject_kind.as_str()));
 
     let mutation = match cmd.command_type.as_str() {

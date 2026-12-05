@@ -31,7 +31,7 @@ use unleash_store::{
 use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
 
 mod decision;
-mod local_ollama;
+pub(crate) mod local_ollama;
 
 /// Adaptateurs d'une sonde de génération distante : validation TLS et coffre des secrets.
 #[derive(Clone)]

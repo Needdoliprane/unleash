@@ -15,10 +15,10 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use unleash_domain::{
-    ActionId, DaemonMode, Fence, GuardTruth, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId,
-    StreamId, WaitReason,
+    ActionId, DaemonMode, Fence, GuardTruth, LeaseId, ProjectId, ReplayWorkerId, RunId,
+    Sha256Digest, StepId, StreamId, WaitReason,
 };
-use unleash_harness::ast::{self, Definition, NodeKind};
+use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
@@ -31,9 +31,9 @@ use unleash_harness::engine::automation::{
 use unleash_protocol::EventCursor;
 use unleash_store::{
     BeginMechanicalActionOutcome, BeginMechanicalActionRequest, FinishMechanicalAfterBatchRequest,
-    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalReplayState,
-    NeutralizeAdmittedReplayBeforeStartRequest, PauseAdmittedReplayBeforeStartRequest, StoreError,
-    UnleashStore,
+    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalAutomationInputs,
+    MechanicalReplayState, NeutralizeAdmittedReplayBeforeStartRequest,
+    PauseAdmittedReplayBeforeStartRequest, StoreError, UnleashStore,
 };
 
 use super::data::parse_profile_for_hash;
@@ -47,6 +47,9 @@ use unleash_scheduler::{Decision, ExecutionUnit};
 const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const ERROR_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_LOCAL_PAYLOAD_BYTES: usize = 64;
+
+#[path = "replay_reconcile.rs"]
+mod reconcile;
 
 static ACTIVE_DRIVERS: OnceLock<Mutex<HashMap<(StreamId, RunId), Arc<AtomicBool>>>> =
     OnceLock::new();
@@ -901,6 +904,10 @@ struct DurableReplayPort<'a> {
     top_for_each_id: Option<String>,
     next_cursor_index: u64,
     batch_start_index: u64,
+    project_id: ProjectId,
+    reconciliation_inputs: Option<MechanicalAutomationInputs>,
+    reconciliation_nodes: BTreeMap<String, ActionNode>,
+    observed_outputs: HashMap<String, Value>,
     node_operations: BTreeMap<String, String>,
     node_scopes: BTreeMap<String, String>,
     confirmed_keys: HashSet<String>,
@@ -919,6 +926,7 @@ impl<'a> DurableReplayPort<'a> {
         ev_tx: &'a mpsc::Sender<EventCursor>,
     ) -> Self {
         let mut node_operations = BTreeMap::new();
+        let mut reconciliation_nodes = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
         let mut top_for_each_id = None;
         for node in definition.body().walk() {
@@ -926,6 +934,9 @@ impl<'a> DurableReplayPort<'a> {
                 top_for_each_id = Some(node.id().as_str().to_owned());
             }
             if let NodeKind::Action(action) = node.kind() {
+                if action.operation().id.as_str() == "demo.data.reconcile" {
+                    reconciliation_nodes.insert(node.id().as_str().to_owned(), action.clone());
+                }
                 node_operations.insert(
                     node.id().as_str().to_owned(),
                     action.operation().id.as_str().to_owned(),
@@ -971,6 +982,19 @@ impl<'a> DurableReplayPort<'a> {
             top_for_each_id,
             next_cursor_index,
             batch_start_index,
+            project_id: state.project_id,
+            reconciliation_inputs: state.automation.clone(),
+            reconciliation_nodes,
+            observed_outputs: state
+                .actions
+                .iter()
+                .filter_map(|action| {
+                    Some((
+                        action.provider_idempotency_key.clone()?,
+                        action.outputs.clone()?,
+                    ))
+                })
+                .collect(),
             node_operations,
             node_scopes,
             confirmed_keys,
@@ -1055,6 +1079,7 @@ impl<'a> DurableReplayPort<'a> {
             .get(..MAX_LOCAL_PAYLOAD_BYTES)
             .unwrap_or(effect_key.as_bytes());
         let req = BeginMechanicalActionRequest {
+            definition_node_id: Some(leaf_id.to_owned()),
             run_id: self.run_id,
             step_id: self.step_id,
             replay_worker_id: self.worker_id,
@@ -1071,6 +1096,10 @@ impl<'a> DurableReplayPort<'a> {
 }
 
 impl ReplayActionPort for DurableReplayPort<'_> {
+    fn observed_outputs(&self, effect_key: &str) -> Option<Value> {
+        self.observed_outputs.get(effect_key).cloned()
+    }
+
     fn checkpoint_poll(&mut self) -> Result<(), AutomationError> {
         if !self.runtime.accepting() {
             self.interrupted = true;
@@ -1128,6 +1157,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
                 ),
             });
+        }
+        if self.reconciliation_nodes.contains_key(leaf_id) {
+            return self.execute_reconciliation(leaf_id, effect_key);
         }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(ActionInvocationOutcome {
@@ -1521,6 +1553,15 @@ mod tests {
         }
 
         fn new_with_dir_and_config(dir: tempfile::TempDir, cfg: StoreConfig) -> Self {
+            Self::new_with_definition(dir, cfg, None)
+        }
+
+        fn new_with_definition(
+            dir: tempfile::TempDir,
+            cfg: StoreConfig,
+            definition: Option<Value>,
+        ) -> Self {
+            let has_reconciliation_scope = definition.is_some();
             let store = Arc::new(UnleashStore::open(cfg).unwrap());
             let (_, prev, ev) = store
                 .enter_daemon_recovery("boot-driver-1", DaemonInstanceId::from_u128(0x00D0_0001))
@@ -1567,45 +1608,47 @@ mod tests {
                 stream_id: daemon.stream_id,
             };
 
-            let workflow = json!({
-                "schema_version": "unleash.workflow.v1.2",
-                "workflow_id": "wf.driver.test",
-                "version": 1,
-                "name": "Driver pre-start test",
-                "description": "Synthetic local observation workflow; no model.",
-                "model_policy": "forbidden",
-                "bindings": {},
-                "budget": {
-                    "max_duration_seconds": 60,
-                    "max_step_activations": 10,
-                    "max_llm_calls": 0,
-                    "max_output_tokens": 0,
-                    "max_cost_microusd": 0,
-                    "max_agent_executions": 0,
-                    "max_concurrent_action_executions": 1
-                },
-                "body": {
-                    "id": "journey",
-                    "kind": "sequence",
-                    "steps": [{
-                        "id": "observe_0",
-                        "kind": "action",
-                        "operation": {"id": "demo.data.observe", "version": 1},
-                        "contract_profile": {"id": "demo.contract.observe", "version": 1},
-                        "scope_key": "implementation",
-                        "inputs": {},
-                        "timeout_seconds": 5,
-                        "max_attempts": 1,
-                        "retry_policy": "never"
-                    }]
-                },
-                "completion": {
-                    "success_when": {
-                        "op": "eq",
-                        "path": "/results/journey/status",
-                        "value": "succeeded"
+            let workflow = definition.unwrap_or_else(|| {
+                json!({
+                    "schema_version": "unleash.workflow.v1.2",
+                    "workflow_id": "wf.driver.test",
+                    "version": 1,
+                    "name": "Driver pre-start test",
+                    "description": "Synthetic local observation workflow; no model.",
+                    "model_policy": "forbidden",
+                    "bindings": {},
+                    "budget": {
+                        "max_duration_seconds": 60,
+                        "max_step_activations": 10,
+                        "max_llm_calls": 0,
+                        "max_output_tokens": 0,
+                        "max_cost_microusd": 0,
+                        "max_agent_executions": 0,
+                        "max_concurrent_action_executions": 1
+                    },
+                    "body": {
+                        "id": "journey",
+                        "kind": "sequence",
+                        "steps": [{
+                            "id": "observe_0",
+                            "kind": "action",
+                            "operation": {"id": "demo.data.observe", "version": 1},
+                            "contract_profile": {"id": "demo.contract.observe", "version": 1},
+                            "scope_key": "implementation",
+                            "inputs": {},
+                            "timeout_seconds": 5,
+                            "max_attempts": 1,
+                            "retry_policy": "never"
+                        }]
+                    },
+                    "completion": {
+                        "success_when": {
+                            "op": "eq",
+                            "path": "/results/journey/status",
+                            "value": "succeeded"
+                        }
                     }
-                }
+                })
             });
             let wf_bytes = canonicalize_to_vec(&workflow).unwrap();
             let wf_hash = retain_test_object(
@@ -1616,11 +1659,16 @@ mod tests {
                 "content_hash",
             );
 
+            let scope_key = if has_reconciliation_scope {
+                "selected.exports"
+            } else {
+                "implementation"
+            };
             let scope_doc = json!({
                 "schema_version": 1,
                 "mission_id": mission,
                 "mission_revision": 1,
-                "scopes": {"implementation": {"scope_id": project, "scope_revision": 1}},
+                "scopes": {(scope_key): {"scope_id": project, "scope_revision": 1}},
             });
             let scope_bytes = canonicalize_to_vec(&scope_doc).unwrap();
             let scope_hash = retain_test_object(
@@ -1977,6 +2025,59 @@ mod tests {
     }
 
     #[test]
+    fn t_f005_008_replay_action_projects_observed_ast_leaf_without_inference() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut bench = DriverTestBench::new("f005-action-node-projection");
+        let run = RunId::from_u128(0xD005_8001);
+        bench.create_and_start_run(run);
+        rt.block_on(drive_mechanical_run_once(&bench.runtime, run));
+        let snapshot = bench
+            .runtime
+            .store
+            .get_run_snapshot(run, bench.project, None)
+            .unwrap();
+        let wire = serde_json::to_value(&snapshot.value).unwrap();
+        assert_eq!(wire["state"], "succeeded");
+        assert_eq!(wire["steps"][0]["definition_node_id"], "journey");
+        assert_eq!(wire["replay_actions"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["replay_actions"][0]["definition_node_id"], "observe_0");
+        assert_eq!(wire["replay_actions"][0]["state"], "observed_success");
+        let DriverTestBench {
+            _dir,
+            project,
+            runtime,
+            ..
+        } = bench;
+        drop(runtime);
+        let reopened = UnleashStore::open(StoreConfig::new(_dir.path())).unwrap();
+        let retained = reopened.get_run_snapshot(run, project, None).unwrap();
+        assert_eq!(serde_json::to_value(&retained.value).unwrap(), wire);
+        // Rétention : une identité effacée n'est jamais reconstruite depuis la clé fournisseur.
+        reopened
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                tx.execute(
+                    "UPDATE events SET payload_state='tombstone',payload_json='{}'
+                 WHERE aggregate_type='action' AND event_type='ActionDispatchStarted'
+                   AND json_extract(payload_json,'$.run_id')=?1",
+                    [run.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after = reopened.get_run_snapshot(run, project, None).unwrap();
+        let after_wire = serde_json::to_value(&after.value).unwrap();
+        assert!(
+            after_wire["replay_actions"][0]
+                .get("definition_node_id")
+                .is_none()
+        );
+        assert_eq!(after_wire["replay_actions"][0]["state"], "observed_success");
+    }
+
+    #[test]
     fn t_q15_should_wake_replay_admission_ignores_peer_item_noise() {
         let target_run = RunId::from_u128(0xD015_AAA1);
         let peer_run = RunId::from_u128(0xD015_AAA2);
@@ -2059,6 +2160,7 @@ mod tests {
                 .runtime
                 .store
                 .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                    definition_node_id: None,
                     run_id,
                     step_id: state.step_id,
                     replay_worker_id: worker_id,
@@ -2151,4 +2253,5 @@ mod tests {
         assert_eq!(action.state, "outcome_unknown");
         assert!(action.disposition.is_none());
     }
+    include!("replay_reconcile_tests.rs");
 }

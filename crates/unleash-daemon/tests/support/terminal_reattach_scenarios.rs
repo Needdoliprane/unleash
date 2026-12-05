@@ -4,6 +4,9 @@ use std::io::Write;
 
 const RECOVERY_PURPOSE: &str = "real-recovery";
 
+#[path = "terminal_lifecycle_scenarios.rs"]
+mod lifecycle_scenarios;
+
 #[path = "terminal_input_scenarios.rs"]
 mod input_scenarios;
 

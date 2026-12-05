@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+// Regression at the real mechanical driver/Store seam; GUI covers public automation preparation.
+
+fn reconciliation_bench(
+    label: &str,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
+    reconciliation_bench_with_guard(label, None)
+}
+
+fn reconciliation_bench_with_guard(
+    label: &str,
+    guard: Option<Value>,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
+    use unleash_harness::templates::{GuidedTemplateId, compile_template_from_value};
+    let compiled = compile_template_from_value(
+        GuidedTemplateId::ReconcileCsv,
+        &json!({
+            "left_source": "left.csv", "right_source": "right.csv", "join_key": "id",
+            "compare_columns": ["currency"], "amount_columns": ["qty"],
+            "max_items": 10, "max_bytes": 10000
+        }),
+    )
+    .unwrap();
+    let mut definition: Value = serde_json::from_slice(&compiled.normalized_bytes).unwrap();
+    if let Some(guard) = guard {
+        definition["completion"]["success_when"] = guard;
+    }
+    let dir = local_test_dir(label).unwrap();
+    let cfg = StoreConfig::new(dir.path());
+    let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
+    let root = bench._dir.path().join("csv-sources");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("right.csv"),
+        b"id,qty,currency\ninvoice-a,3,EUR\n",
+    )
+    .unwrap();
+    let project = bench.project;
+    let root_string = root.to_str().unwrap().to_owned();
+    bench
+        .runtime
+        .store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "UPDATE projects SET primary_root_path=?1 WHERE project_id=?2",
+                rusqlite::params![root_string, project.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let run = RunId::from_u128(0xD019_1501);
+    bench.create_and_start_run(run);
+    let (worker, active) = bench.admit_worker(run);
+    bench
+        .runtime
+        .store
+        .start_mechanical_replay_worker(
+            worker,
+            active.reservation_id,
+            active.lease_id,
+            active.fence,
+        )
+        .unwrap();
+    let mut state = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(run)
+        .unwrap();
+    let left = b"id,qty,currency\ninvoice-a,2,EUR\n".to_vec();
+    let data_hash = retain_test_object(
+        &bench.runtime.store,
+        &left,
+        "automation_data_revision",
+        "repaired-left",
+        "content_hash",
+    );
+    let profile_hash = Sha256Digest::from_bytes(b"rfc4180");
+    state.automation = Some(unleash_store::MechanicalAutomationInputs {
+        automation_version_id: "fixture.reconciliation:v1".to_owned(),
+        data_revision_id: "repaired-left".to_owned(),
+        automation_mode: "replay".to_owned(),
+        model_policy: "forbidden".to_owned(),
+        data_content_hash: data_hash,
+        parser_profile_hash: profile_hash,
+        row_count: 1,
+        data_bytes: left,
+    });
+    (bench, state, active)
+}
+
+#[test]
+fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
+    let (bench, state, active) = reconciliation_bench("f019-reconciliation-output");
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    assert!(
+        matches!(
+            outcome,
+            BlockingReplayOutcome::Completed {
+                done: GuardTruth::True,
+                ..
+            }
+        ),
+        "repaired CSV must actually produce the report required by its completion guard"
+    );
+    let snapshot = bench
+        .runtime
+        .store
+        .get_run_snapshot(state.run_id, bench.project, None)
+        .unwrap();
+    let wire = serde_json::to_value(snapshot.value).unwrap();
+    let outputs = &wire["replay_actions"][0]["outputs"];
+    assert_eq!(outputs["report_complete"], true);
+    assert_eq!(
+        outputs["all_matched"], false,
+        "qty 2 != 3 must remain an observed discrepancy"
+    );
+    assert_eq!(outputs["summary"]["left_row_count"], 1);
+    assert_eq!(outputs["summary"]["right_row_count"], 1);
+    assert_eq!(outputs["summary"]["mismatch_count"], 1);
+    assert_eq!(outputs["summary"]["amount_totals"][0]["delta_minor"], "-1");
+    assert!(
+        outputs["report_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    let hash: Sha256Digest = outputs["report_content_hash"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bytes = bench
+        .runtime
+        .store
+        .read_verified_object_bytes(hash)
+        .unwrap();
+    assert_eq!(Sha256Digest::from_bytes(&bytes), hash);
+    let report: unleash_harness::engine::automation::replay::ReconciliationReport =
+        serde_json::from_slice(&bytes).unwrap();
+    assert!(report.verify_digest());
+    assert_eq!(
+        report.report_digest.as_prefixed_str(),
+        outputs["report_digest"].as_str().unwrap()
+    );
+    assert_eq!(report.discrepancies.len(), 1);
+    match &report.discrepancies[0] {
+        unleash_harness::engine::automation::replay::ReconciliationDiscrepancy::ColumnMismatch {
+            key, column, left_value, right_value, amount_delta_minor,
+        } => {
+            assert_eq!(key, "invoice-a");
+            assert_eq!(column, "qty");
+            assert_eq!(left_value, "2");
+            assert_eq!(right_value, "3");
+            assert_eq!(*amount_delta_minor, Some(-1));
+        }
+        other => panic!("expected the actual corrected row mismatch, got {other:?}"),
+    }
+    assert_eq!(report.summary.amount_totals[0].left_total_minor, 2);
+    assert_eq!(report.summary.amount_totals[0].right_total_minor, 3);
+    let outputs = outputs.clone();
+    std::fs::remove_file(bench._dir.path().join("csv-sources/right.csv")).unwrap();
+    let DriverTestBench {
+        runtime,
+        _dir,
+        project,
+        caller,
+        mission,
+        pool,
+        scope_hash,
+        next_seq,
+    } = bench;
+    let MechanicalReplayRuntime {
+        store,
+        subscriptions,
+        last_published_seq,
+        activity,
+        workers,
+        drain_started_tx,
+        mode,
+        stream_id,
+    } = runtime;
+    drop(store);
+    let runtime = MechanicalReplayRuntime {
+        store: Arc::new(UnleashStore::open(StoreConfig::new(_dir.path())).unwrap()),
+        subscriptions,
+        last_published_seq,
+        activity,
+        workers,
+        drain_started_tx,
+        mode,
+        stream_id,
+    };
+    let mut bench = DriverTestBench {
+        _dir,
+        caller,
+        project,
+        mission,
+        pool,
+        scope_hash,
+        runtime,
+        next_seq,
+    };
+    let (_, previous, entered) = bench
+        .runtime
+        .store
+        .enter_daemon_recovery(
+            "boot-driver-reconciliation-2",
+            DaemonInstanceId::from_u128(0xD019_1502),
+        )
+        .unwrap();
+    bench
+        .runtime
+        .store
+        .finish_daemon_recovery(previous, entered.event_id, Vec::new())
+        .unwrap();
+    let worker = bench
+        .runtime
+        .store
+        .recover_or_requeue_mechanical_worker(state.run_id)
+        .unwrap()
+        .unwrap();
+    let (admitted_worker, renewed) = bench.admit_worker(state.run_id);
+    assert_eq!(admitted_worker, worker);
+    assert!(renewed.fence > active.fence);
+    bench
+        .runtime
+        .store
+        .start_mechanical_replay_worker(
+            worker,
+            renewed.reservation_id,
+            renewed.lease_id,
+            renewed.fence,
+        )
+        .unwrap();
+    let runtime = &bench.runtime;
+    let reopened = runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    assert_eq!(reopened.actions.len(), 1);
+    assert_eq!(reopened.actions[0].outputs.as_ref(), Some(&outputs));
+    assert!(reopened.worker.attempt_ordinal > state.worker.attempt_ordinal);
+    let resumed = run_blocking_ast_replay(runtime, &reopened, &renewed, &tx);
+    assert!(
+        matches!(
+            resumed,
+            BlockingReplayOutcome::Completed {
+                done: GuardTruth::True,
+                ..
+            }
+        ),
+        "confirmed report must resume without re-reading the deleted right source"
+    );
+    assert_eq!(
+        runtime
+            .store
+            .inspect_mechanical_replay_state(state.run_id)
+            .unwrap()
+            .actions
+            .len(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .store
+            .get_run_snapshot(state.run_id, project, None)
+            .unwrap()
+            .value
+            .replay_actions
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
+    let (bench, state, active) = reconciliation_bench("f019-reconciliation-missing-source");
+    std::fs::remove_file(bench._dir.path().join("csv-sources/right.csv")).unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    assert!(
+        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "AUTOMATION_INPUT_INVALID")
+    );
+    let after = bench
+        .runtime
+        .store
+        .inspect_mechanical_replay_state(state.run_id)
+        .unwrap();
+    assert_eq!(after.actions.len(), 1);
+    assert_eq!(after.actions[0].state, "observed_failure");
+    assert!(after.actions[0].outputs.is_none());
+}
+
+#[test]
+fn t_f019_015_reconcile_scope_revision_refused_before_source_read() {
+    let (bench, state, active) = reconciliation_bench("f019-reconciliation-scope");
+    let project = bench.project;
+    bench
+        .runtime
+        .store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "UPDATE projects SET revision=revision+1 WHERE project_id=?1",
+                [project.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    assert!(
+        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "PERMISSION_EXPANSION_DENIED")
+    );
+    assert!(
+        bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(state.run_id)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
+fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
+    for (label, guard, expected) in [
+        (
+            "f019-reconciliation-done-false",
+            json!({"op":"eq","path":"/results/compare/outputs/report_complete","value":false}),
+            GuardTruth::False,
+        ),
+        (
+            "f019-reconciliation-done-unknown",
+            json!({"op":"eq","path":"/results/compare/outputs/unobserved","value":true}),
+            GuardTruth::Unknown,
+        ),
+    ] {
+        let (bench, state, active) = reconciliation_bench_with_guard(label, Some(guard));
+        let (tx, mut rx) = mpsc::channel(16);
+        let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+        while rx.try_recv().is_ok() {}
+        assert!(
+            matches!(outcome, BlockingReplayOutcome::Completed { done, .. } if done == expected)
+        );
+        assert_eq!(
+            bench
+                .runtime
+                .store
+                .inspect_mechanical_replay_state(state.run_id)
+                .unwrap()
+                .actions[0]
+                .state,
+            "observed_success"
+        );
+    }
+}

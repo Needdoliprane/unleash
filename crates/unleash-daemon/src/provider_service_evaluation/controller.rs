@@ -276,7 +276,22 @@ fn wait_for_attestation(
 ) -> Result<ProviderServiceLaunchAttestation, ProviderServiceLaunchError> {
     let ready = host.bootstrap.runtime_dir.join(HOST_SOCKET_FILENAME);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !ready.try_exists()? {
+    // Binding reserves the private address before the service starts. A socket alone
+    // must not enter attestation while the durable manifest is still Prepared.
+    while !ready.try_exists()?
+        || !unleash_process_host::HostManifest::load_private(
+            &host
+                .bootstrap
+                .runtime_dir
+                .join(unleash_process_host::HOST_MANIFEST_FILENAME),
+        )
+        .is_ok_and(|manifest| {
+            matches!(
+                manifest.launch_state,
+                unleash_process_host::HostLaunchState::Running
+            )
+        })
+    {
         if host.try_wait()?.is_some() || Instant::now() >= deadline {
             return Err(ProviderServiceLaunchError::HostUnverified);
         }
@@ -305,3 +320,7 @@ fn identity_document(identity: &OsProcessIdentity) -> ProviderServiceProcessIden
         start_identity: identity.start_identity.as_str().into(),
     }
 }
+
+#[cfg(test)]
+#[path = "controller_startup_tests.rs"]
+mod startup_tests;

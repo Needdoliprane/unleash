@@ -18,6 +18,9 @@ mod create_agent;
 #[path = "support/workflow_run_list.rs"]
 mod list_runs;
 
+#[path = "support/run_steps.rs"]
+mod run_steps;
+
 use serde_json::{Map, Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 use unleash_client::{ClientConfig, UnleashClient};

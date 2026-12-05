@@ -154,6 +154,12 @@ pub struct ActionInvocationOutcome {
 
 /// Port pur abstrait d'exécution des feuilles `action` d'un replay `for_each`.
 pub trait ReplayActionPort {
+    /// Sorties métier observées pour cette clé exacte, conservées par le producteur.
+    /// Une absence ne transforme jamais le seul état d'effet en résultat métier.
+    fn observed_outputs(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
     /// Exécute le corps mécanique pour un élément donné à `index`.
     ///
     /// # Errors
@@ -1624,6 +1630,16 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         Ok(summary)
     }
 
+    fn action_outputs(&self, key: &str, fallback: Value) -> Result<Value, AutomationError> {
+        match self.action_port.observed_outputs(key) {
+            Some(outputs) if outputs.is_object() => Ok(outputs),
+            Some(_) => Err(AutomationError::ContractViolation {
+                reason: "les sorties observées d'une action doivent être un objet".to_owned(),
+            }),
+            None => Ok(fallback),
+        }
+    }
+
     fn execute_action_node(
         &mut self,
         leaf_id: &str,
@@ -1634,7 +1650,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let key = frame.item_barrier_key(self.workflow_id, leaf_id);
         match self.effect_barrier.state(&key) {
             Some(ActionState::ObservedSuccess) => {
-                let out = match frame {
+                let mut out = match frame {
                     ExecutionFrame::AfterBatch { summary, .. } => serde_json::json!({
                         "status": "succeeded",
                         "outputs": {
@@ -1651,6 +1667,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                         },
                     }),
                 };
+                out["outputs"] = self.action_outputs(&key, out["outputs"].clone())?;
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 return Ok(out);
             }
@@ -1781,7 +1798,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 self.effect_barrier.mark_succeeded(key);
                 let out = serde_json::json!({
                     "status": "succeeded",
-                    "outputs": { "mutation_count": outcome.mutation_count },
+                    "outputs": self.action_outputs(key, serde_json::json!({ "mutation_count": outcome.mutation_count }))?,
                 });
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 Ok(out)

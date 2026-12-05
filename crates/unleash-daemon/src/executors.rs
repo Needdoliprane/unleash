@@ -93,6 +93,52 @@ pub trait ExecutorDrainPort: Send + Sync {
 pub struct RendezvousExecutorController;
 
 impl RendezvousExecutorController {
+    /// Inspect one exact registration without mutating its state or other hosts.
+    pub(crate) fn inspect_registration(
+        rendezvous_dir: &Path,
+        executor_id: &str,
+    ) -> Result<Option<ExecutorRegistration>, DaemonError> {
+        Ok(
+            load_hosts_manifest(&rendezvous_dir.join(HOSTS_MANIFEST_FILENAME))?
+                .executors
+                .into_iter()
+                .find(|registration| registration.executor_id == executor_id),
+        )
+    }
+
+    /// Mark only the exact former registration after native termination was
+    /// observed. A replacement registration cannot be neutralized by an old caller.
+    pub(crate) fn neutralize_terminated_registration(
+        rendezvous_dir: &Path,
+        expected: &ExecutorRegistration,
+    ) -> Result<(), DaemonError> {
+        let _writer = HOSTS_MANIFEST_WRITER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = rendezvous_dir.join(HOSTS_MANIFEST_FILENAME);
+        let mut manifest = load_hosts_manifest(&path)?;
+        let current = manifest
+            .executors
+            .iter_mut()
+            .find(|entry| entry.executor_id == expected.executor_id)
+            .ok_or_else(|| {
+                DaemonError::InvalidConfiguration("Terminated host registration disappeared".into())
+            })?;
+        let mut comparable = current.clone();
+        comparable.state = expected.state;
+        if comparable != *expected {
+            return Err(DaemonError::InvalidConfiguration(
+                "Terminated host registration was replaced".into(),
+            ));
+        }
+        if current.state == ExecutorState::Neutralized {
+            return Ok(());
+        }
+        current.state = ExecutorState::Neutralized;
+        write_private_file_atomic(&path, &serde_json::to_vec_pretty(&manifest)?)?;
+        Ok(())
+    }
+
     /// Enregistre ou met à jour un exécuteur dans `rendezvous_dir/hosts.json` (`0600`).
     ///
     /// # Errors
@@ -422,6 +468,52 @@ mod tests {
         assert_eq!(
             corrupt_rep.unknown_services,
             vec![String::from("hosts_manifest_unreadable")]
+        );
+    }
+    #[test]
+    fn terminal_registration_retirement_requires_exact_coordinates() {
+        let rdv = mk_rdv("terminal-retirement-registry");
+        let root = local_test_dir("terminal-retirement-root").unwrap();
+        let original = ExecutorRegistration {
+            executor_id: "owned-fixture-host".into(),
+            data_root: root.path().to_path_buf(),
+            pid: Some(1234),
+            boot_identity: Some("fixture-boot".into()),
+            start_identity: Some("fixture-start".into()),
+            os_identity: None,
+            state: ExecutorState::Active,
+        };
+        let mut other = original.clone();
+        other.executor_id = "independent-fixture-host".into();
+        other.pid = Some(5678);
+        RendezvousExecutorController::upsert_registration(rdv.path(), original.clone()).unwrap();
+        RendezvousExecutorController::upsert_registration(rdv.path(), other.clone()).unwrap();
+        let mut stale = original.clone();
+        stale.start_identity = Some("replaced-start".into());
+        assert!(
+            RendezvousExecutorController::neutralize_terminated_registration(rdv.path(), &stale)
+                .is_err()
+        );
+        assert_eq!(
+            RendezvousExecutorController::inspect_registration(rdv.path(), &original.executor_id)
+                .unwrap(),
+            Some(original.clone())
+        );
+        RendezvousExecutorController::neutralize_terminated_registration(rdv.path(), &original)
+            .unwrap();
+        RendezvousExecutorController::neutralize_terminated_registration(rdv.path(), &original)
+            .unwrap();
+        assert_eq!(
+            RendezvousExecutorController::inspect_registration(rdv.path(), &original.executor_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ExecutorState::Neutralized
+        );
+        assert_eq!(
+            RendezvousExecutorController::inspect_registration(rdv.path(), &other.executor_id)
+                .unwrap(),
+            Some(other)
         );
     }
 }

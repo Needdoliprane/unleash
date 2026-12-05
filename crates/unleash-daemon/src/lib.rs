@@ -33,6 +33,7 @@ mod broker_activity;
 mod broker_journal;
 pub mod config;
 pub mod connector_runtime;
+mod conversation_service;
 pub mod daemon;
 pub mod diagnostic;
 mod discovery_receipt_service;
@@ -55,6 +56,7 @@ pub mod recovery;
 mod scheduler_wakeup;
 pub mod subscriptions;
 pub mod terminal_host_launcher;
+mod terminal_lifecycle;
 mod terminal_service;
 pub mod worker_launch;
 #[cfg(test)]

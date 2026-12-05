@@ -323,6 +323,29 @@ async fn commit_agent_task_command(
             .resolve_create_agent_caller(&actor_id, &actor_ref)
             .map_err(|e| store_error_to_ipc_error(&e, Some(id)))?;
         if command.command_type == "CreateAgent"
+            && command.payload.get("mode").and_then(Value::as_str) == Some("bootstrap_project_leader")
+        {
+            if let Some(allowed_set) = allowed.as_ref()
+                && !command.project_id.is_some_and(|p| allowed_set.contains(&p))
+            {
+                return Err(hidden_or_not_found(Some(id)));
+            }
+            return store.bootstrap_project_leader(command, authority, |snap| {
+                let creator = orch_hierarchy::CreatorAuthority::HumanOperator;
+                orch_hierarchy::check(&orch_hierarchy::HierarchyMutation::CreateAgent {
+                    new_agent_id: snap.agent_id,
+                    new_level: AgentLevel::NPlus2,
+                    target_project_id: Some(snap.project_id),
+                    organization_parent_id: None,
+                    owner_agent_id: None,
+                    creator: &creator,
+                    mission: None,
+                    ancestor_chain: &[],
+                    proposed_owner_node: None,
+                }).map(|_| ()).map_err(|error| hierarchy_error_to_store(&error))
+            }).map_err(|error| map_store_or_hidden(&error, Some(id)));
+        }
+        if command.command_type == "CreateAgent"
             && looks_like_direct_delegation_payload(&command.payload)
         {
             if let Some(allowed_set) = allowed.as_ref()
@@ -464,7 +487,7 @@ fn validate_delegation_decision_with_harness(
         expected_agent_owner: snap
             .mission_owner_agent_id
             .or(snap.prior_delegated_owner_agent_id),
-        human_override: false,
+        human_override: snap.operator_decision,
         subject_state,
         expected_revision: snap.requested_mission_revision,
         current_revision: snap.mission_revision,
@@ -473,17 +496,24 @@ fn validate_delegation_decision_with_harness(
         current_owner_epoch: Some(snap.mission_owner_epoch),
         model_calls_forbidden: snap.model_calls_forbidden,
         requires_agent_decision: snap.caller.role == CallerRole::Agent,
-        evidence: orch_decision::EvidenceBundleCheck {
-            bundle_id: Some(&snap.evidence.evidence_id),
-            required: true,
-            expected_digest: snap.evidence.expected_digest,
-            observed_digest: snap.evidence.observed_digest,
-            available: snap.evidence.available,
-            matches_subject_scope: snap.evidence.project_id == Some(snap.target_project_id)
-                && snap
-                    .evidence
-                    .mission_id
-                    .is_none_or(|m| m == snap.mission_id),
+        evidence: match &snap.evidence {
+            Some(evidence) => orch_decision::EvidenceBundleCheck {
+                bundle_id: Some(&evidence.evidence_id),
+                required: true,
+                expected_digest: evidence.expected_digest,
+                observed_digest: evidence.observed_digest,
+                available: evidence.available,
+                matches_subject_scope: evidence.project_id == Some(snap.target_project_id)
+                    && evidence.mission_id.is_none_or(|m| m == snap.mission_id),
+            },
+            None => orch_decision::EvidenceBundleCheck {
+                bundle_id: None,
+                required: !snap.operator_decision,
+                expected_digest: None,
+                observed_digest: None,
+                available: false,
+                matches_subject_scope: false,
+            },
         },
         budget: orch_decision::BudgetConstraintCheck {
             chain_stalled: snap.chain_stalled,
@@ -1898,6 +1928,9 @@ fn project_mission(conn: &Connection, rec: MissionRecord) -> Result<MissionProje
 
 fn project_agent_summary(rec: &AgentSummaryRecord) -> Result<AgentSummaryItem, StoreError> {
     Ok(AgentSummaryItem {
+        role_version_id: rec.role_version_id,
+        governance: rec.governance.clone(),
+        global_governance: rec.global_governance.clone(),
         agent_id: rec.agent_id,
         level: parse_agent_level(&rec.level)?,
         organization_parent_id: rec.organization_parent_id,
@@ -1931,6 +1964,7 @@ fn project_conversation_summary(rec: ConversationRecord) -> ConversationSummaryI
         subject_kind: rec.subject_kind.as_str().to_owned(),
         subject_id: rec.subject_id,
         title: rec.title,
+        last_message_preview: rec.last_message_preview,
         participants: rec.participants,
         state: rec.state,
         revision: rec.revision.as_u64(),
@@ -1961,7 +1995,7 @@ fn project_message(rec: ConversationMessageRecord) -> ConversationMessageProject
     ConversationMessageProjection {
         message_id: rec.message_id.to_string(),
         conversation_id: rec.conversation_id.to_string(),
-        author: rec.sender_principal_id,
+        author: if rec.sender_principal_id.starts_with("agent:conversation:") {"assistant".into()} else {rec.sender_principal_id},
         recipient_agent_id: rec.recipient_agent_id,
         audience: map_message_audience_to_dto(rec.audience),
         body: rec.body_text,
@@ -2472,8 +2506,14 @@ async fn query_list_agents(
                     if !project_allowed(filter_set.as_ref(), proj_opt) {
                         continue;
                     }
+                    let agent_id = aid.parse()?;
+                    let (governance, global_governance) = unleash_store::agent_governance::read_agent_governance(conn, agent_id, proj_opt)?;
+                    let role_version_id = unleash_store::agent_role_projection::read_agent_role_version(conn, agent_id, proj_opt)?;
                     filtered.push(project_agent_summary(&AgentSummaryRecord {
-                        agent_id: aid.parse()?,
+                        role_version_id,
+                        governance,
+                        global_governance,
+                        agent_id,
                         level: lvl,
                         organization_parent_id: par.map(|s| s.parse()).transpose()?,
                         created_by_agent_id: cre.map(|s| s.parse()).transpose()?,
@@ -3114,6 +3154,7 @@ async fn query_get_conversation(
                 .map(project_message)
                 .collect(),
             next_cursor,
+            assistant_turns: proj.value.assistant_turns,
         };
         Ok(SnapshotProjection {
             value: detail,
@@ -4468,6 +4509,7 @@ async fn handle_send_human_message(
         .await?;
 
     publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
+    if newly_committed {crate::conversation_service::start_for_receipt(state,receipt.receipt_id);}
     Ok(receipt)
 }
 
@@ -4596,14 +4638,12 @@ fn execute_send_human_message(
     if !is_legacy_replay {
         ensure_principal_registered_sync(store, session, cid)?;
     }
-    let res = store
-        .send_human_message_with(
-            SendHumanMessageRequest {
+    let request = SendHumanMessageRequest {
                 actor_id: session.actor_id.clone(),
                 command_id: cid,
                 request_id: cmd.request_id,
                 authority_generation: cmd.authority_generation,
-                conversation_id: conv_id,
+                conversation_id: conv_id.or_else(|| payload.assistant_request.as_ref().map(|_| cmd.command_id.as_uuid())),
                 project_id: effective_proj,
                 mission_id: effective_mission,
                 subject_kind,
@@ -4617,10 +4657,11 @@ fn execute_send_human_message(
                 visible_to_n2,
                 needs_processing,
                 scheduled_invocation_id: None,
-            },
-            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
-        )
-        .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
+            };
+    let res = match payload.assistant_request {
+        Some(assistant) => store.send_human_message_with_assistant(request, assistant, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY),
+        None => store.send_human_message_with(request, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY),
+    }.map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
     let extra_cursors = res.extra_event_cursors;
     let (receipt, newly_committed) =
         finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;

@@ -83,6 +83,11 @@ fn exact_host_binary() -> PathBuf {
 #[tokio::test]
 #[ignore = "owned daemon-library C5 fixture selected by exact argv only"]
 async fn terminal_c5_daemon_fixture() {
+    // Reuse the already governed owned-daemon subprocess entry. Only the
+    // lifecycle parent supplies these test-only composition coordinates.
+    if super::super::lifecycle_scenarios::run_retirement_crash_fixture_if_requested().await {
+        return;
+    }
     let data = PathBuf::from(std::env::var_os(ENV_DATA).unwrap());
     let rendezvous = PathBuf::from(std::env::var_os(ENV_RENDEZVOUS).unwrap());
     let marker = PathBuf::from(std::env::var_os(ENV_MARKER).unwrap());

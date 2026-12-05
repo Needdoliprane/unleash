@@ -2296,6 +2296,7 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
 
         let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -2327,6 +2328,7 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
             .unwrap();
         let BeginMechanicalActionOutcome::Dispatched { action_id: ab0, .. } = store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -2606,6 +2608,7 @@ async fn t_auto01_resolve_action_outcome_confirm_and_abandon_e2e() {
                 .unwrap();
             let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = store
                 .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                    definition_node_id: None,
                     run_id,
                     step_id,
                     replay_worker_id: worker_id,
@@ -2921,6 +2924,7 @@ async fn t_auto01_pause_run_resume_run_unblocks_waiting_durable_and_completes_e2
             .unwrap();
         let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,
@@ -2952,6 +2956,7 @@ async fn t_auto01_pause_run_resume_run_unblocks_waiting_durable_and_completes_e2
             .unwrap();
         let BeginMechanicalActionOutcome::Dispatched { action_id: ab0, .. } = store
             .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: None,
                 run_id,
                 step_id,
                 replay_worker_id: worker_id,

@@ -726,11 +726,30 @@ fn seed_hierarchy_store(root: &Path) {
         ("binding-integrator-1", "published"),
         ("binding-leader-1", "published"),
         ("binding-revoked-1", "revoked"),
+        ("binding-root-1", "published"),
     ]
     .into_iter()
     .enumerate()
     {
-        let role_bytes = format!(r#"{{"role":"{reg_id}","schema":1}}"#).into_bytes();
+        let role_bytes = if pub_state == "published" {
+            let (role_id,level)=match reg_id {
+                "binding-integrator-1"=>("integrator","N"),
+                "binding-leader-1"=>("leader","N+1"),
+                _=>("root","N+2"),
+            };
+            json!({
+                "title":role_id,"instructions_markdown":json!({
+                    "schema_version":"unleash.role.v1","role_id":role_id,"version":1,
+                    "scope":{"kind":"project","owner_id":PROJECT_A},"level":level,
+                    "entry_skill":{"id":"fixture.control","version":1},
+                    "skills":[{"id":"fixture.control","version":1}],
+                    "contracts":[{"id":"fixture.control","version":1}]
+                }).to_string(),
+                "contract":{},"permissions":[],"dependencies":[],"metadata":{}
+            }).to_string().into_bytes()
+        } else {
+            format!(r#"{{"role":"{reg_id}","schema":1}}"#).into_bytes()
+        };
         let role_hash = Sha256Digest::from_bytes(&role_bytes);
         let role_handle = store
             .prepare_object(PrepareObjectRequest {
@@ -762,8 +781,10 @@ fn seed_hierarchy_store(root: &Path) {
                 "integrator"
             } else if idx == 1 {
                 "leader"
-            } else {
+            } else if idx == 2 {
                 "revoked_role"
+            } else {
+                "root"
             },
         ));
     }
@@ -854,6 +875,233 @@ fn seed_hierarchy_store(root: &Path) {
         .unwrap();
 
     store.shutdown().unwrap();
+}
+
+
+// T-F004-002 / REQ-ORCH-002: a role selected through SearchRoles must be usable as-is.
+#[tokio::test]
+async fn t_v2_agent_delegation_resolves_public_role_uuid_and_rejects_unavailable_versions() {
+    let daemon = AuditDaemon::start().await;
+    let mut operator = daemon.connect(ClientKind::Gui, "audit-observer").await;
+    let search: Value = decode_query(
+        operator.query(&daemon.query(
+            "SearchRoles", Some(PROJECT_A),
+            json!({"query":"integrator","status":"published","page_size":50}),
+        )).await.unwrap()
+    );
+    let role_uuid = search["items"].as_array().unwrap().iter()
+        .find(|item| item["id"] == "integrator").unwrap()["version_id"]
+        .as_str().unwrap().to_owned();
+    assert!(Uuid::parse_str(&role_uuid).is_ok());
+    let target = AgentId::from_u128(0x72b0_9801);
+    let mut command = daemon.cmd("CreateAgent", Some(PROJECT_A), target.as_uuid(), 0, json!({
+        "level":"N", "organization_parent_id":N2_AGENT,
+        "mission_id":MISSION_AGENT_OWNED, "owner_agent_id":N2_AGENT,
+        "scope_ref":"scope-integration-1", "role_binding_ref":role_uuid,
+        "objective":"Delegate using the exact public role version selected in the catalogue",
+        "evidence_bundle_id":EV_AVAIL.to_string(), "mission_revision":1
+    }));
+    let receipt = operator.send_command(&command).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    command.request_id = RequestId::from_u128(daemon.next_id());
+    assert_eq!(operator.send_command(&command).await.unwrap().receipt_id, receipt.receipt_id);
+    let stored_role: String = open_ro(daemon.data_root()).query_row(
+        "SELECT role_version_id FROM mission_assignments WHERE agent_id=?1",
+        [target.to_string()], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(stored_role, "binding-integrator-1");
+
+    // Public IDs for revoked/foreign/missing versions must fail without any new agent.
+    let before: i64 = open_ro(daemon.data_root())
+        .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0)).unwrap();
+    for (index, reference) in ["binding-revoked-1", "missing-role-version"].into_iter().enumerate() {
+        let digest = Sha256Digest::from_bytes(reference.as_bytes());
+        let mut bytes=[0_u8;16];
+        bytes.copy_from_slice(&digest.as_raw_bytes()[..16]);
+        let public_id=Uuid::from_bytes(bytes);
+        let refused=operator.send_command(&daemon.cmd(
+            "CreateAgent", Some(PROJECT_A), Uuid::from_u128(0x72b0_9810+index as u128),
+            0, json!({
+                "level":"N", "organization_parent_id":N2_AGENT,
+                "mission_id":MISSION_AGENT_OWNED, "owner_agent_id":N2_AGENT,
+                "scope_ref":"scope-integration-1", "role_binding_ref":public_id,
+                "objective":"Unavailable role version must not be delegated",
+                "evidence_bundle_id":EV_AVAIL.to_string(), "mission_revision":1
+            })
+        )).await;
+        assert_eq!(expect_remote_error(refused).code, ErrorCode::ContractViolation);
+    }
+    let after: i64 = open_ro(daemon.data_root())
+        .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0)).unwrap();
+    assert_eq!(before,after);
+    drop(operator);
+    daemon.shutdown().await;
+}
+
+
+// T-F004-001 / REQ-ORCH-001: authenticated human bootstrap is a dormant identity.
+#[tokio::test]
+async fn t_v2_agent_bootstrap_is_human_scoped_idempotent_and_dormant() {
+    let daemon = AuditDaemon::start().await;
+    let mut operator = daemon.connect(ClientKind::Gui, "audit-observer").await;
+    let mut actor = daemon.connect(ClientKind::Cli, "agent-n2").await;
+    let mut scoped = daemon.connect(ClientKind::Tui, "tui-scoped-a").await;
+    let target=AgentId::from_u128(0x72b0_9850);
+    let digest=Sha256Digest::from_bytes(b"binding-root-1");
+    let mut bytes=[0_u8;16]; bytes.copy_from_slice(&digest.as_raw_bytes()[..16]);
+    let payload=json!({
+        "mode":"bootstrap_project_leader","level":"N+2",
+        "role_binding_ref":Uuid::from_bytes(bytes),
+        "objective":"Coordinate this project's bounded work with the operator"
+    });
+    let count_before:(i64,i64)=open_ro(daemon.data_root()).query_row(
+        "SELECT (SELECT COUNT(*) FROM invocations),(SELECT COUNT(*) FROM capacity_reservations)",
+        [], |row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    let forbidden=actor.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,payload.clone()
+    )).await;
+    assert_eq!(expect_remote_error(forbidden).code,ErrorCode::CapabilityDenied);
+    let out_of_scope=scoped.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_B),target.as_uuid(),0,payload.clone()
+    )).await;
+    assert!(matches!(expect_remote_error(out_of_scope).code,ErrorCode::NotFoundOrHidden|ErrorCode::ScopeDenied));
+    let mut command=daemon.cmd("CreateAgent",Some(PROJECT_A),target.as_uuid(),0,payload);
+    let receipt=operator.send_command(&command).await.unwrap();
+    assert_eq!(receipt.state,ReceiptState::Completed);
+    command.request_id=RequestId::from_u128(daemon.next_id());
+    assert_eq!(operator.send_command(&command).await.unwrap().receipt_id,receipt.receipt_id);
+    let agent:Value=decode_query(operator.query(&daemon.query(
+        "GetAgent",Some(PROJECT_A),json!({"agent_id":target})
+    )).await.unwrap());
+    assert_eq!(agent["level"],"N+2");
+    assert_eq!(agent["state"],"dormant");
+    assert_eq!(agent["role_version_id"],Uuid::from_bytes(bytes).to_string());
+    assert!(agent["organization_parent_id"].is_null());
+    assert!(agent["session_id"].as_str().is_some_and(|id|!id.is_empty()));
+    let count_after:(i64,i64)=open_ro(daemon.data_root()).query_row(
+        "SELECT (SELECT COUNT(*) FROM invocations),(SELECT COUNT(*) FROM capacity_reservations)",
+        [], |row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    assert_eq!(count_before,count_after);
+    drop((operator,actor,scoped));
+    daemon.shutdown().await;
+}
+
+// T-F017-007 / REQ-SEC-008: agent and governance revisions are independent authorities.
+#[tokio::test]
+async fn t_v2_agent_governance_roundtrip_has_exact_scope_and_revision() {
+    let daemon=AuditDaemon::start().await;
+    let mut operator=daemon.connect(ClientKind::Gui,"audit-observer").await;
+    let initial:Value=decode_query(operator.query(&daemon.query(
+        "GetAgent",Some(PROJECT_A),json!({"agent_id":N1_AGENT})
+    )).await.unwrap());
+    assert_eq!(initial["governance"]["status"],"active");
+    assert_eq!(initial["governance"]["revision"],0);
+    assert_eq!(initial["governance"]["scope_id"],PROJECT_A.to_string());
+    let mut agent_caller=daemon.connect(ClientKind::Cli,"agent-n2").await;
+    for operation in ["SuspendSubject","ResumeSubject","RevokeSubject"] {
+        let denied=agent_caller.send_command(&daemon.cmd(operation,Some(PROJECT_A),N1_AGENT.as_uuid(),0,json!({
+            "subject_kind":"agent","subject_id":N1_AGENT,"scope_kind":"project",
+            "scope_id":PROJECT_A,"reason":"An agent cannot promote itself to policy administrator"
+        }))).await;
+        assert_eq!(expect_remote_error(denied).code,ErrorCode::CapabilityDenied);
+    }
+    drop(agent_caller);
+    for (revision,operation,status) in [(0,"SuspendSubject","suspended"),(1,"ResumeSubject","active"),(2,"RevokeSubject","revoked")] {
+        operator.send_command(&daemon.cmd(operation,Some(PROJECT_A),N1_AGENT.as_uuid(),revision,json!({
+            "subject_kind":"agent","subject_id":N1_AGENT,"scope_kind":"project",
+            "scope_id":PROJECT_A,"reason":format!("Explicit operator {operation}")
+        }))).await.unwrap();
+        let current:Value=decode_query(operator.query(&daemon.query(
+            "GetAgent",Some(PROJECT_A),json!({"agent_id":N1_AGENT})
+        )).await.unwrap());
+        assert_eq!(current["revision"],initial["revision"]);
+        assert_eq!(current["governance"]["status"],status);
+        assert_eq!(current["governance"]["revision"],revision+1);
+        let listed:Value=decode_query(operator.query(&daemon.query(
+            "ListAgents",Some(PROJECT_A),json!({"page_size":50})
+        )).await.unwrap());
+        let item=listed["items"].as_array().unwrap().iter().find(|item|item["agent_id"]==N1_AGENT.to_string()).unwrap();
+        assert_eq!(item["governance"],current["governance"]);
+    }
+    let revoked_resume=operator.send_command(&daemon.cmd(
+        "ResumeSubject",Some(PROJECT_A),N1_AGENT.as_uuid(),3,json!({
+            "subject_kind":"agent","subject_id":N1_AGENT,"scope_kind":"project",
+            "scope_id":PROJECT_A,"reason":"A permanent revocation must remain permanent"
+        })
+    )).await;
+    assert_eq!(expect_remote_error(revoked_resume).reason_code,Some(ReasonCode::SubjectRevoked));
+    drop(operator);
+    daemon.shutdown().await;
+}
+
+
+// T-F004-003 / REQ-ORCH-003: an explicit operator decision retains its own provenance.
+#[tokio::test]
+async fn t_v2_operator_delegation_is_authentic_scoped_and_not_leader_evidence() {
+    let daemon=AuditDaemon::start().await;
+    let mut operator=daemon.connect(ClientKind::Gui,"audit-observer").await;
+    let mut leader=daemon.connect(ClientKind::Cli,"agent-n2").await;
+    let target=AgentId::from_u128(0x72b0_9870);
+    let digest=Sha256Digest::from_bytes(b"binding-leader-1");
+    let mut bytes=[0_u8;16]; bytes.copy_from_slice(&digest.as_raw_bytes()[..16]);
+    let payload=json!({
+        "mode":"operator_delegation","level":"N+1","organization_parent_id":N2_AGENT,
+        "mission_id":MISSION_AGENT_OWNED,"mission_revision":1,"owner_agent_id":N2_AGENT,
+        "scope_ref":"scope-integration-1","role_binding_ref":Uuid::from_bytes(bytes),
+        "objective":"Operator appoints this mission coordinator explicitly"
+    });
+    let spoof=leader.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,payload.clone()
+    )).await;
+    assert_eq!(expect_remote_error(spoof).code,ErrorCode::CapabilityDenied);
+    let mut stale=payload.clone();stale["mission_revision"]=json!(99);
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,stale
+    )).await).code,ErrorCode::RevisionConflict);
+    let mut forged=payload.clone();forged["evidence_bundle_id"]=json!(EV_AVAIL);
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,forged
+    )).await).code,ErrorCode::InvalidArgument);
+    let mut scoped=daemon.connect(ClientKind::Tui,"tui-scoped-a").await;
+    assert!(matches!(expect_remote_error(scoped.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_B),target.as_uuid(),0,payload.clone()
+    )).await).code,ErrorCode::NotFoundOrHidden|ErrorCode::ScopeDenied));
+    let mut wrong_level=payload.clone();wrong_level["level"]=json!("N");
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,wrong_level
+    )).await).code,ErrorCode::ContractViolation);
+    let mut forged_null=payload.clone();forged_null["evidence_bundle_id"]=Value::Null;
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),target.as_uuid(),0,forged_null
+    )).await).code,ErrorCode::InvalidArgument);
+    let count_before:(i64,i64)=open_ro(daemon.data_root()).query_row(
+        "SELECT (SELECT COUNT(*) FROM invocations),(SELECT COUNT(*) FROM capacity_reservations)",
+        [], |row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    let mut command=daemon.cmd("CreateAgent",Some(PROJECT_A),target.as_uuid(),0,payload);
+    let receipt=operator.send_command(&command).await.unwrap();
+    command.request_id=RequestId::from_u128(daemon.next_id());
+    assert_eq!(operator.send_command(&command).await.unwrap().receipt_id,receipt.receipt_id);
+    let agent:Value=decode_query(operator.query(&daemon.query(
+        "GetAgent",Some(PROJECT_A),json!({"agent_id":target})
+    )).await.unwrap());
+    assert_eq!(agent["role_version_id"],Uuid::from_bytes(bytes).to_string());
+    let count_after:(i64,i64)=open_ro(daemon.data_root()).query_row(
+        "SELECT (SELECT COUNT(*) FROM invocations),(SELECT COUNT(*) FROM capacity_reservations)",
+        [], |row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    assert_eq!(count_before,count_after);
+    let (source,evidence):(String,Option<String>)=open_ro(daemon.data_root()).query_row(
+        "SELECT json_extract(payload_json,'$.decision_source'),evidence_bundle_id
+           FROM domain_decisions WHERE command_receipt_id=(
+             SELECT receipt_id FROM command_receipts WHERE command_id=?1)",
+        [command.command_id.to_string()],|row|Ok((row.get(0)?,row.get(1)?))
+    ).unwrap();
+    assert_eq!(source,"human_operator");
+    assert!(evidence.is_none());
+    drop((operator,leader,scoped));daemon.shutdown().await;
 }
 
 // FUN-011 / T-F004-001 / T-F004-002 / REQ-ORCH-001 / REQ-ORCH-002
@@ -3848,4 +4096,57 @@ async fn fun_011_reparent_ipc_hierarchy_cycle_depth_and_global_n2_cap() {
 
     drop(admin);
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_v2_delegation_consumes_published_scope_and_refuses_stale_or_foreign_scope() {
+    let daemon=AuditDaemon::start().await;
+    let mut operator=daemon.connect(ClientKind::Gui,"audit-observer").await;
+    let project:Value=decode_query(operator.query(&daemon.query("GetProject",Some(PROJECT_A),json!({}))).await.unwrap());
+    let project_revision=project["revision"].as_u64().unwrap();
+    let mission=MissionId::from_u128(0x72b0_9880);
+    let assign=operator.send_command(&daemon.cmd("AssignMission",Some(PROJECT_A),mission.as_uuid(),0,json!({
+        "completion_policy":"human","state":"active",
+        "scopes":{"implementation":{"kind":"project","revision":project_revision}}
+    }))).await.unwrap();
+    let scope=assign.result_ref.as_deref().unwrap().strip_prefix("mission-scope:").unwrap();
+    let n1=AgentId::from_u128(0x72b0_9881);
+    let payload=json!({
+        "mode":"operator_delegation","level":"N+1","organization_parent_id":N2_AGENT,
+        "mission_id":mission,"mission_revision":1,"owner_agent_id":N2_AGENT,
+        "scope_ref":scope,"role_binding_ref":"binding-leader-1","objective":"Coordinate the exact published mission scope"
+    });
+    operator.send_command(&daemon.cmd("CreateAgent",Some(PROJECT_A),n1.as_uuid(),0,payload.clone())).await.unwrap();
+
+    let mut revised=serde_json::Map::new();
+    for field in ["name","description","weight","primary_root_path","sources","repositories","settings_json"] {
+        revised.insert(field.to_owned(),project[field].clone());
+    }
+    revised.insert("description".to_owned(),json!("A public revision invalidates the previously retained project scope"));
+    // ReviseProject public exige des paramètres vides, contrairement au seed SQL ancien.
+    revised.insert("settings_json".to_owned(),json!({}));
+    operator.send_command(&daemon.cmd("ReviseProject",Some(PROJECT_A),PROJECT_A.as_uuid(),project_revision,Value::Object(revised))).await.unwrap();
+    let n=AgentId::from_u128(0x72b0_9882);
+    let mut child=payload;
+    child["level"]=json!("N");child["organization_parent_id"]=json!(n1);child["role_binding_ref"]=json!("binding-integrator-1");
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),n.as_uuid(),0,child.clone()
+    )).await).code,ErrorCode::RevisionConflict);
+
+    let fresh=MissionId::from_u128(0x72b0_9883);
+    let assigned=operator.send_command(&daemon.cmd("AssignMission",Some(PROJECT_A),fresh.as_uuid(),0,json!({
+        "completion_policy":"human","state":"active",
+        "scopes":{"implementation":{"kind":"project","revision":project_revision+1}}
+    }))).await.unwrap();
+    child["scope_ref"]=json!(assigned.result_ref.as_deref().unwrap().strip_prefix("mission-scope:").unwrap());
+    assert_eq!(expect_remote_error(operator.send_command(&daemon.cmd(
+        "CreateAgent",Some(PROJECT_A),n.as_uuid(),0,child.clone()
+    )).await).code,ErrorCode::ContractViolation);
+    child["mission_id"]=json!(fresh);
+    operator.send_command(&daemon.cmd("CreateAgent",Some(PROJECT_A),n.as_uuid(),0,child)).await.unwrap();
+    let agent:Value=decode_query(operator.query(&daemon.query(
+        "GetAgent",Some(PROJECT_A),json!({"agent_id":n})
+    )).await.unwrap());
+    assert_eq!(agent["level"],"N");assert_eq!(agent["organization_parent_id"],n1.to_string());
+    drop(operator);daemon.shutdown().await;
 }

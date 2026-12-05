@@ -1333,6 +1333,7 @@ async fn finish_recovery_step(
             )
             .await;
         }
+        crate::terminal_lifecycle::retire_stopped_process(state, None).await;
     }
     Ok(())
 }

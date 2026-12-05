@@ -89,6 +89,9 @@ pub fn classify_and_finish_recovery(
     let (row, emitted) =
         store.finish_daemon_recovery(previous_mode, started_event_id, process_verdicts)?;
 
+    // Chat: consume completed receipts or classify uncertainty; never resend an old prompt.
+    let _chat_events = store.recover_conversation_turns()?;
+
     // Réconcilier les pins et suppressions d'objets interrompus
     let _obj_report = store.reconcile_objects_and_deletions()?;
 

@@ -145,8 +145,10 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
     // REQ-MODEL-015 REQ-SEC-003 : seule une sonde de génération distante porte une référence
     // secrète, opaque et propre à son profil. Le writer la recoupe avec la préparation et le
     // placement avant toute phase ; le courtier ne la résout qu'après autorisation.
-    let probe_secret = intent.verb == unleash_store::PROVIDER_PROBE_VERB;
-    if intent.subject.kind() != SubjectKind::ControlPlane
+    let conversation = intent.subject.kind()==SubjectKind::Invocation
+        && matches!(intent.verb.as_str(),"model.ollama.chat"|"model.conversation.remote");
+    let probe_secret = intent.verb == unleash_store::PROVIDER_PROBE_VERB || conversation;
+    if (intent.subject.kind() != SubjectKind::ControlPlane && !conversation)
         || !matches!(intent.provenance, ActionProvenance::EngineInternal)
         || (!intent.secret_refs.is_empty() && !probe_secret)
     {
@@ -174,9 +176,14 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
     let manifest = value.as_object().cloned().ok_or(BrokerJournalError)?;
     Ok(BrokerIntent {
         action_id: intent.action_id,
-        origin: ActionOrigin::ControlPlane {
+        origin: if conversation {
+            ActionOrigin::Invocation{
+                invocation_id:intent.subject.invocation_id().ok_or(BrokerJournalError)?,
+                attempt_id:intent.subject.attempt_id().ok_or(BrokerJournalError)?,
+            }
+        } else {ActionOrigin::ControlPlane {
             control_principal_id: principal_id.clone(),
-        },
+        }},
         principal_id,
         cause,
         project_id: intent.project_id,
@@ -391,6 +398,9 @@ pub(crate) fn project(
                 {
                     Some(ReasonCode::PolicyRefused.as_str().to_owned())
                 }
+                (EffectsClass::ModelDispatch,ActionState::ObservedFailure|ActionState::OutcomeUnknown,_)
+                    if source.subject.kind()==SubjectKind::Invocation
+                    && matches!(source.verb.as_str(),"model.ollama.chat"|"model.conversation.remote") => None,
                 (_, _, None) => None,
                 _ => return Err(BrokerJournalError),
             };

@@ -287,7 +287,7 @@ fn schedule_where(
     })
 }
 
-fn decision_for_executor(
+pub(crate) fn decision_for_executor(
     snapshot: &ExecutionAdmissionSnapshot,
     inputs: &mut ExecutionSchedulingInputs,
     owns: impl FnOnce(AdmissionUnit) -> bool,
