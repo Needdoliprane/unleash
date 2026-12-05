@@ -8,6 +8,7 @@
 //! - Les noms de champs et énumérations reflètent le schéma `SQLite` v33 et les clients GUI/TUI.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use unleash_domain::Sha256Digest;
 
 pub mod connectors;
@@ -18,7 +19,7 @@ pub mod skills_reports;
 pub mod workflows_auto;
 
 /// Portée de configuration ou de registre adressée par une opération V1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ScopeKind {

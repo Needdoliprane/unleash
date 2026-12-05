@@ -85,6 +85,66 @@ pub fn generate_all_ts_files() -> BTreeMap<String, String> {
     insert_ts_type::<ReasonCode>(&mut files, &config, "ReasonCode");
     insert_ts_type::<IpcError>(&mut files, &config, "IpcError");
 
+    insert_ts_type::<crate::workflow_step::WorkflowStepProjection>(
+        &mut files,
+        &config,
+        "WorkflowStepProjection",
+    );
+    insert_ts_type::<crate::workflow_step::WorkflowStepsCoverage>(
+        &mut files,
+        &config,
+        "WorkflowStepsCoverage",
+    );
+    insert_ts_type::<crate::workflow_step::WorkflowStepsCoverageStatus>(
+        &mut files,
+        &config,
+        "WorkflowStepsCoverageStatus",
+    );
+    insert_ts_type::<crate::workflow_step::WorkflowTerminalObservation>(
+        &mut files,
+        &config,
+        "WorkflowTerminalObservation",
+    );
+    insert_ts_type::<crate::workflow_step::WorkflowTerminalEventType>(
+        &mut files,
+        &config,
+        "WorkflowTerminalEventType",
+    );
+
+    // Existing bounded Chat and governance wire DTOs, not entire JSON projections.
+    insert_ts_type::<crate::conversation_turn::ConversationAssistantRequest>(
+        &mut files,
+        &config,
+        "ConversationAssistantRequest",
+    );
+    insert_ts_type::<crate::conversation_turn::ConversationTurnState>(
+        &mut files,
+        &config,
+        "ConversationTurnState",
+    );
+    insert_ts_type::<crate::conversation_turn::ConversationAssistantTurn>(
+        &mut files,
+        &config,
+        "ConversationAssistantTurn",
+    );
+    insert_ts_type::<crate::dto::ChatDefaultProfileChange>(
+        &mut files,
+        &config,
+        "ChatDefaultProfileChange",
+    );
+    insert_ts_type::<crate::dto::ChatDefaultProfile>(&mut files, &config, "ChatDefaultProfile");
+    insert_ts_type::<crate::dto::ScopeKind>(&mut files, &config, "ScopeKind");
+    insert_ts_type::<crate::agent_governance::AgentGovernanceStatus>(
+        &mut files,
+        &config,
+        "AgentGovernanceStatus",
+    );
+    insert_ts_type::<crate::agent_governance::AgentGovernanceProjection>(
+        &mut files,
+        &config,
+        "AgentGovernanceProjection",
+    );
+
     // Génération de l'index.ts réexportant l'ensemble
     let mut index_content = String::from(
         "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-protocol.\n// Ne pas modifier manuellement.\n\n",

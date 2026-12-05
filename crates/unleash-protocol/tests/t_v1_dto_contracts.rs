@@ -553,6 +553,7 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         reason: Some(String::from("Pression contexte")),
     });
     assert_roundtrip_and_reject_unknown(&SendHumanMessagePayload {
+        assistant_request: None,
         conversation_id: Some(String::from("conv-1")),
         mission_id: Some(mid),
         recipient_agent_id: Some(aid),
@@ -752,6 +753,16 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
     });
     assert_roundtrip_and_reject_unknown(&ListAgentsResponse {
         items: vec![unleash_protocol::dto::AgentSummaryItem {
+            role_version_id: None,
+            governance: unleash_protocol::agent_governance::AgentGovernanceProjection {
+                scope_kind: unleash_protocol::dto::ScopeKind::Project,
+                scope_id: pid.to_string(),
+                status: unleash_protocol::agent_governance::AgentGovernanceStatus::Active,
+                revision: 0,
+                reason: None,
+                guard_propagation_state: None,
+            },
+            global_governance: None,
             agent_id: aid,
             level: AgentLevel::N,
             organization_parent_id: None,
@@ -827,6 +838,7 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         subject_kind: String::from("mission"),
         subject_id: mid.to_string(),
         title: String::from("Fil principal"),
+        last_message_preview: String::from("Bonjour"),
         participants: vec![String::from("uid:501")],
         state: String::from("open"),
         revision: 1,
@@ -853,6 +865,7 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         opaque_cursor: None,
     });
     assert_roundtrip_and_reject_unknown(&ConversationDetailResponse {
+        assistant_turns: Vec::new(),
         conversation: conv.clone(),
         messages: vec![msg.clone()],
         next_cursor: None,

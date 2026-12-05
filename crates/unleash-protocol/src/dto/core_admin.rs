@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use unleash_domain::{
     DaemonMode, LeaseId, MissionId, OperationId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId,
     Sha256Digest, TerminalId,
@@ -12,6 +13,47 @@ use unleash_domain::{
 
 use crate::dto::{IsolationMode, ScopeKind};
 use crate::{GitObjectId, OperationName};
+
+/// Adoption explicite d'un espace dans la révision atomique `ReviseProject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptWorkspacePayload {
+    /// Racine locale absolue déjà déclarée dans la révision du projet.
+    pub root_path: String,
+}
+
+/// Modification explicite de la préférence de modèle pour les nouvelles conversations.
+/// Cette préférence ne fournit aucune autorisation ni qualification de fournisseur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatDefaultProfileChange {
+    /// Choisit une version configurée exacte dans la portée autorisée.
+    Set {
+        /// UUID non nul du profil.
+        #[ts(type = "string")]
+        profile_id: uuid::Uuid,
+        /// Version exacte du profil dans le domaine des entiers JSON.
+        #[ts(type = "number")]
+        profile_version: u64,
+    },
+    /// Retire la préférence dans ce scope.
+    Clear {},
+}
+
+/// Profil épinglé par la préférence de chat de la portée de réglages lue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ChatDefaultProfile {
+    /// UUID exact du profil configuré.
+    #[ts(type = "string")]
+    pub profile_id: uuid::Uuid,
+    /// Version immuable choisie.
+    #[ts(type = "number")]
+    pub profile_version: u64,
+    /// Empreinte de la configuration retenue au moment du choix.
+    #[ts(type = "string")]
+    pub configuration_digest: Sha256Digest,
+}
 
 // ---------------------------------------------------------------------------
 // 1. PublishIntegration (command)

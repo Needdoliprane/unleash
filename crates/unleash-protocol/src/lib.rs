@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod agent_governance;
 pub mod canonical;
 pub mod codec;
 pub mod discovery;
@@ -34,6 +35,7 @@ mod wire_object;
 pub mod workflow_draft;
 pub mod workflow_publication;
 pub mod workflow_run;
+pub mod workflow_step;
 pub mod workflow_validation;
 pub mod worktrees;
 
@@ -98,4 +100,9 @@ pub use worktrees::{
     MAX_WORKTREE_PAGE_SIZE, OperationBranch, OperationBranchProvenance, ReservedBranchOperation,
     WorktreeContractViolation, WorktreeDirty, WorktreeItem, WorktreeOwnership, WorktreeQueryError,
     is_well_formed_cursor, is_worktree_branch_ref,
+};
+
+pub mod conversation_turn;
+pub use conversation_turn::{
+    ConversationAssistantRequest, ConversationAssistantTurn, ConversationTurnState,
 };

@@ -271,6 +271,9 @@ pub enum MessageAudience {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendHumanMessagePayload {
+    /// Explicit bounded assistant response requested from the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_request: Option<crate::ConversationAssistantRequest>,
     /// Identifiant de conversation si distinct de `aggregate_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
@@ -806,6 +809,14 @@ pub struct ListAgentsQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSummaryItem {
+    /// Identité publique de l’unique rôle exact attesté, absente si indéterminée.
+    pub role_version_id: Option<uuid::Uuid>,
+
+    /// Gouvernance propre de l’agent et révision CAS du sujet.
+    pub governance: crate::agent_governance::AgentGovernanceProjection,
+    /// Restriction globale éventuelle, distincte de la portée de projet.
+    pub global_governance: Option<crate::agent_governance::AgentGovernanceProjection>,
+
     /// Identifiant de l'agent.
     pub agent_id: AgentId,
     /// Niveau hiérarchique (`N`, `N+1`, `N+2`).
@@ -1041,6 +1052,9 @@ pub struct GetConversationQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationSummaryItem {
+    /// Bounded preview of the latest local message.
+    #[serde(default)]
+    pub last_message_preview: String,
     /// Identifiant unique de la conversation.
     pub conversation_id: String,
     /// Projet associé éventuel.
@@ -1071,6 +1085,9 @@ pub struct ConversationSummaryItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationDetailResponse {
+    /// Assistant turns whose human message or response appears in this page.
+    #[serde(default)]
+    pub assistant_turns: Vec<crate::ConversationAssistantTurn>,
     /// Métadonnées de la conversation.
     pub conversation: ConversationSummaryItem,
     /// Messages paginés du fil.
