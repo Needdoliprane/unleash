@@ -42,7 +42,7 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-fn request(client: &HostClient, spec: &HostBootstrapSpec) -> ControlTransferRequest {
+fn request(client: &HostClient, spec: &HostBootstrapSpec, expired: bool) -> ControlTransferRequest {
     ControlTransferRequest {
         header: client.make_header(
             CommandId::from_u128(0xf011_a001),
@@ -51,17 +51,24 @@ fn request(client: &HostClient, spec: &HostBootstrapSpec) -> ControlTransferRequ
         ),
         dispatch_id: unleash_domain::DispatchId::from_u128(0xf011_a003),
         initial_context_digest: spec.allocation_context_digest,
+        expired_control: expired.then_some(crate::ExpiredControlSource {
+            previous_lease_id: unleash_domain::LeaseId::from_u128(0xf011_a004),
+            previous_epoch: spec.daemon_epoch,
+            previous_fence: spec.resource_fence,
+            expires_at_ms: TimestampMs::new(100),
+            observed_at_ms: TimestampMs::new(100),
+        }),
         current_secret: SECRET.into(),
         next_secret: "synthetic-transfer-ack-fixture-next".into(),
     }
 }
 
-fn client(spec: &HostBootstrapSpec) -> HostClient {
+fn client(spec: &HostBootstrapSpec, epoch: DaemonEpoch) -> HostClient {
     HostClient::connect(
         &spec.runtime_dir.join(HOST_SOCKET_FILENAME),
         spec.process_run_uuid,
         spec.authority_generation,
-        DaemonEpoch::new(2),
+        epoch,
         Fence::new(2),
     )
     .unwrap()
@@ -76,6 +83,10 @@ enum Inspection {
 }
 
 fn exercise(inspection: Inspection) {
+    exercise_source(inspection, false);
+}
+
+fn exercise_source(inspection: Inspection, expired: bool) {
     let (reached, arrival) = mpsc::sync_channel(1);
     let (release, allow_close) = mpsc::sync_channel(1);
     let observer = Arc::new(LoseFirstTransferAck {
@@ -93,9 +104,16 @@ fn exercise(inspection: Inspection) {
         (initial.daemon_epoch, initial.highest_fence),
         (fixture.spec.daemon_epoch, fixture.spec.resource_fence)
     );
-    let mut first = client(&fixture.spec);
-    let transfer = request(&first, &fixture.spec);
-    assert!(transfer.header.daemon_epoch > initial.daemon_epoch);
+    let epoch = if expired {
+        fixture.spec.daemon_epoch
+    } else {
+        DaemonEpoch::new(2)
+    };
+    let mut first = client(&fixture.spec, epoch);
+    let transfer = request(&first, &fixture.spec, expired);
+    if !expired {
+        assert!(transfer.header.daemon_epoch > initial.daemon_epoch);
+    }
     assert!(transfer.header.resource_fence > initial.highest_fence);
     let before = transfer.clone();
     let close = first.stream.try_clone().unwrap();
@@ -116,7 +134,7 @@ fn exercise(inspection: Inspection) {
     let published = HostManifest::load_private(&fixture.server.shared.manifest_path).unwrap();
     assert_eq!(
         (published.daemon_epoch, published.highest_fence),
-        (DaemonEpoch::new(2), Fence::new(2))
+        (transfer.header.daemon_epoch, Fence::new(2))
     );
     assert_eq!(published.pid, Some(original.pid));
     // Native effect, complete cache and manifest exist, but the first response
@@ -127,7 +145,7 @@ fn exercise(inspection: Inspection) {
         let _operation = lock_operation(&fixture.server.shared);
         *fixture.server.shared.last_transfer.lock().unwrap() = None;
     }
-    let mut inspect = client(&fixture.spec);
+    let mut inspect = client(&fixture.spec, epoch);
     let mut exact = transfer.clone();
     // The same opaque value in both fields cannot authorize a new rotation.
     exact.current_secret = transfer.next_secret.clone();
@@ -183,6 +201,7 @@ fn assert_response(
             assert_eq!(ack.header, transfer.header);
             assert_eq!(ack.dispatch_id, transfer.dispatch_id);
             assert_eq!(ack.initial_context_digest, transfer.initial_context_digest);
+            assert_eq!(ack.expired_control, transfer.expired_control);
             assert_eq!(ack.os_identity, *original);
             let again = inspect.transfer_control(exact).unwrap();
             assert!(
@@ -279,4 +298,14 @@ fn t_f011_transfer_lost_ack_different_capability_is_closed_without_rotation() {
 #[test]
 fn t_f011_transfer_lost_ack_different_next_capability_is_closed_without_rotation() {
     exercise(Inspection::DifferentNextCapability);
+}
+
+#[test]
+fn t_f011_expired_control_lost_ack_can_be_inspected_without_rotation() {
+    exercise_source(Inspection::Exact, true);
+}
+
+#[test]
+fn t_f011_expired_control_lost_ack_cache_absent_is_closed_without_rotation() {
+    exercise_source(Inspection::CacheAbsent, true);
 }

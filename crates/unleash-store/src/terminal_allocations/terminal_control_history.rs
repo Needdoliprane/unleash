@@ -31,12 +31,12 @@ pub(super) fn observed_launch_environment(
 /// Append-only observation event; it is never a broker success phase.
 pub const TERMINAL_CONTROL_HISTORY_EVENT: &str = "TerminalControlHistoricalAttested";
 
-/// Non-secret header in the version-one native transfer acknowledgement.
+/// Non-secret header in the current native transfer acknowledgement.
 /// Its serialized shape matches the host header; it is not a host command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalTransferHeader {
-    /// Native protocol version, exactly one.
+    /// Current private native protocol version.
     pub protocol_version: u32,
     /// Original physical process generation.
     pub process_run_uuid: ProcessRunUuid,
@@ -75,6 +75,9 @@ pub struct HistoricalTransferAck {
     pub last_confirmed_input_seq: u64,
     /// Native ambiguous inputs; no historical fact permits replaying them.
     pub unknown_input_seqs: Vec<u64>,
+    /// Writer-certified expiration when the rotation retained the daemon incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_control: Option<unleash_protocol::ExpiredControlSource>,
 }
 
 /// Bounded object prepared by the future internal reconciliation producer.

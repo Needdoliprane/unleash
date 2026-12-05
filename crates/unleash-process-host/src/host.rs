@@ -144,6 +144,7 @@ struct ControlTransferAttempt {
     header: HostCommandHeader,
     dispatch_id: unleash_domain::DispatchId,
     initial_context_digest: unleash_domain::Sha256Digest,
+    expired_control: Option<crate::ExpiredControlSource>,
     ack: Option<crate::ControlTransferAck>,
 }
 
@@ -984,7 +985,11 @@ fn validate_new_transfer(
     }
     drop(manifest);
     let anchor = shared.anchor.verification_report();
-    if anchor.reaped || !anchor.sigchld_qualified || anchor.identity_status != "match" {
+    if anchor.reaped
+        || !anchor.sigchld_qualified
+        || anchor.identity_status != "match"
+        || (request.expired_control.is_some() && shared.anchor.has_exited_or_reaped())
+    {
         return Err(ProcessHostError::IdentityUnverified {
             reason: "control transfer requires the same live anchored child".into(),
         });
@@ -1002,7 +1007,30 @@ fn validate_new_transfer(
             reason: "control transfer requires a higher resource fence".into(),
         });
     }
-    candidate.check_recovery_handshake(&request.header, true)?;
+    if let Some(source) = &request.expired_control {
+        // REQ-TERM-003: only the authenticated daemon writer certifies durable
+        // expiry. This closed mode cannot cross a native epoch or source fence.
+        let current = candidate.current();
+        if source.previous_epoch != current.epoch
+            || source.previous_fence != current.fence
+            || request.header.daemon_epoch != current.epoch
+        {
+            return Err(ProcessHostError::StaleEpochOrFence {
+                reason: "expired control requires the exact current epoch and source fence".into(),
+            });
+        }
+        if source.observed_at_ms < source.expires_at_ms {
+            return Err(ProcessHostError::InvalidArgument {
+                reason: "expired control observation precedes the durable deadline".into(),
+            });
+        }
+        if !shared.inputs.summary().1.is_empty() {
+            return Err(ProcessHostError::LaunchOutcomeUnknown {
+                reason: "expired control cannot cross unknown native input".into(),
+            });
+        }
+    }
+    candidate.check_recovery_handshake(&request.header, request.expired_control.is_none())?;
     Ok(())
 }
 
@@ -1083,6 +1111,7 @@ fn process_control_transfer(
             if previous.header == request.header
                 && previous.dispatch_id == request.dispatch_id
                 && previous.initial_context_digest == request.initial_context_digest
+                && previous.expired_control == request.expired_control
             {
                 // After an ACK is lost only the currently active capability
                 // can inspect the same transfer; no second rotation occurs.
@@ -1108,6 +1137,7 @@ fn process_control_transfer(
         header: request.header.clone(),
         dispatch_id: request.dispatch_id,
         initial_context_digest: request.initial_context_digest,
+        expired_control: request.expired_control.clone(),
         ack: None,
     });
     let response = process_request(
@@ -1115,7 +1145,7 @@ fn process_control_transfer(
             header: request.header.clone(),
             current_secret: request.current_secret.clone(),
             rotate_to_secret: Some(request.next_secret.clone()),
-            require_higher_epoch: true,
+            require_higher_epoch: request.expired_control.is_none(),
         },
         shared,
     );
@@ -1138,6 +1168,7 @@ fn process_control_transfer(
         header: request.header.clone(),
         dispatch_id: request.dispatch_id,
         initial_context_digest,
+        expired_control: request.expired_control.clone(),
         effective_environment_digest,
         os_identity,
         durable_log_seq,

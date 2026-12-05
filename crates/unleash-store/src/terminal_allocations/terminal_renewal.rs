@@ -46,8 +46,12 @@ pub(crate) fn prepare_registered_tx(
         "SELECT EXISTS(SELECT 1 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1 AND l.daemon_epoch=?2)",
         params![command.request.terminal_id.to_string(),integer(d.daemon_epoch.as_u64())?],|row|row.get(0),
     )?;
-    let released = tx.query_row("SELECT EXISTS(SELECT 1 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1 AND l.state='released')",[command.request.terminal_id.to_string()],|row|row.get::<_,bool>(0))?;
-    if same_incarnation && !released {
+    let (released, expired): (bool, bool) = tx.query_row(
+        "SELECT l.state='released',l.state='held' AND l.expires_at_ms<=?2 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1",
+        params![command.request.terminal_id.to_string(),now.as_i64()],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    if same_incarnation && !released && !expired {
         guard_pending(tx, command.request.terminal_id)?;
         prepare_tx(tx, config, d, now, command, None, events)
     } else {

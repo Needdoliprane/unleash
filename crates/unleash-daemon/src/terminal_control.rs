@@ -521,6 +521,7 @@ fn prepare_transfer(
         initial_context_digest: c.initial_context_digest,
         current_secret: secret.expose_secret().into(),
         next_secret: next.expose_secret().into(),
+        expired_control: c.expired_control.clone(),
     };
     Ok(PreparedTransfer {
         runtime,
@@ -553,6 +554,7 @@ fn send_transfer(
         || ack.initial_context_digest != c.initial_context_digest
         || ack.effective_environment_digest != expected
         || identity(&ack.os_identity)? != c.expected_os_identity
+        || ack.expired_control != c.expired_control
     {
         return Err("terminal transfer acknowledgement differs".into());
     }
@@ -564,6 +566,11 @@ fn send_transfer(
     {
         return Err("terminal transfer manifest differs".into());
     }
+    let ack_digest = if c.expired_control.is_some() {
+        publish_expired_control_ack(state, c.action_id, dispatch, &ack)?
+    } else {
+        unleash_protocol::canonical_sha256(&ack)?
+    };
     let observation = TerminalControlObservation {
         action_id: c.action_id,
         dispatch_id: dispatch,
@@ -574,7 +581,7 @@ fn send_transfer(
         os_identity: identity(&ack.os_identity)?,
         daemon_epoch: c.daemon_epoch,
         resource_fence: c.next_fence,
-        transfer_ack_digest: unleash_protocol::canonical_sha256(&ack)?,
+        transfer_ack_digest: ack_digest,
         manifest_digest: unleash_protocol::canonical_sha256(&manifest)?,
         effective_environment_digest: expected,
         durable_log_seq: ack.durable_log_seq,
@@ -662,6 +669,7 @@ fn prepare_reacquisition(
         initial_context_digest: c.initial_context_digest,
         current_secret: secret.expose_secret().into(),
         next_secret: next.expose_secret().into(),
+        expired_control: None,
     };
     Ok(PreparedReacquisition {
         runtime,
@@ -755,6 +763,35 @@ fn reactivation_permission(
         return Err("terminal reactivation permission elapsed".into());
     }
     Ok(())
+}
+
+fn publish_expired_control_ack(
+    state: &DaemonRuntimeState,
+    action: ActionId,
+    dispatch: DispatchId,
+    ack: &unleash_process_host::ControlTransferAck,
+) -> Result<Sha256Digest, ControlError> {
+    let bytes = unleash_protocol::canonicalize_to_vec(ack)?;
+    let hash = unleash_protocol::canonical_sha256(ack)?;
+    let object = state.store.prepare_object(PrepareObjectRequest {
+        object_hash: hash,
+        byte_length: u64::try_from(bytes.len())?,
+        media_type: "application/json".into(),
+        owner_kind: "terminal_expired_control_ack".into(),
+        owner_id: action.to_string(),
+    })?;
+    state.store.write_prepared_object_bytes(&object, &bytes)?;
+    state
+        .store
+        .publish_object_reference(PublishObjectReferenceRequest {
+            pin_id: object.pin_id,
+            object_hash: hash,
+            owner_kind: "terminal_expired_control_ack".into(),
+            owner_id: action.to_string(),
+            object_generation: object.object_generation,
+            source_field: dispatch.to_string(),
+        })?;
+    Ok(hash)
 }
 
 fn publish_reactivation_ack(

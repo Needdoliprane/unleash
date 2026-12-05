@@ -403,7 +403,7 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
     });
     let default_filter = serde_json::from_value::<DiscoverTerminalsQuery>(json!({})).unwrap();
     assert_eq!(default_filter, DiscoverTerminalsQuery::default());
-    assert_roundtrip_and_reject_unknown(&DiscoverTerminalsResponse {
+    let active_discovery = DiscoverTerminalsResponse {
         items: vec![TerminalSummaryProjection {
             terminal_id: tid.to_string(),
             process_id: proc_id.to_string(),
@@ -413,7 +413,7 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
             purpose_key: String::from("build"),
             rows: 24,
             cols: 80,
-            lease_id: lid.to_string(),
+            lease_id: Some(lid.to_string()),
             resource_fence: 1,
             input_seq: 0,
             next_input_seq: 1,
@@ -424,7 +424,19 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
             worktree: Some(String::from("wt-1")),
         }],
         next_cursor: None,
-    });
+    };
+    assert_roundtrip_and_reject_unknown(&active_discovery);
+    let mut without_lease = serde_json::to_value(&active_discovery).unwrap();
+    without_lease
+        .get_mut("items")
+        .and_then(|items| items.get_mut(0))
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .remove("lease_id");
+    let observed: DiscoverTerminalsResponse =
+        serde_json::from_value(without_lease.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&observed).unwrap(), without_lease);
+    assert_roundtrip_and_reject_unknown(&observed);
 
     // 12 & 13. GetProcess & ListProcesses
     assert_roundtrip_and_reject_unknown(&GetProcessQuery {

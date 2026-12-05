@@ -194,3 +194,7 @@ La relecture du client terminal a révélé un second écart. Après l’import 
 ## RETEX-023 — Vérifier la structure d’un index de preuves avant de le remplacer
 
 Un outil de nettoyage a réutilisé la variable du catalogue Chromium pour numéroter les lignes d’un log. Il a écrit un entier JSON valide à la place du catalogue. Le contrôle de publication vérifie désormais les sections obligatoires et leurs types, sérialise dans un fichier voisin puis relit son contenu avant le remplacement atomique. Lors d’une reprise, vérifier les index de campagne et leurs fichiers conservés avant de reprendre les retraits. Le [journal V2](../state/goals/g0016-gui-ux-redesign-v2/journal.md#5-décembre--reconstituer-lindex-des-preuves-chromium) consigne les vérifications et leur portée.
+
+## RETEX-024 — Reprendre le contrôle du même terminal après échéance
+
+Le terminal Beta continuait à tourner après expiration de son bail. Le rejet de la saisie ancienne était attendu. La demande explicite « Prendre le contrôle » par son titulaire a pourtant échoué au même contrôle du Store. Un autre terminal au bail neuf répondait normalement. Vérifier la réacquisition sur le processus qui a connu l’échéance, puis relire son identité, la nouvelle révision de contrôle, le journal et l’écho d’une saisie volontaire. Le [journal de qualification](../state/goals/g0016-gui-ux-redesign-v2/journal.md#5-décembre--bail-expiré-sur-le-pty-vivant) conserve les témoins initiaux et le résultat de la correction.

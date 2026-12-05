@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use unleash_domain::{DispatchId, Sha256Digest};
 use unleash_platform::OsProcessIdentity;
+pub use unleash_protocol::ExpiredControlSource;
 use unleash_protocol::IpcError;
 
 use crate::HostCommandHeader;
@@ -17,6 +18,10 @@ pub struct ControlTransferRequest {
     pub dispatch_id: DispatchId,
     /// Immutable launch context acknowledged by this existing host.
     pub initial_context_digest: Sha256Digest,
+    /// Explicit same-epoch reacquisition after the exact durable lease expired.
+    /// Absence retains the strictly higher epoch required for ordinary transfer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired_control: Option<ExpiredControlSource>,
     /// Current capability, omitted from Debug and all proofs.
     pub current_secret: String,
     /// Planned replacement capability, omitted from Debug and all proofs.
@@ -28,6 +33,7 @@ impl std::fmt::Debug for ControlTransferRequest {
             .field("header", &self.header)
             .field("dispatch_id", &self.dispatch_id)
             .field("initial_context_digest", &self.initial_context_digest)
+            .field("expired_control", &self.expired_control)
             .field("current_secret", &"[REDACTED]")
             .field("next_secret", &"[REDACTED]")
             .finish()
@@ -44,6 +50,9 @@ pub struct ControlTransferAck {
     pub dispatch_id: DispatchId,
     /// Initial allocation stays unchanged across transfer.
     pub initial_context_digest: Sha256Digest,
+    /// Exact expiry assertion accepted by this host, unchanged on replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired_control: Option<ExpiredControlSource>,
     /// Environment applied at the original spawn, unchanged by transfer.
     pub effective_environment_digest: Sha256Digest,
     /// Actual identity verified while the host retains the child anchor.

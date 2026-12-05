@@ -19,6 +19,9 @@ mod log_rotation_scenarios;
 #[path = "terminal_resize_scenarios.rs"]
 mod resize_scenarios;
 
+#[path = "terminal_expired_control_scenarios.rs"]
+mod expired_control_scenarios;
+
 #[path = "terminal_renewal_fixture.rs"]
 mod renewal_fixture;
 
@@ -617,6 +620,9 @@ impl LiveFixture {
     }
     async fn start_terminal(&mut self) -> Value {
         let request = self.allocation(0xf011_4105);
+        self.start_terminal_with(request).await
+    }
+    async fn start_terminal_with(&mut self, request: CommandEnvelope) -> Value {
         assert_eq!(
             self.client.send_command(&request).await.unwrap().state,
             ReceiptState::Accepted

@@ -240,6 +240,11 @@ fn reacquire(
     shared: &ServerShared,
 ) -> Result<ControlReacquisitionAck, ProcessHostError> {
     let transfer = &request.transfer;
+    if transfer.expired_control.is_some() {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: "retired control reacquisition cannot assert lease expiry".into(),
+        });
+    }
     bounded_credentials(&transfer.current_secret, &transfer.next_secret)?;
     verify_secret(shared, &transfer.current_secret)?;
     let source = match reacquisition_source(request, shared)? {
@@ -303,6 +308,7 @@ fn reacquire(
             header: transfer.header.clone(),
             dispatch_id: transfer.dispatch_id,
             initial_context_digest: transfer.initial_context_digest,
+            expired_control: None,
             effective_environment_digest,
             os_identity,
             durable_log_seq: shared.spool.flush_and_sync_durable()?,

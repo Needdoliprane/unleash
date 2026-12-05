@@ -4,6 +4,7 @@
 
 pub mod terminal_acquisition_query;
 pub mod terminal_control_history;
+mod terminal_expiry;
 mod terminal_input_execution;
 mod terminal_input_observation;
 pub mod terminal_input_types;
@@ -166,6 +167,9 @@ pub struct TerminalControlContext {
     /// Absent on historical transfers, preserving their canonical encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_source: Option<terminal_release_types::TerminalReleasedControlSource>,
+    /// Exact expired held lease certified by the writer; never supplied by a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_control: Option<unleash_protocol::ExpiredControlSource>,
 }
 
 /// State of a transfer intent. Pending/unknown states never grant a capability.
@@ -432,6 +436,7 @@ impl crate::UnleashStore {
             let evidence:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM object_references f JOIN object_records o ON o.object_hash=f.object_hash WHERE f.owner_kind='terminal_control_observation' AND f.owner_id=?1 AND f.source_field=?2 AND f.object_hash=?3 AND f.state='live' AND o.state='live')",params![c.action_id.to_string(),observation.dispatch_id.to_string(),digest.to_string()],|row|row.get(0))?;
             if !evidence {return Err(invalid("terminal control observation object is not published"));}
             terminal_release::validate_reactivation_ack(tx,&config,&record,&observation)?;
+            terminal_expiry::validate_ack(tx,&config,&record,&observation)?;
             if tx.execute("UPDATE resource_leases SET state='held' WHERE lease_id=?1 AND state='reconciling' AND authority_generation=?2 AND daemon_epoch=?3 AND fence=?4 AND boot_identity=?5 AND owner_type='principal' AND owner_id=?6 AND expires_at_ms=?7",params![c.next_lease_id.to_string(),c.authority_generation.to_string(),integer(c.daemon_epoch.as_u64())?,integer(c.next_fence.as_u64())?,c.daemon_boot_identity,c.principal_id.as_str(),c.expires_at_ms.as_i64()])?!=1 {return Err(stale("terminal successor lease differs"));}
             if tx.execute("UPDATE terminal_sessions SET lease_id=?2,control_revision=control_revision+1,durable_log_seq=MAX(durable_log_seq,?3),state='ready' WHERE terminal_id=?1 AND process_id=?4 AND lease_id=?5 AND control_revision=?6",params![c.terminal_id.to_string(),c.next_lease_id.to_string(),integer(observation.durable_log_seq)?,c.process_id.to_string(),c.previous_lease_id.to_string(),integer(c.previous_control_revision.as_u64())?])?!=1 {return Err(invalid("terminal activation CAS lost"));}
             tx.execute("UPDATE processes SET state='live',last_observed_at_ms=?2 WHERE process_id=?1 AND process_run_uuid=?3",params![c.process_id.to_string(),observation.observed_at_ms.as_i64(),c.process_run_uuid.to_string()])?;
@@ -1118,6 +1123,7 @@ fn validate_control_live(
 ) -> Result<TerminalAllocationRecord, StoreError> {
     let c = &record.context;
     terminal_release::validate_reactivation_source(tx, c)?;
+    terminal_expiry::validate_source(tx, d, now, record)?;
     validate_incarnation(tx, d, c.action_id)?;
     if d.mode != unleash_domain::DaemonMode::Ready
         || c.expires_at_ms <= now
@@ -1188,9 +1194,10 @@ struct ControlLease {
     owner_id: String,
     boot_identity: String,
     state: String,
+    expires_at_ms: TimestampMs,
 }
 fn control_lease(conn: &Connection, id: LeaseId) -> Result<ControlLease, StoreError> {
-    let encoded:String=conn.query_row("SELECT json_object('lease_id',lease_id,'authority_generation',authority_generation,'daemon_epoch',daemon_epoch,'fence',fence,'resource_kind',resource_kind,'resource_key',resource_key,'owner_type',owner_type,'owner_id',owner_id,'boot_identity',boot_identity,'state',state) FROM resource_leases WHERE lease_id=?1",[id.to_string()],|row|row.get(0))?;
+    let encoded:String=conn.query_row("SELECT json_object('lease_id',lease_id,'authority_generation',authority_generation,'daemon_epoch',daemon_epoch,'fence',fence,'resource_kind',resource_kind,'resource_key',resource_key,'owner_type',owner_type,'owner_id',owner_id,'boot_identity',boot_identity,'state',state,'expires_at_ms',expires_at_ms) FROM resource_leases WHERE lease_id=?1",[id.to_string()],|row|row.get(0))?;
     Ok(serde_json::from_str(&encoded)?)
 }
 fn control_identity(
@@ -1275,6 +1282,7 @@ struct ValidatedControlTarget {
     identity: TerminalProcessIdentity,
     previous: ControlLease,
     next_fence: Fence,
+    expired_control: Option<unleash_protocol::ExpiredControlSource>,
 }
 
 fn validate_control_target(
@@ -1308,7 +1316,11 @@ fn validate_control_target(
     let previous = control_lease(tx, lease_id.parse()?)?;
     let release_source =
         terminal_release::qualified_source(tx, config, d, allocation, previous.lease_id)?;
-    if previous.daemon_epoch == d.daemon_epoch && release_source.is_none() {
+    let expired_control = terminal_expiry::prepare_source(tx, d, now, allocation, &previous)?;
+    if previous.daemon_epoch == d.daemon_epoch
+        && release_source.is_none()
+        && expired_control.is_none()
+    {
         return Err(stale(
             "registered terminal transfer requires a successor daemon epoch",
         ));
@@ -1349,6 +1361,7 @@ fn validate_control_target(
         identity,
         previous,
         next_fence,
+        expired_control,
     })
 }
 
@@ -1417,6 +1430,7 @@ pub(crate) fn prepare_control_tx(
         identity,
         previous,
         next_fence,
+        expired_control,
     } = validate_control_target(tx, config, d, now, request, &allocation, &lease_id)?;
     let (policy_revision, security_policy_digest) = policy(tx, project_id)?;
     let context = TerminalControlContext {
@@ -1461,6 +1475,7 @@ pub(crate) fn prepare_control_tx(
             &allocation,
             previous.lease_id,
         )?,
+        expired_control,
     };
     let digest = canonical_sha256(&context)?;
     terminal_renewal_recovery::link_transfer_tx(tx, (config, d), now, &context, caller, events)?;

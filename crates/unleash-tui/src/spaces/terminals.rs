@@ -567,7 +567,9 @@ impl TerminalsState {
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::GetStateSnapshot => {
-                self.project_terminal_metadata(result.get("terminals"));
+                if self.processes.is_empty() {
+                    self.project_terminal_metadata(result.get("terminals"));
+                }
                 None
             }
             OperationName::ListProcesses | OperationName::DiscoverTerminals => {

@@ -1108,6 +1108,146 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn v2_71_terminal_discovery_preserves_the_list_and_refreshes_expired_control() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let project = ProjectId::from_u128(PROJECT_A);
+    let terminal_id = Uuid::from_u128(0x5671_0001);
+    let run_id = Uuid::from_u128(0x5671_0002);
+    let lease_id = Uuid::from_u128(0x5671_0003);
+    let historical_id = Uuid::from_u128(0x5671_0004);
+    let history = json!({"terminal_id":historical_id, "state":"exited"});
+    let observed = json!({
+        "terminal_id":terminal_id, "process_run_uuid":run_id, "project_id":project,
+        "state":"live", "lease_id":lease_id, "resource_fence":4, "next_input_seq":7,
+        "control_revision":3, "last_observed_at_ms":1_709_210_096_789_i64
+    });
+    let answer = |state: &mut TuiState, operation, result, sequence| {
+        apply_backend_update_with_transport(
+            state,
+            BackendUpdate::QueryAnswered {
+                operation,
+                result,
+                watermark: Some(cursor(sequence)),
+            },
+            transport,
+        );
+    };
+    answer(
+        &mut state,
+        OperationName::ListProcesses,
+        json!({"items":[history, observed]}),
+        20,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    let baseline = state.spaces.terminals.processes.clone();
+    assert_eq!(state.spaces.terminals.selected_process, 1);
+    handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
+    assert!(state.status_line.contains("ReleaseTerminal"));
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "DiscoverTerminals", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    assert!(matches!(
+        drain(&mut cmd_rx).as_slice(),
+        [BackendCommand::Query {operation: OperationName::DiscoverTerminals, project_id, payload}]
+        if *project_id == Some(project) && payload.is_empty()
+    ));
+    answer(
+        &mut state,
+        OperationName::DiscoverTerminals,
+        json!({"items":[{
+            "terminal_id":terminal_id, "process_run_uuid":run_id,
+            "state":"ready", "resource_fence":4, "input_seq":6, "next_input_seq":7,
+            "control_revision":3
+        }]}),
+        21,
+    );
+    assert!(matches!(
+        state.query_inspector.as_ref(),
+        Some((OperationName::DiscoverTerminals, _))
+    ));
+    assert_eq!(state.spaces.terminals.processes, baseline);
+    assert_eq!(state.spaces.terminals.selected_process, 1);
+    assert!(matches!(
+        drain(&mut cmd_rx).as_slice(),
+        [BackendCommand::Query {operation: OperationName::ListProcesses, project_id, payload}]
+        if *project_id == Some(project) && payload.is_empty()
+    ));
+
+    answer(
+        &mut state,
+        OperationName::ListProcesses,
+        json!({"items":[{
+            "terminal_id":terminal_id, "process_run_uuid":run_id, "project_id":project,
+            "state":"live", "resource_fence":4, "next_input_seq":7,
+            "control_revision":3, "last_observed_at_ms":1_709_210_096_789_i64
+        }, history]}),
+        22,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+    assert_eq!(state.spaces.terminals.selected_process, 0);
+    let selected = &state.spaces.terminals.processes[0];
+    assert_eq!(selected.terminal_id, terminal_id.to_string());
+    assert_eq!(selected.process_run_uuid, run_id.to_string());
+    assert_eq!(selected.input_seq, 7);
+    assert_eq!(selected.fence, 4);
+    assert_eq!(selected.last_observed_at_ms, Some(1_709_210_096_789));
+    assert_eq!(selected.lease_id, None);
+    assert_eq!(
+        state.spaces.terminals.processes[1].terminal_id,
+        historical_id.to_string()
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
+    assert!(state.status_line.contains("AcquireTerminal"));
+    let confirmation = state.spaces.terminals.pending_confirm.as_ref().unwrap();
+    assert_eq!(confirmation.payload["terminal_id"], json!(terminal_id));
+    assert_eq!(confirmation.payload["process_run_uuid"], json!(run_id));
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+}
+
+#[test]
+fn v2_71_terminal_snapshot_does_not_replace_the_observed_process_list() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    let terminal_id = Uuid::from_u128(0x5671_0001);
+    let run_id = Uuid::from_u128(0x5671_0002);
+    let project = ProjectId::from_u128(PROJECT_A);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListProcesses,
+            result: json!({"items":[{
+                "terminal_id":terminal_id, "process_run_uuid":run_id, "state":"live",
+                "project_id":project, "resource_fence":4, "next_input_seq":7,
+                "control_revision":3, "last_observed_at_ms":1_709_210_096_789_i64
+            }]}),
+            watermark: Some(cursor(20)),
+        },
+        None,
+    );
+    let listed = state.spaces.terminals.processes.clone();
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            result: json!({"terminals":{"items":[{
+                "terminal_id":terminal_id, "process_run_uuid":run_id, "project_id":project,
+                "terminal_state":"ready", "process_state":"live", "lease_state":"held",
+                "control_revision":3, "control_state":null
+            }], "truncated":false}}),
+            watermark: Some(cursor(21)),
+        },
+        None,
+    );
+    assert_eq!(state.spaces.terminals.processes, listed);
+}
+
+#[test]
 fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedback() {
     let mut state = connected_state(TerminalCapabilities::default());
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);

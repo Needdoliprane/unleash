@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "1028eb97261edc92e56bdb8891f49086d9c2128a7875209343e184cd82b6963e",
+  "source_tree_digest": "6490b24b6c432a70134685fd201482c7f3c5dd410e4e95776beccb0e5b297359",
   "files": [
     {
       "path": "INDEX.md",
@@ -384,8 +384,8 @@
     },
     {
       "path": "architecture/process-supervision.md",
-      "sha256": "07518443de772f08cb42bc955200e07d9547d94330d6a71e3a34f33a1dfc8e52",
-      "bytes": 12510,
+      "sha256": "1c6fc67af2c76c82fdd018382c2d5269c7e0f65e4277b7944a224a9ae4b22f00",
+      "bytes": 13531,
       "media_type": "text/markdown"
     },
     {
@@ -420,8 +420,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "364e87f4ae53899d402ab47212c8cc9841b44994aa1de1ad8e24030f51d59e6d",
-      "bytes": 86774,
+      "sha256": "5edd7f4018716fe3307bc26ef63eba51b49d1c072923e3291b0ec440ed52040e",
+      "bytes": 87345,
       "media_type": "text/markdown"
     },
     {
@@ -900,8 +900,8 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "2d2ec85de2c64324122eec66179e0091fee8779017d1fe61118869cd1b129f4f",
-      "bytes": 41107,
+      "sha256": "4da838f5a31723866ba5b1bdecfd5a7f35f203a697b28756bb3d9af9228dc273",
+      "bytes": 41850,
       "media_type": "text/markdown"
     },
     {
@@ -1920,8 +1920,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "b35a8b2bbb7131a47cde5a07be71689681afb7eeb3445dc2402063fb5e979515",
-      "bytes": 38178,
+      "sha256": "5005511f0c8e289069297d047833da1203c20504dabd6df0e93788fda82d9ed0",
+      "bytes": 40407,
       "media_type": "text/markdown"
     },
     {
@@ -1938,8 +1938,8 @@
     },
     {
       "path": "features/F011-terminal-pool/tests.md",
-      "sha256": "24bf4fe2c325159c6d5db417d6e9bc175bbf71fb923752a88e569cdbe19a1b6e",
-      "bytes": 11720,
+      "sha256": "54856a9cf10f55ee566b9e8610185ab668c8088293575e9caefe24836d1110e7",
+      "bytes": 12800,
       "media_type": "text/markdown"
     },
     {

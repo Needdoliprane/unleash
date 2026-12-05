@@ -719,8 +719,9 @@ pub struct TerminalSummaryProjection {
     pub rows: u16,
     /// Nombre de colonnes PTY.
     pub cols: u16,
-    /// Lease active du terminal.
-    pub lease_id: String,
+    /// Lease active du terminal si applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
     /// Barrière monotone de contrôle.
     pub resource_fence: u64,
     /// Dernière séquence d'entrée traitée.

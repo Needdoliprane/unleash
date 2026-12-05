@@ -13,6 +13,9 @@ mod release_tests;
 #[path = "host_transfer_ack_tests.rs"]
 mod transfer_ack_tests;
 
+#[path = "host_expired_control_tests.rs"]
+mod expired_control_tests;
+
 const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 struct FailAtC5;
 impl HostCutpointObserver for FailAtC5 {
@@ -244,6 +247,7 @@ fn t_f011_control_correlated_lost_ack_replays_without_rotation_or_spawn() {
         ),
         dispatch_id: unleash_domain::DispatchId::from_u128(32),
         initial_context_digest: spec.allocation_context_digest,
+        expired_control: None,
         current_secret: SECRET.into(),
         next_secret: "synthetic-correlated-successor-secret".into(),
     };

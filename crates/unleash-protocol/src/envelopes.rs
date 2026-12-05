@@ -10,8 +10,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ts_rs::TS;
 use unleash_domain::{
-    AgentId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, OperationId, ProjectId,
-    ReceiptId, RequestId, Revision, Sequence, Sha256Digest, StreamId,
+    AgentId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, Fence, LeaseId,
+    OperationId, ProjectId, ReceiptId, RequestId, Revision, Sequence, Sha256Digest, StreamId,
+    TimestampMs,
 };
 
 /// Constante de version protocolaire pour `unleash.ipc.v2`.
@@ -25,7 +26,24 @@ pub const PROTOCOL_VERSION_V1: &str = "unleash.ipc.v1";
 /// L'en-tête de chaque commande, le bootstrap, le manifeste du host et l'accusé de handshake la
 /// portent. Un changement incompatible de l'un de ces documents l'incrémente ; toute autre version
 /// est refusée avant tout effet.
-pub const HOST_PROTOCOL_VERSION: u32 = 2;
+pub const HOST_PROTOCOL_VERSION: u32 = 3;
+
+/// Internal writer-certified expiration of an exactly attributed terminal lease.
+/// This is never accepted from a public client command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpiredControlSource {
+    /// Held lease whose stored deadline was observed elapsed by the daemon writer.
+    pub previous_lease_id: LeaseId,
+    /// Unchanged daemon incarnation of that lease and the new acquisition.
+    pub previous_epoch: DaemonEpoch,
+    /// Exact previous native resource fence.
+    pub previous_fence: Fence,
+    /// Immutable stored deadline of the expired lease.
+    pub expires_at_ms: TimestampMs,
+    /// Writer observation time under its reliable clock, at or after the deadline.
+    pub observed_at_ms: TimestampMs,
+}
 
 /// Plafond maximal d'octets pour un import de données `client_upload` (10 MiB = `10_485_760` octets).
 pub const MAX_CLIENT_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;

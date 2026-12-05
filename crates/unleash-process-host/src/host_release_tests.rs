@@ -142,6 +142,7 @@ fn release_rotates_old_channels_and_reacquires_same_pty_at_same_epoch() {
         ),
         dispatch_id: DispatchId::from_u128(0xf011_e203),
         initial_context_digest: fixture.spec.allocation_context_digest,
+        expired_control: None,
         current_secret: NEXT.into(),
         next_secret: REACQUIRED.into(),
     };

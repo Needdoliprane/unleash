@@ -1995,6 +1995,7 @@ fn handle_other_backend_update(
     {
         clear_csv_inspector(state);
     }
+    let mut skip_space_projection = false;
     if let BackendUpdate::QueryAnswered {
         operation,
         ref result,
@@ -2018,9 +2019,21 @@ fn handle_other_backend_update(
                 state.capabilities.ascii_only,
                 &format!("[OK] {} lu (Esc: fermer)", operation.as_str()),
             );
+            if operation == OperationName::DiscoverTerminals {
+                skip_space_projection = true;
+                if let Some(tx) = backend_tx {
+                    let _ = tx.try_send(BackendCommand::Query {
+                        operation: OperationName::ListProcesses,
+                        project_id: state.spaces.overview.selected_project,
+                        payload: Map::new(),
+                    });
+                }
+            }
         }
     }
-    spaces::apply_update(state, other, backend_tx);
+    if !skip_space_projection {
+        spaces::apply_update(state, other, backend_tx);
+    }
 }
 
 fn show_agent_terminals(

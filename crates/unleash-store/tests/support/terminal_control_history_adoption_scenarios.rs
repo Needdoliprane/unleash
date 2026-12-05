@@ -104,6 +104,7 @@ fn complete_fixture_proof(
         durable_log_seq: 0,
         last_confirmed_input_seq: 0,
         unknown_input_seqs: vec![],
+        expired_control: None,
     };
     // This hash is computed from the complete fixture ACK, not from a label
     // pretending to be an acknowledgement or a hash of a secret capability.

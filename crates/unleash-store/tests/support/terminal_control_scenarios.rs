@@ -14,6 +14,9 @@ mod input_writer_scenarios;
 #[path = "terminal_renewal_time_scenarios.rs"]
 mod renewal_time_scenarios;
 
+#[path = "terminal_expired_control_scenarios.rs"]
+mod expired_control_scenarios;
+
 #[path = "terminal_control_history_scenarios.rs"]
 mod history_scenarios;
 

@@ -3811,6 +3811,7 @@ async fn t_v2_process_queries_publish_only_a_live_terminal_lease() {
         )
         .unwrap();
     let mut at_boundary = Vec::new();
+    let mut discovery_at_boundary = Vec::new();
     for (elapsed, label) in [
         (
             u64::try_from(expires - 1 - start_ms).unwrap(),
@@ -3845,6 +3846,27 @@ async fn t_v2_process_queries_publish_only_a_live_terminal_lease() {
         assert_eq!(detail.process_run_uuid, active.process_run_uuid);
         assert_eq!(detail.resource_fence, active.resource_fence);
         assert_eq!(detail.control_revision, active.control_revision);
+        let (_, discovery): (_, Value) = h
+            .query_ok(
+                false,
+                "DiscoverTerminals",
+                Some(PROJECT_A),
+                json!({"mission_id": fx.mission_a}),
+            )
+            .await;
+        let terminal_id = terminal.to_string();
+        let discovered = discovery["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["terminal_id"] == terminal_id)
+            .unwrap();
+        assert_eq!(discovered["process_id"], detail.process_id);
+        assert_eq!(discovered["process_run_uuid"], detail.process_run_uuid);
+        assert_eq!(discovered["resource_fence"], json!(detail.resource_fence));
+        assert_eq!(discovered["control_revision"], detail.control_revision);
+        assert_eq!(discovered["next_input_seq"], json!(detail.next_input_seq));
+        discovery_at_boundary.push((label, discovered.get("lease_id").cloned()));
         at_boundary.push((label, detail.lease_id));
     }
 
@@ -3901,6 +3923,14 @@ async fn t_v2_process_queries_publish_only_a_live_terminal_lease() {
             json!({"terminal_id": terminal, "after_offset": 0, "max_bytes": 4096}),
         )
         .await;
+    let (_, retained_discovery): (_, Value) = h
+        .query_ok(
+            false,
+            "DiscoverTerminals",
+            Some(PROJECT_A),
+            json!({"mission_id": fx.mission_a, "include_exited": true}),
+        )
+        .await;
     h.handle
         .shutdown_graceful("témoin bail terminé")
         .await
@@ -3908,8 +3938,30 @@ async fn t_v2_process_queries_publish_only_a_live_terminal_lease() {
 
     assert_eq!(
         at_boundary,
-        [("avant terme", active.lease_id), ("au terme exact", None)]
+        [
+            ("avant terme", active.lease_id.clone()),
+            ("au terme exact", None)
+        ]
     );
+    assert_eq!(
+        discovery_at_boundary,
+        [
+            ("avant terme", Some(json!(lease))),
+            ("au terme exact", None)
+        ]
+    );
+    let terminal_id = terminal.to_string();
+    let retained = retained_discovery["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["terminal_id"] == terminal_id)
+        .unwrap();
+    assert!(retained.get("lease_id").is_none(), "{retained}");
+    assert_eq!(retained["state"], "exited");
+    assert_eq!(retained["process_run_uuid"], active.process_run_uuid);
+    assert_eq!(retained["resource_fence"], json!(exited.resource_fence));
+    assert_eq!(retained["control_revision"], exited.control_revision);
     assert_eq!(exited.state, "exited");
     assert!(exited.lease_id.is_none());
     assert_eq!(exited.process_run_uuid, active.process_run_uuid);

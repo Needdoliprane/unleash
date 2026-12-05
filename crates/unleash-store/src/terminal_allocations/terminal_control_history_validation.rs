@@ -452,6 +452,7 @@ pub(super) fn proof(
                 .dispatch_id
                 .ok_or_else(|| invalid("historical marker absent"))?
         || ack.initial_context_digest != c.initial_context_digest
+        || ack.expired_control != c.expired_control
     {
         return Err(invalid("historical native acknowledgement binding differs"));
     }

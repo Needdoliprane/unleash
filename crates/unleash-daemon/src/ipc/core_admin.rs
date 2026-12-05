@@ -3448,7 +3448,7 @@ async fn query_get_process(
                 &input,
                 proj_filter,
                 allowed.as_ref(),
-                process_lease_observation_time(&store),
+                terminal_lease_observation_time(&store),
             )
         })
     })
@@ -3458,21 +3458,24 @@ async fn query_get_process(
     query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
 }
 
-// Keep the durable fence and process identity available for inspection when
-// the control lease is absent. Only the current lease can be used as control.
-const PROCESS_PROJECTION_SQL: &str =
-    "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
+// The fence remains available for inspection regardless of control eligibility.
+const ACTIVE_TERMINAL_LEASE_SQL: &str =
+    "CASE WHEN p.state = 'live' AND t.state IN ('ready', 'busy', 'detached')
+               AND p.authority_generation = d.authority_generation
+               AND p.boot_identity = d.boot_identity
+               AND l.state = 'held' AND l.resource_kind = 'terminal'
+               AND l.owner_type = 'principal'
+               AND l.authority_generation = d.authority_generation
+               AND l.daemon_epoch = d.daemon_epoch AND l.boot_identity = d.boot_identity
+               AND l.expires_at_ms > :observed_at_ms
+          THEN l.lease_id END";
+
+fn process_projection_sql() -> String {
+    format!(
+        "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
             p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
             p.owner_uid, p.cwd_ref, p.worktree_id, p.state,
-            CASE WHEN p.state = 'live' AND t.state IN ('ready', 'busy', 'detached')
-                      AND p.authority_generation = d.authority_generation
-                      AND p.boot_identity = d.boot_identity
-                      AND l.state = 'held' AND l.resource_kind = 'terminal'
-                      AND l.owner_type = 'principal'
-                      AND l.authority_generation = d.authority_generation
-                      AND l.daemon_epoch = d.daemon_epoch AND l.boot_identity = d.boot_identity
-                      AND l.expires_at_ms > :observed_at_ms
-                 THEN l.lease_id END,
+            {ACTIVE_TERMINAL_LEASE_SQL},
             l.fence, t.input_seq, COALESCE(t.control_revision, 0),
             a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
             COALESCE(a.project_id, m.project_id)
@@ -3481,9 +3484,11 @@ const PROCESS_PROJECTION_SQL: &str =
      JOIN daemon_state d ON d.singleton = 1
      LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
      LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
-     LEFT JOIN missions m ON m.mission_id = t.mission_id";
+     LEFT JOIN missions m ON m.mission_id = t.mission_id"
+    )
+}
 
-fn process_lease_observation_time(store: &UnleashStore) -> Option<i64> {
+fn terminal_lease_observation_time(store: &UnleashStore) -> Option<i64> {
     let config = store.config();
     let observed_at_ms = config.clock.now_ms().as_i64();
     (!config.clock_uncertain.load(Ordering::Acquire)).then_some(observed_at_ms)
@@ -3497,8 +3502,9 @@ fn read_single_process_projection_conn(
     observed_at_ms: Option<i64>,
 ) -> Result<Result<ProcessProjection, IpcError>, StoreError> {
     let run_uuid_str = input.process_run_uuid.map(|u| u.to_string());
+    let projection = process_projection_sql();
     let mut stmt = conn.prepare(&format!(
-        "{PROCESS_PROJECTION_SQL}
+        "{projection}
          WHERE (:process_id IS NULL OR p.process_id = :process_id)
            AND (:terminal_id IS NULL OR t.terminal_id = :terminal_id)
            AND (:run_uuid IS NULL OR p.process_run_uuid = :run_uuid)
@@ -3598,7 +3604,7 @@ async fn query_list_processes(
                 allowed.as_ref(),
                 offset,
                 limit,
-                process_lease_observation_time(&store),
+                terminal_lease_observation_time(&store),
             )
         })
     })
@@ -3618,8 +3624,9 @@ fn read_processes_page_conn(
     observed_at_ms: Option<i64>,
 ) -> Result<Result<ListProcessesResponse, IpcError>, StoreError> {
     let mission_str = input.mission_id.map(|id| id.to_string());
+    let projection = process_projection_sql();
     let mut stmt = conn.prepare(&format!(
-        "{PROCESS_PROJECTION_SQL}
+        "{projection}
          WHERE (:mission_id IS NULL OR t.mission_id = :mission_id)
            AND (:worktree_id IS NULL OR p.worktree_id = :worktree_id)
            AND (:state IS NULL OR p.state = :state)
@@ -3670,8 +3677,16 @@ async fn query_discover_terminals(
     let allowed = session.allowed_projects.clone();
 
     let snapshot = tokio::task::spawn_blocking(move || {
-        read_snapshot_projection_ipc(&store, move |conn| {
-            read_discover_terminals_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        read_snapshot_projection_ipc(&store, |conn| {
+            read_discover_terminals_conn(
+                conn,
+                &input,
+                proj_filter,
+                allowed.as_ref(),
+                offset,
+                limit,
+                terminal_lease_observation_time(&store),
+            )
         })
     })
     .await
@@ -3687,24 +3702,26 @@ fn read_discover_terminals_conn(
     allowed: Option<&HashSet<ProjectId>>,
     offset: usize,
     limit: usize,
+    observed_at_ms: Option<i64>,
 ) -> Result<Result<DiscoverTerminalsResponse, IpcError>, StoreError> {
     let include_exited_flag = i64::from(input.include_exited == Some(true));
     let mission_str = input.mission_id.map(|id| id.to_string());
     let agent_str = input.agent_id.map(|id| id.to_string());
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT t.terminal_id, t.process_id, p.process_run_uuid, t.mission_id,
-                t.owner_agent_id, t.purpose_key, t.rows, t.cols, t.lease_id,
+                t.owner_agent_id, t.purpose_key, t.rows, t.cols, {ACTIVE_TERMINAL_LEASE_SQL},
                 l.fence, t.input_seq, t.durable_log_seq, t.state, t.control_revision,
                 p.cwd_ref, p.worktree_id, m.project_id
          FROM terminal_sessions t
          JOIN processes p ON p.process_id = t.process_id
          JOIN missions m ON m.mission_id = t.mission_id
          JOIN resource_leases l ON l.lease_id = t.lease_id
-         WHERE (?1 IS NULL OR t.mission_id = ?1)
-           AND (?2 = 1 OR t.state NOT IN ('exited', 'unavailable'))
-           AND (?3 IS NULL OR EXISTS (
+         JOIN daemon_state d ON d.singleton = 1
+         WHERE (:mission_id IS NULL OR t.mission_id = :mission_id)
+           AND (:include_exited = 1 OR t.state NOT IN ('exited', 'unavailable'))
+           AND (:agent_id IS NULL OR EXISTS (
                SELECT 1 FROM agents a
-                WHERE a.agent_id = ?3 AND a.project_id = m.project_id
+                WHERE a.agent_id = :agent_id AND a.project_id = m.project_id
                   AND (t.owner_agent_id = a.agent_id OR EXISTS (
                       SELECT 1 FROM mission_assignments ma
                        WHERE ma.agent_id = a.agent_id
@@ -3712,13 +3729,14 @@ fn read_discover_terminals_conn(
                          AND ma.state = 'active'
                   ))
            ))
-         ORDER BY t.terminal_id ASC",
-    )?;
-    let mut rows = stmt.query(rusqlite::params![
-        mission_str,
-        include_exited_flag,
-        agent_str
-    ])?;
+         ORDER BY t.terminal_id ASC"
+    ))?;
+    let mut rows = stmt.query(rusqlite::named_params! {
+        ":observed_at_ms": observed_at_ms,
+        ":mission_id": mission_str,
+        ":include_exited": include_exited_flag,
+        ":agent_id": agent_str,
+    })?;
     let mut filtered = Vec::new();
     while let Some(r) = rows.next()? {
         let proj_s: String = r.get(16)?;

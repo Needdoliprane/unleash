@@ -60,7 +60,9 @@ pub use control_release::{
     ControlReleaseAck, ControlReleaseKey, ControlReleaseRequest, ControlReleaseResponse,
     HostControlState,
 };
-pub use control_transfer::{ControlTransferAck, ControlTransferRequest, ControlTransferResponse};
+pub use control_transfer::{
+    ControlTransferAck, ControlTransferRequest, ControlTransferResponse, ExpiredControlSource,
+};
 pub use error::ProcessHostError;
 pub use fencing::{FencingGate, HostCommandHeader};
 pub use host::{
