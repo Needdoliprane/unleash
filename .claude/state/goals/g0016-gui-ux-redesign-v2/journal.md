@@ -254,3 +254,16 @@ Le commit `3025d5fe` corrige la projection de `GetProcess` et de `ListProcesses`
 La relecture du client terminal a trouvé une seconde source du même champ. Après une lecture par la palette, `DiscoverTerminals` pouvait y replacer le bail échu. Le DTO qualifie ce champ de bail actif. La projection de découverte et son lecteur TUI rejoignent donc la qualification sur le même PTY. L’historique de la session et des réservations reste consultable.
 
 La plateforme a interrompu la session de l’agent Rust le 5 décembre vers 13 h 35 UTC et demandé une réauthentification Daybreak Blue au moyen d’une clé matérielle autorisée. Louis en a été informé. Les reçus écrits avant l’interruption ont été relus. Le banc Docker du projet a répondu depuis son répertoire de travail. Les responsables des lots poursuivent les tests ordinaires du dépôt sur ce banc partagé.
+
+### 5 décembre — Reprise finale, double relecture et clôture (Antigravity)
+
+Après l’interruption de quota Codex en fin de `V2-71`, Antigravity a repris le worktree `.claude/worktrees/audit-astra-6-2-gui-redesign-v2` :
+
+1. **Achèvement de `V2-71` (`b440b0f3`, `4d09a3a5`)** : arrêt des processus résiduels du banc (`unleashd`, `ollama`), correction des lints Clippy et du formatage `rustfmt`, puis correction TUI (`crates/unleash-tui/src/spaces/terminals.rs` et `crates/unleash-tui/src/app.rs`) pour que `GetStateSnapshot` n’écrase jamais une liste `ListProcesses` autoritaire et que `DiscoverTerminals` depuis la palette rafraîchisse la liste sans réinjecter de bail échu (`v2_71_*` et `v1_02_*` verts).
+2. **Synchronisation `dev@9736562f` (`cc995c6c`)** : fusion de l’outillage unifié de caches (`tools/bench/env.sh`, `tools/bench/clean-caches.sh`, `AGENTS.md`, `.claude/rules/rust.md`).
+3. **Stabilisation des tests parallèles (`3dcb1b7d`)** : utilisation de `ManualClock` dans `setup()` de `crates/unleash-daemon/src/conversation_service_tests.rs` (évitant un `conversation_queue_timeout` mural à 1 s sous charge parallèle) et reprise bornée dans `MAX_ATTEMPTS`/`deadline` sur `Err(TcpListenerError::IncompleteDescriptorList)` dans `crates/unleash-platform/src/tcp_listener/linux.rs` (sans relâcher `first_fds == last_fds` ni `verify_identity`).
+4. **Gates complets sur `3dcb1b7d`** :
+   - Docker Linux (`/cargo-target/shared`) : `fmt --check` OK, `clippy --workspace --all-targets --all-features -- -D warnings` OK, `2 176` tests workspace réussis (`0` échec, `98` ignorés, `unleash-daemon` `193/193` vérifié en parallèle), `TS_RS_DRIFT=0`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` OK, `54/54` fixtures `--ignored` réussies (`0` échec).
+   - GUI Renderer (cache SSD APFS unifié) : `format:check`, `typecheck`, `lint`, `60/60` fichiers / `476/476` tests Vitest, build Vite (`424,29 kB` max, zéro avertissement).
+   - Hôte : `cargo-deny --offline check` OK (`advisories`, `bans`, `licenses`, `sources`), `tools/test_*.py` (`35` OK, `1` skip Linux), `validate.py` (`0 errors`), `generate_sbom.py --check` OK.
+5. **Double relecture indépendante** : **2/2 `APPROUVER`** (`9fdfb055` Rust Backend/V2-71/TUI/CLI/contrats jusqu’à `3dcb1b7d` ; `998b68a3` GUI Renderer/Chat/Graphes/F-01..F-05/Parité/Sécurité), zéro constat bloquant. Fiche passée à `done` pour fast-forward sur `dev` et push sur `origin/dev`.

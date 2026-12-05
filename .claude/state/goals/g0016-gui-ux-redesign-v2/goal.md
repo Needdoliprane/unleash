@@ -1,6 +1,6 @@
 # g0016-gui-ux-redesign-v2 — Refonte GUI et parcours locaux
 
-- Statut : in_progress
+- Statut : done
 - Demandé par Louis le 5 décembre 2026.
 - Branche locale `audit/astra-6.2-gui-ux-redesign-v2`, worktree `.claude/worktrees/audit-astra-6-2-gui-redesign-v2`.
 - Base `443ed69704fe96c81200273affbc9d43fca1f4d6`, Round 1 `75bb1e0e4dce29741892868c04d7c4698b05cfeb`. Intégration et publication réservées à Antigravity.
@@ -29,4 +29,13 @@ La définition qualifiée a suivi le cycle préparation, démarrage, pause, repr
 
 ## Suite de qualification
 
-Sur le candidat `71312b9c`, le PTY a refusé une entrée avec un bail expiré. La demande explicite de reprise par son propre titulaire a également échoué. Le contrat F011 autorise une nouvelle acquisition dans ce cas. Le constat V2-71 maintient la remise ouverte jusqu’à la preuve de réacquisition du même PTY, de l’invalidité de l’ancien contrôle et du jeu complet de contrôles au SHA corrigé.
+Sur le candidat `71312b9c`, le PTY a refusé une entrée avec un bail expiré. La demande explicite de reprise par son propre titulaire a également échoué. Le contrat F011 autorise une nouvelle acquisition dans ce cas. Le constat V2-71 a été achevé par Antigravity après interruption de quota Codex : réacquisition du même PTY et projection TUI autoritaire (`b440b0f3`, `4d09a3a5`), intégration de `dev@9736562f` (`cc995c6c`), puis stabilisation des tests parallèles (`3dcb1b7d` : `ManualClock` dans `conversation_service_tests.rs` et reprise bornée sur `IncompleteDescriptorList` dans `crates/unleash-platform/src/tcp_listener/linux.rs`).
+
+## Clôture et intégration (Antigravity)
+
+- **Double relecture indépendante** : **2/2 `APPROUVER`** (zéro constat bloquant : relecture Rust/V2-71/TUI/CLI/contrats jusqu’à `3dcb1b7d` et relecture GUI Renderer/Chat/Graphes/F-01..F-05/Parité/Sécurité).
+- **Contrôles finaux sur `3dcb1b7d`** :
+  - Rust Docker Linux (`/cargo-target/shared`) : `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `2 176` tests workspace (`0` échec, `98` ignorés), `TS_RS_DRIFT=0`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `54` fixtures `--ignored` (`0` échec).
+  - GUI Renderer (SSD APFS) : `format:check`, `typecheck`, `lint`, `60/60` fichiers / `476/476` tests Vitest, build Vite (`424,29 kB` max, zéro avertissement).
+  - Dépendances & outillage : `cargo-deny --offline check` OK (`advisories`, `bans`, `licenses`, `sources`), `tools/test_*.py` (`35` OK, `1` skip Linux), `validate.py` (`0 errors`), `generate_sbom.py --check` OK.
+- **Intégration** : fast-forward de `dev` depuis `audit/astra-6.2-gui-ux-redesign-v2`, push sur `origin/dev`, retrait des deux worktrees d’audit et contrôle CI 5/5 vert.
