@@ -631,3 +631,64 @@ fn local_history_binding_preserves_q09_placement_and_4096_bound() -> TestResult 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn generation_deadline_includes_blocked_result_persistence_compatible_tls() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let adopt = BlockingAdoption(tokio::sync::Notify::new());
+    let request = FrozenRemoteConversationRequest::new(
+        &format!("https://localhost:{port}/v1/chat/completions"),
+        "explicit-tls-fixture",
+        ConversationDialect::OpenaiChatCompletions,
+        "fixture-model",
+        ProfileRef::new("fixture-profile", 1, Sha256Digest::from_bytes(b"fixture"))?,
+        None,
+        DataLocality::ApprovedRemote,
+        &history()?,
+        ConversationLimits {
+            connect_ms: 2000,
+            total_ms: 60_000,
+            output_tokens: 8,
+            load_ms: 60_000,
+            first_token_ms: 60_000,
+            generation_ms: 10_000,
+        },
+    )?;
+    let future = run(&broker, request, &adopt, tls.ca.clone());
+    tokio::pin!(future);
+    tokio::select! {
+        () = adopt.0.notified() => {},
+        result = &mut future => return Err(format!("completed before adoption: {}", result.is_ok()).into()),
+        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => return Err("TLS fixture did not reach adoption".into()),
+    }
+    // Complete actual local TLS/HTTP before pausing time. This is a provider fixture,
+    // never an attested inference server, and uses no cloud endpoint or credential.
+    tokio::time::pause();
+    let adoption_start = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_millis(10_001)).await;
+    let result = future.await?;
+    assert!(matches!(
+        result.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { .. })
+    ));
+    assert!(result.result.is_none());
+    assert!(
+        adoption_start.elapsed() < std::time::Duration::from_secs(11),
+        "total deadline masked the generation bound"
+    );
+    assert!(!worker.await??.second_socket);
+    Ok(())
+}

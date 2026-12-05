@@ -850,6 +850,14 @@ impl ActionExecutorPort for Executor<'_> {
                 observed_at_ms: observed.observation.observed_at_ms,
             };
             *self.stage.lock().map_err(|_| unknown())? = Some(observed);
+            // Staging is private; only a still-live executor result may become
+            // the broker's success receipt, even if finalization consumed time.
+            if !self.authorized(intent, decision)
+                || Instant::now() >= authority_deadline
+                || phase_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(unknown());
+            }
             Ok(execution)
         })
     }

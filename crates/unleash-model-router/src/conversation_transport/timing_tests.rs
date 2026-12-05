@@ -384,3 +384,59 @@ async fn conversation_total_remains_above_all_phase_clocks() -> TestResult {
     assert!(request.is_empty());
     Ok(())
 }
+
+#[test]
+fn conversation_native_progress_requires_a_complete_content_event() -> TestResult {
+    const COMPAT: &str = concat!(
+        "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n"
+    );
+    for (dialect, body, marker) in [
+        (
+            ConversationDialect::OpenaiResponses,
+            include_str!("../../fixtures/openai-responses-2026-11-18-text.sse"),
+            "event: response.output_text.delta",
+        ),
+        (
+            ConversationDialect::AnthropicMessages,
+            include_str!("../../fixtures/anthropic-messages-2026-11-18-text.sse"),
+            "event: content_block_delta",
+        ),
+        (
+            ConversationDialect::OpenaiChatCompletions,
+            COMPAT,
+            "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}",
+        ),
+    ] {
+        let start = body.find(marker).ok_or("content event marker missing")?;
+        let prefix = body.get(..start).ok_or("prefix missing")?;
+        let tail = body.get(start..).ok_or("tail missing")?;
+        let end = tail.find("\n\n").ok_or("event delimiter missing")? + 2;
+        let event = tail.get(..end).ok_or("event missing")?;
+        let partial = event.len() - 1;
+        let mut parser = super::decoder::ProgressDecoder::new(dialect)?;
+        parser.push(prefix.as_bytes())?;
+        assert!(
+            !parser.observed_content(),
+            "headers or empty events counted as text"
+        );
+        parser.push(
+            event
+                .as_bytes()
+                .get(..partial)
+                .ok_or("partial event missing")?,
+        )?;
+        assert!(
+            !parser.observed_content(),
+            "incomplete event counted as text"
+        );
+        parser.push(event.as_bytes().get(partial..).ok_or("delimiter missing")?)?;
+        assert!(parser.observed_content(), "validated text was not observed");
+        assert!(parser.push(b"event: unsupported\ndata: {}\n\n").is_err());
+        assert!(
+            !parser.observed_content(),
+            "poisoned stream retained live progress"
+        );
+    }
+    Ok(())
+}

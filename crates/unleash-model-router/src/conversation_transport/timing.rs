@@ -86,14 +86,17 @@ impl PhaseClock {
         loop {
             let deadline = self.deadline()?;
             tokio::select! {
-             biased;
-             ()=tokio::time::sleep_until(deadline)=>{
-              // The first-content callback may have changed the interval while both
-              // branches were ready. An expired startup interval is never resurrected.
-              self.ensure_live()?;
-             },
-             ()=self.inner.changed.notified()=>{},
-             result=&mut future=>{self.ensure_live()?;return Ok(result);},
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    // First content can retire the startup interval while both
+                    // branches are ready. An expired interval never resurrects.
+                    self.ensure_live()?;
+                }
+                () = self.inner.changed.notified() => {}
+                result = &mut future => {
+                    self.ensure_live()?;
+                    return Ok(result);
+                }
             }
         }
     }
