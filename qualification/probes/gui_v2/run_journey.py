@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--theme",choices=["light","dark"],default="light")
     parser.add_argument("--scale",type=int,choices=[100,200],default=100)
     parser.add_argument("--options",default="{}",help="Extra named arguments as JSON, synthetic data only")
+    parser.add_argument("--native-scrollbars", action="store_true", help="Keep Chromium's native scrollbars during pointer-drag qualification")
     args=parser.parse_args()
     if not args.out.resolve().is_relative_to(ARTIFACTS):
         raise SystemExit("Journey output must remain in the configured evidence_root")
@@ -47,7 +48,12 @@ def main():
         "theme":args.theme,"text_scale":args.scale,"runtime_before":runtime_evidence(args.socket)}
     from playwright.sync_api import sync_playwright
     with serve(args.dist) as url,sync_playwright() as pw:
-        browser=pw.chromium.launch(channel="chrome",args=["--disable-background-networking","--no-first-run"])
+        browser = pw.chromium.launch(
+            channel="chrome",
+            args=["--disable-background-networking", "--no-first-run"],
+            ignore_default_args=["--hide-scrollbars"] if args.native_scrollbars else None,
+        )
+        result["native_scrollbars_requested"] = args.native_scrollbars
         result["chromium_version"]=browser.version
         try:
             with BrowserSession(browser,url,args.socket,args.out,width=args.width,theme=args.theme,scale=args.scale) as session:

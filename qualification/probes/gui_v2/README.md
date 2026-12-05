@@ -57,6 +57,7 @@ it never contains credentials or secrets.
 | journey_draft_csv | exercise: public CSV import/draft validation; visual_only can inspect the prepared view. |
 | journey_agents | exercise: published role manifest agents_setup, public AssignMission and GUI hierarchy creation. prepare_agents_roles.prepare publishes those roles from an explicit role_source using public operations. |
 | journey_knowledge_workspace | exercise: fresh roots, adoption/configuration/index/search; exercise_git needs an owned Git checkout at runtime/workspace-fixture, on main with a tracked README.md modified by the line «Modification suivie pour vérifier le diff depuis la GUI.»; exercise_published_role needs the public coordination role; exercise_connector and exercise_knowledge_scope verify mobile scope selection on those prepared resources. No OAuth. |
+| journey_terminal_scrollbar | exercise: read an existing terminal and drag its native scrollbar with `--native-scrollbars`. The receipt records the foreground text, buffer row, scroll position and diagnostic scrollbar styling. |
 | journey_terminal_bundle | exercise, exercise_geometry, exercise_shortcuts, exercise_network: exclusive terminal_runtime settings writer and available PTY/process slots; socket path at most 103 bytes. No retry after unknown acquisition. |
 | journey_dashboard_review | exercise: read the actual overview at the requested text scale and inspect completed configurations, activity labels and contrast. |
 | journey_topbar_overview | exercise: public seeded dashboard navigation and two existing real configured workspaces with distinct names and two seeded projects. |
@@ -213,3 +214,13 @@ and checks its terminal report. Inspect the saved command and run identity
 before continuing after an interrupted submission.
 
 Use `read_csv_validation_tui.py --help` for the public CLI and TUI readback on the same revision. The recipe checks the published version by ID and by registry entry, reads the mission, then captures each TUI field while preparing a run. It records whole and clipped values separately and exits before submitting the form. Supply the immutable binary, socket, published version, mission, scope reference, and evidence directory from that campaign. With `--other-project`, the same TUI switches from the original project to a second existing project, verifies the CSV pane is cleared, then returns and reads the original revision again.
+
+The terminal geometry journey records the visible viewport at each text size. For
+a native scrollbar drag, supply the existing terminal process UUID and the xterm
+asset from the same renderer build. Add the following arguments to the configured
+journey runner. The second width exercises the reflow of existing text.
+
+```text
+--call journey_terminal_scrollbar:exercise --native-scrollbars --width 320 --theme dark --scale 200
+--options '{"process_run_uuid":"EXISTING_PROCESS_UUID","terminal_asset":"assets/terminal-emulator-HASH.js","reflow_width":390}'
+```

@@ -254,7 +254,7 @@ def exercise(session, out, socket, url):
         receipt["failure"] = str(error)
         receipt["active_element_at_failure"] = page.evaluate("() => ({tag:document.activeElement?.tagName,text:document.activeElement?.textContent?.slice(0,200),html:document.activeElement?.outerHTML?.slice(0,1000)})")
         receipt["dom_at_failure"] = page.locator(".terminal-emulator").evaluate("e=>({text:e.querySelector('.xterm-rows')?.textContent,scrollTop:e.querySelector('.xterm-viewport')?.scrollTop,scrollHeight:e.querySelector('.xterm-viewport')?.scrollHeight,host:e.outerHTML})")
-        session.capture("terminal-failure")
+        session.capture_viewport("terminal-failure")
         raise
     finally:
         if not stopped:
@@ -310,13 +310,9 @@ def exercise_geometry(session, receipt):
                 measure = page.evaluate(GEOMETRY)
                 measure.update({"width":width,"theme":theme,"scale":scale})
                 receipt["geometry"].append(measure)
-                if width == 320 and theme == "dark" and scale == 200:
-                    # Preserve the physical viewport used for the glyph measurement.
-                    # The full-page capture below briefly scrolls the window to its top.
-                    name = "terminal-320-dark-text200-viewport.png"
-                    page.screenshot(path=str(session.out / name), animations="disabled")
-                    measure["viewport_capture"] = name
-                session.capture(f"terminal-{width}-{theme}-text{scale}")
+                name = f"terminal-{width}-{theme}-text{scale}"
+                session.capture_viewport(name)
+                measure["viewport_capture"] = f"{name}.png"
                 assert measure["measurements"], measure
                 assert not measure["overlapRows"], measure
                 assert not measure["clippedGlyphs"], measure
@@ -366,7 +362,7 @@ def exercise_disclosures_geometry(session, receipt):
                 measure=page.evaluate("()=>({viewport:innerWidth,documentWidth:document.documentElement.scrollWidth})")
                 measure.update(width=width,theme=theme,scale=scale)
                 receipt["open_disclosures_geometry"].append(measure)
-                session.capture(f"terminal-disclosures-{width}-{theme}-text{scale}")
+                session.capture_viewport(f"terminal-disclosures-{width}-{theme}-text{scale}")
                 assert measure["documentWidth"]<=width,measure
                 if width==320 and scale==200:
                     mirror=page.get_by_label("Journal textuel borné du terminal")

@@ -263,6 +263,10 @@ class BrowserSession:
         }""")
         self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
 
+    def capture_viewport(self, name):
+        """Keep the current scroll position while recording the visible controls."""
+        self.page.screenshot(path=str(self.out / f"{name}.png"), animations="disabled", full_page=False)
+
     def capture(self, name):
         scroll = self.page.evaluate("({x:scrollX,y:scrollY})")
         self.page.evaluate("window.scrollTo(0,0)")
