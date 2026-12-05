@@ -8,8 +8,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
-use unleash_domain::{ProjectId, Revision};
+use unleash_domain::{ProjectId, RegistryVersionId, Revision};
 use unleash_protocol::OperationName;
+use unleash_protocol::dto::{PublishedVersionState, RegistryVersionProjection};
 
 use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
@@ -127,6 +128,8 @@ pub struct StudioEntry {
     pub id: String,
     /// Version exacte (`1`, `v2`, etc.).
     pub version: String,
+    /// UUID exact de la version publiée fourni par le registre.
+    pub version_id: Option<RegistryVersionId>,
     /// Espace de nom (`global`, `project`, `repository`).
     pub namespace: String,
     /// Statut de cycle de vie.
@@ -199,9 +202,16 @@ pub struct StudioState {
     pub tracked_command: Option<TrackedMutation>,
     /// Brouillon local isolé lorsque aucun artefact du registre n'est encore sélectionné (`A05-016`).
     pub scratch_draft: String,
+    role_version_read: Option<(Option<ProjectId>, RegistryVersionId)>,
 }
 
 impl StudioState {
+    fn selected_role(&self) -> Option<&StudioEntry> {
+        self.entries
+            .get(self.selected)
+            .filter(|entry| entry.kind == ArtifactKind::Role)
+    }
+
     /// Gère les touches propres à `Skills Studio`.
     pub(crate) fn handle_key(
         state: &mut TuiState,
@@ -410,8 +420,17 @@ fn parse_studio_entry(kind: ArtifactKind, idx: usize, item: &Value) -> StudioEnt
         id,
         version: item
             .get("version")
+            .and_then(|version| {
+                version
+                    .as_u64()
+                    .map(|number| number.to_string())
+                    .or_else(|| version.as_str().map(sanitize_single_line))
+            })
+            .unwrap_or_else(|| String::from("v1")),
+        version_id: item
+            .get("version_id")
             .and_then(Value::as_str)
-            .map_or_else(|| String::from("v1"), sanitize_single_line),
+            .and_then(|id| id.parse().ok()),
         namespace: item
             .get("namespace")
             .and_then(Value::as_str)
@@ -440,6 +459,133 @@ fn parse_studio_entry(kind: ArtifactKind, idx: usize, item: &Value) -> StudioEnt
             .map(sanitize_single_line)
             .filter(|s| !s.is_empty()),
     }
+}
+
+pub(crate) fn read_selected_role_version(state: &mut TuiState, transport: Transport<'_>) {
+    // The operation also belongs to PAR-AGENTS-01. Its selector is in the Studio.
+    state.active_space = Space::Skills;
+    let studio = &state.spaces.studio;
+    let Some(version_id) = studio.selected_role().and_then(|entry| entry.version_id) else {
+        state.status_line = String::from("Studio · Sélectionner une version publiée de rôle");
+        return;
+    };
+    if studio.role_version_read.is_some() {
+        state.status_line = String::from("Studio · Lecture du rôle en cours");
+        return;
+    }
+    let project_id = state.spaces.overview.selected_project;
+    let payload = Map::from_iter([(
+        String::from("registry_version_id"),
+        Value::String(version_id.to_string()),
+    )]);
+    if request_query(
+        transport,
+        OperationName::GetRoleVersion,
+        project_id,
+        payload,
+    ) {
+        clear_role_version_read(state);
+        state.spaces.studio.role_version_read = Some((project_id, version_id));
+        state.status_line = String::from("Studio · Lecture de la version exacte du rôle…");
+    } else {
+        state.status_line = String::from("Transport indisponible · Lecture du rôle non émise");
+    }
+}
+
+pub(crate) fn clear_role_version_read(state: &mut TuiState) {
+    state.spaces.studio.role_version_read = None;
+    if state
+        .query_inspector
+        .as_ref()
+        .is_some_and(|(operation, _)| *operation == OperationName::GetRoleVersion)
+    {
+        state.query_inspector = None;
+    }
+}
+
+pub(crate) fn receive_role_version_read(state: &mut TuiState, update: &BackendUpdate) -> bool {
+    let result = match update {
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetRoleVersion,
+            result,
+            ..
+        } => Ok(result),
+        BackendUpdate::QueryRefused {
+            operation: OperationName::GetRoleVersion,
+            error,
+        } => Err(error),
+        _ => return false,
+    };
+    let studio = &mut state.spaces.studio;
+    let Some((project_id, version_id)) = studio.role_version_read.take() else {
+        return true;
+    };
+    let Some(entry) = studio
+        .selected_role()
+        .filter(|entry| entry.version_id == Some(version_id))
+    else {
+        return true;
+    };
+    if state.active_space != Space::Skills || state.spaces.overview.selected_project != project_id {
+        return true;
+    }
+    let lines = match result {
+        Ok(value) => role_version_lines(value, version_id, &entry.namespace),
+        Err(error) => vec![
+            String::from("Politique modèle indisponible"),
+            format_ipc_error(error),
+        ],
+    };
+    state.query_inspector = Some((OperationName::GetRoleVersion, lines));
+    state.status_line = String::from("Version du rôle · Esc ferme le détail");
+    true
+}
+
+fn role_version_lines(
+    value: &Value,
+    version_id: RegistryVersionId,
+    namespace: &str,
+) -> Vec<String> {
+    let role = serde_json::from_value::<RegistryVersionProjection>(value.clone());
+    let Ok(role) = role else {
+        return vec![String::from(
+            "Politique modèle indisponible · Projection illisible",
+        )];
+    };
+    if role.version_id != version_id || role.entry_kind != "role" || role.namespace != namespace {
+        return vec![String::from(
+            "Politique modèle indisponible · Version ou portée inattendue",
+        )];
+    }
+    let mut lines = vec![
+        format!("Rôle {} v{}", role.id, role.version),
+        format!("Version du rôle · {}", role.version_id),
+        format!("Namespace du rôle · {}", role.namespace),
+    ];
+    if matches!(
+        role.status,
+        PublishedVersionState::Published | PublishedVersionState::Deprecated
+    ) && let Some(policy) = role.model_policy
+    {
+        lines.push(format!(
+            "Politique modèle du rôle · {} v{}",
+            policy.policy_ref.id, policy.policy_ref.version
+        ));
+        if !policy.required_capabilities.is_empty() {
+            lines.push(format!(
+                "Capacités requises · {}",
+                policy.required_capabilities.join(", ")
+            ));
+        }
+        lines.push(String::from(if policy.fallback_allowed {
+            "Repli permis par le rôle"
+        } else {
+            "Repli exclu par le rôle"
+        }));
+    } else {
+        lines.push(String::from("Politique modèle non renseignée"));
+    }
+    lines
 }
 
 fn queue_lifecycle(state: &mut TuiState, action: StudioLifecycleAction) {

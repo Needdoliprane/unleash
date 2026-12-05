@@ -787,33 +787,76 @@ async fn t_f004_007_reassignment_retains_exact_role_over_ipc_and_restart() {
         })
         .await;
     let mut client = env.connect(ClientKind::Tui).await;
-    let (_, before): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
+    let (_, before): (_, Value) = send_query(
+        &mut client,
+        &env.query("GetAgent", Some(PROJECT_A), json!({"agent_id":N0_A})),
+    )
+    .await;
     let expected_role = before["role_version_id"].clone();
     assert!(!expected_role.is_null());
-    let command = env.cmd("RequestAgentReassignment",Some(PROJECT_A),N0_A.as_uuid(),1,json!({
-        "destination_mission_id":destination,"destination_scope_id":"destination-scope",
-        "drain_policy":"safe_point","reason":"Keep the exact pinned role"
-    }));
+    let command = env.cmd(
+        "RequestAgentReassignment",
+        Some(PROJECT_A),
+        N0_A.as_uuid(),
+        1,
+        json!({
+            "destination_mission_id":destination,"destination_scope_id":"destination-scope",
+            "drain_policy":"safe_point","reason":"Keep the exact pinned role"
+        }),
+    );
     let receipt = client.send_command(&command).await.unwrap();
-    assert_eq!(receipt.state,ReceiptState::Accepted);
-    let (_, after): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
-    assert_eq!(after["role_version_id"],expected_role,"reassignment lost the retained role");
-    let (_, listed): (_, ListAgentsResponse) = send_query(&mut client,&env.query("ListAgents",Some(PROJECT_A),json!({}))).await;
-    let moved = listed.items.iter().find(|agent|agent.agent_id==N0_A).unwrap();
-    assert_eq!(serde_json::to_value(moved.role_version_id).unwrap(),expected_role);
-    let assignment: (String,String,i64) = {
-        let conn = Connection::open_with_flags(StoreConfig::new(env.data_root()).db_path,OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let (_, after): (_, Value) = send_query(
+        &mut client,
+        &env.query("GetAgent", Some(PROJECT_A), json!({"agent_id":N0_A})),
+    )
+    .await;
+    assert_eq!(
+        after["role_version_id"], expected_role,
+        "reassignment lost the retained role"
+    );
+    let (_, listed): (_, ListAgentsResponse) = send_query(
+        &mut client,
+        &env.query("ListAgents", Some(PROJECT_A), json!({})),
+    )
+    .await;
+    let moved = listed
+        .items
+        .iter()
+        .find(|agent| agent.agent_id == N0_A)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(moved.role_version_id).unwrap(),
+        expected_role
+    );
+    let assignment: (String, String, i64) = {
+        let conn = Connection::open_with_flags(
+            StoreConfig::new(env.data_root()).db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
         conn.query_row("SELECT role_version_id,scope_id,assignment_epoch FROM mission_assignments WHERE agent_id=?1 AND state='active'",[N0_A.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
     };
-    assert_eq!(assignment,(role,"destination-scope".to_owned(),5));
-    assert_eq!(client.send_command(&command).await.unwrap(),receipt);
+    assert_eq!(assignment, (role, "destination-scope".to_owned(), 5));
+    assert_eq!(client.send_command(&command).await.unwrap(), receipt);
     drop(client);
     env = env.restart_with_store_mutation(|_| {}).await;
     let mut client = env.connect(ClientKind::Tui).await;
-    assert_eq!(client.send_command(&command).await.unwrap(),receipt);
-    let (_, reopened): (_, Value) = send_query(&mut client,&env.query("GetAgent",Some(PROJECT_A),json!({"agent_id":N0_A}))).await;
-    assert_eq!(reopened["role_version_id"],expected_role);
-    assert_eq!(read_only_query_i64(env.data_root(),"SELECT COUNT(*) FROM mission_assignments WHERE agent_id=?1",&N0_A.to_string()),2);
+    assert_eq!(client.send_command(&command).await.unwrap(), receipt);
+    let (_, reopened): (_, Value) = send_query(
+        &mut client,
+        &env.query("GetAgent", Some(PROJECT_A), json!({"agent_id":N0_A})),
+    )
+    .await;
+    assert_eq!(reopened["role_version_id"], expected_role);
+    assert_eq!(
+        read_only_query_i64(
+            env.data_root(),
+            "SELECT COUNT(*) FROM mission_assignments WHERE agent_id=?1",
+            &N0_A.to_string()
+        ),
+        2
+    );
     drop(client);
     env.shutdown().await;
 }

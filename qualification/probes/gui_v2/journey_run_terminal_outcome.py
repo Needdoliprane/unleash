@@ -98,11 +98,12 @@ def exercise(session, out, socket):
         assert start["input"]["aggregate_id"] == run_id and receipt["state"] in ("accepted", "completed"), start
         record_command("StartRun", run_id, receipt)
 
-        expect(status).to_have_text("En erreur", timeout=15000)
+        expect(status).to_have_text("Échec", timeout=15000)
         run = query(socket, "GetRun", PROJECT, {"run_id": run_id})
         proof["terminal_run"] = run
         persist()
         assert run["run_id"] == run_id and run["project_id"] == PROJECT and run["state"] == "failed", run
+        assert run["revision"] >= receipt["new_revision"], run
         assert run["definition_hash"] == prepared["definition_hash"], run
         assert run["workflow_version_id"] == prepared["workflow_version_id"], run
         assert run["steps_coverage"]["status"] == "complete", run
@@ -119,8 +120,10 @@ def exercise(session, out, socket):
             "aggregate_id": run_id, "event_type": "RunTerminated", "page_size": 5,
         })["items"]
         terminal_event, = [event for event in events if event["event_id"] == terminal["event_id"]]
-        assert terminal_event["payload"]["code"] == "DONE_NOT_MET", terminal_event
-        assert terminal_event["payload"]["model_dispatch_count"] == 0, terminal_event
+        assert terminal_event["aggregate_id"] == run_id and terminal_event["project_id"] == PROJECT, terminal_event
+        payload = terminal_event["payload"]
+        assert payload["definition_node_id"] == root_id and payload["state"] == "failed", terminal_event
+        assert payload["code"] == "DONE_NOT_MET" and payload["model_dispatch_count"] == 0, terminal_event
         proof["terminal_event"] = terminal_event
         proof["step_timing"] = read_step_timing(socket, run, step)
         persist()

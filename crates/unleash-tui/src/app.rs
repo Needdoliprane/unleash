@@ -134,6 +134,7 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
                 .spaces
                 .settings
                 .request_chat_preferences(backend_tx, project_id);
+            spaces::conversations::refresh_open_conversation(state, backend_tx);
             send_q(OperationName::ListConversations, project_id, Map::new());
             send_q(OperationName::ListDecisions, project_id, Map::new());
             send_q(OperationName::ListAlerts, project_id, Map::new());
@@ -1226,6 +1227,10 @@ fn dispatch_palette_studio_query(
     selected_project: Option<unleash_domain::ProjectId>,
     tx: &mpsc::Sender<BackendCommand>,
 ) {
+    if op == OperationName::GetRoleVersion {
+        spaces::studio::read_selected_role_version(state, Some(tx));
+        return;
+    }
     let Some(entry) = state
         .spaces
         .studio
@@ -1247,9 +1252,6 @@ fn dispatch_palette_studio_query(
         }
         OperationName::GetSkillVersion => {
             payload.insert(String::from("skill_id"), Value::String(entry.id.clone()));
-        }
-        OperationName::GetRoleVersion => {
-            payload.insert(String::from("role_id"), Value::String(entry.id.clone()));
         }
         OperationName::ListVersionUsages => {
             payload.insert(String::from("kind"), Value::String(kind_str.to_owned()));
@@ -1726,6 +1728,7 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Disconnected { reason } => {
             state.spaces.automations.clear_csv_observation();
             clear_csv_inspector(state);
+            spaces::studio::clear_role_version_read(state);
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
             spaces::apply_update(
@@ -1799,6 +1802,16 @@ fn handle_events_batch_update(
         )
     };
     state.push_notification(&summary);
+    if state.active_space == Space::Conversations
+        && event_types.iter().any(|event| {
+            matches!(
+                event.as_str(),
+                "HumanMessageSent" | "ConversationAssistantTurnChanged"
+            )
+        })
+    {
+        spaces::conversations::refresh_open_conversation(state, backend_tx);
+    }
     let _ = spaces::emit(
         backend_tx,
         BackendCommand::Query {
@@ -1900,6 +1913,9 @@ fn handle_other_backend_update(
     other: BackendUpdate,
     backend_tx: Option<&mpsc::Sender<BackendCommand>>,
 ) {
+    if spaces::studio::receive_role_version_read(state, &other) {
+        return;
+    }
     let Some(other) = correlate_csv_update(state, other) else {
         return;
     };
@@ -2198,6 +2214,135 @@ mod tests {
         assert!(run_stop_signal_command("true", &[]).await);
         assert!(!run_stop_signal_command("false", &[]).await);
         assert!(!run_stop_signal_command("/nonexistent/unleash-missing-kill", &[]).await);
+    }
+}
+
+#[cfg(test)]
+mod role_version_query_tests {
+    use super::*;
+    use serde_json::json;
+    use unleash_domain::ProjectId;
+    use unleash_protocol::{ErrorCode, IpcError, RetryClass};
+
+    const ROLE_VERSION: &str = "00000000-0000-4000-8000-000000000075";
+
+    fn studio() -> (TuiState, ProjectId) {
+        let project = ProjectId::from_u128(74);
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        state.active_space = Space::Skills;
+        state.spaces.overview.selected_project = Some(project);
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::SearchRoles,
+                result: json!({"items":[{
+                    "id":"role.contract", "version_id":ROLE_VERSION, "version":3,
+                    "namespace":project, "status":"published", "revision":1
+                }]}),
+                watermark: None,
+            },
+        );
+        (state, project)
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used, clippy::panic, reason = "Oracle du payload exact")]
+    fn t_v2_role_version_palette_requests_the_selected_uuid() {
+        let (mut state, project) = studio();
+        let (tx, mut rx) = mpsc::channel(4);
+        dispatch_palette_query(&mut state, OperationName::GetRoleVersion, &tx);
+        let BackendCommand::Query {
+            operation,
+            project_id,
+            payload,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("Lecture de la version exacte du rôle attendue");
+        };
+        assert_eq!(operation, OperationName::GetRoleVersion);
+        assert_eq!(project_id, Some(project));
+        assert_eq!(
+            Value::Object(payload),
+            json!({"registry_version_id": ROLE_VERSION})
+        );
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "Oracle de la projection Studio")]
+    fn t_v2_role_version_palette_displays_policy_omission_refusal_and_stale_scope() {
+        let (mut state, project) = studio();
+        let (tx, mut rx) = mpsc::channel(4);
+        let role = json!({
+            "version_id": ROLE_VERSION, "entry_kind":"role", "scope_kind":"project",
+            "namespace":project, "id":"role.contract", "version":3, "schema_version":1,
+            "content_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000075",
+            "status":"published", "author_principal_id":"uid:fixture",
+            "discovery_receipt_id":"00000000-0000-4000-8000-000000000076",
+            "evaluation_report_id":"00000000-0000-4000-8000-000000000077", "published_at_ms":1
+        });
+        let mut with_policy = role.clone();
+        with_policy["model_policy"] = json!({
+            "policy_ref":{"id":"model-policy.exact", "version":2},
+            "required_capabilities":["structured_output"], "fallback_allowed":false
+        });
+        for (result, expected) in [
+            (
+                with_policy.clone(),
+                "Politique modèle du rôle · model-policy.exact v2",
+            ),
+            (role, "Politique modèle non renseignée"),
+        ] {
+            dispatch_palette_query(&mut state, OperationName::GetRoleVersion, &tx);
+            assert!(rx.try_recv().is_ok());
+            apply_backend_update(
+                &mut state,
+                BackendUpdate::QueryAnswered {
+                    operation: OperationName::GetRoleVersion,
+                    result,
+                    watermark: None,
+                },
+            );
+            let (_, lines) = state.query_inspector.as_ref().unwrap();
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{lines:?}"
+            );
+        }
+
+        dispatch_palette_query(&mut state, OperationName::GetRoleVersion, &tx);
+        assert!(rx.try_recv().is_ok());
+        state.spaces.overview.selected_project = None;
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::GetRoleVersion,
+                result: with_policy,
+                watermark: None,
+            },
+        );
+        assert!(state.query_inspector.is_none());
+
+        state.spaces.overview.selected_project = Some(project);
+        dispatch_palette_query(&mut state, OperationName::GetRoleVersion, &tx);
+        assert!(rx.try_recv().is_ok());
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryRefused {
+                operation: OperationName::GetRoleVersion,
+                error: IpcError::new(
+                    ErrorCode::NotFoundOrHidden,
+                    None,
+                    "Rôle introuvable",
+                    RetryClass::Never,
+                ),
+            },
+        );
+        let (_, lines) = state.query_inspector.as_ref().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Politique modèle indisponible"))
+        );
     }
 }
 

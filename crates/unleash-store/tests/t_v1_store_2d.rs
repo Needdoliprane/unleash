@@ -246,9 +246,24 @@ fn seed_reassignment_role(env: &TestEnv, project: ProjectId) -> Result<String, B
 
 // T-F004-007 / REQ-ORCH-007: an owner/scope change preserves the exact retained role.
 #[test]
-#[expect(clippy::too_many_lines, reason = "Exercise both role authorities and atomic negative cases on the real Store")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercise both role authorities and atomic negative cases on the real Store"
+)]
 fn t_f004_007_reassignment_preserves_role_and_rejects_unavailable_authority() -> TestResult {
-    for mode in ["active", "bootstrap", "deprecated", "revoked", "foreign", "ambiguous", "unretained", "foreign-to-destination", "source-to-foreign", "absent", "unassigned"] {
+    for mode in [
+        "active",
+        "bootstrap",
+        "deprecated",
+        "revoked",
+        "foreign",
+        "ambiguous",
+        "unretained",
+        "foreign-to-destination",
+        "source-to-foreign",
+        "absent",
+        "unassigned",
+    ] {
         let env = open_test_env()?;
         let (project, _, mission, _, _, agent) = seed_project_goal_mission_agents(&env)?;
         let role = seed_reassignment_role(&env, project)?;
@@ -277,41 +292,93 @@ fn t_f004_007_reassignment_preserves_role_and_rejects_unavailable_authority() ->
             }
             Ok(())
         })?;
-        let before = env.store.get_agent_snapshot(agent, Some(project), None)?.value.role_version_id;
+        let before = env
+            .store
+            .get_agent_snapshot(agent, Some(project), None)?
+            .value
+            .role_version_id;
         let request = RequestAgentReassignmentRequest {
-            actor_id: env.actor.clone(), command_id: CommandId::from_u128(0x7e002),
-            request_id: RequestId::from_u128(0x7e003), authority_generation: env.auth,
-            agent_id: agent, expected_revision: Revision::new(1),
-            new_organization_parent_id: None, new_project_id: Some(if matches!(mode,"foreign-to-destination" | "source-to-foreign") { ProjectId::from_u128(0x7e004) } else { project }),
-            target_mission_id: Some(if matches!(mode,"foreign-to-destination" | "source-to-foreign") { MissionId::from_u128(0x7e005) } else { mission }), role_version_id: None,
-            scope_id: Some("destination-scope".to_owned()), scope_revision: Some(Revision::new(9)),
-            drain_policy: ReassignmentDrainPolicy::SafePoint, reason: "Preserve exact role".to_owned(),
+            actor_id: env.actor.clone(),
+            command_id: CommandId::from_u128(0x7e002),
+            request_id: RequestId::from_u128(0x7e003),
+            authority_generation: env.auth,
+            agent_id: agent,
+            expected_revision: Revision::new(1),
+            new_organization_parent_id: None,
+            new_project_id: Some(
+                if matches!(mode, "foreign-to-destination" | "source-to-foreign") {
+                    ProjectId::from_u128(0x7e004)
+                } else {
+                    project
+                },
+            ),
+            target_mission_id: Some(
+                if matches!(mode, "foreign-to-destination" | "source-to-foreign") {
+                    MissionId::from_u128(0x7e005)
+                } else {
+                    mission
+                },
+            ),
+            role_version_id: None,
+            scope_id: Some("destination-scope".to_owned()),
+            scope_revision: Some(Revision::new(9)),
+            drain_policy: ReassignmentDrainPolicy::SafePoint,
+            reason: "Preserve exact role".to_owned(),
         };
         let result = env.store.request_agent_reassignment(request.clone());
-        if matches!(mode, "active" | "bootstrap" | "deprecated" | "absent" | "unassigned") {
+        if matches!(
+            mode,
+            "active" | "bootstrap" | "deprecated" | "absent" | "unassigned"
+        ) {
             let result = result?;
-            assert_eq!(result.agent.role_version_id, before, "{mode}: public role changed");
+            assert_eq!(
+                result.agent.role_version_id, before,
+                "{mode}: public role changed"
+            );
             assert_eq!(result.agent.revision, Revision::new(2));
-            let expected_epoch = if matches!(mode,"active" | "deprecated" | "unassigned") { 5 } else { 1 };
+            let expected_epoch = if matches!(mode, "active" | "deprecated" | "unassigned") {
+                5
+            } else {
+                1
+            };
             assert_eq!(result.assignment_epoch, Some(expected_epoch));
             let (stored_role, scope, revision): (String,String,i64) = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT role_version_id,scope_id,scope_revision FROM mission_assignments WHERE agent_id=?1 AND state='active'",[agent.to_string()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?))?;
-            assert_eq!(stored_role, if matches!(mode,"absent" | "unassigned") { "role.unassigned@1" } else { &role });
-            assert_eq!(scope,"destination-scope");
-            assert_eq!(revision,9);
+            assert_eq!(
+                stored_role,
+                if matches!(mode, "absent" | "unassigned") {
+                    "role.unassigned@1"
+                } else {
+                    &role
+                }
+            );
+            assert_eq!(scope, "destination-scope");
+            assert_eq!(revision, 9);
             let replay = env.store.request_agent_reassignment(request)?;
             assert!(replay.replayed);
-            assert_eq!(replay.receipt,result.receipt);
-            assert_eq!(replay.agent.role_version_id,before);
+            assert_eq!(replay.receipt, result.receipt);
+            assert_eq!(replay.agent.role_version_id, before);
         } else {
-            assert!(matches!(result,Err(StoreError::ContractViolation { .. })),"{mode}: {result:?}");
-            let unchanged = env.store.get_agent_snapshot(agent, Some(project), None)?.value;
-            assert_eq!(unchanged.revision,1);
-            assert_eq!(unchanged.project_id,Some(project));
-            assert_eq!(unchanged.role_version_id,before);
+            assert!(
+                matches!(result, Err(StoreError::ContractViolation { .. })),
+                "{mode}: {result:?}"
+            );
+            let unchanged = env
+                .store
+                .get_agent_snapshot(agent, Some(project), None)?
+                .value;
+            assert_eq!(unchanged.revision, 1);
+            assert_eq!(unchanged.project_id, Some(project));
+            assert_eq!(unchanged.role_version_id, before);
             let superseded: i64 = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT COUNT(*) FROM mission_assignments WHERE agent_id=?1 AND state='superseded'",[agent.to_string()],|r| r.get(0))?))?;
-            assert_eq!(superseded,0,"{mode}: refusal changed old assignment");
-            let receipts: i64 = env.store.read_snapshot(|conn,_| Ok(conn.query_row("SELECT COUNT(*) FROM command_receipts WHERE command_id=?1",[CommandId::from_u128(0x7e002).to_string()],|r| r.get(0))?))?;
-            assert_eq!(receipts,0,"{mode}: refusal committed a receipt");
+            assert_eq!(superseded, 0, "{mode}: refusal changed old assignment");
+            let receipts: i64 = env.store.read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM command_receipts WHERE command_id=?1",
+                    [CommandId::from_u128(0x7e002).to_string()],
+                    |r| r.get(0),
+                )?)
+            })?;
+            assert_eq!(receipts, 0, "{mode}: refusal committed a receipt");
         }
         env.store.shutdown()?;
     }

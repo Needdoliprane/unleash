@@ -56,6 +56,17 @@ pub enum BackendCommand {
         /// Génération locale de la lecture.
         ticket: u64,
     },
+    /// Page d'une conversation avec une identité de lecture propre à l'écran.
+    ReadConversationPage {
+        /// Projet de l'enveloppe.
+        project_id: Option<ProjectId>,
+        /// Fil ouvert.
+        conversation_id: String,
+        /// Curseur opaque de reprise, absent pour la première page.
+        cursor: Option<String>,
+        /// Identité locale à restituer.
+        ticket: u64,
+    },
     /// Abonnement explicite ou ponctuel au flux d'événements `SubscribeEvents` (`A05-009`).
     SubscribeEvents {
         /// Filtre projet optionnel.
@@ -158,6 +169,13 @@ pub enum BackendUpdate {
         ticket: u64,
         /// Projection native ou refus du daemon.
         result: Result<(Value, Option<EventCursor>), IpcError>,
+    },
+    /// Page du fil demandé ou motif du refus, corrélé à sa lecture.
+    ConversationPage {
+        /// Identité locale de la lecture.
+        ticket: u64,
+        /// Projection reçue ou erreur de lecture.
+        result: Result<Value, String>,
     },
     /// Lecture refusée par le daemon, restituée telle quelle.
     QueryRefused {
@@ -516,6 +534,9 @@ async fn dispatch(
             run_upload_and_command(session, upd_tx, envelope, payload_bytes).await;
             return;
         }
+        (BackendCommand::ReadConversationPage { ticket, .. }, None) => {
+            Ok(conversation_read_offline(ticket))
+        }
         (_, None) => return,
         (
             BackendCommand::SubscribeEvents {
@@ -541,6 +562,15 @@ async fn dispatch(
             },
             Some(client),
         ) => dispatch_csv_read(client, project_id, reference, ticket).await,
+        (
+            BackendCommand::ReadConversationPage {
+                project_id,
+                conversation_id,
+                cursor,
+                ticket,
+            },
+            Some(client),
+        ) => dispatch_conversation_read(client, project_id, conversation_id, cursor, ticket).await,
         (
             BackendCommand::Query {
                 operation,
@@ -587,6 +617,35 @@ async fn dispatch(
     match result {
         Ok(update) => announce(upd_tx, update).await,
         Err(error) => cut(session, upd_tx, &error).await,
+    }
+}
+
+async fn dispatch_conversation_read(
+    client: &mut UnleashClient,
+    project_id: Option<ProjectId>,
+    conversation_id: String,
+    cursor: Option<String>,
+    ticket: u64,
+) -> Result<BackendUpdate, ClientError> {
+    let mut payload = Map::from_iter([
+        ("conversation_id".into(), Value::String(conversation_id)),
+        ("page_size".into(), Value::from(40)),
+    ]);
+    if let Some(cursor) = cursor {
+        payload.insert("opaque_cursor".into(), Value::String(cursor));
+    }
+    let result = match query(client, OperationName::GetConversation, project_id, payload).await {
+        Ok(response) => Ok(response.result),
+        Err(ClientError::Remote(error)) => Err(crate::spaces::theme::format_ipc_error(&error)),
+        Err(error) => return Err(error),
+    };
+    Ok(BackendUpdate::ConversationPage { ticket, result })
+}
+
+fn conversation_read_offline(ticket: u64) -> BackendUpdate {
+    BackendUpdate::ConversationPage {
+        ticket,
+        result: Err(String::from("Connexion au daemon indisponible")),
     }
 }
 
@@ -1004,6 +1063,9 @@ async fn run_offline_live_worker(
             break;
         }
         match cmd {
+            BackendCommand::ReadConversationPage { ticket, .. } => {
+                announce(&upd_tx, conversation_read_offline(ticket)).await;
+            }
             BackendCommand::SendCommand { envelope }
             | BackendCommand::UploadAndSendCommand { envelope, .. } => {
                 announce(

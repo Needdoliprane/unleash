@@ -233,6 +233,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         kind: ArtifactKind::Skill,
         id: String::from("skill.reconcile"),
         version: String::from("1.0.0"),
+        version_id: None,
         namespace: String::from("project"),
         lifecycle: VersionLifecycle::Published,
         revision: Revision::new(2),

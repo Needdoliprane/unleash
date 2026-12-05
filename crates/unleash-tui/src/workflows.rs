@@ -827,6 +827,15 @@ fn run_step_lines(result: &Value) -> Vec<String> {
                 step.get("iteration_vector")
                     .map_or_else(|| "[]".into(), Value::to_string)
             )));
+            if let Some(duration) = step.get("duration_ms").and_then(Value::as_u64) {
+                lines.push(format!("  Durée observée {duration} ms"));
+            }
+            if step.get("approval_required").and_then(Value::as_bool) == Some(true) {
+                lines.push("  Approbation humaine requise".to_owned());
+            }
+            if let Some(code) = step.get("failure_code").and_then(Value::as_str) {
+                lines.push(sanitize_single_line(&format!("  Erreur observée {code}")));
+            }
         }
     }
     if let Some(actions) = result.get("replay_actions").and_then(Value::as_array) {
@@ -843,6 +852,9 @@ fn run_step_lines(result: &Value) -> Vec<String> {
                         .and_then(Value::as_str)
                         .unwrap_or("état non fourni")
                 )));
+                if let Some(duration) = action.get("duration_ms").and_then(Value::as_u64) {
+                    lines.push(format!("  Durée observée {duration} ms"));
+                }
             }
             if let Some(outputs) = action.get("outputs") {
                 lines.extend(csv_report_output_lines(outputs));
@@ -937,6 +949,28 @@ mod v2_tests {
             assert!(lines.contains(expected), "{expected}: {lines}");
         }
     }
+    #[test]
+    fn t_v2_tui_run_reports_only_retained_duration_and_approval() {
+        let lines = super::run_step_lines(&serde_json::json!({
+            "steps":[
+                {"step_id":"step-7","definition_node_id":"csv-rows","state":"awaiting_decision"},
+                {"step_id":"step-8","definition_node_id":"integrate","state":"waiting_evidence",
+                    "approval_required":true},
+                {"step_id":"step-9","definition_node_id":"check","state":"failed",
+                    "duration_ms":0,"failure_code":"CONTRACT_VIOLATION"}
+            ],
+            "replay_actions":[{"action_id":"action-leaf","definition_node_id":"csv-child",
+                "state":"observed_success","duration_ms":9}]
+        }));
+        let rendered = lines.join("\n");
+        assert_eq!(rendered.matches("Approbation humaine requise").count(), 1);
+        assert_eq!(rendered.matches("Durée observée").count(), 2);
+        assert!(rendered.contains("Durée observée 0 ms"));
+        assert!(rendered.contains("Durée observée 9 ms"));
+        assert!(rendered.contains("Erreur observée CONTRACT_VIOLATION"));
+        assert!(rendered.contains("awaiting_decision"));
+    }
+
     #[test]
     fn t_v2_tui_csv_outputs_render_exact_observations_without_float_conversion() {
         let amount = "170141183460469231731687303715884105727";

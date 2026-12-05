@@ -249,7 +249,7 @@ pub(crate) fn linear_lines(state: &TuiState, area: Rect) -> Vec<Line<'static>> {
         Space::Overview => overview_panel::linear_lines(state),
         Space::Workspaces => workspaces::linear_lines(state),
         Space::Agents => agents::linear_lines(state),
-        Space::Conversations => conversations::linear_lines(state),
+        Space::Conversations => conversations::linear_lines(state, area.width),
         Space::Workflows => match state.spaces.workflows_view {
             WorkflowsSubView::Runs => state.workflows.lines(
                 usize::from(area.height.saturating_sub(7)),
@@ -382,6 +382,7 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
 
     let next_selected_project = state.spaces.overview.selected_project;
     if previous_selected_project != next_selected_project {
+        state.spaces.conversations.change_project();
         settings::on_selected_project_changed(
             state,
             previous_selected_project,
@@ -406,7 +407,9 @@ fn collect_space_notes(
         spaces.overview_meta.apply_update(update, transport),
         spaces.workspaces.apply_update(update),
         spaces.agents.apply_update(update),
-        spaces.conversations.apply_update(update),
+        spaces
+            .conversations
+            .apply_update(update, selected_project, transport),
         spaces.automations.apply_update(update, selected_project),
         spaces.studio.apply_update(update),
         spaces.knowledge.apply_update(update),

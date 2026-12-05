@@ -1975,16 +1975,20 @@ fn reassignment_role_version_conn(
     source_project_id: Option<ProjectId>,
     destination_project_id: Option<ProjectId>,
 ) -> Result<String, StoreError> {
-    if let Some(role) = req.role_version_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(role) = req
+        .role_version_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         return Ok(role.to_owned());
     }
     if let Some(role) = crate::agent_role_projection::read_agent_role_binding(
         conn,
         req.agent_id,
         source_project_id,
-    )?
-        && (role.scope_kind == "global"
-            || destination_project_id.is_some_and(|project| role.scope_owner_key == project.to_string()))
+    )? && (role.scope_kind == "global"
+        || destination_project_id
+            .is_some_and(|project| role.scope_owner_key == project.to_string()))
     {
         return Ok(role.registry_version_id);
     }
