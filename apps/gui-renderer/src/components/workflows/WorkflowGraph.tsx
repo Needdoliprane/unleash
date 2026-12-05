@@ -178,6 +178,8 @@ function activitySummary({ attempts, actions }: ReturnType<typeof nodeActivity>)
 
 function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
   const terminal = asOptionalRecord(node.technical?.terminal_observation);
+  const terminalState = terminal ? readOptionalString(terminal, "state") : null;
+  const terminalMessage = terminal ? readOptionalString(terminal, "message") : null;
   const { attempts, actions } = nodeActivity(node);
   return (
     <>
@@ -244,10 +246,13 @@ function ObservedActivity({ node }: { node: WorkflowGraphNode }) {
           </ul>
         </div>
       ) : null}
-      {terminal ? (
-        <div role={node.state === "failed" ? "note" : undefined}>
+      {terminal && terminalState ? (
+        <div role={terminalState === "failed" ? "note" : undefined}>
           <h5>Issue observée</h5>
-          <p>{readString(terminal, "message", workflowStateLabel(node.state ?? ""))}</p>
+          <p className="workflow-graph-node-state" data-state={terminalState}>
+            {workflowStateLabel(terminalState)}
+          </p>
+          {terminalMessage ? <p>{terminalMessage}</p> : null}
           {typeof terminal.code === "string" ? <code>{terminal.code}</code> : null}
         </div>
       ) : null}

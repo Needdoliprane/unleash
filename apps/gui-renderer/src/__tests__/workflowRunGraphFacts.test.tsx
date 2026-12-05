@@ -190,4 +190,32 @@ describe("Graphe de l’exécution engagée", () => {
     const inspector = screen.getByRole("complementary", { name: "Détail du graphe" });
     expect(within(inspector).getByText(/513 ms/)).toBeVisible();
   });
+
+  it("distingue l’échec du run de la réussite de son étape terminale", async () => {
+    const user = userEvent.setup();
+    renderRunGraph({
+      state: "failed",
+      steps: [
+        {
+          step_id: "root",
+          definition_node_id: "traitement",
+          step_attempt: 1,
+          state: "succeeded",
+          duration_ms: 650,
+        },
+      ],
+      terminal_observation: {
+        definition_node_id: "traitement",
+        state: "failed",
+        code: "DONE_NOT_MET",
+      },
+    });
+
+    const root = await screen.findByRole("button", { name: "Traitement · Séquence · Terminé" });
+    expect(root).toHaveAttribute("data-state", "succeeded");
+    await user.click(root);
+    const inspector = screen.getByRole("complementary", { name: "Détail du graphe" });
+    expect(within(inspector).getByText("En erreur", { exact: true })).toBeVisible();
+    expect(within(inspector).getByText("DONE_NOT_MET")).toBeVisible();
+  });
 });
