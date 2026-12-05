@@ -863,7 +863,7 @@ export function WorkflowRunPanel({
     requestedFocus.current = null;
     if (!shouldFocus) return;
     selectionView.current?.focus({ preventScroll: true });
-    selectionView.current?.scrollIntoView?.({ block: "start" });
+    selectionView.current?.scrollIntoView({ block: "start" });
   }, [target]);
 
   const readingRun = target !== null && read.state === "loading";
