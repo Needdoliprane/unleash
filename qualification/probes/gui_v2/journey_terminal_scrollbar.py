@@ -10,9 +10,10 @@ non-reading op_* calls before the native bridge (public event streams are reads)
 The optional 14px CSS is a diagnostic aid for targeting Chromium's native thumb,
 not product CSS or evidence of its default appearance. Screenshots capture the
 current viewport directly; BrowserSession.capture would move the page to zero.
-Public xterm methods and buffer/render events are observed without delaying writes.
-Fast trials retain the original mouse sequence and must also pass; the paced
-comparison cannot turn an observed application rollback into acceptance.
+The normal recipe only captures the public Terminal reference at open and reads
+its buffer outside the mouse gesture. It installs no scroll/render/write hooks.
+The first native drag is fast on the newly selected emulator. diagnose enables
+fine event observation and paced comparison; a failing fast trial still fails.
 """
 
 import json
@@ -29,8 +30,8 @@ DIAGNOSTIC_CSS = """
 }
 """
 
-INSTALL = r"""async asset => {
- const exports = await import(asset);
+INSTALL = r"""async options => {
+ const exports = await import(options.asset);
  const Terminal = Object.values(exports).flatMap(v => [v, v?.Terminal])
    .find(v => typeof v === 'function' && v.prototype?.open && v.prototype?.write);
  if (!Terminal) throw Error('Public xterm Terminal export absent');
@@ -41,11 +42,13 @@ INSTALL = r"""async asset => {
  Terminal.prototype.open = function(...args) {
    const result = open.apply(this, args);
    probe.instances.push(this);
+   if (options.diagnostic) {
    this.onRender(() => { probe.renders++; probe.record('public-render', this); });
    this.onScroll(() => probe.record('public-scroll', this));
    this.element.querySelector('.xterm-viewport').addEventListener('scroll',
      () => probe.record('dom-scroll', this));
    probe.record('open:after', this);
+   }
    return result;
  };
 
@@ -63,6 +66,7 @@ INSTALL = r"""async asset => {
    } catch (error) { probe.events.push({time: performance.now(), name, observationError: String(error)}); }
    if (probe.events.length > 2000) probe.events.shift();
  };
+ if (options.diagnostic) {
  for (const name of ['scrollToLine', 'scrollToBottom', 'reset', 'resize', 'dispose']) {
    const original = Terminal.prototype[name];
    if (!original) continue;
@@ -82,6 +86,7 @@ INSTALL = r"""async asset => {
      probe.record('write:application-complete', this);
    });
  };
+ }
  probe.snap = () => {
    const terminal = probe.instances.findLast(t => t.element?.getClientRects().length);
    if (!terminal) throw Error('Observed visible terminal instance absent');
@@ -122,7 +127,7 @@ FRAMES = r"""async count => {
 
 
 def _settled(page, receipt, name):
-    frames = page.evaluate(FRAMES, 120)
+    frames = page.evaluate(FRAMES, receipt["settle_frame_count"])
     receipt[name] = frames
     last = frames[-1]
     assert last["visible"] and last["rowHeight"] > 0, last
@@ -196,8 +201,9 @@ def exercise(
     terminal_asset,
     diagnostic_scrollbar=True,
     reflow_width=390,
-    gesture_frame_count=2,
-    compare_fast=True,
+    gesture_frame_count=0,
+    compare_fast=False,
+    diagnostic_events=False,
 ):
     """Observe an existing session; failures remain failures with a partial receipt."""
     UUID(process_run_uuid)
@@ -216,6 +222,10 @@ def exercise(
         raise ValueError("gesture_frame_count must be an integer from 0 to 10")
     if type(compare_fast) is not bool:
         raise ValueError("compare_fast must be boolean")
+    if type(diagnostic_events) is not bool:
+        raise ValueError("diagnostic_events must be boolean")
+    if not diagnostic_events and (compare_fast or gesture_frame_count):
+        raise ValueError("Paced gestures and repeated trials belong to diagnose")
     page, out = session.page, Path(out)
     receipt = {
         "finding_id": "V2-37",
@@ -226,7 +236,14 @@ def exercise(
         "diagnostic_style": "native scrollbar 14px gray track/thumb; not product CSS"
         if diagnostic_scrollbar
         else None,
-        "instrumentation": "public open/write/scroll/reset/resize/dispose delegated unchanged; buffer/render observation",
+        "instrumentation": (
+            "diagnostic public-method and render observation; delegation unchanged"
+            if diagnostic_events
+            else "public Terminal reference captured at open; no gesture-time hooks"
+        ),
+        "diagnostic_events": diagnostic_events,
+        "settle_frame_count": 120 if diagnostic_events else 24,
+        "first_native_gesture_fast": True,
         "gesture_frame_count": gesture_frame_count,
         "compare_fast": compare_fast,
         "blocked_commands": [],
@@ -256,7 +273,9 @@ def exercise(
         assert "--hide-scrollbars" not in command_line["arguments"], (
             "Launch Chromium with run_journey.py --native-scrollbars"
         )
-        page.evaluate(INSTALL, url + asset.as_posix())
+        page.evaluate(
+            INSTALL, {"asset": url + asset.as_posix(), "diagnostic": diagnostic_events}
+        )
         session.tab("activity")
         combo = page.get_by_role("combobox", name="Session", exact=True)
         combo.fill(process_run_uuid)
@@ -437,4 +456,5 @@ def diagnose(
         reflow_width,
         gesture_frame_count=2,
         compare_fast=True,
+        diagnostic_events=True,
     )
