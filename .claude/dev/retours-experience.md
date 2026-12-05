@@ -168,3 +168,9 @@ Le polling de qualification a rencontré l’identifiant attendu alors que la so
 ## RETEX-020 — Vérifier l’action « Ajuster à la vue » jusque dans le graphe
 
 Sur un run de 200 étapes, les mesures de contraste et de largeur passaient aux seize variantes tandis que le cadrage réduisait les nœuds à une fraction de pixel. La revue des images a découvert le défaut. La recette vérifie désormais la présence d’un nœud dans la partie visible après cadrage, le clic qui ouvre son inspecteur et la possibilité d’atteindre les autres étapes. Elle vérifie aussi qu’un graphe court, arêtes comprises, tient entièrement dans le canevas. Une vue partielle signale son échelle et conserve le défilement.
+
+## RETEX-021 — Défilement du terminal après changement d’échelle
+
+À 320 pixels et texte doublé, les cellules tenaient dans leur cadre, mais le dernier message pouvait sortir de la zone visible après un changement de police. Dans Chromium, la trace du premier rendu de xterm a montré que le texte était écrit avant le calcul de la hauteur défilable. Le repli des lignes modifiait aussi le numéro physique de la première ligne lue dans l’historique.
+
+La recette compare le texte réellement visible, la position du défilement et la fin du tampon. Elle couvre le suivi du flux, la lecture de l’historique et le retour à la fin. La première réduction à largeur fixe a passé douze transitions de police et quatre lectures de l’historique. Sur le vrai PTY, la dernière des seize variantes a encore perdu le suivi. L’essai couvre désormais ensemble les changements de largeur, les arrivées de sortie et les interactions du lecteur. Le [journal du chantier](../state/goals/g0016-gui-ux-redesign-v2/journal.md) conserve le résultat de la reprise.
