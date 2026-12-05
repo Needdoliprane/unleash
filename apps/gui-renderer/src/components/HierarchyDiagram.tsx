@@ -43,7 +43,7 @@ export function HierarchyDiagram({
   rolePolicyReader = null,
   selected,
   highlightedIds = [],
-  events = [],
+  events = null,
   invocations = null,
   mission = null,
   onSelect,
@@ -53,7 +53,7 @@ export function HierarchyDiagram({
   rolePolicyReader?: RolePolicyReader | null;
   selected: HierarchyTarget | null;
   highlightedIds?: readonly string[];
-  events?: readonly TimelineEventItem[];
+  events?: readonly TimelineEventItem[] | null;
   invocations?: readonly InvocationRow[] | null;
   mission?: HierarchyMission | null;
   onSelect: (target: HierarchyTarget) => void;
@@ -173,7 +173,8 @@ export function HierarchyDiagram({
                 .map(({ node, name, governance, globalGovernance, roleVersionId, projectId }) => {
                   const policyId = `${arrowId}-policy-${encodeURIComponent(node.id)}`;
                   const parent = agents.find((agent) => agent.node.id === node.parentId);
-                  const relatedEvents = events.filter((item) => eventRelatesToAgent(item, node.id));
+                  const relatedEvents =
+                    events?.filter((item) => eventRelatesToAgent(item, node.id)) ?? [];
                   const invocationCount = invocations?.filter(
                     (item) => item.agentId === node.id,
                   ).length;
@@ -182,6 +183,10 @@ export function HierarchyDiagram({
                   const linkEvents = parent
                     ? relatedEvents.filter((item) => eventRelatesToAgent(item, parent.node.id))
                     : [];
+                  const linkActivityLabel =
+                    linkEvents.length > 0
+                      ? `${String(linkEvents.length)} événement${linkEvents.length === 1 ? "" : "s"}`
+                      : null;
                   const assignedMission =
                     mission &&
                     (mission.leaderAgentId === node.id ||
@@ -251,10 +256,13 @@ export function HierarchyDiagram({
                           projectId={projectId}
                           roleVersionId={roleVersionId ?? null}
                         />
-                        <span className="hierarchy-node-detail">
-                          {relatedEvents.length} événement{relatedEvents.length === 1 ? "" : "s"}{" "}
-                          récent{relatedEvents.length === 1 ? "" : "s"}
-                        </span>
+                        {events ? (
+                          <span className="hierarchy-node-detail">
+                            {relatedEvents.length === 0
+                              ? "Aucun événement récent"
+                              : `${String(relatedEvents.length)} événement${relatedEvents.length === 1 ? "" : "s"} récent${relatedEvents.length === 1 ? "" : "s"}`}
+                          </span>
+                        ) : null}
                         {invocationCount !== undefined ? (
                           <span
                             className="hierarchy-node-detail"
@@ -275,16 +283,16 @@ export function HierarchyDiagram({
                           className="hierarchy-link-badge"
                           data-hierarchy-link={node.id}
                           aria-pressed={selected?.kind === "link" && selected.id === node.id}
-                          aria-label={`Lien de ${parent.name} à ${name}`}
+                          aria-label={`Lien de ${parent.name} à ${name}${linkActivityLabel ? ` · ${linkActivityLabel}` : ""}`}
                           onClick={() => {
                             onSelect({ kind: "link", id: node.id, parentId: parent.node.id });
                           }}
                         >
                           <span aria-hidden="true">↳</span> {parent.name}
-                          {linkEvents.length > 0 ? (
+                          {linkActivityLabel ? (
                             <span title="Événements récents qui concernent les deux agents">
                               {" "}
-                              · {linkEvents.length} événement{linkEvents.length === 1 ? "" : "s"}
+                              · {linkActivityLabel}
                             </span>
                           ) : null}
                         </button>

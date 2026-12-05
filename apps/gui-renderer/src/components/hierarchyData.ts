@@ -297,6 +297,7 @@ export function eventRelatesToAgent({ envelope }: TimelineEventItem, agentId: st
     envelope.payload.source_agent_id,
     envelope.payload.target_agent_id,
     envelope.payload.sender_agent_id,
+    envelope.payload.subject_kind === "agent" ? envelope.payload.subject_id : null,
     envelope.actor_ref === `agent:${agentId}` ? agentId : null,
   ].includes(agentId);
 }

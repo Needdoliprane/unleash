@@ -158,28 +158,26 @@ function ScopedHierarchyPanel({
       : page.items;
   }, [ancestorsRead, demoAgents, globalRequest, page]);
 
-  const focusedAgent = allAgents.find(({ node }) => node.id === focusedAgentId);
-  const visibleAgents = focusedAgent
-    ? withVisibleAncestors(
-        [
-          focusedAgent,
-          ...allAgents
-            .filter(({ node }) => node.parentId === focusedAgent.node.id)
-            .slice(0, GRAPH_AGENTS_PER_LEVEL),
-        ],
-        allAgents,
-      )
-    : withVisibleAncestors(
-        HIERARCHY_LEVELS.flatMap((level) =>
-          allAgents.filter(({ node }) => node.level === level).slice(0, GRAPH_AGENTS_PER_LEVEL),
-        ),
-        allAgents,
-      );
   const event =
     selection?.kind === "event" &&
     (!activity.streamId || selection.item.envelope.stream_id === activity.streamId)
       ? selection.item
       : null;
+  const eventAgents = event
+    ? allAgents.filter(({ node }) => eventRelatesToAgent(event, node.id))
+    : [];
+  const focusedAgent = allAgents.find(({ node }) => node.id === focusedAgentId);
+  const graphAgents = focusedAgent
+    ? [
+        focusedAgent,
+        ...allAgents
+          .filter(({ node }) => node.parentId === focusedAgent.node.id)
+          .slice(0, GRAPH_AGENTS_PER_LEVEL),
+      ]
+    : HIERARCHY_LEVELS.flatMap((level) =>
+        allAgents.filter(({ node }) => node.level === level).slice(0, GRAPH_AGENTS_PER_LEVEL),
+      );
+  const visibleAgents = withVisibleAncestors([...graphAgents, ...eventAgents], allAgents);
   const agent =
     selection?.kind === "event"
       ? event &&
@@ -195,15 +193,12 @@ function ScopedHierarchyPanel({
       : null;
 
   function activate(target: Selection) {
-    if (compactOrganization && target.kind === "event") {
-      const related =
-        allAgents.find(({ node }) => node.id === target.item.envelope.aggregate_id) ??
-        allAgents.find(({ node }) => node.id === target.item.envelope.payload.agent_id) ??
-        allAgents.find(({ node }) => eventRelatesToAgent(target.item, node.id));
-      if (related) {
-        if (organizationDetails.current) organizationDetails.current.open = true;
-        setFocusedAgentId(related.node.id);
-      }
+    if (
+      compactOrganization &&
+      target.kind === "event" &&
+      allAgents.some(({ node }) => eventRelatesToAgent(target.item, node.id))
+    ) {
+      setOrganizationOpen(true);
     }
     const current = document.activeElement;
     if (
@@ -258,14 +253,8 @@ function ScopedHierarchyPanel({
           agents={visibleAgents}
           rolePolicyReader={!compactOrganization || organizationOpen ? rolePolicyReader : null}
           selected={selection?.kind === "event" ? null : selection}
-          highlightedIds={
-            event
-              ? allAgents
-                  .filter(({ node }) => eventRelatesToAgent(event, node.id))
-                  .map(({ node }) => node.id)
-              : []
-          }
-          events={activity.events}
+          highlightedIds={eventAgents.map(({ node }) => node.id)}
+          events={activity.state === "ready" ? activity.events : null}
           invocations={invocationsRead.state === "ready" ? invocationsRead.data : null}
           mission={mission}
           onSelect={activate}
