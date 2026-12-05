@@ -148,6 +148,28 @@ describe("Rapports projetés par le daemon", () => {
     expect(screen.getByText(PROJECT)).not.toBeVisible();
   });
 
+  it("V2-41 ouvre le formulaire depuis son libellé complet sans demander de réparation", async () => {
+    const user = userEvent.setup();
+    const fixture = transport(false);
+    render(<ReportsSpace transport={fixture} />);
+
+    await screen.findByTestId("markdown-ast-report");
+    const actions = screen.getByRole("region", { name: "Actions pour le rapport sélectionné" });
+    const summary = within(actions).getByText("Réparation d’automatisation", { selector: "summary" });
+    expect(summary).toHaveAccessibleName("Réparation d’automatisation");
+    const request = within(actions).getByText("Demander une réparation");
+    expect(request).not.toBeVisible();
+
+    await user.click(summary);
+    expect(request).toBeVisible();
+    expect(summary).toHaveFocus();
+
+    await user.click(summary);
+    expect(request).not.toBeVisible();
+    expect(summary).toHaveFocus();
+    expect(fixture.commands("RepairAutomation")).toHaveLength(0);
+  });
+
   it("montre le verdict du daemon et les mesures avant et après, avec les empreintes repliées", async () => {
     const user = userEvent.setup();
     const fixture = transport(true);

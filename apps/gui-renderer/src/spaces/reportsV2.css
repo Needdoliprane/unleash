@@ -47,3 +47,17 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+@media (max-width: 580px) {
+  .reports-space .catalog-details > summary {
+    display: block;
+  }
+
+  .reports-space .catalog-details > summary::before {
+    /* Let wrapped labels use the full width after the first line. */
+    display: inline-block;
+    inline-size: 0.45rem;
+    margin-inline-end: var(--space-3);
+    vertical-align: 0.1em;
+  }
+}
