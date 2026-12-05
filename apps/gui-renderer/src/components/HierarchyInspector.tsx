@@ -28,6 +28,7 @@ import {
   eventRelatesToAgent,
   type HierarchyAgent,
 } from "./hierarchyData";
+import { rolePolicyLabel, useRoleModelPolicy, type RolePolicyReader } from "./useRoleModelPolicy";
 
 export type HierarchyMission = {
   id: string;
@@ -41,13 +42,13 @@ export type HierarchyMission = {
 function decodeTerminals(value: unknown) {
   return decodeRecordList(value, ["items"]).flatMap((row) => {
     const id = readOptionalString(row, "terminal_id");
-    const agentId = readOptionalString(row, "owner_agent_id");
-    return id && agentId
+    const missionId = readOptionalString(row, "mission_id");
+    return id && missionId
       ? [
           {
             id,
-            agentId,
-            missionId: readOptionalString(row, "mission_id"),
+            ownerAgentId: readOptionalString(row, "owner_agent_id"),
+            missionId,
             name: readString(row, "purpose_key", "Terminal"),
             state: readString(row, "state", "unknown"),
           },
@@ -78,6 +79,7 @@ export function HierarchyInspector({
   mission,
   attempt,
   demo,
+  rolePolicyReader,
   command,
   freshAgents,
   feedback,
@@ -97,6 +99,7 @@ export function HierarchyInspector({
   mission: HierarchyMission | null;
   attempt: number;
   demo: boolean;
+  rolePolicyReader: RolePolicyReader | null;
   command: ReturnType<typeof useSpaceCommand>;
   freshAgents: boolean;
   feedback: ReactNode;
@@ -143,8 +146,11 @@ export function HierarchyInspector({
     [agentId, agentReq, projectId],
   );
   const terminalsReq = useMemo<GuiQueryInput | null>(
-    () => (agentReq && projectId ? { project_id: projectId, payload: { page_size: 50 } } : null),
-    [agentReq, projectId],
+    () =>
+      agentReq && projectId
+        ? { project_id: projectId, payload: { agent_id: agentId, page_size: 50 } }
+        : null,
+    [agentId, agentReq, projectId],
   );
   const agentRead = useIpcRead(transport, "GetAgent", agentReq, decodeAgentDetail, attempt);
   const invocationsRead = useIpcRead(
@@ -169,11 +175,18 @@ export function HierarchyInspector({
       : null;
   const revision = detail?.revision ?? null;
   const sessionId = detail?.sessionId ?? null;
+  const roleVersionId = detail ? detail.roleVersionId : agent?.roleVersionId;
+  const policy = useRoleModelPolicy(
+    detail ? rolePolicyReader : null,
+    projectId,
+    detail?.roleVersionId ?? null,
+  );
+  const policyLabel =
+    rolePolicyReader && agentReq && !detail
+      ? rolePolicyLabel({ kind: agentRead.state === "loading" ? "loading" : "unavailable" })
+      : rolePolicyLabel(policy);
   const mutationBlocked = isOrchestrationCommandLocked(command.state);
-  const terminals =
-    terminalsRead.state === "ready"
-      ? terminalsRead.data.filter((terminal) => terminal.agentId === agentId)
-      : [];
+  const terminals = terminalsRead.state === "ready" ? terminalsRead.data : [];
   const relatedEvents = agentId
     ? recentEvents.filter((item) => eventRelatesToAgent(item, agentId))
     : [];
@@ -268,12 +281,16 @@ export function HierarchyInspector({
             <dt>État d’activité</dt>
             <dd>{formatEnumLabel(agent.node.logicalState)}</dd>
           </div>
-          {detail?.roleVersionId || agent.roleVersionId ? (
+          {roleVersionId ? (
             <div>
               <dt>Version du rôle publié</dt>
-              <dd>{detail?.roleVersionId ?? agent.roleVersionId}</dd>
+              <dd>{roleVersionId}</dd>
             </div>
           ) : null}
+          <div>
+            <dt>Politique modèle du rôle</dt>
+            <dd>{policyLabel}</dd>
+          </div>
           {linkedMission ? (
             <div>
               <dt>Mandat</dt>
@@ -362,7 +379,15 @@ export function HierarchyInspector({
           <ul className="space-list">
             {terminals.map((terminal) => (
               <li key={terminal.id} className="space-list-row">
-                <strong>{terminal.name}</strong>
+                <div>
+                  <strong>{terminal.name}</strong>
+                  {terminal.ownerAgentId !== agentId ? (
+                    <div className="space-muted">
+                      Terminal de la mission
+                      {mission?.id === terminal.missionId ? ` ${mission.title}` : ""}
+                    </div>
+                  ) : null}
+                </div>
                 <span>{formatEnumLabel(terminal.state)}</span>
                 {onOpenTerminal ? (
                   <Button

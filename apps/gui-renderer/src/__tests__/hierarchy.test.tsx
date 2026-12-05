@@ -340,6 +340,8 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
             project_id: PROJECT,
             session_id: null,
             revision: 8,
+            role_version_id:
+              AGENTS.find(({ agent_id }) => agent_id === payload.agent_id)?.role_version_id ?? null,
           }),
         GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [ASSIGNMENT] }),
         ListInvocations: okQuery({ items: [] }),

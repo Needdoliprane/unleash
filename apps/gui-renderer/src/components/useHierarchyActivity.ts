@@ -107,6 +107,7 @@ export function useHierarchyActivity(
           const agentChanged = events.some(
             ({ envelope }) =>
               envelope.event_type.startsWith("Agent") ||
+              envelope.event_type === "RoleVersionRevoked" ||
               typeof envelope.payload.agent_id === "string",
           );
           setLive((previous) => {

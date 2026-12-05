@@ -11,14 +11,36 @@ import {
   type HierarchyAgent,
   type InvocationRow,
 } from "./hierarchyData";
+import { rolePolicyLabel, useRoleModelPolicy, type RolePolicyReader } from "./useRoleModelPolicy";
 
 export type HierarchyTarget =
   { kind: "agent"; id: string } | { kind: "link"; id: string; parentId: string };
 
 type Point = { x: number; y: number; width: number; height: number };
 
+function CardModelPolicy({
+  descriptionId,
+  reader,
+  projectId,
+  roleVersionId,
+}: {
+  descriptionId: string;
+  reader: RolePolicyReader | null;
+  projectId: string | null;
+  roleVersionId: string | null;
+}) {
+  const policy = useRoleModelPolicy(reader, projectId, roleVersionId);
+  return (
+    <span className="hierarchy-node-detail" id={descriptionId}>
+      {policy.kind === "ready" ? "Politique modèle · " : ""}
+      {rolePolicyLabel(policy)}
+    </span>
+  );
+}
+
 export function HierarchyDiagram({
   agents,
+  rolePolicyReader = null,
   selected,
   highlightedIds = [],
   events = [],
@@ -28,6 +50,7 @@ export function HierarchyDiagram({
   onCreateAgent,
 }: {
   agents: readonly HierarchyAgent[];
+  rolePolicyReader?: RolePolicyReader | null;
   selected: HierarchyTarget | null;
   highlightedIds?: readonly string[];
   events?: readonly TimelineEventItem[];
@@ -147,7 +170,8 @@ export function HierarchyDiagram({
             <div className="hierarchy-tier-agents">
               {agents
                 .filter(({ node }) => node.level === level)
-                .map(({ node, name, governance, globalGovernance, roleVersionId }) => {
+                .map(({ node, name, governance, globalGovernance, roleVersionId, projectId }) => {
+                  const policyId = `${arrowId}-policy-${encodeURIComponent(node.id)}`;
                   const parent = agents.find((agent) => agent.node.id === node.parentId);
                   const relatedEvents = events.filter((item) => eventRelatesToAgent(item, node.id));
                   const invocationCount = invocations?.filter(
@@ -182,6 +206,7 @@ export function HierarchyDiagram({
                         type="button"
                         className="hierarchy-node"
                         aria-label={`Inspecter ${name} — ${level}`}
+                        aria-describedby={policyId}
                         aria-pressed={highlighted}
                         data-agent-id={node.id}
                         data-agent-level={level}
@@ -218,8 +243,14 @@ export function HierarchyDiagram({
                           <span className="hierarchy-node-detail">{node.role}</span>
                         ) : null}
                         {node.model && node.model !== "non renseigné" ? (
-                          <span className="hierarchy-node-detail">{node.model}</span>
+                          <span className="hierarchy-node-detail">Modèle · {node.model}</span>
                         ) : null}
+                        <CardModelPolicy
+                          descriptionId={policyId}
+                          reader={rolePolicyReader}
+                          projectId={projectId}
+                          roleVersionId={roleVersionId ?? null}
+                        />
                         <span className="hierarchy-node-detail">
                           {relatedEvents.length} événement{relatedEvents.length === 1 ? "" : "s"}{" "}
                           récent{relatedEvents.length === 1 ? "" : "s"}

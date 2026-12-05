@@ -21,6 +21,7 @@ import {
   withVisibleAncestors,
 } from "./hierarchyData";
 import { useHierarchyActivity } from "./useHierarchyActivity";
+import { createRolePolicyReader } from "./useRoleModelPolicy";
 import "./HierarchyPanel.css";
 
 const PAGE_SIZE = 100;
@@ -77,6 +78,7 @@ function ScopedHierarchyPanel({
   onOpenRun,
 }: Props) {
   const organizationDetails = useRef<HTMLDetailsElement>(null);
+  const [organizationOpen, setOrganizationOpen] = useState(false);
   const titleId = useId();
   const timelineTitleId = useId();
   const [selection, setSelection] = useState<Selection | null>(() =>
@@ -110,6 +112,10 @@ function ScopedHierarchyPanel({
     [cursor],
   );
   const agentsRead = useIpcRead(transport, "ListAgents", request, decodePage, effectiveAttempt);
+  const rolePolicyReader = useMemo(
+    () => (agentsRead.state === "ready" ? createRolePolicyReader(transport) : null),
+    [transport, agentsRead],
+  );
   const invocationsRequest = useMemo<GuiQueryInput | null>(
     () =>
       enabled && !demo && projectId ? { project_id: projectId, payload: { page_size: 100 } } : null,
@@ -250,6 +256,7 @@ function ScopedHierarchyPanel({
         ) : null}
         <HierarchyDiagram
           agents={visibleAgents}
+          rolePolicyReader={!compactOrganization || organizationOpen ? rolePolicyReader : null}
           selected={selection?.kind === "event" ? null : selection}
           highlightedIds={
             event
@@ -290,6 +297,10 @@ function ScopedHierarchyPanel({
         ref={organizationDetails}
         className="space-details"
         data-testid="overview-organization"
+        open={organizationOpen}
+        onToggle={(event) => {
+          setOrganizationOpen(event.currentTarget.open);
+        }}
       >
         <summary>
           {allAgents.length} {allAgents.length === 1 ? "agent chargé" : "agents chargés"} · N+2 :{" "}
@@ -432,6 +443,7 @@ function ScopedHierarchyPanel({
               mission={mission}
               attempt={effectiveAttempt}
               demo={demo}
+              rolePolicyReader={rolePolicyReader}
               command={command}
               freshAgents={agentsRead.state === "ready"}
               feedback={feedback}
