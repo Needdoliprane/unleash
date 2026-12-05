@@ -531,8 +531,11 @@ def readback_terminal_choices(session, socket, previous, require_observed_time=F
 
     def open_choices():
         if picker.get_attribute("aria-expanded") != "true":
+            button.evaluate("el => el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})")
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             button.click()
         expect(page.get_by_role("listbox")).to_be_visible()
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
 
     open_choices()
     session.capture_viewport("terminal-session-choices")
@@ -554,7 +557,19 @@ def readback_terminal_choices(session, socket, previous, require_observed_time=F
         expect(option).to_have_attribute("data-key", target["process_run_uuid"])
         option.click()
         expect(picker).to_have_value(label)
-        expect(page.locator(".terminal-emulator .xterm-rows")).to_contain_text(terminal["witness"])
+        mirror = page.locator("pre[aria-label='Journal textuel borné du terminal']")
+        expect(mirror).to_contain_text(terminal["witness"])
+        emulator = page.locator(".terminal-emulator")
+        # xterm's first paint is deferred when the emulator starts below the viewport.
+        emulator.scroll_into_view_if_needed()
+        expect(emulator).to_be_in_viewport()
+        page.wait_for_function(
+            r"""witness => Array.from(
+                document.querySelectorAll('.terminal-emulator .xterm-rows > div'),
+                row => row.textContent.replace(/\u00a0/g, ' '),
+            ).join('').includes(witness)""",
+            arg=terminal["witness"],
+        )
         observed_time = None
         if require_observed_time:
             assert target["state"] == "exited", target["state"]
