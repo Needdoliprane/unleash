@@ -15,6 +15,15 @@
 
 Les tests de fuzzing doivent cibler le parseur borné, les références et les calculs de profondeur sans déclencher de ressource réseau. Les tests de propriétés comparent compilation répétée à catalogue figé. Une future campagne de qualité NL évaluera séparément fidélité d'intention et taux de clarification ; elle ne pourra déclarer l'intention toujours correctement comprise. Les contrôles JSON de ce dossier ne constituent que validation documentaire préalable.
 
+Pour T-F006-003, lire `ListWorkflows` avec `visibility: "draft"` sur un magasin
+sans brouillon. Vérifier la présence de coordonnées d'action exactes depuis le
+catalogue Rust, indépendamment de `items` et de la pagination. Distinguer une
+action qualifiée du replay local, une action reconnue seulement à publication et
+le rendu indisponible avec sa raison. Refuser les champs inconnus, les versions
+nulles ou hors borne wire et les qualifications inventées. Relire le catalogue
+sans changement du watermark ni ajout d'état durable. L'interface n'invente
+aucune référence contractuelle ni aucun schéma d'entrée/sortie.
+
 Pour T-F006-002 et T-F006-010, valider un brouillon malformé et relire le rapport invalide avec watermark, puis corriger le brouillon. Vérifier que le rapport initial reste identique après correction et redémarrage et que le suivant porte la nouvelle révision. Dans un second projet également autorisé, vérifier que l’identité du brouillon et celle du rapport ne permettent pas de les lire. Un rapport invalide ne permet aucune publication.
 
 Pour T-F006-010, dériver un brouillon de la version publiée exacte dans le projet qui peut la réutiliser. Comparer les octets initiaux, la taille et le digest à la version d’origine, puis enregistrer une révision dont le texte diffère. Relire le brouillon et ses deux valeurs de digest après redémarrage. Rejouer la lecture par petites tranches sur une source de plus de 1 Mio, avec un caractère UTF-8 coupé par la frontière d’un bloc. Assembler les octets, vérifier les offsets et le digest, puis relire l’ancienne référence exacte tant que la révision est retenue. Vérifier le bloc vide à la fin et le refus d’un offset supérieur.

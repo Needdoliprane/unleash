@@ -348,6 +348,24 @@
       }
     },
     {
+      "if": { "properties": { "query_type": { "const": "DiscoverTerminals" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mission_id": { "type": ["string", "null"], "format": "uuid" },
+              "agent_id": { "type": ["string", "null"], "format": "uuid" },
+              "include_exited": { "type": ["boolean", "null"] },
+              "page_size": { "type": ["integer", "null"], "minimum": 1, "maximum": 200 },
+              "opaque_cursor": { "type": ["string", "null"], "pattern": "^offset:[0-9]+$" }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "query_type": { "const": "GetAgent" } } },
       "then": {
         "properties": {

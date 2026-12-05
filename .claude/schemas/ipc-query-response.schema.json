@@ -1144,8 +1144,20 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/wire_uint"
+        },
+        "approval_required": {
+          "const": true
+        },
+        "failure_code": {
+          "type": "string",
+          "pattern": "\\S"
         }
-      }
+      },
+      "if": { "required": ["failure_code"] },
+      "then": { "properties": { "state": { "const": "failed" } } }
     },
     "workflow_run_response": {
       "$ref": "#",
@@ -1158,6 +1170,119 @@
         },
         "result": {
           "$ref": "#/$defs/workflow_run_projection_response"
+        }
+      }
+    },
+    "registry_version_response": {
+      "$ref": "#",
+      "required": ["watermark"],
+      "properties": {
+        "watermark": { "type": "object" },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version_id", "entry_kind", "scope_kind", "namespace", "id", "version",
+            "schema_version", "content_hash", "status", "author_principal_id",
+            "discovery_receipt_id", "evaluation_report_id", "published_at_ms"
+          ],
+          "properties": {
+            "version_id": { "$ref": "#/$defs/uuid" },
+            "entry_kind": { "enum": ["role", "skill"] },
+            "scope_kind": { "enum": ["project", "global", "repository"] },
+            "namespace": { "type": "string" },
+            "id": { "type": "string" },
+            "version": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "schema_version": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "content_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "status": { "enum": ["published", "deprecated", "revoked"] },
+            "author_principal_id": { "type": "string" },
+            "discovery_receipt_id": { "$ref": "#/$defs/uuid" },
+            "evaluation_report_id": { "type": "string", "format": "uuid" },
+            "published_at_ms": { "type": "integer" },
+            "model_policy": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["policy_ref", "required_capabilities", "fallback_allowed"],
+              "properties": {
+                "policy_ref": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "version"],
+                  "properties": {
+                    "id": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$" },
+                    "version": { "$ref": "#/$defs/wire_uint", "minimum": 1 }
+                  }
+                },
+                "required_capabilities": { "type": "array", "items": { "type": "string" } },
+                "fallback_allowed": { "type": "boolean" }
+              }
+            }
+          },
+          "if": { "required": ["model_policy"] },
+          "then": {
+            "properties": {
+              "entry_kind": { "const": "role" },
+              "status": { "enum": ["published", "deprecated"] }
+            }
+          }
+        }
+      }
+    },
+    "workflow_action_catalogue_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id", "operation_version", "execution_support"],
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "not": { "pattern": "[^a-zA-Z0-9._-]" }
+        },
+        "operation_version": { "$ref": "#/$defs/wire_uint", "minimum": 1 },
+        "execution_support": {
+          "enum": ["qualified_local_replay", "publication_only", "unavailable"]
+        },
+        "unavailable_reason": { "type": "string", "pattern": "\\S" }
+      },
+      "if": { "properties": { "execution_support": { "const": "unavailable" } } },
+      "then": { "required": ["unavailable_reason"] },
+      "else": { "not": { "required": ["unavailable_reason"] } }
+    },
+    "list_workflows_response": {
+      "$ref": "#",
+      "required": ["watermark"],
+      "properties": {
+        "watermark": { "type": "object" },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["items"],
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["workflow_id", "workflow_version_id", "version", "status", "digest"],
+                "properties": {
+                  "workflow_id": { "type": "string" },
+                  "workflow_version_id": { "type": "string", "minLength": 1 },
+                  "version": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+                  "status": {
+                    "enum": ["published", "qualification_only", "deprecated", "revoked", "draft"]
+                  },
+                  "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                }
+              }
+            },
+            "next_cursor": { "type": "string" },
+            "action_catalogue": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/workflow_action_catalogue_entry" }
+            }
+          }
         }
       }
     },
@@ -2250,6 +2375,9 @@
               "definition_node_id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "duration_ms": {
+                "$ref": "#/$defs/wire_uint"
               },
               "outputs": {
                 "oneOf": [

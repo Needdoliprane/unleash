@@ -165,6 +165,8 @@ Le démarrage du chat V2 a révélé deux frontières à qualifier. Un double HT
 
 Le polling de qualification a rencontré l’identifiant attendu alors que la sonde était encore en cours. Le test du popover couvre maintenant la succession `pending` puis `succeeded`. Sur le vrai daemon, le même parcours a affiché le résultat terminal avant l’envoi de la question.
 
+La première vérification TUI acceptait le code brut du daemon. Le profil Ollama affichait ainsi `succeeded · inventory` sans nommer le modèle détecté. La régression contrôle le texte lu à l’écran, l’identité de la sonde qui a produit l’inventaire et le détail technique du refus. Le parcours PTY exerce aussi deux profils dont la sonde a réellement été refusée. [Revue de parité du 5 décembre](../state/goals/g0016-gui-ux-redesign-v2/journal.md#5-décembre--revue-de-parité-et-parcours-longs-sur-eb9247d1).
+
 ## RETEX-020 — Vérifier l’action « Ajuster à la vue » jusque dans le graphe
 
 Sur un run de 200 étapes, les mesures de contraste et de largeur passaient aux seize variantes tandis que le cadrage réduisait les nœuds à une fraction de pixel. La revue des images a découvert le défaut. La recette vérifie désormais la présence d’un nœud dans la partie visible après cadrage, le clic qui ouvre son inspecteur et la possibilité d’atteindre les autres étapes. Elle vérifie aussi qu’un graphe court, arêtes comprises, tient entièrement dans le canevas. Une vue partielle signale son échelle et conserve le défilement.

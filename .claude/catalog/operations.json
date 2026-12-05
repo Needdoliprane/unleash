@@ -702,7 +702,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Causalité, séquence, génération, propriétaire et offsets ; run mécanique/supervisé, checkpoints, lignes, effets, appels permis/refusés et décisions. Avec `result_ref`, GetCommandReceipt relit l’acquisition exacte ou l’attestation historique F011 selon la [référence du reçu](ipc-and-apis.md#receipt-et-erreurs). Le reçu de disposition se lit sans `result_ref`. Les logs ne remplacent pas le verdict d’assertion.",
+      "description": "Causalité, séquence, génération, propriétaire et offsets ; run mécanique/supervisé, checkpoints, lignes, effets, appels permis/refusés et décisions. Avec `result_ref`, GetCommandReceipt relit l’acquisition exacte ou l’attestation historique F011 selon la [référence du reçu](ipc-and-apis.md#receipt-et-erreurs). Le reçu de disposition se lit sans `result_ref`. Les logs ne remplacent pas le verdict d’assertion. Le filtre optionnel agent_id retourne, dans le projet autorisé, les terminaux de cet agent et ceux de ses missions actives au sens de l’affectation.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Activity 01–05 + AUTOMATION-05"
@@ -1520,7 +1520,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Instructions/contrats complets, noms qualifiés et résolution, digests, évaluations, permissions et export. `list` est une recherche sans terme dans un scope explicite.",
+      "description": "Instructions/contrats complets, noms qualifiés et résolution, digests, évaluations, permissions et export. `list` est une recherche sans terme dans un scope explicite. Le champ optionnel model_policy décrit la politique vérifiée de cette version du rôle.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Skills/rôles 01–05"
@@ -1540,7 +1540,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`. steps et steps_coverage exposent les étapes persistées, leur définition, itération, tentative et état ; terminal_observation conserve un arrêt sans étape.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`. steps et steps_coverage exposent les étapes persistées, leur définition, itération, tentative et état ; terminal_observation conserve un arrêt sans étape. Les faits de durée, d’approbation en attente et de motif d’échec nécessitent les observations du daemon pour l’étape exacte.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -2245,7 +2245,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification. Pour un brouillon dérivé, `GetWorkflowDraft` fournit la filiation et une référence de texte autorisée lisible par `ReadArtifact`. Avec la visibilité draft, action_catalogue décrit les opérations versionnées reconnues à la publication et leur prise en charge par le worker local.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"

@@ -77,6 +77,12 @@ de l’invocation.
 
 Le détail d’un compte ou d’une politique est filtré selon le mandat, y compris dans Settings. L’absence d’accès donne NotFoundOrHidden ou CapabilityDenied selon le contrat, sans fuite du nom d’une ressource cachée. Les noms wire de cette table s’ajoutent au catalogue IPC commun ; aucune famille CLI n’autorise un accès direct SQL.
 
+Le catalogue des actions apparaît dans `ListWorkflows` pour la visibilité `draft`, y compris quand le projet ne possède encore aucun brouillon. Chaque entrée donne une opération versionnée et distingue sa publication de la prise en charge par le worker local. L’éditeur utilise ce catalogue pour proposer les opérations. Le [contrat des brouillons](../features/F006-workflow-compiler/interfaces.md) précise les informations disponibles pour leurs entrées et sorties.
+
+Le détail de `GetRun` présente la durée d’une tentative lorsque ses deux événements sont conservés, l’approbation humaine encore attendue et le motif d’échec rattaché à l’étape. La [projection du run](../features/F005-workflow-engine/interfaces.md) précise les conditions d’omission de chaque champ. La [lecture de la version de rôle](../features/F007-skill-studio-registry/interfaces.md) expose la politique modèle déclarée dans cette version lorsque le registre peut la vérifier.
+
+`DiscoverTerminals` accepte un filtre d’agent dans le projet autorisé. Il permet de lire les terminaux appartenant à cet agent et ceux qui sont liés à une mission à laquelle il est effectivement affecté. Le client indique la nature de la relation avec le terminal.
+
 Dans Workflows, [`ListRuns`](../features/F005-workflow-engine/interfaces.md#liste-des-runs-par-projet) liste les résumés durables et la version engagée des runs visibles du projet demandé. `GetRun` ouvre le détail sous le même projet et l’identité exacte du run.
 
 ## Drafts, diff, exports et authentification

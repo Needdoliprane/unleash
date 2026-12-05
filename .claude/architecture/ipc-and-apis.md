@@ -74,6 +74,14 @@ Le patch facultatif `model_policy_version` de `SetSettings` et la projection `Re
 
 Cette table synthétise les façades. Le [catalogue client complet](client-operation-catalog.md) détaille lectures, drafts, évaluations, authentification, configuration et exports des 58 groupes de parité. F019 possède exactement 11 commandes et 5 lectures propres ; ses runs réutilisent les verbes communs. Ses noms et arguments structurants font partie du même contrat public ; les features détaillent les objets métier. Une équipe ne doit pas créer un second verbe public pour contourner revision/permission. Une requête n'écrit aucun objet durable : SearchSkills et SearchRoles restituent des candidats sans reçu ; un DiscoveryReceipt naît seulement de RecordDiscoveryDecision, après DiscoverResources.
 
+`ListWorkflows` avec `visibility: "draft"` fournit aussi le catalogue descriptif
+optionnel `action_catalogue` défini par [F006](../features/F006-workflow-compiler/interfaces.md#catalogue-descriptif-pour-lédition-visuelle).
+Il est disponible sans brouillon et indépendamment de la pagination. Les
+coordonnées exactes d'opération et leur `execution_support` distinguent la
+reconnaissance à publication, le replay local qualifié et une implémentation
+indisponible. Cette donnée de lecture commune aux clients ne confère aucun droit,
+ne choisit aucun contrat et ne change ni les capacités du runtime ni la validation.
+
 ## Sources de Run et préparation guidée
 
 Le payload CreateRun porte un objet `source` discriminé par `source.kind` (`workflow_version` ou `automation_version`), avec la référence exacte `source.id`, `source.version` et `source.digest`. Pour `automation_version`, `source` ajoute `data_revision_ref` (AutomationDataRevision) et `automation_mode` ; paramètres et limites restent dans le payload ; le daemon dérive la politique effective et le workflow publié du mode. Le profil `unleash.workflow.v1.1` ajoute les feuilles action au même reducer ; les définitions v1 restent versionnées séparément. GetClientCapabilities annonce les variantes et versions de schéma supportées. Un ancien client ne dégrade pas silencieusement une automation en tâche agente. Start/Pause/Resume/Cancel et GetRun conservent la machine d’état commune, les receipts, les barrières de succession et les résultats inconnus. `predecessor_run_id` est facultatif : un successeur exige un prédécesseur terminal (sinon ResourceBusy/PREDECESSOR_NOT_TERMINAL, retry_class=after_refresh) et un Run a au plus un successeur direct (sinon InvalidArgument/SUCCESSOR_EXISTS). `selection_reason` et la version résolue sont engagés dans RunCreated ; aucune migration de Run en place n'existe en V1 ([ADR-04](adr/ADR-04-workflow-semantics.md), Q-03).

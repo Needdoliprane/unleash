@@ -31,6 +31,33 @@ La révision initiale engage les octets UTF-8 exacts de la définition publiée,
 
 Le [payload de lecture](../../examples/ipc-read-workflow-draft-artifact-query.json) porte `artifact_ref`, `offset_bytes` à partir de zéro et `limit_bytes` de 1 à 1 048 576. La [réponse](../../examples/ipc-read-workflow-draft-artifact-response.json) rend le projet, la même référence, l’offset, `data_base64` et `next_offset_bytes` au watermark de lecture. Elle encode les octets contigus jusqu’à la limite ou la fin de l’objet. Un bloc peut couper un caractère UTF-8. Le client assemble les octets et vérifie le digest avant de décoder le texte. À la fin, `next_offset_bytes` vaut `null`. Un offset égal à la taille rend un bloc vide terminal. Un offset supérieur est refusé `InvalidArgument` après résolution autorisée. Le texte et les offsets sont indépendants de l’ordre des requêtes.
 
+### Catalogue descriptif pour l'édition visuelle
+
+La lecture existante `ListWorkflows` avec `visibility: "draft"` expose le champ
+optionnel `action_catalogue`, y compris quand `items` est vide. Sa pagination ne
+filtre pas ce catalogue. Chaque entrée fermée porte `operation_id`, le numéro
+exact `operation_version` et `execution_support`. Cette projection est produite
+par Rust à partir du catalogue accepté à la publication, croisé avec les capacités
+du replay intégré et le contrôle de disponibilité de son implémentation. Le client
+ne dérive pas les actions disponibles du texte d'un brouillon et ne maintient pas
+une liste de repli.
+
+`qualified_local_replay` indique que l'opération exacte appartient aux capacités
+du replay local et dispose de son implémentation ; `publication_only` signifie
+que la publication la reconnaît, sans qualification sur ce chemin de replay ;
+`unavailable` indique une implémentation indisponible et exige
+`unavailable_reason`. Aucun de ces états ne confère une autorisation d'exécution,
+ne prouve un run réussi ni ne dispense de validation du brouillon. En particulier,
+`demo.data.render` v1 reste indisponible faute de producteur de rendu local.
+
+Les autorités actuelles ne relient pas chaque opération à un profil de contrat
+et à ses schémas : ces informations ne sont pas inventées par la projection.
+Le contrat exact et les entrées/sorties engagées restent des choix explicites à
+partir du registre ou de la définition, avec leur disponibilité visible. Le
+[schéma de réponse](../../schemas/ipc-query-response.schema.json) distingue
+`list_workflows_response` et `workflow_action_catalogue_entry`. Cette lecture
+est commune aux clients GUI, TUI et CLI et n'écrit aucun état durable.
+
 ## Rapport de validation
 
 `ValidateWorkflowDraft` exige le projet dans l’enveloppe, un nouvel UUID de rapport dans `aggregate_id` et `expected_revision = 0`. Le [payload fermé](../../schemas/ipc-command.schema.json) porte `draft_id`, `draft_revision` et `catalogue_snapshot_ref`. La révision du brouillon est positive et distincte de celle du rapport. La clé `catalogue_snapshot_ref` est obligatoire. Avec `null`, le daemon fige le catalogue local applicable et autorisé pour le projet avant de compiler. Avec une référence fermée `{schema_version: 1, digest}`, il résout exactement ce catalogue et contrôle son éligibilité dans le projet, sans utiliser un autre catalogue en cas de refus.

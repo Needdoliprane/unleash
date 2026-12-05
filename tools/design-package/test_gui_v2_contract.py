@@ -40,7 +40,12 @@ class GuiV2ContractTests(unittest.TestCase):
                 registry=registry,
                 format_checker=FormatChecker(),
             )
-            for name in ("conversation_detail_response", "workflow_run_response", "agent_projection_response", "read_settings_chat_default_response", "agent_list_response", "provider_profile_detail_response")
+            for name in (
+                "conversation_detail_response", "workflow_run_response", "agent_projection_response",
+                "read_settings_chat_default_response", "agent_list_response",
+                "provider_profile_detail_response", "list_workflows_response",
+                "registry_version_response",
+            )
         }
 
     def assert_rejected(self, validator, document, patch):
@@ -132,7 +137,7 @@ class GuiV2ContractTests(unittest.TestCase):
             lambda doc: doc["result"]["steps"][0].update(iteration_vector=[4294967296]),
             lambda doc: doc["result"]["steps"][0].update(state="active"),
             lambda doc: doc["result"]["steps"][0].update(revision=9007199254740992),
-            lambda doc: doc["result"]["steps"][0].update(duration_ms=10),
+            lambda doc: doc["result"]["steps"][0].update(estimated_duration_ms=10),
             lambda doc: doc["result"].update(steps=doc["result"]["steps"] * 1001),
         ):
             self.assert_rejected(validator, document, patch)
@@ -152,6 +157,31 @@ class GuiV2ContractTests(unittest.TestCase):
             lambda doc: doc["result"]["terminal_observation"].update(step_id=doc["result"]["run_id"]),
         ):
             self.assert_rejected(validator, document, patch)
+
+    def test_run_step_accommodates_only_exact_optional_facts(self):
+        document = read_document("examples/ipc-get-run-steps-response.json")
+        validator = self.responses["workflow_run_response"]
+        step = document["result"]["steps"][0]
+        step.update(state="failed", duration_ms=0, failure_code="CONTRACT_VIOLATION")
+        validator.validate(document)
+        for key, value in (
+            ("duration_ms", -1),
+            ("duration_ms", 9007199254740992),
+            ("duration_ms", None),
+            ("duration_ms", 1.5),
+            ("state", "succeeded"),
+            ("failure_code", " "),
+            ("failure_code", None),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assert_rejected(validator, document, lambda doc: doc["result"]["steps"][0].update({key: value}))
+        step.pop("duration_ms")
+        step.pop("failure_code")
+        step.update(state="waiting_evidence", approval_required=True)
+        validator.validate(document)
+        for value in (False, None, "true", 1):
+            with self.subTest(approval_required=value):
+                self.assert_rejected(validator, document, lambda doc: doc["result"]["steps"][0].update(approval_required=value))
 
     def test_bootstrap_agent_requires_its_closed_human_authority_payload(self):
         document = read_document("examples/ipc-bootstrap-project-leader.json")
@@ -282,9 +312,67 @@ class GuiV2ContractTests(unittest.TestCase):
         validator = self.responses["workflow_run_response"]
         validator.validate(document)
         action["definition_node_id"] = "observe_0"
+        action["duration_ms"] = 0
         validator.validate(document)
         self.assert_rejected(validator, document, lambda doc: doc["result"]["replay_actions"][0].update(definition_node_id=""))
         self.assert_rejected(validator, document, lambda doc: doc["result"]["replay_actions"][0].update(node_inferred=True))
+        for value in (None, -1, 9007199254740992):
+            self.assert_rejected(validator, document, lambda doc: doc["result"]["replay_actions"][0].update(duration_ms=value))
+
+    def test_list_workflows_catalogue_has_explicit_closed_execution_support(self):
+        document = read_document("examples/ipc-get-run-steps-response.json")
+        validator = self.responses["list_workflows_response"]
+        document["result"] = {"items": []}
+        validator.validate(document)
+        catalogue = []
+        document["result"]["action_catalogue"] = catalogue
+        validator.validate(document)
+        catalogue.append({
+            "operation_id": "demo.data.observe",
+            "operation_version": 1,
+            "execution_support": "qualified_local_replay",
+        })
+        validator.validate(document)
+        for key, value in (
+            ("operation_id", ""),
+            ("operation_id", "demo.data.observe\n"),
+            ("operation_version", 0),
+            ("execution_support", "unavailable"),
+            ("unavailable_reason", "mode non disponible"),
+            ("provider_override", True),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assert_rejected(
+                    validator, document, lambda doc: doc["result"]["action_catalogue"][0].update({key: value}),
+                )
+        catalogue[0].update(execution_support="unavailable", unavailable_reason="Opération retirée")
+        validator.validate(document)
+
+    def test_registry_version_model_policy_is_closed_and_specific_to_a_retained_role(self):
+        document = read_document("examples/ipc-get-run-steps-response.json")
+        validator = self.responses["registry_version_response"]
+        identity = document["result"]["run_id"]
+        document["result"] = {
+            "version_id": identity, "entry_kind": "role", "scope_kind": "project",
+            "namespace": identity, "id": "role.fixture", "version": 1, "schema_version": 2,
+            "content_hash": "sha256:" + "a" * 64, "status": "published",
+            "author_principal_id": "uid:fixture", "discovery_receipt_id": identity,
+            "evaluation_report_id": identity, "published_at_ms": 1800000000000,
+        }
+        validator.validate(document)
+        document["result"]["model_policy"] = {
+            "policy_ref": {"id": "native.fixture", "version": 1},
+            "required_capabilities": [], "fallback_allowed": False,
+        }
+        validator.validate(document)
+        for patch in (
+            lambda doc: doc["result"].update(entry_kind="skill"),
+            lambda doc: doc["result"].update(status="revoked"),
+            lambda doc: doc["result"].update(model_policy=None),
+            lambda doc: doc["result"]["model_policy"].update(provider_override=True),
+            lambda doc: doc["result"]["model_policy"]["policy_ref"].update(version=0),
+        ):
+            self.assert_rejected(validator, document, patch)
 
     def test_profile_locality_is_declared_and_probe_failure_is_separate(self):
         document = read_document("examples/ipc-provider-profile-detail-v2-response.json")

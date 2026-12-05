@@ -100,11 +100,17 @@ Une évaluation F019 utilise le Run commun de source workflow_version avec purpo
 
 Chaque élément fermé contient `step_id`, `definition_node_id`, `iteration_vector`, `step_attempt`, `state` et `revision`, avec `iteration_id` optionnel. Les composantes du vecteur et la tentative sont des uint32, la tentative commence à 1. Les états observés sont `ready`, `queued`, `running`, `waiting_evidence`, `awaiting_decision`, `blocked`, `succeeded`, `failed` et `cancelled`. Les références et révisions sont celles des lignes durables du run autorisé dans le projet de l'enveloppe.
 
-Un arrêt terminal d'entrée qui ne matérialise aucune étape peut fournir `terminal_observation`. Cette forme fermée porte `event_id`, `event_type=RunTerminated`, `definition_node_id`, `state`, `observed_at_ms` et `revision`, plus `code` et `message` optionnels. Elle provient exclusivement de l'événement complet de ce run et de ce projet. Aucun identifiant d'étape ou durée n'est déduit de cet arrêt.
+Les champs optionnels `duration_ms`, `approval_required` et `failure_code` proviennent de la même lecture transactionnelle. La durée retrace un début et une fin conservés dans le journal pour la même tentative de tâche ou le même bail de worker de rejeu. Elle vaut un entier JSON exact positif ou nul. Un événement absent, élagué ou relié à une autre tentative laisse la durée absente. La lecture omet aussi la durée si l'horloge de fin précède celle de début.
+
+`approval_required` vaut `true` tant qu'une action durable du même projet, run et step attend l'accord humain. L'état `awaiting_decision` décrit la décision d'étape. `failure_code` est le motif durable d'un échec relié à l'activation exacte, par le lien causal de clôture de la tâche ou les identifiants d'étape et de worker du rejeu. Ces champs sont omis en l'absence de preuve.
+
+`terminal_observation` projette l’événement complet `RunTerminated` de ce run et de ce projet lorsqu’il désigne un nœud de la définition engagée. Cette forme fermée porte `event_id`, `event_type=RunTerminated`, `definition_node_id`, `state`, `observed_at_ms` et `revision`, plus `code` et `message` optionnels. Le champ `code` lit le code de l’événement ou son motif en l’absence de code. Un arrêt d’entrée peut ainsi être observé sans activation. Une garde d’achèvement peut fermer le run en échec après une étape réussie.
 
 Le graphe relie les observations à la définition engagée. Les étapes absentes, les observations non appariables et la couverture tronquée restent visibles comme limites. Les temps d'étape qui ne sont pas persistés restent absents.
 
 Chaque action mécanique projetée peut aussi porter `replay_actions[].definition_node_id`. Cette coordonnée provient du `leaf_id` déclaré par le driver dans l'événement durable `ActionDispatchStarted`, pour les mêmes action, run et étape. Elle est absente si l'événement complet n'est plus conservé ou si la coordonnée n'est pas attestée. La clé `provider_idempotency_key` n'est jamais analysée pour fabriquer cette liaison. L'état durable de l'action reste lisible lorsque cette provenance a été élaguée.
+
+`replay_actions[].duration_ms` retrace une paire complète `ActionDispatchStarted` et `ActionObservedSuccess` ou `ActionObservedFailure` de la même action dans le même flux. Une issue réconciliée sans observation appariable laisse le temps absent.
 
 
 ### Sorties observées des actions replay (V2)
