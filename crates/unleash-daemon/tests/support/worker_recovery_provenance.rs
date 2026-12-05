@@ -34,7 +34,7 @@ pub(super) fn checkpoint_proof(
             })
             .await
             .unwrap();
-        serde_json::from_str(response.result["content"].as_str().unwrap()).unwrap()
+        serde_json::from_str(response.result.get("content").unwrap().as_str().unwrap()).unwrap()
     })
 }
 
@@ -104,9 +104,24 @@ fn an_admission_with_no_launch_preparation_is_really_never_started() {
     );
     drop(statement);
     let proof = checkpoint_proof(&runtime, &handle, &reader, grant.unit.id());
-    assert_eq!(proof["verification"], "prior_epoch_never_started");
-    assert_eq!(proof["never_started"], true);
-    assert!(proof["start_sequence"].is_null());
+    assert_eq!(
+        proof
+            .get("verification")
+            .expect("checkpoint proof requires verification"),
+        "prior_epoch_never_started"
+    );
+    assert_eq!(
+        proof
+            .get("never_started")
+            .expect("checkpoint proof requires never_started"),
+        true
+    );
+    assert!(
+        proof
+            .get("start_sequence")
+            .expect("checkpoint proof requires start_sequence")
+            .is_null()
+    );
 
     drop(reader);
     runtime
@@ -150,7 +165,10 @@ fn missing_or_divergent_start_history_preserves_the_native_worker_hold() {
                         |row| row.get::<_, String>(0),
                     )?)
                     .unwrap();
-                    payload["prepared_sequence"] = serde_json::json!(start.sequence);
+                    *payload
+                        .get_mut("prepared_sequence")
+                        .expect("Started fixture requires prepared_sequence") =
+                        serde_json::json!(start.sequence);
                     tx.execute(
                         "UPDATE events SET payload_json=?1,payload_hash=?2 WHERE sequence=?3",
                         rusqlite::params![

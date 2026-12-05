@@ -19,5 +19,5 @@ fn t_v2_chat_default_absence_is_explicit_in_settings_snapshot() {
         value.get("chat_default_profile").is_some(),
         "ReadSettings must explicitly project the absence of a chat preference"
     );
-    assert_eq!(value["chat_default_profile"], Value::Null);
+    assert_eq!(value.get("chat_default_profile"), Some(&Value::Null));
 }

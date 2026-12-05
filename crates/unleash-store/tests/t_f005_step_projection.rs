@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! T-F005-008 / REQ-WF-008 — exact durable activations in GetRun.
+//! T-F005-008 / REQ-WF-008 — exact durable activations in `GetRun`.
 //! T-F005-009 / REQ-WF-009 — retained step identities after reopening.
 
 #![expect(
@@ -52,7 +52,9 @@ fn t_f005_008_step_projection_matches_persisted_activation_and_reopens() {
     let running = fixture.store.get_run_snapshot(RUN, project, None).unwrap();
     let running = serde_json::to_value(running.value).unwrap();
     let steps = running.get("steps").and_then(Value::as_array).unwrap();
-    assert_eq!(steps.len(), 1);
+    let [step] = steps.as_slice() else {
+        panic!("expected exactly one activated step, got {steps:?}");
+    };
     let durable: (String, String, String, i64, String, i64) = fixture.store.read_snapshot(|conn, _| {
         Ok(conn.query_row(
             "SELECT step_id,definition_node_id,iteration_vector,step_attempt,state,revision FROM step_instances WHERE run_id=?1",
@@ -61,15 +63,15 @@ fn t_f005_008_step_projection_matches_persisted_activation_and_reopens() {
         )?)
     }).unwrap();
     assert_eq!(
-        steps[0],
-        json!({
+        step,
+        &json!({
             "step_id":durable.0,"definition_node_id":durable.1,
             "iteration_vector":serde_json::from_str::<Value>(&durable.2).unwrap(),
             "step_attempt":durable.3,"state":durable.4,"revision":durable.5,
         })
     );
-    assert!(steps[0].get("started_at_ms").is_none());
-    assert!(steps[0].get("duration_ms").is_none());
+    assert!(step.get("started_at_ms").is_none());
+    assert!(step.get("duration_ms").is_none());
     let reopened = fixture.store.restart_same_lineage().unwrap();
     assert_eq!(
         serde_json::to_value(reopened.get_run_snapshot(RUN, project, None).unwrap().value)

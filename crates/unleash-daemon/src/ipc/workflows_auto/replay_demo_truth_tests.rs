@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Truthful counters and unavailable rendering at the real daemon replay port.
 
-fn demo_truth_definition(operation: &str, guard: Value) -> Value {
+fn demo_truth_definition(operation: &str, guard: &Value) -> Value {
     json!({
         "schema_version": "unleash.workflow.v1.2", "workflow_id": "wf.demo.truth", "version": 1,
         "name": "Local operation truth", "description": "Bounded local receipt fixture.",
@@ -19,7 +19,7 @@ fn demo_truth_definition(operation: &str, guard: Value) -> Value {
 fn demo_truth_bench(
     label: &str,
     operation: &str,
-    guard: Value,
+    guard: &Value,
 ) -> (
     DriverTestBench,
     MechanicalReplayState,
@@ -65,7 +65,7 @@ fn t_f019_demo_observe_records_zero_external_mutations() {
     let (bench, state, active) = demo_truth_bench(
         "f019-demo-observe-truth",
         "demo.data.observe",
-        json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+        &json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
     );
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
@@ -84,16 +84,20 @@ fn t_f019_demo_observe_records_zero_external_mutations() {
         .unwrap();
     let wire = serde_json::to_value(snapshot.value).unwrap();
     assert_eq!(
-        wire["replay_actions"][0]["outputs"]["mutation_count"], 0,
+        wire.pointer("/replay_actions/0/outputs/mutation_count")
+            .unwrap(),
+        0,
         "the local observation receipt does not mutate an external resource"
     );
     assert!(
-        wire["replay_actions"][0]["outputs"]
+        wire.pointer("/replay_actions/0/outputs")
+            .unwrap()
             .get("report_content_hash")
             .is_none()
     );
     assert!(
-        wire["replay_actions"][0]["outputs"]
+        wire.pointer("/replay_actions/0/outputs")
+            .unwrap()
             .get("safe_to_continue")
             .is_none(),
         "a local receipt never fabricates a business safety judgment"
@@ -105,7 +109,7 @@ fn t_f019_demo_render_does_not_confirm_an_unproduced_artifact() {
     let (bench, state, active) = demo_truth_bench(
         "f019-demo-render-truth",
         "demo.data.render",
-        json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+        &json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
     );
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
@@ -131,9 +135,9 @@ fn t_f019_demo_confirmed_without_outputs_keeps_mutation_guard_unknown() {
     let (bench, state, active) = demo_truth_bench(
         "f019-demo-confirmed-counter",
         "demo.data.observe",
-        json!({"op":"eq","path":"/results/probe/outputs/mutation_count","value":1}),
+        &json!({"op":"eq","path":"/results/probe/outputs/mutation_count","value":1}),
     );
-    let action_id = match bench
+    let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = bench
         .runtime
         .store
         .begin_mechanical_replay_action(BeginMechanicalActionRequest {
@@ -149,9 +153,8 @@ fn t_f019_demo_confirmed_without_outputs_keeps_mutation_guard_unknown() {
             payload_hash: Sha256Digest::from_bytes(b"observation"),
         })
         .unwrap()
-    {
-        BeginMechanicalActionOutcome::Dispatched { action_id, .. } => action_id,
-        _ => panic!("fresh receipt expected"),
+    else {
+        panic!("fresh receipt expected");
     };
     bench
         .runtime
@@ -170,7 +173,7 @@ fn t_f019_demo_confirmed_without_outputs_keeps_mutation_guard_unknown() {
         .store
         .inspect_mechanical_replay_state(state.run_id)
         .unwrap();
-    assert!(retained.actions[0].outputs.is_none());
+    assert!(retained.actions.first().unwrap().outputs.is_none());
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, &retained, &active, &tx);
     while rx.try_recv().is_ok() {}
@@ -200,10 +203,10 @@ fn t_f019_demo_confirmed_without_outputs_keeps_mutation_guard_unknown() {
 fn t_f019_demo_unreached_render_does_not_block_empty_loop() {
     let mut definition = demo_truth_definition(
         "demo.data.render",
-        json!({"op":"eq","path":"/results/rows/outputs/all_items_completed","value":true}),
+        &json!({"op":"eq","path":"/results/rows/outputs/all_items_completed","value":true}),
     );
-    let render = definition["body"].take();
-    definition["body"] = json!({
+    let render = definition.get_mut("body").unwrap().take();
+    *definition.get_mut("body").unwrap() = json!({
         "id":"rows","kind":"for_each",
         "items":{"source":"path","path":"/input/rows"},
         "max_items":1,"batch_size":1,"body":render
@@ -239,7 +242,7 @@ fn t_f019_demo_render_in_flight_remains_unresolved() {
     let (bench, state, active) = demo_truth_bench(
         "f019-demo-render-unknown",
         "demo.data.render",
-        json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+        &json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
     );
     let begun = bench
         .runtime
@@ -275,7 +278,10 @@ fn t_f019_demo_render_in_flight_remains_unresolved() {
         .inspect_mechanical_replay_state(state.run_id)
         .unwrap();
     assert_eq!(after.actions.len(), 1);
-    assert_eq!(after.actions[0].action_id, action_id);
-    assert_eq!(after.actions[0].state, retained.actions[0].state);
-    assert!(after.actions[0].outputs.is_none());
+    assert_eq!(after.actions.first().unwrap().action_id, action_id);
+    assert_eq!(
+        after.actions.first().unwrap().state,
+        retained.actions.first().unwrap().state
+    );
+    assert!(after.actions.first().unwrap().outputs.is_none());
 }

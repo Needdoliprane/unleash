@@ -1,9 +1,5 @@
 //! Actual common scheduler decisions for chat, without starting an HTTP exchange.
-#![expect(clippy::unwrap_used, reason = "Contract fixtures and assertions")]
-use unleash_store as fixture_store;
-#[allow(dead_code)]
-#[path = "../../unleash-store/tests/support/provider_probe_generation_fixture.rs"]
-mod profile;
+use crate::admission_fixture::probe_bench::generation as profile;
 use unleash_domain::{CommandId, RequestId};
 use unleash_protocol::ConversationAssistantRequest;
 use unleash_store::conversations::{
@@ -31,7 +27,11 @@ fn setup_with_clock(
         .unwrap();
     let mut prepared = profile::prepare(&store, 1, None, "model");
     let mut value = serde_json::to_value(&prepared.configuration.payload).unwrap();
-    value["limits"]["max_inflight"] = serde_json::json!(50);
+    *value
+        .get_mut("limits")
+        .expect("profile limits")
+        .get_mut("max_inflight")
+        .expect("profile max_inflight") = serde_json::json!(50);
     prepared.configuration.payload = serde_json::from_value(value).unwrap();
     prepared.content_object_hash = profile::publish(&store, &prepared.configuration);
     store
@@ -134,7 +134,10 @@ fn t_chat_common_pool_never_admits_sixth_and_predispatch_release_is_atomic() {
         5
     );
     store
-        .finish_conversation_turn(active[0].turn_id, "certain_no_dispatch".into())
+        .finish_conversation_turn(
+            active.first().expect("five admitted turns").turn_id,
+            "certain_no_dispatch".into(),
+        )
         .unwrap();
     assert_eq!(
         store
@@ -264,7 +267,7 @@ fn t_chat_profile_queue_timeout_prevents_late_admission_without_effect() {
         .unwrap()
         .value;
     assert_eq!(detail.assistant_turns.len(), 1);
-    let expired = &detail.assistant_turns[0];
+    let expired = detail.assistant_turns.first().expect("one expired turn");
     assert_eq!(
         expired.state,
         unleash_protocol::ConversationTurnState::Failed
@@ -332,7 +335,7 @@ fn t_chat_truncated_output_projects_its_known_reason_without_a_fake_answer() {
         .unwrap()
         .value;
     assert_eq!(detail.assistant_turns.len(), 1);
-    let terminal = &detail.assistant_turns[0];
+    let terminal = detail.assistant_turns.first().expect("one truncated turn");
     assert_eq!(
         terminal.state,
         unleash_protocol::ConversationTurnState::Failed

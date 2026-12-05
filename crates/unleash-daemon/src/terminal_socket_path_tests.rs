@@ -32,7 +32,7 @@ async fn t_f011_socket_104_bytes_ipc_refuses_before_allocation_or_host_dispatch(
             "environment_profile_id":"terminal-test", "pty":{"rows":24,"cols":80},
             "readiness":{"kind":"process_started","timeout_ms":1000}}),
     )?;
-    let result = fixture._client.send_command(&acquire).await;
+    let result = fixture.client.send_command(&acquire).await;
     assert!(
         matches!(result, Err(unleash_client::ClientError::Remote(ref error))
         if error.code == unleash_protocol::ErrorCode::InvalidArgument

@@ -35,7 +35,9 @@ async fn t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs() 
         loop {
             let page = fixture.client.query(&query).await;
             if page.as_ref().is_ok_and(|page| {
-                page.result["text"]
+                page.result
+                    .get("text")
+                    .expect("terminal log text field is present")
                     .as_str()
                     .is_some_and(|text| text.contains("live-terminal-ready"))
             }) {
@@ -62,11 +64,19 @@ async fn t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs() 
         .unwrap();
         let registrations: Value = serde_json::from_str(&encoded).unwrap();
         let registered: unleash_daemon::ExecutorRegistration = serde_json::from_value(
-            registrations["executors"]
+            registrations
+                .get("executors")
+                .expect("host registry executors field is present")
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|item| item["executor_id"] == host_id)
+                .find(|item| {
+                    item.get("executor_id")
+                        .expect("host registration identifier is present")
+                        .as_str()
+                        .expect("host registration identifier is a string")
+                        == host_id.as_str()
+                })
                 .unwrap()
                 .clone(),
         )
@@ -109,12 +119,21 @@ async fn t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs() 
         .unwrap();
         let after: Value = serde_json::from_str(&after).unwrap();
         assert_eq!(
-            after["executors"]
+            after
+                .get("executors")
+                .expect("retained host registry executors field is present")
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|item| item["executor_id"] == host_id)
-                .unwrap()["state"],
+                .find(|item| item
+                    .get("executor_id")
+                    .expect("host registration identifier is present")
+                    .as_str()
+                    .expect("host registration identifier is a string")
+                    == host_id.as_str())
+                .unwrap()
+                .get("state")
+                .expect("retired host registration state is present"),
             "neutralized"
         );
         let history = fixture
@@ -123,7 +142,10 @@ async fn t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs() 
             .await
             .expect("stopped terminal history remains readable");
         assert!(
-            history.result["text"]
+            history
+                .result
+                .get("text")
+                .expect("historical terminal log text field is present")
                 .as_str()
                 .unwrap()
                 .contains("live-terminal-ready")
@@ -136,7 +158,10 @@ async fn t_f011_stop_three_sequential_ptys_releases_capacity_and_retains_logs() 
                 .await
                 .expect("retained stopped output after daemon restart");
             assert!(
-                recovered.result["text"]
+                recovered
+                    .result
+                    .get("text")
+                    .expect("recovered terminal log text field is present")
                     .as_str()
                     .unwrap()
                     .contains("live-terminal-ready")
@@ -213,6 +238,15 @@ impl unleash_daemon::terminal_host_launcher::TerminalHostLauncher for ExactLifec
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "Exact stdout readiness handshake of the owned crash subprocess fixture"
+)]
+fn publish_crash_fixture_ready() {
+    println!("{CRASH_READY}{}", json!({"status":"ready"}));
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+}
+
 pub(super) async fn run_retirement_crash_fixture_if_requested() -> bool {
     let Some(data) = std::env::var_os(CRASH_DATA) else {
         return false;
@@ -237,8 +271,7 @@ pub(super) async fn run_retirement_crash_fixture_if_requested() -> bool {
         panic!("owned lifecycle daemon did not start");
     };
     handle.wait_ready().await.unwrap();
-    println!("{CRASH_READY}{}", json!({"status":"ready"}));
-    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    publish_crash_fixture_ready();
     let _ = handle.wait_stopped().await;
     true
 }
@@ -342,13 +375,15 @@ async fn t_f011_stop_recovers_after_native_exit_before_retirement_commit() {
             query_type: "ReadTerminalLog".into(),
             project_id: Some(fixture.project),
             payload: object(
-                json!({"terminal_id":output["terminal_id"],"after_offset":0,"max_bytes":65536}),
+                json!({"terminal_id":output.get("terminal_id").expect("native acquisition output contains terminal identifier"),"after_offset":0,"max_bytes":65536}),
             ),
         })
         .await
         .unwrap();
     assert!(
-        page.result["text"]
+        page.result
+            .get("text")
+            .expect("terminal log text field is present")
             .as_str()
             .unwrap()
             .contains("live-terminal-ready")

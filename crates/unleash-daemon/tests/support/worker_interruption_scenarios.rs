@@ -30,6 +30,10 @@ fn observation(identity: &unleash_platform::OsProcessIdentity) -> WorkerProcessO
 
 #[test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the single worker lifecycle, fence fault injections, retained holds and concurrent exact replay assertions in their execution order."
+)]
 fn interruption_keeps_worker_identity_fences_resources_and_exact_replay() {
     let data = local_test_dir("interrupted-worker-guards").unwrap();
     let store = worker_test_store(data.path());
@@ -212,6 +216,10 @@ fn an_unexplained_revision_cannot_be_consumed_as_worker_interruption() {
 
 #[test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the interrupted worker, confirmed native exit, cold restart and durable proof assertions together so their shared lifecycle is explicit."
+)]
 fn native_restart_recovers_an_interrupted_reaped_worker_without_replaying_it() {
     let directory = local_test_dir("interrupted-worker-native-recovery").unwrap();
     let data_root = directory.path().join("data");
@@ -309,17 +317,40 @@ fn native_restart_recovers_an_interrupted_reaped_worker_without_replaying_it() {
     );
     let proof =
         worker_recovery_provenance::checkpoint_proof(&runtime, &handle, &reader, grant.unit.id());
-    assert_ne!(proof["verification"], "prior_epoch_never_started");
-    assert_eq!(proof["start_sequence"], serde_json::json!(start.sequence));
-    assert_eq!(
-        proof["process_identity"]["pid"],
-        serde_json::json!(identity.pid)
+    assert_ne!(
+        proof
+            .get("verification")
+            .expect("checkpoint proof requires verification"),
+        "prior_epoch_never_started"
     );
     assert_eq!(
-        proof["process_identity"]["start_identity"],
-        serde_json::json!(identity.start_identity)
+        proof
+            .get("start_sequence")
+            .expect("checkpoint proof requires start_sequence"),
+        &serde_json::json!(start.sequence)
     );
-    assert_eq!(proof["never_started"], false);
+    assert_eq!(
+        proof
+            .get("process_identity")
+            .expect("started worker proof requires process_identity")
+            .get("pid")
+            .expect("process_identity requires pid"),
+        &serde_json::json!(identity.pid)
+    );
+    assert_eq!(
+        proof
+            .get("process_identity")
+            .expect("started worker proof requires process_identity")
+            .get("start_identity")
+            .expect("process_identity requires start_identity"),
+        &serde_json::json!(identity.start_identity)
+    );
+    assert_eq!(
+        proof
+            .get("never_started")
+            .expect("checkpoint proof requires never_started"),
+        false
+    );
     drop(reader);
     assert_eq!(
         runtime

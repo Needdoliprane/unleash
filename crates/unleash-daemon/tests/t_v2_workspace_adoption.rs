@@ -37,7 +37,10 @@ impl PostCommitHook for DropWorkspaceReply {
 }
 
 fn object(value: Value) -> Map<String, Value> {
-    value.as_object().unwrap().clone()
+    let Value::Object(object) = value else {
+        panic!("fixture payload must be an object");
+    };
+    object
 }
 
 async fn start(config: DaemonConfig) -> (DaemonHandle, UnleashClient) {

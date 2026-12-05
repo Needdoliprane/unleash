@@ -22,7 +22,7 @@ fn command(
     aggregate: Uuid,
     revision: u64,
     op: &str,
-    payload: Value,
+    payload: &Value,
 ) -> CommandEnvelope {
     CommandEnvelope {
         protocol_version: ProtocolVersion,
@@ -38,7 +38,7 @@ fn command(
     }
 }
 fn profile_payload() -> Value {
-    json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:9/v1","model":"offline-default","locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180000,"first_token_timeout_ms":60000,"generation_timeout_ms":300000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})
+    json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:9/v1","model":"offline-default","locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60000,"generation_timeout_ms":300_000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})
 }
 async fn read(c: &mut UnleashClient, p: Option<ProjectId>) -> Value {
     c.query(&QueryEnvelope {protocol_version:ProtocolVersion,request_id:RequestId::from_u128(0xdcff),query_type:"ReadSettings".into(),project_id:p,payload:json!({"scope_kind":if p.is_some(){"project"}else{"user"},"scope_id":p.map_or_else(||"default".into(),|id|id.to_string())}).as_object().unwrap().clone()}).await.unwrap().result
@@ -48,7 +48,7 @@ fn settings(
     id: u128,
     p: Option<ProjectId>,
     rev: u64,
-    patch: Value,
+    patch: &Value,
 ) -> CommandEnvelope {
     let aggregate = p.map_or_else(|| c.hello().authority_generation.as_uuid(), |p| p.as_uuid());
     command(
@@ -58,7 +58,7 @@ fn settings(
         aggregate,
         rev,
         "SetSettings",
-        json!({"scope_kind":if p.is_some(){"project"}else{"user"},"scope_id":p.map_or_else(||"default".into(),|id|id.to_string()),"patch":patch}),
+        &json!({"scope_kind":if p.is_some(){"project"}else{"user"},"scope_id":p.map_or_else(||"default".into(),|id|id.to_string()),"patch":patch}),
     )
 }
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
             project.as_uuid(),
             0,
             "CreateProject",
-            json!({"name":"Default profile","weight":1}),
+            &json!({"name":"Default profile","weight":1}),
         );
         c.send_command(&e).await.unwrap();
     }
@@ -109,7 +109,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
             profile,
             rev,
             "SetProviderProfile",
-            profile_payload(),
+            &profile_payload(),
         );
         c.send_command(&e).await.unwrap();
     }
@@ -168,7 +168,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc40,
         Some(p),
         0,
-        json!({"chat_default_profile":{"operation":"set","profile_id":global,"profile_version":1}}),
+        &json!({"chat_default_profile":{"operation":"set","profile_id":global,"profile_version":1}}),
     );
     let receipt = c.send_command(&set).await.unwrap();
     assert_eq!(c.send_command(&set).await.unwrap(), receipt);
@@ -189,7 +189,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc41,
         Some(p),
         0,
-        json!({"chat_default_profile":{"operation":"clear"}}),
+        &json!({"chat_default_profile":{"operation":"clear"}}),
     );
     assert!(c.send_command(&stale).await.is_err());
     for (id, scope, profile, version) in [
@@ -201,13 +201,13 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         (0xdc4c, Some(p), global, 0),
         (0xdc4d, Some(p), global, 9_007_199_254_740_992_u64),
     ] {
-        let rev = if scope == Some(p) { 1 } else { 0 };
+        let rev = u64::from(scope == Some(p));
         let e = settings(
             &c,
             id,
             scope,
             rev,
-            json!({"chat_default_profile":{"operation":"set","profile_id":profile,"profile_version":version}}),
+            &json!({"chat_default_profile":{"operation":"set","profile_id":profile,"profile_version":version}}),
         );
         assert!(c.send_command(&e).await.is_err());
     }
@@ -216,7 +216,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc49,
         None,
         0,
-        json!({"chat_default_profile":{"operation":"set","profile_id":global,"profile_version":2}}),
+        &json!({"chat_default_profile":{"operation":"set","profile_id":global,"profile_version":2}}),
     );
     c.send_command(&personal).await.unwrap();
     assert_eq!(
@@ -228,7 +228,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc46,
         Some(p),
         1,
-        json!({"confirm_retention_shortening":false}),
+        &json!({"confirm_retention_shortening":false}),
     );
     c.send_command(&unrelated).await.unwrap();
     assert_eq!(
@@ -240,7 +240,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc47,
         Some(p),
         2,
-        json!({"chat_default_profile":{"operation":"set","profile_id":local,"profile_version":1}}),
+        &json!({"chat_default_profile":{"operation":"set","profile_id":local,"profile_version":1}}),
     );
     c.send_command(&replace).await.unwrap();
     drop(c);
@@ -265,7 +265,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc48,
         Some(p),
         3,
-        json!({"chat_default_profile":{"operation":"clear"}}),
+        &json!({"chat_default_profile":{"operation":"clear"}}),
     );
     c.send_command(&clear).await.unwrap();
     let cleared = read(&mut c, Some(p)).await;
@@ -279,7 +279,7 @@ async fn t_v2_chat_default_exact_version_scope_cas_clear_and_restart() {
         0xdc4a,
         None,
         1,
-        json!({"chat_default_profile":{"operation":"clear"}}),
+        &json!({"chat_default_profile":{"operation":"clear"}}),
     );
     c.send_command(&personal_clear).await.unwrap();
     assert_eq!(

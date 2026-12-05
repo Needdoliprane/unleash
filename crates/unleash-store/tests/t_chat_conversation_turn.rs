@@ -1,4 +1,4 @@
-//! Real SQLite chat transactions, pinned profiles and durable cancellation.
+//! Real `SQLite` chat transactions, pinned profiles and durable cancellation.
 #![expect(
     clippy::unwrap_used,
     reason = "Synthetic fixtures and contract assertions"
@@ -95,7 +95,11 @@ fn t_chat_atomic_message_invocation_context_and_replay() {
     assert_eq!(detail.messages.len(), 1);
     assert_eq!(detail.assistant_turns.len(), 1);
     assert_eq!(
-        detail.assistant_turns[0].state,
+        detail
+            .assistant_turns
+            .first()
+            .expect("one queued turn")
+            .state,
         ConversationTurnState::Queued
     );
     assert_eq!(detail.conversation.title, "Explain the local ledger");
@@ -138,7 +142,12 @@ fn t_chat_forbidden_creates_no_message_agent_or_invocation() {
 fn t_chat_interruption_is_durable_and_queued_work_cannot_dispatch() {
     let (store, _dir) = fixture();
     send(&store, 103).unwrap();
-    let turn = store.queued_conversation_turns().unwrap()[0];
+    let turn = store
+        .queued_conversation_turns()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one queued turn");
     let (context, _) = store.conversation_turn_context(turn).unwrap();
     store
         .request_interruption(RequestInterruptionRequest {

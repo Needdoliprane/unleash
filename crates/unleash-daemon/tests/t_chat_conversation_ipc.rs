@@ -21,13 +21,33 @@ use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelo
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 type ResultT<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+// Missing fixture evidence must fail immediately, rather than become JSON null.
+fn required<'a>(value: &'a Value, path: &str) -> &'a Value {
+    value
+        .pointer(path)
+        .unwrap_or_else(|| panic!("required contract field {path} missing"))
+}
+#[expect(
+    clippy::print_stdout,
+    reason = "Benchmark handshake publishes the retained ledger path for read-only proof inspection"
+)]
+fn print_retained_ledger(path: &std::path::Path) {
+    println!("chat_test_ledger_retained={}", path.display());
+}
+#[expect(
+    clippy::print_stdout,
+    reason = "Benchmark handshake confirms the completed retained-ledger scenario"
+)]
+fn print_retained_result() {
+    println!("chat_test_result=passed_with_unknown_retained_no_retry");
+}
 fn command(
     client: &UnleashClient,
     id: u128,
     kind: &str,
     target: Uuid,
     revision: u64,
-    payload: Value,
+    payload: &Value,
 ) -> CommandEnvelope {
     CommandEnvelope {
         protocol_version: ProtocolVersion,
@@ -42,7 +62,7 @@ fn command(
         payload: payload.as_object().unwrap().clone(),
     }
 }
-fn query(id: u128, kind: &str, payload: Value) -> QueryEnvelope {
+fn query(id: u128, kind: &str, payload: &Value) -> QueryEnvelope {
     QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(id),
@@ -88,7 +108,7 @@ async fn configure_profile(
         "SetProviderProfile",
         profile,
         0,
-        json!({
+        &json!({
  "provider_kind":"ollama","dialect":{"kind":"ollama_chat","version":1},"endpoint":endpoint,"model":model,"locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},
  "limits":{"max_inflight":2,"connect_timeout_ms":1000,"queue_timeout_ms":60000,"load_timeout_ms":60000,"first_token_timeout_ms":60000,"generation_timeout_ms":60000},
  "declared_capabilities":["text"],"pricing":{"kind":"none_local"}}),
@@ -111,7 +131,7 @@ fn ask(
         "SendHumanMessage",
         conversation,
         revision,
-        json!({"conversation_id":conversation,"body":body,
+        &json!({"conversation_id":conversation,"body":body,
  "assistant_request":{"profile_id":Uuid::from_u128(10),"profile_version":1,"model_policy":policy,"max_output_tokens":max,"timeout_ms":60000}}),
     )
 }
@@ -122,10 +142,10 @@ async fn wait_terminal(client: &mut UnleashClient, conversation: Uuid) -> Result
                 .query(&query(
                     500,
                     "GetConversation",
-                    json!({"conversation_id":conversation}),
+                    &json!({"conversation_id":conversation}),
                 ))
                 .await?;
-            let state = view.result["assistant_turns"][0]["state"]
+            let state = required(&view.result, "/assistant_turns/0/state")
                 .as_str()
                 .unwrap_or("");
             if matches!(
@@ -140,6 +160,10 @@ async fn wait_terminal(client: &mut UnleashClient, conversation: Uuid) -> Result
     .await?
 }
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One daemon lifecycle preserves refusal, replay and restart assertions against the same socket trap"
+)]
 async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_reopen() -> ResultT
 {
     let data = local_test_dir("chat-ipc-data")?;
@@ -165,8 +189,13 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
         "allowed_bounded",
         64,
     );
-    forged.payload.get_mut("assistant_request").unwrap()["local_server_key"] =
-        json!("client-selected-server");
+    forged
+        .payload
+        .get_mut("assistant_request")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert("local_server_key".into(), json!("client-selected-server"));
     assert!(
         client.send_command(&forged).await.is_err(),
         "closed IPC payload must reject a client server identity"
@@ -209,12 +238,12 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
     );
     client.send_command(&allowed).await?;
     let view = wait_terminal(&mut client, conversation).await?;
-    assert_eq!(view["assistant_turns"][0]["state"], "failed");
+    assert_eq!(required(&view, "/assistant_turns/0/state"), "failed");
     assert_eq!(
-        view["assistant_turns"][0]["reason"],
+        required(&view, "/assistant_turns/0/reason"),
         "inference_locality_unknown"
     );
-    assert_eq!(view["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(required(&view, "/messages").as_array().unwrap().len(), 1);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
@@ -231,15 +260,18 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
         .query(&query(
             501,
             "GetConversation",
-            json!({"conversation_id":conversation}),
+            &json!({"conversation_id":conversation}),
         ))
         .await?;
     assert_eq!(
-        replay.result["assistant_turns"].as_array().unwrap().len(),
+        required(&replay.result, "/assistant_turns")
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
-    let overview = client.query(&query(502, "GetOverview", json!({}))).await?;
-    assert_eq!(overview.result["active_slots"], 0);
+    let overview = client.query(&query(502, "GetOverview", &json!({}))).await?;
+    assert_eq!(required(&overview.result, "/active_slots"), 0);
     drop(client);
     handle.shutdown_graceful("chat refusal restart").await?;
     let (handle, mut client) = start(data.path(), rdv.path()).await?;
@@ -247,10 +279,13 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
         .query(&query(
             503,
             "GetConversation",
-            json!({"conversation_id":conversation}),
+            &json!({"conversation_id":conversation}),
         ))
         .await?;
-    assert_eq!(reopened.result["assistant_turns"][0]["state"], "failed");
+    assert_eq!(
+        required(&reopened.result, "/assistant_turns/0/state"),
+        "failed"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(client);
     handle.shutdown_graceful("chat refusal complete").await?;
@@ -260,6 +295,10 @@ async fn t_chat_socket_forbidden_and_unattested_http_pair_send_zero_prompts_and_
 /// Requires a real owned Ollama process; no cloud and no renamed protocol fixture.
 #[tokio::test]
 #[ignore = "real local Ollama supplied explicitly by UNLEASH_CHAT_LOCAL_ENDPOINT and UNLEASH_CHAT_LOCAL_MODEL"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One real-server lifecycle preserves interruption, restart and cross-profile ledger evidence"
+)]
 async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_retry() -> ResultT {
     let endpoint = std::env::var("UNLEASH_CHAT_LOCAL_ENDPOINT")?;
     let model = std::env::var("UNLEASH_CHAT_LOCAL_MODEL")?;
@@ -278,7 +317,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         );
         let path = directory.keep();
         assert_eq!(path, canonical_path);
-        println!("chat_test_ledger_retained={}", path.display());
+        print_retained_ledger(&path);
         (path, None)
     } else {
         let directory = local_test_dir("chat-real-data")?;
@@ -300,22 +339,26 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     );
     client.send_command(&success).await?;
     let view = wait_terminal(&mut client, conversation).await?;
-    assert_eq!(view["assistant_turns"][0]["state"], "succeeded", "{view}");
-    assert_eq!(view["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(view["messages"][1]["author"], "assistant");
+    assert_eq!(
+        required(&view, "/assistant_turns/0/state"),
+        "succeeded",
+        "{view}"
+    );
+    assert_eq!(required(&view, "/messages").as_array().unwrap().len(), 2);
+    assert_eq!(required(&view, "/messages/1/author"), "assistant");
     assert!(
-        !view["messages"][1]["body"]
+        !required(&view, "/messages/1/body")
             .as_str()
             .unwrap_or("")
             .trim()
             .is_empty()
     );
     assert_eq!(
-        view["assistant_turns"][0]["observed_locality"],
+        required(&view, "/assistant_turns/0/observed_locality"),
         "local_only"
     );
-    let overview = client.query(&query(504, "GetOverview", json!({}))).await?;
-    assert_eq!(overview.result["active_slots"], 0);
+    let overview = client.query(&query(504, "GetOverview", &json!({}))).await?;
+    assert_eq!(required(&overview.result, "/active_slots"), 0);
     let second = Uuid::from_u128(14);
     let slow = ask(
         &client,
@@ -327,27 +370,50 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         4096,
     );
     client.send_command(&slow).await?;
-    let invocation=tokio::time::timeout(Duration::from_secs(20),async{
- loop{
-  let view=client.query(&query(505,"GetConversation",json!({"conversation_id":second}))).await?;
-  if view.result["assistant_turns"][0]["state"]=="running"{
-   let db=rusqlite::Connection::open_with_flags(data.join("unleash-authority.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-   let dispatched:i64=db.query_row("SELECT count(*) FROM broker_dispatches d JOIN conversation_turns t USING(action_id) WHERE t.conversation_id=?1",[second.to_string()],|r|r.get(0))?;
-   if dispatched==1{return Ok::<_,Box<dyn Error+Send+Sync>>(view.result["assistant_turns"][0]["invocation_id"].as_str().unwrap().parse::<Uuid>()?);}
-  }
-  tokio::task::yield_now().await;
- }
- }).await??;
+    let invocation = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let view = client
+                .query(&query(
+                    505,
+                    "GetConversation",
+                    &json!({"conversation_id":second}),
+                ))
+                .await?;
+            if required(&view.result, "/assistant_turns/0/state") == "running" {
+                let db = rusqlite::Connection::open_with_flags(
+                    data.join("unleash-authority.db"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let dispatched: i64 = db.query_row(
+                    "SELECT count(*) FROM broker_dispatches d JOIN conversation_turns t USING(action_id) WHERE t.conversation_id=?1",
+                    [second.to_string()],
+                    |row| row.get(0),
+                )?;
+                if dispatched == 1 {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(
+                        required(&view.result, "/assistant_turns/0/invocation_id")
+                            .as_str()
+                            .unwrap()
+                            .parse::<Uuid>()?,
+                    );
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
     let inv = client
         .query(&query(
             506,
             "GetInvocation",
-            json!({"invocation_id":invocation}),
+            &json!({"invocation_id":invocation}),
         ))
         .await?;
-    let revision = inv.result["invocation"]["revision"]
-        .as_u64()
-        .or_else(|| inv.result["revision"].as_u64())
+    let revision = inv
+        .result
+        .pointer("/invocation/revision")
+        .and_then(Value::as_u64)
+        .or_else(|| inv.result.get("revision").and_then(Value::as_u64))
         .ok_or("invocation revision missing")?;
     let stop = command(
         &client,
@@ -355,15 +421,16 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         "RequestInterruption",
         invocation,
         revision,
-        json!({"target_kind":"invocation","target_id":invocation,"reason":"Stop this real local answer"}),
+        &json!({"target_kind":"invocation","target_id":invocation,"reason":"Stop this real local answer"}),
     );
     client.send_command(&stop).await?;
     let stopped = wait_terminal(&mut client, second).await?;
     assert_eq!(
-        stopped["assistant_turns"][0]["state"], "outcome_unknown",
+        required(&stopped, "/assistant_turns/0/state"),
+        "outcome_unknown",
         "disconnect cannot prove model neutralization"
     );
-    assert_eq!(stopped["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(required(&stopped, "/messages").as_array().unwrap().len(), 1);
     drop(client);
     handle.shutdown_graceful("chat unknown restart").await?;
     let (handle, mut client) = start(&data, rdv.path()).await?;
@@ -371,11 +438,11 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         .query(&query(
             507,
             "GetConversation",
-            json!({"conversation_id":second}),
+            &json!({"conversation_id":second}),
         ))
         .await?;
     assert_eq!(
-        reopened.result["assistant_turns"][0]["state"],
+        required(&reopened.result, "/assistant_turns/0/state"),
         "outcome_unknown"
     );
     let db = rusqlite::Connection::open_with_flags(
@@ -402,19 +469,27 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
         "allowed_bounded",
         64,
     );
-    alias.payload.get_mut("assistant_request").unwrap()["profile_id"] = json!(alias_profile);
-    alias.payload.get_mut("assistant_request").unwrap()["timeout_ms"] = json!(2000);
+    let assistant_request = alias
+        .payload
+        .get_mut("assistant_request")
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    assistant_request.insert("profile_id".into(), json!(alias_profile));
+    assistant_request.insert("timeout_ms".into(), json!(2000));
     client.send_command(&alias).await?;
     let blocked = wait_terminal(&mut client, alias_conversation).await?;
     assert_eq!(
-        blocked["assistant_turns"][0]["state"], "failed",
+        required(&blocked, "/assistant_turns/0/state"),
+        "failed",
         "{blocked}"
     );
     assert_eq!(
-        blocked["assistant_turns"][0]["reason"], "conversation_queue_timeout",
+        required(&blocked, "/assistant_turns/0/reason"),
+        "conversation_queue_timeout",
         "{blocked}"
     );
-    assert_eq!(blocked["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(required(&blocked, "/messages").as_array().unwrap().len(), 1);
     let db = rusqlite::Connection::open_with_flags(
         data.join("unleash-authority.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -439,7 +514,7 @@ async fn local_ollama_e2e_chat_success_stop_unknown_and_restart_no_automatic_ret
     drop(client);
     handle.shutdown_graceful("chat real complete").await?;
     if keep_ledger {
-        println!("chat_test_result=passed_with_unknown_retained_no_retry");
+        print_retained_result();
     }
     Ok(())
 }

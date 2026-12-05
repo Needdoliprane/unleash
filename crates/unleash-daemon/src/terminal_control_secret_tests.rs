@@ -109,7 +109,7 @@ struct LaunchFixture {
     runtime: Arc<DaemonRuntimeState>,
     session: AuthenticatedSession,
     authority: AuthorityGeneration,
-    _client: UnleashClient,
+    client: UnleashClient,
     /// Racines de la fixture : elles doivent vivre autant que le démon.
     _directories: Vec<tempfile::TempDir>,
 }
@@ -197,7 +197,7 @@ impl LaunchFixture {
             runtime,
             session,
             authority,
-            _client: client,
+            client,
             _directories: vec![rendezvous, data, project_root],
         })
     }
@@ -219,7 +219,7 @@ impl LaunchFixture {
             daemon,
             runtime,
             session: _,
-            _client: client,
+            client,
             authority: _,
             _directories: directories,
         } = self;

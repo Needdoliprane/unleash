@@ -31,12 +31,16 @@ fn reconciliation_bench_with_guard(
     .unwrap();
     let mut definition: Value = serde_json::from_slice(&compiled.normalized_bytes).unwrap();
     if let Some(guard) = guard {
-        definition["completion"]["success_when"] = guard;
+        *definition
+            .get_mut("completion")
+            .unwrap()
+            .get_mut("success_when")
+            .unwrap() = guard;
     }
     let dir = local_test_dir(label).unwrap();
     let cfg = StoreConfig::new(dir.path());
     let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
-    let root = bench._dir.path().join("csv-sources");
+    let root = bench.dir.path().join("csv-sources");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(
         root.join("right.csv"),
@@ -118,23 +122,33 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
         .get_run_snapshot(state.run_id, bench.project, None)
         .unwrap();
     let wire = serde_json::to_value(snapshot.value).unwrap();
-    let outputs = &wire["replay_actions"][0]["outputs"];
-    assert_eq!(outputs["report_complete"], true);
+    let outputs = wire.pointer("/replay_actions/0/outputs").unwrap();
+    assert_eq!(outputs.pointer("/report_complete").unwrap(), true);
     assert_eq!(
-        outputs["all_matched"], false,
+        outputs.pointer("/all_matched").unwrap(),
+        false,
         "qty 2 != 3 must remain an observed discrepancy"
     );
-    assert_eq!(outputs["summary"]["left_row_count"], 1);
-    assert_eq!(outputs["summary"]["right_row_count"], 1);
-    assert_eq!(outputs["summary"]["mismatch_count"], 1);
-    assert_eq!(outputs["summary"]["amount_totals"][0]["delta_minor"], "-1");
+    assert_eq!(outputs.pointer("/summary/left_row_count").unwrap(), 1);
+    assert_eq!(outputs.pointer("/summary/right_row_count").unwrap(), 1);
+    assert_eq!(outputs.pointer("/summary/mismatch_count").unwrap(), 1);
+    assert_eq!(
+        outputs
+            .pointer("/summary/amount_totals/0/delta_minor")
+            .unwrap(),
+        "-1"
+    );
     assert!(
-        outputs["report_digest"]
+        outputs
+            .pointer("/report_digest")
+            .unwrap()
             .as_str()
             .unwrap()
             .starts_with("sha256:")
     );
-    let hash: Sha256Digest = outputs["report_content_hash"]
+    let hash: Sha256Digest = outputs
+        .pointer("/report_content_hash")
+        .unwrap()
         .as_str()
         .unwrap()
         .parse()
@@ -150,10 +164,10 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
     assert!(report.verify_digest());
     assert_eq!(
         report.report_digest.as_prefixed_str(),
-        outputs["report_digest"].as_str().unwrap()
+        outputs.pointer("/report_digest").unwrap().as_str().unwrap()
     );
     assert_eq!(report.discrepancies.len(), 1);
-    match &report.discrepancies[0] {
+    match report.discrepancies.first().unwrap() {
         unleash_harness::engine::automation::replay::ReconciliationDiscrepancy::ColumnMismatch {
             key, column, left_value, right_value, amount_delta_minor,
         } => {
@@ -165,13 +179,29 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
         }
         other => panic!("expected the actual corrected row mismatch, got {other:?}"),
     }
-    assert_eq!(report.summary.amount_totals[0].left_total_minor, 2);
-    assert_eq!(report.summary.amount_totals[0].right_total_minor, 3);
+    assert_eq!(
+        report
+            .summary
+            .amount_totals
+            .first()
+            .unwrap()
+            .left_total_minor,
+        2
+    );
+    assert_eq!(
+        report
+            .summary
+            .amount_totals
+            .first()
+            .unwrap()
+            .right_total_minor,
+        3
+    );
     let outputs = outputs.clone();
-    std::fs::remove_file(bench._dir.path().join("csv-sources/right.csv")).unwrap();
+    std::fs::remove_file(bench.dir.path().join("csv-sources/right.csv")).unwrap();
     let DriverTestBench {
         runtime,
-        _dir,
+        dir,
         project,
         caller,
         mission,
@@ -191,7 +221,7 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
     } = runtime;
     drop(store);
     let runtime = MechanicalReplayRuntime {
-        store: Arc::new(UnleashStore::open(StoreConfig::new(_dir.path())).unwrap()),
+        store: Arc::new(UnleashStore::open(StoreConfig::new(dir.path())).unwrap()),
         subscriptions,
         last_published_seq,
         activity,
@@ -201,7 +231,7 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
         stream_id,
     };
     let bench = DriverTestBench {
-        _dir,
+        dir,
         caller,
         project,
         mission,
@@ -248,7 +278,10 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
         .inspect_mechanical_replay_state(state.run_id)
         .unwrap();
     assert_eq!(reopened.actions.len(), 1);
-    assert_eq!(reopened.actions[0].outputs.as_ref(), Some(&outputs));
+    assert_eq!(
+        reopened.actions.first().unwrap().outputs.as_ref(),
+        Some(&outputs)
+    );
     assert!(reopened.worker.attempt_ordinal > state.worker.attempt_ordinal);
     let resumed = run_blocking_ast_replay(runtime, &reopened, &renewed, &tx);
     assert!(
@@ -285,7 +318,7 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
 #[test]
 fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
     let (bench, state, active) = reconciliation_bench("f019-reconciliation-missing-source");
-    std::fs::remove_file(bench._dir.path().join("csv-sources/right.csv")).unwrap();
+    std::fs::remove_file(bench.dir.path().join("csv-sources/right.csv")).unwrap();
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
     while rx.try_recv().is_ok() {}
@@ -298,8 +331,8 @@ fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
         .inspect_mechanical_replay_state(state.run_id)
         .unwrap();
     assert_eq!(after.actions.len(), 1);
-    assert_eq!(after.actions[0].state, "observed_failure");
-    assert!(after.actions[0].outputs.is_none());
+    assert_eq!(after.actions.first().unwrap().state, "observed_failure");
+    assert!(after.actions.first().unwrap().outputs.is_none());
 }
 
 #[test]
@@ -361,7 +394,9 @@ fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
                 .store
                 .inspect_mechanical_replay_state(state.run_id)
                 .unwrap()
-                .actions[0]
+                .actions
+                .first()
+                .unwrap()
                 .state,
             "observed_success"
         );

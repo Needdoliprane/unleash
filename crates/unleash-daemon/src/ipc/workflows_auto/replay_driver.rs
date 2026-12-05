@@ -1532,7 +1532,7 @@ mod tests {
     const DRIVER_WF_VERSION: &str = "wf.driver.test:v1";
 
     struct DriverTestBench {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         caller: CallerAuthority,
         project: ProjectId,
         mission: MissionId,
@@ -1708,7 +1708,7 @@ mod tests {
             );
 
             let bench = Self {
-                _dir: dir,
+                dir,
                 caller: caller.clone(),
                 project,
                 mission,
@@ -2068,19 +2068,36 @@ mod tests {
             .get_run_snapshot(run, bench.project, None)
             .unwrap();
         let wire = serde_json::to_value(&snapshot.value).unwrap();
-        assert_eq!(wire["state"], "succeeded");
-        assert_eq!(wire["steps"][0]["definition_node_id"], "journey");
-        assert_eq!(wire["replay_actions"].as_array().unwrap().len(), 1);
-        assert_eq!(wire["replay_actions"][0]["definition_node_id"], "observe_0");
-        assert_eq!(wire["replay_actions"][0]["state"], "observed_success");
+        assert_eq!(wire.pointer("/state").unwrap(), "succeeded");
+        assert_eq!(
+            wire.pointer("/steps/0/definition_node_id").unwrap(),
+            "journey"
+        );
+        assert_eq!(
+            wire.pointer("/replay_actions")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            wire.pointer("/replay_actions/0/definition_node_id")
+                .unwrap(),
+            "observe_0"
+        );
+        assert_eq!(
+            wire.pointer("/replay_actions/0/state").unwrap(),
+            "observed_success"
+        );
         let DriverTestBench {
-            _dir,
+            dir,
             project,
             runtime,
             ..
         } = bench;
         drop(runtime);
-        let reopened = UnleashStore::open(StoreConfig::new(_dir.path())).unwrap();
+        let reopened = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
         let retained = reopened.get_run_snapshot(run, project, None).unwrap();
         assert_eq!(serde_json::to_value(&retained.value).unwrap(), wire);
         // Rétention : une identité effacée n'est jamais reconstruite depuis la clé fournisseur.
@@ -2098,11 +2115,16 @@ mod tests {
         let after = reopened.get_run_snapshot(run, project, None).unwrap();
         let after_wire = serde_json::to_value(&after.value).unwrap();
         assert!(
-            after_wire["replay_actions"][0]
+            after_wire
+                .pointer("/replay_actions/0")
+                .unwrap()
                 .get("definition_node_id")
                 .is_none()
         );
-        assert_eq!(after_wire["replay_actions"][0]["state"], "observed_success");
+        assert_eq!(
+            after_wire.pointer("/replay_actions/0/state").unwrap(),
+            "observed_success"
+        );
     }
 
     #[test]

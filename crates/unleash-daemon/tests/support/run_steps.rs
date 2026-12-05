@@ -34,8 +34,9 @@ async fn t_f005_008_socket_step_projection_tracks_control_and_project_scope() {
         .get("steps")
         .and_then(Value::as_array)
         .unwrap();
-    assert_eq!(steps.len(), 1);
-    let step = steps[0].clone();
+    let [step] = steps.as_slice() else {
+        panic!("expected exactly one activated step, got {steps:?}");
+    };
     assert_eq!(step.get("state"), Some(&json!("ready")));
     assert_eq!(step.get("step_attempt"), Some(&json!(1)));
     assert!(
