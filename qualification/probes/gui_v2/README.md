@@ -200,3 +200,15 @@ identity around a local log read. It returns the digest, size and number of
 completed Gin `POST /api/chat` requests. Before and after counts qualify
 refusals when the peer is reserved for the scenario. An in-flight provider
 request becomes countable only when its completion reaches the log.
+
+The `journey_csv_resume:exercise` entry point opens a fresh browser session
+against an existing published automation and a previously validated CSV
+revision. Supply `data_revision_id`, `automation_version_id`, `mission_id`,
+`entry_id`, `entry_version`, `automation_digest` and the expected report summary
+as explicit options. The default checks the bound validation report, an unknown
+revision and locally edited CSV. Setting `create_run` to the JSON boolean
+`true` also prepares one new run from the verified revision, then starts it
+and checks its terminal report. Inspect the saved command and run identity
+before continuing after an interrupted submission.
+
+Use `read_csv_validation_tui.py --help` for the public CLI and TUI readback on the same revision. The recipe checks the published version by ID and by registry entry, reads the mission, then captures each TUI field while preparing a run. It records whole and clipped values separately and exits before submitting the form. Supply the immutable binary, socket, published version, mission, scope reference, and evidence directory from that campaign.
