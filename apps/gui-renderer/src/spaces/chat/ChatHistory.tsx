@@ -97,7 +97,7 @@ export function ChatHistory({
                         }}
                       >
                         <span>{conversationLabel(row)}</span>
-                        {row.preview ? (
+                        {row.preview && row.preview !== conversationLabel(row) ? (
                           <span className="chat-history-preview">{row.preview}</span>
                         ) : null}
                         <time

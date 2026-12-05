@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandReceipt, GuiCommandInput, QueryResponse } from "../ipc/types";
+import { ChatHistory } from "../spaces/chat/ChatHistory";
 import { ChatSpace } from "../spaces/ChatSpace";
 import { ChatTurnStatus } from "../spaces/chat/ChatTurnStatus";
 import { ChatMessageView } from "../spaces/chat/ChatMessageView";
@@ -425,6 +426,47 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     expect(await screen.findByText("Sonde réussie", {}, { timeout: 3500 })).toBeVisible();
     expect(pendingReads).toBeGreaterThanOrEqual(2);
     expect(transport.commands("SetPolicy")).toHaveLength(0);
+  });
+
+  it("évite le doublon titre-aperçu et conserve le dernier message distinct dans l’historique", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        ListConversations: ok({
+          items: [
+            {
+              ...conversation(conversationId),
+              title: "Première question",
+              last_message_preview: "Première question",
+            },
+            {
+              ...conversation("other-thread"),
+              title: "Autre question",
+              last_message_preview: "Réponse distincte",
+            },
+          ],
+        }),
+      },
+    });
+    render(
+      <ChatHistory
+        id="recent-chat"
+        transport={transport}
+        projectId={project}
+        activeId={null}
+        enabled
+        selectionLocked={false}
+        refresh={0}
+        onSelect={vi.fn()}
+        onNew={vi.fn()}
+      />,
+    );
+    const duplicate = await screen.findByRole("button", { name: /^Première question/ });
+    expect(within(duplicate).getAllByText("Première question")).toHaveLength(1);
+    const distinct = screen.getByRole("button", { name: /^Autre question/ });
+    expect(within(distinct).getByText("Réponse distincte")).toBeVisible();
+    expect(duplicate.querySelector("time")).toHaveAttribute("datetime");
+    expect(distinct.querySelector("time")).toHaveAttribute("datetime");
+    expect(screen.getByRole("searchbox", { name: "Rechercher une conversation" })).toBeVisible();
   });
 
   it("présente un horaire relatif lisible et un titre à partir de la conversation", () => {
