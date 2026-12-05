@@ -124,12 +124,10 @@ async fn t_chat_typed_attachments_keep_version_and_digest_across_restart() -> Re
             &json!({"conversation_id":conversation_id}),
         ))
         .await?;
-    assert_eq!(
-        first.result["messages"][0]["message_id"],
-        message_id.to_string()
-    );
-    assert_eq!(first.result["messages"][0]["attachments"], expected);
-    assert_eq!(first.result["assistant_turns"], json!([]));
+    let message = required(&first.result, "/messages/0");
+    assert_eq!(message.get("message_id"), Some(&json!(message_id)));
+    assert_eq!(message.get("attachments"), Some(&expected));
+    assert_eq!(first.result.get("assistant_turns"), Some(&json!([])));
     handle.shutdown_graceful("chat attachments restart").await?;
 
     let (handle, mut client) = start(&data, &rdv).await?;
@@ -140,7 +138,7 @@ async fn t_chat_typed_attachments_keep_version_and_digest_across_restart() -> Re
             &json!({"message_id":message_id,"conversation_id":conversation_id}),
         ))
         .await?;
-    assert_eq!(restored.result, first.result["messages"][0]);
+    assert_eq!(&restored.result, message);
     handle
         .shutdown_graceful("chat attachments complete")
         .await?;

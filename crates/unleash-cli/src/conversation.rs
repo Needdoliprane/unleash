@@ -312,9 +312,9 @@ mod tests {
             panic!("send attendu");
         };
         let envelope = args.command(AuthorityGeneration::from_u128(1)).unwrap();
-        let request = &envelope.payload["assistant_request"];
-        assert_eq!(request["max_output_tokens"], 4096);
-        assert_eq!(request["timeout_ms"], 60_000);
+        let request = envelope.payload.get("assistant_request").unwrap();
+        assert_eq!(request.get("max_output_tokens"), Some(&json!(4096)));
+        assert_eq!(request.get("timeout_ms"), Some(&json!(60_000)));
 
         for invalid in [
             ["--max-output-tokens", "4097"],
@@ -353,7 +353,13 @@ mod tests {
             panic!("send attendu");
         };
         let envelope = args.command(AuthorityGeneration::from_u128(1)).unwrap();
-        assert_eq!(envelope.payload["assistant_request"]["timeout_ms"], 60_000);
+        assert_eq!(
+            envelope
+                .payload
+                .get("assistant_request")
+                .and_then(|request| request.get("timeout_ms")),
+            Some(&json!(60_000))
+        );
     }
 
     #[test]

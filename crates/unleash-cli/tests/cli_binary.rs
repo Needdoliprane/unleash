@@ -30,11 +30,20 @@ fn t_v2_cli_conversation_show_reads_cursor_page() {
         "GetConversation",
         json!({ "conversation": summary, "messages": [], "next_cursor": "page-suivante" }),
     );
-    let show = ["conversation", "show", &conversation_id, "--page-size", "40"];
+    let show = [
+        "conversation",
+        "show",
+        &conversation_id,
+        "--page-size",
+        "40",
+    ];
     let first = run_unleash(daemon.socket_path(), &show);
     assert_eq!(first.code, Some(0), "{}", first.stderr);
     let first = single_document(&first.stdout);
-    let next = first["result"]["next_cursor"].as_str().unwrap();
+    let next = first
+        .pointer("/result/next_cursor")
+        .and_then(Value::as_str)
+        .unwrap();
     daemon.set_query_result(
         "GetConversation",
         json!({
@@ -56,13 +65,21 @@ fn t_v2_cli_conversation_show_reads_cursor_page() {
     let later = run_unleash(daemon.socket_path(), &later_args);
     assert_eq!(later.code, Some(0), "{}", later.stderr);
     let later = single_document(&later.stdout);
-    assert_eq!(later["result"]["messages"][0]["body"], "Réponse récente du fil");
-    assert!(later["watermark"].is_object());
+    assert_eq!(
+        later.pointer("/result/messages/0/body"),
+        Some(&json!("Réponse récente du fil"))
+    );
+    assert!(later.get("watermark").is_some_and(Value::is_object));
     let queries = daemon.queries();
-    assert_eq!(queries.len(), 2);
-    assert!(!queries[0].payload.contains_key("opaque_cursor"));
-    assert_eq!(queries[1].payload["opaque_cursor"], "page-suivante");
-    assert_eq!(queries[1].payload["page_size"], 40);
+    let [first_query, second_query] = queries.as_slice() else {
+        panic!("Deux requêtes de page attendues");
+    };
+    assert!(!first_query.payload.contains_key("opaque_cursor"));
+    assert_eq!(
+        second_query.payload.get("opaque_cursor"),
+        Some(&json!("page-suivante"))
+    );
+    assert_eq!(second_query.payload.get("page_size"), Some(&json!(40)));
     assert!(daemon.commands().is_empty());
 }
 
@@ -92,16 +109,23 @@ fn t_v2_cli_conversation_binary_distinguishes_deadlines() {
     ];
     let valid: Vec<_> = base
         .into_iter()
-        .chain(["--max-output-tokens", "4096", "--assistant-timeout-ms", "60000"])
+        .chain([
+            "--max-output-tokens",
+            "4096",
+            "--assistant-timeout-ms",
+            "60000",
+        ])
         .collect();
     let accepted = run_unleash_timeout(daemon.socket_path(), 80_000, &valid);
     assert_eq!(accepted.code, Some(0), "{}", accepted.stderr);
     let commands = daemon.commands();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0].command_type, "SendHumanMessage");
-    let request = &commands[0].payload["assistant_request"];
-    assert_eq!(request["max_output_tokens"], 4096);
-    assert_eq!(request["timeout_ms"], 60_000);
+    let [sent] = commands.as_slice() else {
+        panic!("Une commande d’envoi attendue");
+    };
+    assert_eq!(sent.command_type, "SendHumanMessage");
+    let request = sent.payload.get("assistant_request").unwrap();
+    assert_eq!(request.get("max_output_tokens"), Some(&json!(4096)));
+    assert_eq!(request.get("timeout_ms"), Some(&json!(60_000)));
 
     for (flag, value) in [
         ("--max-output-tokens", "4097"),
@@ -110,7 +134,11 @@ fn t_v2_cli_conversation_binary_distinguishes_deadlines() {
         let invalid: Vec<_> = base.into_iter().chain([flag, value]).collect();
         let refused = run_unleash_timeout(daemon.socket_path(), 80_000, &invalid);
         assert_eq!(refused.code, Some(2), "{}", refused.stderr);
-        assert!(refused.stderr.contains("invalid value"), "{}", refused.stderr);
+        assert!(
+            refused.stderr.contains("invalid value"),
+            "{}",
+            refused.stderr
+        );
     }
     assert_eq!(daemon.commands().len(), 1);
 }
