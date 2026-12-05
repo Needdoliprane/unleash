@@ -132,3 +132,17 @@ Deux tests rouges ont isolé la notification de la barre native et l’arrondi d
 ### 5 décembre — Reconstituer l’index des preuves Chromium
 
 À 09 h 06 UTC, le tri d’un journal a remplacé l’index global des preuves par un entier. Les retraits ont été suspendus. La vérification indépendante des douze index de campagne a retrouvé 737 PNG, soit 134 279 411 octets, et confirmé leurs empreintes, leurs dimensions et vingt correspondances entre les jeux de captures. Le reçu `artifacts/gates/chromium-catalog-recovery-crosscheck.json` identifie les données vérifiées. L’historique des retraits est reconstitué à partir des reçus et des échanges conservés. Une heure ou une validation ancienne impossible à établir reste signalée dans le reçu de remise.
+
+### 5 décembre — Lire les effets produits par le candidat 4c9df5ed
+
+L’objet `4c9df5ed3badbcb436237cf80578326db9402cce` a été compilé depuis 2 072 fichiers vérifiés dans le banc. Le renderer a passé ses 386 tests sur 48 fichiers. Le daemon a repris le même registre à l’époque 6. Le nouveau PTY a traité une entrée, émis une sortie spontanée et conservé le focus. Les 16 configurations ont permis de mesurer 2 112 glyphes, dont 172 accentués. La touche Entrée sur le bouton d’arrêt a terminé ce processus. L’écran à 320 pixels en sombre et texte doublé est conservé dans la remise.
+
+Une question envoyée au profil local a créé un seul tour réussi avec 49 jetons en entrée et 16 en sortie, en 1,037 seconde. Le petit modèle a donné une réponse factuellement erronée à la question sur la capitale de la France. La première assertion attendait que la requête transmette explicitement la limite de 512 jetons. Le daemon avait bien enregistré cette limite par défaut. La relecture de la conversation et des métadonnées après rechargement a porté sur le message effectivement produit.
+
+La fenêtre de lecture du CSV et du terminal a conservé le compteur de 230 reçus durables. Un premier essai du glissement a classé deux lectures d’événements parmi les commandes interdites. Un autre essai a montré qu’il fallait observer la prise du curseur pendant le geste. Le pilote de saisie TUI attendait un délai fixe avant de lire le formulaire. L’écran révélait que le champ Mission était encore en édition. Les traces originales, les corrections du harnais et leurs contrôles de reprise sont attribués à leurs versions respectives dans les [rapports et reçus de la campagne](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05/00-SYNTHESE-REFONTE-V2.md).
+
+### 5 décembre — Observer le premier glissement au moment de la prise
+
+Le témoin rapide sur la première session de lecture de `4c9df5ed` montre le décalage entre les pixels de la barre et la ligne courante. Au premier mouvement, la position passe à 184 pixels alors que le tampon est encore à la ligne zéro. Le rendu lui demande la ligne zéro, déjà courante. Quand le tampon a ensuite atteint la ligne 8 à 377 pixels, puis la ligne 12 à 564 pixels, l’application l’a ramené à zéro. L’instance et le nœud DOM étaient identiques. Aucune écriture ni réinitialisation de l’émulateur n’est intervenue pendant le geste.
+
+Le test du composant a reproduit la perte de la ligne 8, puis a réussi avec les 36 cas voisins. La correction distingue l’attente provoquée par une véritable transition d’écriture ou de redimensionnement de celle qui aurait été fabriquée par un simple rendu sans déplacement. Le reçu de remise documente les prises physiques sur un terminal fraîchement affiché, le retour arrière, le redimensionnement et le suivi de la sortie.
