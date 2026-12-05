@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F006-003 / REQ-COMP-003 — qualified action coordinates for an empty visual draft.
 
-#![expect(
-    clippy::expect_used,
-    reason = "Contract fixtures assert successful wire decoding and encoding"
-)]
-
 use serde_json::{Value, json};
 use unleash_protocol::dto::workflows_auto::ListWorkflowsResponse;
 
-fn response(entry: Value) -> Value {
+fn response(entry: &Value) -> Value {
     json!({"items": [], "action_catalogue": [entry]})
 }
 
@@ -22,7 +17,7 @@ fn entry() -> Value {
 
 #[test]
 fn t_f006_003_action_catalogue_is_independent_of_draft_items() {
-    let source = response(entry());
+    let source = response(&entry());
     let parsed = serde_json::from_value::<ListWorkflowsResponse>(source.clone())
         .expect("qualified catalogue with no draft items");
     assert_eq!(
@@ -35,11 +30,11 @@ fn t_f006_003_action_catalogue_is_independent_of_draft_items() {
 #[test]
 fn t_f006_003_action_catalogue_preserves_support_and_unavailability() {
     for source in [
-        response(json!({
+        response(&json!({
             "operation_id": "workflow.input.acquire", "operation_version": 1,
             "execution_support": "publication_only"
         })),
-        response(json!({
+        response(&json!({
             "operation_id": "demo.data.render", "operation_version": 1,
             "execution_support": "unavailable", "unavailable_reason": "No local producer"
         })),
@@ -65,13 +60,19 @@ fn t_f006_003_action_catalogue_rejects_unqualified_wire_claims() {
         ("unavailable_reason", json!(null)),
     ] {
         let mut candidate = entry();
-        candidate[field] = value;
+        candidate
+            .as_object_mut()
+            .expect("catalogue entry fixture is an object")
+            .insert(field.to_owned(), value);
         assert!(
-            serde_json::from_value::<ListWorkflowsResponse>(response(candidate)).is_err(),
+            serde_json::from_value::<ListWorkflowsResponse>(response(&candidate)).is_err(),
             "{field}"
         );
     }
     let mut missing_reason = entry();
-    missing_reason["execution_support"] = json!("unavailable");
-    assert!(serde_json::from_value::<ListWorkflowsResponse>(response(missing_reason)).is_err());
+    missing_reason
+        .as_object_mut()
+        .expect("catalogue entry fixture is an object")
+        .insert("execution_support".to_owned(), json!("unavailable"));
+    assert!(serde_json::from_value::<ListWorkflowsResponse>(response(&missing_reason)).is_err());
 }
