@@ -231,7 +231,7 @@ def exercise_knowledge_scope(session, out, socket, url):
     return {"criteria": {"project_has_declared_repository": True, "selected_workspace_has_no_repository": True, "knowledge_describes_only_current_selection": True}, "workspace": workspace, "project_repositories": project["repositories"]}
 
 
-def exercise_index(session, out, socket, url, project_id=PROJECT, workspace_id=None):
+def exercise_index(session, out, socket, url, project_id=PROJECT, workspace_id=None, expected_generation=None):
     """Rebuild and search an already adopted workspace, without creating data."""
     page = session.page
     out = Path(out)
@@ -262,23 +262,29 @@ def exercise_index(session, out, socket, url, project_id=PROJECT, workspace_id=N
 
     before_index = query(socket, "SearchKnowledge", project_id, {"query": needle})
     call_start = len(session.bridge.calls)
-    build = page.locator(".knowledge-page").get_by_role("button", name=re.compile(r"^(Construire|Reconstruire) l’index$"))
-    expect(build).to_be_visible()
-    build.click()
-    expect(page.get_by_test_id("knowledge-index-feedback")).to_contain_text(re.compile(r"Terminée", re.I))
+    receipt = None
+    if expected_generation is None:
+        build = page.locator(".knowledge-page").get_by_role("button", name=re.compile(r"^(Construire|Reconstruire) l’index$"))
+        expect(build).to_be_visible()
+        build.click()
+        expect(page.get_by_test_id("knowledge-index-feedback")).to_contain_text(re.compile(r"Terminée", re.I))
     after_index = query(socket, "SearchKnowledge", project_id, {"query": needle})
     generation = after_index.get("index_generation_id")
-    assert generation and generation != before_index.get("index_generation_id")
     assert after_index["coverage_status"] == "complete" and after_index["freshness_status"] == "fresh"
-    rebuild = [call for call in session.bridge.calls[call_start:] if call["command"] == "op_rebuild_index"]
-    assert len(rebuild) == 1, "La preuve doit correspondre à un seul clic de reconstruction"
-    rebuild_call = rebuild[0]
-    assert rebuild_call["input"]["project_id"] == project_id
-    assert rebuild_call["input"]["payload"]["scope"] == "project"
-    receipt = rebuild_call["response"]["value"]
-    assert rebuild_call["response"]["ok"] and receipt["state"] == "completed"
-    assert receipt["result_ref"] == f"index-generation:{generation}"
-    assert receipt["command_id"] == rebuild_call["input"]["command_id"]
+    if expected_generation is None:
+        assert generation and generation != before_index.get("index_generation_id")
+        rebuild = [call for call in session.bridge.calls[call_start:] if call["command"] == "op_rebuild_index"]
+        assert len(rebuild) == 1, "La preuve doit correspondre à un seul clic de reconstruction"
+        rebuild_call = rebuild[0]
+        assert rebuild_call["input"]["project_id"] == project_id
+        assert rebuild_call["input"]["payload"]["scope"] == "project"
+        receipt = rebuild_call["response"]["value"]
+        assert rebuild_call["response"]["ok"] and receipt["state"] == "completed"
+        assert receipt["result_ref"] == f"index-generation:{generation}"
+        assert receipt["command_id"] == rebuild_call["input"]["command_id"]
+    else:
+        assert generation == before_index.get("index_generation_id") == expected_generation
+        assert not any(call["command"] == "op_rebuild_index" for call in session.bridge.calls), "La relecture ne doit pas reconstruire"
 
     search_start = len(session.bridge.calls)
     fill_custom(page, "Rechercher dans la connaissance", needle)
@@ -309,14 +315,18 @@ def exercise_index(session, out, socket, url, project_id=PROJECT, workspace_id=N
     assert spaces_after == spaces_before, "Aucun espace ne doit être créé ou modifié par ce parcours"
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
-    session.capture("knowledge-index-rebuilt-existing-workspace")
+    session.capture("knowledge-index-rebuilt-existing-workspace" if expected_generation is None else "knowledge-index-existing-generation-readback")
     proof = {"criteria": {"existing_project_and_workspace_selected": True,
-              "single_ui_rebuild_completed": True, "new_generation_observed_via_api": True,
               "ui_search_reaches_daemon_and_returns_exact_workspace": True,
               "project_and_workspaces_unchanged": True, "zero_js_and_console_errors": True},
              "project_id": project_id, "project_revision": project_before["revision"],
              "workspace": workspace, "search_text": needle,
              "generation_before": before_index.get("index_generation_id"), "generation_after": generation,
+             "rebuild_executed": expected_generation is None,
              "rebuild_receipt": receipt, "api_search": after_index, "ui_search": ui_result}
+    if expected_generation is None:
+        proof["criteria"].update(single_ui_rebuild_completed=True, new_generation_observed_via_api=True)
+    else:
+        proof["criteria"]["persisted_generation_verified_without_rebuild"] = True
     (out / "index-proof.json").write_text(json.dumps(proof, ensure_ascii=False, indent=2) + "\n")
     return proof

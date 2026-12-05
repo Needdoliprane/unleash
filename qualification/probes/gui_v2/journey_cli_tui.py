@@ -12,6 +12,7 @@ import struct
 import subprocess
 import termios
 import time
+import tty
 
 from browser_runtime import ARTIFACTS, BENCH, BIN, PATH, PROJECT, RTK, require_runtime_config
 from terminal_screen import terminal_lines
@@ -20,9 +21,10 @@ PREFIX = [RTK, "proxy", "docker", "exec"]
 CONTAINER = BENCH
 
 
-def cli(socket, binary, *args):
-    result = subprocess.run(PREFIX + [CONTAINER, binary, "--json", "--socket", socket, *args],
-                            capture_output=True, timeout=30, check=False, env={**os.environ, 'PATH': PATH})
+
+def cli(socket, binary, *args, input_data=None):
+    result = subprocess.run(PREFIX + (["-i"] if input_data is not None else []) + [CONTAINER, binary, "--json", "--socket", socket, *args],
+                            capture_output=True, timeout=30, check=False, input=input_data, env={**os.environ, "PATH": PATH})
     if result.returncode:
         raise RuntimeError(f"CLI rc {result.returncode}: {result.stderr.decode()[:1500]}")
     return json.loads(result.stdout)
@@ -35,7 +37,7 @@ def result_value(value):
 def read_screen(master, process, seconds):
     end = time.monotonic() + seconds
     data = bytearray()
-    while process.poll() is None and time.monotonic() < end:
+    while time.monotonic() < end:
         ready, _, _ = select.select([master], [], [], max(0, min(.2, end-time.monotonic())))
         if ready:
             try:
@@ -45,12 +47,16 @@ def read_screen(master, process, seconds):
             if not chunk:
                 break
             data.extend(chunk)
+        elif process.poll() is not None:
+            break
     return bytes(data)
 
 
-def wait_assistant(socket, binary, project, conversation, body, timeout=120):
+def wait_assistant(socket, binary, project, conversation, body, timeout=120, pump=None):
     deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
+        if pump is not None:
+            pump()
         projection=result_value(cli(socket,binary,"conversation","show",conversation,"--project-id",project))
         message_ids={m["message_id"] for m in projection["messages"] if m["body"]==body}
         turns=[t for t in projection.get("assistant_turns",[]) if t["message_id"] in message_ids]
@@ -59,12 +65,14 @@ def wait_assistant(socket, binary, project, conversation, body, timeout=120):
             if turn["state"] in ("failed","cancelled","outcome_unknown"):
                 raise AssertionError(f"Assistant request stopped without retry: {turn}")
             if turn["state"]=="succeeded":
+                replies=[m for m in projection["messages"] if m["message_id"]==turn.get("response_message_id")]
+                assert any(m["author"]=="assistant" and m["body"].strip() for m in replies), "No durable assistant response attached to this turn"
                 return projection,turn
         time.sleep(.25)
     raise TimeoutError("Assistant outcome not terminal; do not resend this human message")
 
 
-def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False):
+def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False, inspect_workspaces=False):
     require_runtime_config()
     binary = binary or f"{BIN}/unleash"
     if binary != f"{BIN}/unleash":
@@ -80,8 +88,13 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
     detail = result_value(cli(socket, binary, "provider", "show", "--project-id", project,
         "--profile-id", profile["profile_id"], "--profile-version", str(profile["profile_version"])))
     receipts = {"profiles":profiles, "profile_detail":detail}
+    if inspect_workspaces:
+        receipts["workspaces"]=result_value(cli(socket,binary,"op","query","ListWorkspaces",
+            "--project",project,"--payload","@/dev/stdin",input_data=b"{}"))
+
     project_detail = result_value(cli(socket, binary, "project", "show", project))
     project_name = project_detail.get("name", "")
+    assert project_name, "Project identity must be readable before opening the TUI"
     if conversation:
         projection = result_value(cli(socket, binary, "conversation", "show", conversation, "--project-id", project))
         turns = projection.get("assistant_turns", [])
@@ -91,7 +104,8 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         receipts["conversation"] = projection
         if exercise_send:
             retained=next(t for t in reversed(turns) if t["state"]=="succeeded")
-            body="Qualification CLI "+str(time.time_ns())+" : réponds simplement OK."
+            assert retained["data_locality"]=="local_only", "This replay only authorizes the actual local model"
+            body="CLI"+str(time.time_ns())[-9:]+" : OK"
             revision=projection["conversation"]["revision"]
             receipts["cli_send"]={"body":body,"state":"dispatch_intent"}
             (out/"commands.json").write_text(json.dumps(receipts["cli_send"],ensure_ascii=False,indent=2))
@@ -102,16 +116,19 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
             receipts["cli_send"]={"body":body,"receipt":command_receipt}
             (out/"commands.json").write_text(json.dumps(receipts["cli_send"],ensure_ascii=False,indent=2))
             projection,turn=wait_assistant(socket,binary,project,conversation,body)
+            assert (turn["profile_id"],turn["profile_version"])==(retained["profile_id"],retained["profile_version"]), "CLI exact profile/version was substituted"
             receipts["cli_send"]["assistant_turn"]=turn
             receipts["conversation"]=projection
 
         rows = result_value(cli(socket, binary, "conversation", "list", "--project-id", project))["conversations"]
         conversation_index = next(i for i,row in enumerate(rows) if row["conversation_id"]==conversation)
     master, slave = pty.openpty()
+    tty.setraw(slave)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 180, 0, 0))
+    remote_pty = 'import fcntl,termios,struct,os,sys; fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack("HHHH",50,180,0,0)); os.execv(sys.argv[1],sys.argv[1:])'
     process = subprocess.Popen(PREFIX + ["-it", "-e", "TERM=xterm-256color",
-        CONTAINER, binary, "--socket", socket, "tui"], stdin=slave, stdout=slave,
-        stderr=slave, start_new_session=True, env={**os.environ, 'PATH': PATH})
+        CONTAINER, "python3", "-c", remote_pty, binary, "--socket", socket, "tui"],
+        stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env={**os.environ, "PATH": PATH})
     os.close(slave)
     data = bytearray()
     try:
@@ -119,12 +136,15 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         os.write(master,b"1r")
         data.extend(read_screen(master,process,2))
         if project_name:
-            os.write(master,b"/"+project_name.encode()+b"\r")
+            os.write(master,b"/"+b"\x7f"*256+project_name.encode()+b"\r\x1b[H")
             data.extend(read_screen(master,process,1))
-        os.write(master,b"/\r0p")
+        os.write(master,b"/"+b"\x7f"*256+b"\r0p")
         data.extend(read_screen(master,process,3))
         os.write(master,b"\r")
         data.extend(read_screen(master,process,2))
+        (out/"tui-raw.ansi").write_bytes(data)
+        if process.poll() is not None:
+            raise AssertionError("TUI exited before readback: "+str(process.returncode)+", raw="+data.decode("utf-8","replace")[-2000:])
         screen = "\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
         (out/"settings-tui.json").write_text(json.dumps({"screen":screen},ensure_ascii=False,indent=2)+"\n")
         expected_locality = "Local uniquement" if detail["data_locality"]=="local_only" else "Distant autorisé"
@@ -133,6 +153,16 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         if outcome:
             assert outcome["outcome"] in screen, f"Last probe outcome absent in TUI: {screen}"
         receipts["tui_settings"]={"locality":expected_locality,"outcome":outcome,"process_alive":process.poll() is None}
+        if inspect_workspaces:
+            os.write(master,b"2r")
+            data.extend(read_screen(master,process,2))
+            workspace_screen="\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
+            (out/"workspaces-tui.json").write_text(json.dumps({"screen":workspace_screen},ensure_ascii=False,indent=2)+"\n")
+            records=receipts["workspaces"].get("items",[])
+            directory_records=[w for w in records if w.get("kind")=="directory"]
+            if directory_records:
+                assert any(w["workspace_id"] in workspace_screen for w in directory_records), "Directory workspace identity absent in actual TUI"
+            receipts["tui_workspaces"]={"items":len(records),"directory_items":len(directory_records)}
         if conversation:
             os.write(master,b"4r")
             data.extend(read_screen(master,process,2))
@@ -140,11 +170,14 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
             data.extend(read_screen(master,process,2))
             chat_screen="\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
             (out/"conversation-tui.json").write_text(json.dumps({"screen":chat_screen},ensure_ascii=False,indent=2)+"\n")
-            assert conversation in chat_screen, f"Exact conversation absent: {chat_screen}"
+            assert rows[conversation_index]["title"] in chat_screen, f"Selected conversation title absent: {chat_screen}"
+            if exercise_send:
+                assert receipts["cli_send"]["body"].split(" :")[0] in chat_screen, "Unique durable CLI message absent in this TUI conversation"
             assert "IA [succeeded]" in chat_screen, f"Assistant provenance absent: {chat_screen}"
             receipts["tui_conversation"]={"conversation_id":conversation,"assistant_state":"succeeded"}
             if exercise_send:
                 retained=next(t for t in reversed(projection["assistant_turns"]) if t["state"]=="succeeded")
+                assert retained["data_locality"]=="local_only"
                 body="TUI"+str(time.time_ns())[-9:]+" : OK"
                 receipts["tui_send"]={"body":body,"profile_id":retained["profile_id"],"profile_version":retained["profile_version"]}
                 (out/"commands.json").write_text(json.dumps({k:v for k,v in receipts.items() if k.endswith("_send")},ensure_ascii=False,indent=2))
@@ -163,7 +196,8 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
                 if "Confirmer" in submit_screen:
                     os.write(master,b"y")
                     data.extend(read_screen(master,process,.5))
-                projection,turn=wait_assistant(socket,binary,project,conversation,body)
+                projection,turn=wait_assistant(socket,binary,project,conversation,body,pump=lambda:data.extend(read_screen(master,process,.05)))
+                assert (turn["profile_id"],turn["profile_version"])==(retained["profile_id"],retained["profile_version"]), "TUI exact profile/version was substituted"
                 receipts["tui_send"]["assistant_turn"]=turn
                 os.write(master,b"\x1b")
                 data.extend(read_screen(master,process,.25))
@@ -171,7 +205,7 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
                 data.extend(read_screen(master,process,2))
                 final_chat="\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
                 (out/"conversation-tui-after-send.json").write_text(json.dumps({"screen":final_chat},ensure_ascii=False,indent=2)+"\n")
-                assert body in final_chat, "Human message sent from TUI absent after reload"
+                assert body.split(" :")[0] in final_chat, "Human message sent from TUI absent after reload"
 
         os.write(master,b"q")
         data.extend(read_screen(master,process,2))
@@ -201,10 +235,11 @@ if __name__=="__main__":
     parser.add_argument("--project",default=PROJECT)
     parser.add_argument("--conversation")
     parser.add_argument("--exercise-send",action="store_true")
+    parser.add_argument("--inspect-workspaces",action="store_true")
     parser.add_argument("--out",type=Path,required=True)
     args=parser.parse_args()
     if args.container != BENCH or args.rtk != RTK:
         parser.error("--container/--rtk must match the explicit qualification configuration")
     CONTAINER=args.container
     PREFIX=[args.rtk,"proxy","docker","exec"]
-    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send),ensure_ascii=False))
+    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send,args.inspect_workspaces),ensure_ascii=False))

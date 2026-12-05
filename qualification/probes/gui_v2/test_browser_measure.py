@@ -4,6 +4,7 @@ import unittest
 from playwright.sync_api import sync_playwright
 
 from browser_measure import measure
+from browser_runtime import close_browser
 
 
 class BrowserMeasureTests(unittest.TestCase):
@@ -14,7 +15,9 @@ class BrowserMeasureTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.browser.close()
+        cleanup=close_browser(cls.browser)
+        if cleanup.get("status") not in ("closed", "already_disconnected"):
+            raise AssertionError(cleanup)
         cls.playwright.stop()
 
     def setUp(self):

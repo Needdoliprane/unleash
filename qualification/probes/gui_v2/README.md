@@ -164,3 +164,7 @@ their authors' matching source hashes and runtime receipts; the packaging smoke
 only verifies the reusable entry and real transport in read-only mode.
 
 Agents exercise requires a fresh fixture ledger and a fresh output directory: it creates three agents and permanently revokes the worker. agents-progress only reconciles an interrupted attempt; it does not make a completed mutating journey idempotent. For a new renderer preview over those retained resources use --call journey_agents:exercise_layout --options '{"resources":"/absolute/evidence/agents-result.json"}' and the runner width/theme/scale flags. This read-only helper replaces a second browser harness.
+
+For an already indexed workspace, journey_knowledge_workspace:exercise_index accepts project_id, workspace_id and expected_generation in --options. Supplying the exact existing generation makes this a read-only persistence/search witness and records rebuild_executed=false. Omitting expected_generation clicks RebuildIndex once and requires the fixture mutation window. Never reuse the mutating form merely to refresh screenshots.
+
+Chat cancellation uses observe_chat_dispatch only as a qualification oracle: it opens the owned synthetic runtime ledger read-only/query_only and reads dispatch identifiers, epoch and fence for the running turn. It never reads prompts, outputs or capabilities. A durable dispatch intent does not prove that the provider received an HTTP request; Stop and outcome_unknown remain public daemon observations. This oracle is outside the product client.

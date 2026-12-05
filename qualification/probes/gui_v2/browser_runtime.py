@@ -334,14 +334,39 @@ print(json.dumps({'owner':owner,'ready':ready,
 
 
 def close_browser(browser, timeout=15):
-    """Bound Playwright shutdown, whose public sync close has no timeout argument."""
+    """Close this owned Chromium through CDP and observe transport disconnection."""
     import asyncio
+    if not browser.is_connected():
+        return {"status":"already_disconnected","browser_disconnected":True}
+    async def close():
+        session=await browser._impl_obj.new_browser_cdp_session()
+        processes=await session.send("SystemInfo.getProcessInfo")
+        pid=next((int(p["id"]) for p in processes["processInfo"] if p["type"]=="browser"),None)
+        error=None
+        try:
+            await session.send("Browser.close")
+        except Exception as failure:
+            error=repr(failure)
+        while browser.is_connected():
+            await asyncio.sleep(.02)
+        return {"status":"closed","method":"CDP Browser.close","browser_disconnected":True,
+                "browser_pid":pid,"close_request_error":error}
     try:
-        browser._sync(asyncio.wait_for(browser._impl_obj.close(), timeout=timeout))
-        return {"status":"closed"}
+        result=browser._sync(asyncio.wait_for(close(),timeout=timeout))
     except TimeoutError:
         return {"status":"close_timeout","timeout_seconds":timeout,
                 "note":"Measurement results remain separate from this browser cleanup failure."}
+    if result["browser_pid"] is not None:
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            probe=command(["/bin/ps","-p",str(result["browser_pid"]),"-o","pid="],check=False)
+            if probe.returncode==1:
+                result["os_process_absent"]=True
+                break
+            time.sleep(.025)
+        else:
+            result["os_process_absent"]=False
+    return result
 
 
 def observe_chat_dispatch(socket, conversation_id):
