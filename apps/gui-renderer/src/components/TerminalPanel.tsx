@@ -325,6 +325,10 @@ export function TerminalPanel({
       // Input is exposed by our labelled field; the disabled internal textarea
       // must not interrupt keyboard access from the scroll region to its mirror.
       if (instance.textarea) instance.textarea.tabIndex = -1;
+      // Chromium also makes overflow containers implicit tab stops. The outer
+      // named region owns reading keys; its anonymous viewport is redundant.
+      const viewport = instance.element?.querySelector<HTMLElement>(".xterm-viewport");
+      if (viewport) viewport.tabIndex = -1;
       fit();
       const initial = latestOutputRef.current;
       const saved = scrollAnchorRef.current;

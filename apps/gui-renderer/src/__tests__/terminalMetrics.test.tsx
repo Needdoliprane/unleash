@@ -307,6 +307,7 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     fireEvent.keyDown(host, { key: "End" });
     expect(instance?.scrollToBottom).toHaveBeenCalled();
     expect(host).toHaveFocus();
+    expect(host.querySelector(".xterm-viewport")).toHaveAttribute("tabindex", "-1");
   });
 
   it("refait la mise en page sur redimensionnement avec la métrique de caractère observée", async () => {
