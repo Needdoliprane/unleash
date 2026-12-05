@@ -209,7 +209,7 @@ def exercise_refusal(session, out, socket, profile_id, project=PROJECT, expected
     composer = page.get_by_role("textbox", name="Votre question", exact=True)
     question = "Cette demande doit être refusée avant tout appel de modèle."
     composer.fill(question)
-    from real_ollama_control import counters
+    from peer_counters import counters
     peer_before = counters()
     composer.press("Enter")
     detail = None
@@ -356,7 +356,7 @@ def exercise_forbidden_contract(session, out, socket, conversation_id, profile_i
     profile = next(row for row in query(socket, "ListProviderProfiles", project, {"limit": 100, "after_profile_id": None})["profiles"] if row["profile_id"] == profile_id)
     command_id = str(uuid.uuid4())
     envelope = {"command_id": command_id, "aggregate_id": conversation_id, "project_id": project, "expected_revision": before["conversation"]["revision"], "payload": {"body": "Le contrat forbidden doit refuser tout appel modèle.", "audience": "project", "assistant_request": {"profile_id": profile_id, "profile_version": profile["profile_version"], "model_policy": "forbidden"}}}
-    from real_ollama_control import counters
+    from peer_counters import counters
     peer_before = counters()
     result = session.page.evaluate("""async input => {
       try { return {ok:true,value:await window.__TAURI_INTERNALS__.invoke('op_send_human_message',{input})}; }

@@ -180,3 +180,23 @@ exercise_prepared appends capture_running_before_pause=true and require_running_
 review_provenance_accessibility is an optional read-only Chat helper. Terminal adds exercise_disclosures_geometry for retained output/history. contrast_text(page, selector, minimum=4.5) records every selected text ratio; collector self-tests now cover eight cases. The matrix rejects a rendered theme or V2 data-ui-scale that differs from the requested case; earlier captures retain their original scope.
 
 The CLI/TUI existing-conversation read witness now explicitly presses r, records conversation-tui-reloaded.json, and verifies the retained successful invocation/profile/model provenance in the actual screen. This adds no send and changes no function signature. Historical B8 receipts remain linked to their earlier recipe hashes; the new reload witness must be identified separately. CSV exercise accepts csv_row_id with default invoice-a; a distinct value prepares a distinct import row without repeating the old row identifier.
+
+## Observing completed local model requests
+
+To qualify refusals against the same owned Ollama server, configure the observer
+in the existing qualification inputs. The example uses a peer directory inside
+the configured runtime.
+
+```json
+{"peer_counter":{"kind":"ollama_gin_log_v1","root":"/owned/runtime/peer"}}
+```
+
+The peer owner records its positive PID, Linux process start ticks, executable
+path and SHA-256 in `owner.json`, with keys `pid`, `proc_start_ticks`, `exe` and
+`executable_sha256`. Keep the actual server output in `server.log` in the same
+physical directory. From the probe directory, run `python3 -B peer_counters.py`
+with `UNLEASH_GUI_QA_CONFIG` set. The observer checks ownership and process
+identity around a local log read. It returns the digest, size and number of
+completed Gin `POST /api/chat` requests. Before and after counts qualify
+refusals when the peer is reserved for the scenario. An in-flight provider
+request becomes countable only when its completion reaches the log.
