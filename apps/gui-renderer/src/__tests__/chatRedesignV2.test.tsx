@@ -340,6 +340,24 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     expect(transport.calls).toHaveLength(0);
   });
 
+  it("explique le refus de localité et réserve son code aux détails techniques", () => {
+    render(
+      <ChatTurnStatus
+        turn={assistantTurn({ ...turn("failed"), reason: "inference_locality_unknown" })}
+        transport={new FixtureTransport()}
+        projectId={project}
+        onRefresh={vi.fn()}
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Le serveur n’a pas pu être attesté comme local. La génération a été bloquée.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("inference_locality_unknown")).not.toBeVisible();
+  });
+
   it("qualifie en un clic avec un mandat exact et affiche seulement le résultat relu", async () => {
     const user = userEvent.setup();
     let completedProbe: string | null = null;

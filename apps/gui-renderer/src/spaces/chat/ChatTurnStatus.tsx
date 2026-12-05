@@ -15,6 +15,22 @@ const TURN_LABELS = new Map([
   ["outcome_unknown", "Résultat de génération inconnu"],
 ]);
 
+const TURN_REASONS = new Map([
+  [
+    "inference_locality_unknown",
+    "Le serveur n’a pas pu être attesté comme local. La génération a été bloquée.",
+  ],
+  [
+    "conversation_cancelled_in_flight",
+    "L’arrêt a été demandé après le départ de l’appel. Son résultat reste inconnu.",
+  ],
+  [
+    "conversation_cancelled_before_dispatch",
+    "La génération a été arrêtée avant l’envoi au modèle.",
+  ],
+  ["model_calls_forbidden", "La politique interdit les appels au modèle."],
+]);
+
 export function ChatProvenance({ turn }: { turn: AssistantTurn }) {
   return (
     <div className="chat-provenance" aria-label="Provenance de la réponse">
@@ -129,7 +145,18 @@ export function ChatTurnStatus({
         {active ? <span className="chat-generation-indicator" aria-hidden="true" /> : null}
         <strong>{TURN_LABELS.get(turn.state) ?? "État de génération non reconnu"}</strong>
       </div>
-      {turn.reason ? <p>{turn.reason}</p> : null}
+      {turn.reason ? (
+        <>
+          <p>
+            {TURN_REASONS.get(turn.reason) ??
+              "Le daemon n’a pas terminé cette génération. Consultez le motif technique."}
+          </p>
+          <details className="chat-technical">
+            <summary>Motif technique</summary>
+            <code>{turn.reason}</code>
+          </details>
+        </>
+      ) : null}
       {requested && active ? (
         <p role="status">Arrêt demandé. En attente de confirmation du daemon.</p>
       ) : null}
