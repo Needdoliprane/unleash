@@ -8,11 +8,13 @@ import { ShellIcon } from "./ShellIcon";
 export type Destination = SpaceId | "chat" | "automations" | "connectors";
 const sections: ReadonlyArray<{ title: string; items: readonly Destination[] }> = [
   { title: "Commencer", items: ["chat", "overview"] },
-  { title: "Orchestrer", items: ["workflows", "automations", "conversations", "agents"] },
+  { title: "Orchestrer", items: ["workflows", "conversations", "agents"] },
   { title: "Explorer", items: ["knowledge", "activity", "reports"] },
   { title: "Configurer", items: ["skills", "connectors", "workspaces", "settings"] },
 ];
-export const destinations = sections.flatMap((section) => section.items);
+const navigationDestinations = sections.flatMap((section) => section.items);
+// The guided automation destination stays addressable by the command palette.
+export const destinations: readonly Destination[] = [...navigationDestinations, "automations"];
 export function destinationLabel(id: Destination): string {
   if (id === "chat") return "Poser une question";
   if (id === "activity") return "Activité et terminaux";
@@ -34,8 +36,9 @@ export function ShellNavigation({
   onClose: () => void;
 }) {
   const tabs = useRef<Partial<Record<Destination, HTMLButtonElement | null>>>({});
+  const activeTab = active === "automations" ? "workflows" : active;
   function onKey(event: KeyboardEvent, id: Destination) {
-    const index = destinations.indexOf(id);
+    const index = navigationDestinations.indexOf(id);
     const offsets: Record<string, number> = {
       ArrowDown: 1,
       ArrowRight: 1,
@@ -47,11 +50,11 @@ export function ShellNavigation({
       event.key === "Home"
         ? 0
         : event.key === "End"
-          ? destinations.length - 1
+          ? navigationDestinations.length - 1
           : delta !== undefined
-            ? (index + delta + destinations.length) % destinations.length
+            ? (index + delta + navigationDestinations.length) % navigationDestinations.length
             : -1;
-    const target = destinations[next];
+    const target = navigationDestinations[next];
     if (!target) return;
     event.preventDefault();
     onSelect(target);
@@ -82,10 +85,10 @@ export function ShellNavigation({
                 className="nav-button"
                 aria-label={destinationLabel(id)}
                 title={destinationLabel(id)}
-                data-selected={id === active}
-                aria-selected={id === active}
-                aria-controls={"space-panel-" + id}
-                tabIndex={active === id ? 0 : -1}
+                data-selected={id === activeTab}
+                aria-selected={id === activeTab}
+                aria-controls={"space-panel-" + (id === activeTab ? active : id)}
+                tabIndex={activeTab === id ? 0 : -1}
                 onKeyDown={(event) => {
                   onKey(event, id);
                 }}

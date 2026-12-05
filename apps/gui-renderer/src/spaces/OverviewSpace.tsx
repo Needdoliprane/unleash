@@ -3,11 +3,14 @@
 import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { HierarchyPanel } from "../components/HierarchyPanel";
+import { ShellIcon } from "../components/ShellIcon";
+import { navigationTargetFromEvent, type NavigationTarget } from "../ipc/navigationTarget";
 import { decodeDaemonOverview } from "../ipc/connectedProjections";
 import type { AgentNode, GuiQueryInput, SpaceId, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { AutomationsSpace, type GuidedResumeTarget } from "./AutomationsSpace";
 import { OverviewProjectControls, type OverviewFocusRequest } from "./OverviewProjectControls";
+import { OverviewResume } from "./OverviewResume";
 import {
   OverviewActivity,
   OverviewSystemDetails,
@@ -36,6 +39,8 @@ export function OverviewSpace({
   onRefresh,
   onMutation,
   demoAgents,
+  onOpenTarget,
+  onCreateAgent,
 }: {
   transport: TransportAdapter;
   daemonStatus?: Reading<DaemonStatusSummary>;
@@ -47,6 +52,8 @@ export function OverviewSpace({
   onRefresh?: () => void;
   onMutation?: () => void;
   demoAgents?: readonly AgentNode[];
+  onOpenTarget?: (target: NavigationTarget) => void;
+  onCreateAgent?: (level?: AgentNode["level"]) => void;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -108,10 +115,30 @@ export function OverviewSpace({
     (overviewRead.state !== "ready" || projectsDir.projectsRead.state === "error");
   const stats = displayedOverview
     ? [
-        { label: "Projets", value: displayedOverview.projectsCount },
-        { label: "Objectifs actifs", value: displayedOverview.activeGoalsCount },
-        { label: "Missions actives", value: displayedOverview.activeMissionsCount },
-        { label: "Exécutions non terminées", value: displayedOverview.activeRunsCount },
+        {
+          label: "Projets",
+          value: displayedOverview.projectsCount,
+          kind: "project" as const,
+          icon: "workspaces" as const,
+        },
+        {
+          label: "Objectifs actifs",
+          value: displayedOverview.activeGoalsCount,
+          kind: "goal" as const,
+          icon: "overview" as const,
+        },
+        {
+          label: "Missions actives",
+          value: displayedOverview.activeMissionsCount,
+          kind: "mission" as const,
+          icon: "conversations" as const,
+        },
+        {
+          label: "Exécutions non terminées",
+          value: displayedOverview.activeRunsCount,
+          kind: "run" as const,
+          icon: "workflows" as const,
+        },
       ]
     : [];
 
@@ -129,12 +156,6 @@ export function OverviewSpace({
         </Button>
       </div>
       <div className="overview-start">
-        <div>
-          <h3>Que voulez-vous faire&nbsp;?</h3>
-          {projectsDir.selectedProject ? (
-            <p className="space-muted">{projectsDir.selectedProject.name}</p>
-          ) : null}
-        </div>
         <div className="space-actions">
           <Button
             className="control-button control-button-primary"
@@ -186,9 +207,36 @@ export function OverviewSpace({
               <h3>En un coup d’œil</h3>
               <dl className="overview-stats" data-testid="overview-daemon-counters">
                 {stats.map((item) => (
-                  <div key={item.label}>
-                    <dt>{item.label}</dt>
-                    <dd>{item.value}</dd>
+                  <div key={item.label} className="overview-stat-action">
+                    <dt>
+                      <ShellIcon name={item.icon} />
+                      {item.label}
+                    </dt>
+                    <dd>
+                      <button
+                        type="button"
+                        aria-label={`Voir ${item.label.toLowerCase()} · ${String(item.value)}`}
+                        onClick={() => {
+                          if (onOpenTarget)
+                            onOpenTarget({
+                              kind: item.kind,
+                              projectId: null,
+                              ...(item.kind !== "project" ? { filter: "active" as const } : {}),
+                              nonce: Date.now(),
+                            });
+                          else
+                            onNavigateSpace(
+                              item.kind === "run"
+                                ? "workflows"
+                                : item.kind === "mission"
+                                  ? "conversations"
+                                  : "overview",
+                            );
+                        }}
+                      >
+                        {item.value}
+                      </button>
+                    </dd>
                   </div>
                 ))}
               </dl>
@@ -210,6 +258,16 @@ export function OverviewSpace({
                 Réessayer
               </Button>
             </div>
+          ) : null}
+          {onOpenTarget ? (
+            <OverviewResume
+              transport={transport}
+              projectId={projectId}
+              projectName={projectsDir.selectedProject?.name ?? null}
+              enabled={isLoaded}
+              attempt={effectiveAttempt}
+              onOpenTarget={onOpenTarget}
+            />
           ) : null}
 
           <OverviewActivity
@@ -251,6 +309,21 @@ export function OverviewSpace({
         enabled={isLoaded}
         attempt={effectiveAttempt}
         onRefresh={refresh}
+        showRefresh={false}
+        compactEmpty
+        onCreateAgent={
+          onCreateAgent ??
+          (() => {
+            onNavigateSpace("agents");
+          })
+        }
+        {...(onOpenTarget
+          ? {
+              onOpenRelated: (item) => {
+                onOpenTarget(navigationTargetFromEvent(item, Date.now()));
+              },
+            }
+          : {})}
         onOpenActivity={() => {
           onNavigateSpace("activity");
         }}

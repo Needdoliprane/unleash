@@ -14,4 +14,5 @@ export const ProjectContext = createContext<{
   projectId: string | null;
   setProjectId: (id: string | null) => void;
   workspace: WorkspaceChoice | null;
+  setWorkspace?: (workspace: WorkspaceChoice | null) => void;
 } | null>(null);

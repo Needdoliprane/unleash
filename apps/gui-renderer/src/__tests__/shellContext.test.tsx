@@ -34,7 +34,7 @@ describe("REQ-UI-001 — contexte partagé entre destinations", () => {
     render(<App transport={transport} />);
     await user.click(screen.getByRole("tab", { name: "Missions & Échanges" }));
     const context = within(screen.getByRole("banner")).getByRole("combobox", {
-      name: "Projet ou espace de travail",
+      name: "Projet actif",
     });
     await waitFor(() => {
       expect(context).toHaveValue("Alpha");
@@ -66,14 +66,12 @@ describe("REQ-UI-001 — contexte partagé entre destinations", () => {
     const user = userEvent.setup();
     render(<App transport={transport} />);
     await user.click(screen.getByRole("tab", { name: "Paramètres" }));
-    const scope = screen.getByRole("combobox", { name: "Portée" });
+    const scope = await screen.findByRole("combobox", { name: "Portée" });
     await user.click(scope);
     await user.keyboard("{ArrowDown}");
     await user.click(await screen.findByRole("option", { name: "Bêta" }));
     await waitFor(() => {
-      expect(screen.getByRole("combobox", { name: "Projet ou espace de travail" })).toHaveValue(
-        "Bêta",
-      );
+      expect(screen.getByRole("combobox", { name: "Projet actif" })).toHaveValue("Bêta");
       expect(screen.getByRole("combobox", { name: "Portée" })).toHaveValue("Bêta");
       expect(transport.queries("ListProviderProfiles").at(-1)?.request.project_id).toBe(beta);
     });
@@ -99,7 +97,7 @@ describe("REQ-UI-001 — contexte partagé entre destinations", () => {
 
   it("affiche le projet de la démonstration autonome dans le sélecteur commun", async () => {
     render(<App demoMode agentCount={3} eventTotalCount={10} />);
-    const context = screen.getByRole("combobox", { name: "Projet ou espace de travail" });
+    const context = screen.getByRole("combobox", { name: "Projet actif" });
     await waitFor(() => {
       expect(context).toHaveValue("Qualification M0");
     });

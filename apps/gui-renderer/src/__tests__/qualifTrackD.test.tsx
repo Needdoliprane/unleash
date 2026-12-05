@@ -532,6 +532,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
       // Bascule sur Activité pour suivre subscribeEvents pendant les sondages de fond (> 3000 ms)
       fireEvent.click(screen.getByRole("tab", { name: /^Activité/u }));
+      await screen.findByRole("heading", { name: "Terminaux" });
       await waitFor(() => {
         expect(transport.subscriptions().length).toBeGreaterThanOrEqual(1);
       });
@@ -672,7 +673,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
   it("GUI-005 / A04-017 : tous les aria-controls des 10 onglets résolvent vers un tabpanel présent dans le DOM", () => {
     render(<App demoMode agentCount={4} eventTotalCount={10} diffLineCount={10} />);
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(13);
+    expect(tabs).toHaveLength(12);
     for (const tab of tabs) {
       const targetId = tab.getAttribute("aria-controls");
       expect(targetId).toBeTruthy();
@@ -1127,7 +1128,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     // Sous-onglet Affichage & Raccourcis : échelle 200 % + désactivation raccourcis 1..0
     render(<App demoMode agentCount={2} eventTotalCount={5} diffLineCount={5} />);
     await user.click(screen.getByRole("tab", { name: /^Paramètres/u }));
-    await user.click(screen.getByRole("tab", { name: "Système & Sauvegardes" }));
+    await user.click(await screen.findByRole("tab", { name: "Système & Sauvegardes" }));
     await user.click(screen.getByRole("button", { name: "Affichage & raccourcis" }));
 
     await user.selectOptions(screen.getByLabelText(/Taille du texte de l'interface/i), "200");

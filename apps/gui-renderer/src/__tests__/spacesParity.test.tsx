@@ -174,7 +174,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(statusBadge).toHaveClass("badge", "badge-success");
 
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(13);
+    expect(tabs).toHaveLength(12);
     expect(tabs[1]).toHaveAttribute("tabindex", "0");
     expect(tabs[1]).toHaveAttribute("id", "space-tab-overview");
     expect(tabs[1]).toHaveAttribute("aria-controls", "space-panel-overview");
@@ -191,6 +191,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(tabs[2]).toHaveAttribute("tabindex", "0");
     expect(tabs[1]).toHaveAttribute("tabindex", "-1");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-workflows");
+    await screen.findByRole("button", { name: "Exécutions" });
 
     // La région aria-live de statut d'espace reste montée même hors Vue d'ensemble
     const liveStatus = screen.getByTestId("app-live-status");
@@ -200,10 +201,11 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(container.querySelectorAll("section[aria-labelledby]").length).toBeGreaterThanOrEqual(1);
 
     fireEvent.keyDown(tabs[2] as HTMLElement, { key: "End" });
-    expect(tabs[12]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[11]).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("app-live-status")).toHaveTextContent(/Espace actif : Paramètres/i);
+    await screen.findByRole("tab", { name: "Sécurité & Garde" });
 
-    fireEvent.keyDown(tabs[12] as HTMLElement, { key: "Home" });
+    fireEvent.keyDown(tabs[11] as HTMLElement, { key: "Home" });
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
 
     // Palette modale : ouverture depuis le bouton, Escape restaure le focus sur le déclencheur
@@ -1320,6 +1322,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
             max_active_executions: 5,
             control_reserve_mode: "soft",
             control_reserved_units: 1,
+            control_burst_limit: 2,
+            checkpoint_escalation_s: 60,
+            project_weight: 1,
           },
           retention_policy: { policy_version: "unleash.retention.default.v1" },
           model_policy_versions: [],

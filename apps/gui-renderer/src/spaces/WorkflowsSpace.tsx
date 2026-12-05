@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useContext, useId, useState } from "react";
+import { useContext, useEffect, useId, useState } from "react";
 import { TimelinePanel } from "../components/TimelinePanel";
 import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
 import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
 import { ProjectContext } from "../ipc/projectContext";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import type { CommandReceipt, TimelineEventItem, TransportAdapter } from "../ipc/types";
 import { AutomationsSpace } from "./AutomationsSpace";
 import { WorkflowDraftsSection } from "./WorkflowDraftsSection";
@@ -25,6 +26,9 @@ export function WorkflowsSpace({
   onApplied,
   onOpenMissions,
   onMutation,
+  initialIntent,
+  intentRequest,
+  sourceRef,
 }: {
   transport: TransportAdapter;
   initialView?: WorkflowView;
@@ -38,17 +42,31 @@ export function WorkflowsSpace({
   onOpenMissions?: () => void;
   onApplied?: (receipt: CommandReceipt) => void;
   onMutation?: () => void;
+  initialIntent?: string;
+  intentRequest?: number;
+  sourceRef?: string;
 }) {
   const headingId = useId();
-  const [subView, setSubView] = useState<WorkflowView>(initialView);
+  const [subView, setSubView] = useState<WorkflowView>(initialIntent ? "drafts" : initialView);
+  useEffect(() => {
+    if (intentRequest) setSubView("drafts");
+  }, [intentRequest]);
   const [attempt, setAttempt] = useState(0);
   const localCatalogue = useContext(ProjectContext) === null;
+  const navigationTarget = useContext(NavigationTargetContext);
   const { selectedProjectId } = useProjectDirectory(
     transport,
     null,
     attempt,
     localCatalogue && daemonReady && subView !== "runs",
   );
+  useEffect(() => {
+    if (!navigationTarget) return;
+    if (navigationTarget.projectId !== null && navigationTarget.projectId !== selectedProjectId)
+      return;
+    if (navigationTarget.kind === "run") setSubView("runs");
+    if (navigationTarget.kind === "workflow") setSubView("drafts");
+  }, [navigationTarget, selectedProjectId]);
   const describe = () => {
     setSubView("drafts");
   };
@@ -101,6 +119,9 @@ export function WorkflowsSpace({
       ) : null}
       {subView === "drafts" ? (
         <WorkflowDraftsSection
+          {...(initialIntent !== undefined ? { initialIntent } : {})}
+          {...(intentRequest !== undefined ? { intentRequest } : {})}
+          {...(sourceRef !== undefined ? { sourceRef } : {})}
           key={selectedProjectId ?? "none"}
           transport={transport}
           projectId={selectedProjectId}

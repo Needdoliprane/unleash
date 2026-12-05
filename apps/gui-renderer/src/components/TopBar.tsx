@@ -5,6 +5,7 @@ import type { WorkspaceChoice } from "../ipc/projectContext";
 import type { ProjectSummaryItem } from "../spaces/shared";
 import { SmartField } from "./SmartField";
 import { ShellIcon } from "./ShellIcon";
+import "./dashboard.css";
 
 type Props = {
   projects: readonly ProjectSummaryItem[];
@@ -13,6 +14,9 @@ type Props = {
   workspace: WorkspaceChoice | null;
   onSelect: (projectId: string, workspace: WorkspaceChoice | null) => void;
   onCreate: () => void;
+  onCreateWorkspace?: () => void;
+  gitState?: "clean" | "dirty" | "unknown";
+  gitBranch?: string | null;
   onMenu: () => void;
   navExpanded: boolean;
   onPalette: () => void;
@@ -55,31 +59,34 @@ export function TopBar(props: Props) {
       observer.disconnect();
     };
   }, []);
-  const options = useMemo(
+  const projectOptions = useMemo(
     () =>
-      projects.flatMap((project) => [
-        {
-          value: "project/" + project.id,
-          label: project.name,
-          description: "Projet",
-          keywords: [project.id],
-        },
-        ...workspaces
-          .filter((ws) => ws.projectId === project.id)
-          .map((ws) => ({
-            value: "workspace/" + ws.id,
-            label: ws.rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? ws.rootPath,
-            description: [
-              project.name,
-              ws.rootPath,
-              ws.status === "retired" ? "Retiré" : ws.status === "stale" ? "À actualiser" : null,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-            keywords: [ws.id, project.name, ws.rootPath],
-          })),
-      ]),
-    [projects, workspaces],
+      projects.map((project) => ({
+        value: project.id,
+        label: project.name,
+        keywords: [project.id],
+      })),
+    [projects],
+  );
+  const workspaceOptions = useMemo(
+    () => [
+      { value: "project-root", label: "Racine du projet", description: "Sans espace sélectionné" },
+      ...workspaces
+        .filter((item) => item.projectId === projectId)
+        .map((item) => ({
+          value: item.id,
+          label: item.rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? item.rootPath,
+          description:
+            item.rootPath +
+            (item.status === "retired"
+              ? " · Retiré"
+              : item.status === "stale"
+                ? " · À actualiser"
+                : ""),
+          keywords: [item.id, item.rootPath],
+        })),
+    ],
+    [projectId, workspaces],
   );
 
   return (
@@ -99,37 +106,79 @@ export function TopBar(props: Props) {
           <span>OVPT</span> Unleash
         </h1>
       </div>
-      <div className="shell-context">
-        <span className="shell-context-kind" aria-hidden="true">
-          {workspace ? "Espace" : "Projet"}
-        </span>
-        <SmartField
-          label="Projet ou espace de travail"
-          hideLabel
-          placeholder="Choisir un projet"
-          options={options}
-          value={workspace ? "workspace/" + workspace.id : projectId ? "project/" + projectId : ""}
-          onValueChange={(value) => {
-            const selected = workspaces.find((ws) => "workspace/" + ws.id === value);
-            if (selected) props.onSelect(selected.projectId, selected);
-            else {
-              const project = projects.find((p) => "project/" + p.id === value);
-              if (project) props.onSelect(project.id, null);
+      <div className="shell-context shell-context-v2">
+        <div className="shell-context-choice">
+          <SmartField
+            label="Projet actif"
+            placeholder="Choisir un projet"
+            options={projectOptions}
+            value={projectId ?? ""}
+            onValueChange={(value) => {
+              if (projects.some((item) => item.id === value)) props.onSelect(value, null);
+            }}
+            emptyMessage={
+              props.projectsError ? "Liste des projets indisponible" : "Aucun projet correspondant"
             }
-          }}
-          emptyMessage={
-            props.projectsError ? "Liste des projets indisponible" : "Aucun projet correspondant"
-          }
-        />
-        <button
-          type="button"
-          className="shell-icon-button"
-          aria-label="Nouveau projet"
-          title="Nouveau projet"
-          onClick={props.onCreate}
-        >
-          <ShellIcon name="plus" />
-        </button>
+          />
+          <button
+            type="button"
+            className="shell-icon-button"
+            aria-label="Nouveau projet"
+            title="Nouveau projet"
+            onClick={props.onCreate}
+          >
+            <ShellIcon name="plus" />
+          </button>
+        </div>
+        <div className="shell-context-choice">
+          <SmartField
+            label="Espace de travail"
+            options={workspaceOptions}
+            value={workspace?.id ?? "project-root"}
+            disabled={!projectId}
+            onValueChange={(value) => {
+              if (!projectId) return;
+              if (value === "project-root") props.onSelect(projectId, null);
+              else {
+                const next = workspaces.find(
+                  (item) => item.id === value && item.projectId === projectId,
+                );
+                if (next) props.onSelect(projectId, next);
+              }
+            }}
+            emptyMessage={
+              props.workspacesError
+                ? "Catalogue des espaces indisponible"
+                : "Aucun espace correspondant"
+            }
+          />
+          {props.onCreateWorkspace && (
+            <button
+              type="button"
+              className="shell-icon-button"
+              aria-label="Ajouter un espace de travail"
+              title="Ajouter un espace de travail"
+              disabled={!projectId}
+              onClick={props.onCreateWorkspace}
+            >
+              <ShellIcon name="plus" />
+            </button>
+          )}
+        </div>
+        {(workspace || projectId) && (
+          <span
+            className="shell-git-status"
+            data-state={props.gitState ?? "unknown"}
+            title={props.gitBranch ?? undefined}
+          >
+            <span aria-hidden="true">●</span>
+            {props.gitState === "clean"
+              ? "Git propre"
+              : props.gitState === "dirty"
+                ? "Git modifié"
+                : "État Git inconnu"}
+          </span>
+        )}
       </div>
       <div className="shell-tools">
         <button

@@ -309,7 +309,9 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
 
     await within(screen.getByRole("banner")).findByText("Connexion locale · connecté");
     await openHomeDiagnostics();
-    expect(await screen.findByText("Mission Atlas Réelle")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Mission Atlas Réelle" }),
+    ).toBeInTheDocument();
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
       /Coût : est\. 2\.35 \/ eng\. 1\.10 \/ conf\. 0\.95/i,
     );
@@ -429,14 +431,17 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     const user = userEvent.setup();
     render(<App transport={transport} />);
     const context = within(screen.getByRole("banner")).getByRole("combobox", {
-      name: "Projet ou espace de travail",
+      name: "Projet actif",
     });
     await waitFor(() => {
       expect(context).toHaveValue("Atlas");
     });
     await openHomeDiagnostics();
-    await user.clear(context);
-    await user.type(context, "transit");
+    const spaces = within(screen.getByRole("banner")).getByRole("combobox", {
+      name: "Espace de travail",
+    });
+    await user.clear(spaces);
+    await user.type(spaces, "transit");
     await user.click(await screen.findByRole("option", { name: /transit/i }));
 
     await waitFor(() => {

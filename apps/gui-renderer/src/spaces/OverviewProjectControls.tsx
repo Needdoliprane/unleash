@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../components/SmartField";
 import { decodeConnectedGoals, type ConnectedGoalSummary } from "../ipc/connectedProjections";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
+import { NavigationTargetContext } from "../ipc/navigationTarget";
 import {
   CommandFeedbackBox,
   formatEnumLabel,
@@ -34,6 +35,12 @@ export function OverviewProjectControls({
   onMutation: (() => void) | undefined;
 }) {
   const { selectedProject } = projectsDir;
+  const target = useContext(NavigationTargetContext);
+  const scopeMatches =
+    target?.projectId === null || target?.projectId === projectsDir.selectedProjectId;
+  const requestedKind = scopeMatches ? target.kind : null;
+  const catalogRef = useRef<HTMLElement>(null);
+  const [activeGoalsOnly, setActiveGoalsOnly] = useState(false);
   const [createOpened, setCreateOpened] = useState(false);
   const [goalOpened, setGoalOpened] = useState(false);
   const showProjectForm = createOpened || !projectsDir.isGlobal || !selectedProject;
@@ -115,6 +122,13 @@ export function OverviewProjectControls({
       null,
     [goals, selectedGoalId],
   );
+  useEffect(() => {
+    if (requestedKind !== "goal" && requestedKind !== "project") return;
+    setActiveGoalsOnly(target?.filter === "active");
+    if (requestedKind === "goal" && target?.id) setSelectedGoalId(target.id);
+    catalogRef.current?.focus({ preventScroll: true });
+    catalogRef.current?.scrollIntoView({ block: "start" });
+  }, [requestedKind, target?.nonce, target?.id, target?.filter]);
 
   const cmd = useSpaceCommand(
     transport,
@@ -346,7 +360,79 @@ export function OverviewProjectControls({
   };
 
   return (
-    <section className="space-stack" aria-label="Projet et objectifs">
+    <section
+      ref={catalogRef}
+      tabIndex={-1}
+      className="space-stack"
+      aria-label="Projet et objectifs"
+    >
+      {requestedKind === "project" ? (
+        <section className="overview-directory" aria-label="Tous les projets">
+          <h3>Vos projets</h3>
+          <ul className="catalog-list">
+            {projectsDir.projects.map((project) => (
+              <li key={project.id}>
+                <Button
+                  className="catalog-row"
+                  aria-pressed={project.id === projectsDir.selectedProjectId}
+                  onPress={() => {
+                    projectsDir.setSelectedProjectId(project.id);
+                  }}
+                >
+                  <strong>{project.name}</strong>
+                  {project.description ? (
+                    <span className="catalog-caption">{project.description}</span>
+                  ) : null}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {requestedKind === "goal" ? (
+        <section className="overview-directory" aria-label="Objectifs du projet">
+          <h3>Objectifs · {selectedProject?.name ?? "Choisir un projet"}</h3>
+          <label className="space-checkbox-row">
+            <input
+              type="checkbox"
+              checked={activeGoalsOnly}
+              onChange={(event) => {
+                setActiveGoalsOnly(event.currentTarget.checked);
+              }}
+            />
+            Objectifs actifs uniquement
+          </label>
+          {goalsRead.state === "loading" ? (
+            <p role="status">Chargement des objectifs…</p>
+          ) : goalsRead.state === "error" ? (
+            <p role="alert">Impossible de charger les objectifs.</p>
+          ) : goals.filter((goal) => !activeGoalsOnly || goal.state === "active").length === 0 ? (
+            <p className="space-empty-note">
+              Aucun objectif {activeGoalsOnly ? "actif " : ""}dans ce projet.
+            </p>
+          ) : (
+            <ul className="catalog-list">
+              {goals
+                .filter((goal) => !activeGoalsOnly || goal.state === "active")
+                .map((goal) => (
+                  <li key={goal.goalId}>
+                    <Button
+                      className="catalog-row"
+                      aria-pressed={selectedGoal?.goalId === goal.goalId}
+                      onPress={() => {
+                        setSelectedGoalId(goal.goalId);
+                        setShowInlineRevise(true);
+                      }}
+                    >
+                      <strong>{goal.title}</strong>
+                      <span className="badge">{formatEnumLabel(goal.state)}</span>
+                    </Button>
+                  </li>
+                ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
       {projectsDir.isGlobal && selectedProject ? (
         <div className="space-actions">
           <Button

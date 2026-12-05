@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { App } from "../App";
 
 describe("AC-F014-010 — Accessibilité clavier, ARIA, IME et thèmes", () => {
-  it("permet navigation clavier, sélection d'agent, bascule clair/sombre et composition IME sans soumission prématurée", () => {
+  it("permet navigation clavier, sélection d'agent, bascule clair/sombre et composition IME sans soumission prématurée", async () => {
     const { container } = render(
       <App demoMode agentCount={12} eventTotalCount={50} diffLineCount={40} />,
     );
@@ -18,11 +18,11 @@ describe("AC-F014-010 — Accessibilité clavier, ARIA, IME et thèmes", () => {
 
     // Navigation dans les espaces
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(13);
+    expect(tabs).toHaveLength(12);
     const activityTab = screen.getByRole("tab", { name: /Activité/ });
     fireEvent.click(activityTab);
     expect(activityTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("heading", { name: "Terminaux" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Terminaux" })).toBeVisible();
 
     // Composition IME japonaise sur le filtre agents : ne filtre pas avant compositionend
     const filterInput = screen.getByTestId("agent-filter-input");
