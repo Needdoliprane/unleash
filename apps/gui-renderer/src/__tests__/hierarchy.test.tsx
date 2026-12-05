@@ -92,6 +92,119 @@ const ASSIGNMENT: EventEnvelope = {
 };
 
 describe("T-F014 — organisation et échanges alimentés par les projections du daemon", () => {
+  it("V2-38 — replie l’organisation remplie de l’accueil sans cacher l’activité et révèle l’agent lié", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: AGENTS }),
+        ListInvocations: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [ASSIGNMENT] }),
+        GetAgent: ({ payload }) =>
+          okQuery({ agent_id: payload.agent_id, project_id: PROJECT, revision: 4 }),
+        DiscoverTerminals: okQuery({ items: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+        compactOrganization
+      />,
+    );
+    const summary = await screen.findByText("3 agents chargés · N+2 : 1 · N+1 : 1 · N : 1");
+    expect(summary).toHaveAccessibleName("3 agents chargés · N+2 : 1 · N+1 : 1 · N : 1");
+    const disclosure = summary.closest("details");
+    expect(disclosure).not.toHaveAttribute("open");
+    expect(screen.getByRole("region", { name: "Activité récente" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" })).not.toBeVisible();
+    await user.click(summary);
+    expect(disclosure).toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" }));
+    await user.click(summary);
+    expect(disclosure).not.toHaveAttribute("open");
+    await user.click(screen.getByRole("button", { name: "Fermer le détail" }));
+    expect(summary).toHaveFocus();
+    await user.click(
+      within(screen.getByRole("region", { name: "Activité récente" })).getByRole("button", {
+        name: /Tâche affectée/,
+      }),
+    );
+    expect(disclosure).toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Fermer le détail" }));
+    expect(
+      within(screen.getByRole("region", { name: "Activité récente" })).getByRole("button", {
+        name: /Tâche affectée/,
+      }),
+    ).toHaveFocus();
+  });
+  it("V2-38 — nomme un seul agent au singulier dans le résumé accessible", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: AGENTS.slice(0, 1) }),
+        ListInvocations: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+        compactOrganization
+      />,
+    );
+    const summary = await screen.findByText("1 agent chargé · N+2 : 1 · N+1 : 0 · N : 0");
+    expect(summary).toHaveAccessibleName("1 agent chargé · N+2 : 1 · N+1 : 0 · N : 0");
+  });
+  it("V2-38 — garde le chargement puis le CTA vide directement accessibles sur l’accueil", async () => {
+    const user = userEvent.setup();
+    let resolveAgents: (value: QueryResponse) => void = () => {};
+    const agents = new Promise<QueryResponse>((resolve) => {
+      resolveAgents = resolve;
+    });
+    const levels: string[] = [];
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: () => agents,
+        ListInvocations: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+        compactOrganization
+        compactEmpty
+        onCreateAgent={(level) => {
+          levels.push(level ?? "");
+        }}
+      />,
+    );
+    expect(await screen.findByText("Chargement des agents…")).toBeVisible();
+    expect(screen.queryByTestId("overview-organization")).toBeNull();
+    await act(async () => {
+      resolveAgents(okQuery({ items: [] }));
+      await agents;
+    });
+    expect(await screen.findByText("Aucun agent enregistré dans ce projet.")).toBeVisible();
+    const create = screen.getByRole("button", { name: "Ajouter un agent" });
+    expect(create).toBeVisible();
+    await user.click(create);
+    expect(levels).toEqual(["N+2"]);
+    expect(screen.queryByTestId("overview-organization")).toBeNull();
+    expect(screen.getByRole("region", { name: "Activité récente" })).toBeVisible();
+  });
   it("permet de distinguer un type encore inconnu sans masquer son fait technique", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({

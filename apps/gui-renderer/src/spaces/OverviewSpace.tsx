@@ -311,6 +311,7 @@ export function OverviewSpace({
         onRefresh={refresh}
         showRefresh={false}
         compactEmpty
+        compactOrganization
         onCreateAgent={
           onCreateAgent ??
           (() => {

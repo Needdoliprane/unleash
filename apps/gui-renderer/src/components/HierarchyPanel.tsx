@@ -43,6 +43,7 @@ type Props = {
   onOpenRelated?: (event: TimelineEventItem) => void;
   selectedAgentId?: string | null;
   compactEmpty?: boolean;
+  compactOrganization?: boolean;
   onOpenTerminal?: (terminalId: string) => void;
   onOpenRun?: (runId: string) => void;
 };
@@ -71,9 +72,11 @@ function ScopedHierarchyPanel({
   onOpenRelated,
   selectedAgentId,
   compactEmpty = false,
+  compactOrganization = false,
   onOpenTerminal,
   onOpenRun,
 }: Props) {
+  const organizationDetails = useRef<HTMLDetailsElement>(null);
   const titleId = useId();
   const timelineTitleId = useId();
   const [selection, setSelection] = useState<Selection | null>(() =>
@@ -186,6 +189,16 @@ function ScopedHierarchyPanel({
       : null;
 
   function activate(target: Selection) {
+    if (compactOrganization && target.kind === "event") {
+      const related =
+        allAgents.find(({ node }) => node.id === target.item.envelope.aggregate_id) ??
+        allAgents.find(({ node }) => node.id === target.item.envelope.payload.agent_id) ??
+        allAgents.find(({ node }) => eventRelatesToAgent(target.item, node.id));
+      if (related) {
+        if (organizationDetails.current) organizationDetails.current.open = true;
+        setFocusedAgentId(related.node.id);
+      }
+    }
     const current = document.activeElement;
     if (
       (current instanceof HTMLElement || current instanceof SVGElement) &&
@@ -199,7 +212,14 @@ function ScopedHierarchyPanel({
   function closeInspector() {
     setSelection(null);
     const trigger = graphTrigger.current;
-    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    if (trigger?.isConnected) {
+      const details = organizationDetails.current;
+      if (details && !details.open && details.contains(trigger)) {
+        details.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
+      } else {
+        trigger.focus({ preventScroll: true });
+      }
+    }
   }
 
   function setPage(next: (previous: (string | null)[]) => (string | null)[]) {
@@ -264,6 +284,26 @@ function ScopedHierarchyPanel({
         ) : null}
       </>
     ) : null;
+  const organizationGraph =
+    compactOrganization && graph ? (
+      <details
+        ref={organizationDetails}
+        className="space-details"
+        data-testid="overview-organization"
+      >
+        <summary>
+          {allAgents.length} {allAgents.length === 1 ? "agent chargé" : "agents chargés"} · N+2 :{" "}
+          {allAgents.filter(({ node }) => node.level === "N+2").length}
+          {" · N+1 : "}
+          {allAgents.filter(({ node }) => node.level === "N+1").length}
+          {" · N : "}
+          {allAgents.filter(({ node }) => node.level === "N").length}
+        </summary>
+        {graph}
+      </details>
+    ) : (
+      graph
+    );
   const feedback = (
     <CommandFeedbackBox
       state={command.state}
@@ -290,7 +330,7 @@ function ScopedHierarchyPanel({
       <div className="hierarchy-grid" data-inspecting={inspecting}>
         <div className="hierarchy-graph">
           {demo ? (
-            graph
+            organizationGraph
           ) : !enabled ? (
             <p className="space-empty-note">Connectez le service pour voir les agents.</p>
           ) : (
@@ -307,7 +347,7 @@ function ScopedHierarchyPanel({
               {() => null}
             </QueryStateView>
           )}
-          {demo ? null : graph}
+          {demo ? null : organizationGraph}
           {enabled &&
           !demo &&
           agentsRead.state === "ready" &&
