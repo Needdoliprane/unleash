@@ -273,8 +273,8 @@ export function TerminalsSpace({
   const canAcquireControl =
     hasTerminalTarget && (isProcessActive || selectedProcess?.state === "suspect");
   const actionRevision = selectedProcess?.actionRevision ?? null;
-  const hasControlLease = Boolean(hasTerminalTarget && selectedProcess?.leaseId);
-  const canUseLease = isProcessActive && hasControlLease;
+  const hasControlLease = Boolean(selectedProcess?.leaseId);
+  const canUseLease = hasTerminalTarget && isProcessActive && hasControlLease;
   const canReconcileProcess = Boolean(
     hasTerminalTarget &&
     selectedRecoveryItem &&
@@ -447,6 +447,9 @@ export function TerminalsSpace({
                 Arrêter le processus
               </Button>
             </div>
+            {isProcessActive && !hasControlLease ? (
+              <p className="space-muted">Prenez le contrôle pour écrire dans ce terminal.</p>
+            ) : null}
 
             <details className="local-disclosure">
               <summary>Dimensions du terminal</summary>

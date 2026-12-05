@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Map, Value, json};
@@ -26,7 +26,7 @@ use unleash_daemon::executors::{
 use unleash_daemon::terminal_host_launcher::TerminalHostLauncher;
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, DaemonConfig, DaemonHandle, DaemonStartOutcome,
-    PeerUidAuthVerifier, UnleashDaemon,
+    PeerUidAuthVerifier, StoreOverrides, UnleashDaemon,
 };
 use unleash_domain::{
     ActionId, ActorId, AgentId, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId,
@@ -53,7 +53,7 @@ use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, StoreConfig,
     UnleashStore, WriteCriticality,
 };
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
 
 const PROJECT_A: ProjectId = ProjectId::from_u128(0x3ba0_0001);
@@ -188,6 +188,18 @@ impl DaemonHarness {
         R: Send + 'static,
         F: FnOnce(&Path) -> R + Send + 'static,
     {
+        Self::start_with_seed_and_overrides(prefix, seed_fn, StoreOverrides::default()).await
+    }
+
+    async fn start_with_seed_and_overrides<R, F>(
+        prefix: &str,
+        seed_fn: F,
+        store_overrides: StoreOverrides,
+    ) -> (Self, R)
+    where
+        R: Send + 'static,
+        F: FnOnce(&Path) -> R + Send + 'static,
+    {
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
         std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = local_test_dir(&format!("{prefix}-data")).unwrap();
@@ -195,7 +207,7 @@ impl DaemonHarness {
         let seeded = tokio::task::spawn_blocking(move || seed_fn(&data_path))
             .await
             .unwrap();
-        let h = Self::boot_daemon(rdv, data).await;
+        let h = Self::boot_daemon(rdv, data, store_overrides).await;
         (h, seeded)
     }
 
@@ -203,10 +215,10 @@ impl DaemonHarness {
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
         std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = local_test_dir(&format!("{prefix}-data")).unwrap();
-        Self::boot_daemon(rdv, data).await
+        Self::boot_daemon(rdv, data, StoreOverrides::default()).await
     }
 
-    async fn boot_daemon(rdv: TempDir, data: TempDir) -> Self {
+    async fn boot_daemon(rdv: TempDir, data: TempDir, store_overrides: StoreOverrides) -> Self {
         let spawned_hosts = Arc::new(StdMutex::new(Vec::new()));
         let cfg = DaemonConfig {
             data_root: Some(data.path().to_path_buf()),
@@ -215,6 +227,7 @@ impl DaemonHarness {
             terminal_host_launcher: Arc::new(Wave3baHostLauncher {
                 spawned_pids: Arc::clone(&spawned_hosts),
             }),
+            store_overrides,
             ..DaemonConfig::default()
         };
         let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -3748,6 +3761,159 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
     assert_idempotency_conflict(h.admin.send_command(&mut_proj).await);
 
     h.handle.shutdown_graceful("test fini").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_v2_process_queries_publish_only_a_live_terminal_lease() {
+    let start_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(start_ms));
+    let overrides = StoreOverrides {
+        clock: Some(Arc::clone(&clock) as Arc<_>),
+        ..StoreOverrides::default()
+    };
+    let (mut h, fx) = DaemonHarness::start_with_seed_and_overrides(
+        "3ba-process-lease",
+        seed_core_admin_fixtures_offline,
+        overrides,
+    )
+    .await;
+    let root = fx.repo_dir.canonicalize().unwrap();
+    let revise = h.build_cmd(
+        "ReviseProject",
+        Some(PROJECT_A),
+        PROJECT_A.as_uuid(),
+        Revision::new(1),
+        json!({
+            "name": "Projet A", "description": "projection terminal", "weight": 1,
+            "primary_root_path": root.to_string_lossy(),
+            "sources": [], "repositories": [], "settings_json": {}
+        }),
+    );
+    h.admin.send_command(&revise).await.unwrap();
+    h.configure_terminal_runtime().await;
+    let terminal = TerminalId::from_u128(0x3ba2_0171);
+    let active = h
+        .acquire_live_terminal(PROJECT_A, fx.mission_a, terminal, 2, "lease-expiry-read")
+        .await;
+    let lease = active.lease_id.as_deref().unwrap();
+    let ro = Connection::open_with_flags(h.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let expires: i64 = ro
+        .query_row(
+            "SELECT expires_at_ms FROM resource_leases WHERE lease_id=?1",
+            [lease],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut at_boundary = Vec::new();
+    for (elapsed, label) in [
+        (
+            u64::try_from(expires - 1 - start_ms).unwrap(),
+            "avant terme",
+        ),
+        (1, "au terme exact"),
+    ] {
+        clock.advance_ms(elapsed);
+        let (_, detail): (_, ProcessProjection) = h
+            .query_ok(
+                false,
+                "GetProcess",
+                Some(PROJECT_A),
+                json!({"terminal_id": terminal}),
+            )
+            .await;
+        let (_, list): (_, ListProcessesResponse) = h
+            .query_ok(
+                false,
+                "ListProcesses",
+                Some(PROJECT_A),
+                json!({"state": "live"}),
+            )
+            .await;
+        let listed = list
+            .items
+            .iter()
+            .find(|row| row.process_id == active.process_id)
+            .unwrap();
+        assert_eq!(&detail, listed);
+        assert_eq!(detail.state, "live");
+        assert_eq!(detail.process_run_uuid, active.process_run_uuid);
+        assert_eq!(detail.resource_fence, active.resource_fence);
+        assert_eq!(detail.control_revision, active.control_revision);
+        at_boundary.push((label, detail.lease_id));
+    }
+
+    let pointer: String = ro
+        .query_row(
+            "SELECT lease_id FROM terminal_sessions WHERE terminal_id=?1",
+            [terminal.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pointer, lease, "la lecture conserve le pointeur historique");
+    let foreign = h.build_query(
+        "GetProcess",
+        Some(PROJECT_B),
+        json!({"terminal_id": terminal}),
+    );
+    assert_not_found_or_hidden(h.admin.query(&foreign).await);
+    let (_, log): (_, Value) = h
+        .query_ok(
+            false,
+            "ReadTerminalLog",
+            Some(PROJECT_A),
+            json!({"terminal_id": terminal, "after_offset": 0, "max_bytes": 4096}),
+        )
+        .await;
+    assert_eq!(log["process_run_uuid"], active.process_run_uuid);
+
+    let pid: ProcessId = active.process_id.parse().unwrap();
+    let stop = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_A),
+        pid.as_uuid(),
+        Revision::new(active.revision),
+        json!({
+            "terminal_id": terminal, "process_id": pid, "process_run_uuid": active.process_run_uuid,
+            "reason": "Clôturer le témoin de lecture du bail"
+        }),
+    );
+    let stopped = h.admin.send_command(&stop).await.unwrap();
+    assert_eq!(stopped.state, ReceiptState::Completed);
+    let (_, exited): (_, ProcessProjection) = h
+        .query_ok(
+            false,
+            "GetProcess",
+            Some(PROJECT_A),
+            json!({"terminal_id": terminal}),
+        )
+        .await;
+    let (_, retained_log): (_, Value) = h
+        .query_ok(
+            false,
+            "ReadTerminalLog",
+            Some(PROJECT_A),
+            json!({"terminal_id": terminal, "after_offset": 0, "max_bytes": 4096}),
+        )
+        .await;
+    h.handle
+        .shutdown_graceful("témoin bail terminé")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        at_boundary,
+        [("avant terme", active.lease_id), ("au terme exact", None)]
+    );
+    assert_eq!(exited.state, "exited");
+    assert!(exited.lease_id.is_none());
+    assert_eq!(exited.process_run_uuid, active.process_run_uuid);
+    assert_eq!(retained_log["text"], log["text"]);
 }
 
 #[tokio::test]

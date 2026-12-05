@@ -33,6 +33,72 @@ function completed(input: GuiCommandInput) {
   };
 }
 
+it("guide vers le contrôle explicite du PTY après l’échéance observée", async () => {
+  const user = userEvent.setup();
+  const terminal = "00000000-0000-4000-8000-000000000230";
+  const run = "00000000-0000-4000-8000-000000000231";
+  const initialLease = "00000000-0000-4000-8000-000000000232";
+  const nextLease = "00000000-0000-4000-8000-000000000233";
+  let lease: string | null = initialLease;
+  const transport = new FixtureTransport({
+    queries: {
+      ListProjects: query([{ project_id: GENERATION, name: "Atlas", revision: 4 }]),
+      ListProcesses: () =>
+        query({
+          items: [
+            {
+              terminal_id: terminal,
+              process_run_uuid: run,
+              cwd_canonical: "/projets/atlas",
+              state: "live",
+              revision: 4,
+              control_revision: lease === nextLease ? 1 : 0,
+              resource_fence: lease === nextLease ? 2 : 1,
+              ...(lease ? { lease_id: lease } : {}),
+            },
+          ],
+        }),
+      InspectRecovery: query({ items: [] }),
+      ReadTerminalLog: query({ text: "journal conservé" }),
+    },
+    commands: { AcquireTerminal: completed },
+  });
+  render(<TerminalsSpace transport={transport} selectedTerminalId={terminal} />);
+  const input = await screen.findByRole("textbox", { name: "Commande" });
+  await user.type(input, "saisie conservée");
+  lease = null;
+  const refresh = screen.getByRole("button", { name: "Actualiser les sessions" });
+  await user.click(refresh);
+  expect(await screen.findByText("Prenez le contrôle pour écrire dans ce terminal.")).toBeVisible();
+  expect(input).toBeDisabled();
+  expect(input).toHaveValue("saisie conservée");
+  expect(screen.getByRole("button", { name: "Arrêter le processus" })).toBeEnabled();
+  expect(transport.commands("SendTerminalInput")).toHaveLength(0);
+  expect(transport.commands("AcquireTerminal")).toHaveLength(0);
+
+  await user.click(screen.getByRole("button", { name: "Prendre le contrôle" }));
+  expect(transport.commands("AcquireTerminal")).toHaveLength(1);
+  expect(transport.commands("AcquireTerminal")[0]?.request).toMatchObject({
+    project_id: GENERATION,
+    aggregate_id: terminal,
+    expected_revision: 0,
+    payload: { terminal_id: terminal, process_run_uuid: run, scope_revision: 4 },
+  });
+  expect(input).toBeDisabled();
+  expect(transport.commands("SendTerminalInput")).toHaveLength(0);
+
+  lease = nextLease;
+  await user.click(refresh);
+  await waitFor(() => {
+    expect(input).toBeEnabled();
+    expect(screen.queryByText("Prenez le contrôle pour écrire dans ce terminal.")).toBeNull();
+  });
+  expect(transport.commands("SendTerminalInput")).toHaveLength(0);
+  expect(transport.queries("ReadTerminalLog").at(-1)?.request.payload).toMatchObject({
+    terminal_id: terminal,
+  });
+});
+
 describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () => {
   it("permet de rejoindre le réglage de budget au clavier et soumet le montant exact", async () => {
     const user = userEvent.setup();

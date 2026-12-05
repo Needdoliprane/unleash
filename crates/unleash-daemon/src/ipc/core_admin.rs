@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -3441,8 +3442,14 @@ async fn query_get_process(
     let allowed = session.allowed_projects.clone();
 
     let snapshot = tokio::task::spawn_blocking(move || {
-        read_snapshot_projection_ipc(&store, move |conn| {
-            read_single_process_projection_conn(conn, &input, proj_filter, allowed.as_ref())
+        read_snapshot_projection_ipc(&store, |conn| {
+            read_single_process_projection_conn(
+                conn,
+                &input,
+                proj_filter,
+                allowed.as_ref(),
+                process_lease_observation_time(&store),
+            )
         })
     })
     .await
@@ -3451,33 +3458,60 @@ async fn query_get_process(
     query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
 }
 
+// Keep the durable fence and process identity available for inspection when
+// the control lease is absent. Only the current lease can be used as control.
+const PROCESS_PROJECTION_SQL: &str =
+    "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
+            p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
+            p.owner_uid, p.cwd_ref, p.worktree_id, p.state,
+            CASE WHEN p.state = 'live' AND t.state IN ('ready', 'busy', 'detached')
+                      AND p.authority_generation = d.authority_generation
+                      AND p.boot_identity = d.boot_identity
+                      AND l.state = 'held' AND l.resource_kind = 'terminal'
+                      AND l.owner_type = 'principal'
+                      AND l.authority_generation = d.authority_generation
+                      AND l.daemon_epoch = d.daemon_epoch AND l.boot_identity = d.boot_identity
+                      AND l.expires_at_ms > :observed_at_ms
+                 THEN l.lease_id END,
+            l.fence, t.input_seq, COALESCE(t.control_revision, 0),
+            a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
+            COALESCE(a.project_id, m.project_id)
+     FROM processes p
+     JOIN actions a ON a.action_id = p.action_id
+     JOIN daemon_state d ON d.singleton = 1
+     LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
+     LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
+     LEFT JOIN missions m ON m.mission_id = t.mission_id";
+
+fn process_lease_observation_time(store: &UnleashStore) -> Option<i64> {
+    let config = store.config();
+    let observed_at_ms = config.clock.now_ms().as_i64();
+    (!config.clock_uncertain.load(Ordering::Acquire)).then_some(observed_at_ms)
+}
+
 fn read_single_process_projection_conn(
     conn: &Connection,
     input: &GetProcessQuery,
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
+    observed_at_ms: Option<i64>,
 ) -> Result<Result<ProcessProjection, IpcError>, StoreError> {
     let run_uuid_str = input.process_run_uuid.map(|u| u.to_string());
-    let mut stmt = conn.prepare(
-        "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
-                p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
-                p.owner_uid, p.cwd_ref, p.worktree_id, p.state, t.lease_id,
-                l.fence, t.input_seq, COALESCE(t.control_revision, 0),
-                a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
-                COALESCE(a.project_id, m.project_id)
-         FROM processes p
-         JOIN actions a ON a.action_id = p.action_id
-         LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
-         LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
-         LEFT JOIN missions m ON m.mission_id = t.mission_id
-         WHERE (?1 IS NULL OR p.process_id = ?1)
-           AND (?2 IS NULL OR t.terminal_id = ?2)
-           AND (?3 IS NULL OR p.process_run_uuid = ?3)
-         LIMIT 1",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "{PROCESS_PROJECTION_SQL}
+         WHERE (:process_id IS NULL OR p.process_id = :process_id)
+           AND (:terminal_id IS NULL OR t.terminal_id = :terminal_id)
+           AND (:run_uuid IS NULL OR p.process_run_uuid = :run_uuid)
+         LIMIT 1"
+    ))?;
     let row = stmt
         .query_row(
-            rusqlite::params![input.process_id, input.terminal_id, run_uuid_str],
+            rusqlite::named_params! {
+                ":observed_at_ms": observed_at_ms,
+                ":process_id": input.process_id,
+                ":terminal_id": input.terminal_id,
+                ":run_uuid": run_uuid_str,
+            },
             parse_process_projection_row,
         )
         .optional()?;
@@ -3556,8 +3590,16 @@ async fn query_list_processes(
     let allowed = session.allowed_projects.clone();
 
     let snapshot = tokio::task::spawn_blocking(move || {
-        read_snapshot_projection_ipc(&store, move |conn| {
-            read_processes_page_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        read_snapshot_projection_ipc(&store, |conn| {
+            read_processes_page_conn(
+                conn,
+                &input,
+                proj_filter,
+                allowed.as_ref(),
+                offset,
+                limit,
+                process_lease_observation_time(&store),
+            )
         })
     })
     .await
@@ -3573,30 +3615,22 @@ fn read_processes_page_conn(
     allowed: Option<&HashSet<ProjectId>>,
     offset: usize,
     limit: usize,
+    observed_at_ms: Option<i64>,
 ) -> Result<Result<ListProcessesResponse, IpcError>, StoreError> {
     let mission_str = input.mission_id.map(|id| id.to_string());
-    let mut stmt = conn.prepare(
-        "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
-                p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
-                p.owner_uid, p.cwd_ref, p.worktree_id, p.state, t.lease_id,
-                l.fence, t.input_seq, COALESCE(t.control_revision, 0),
-                a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
-                COALESCE(a.project_id, m.project_id)
-         FROM processes p
-         JOIN actions a ON a.action_id = p.action_id
-         LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
-         LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
-         LEFT JOIN missions m ON m.mission_id = t.mission_id
-         WHERE (?1 IS NULL OR t.mission_id = ?1)
-           AND (?2 IS NULL OR p.worktree_id = ?2)
-           AND (?3 IS NULL OR p.state = ?3)
-         ORDER BY p.last_observed_at_ms DESC, p.process_id ASC",
-    )?;
-    let mut rows = stmt.query(rusqlite::params![
-        mission_str,
-        input.worktree_id,
-        input.state
-    ])?;
+    let mut stmt = conn.prepare(&format!(
+        "{PROCESS_PROJECTION_SQL}
+         WHERE (:mission_id IS NULL OR t.mission_id = :mission_id)
+           AND (:worktree_id IS NULL OR p.worktree_id = :worktree_id)
+           AND (:state IS NULL OR p.state = :state)
+         ORDER BY p.last_observed_at_ms DESC, p.process_id ASC"
+    ))?;
+    let mut rows = stmt.query(rusqlite::named_params! {
+        ":observed_at_ms": observed_at_ms,
+        ":mission_id": mission_str,
+        ":worktree_id": input.worktree_id,
+        ":state": input.state,
+    })?;
     let mut filtered = Vec::new();
     while let Some(r) = rows.next()? {
         let (proj_res, pid_res) = parse_process_projection_row(r)?;
