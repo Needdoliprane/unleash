@@ -21,11 +21,18 @@ def wait_command(session, suffix, after=0):
     raise AssertionError(f"No completed real IPC command op_{suffix}")
 
 
-def exercise(session, out, socket, url, *, visual_only=False):
+def csv_fixture(csv_row_id="invoice-a"):
+    if not isinstance(csv_row_id, str) or not re.fullmatch(r"invoice-[A-Za-z0-9._-]{1,100}", csv_row_id):
+        raise ValueError("csv_row_id must be a synthetic invoice-prefixed identifier")
+    return (f"id,qty,currency\n{csv_row_id},-2,EUR\n",
+            f"id,qty,currency\n{csv_row_id},2,EUR\n")
+
+
+def exercise(session, out, socket, url, *, visual_only=False, csv_row_id="invoice-a"):
     report=Path(out)/"journey-draft-csv.json"
     report.write_text(json.dumps({"status":"running","criteria":{}},indent=2)+"\n")
     try:
-        return _exercise(session,out,socket,url,visual_only=visual_only)
+        return _exercise(session,out,socket,url,visual_only=visual_only,csv_row_id=csv_row_id)
     except Exception as error:
         partial=json.loads(report.read_text())
         partial.update(status="failed",error=repr(error))
@@ -33,7 +40,8 @@ def exercise(session, out, socket, url, *, visual_only=False):
         raise
 
 
-def _exercise(session, out, socket, url, *, visual_only=False):
+def _exercise(session, out, socket, url, *, visual_only=False, csv_row_id="invoice-a"):
+    invalid_csv, corrected_csv = csv_fixture(csv_row_id)
     page = session.page
     result = {"status": "running", "criteria": {}, "captures": []}
     def persist():
@@ -124,7 +132,7 @@ def _exercise(session, out, socket, url, *, visual_only=False):
     session.tab("automations")
     page.get_by_text("Préparer les données CSV et évaluer une automatisation", exact=True).click()
     content = page.get_by_role("textbox", name="Contenu CSV à éditer")
-    content.fill('id,qty,currency\ninvoice-a,-2,EUR\n')
+    content.fill(invalid_csv)
     issues = page.get_by_test_id("csv-validation-issues")
     issues.wait_for()
     apply = page.get_by_role("button", name="Enregistrer révision CSV corrigée", exact=True)
@@ -140,9 +148,13 @@ def _exercise(session, out, socket, url, *, visual_only=False):
     summary = page.get_by_test_id("csv-revision-summary")
     summary.wait_for()
     imported = wait_command(session, "import_automation_data", boundary)
+    assert content.input_value() == corrected_csv
+    assert imported["input"]["payload"]["source"]["csv_utf8"] == corrected_csv, imported
+    assert "1 ligne enregistrée" in summary.inner_text(), summary.inner_text()
+    assert "enregistrée1" not in summary.inner_text(), summary.inner_text()
     session.capture("csv-repaired-persisted")
     result["criteria"]["csv_repair"] = {"status": "satisfied", "summary": summary.inner_text(),
-        "content": content.input_value(), "import": imported}
+        "content": content.input_value(), "csv_row_id": csv_row_id, "import": imported}
     result["captures"] += ["csv-invalid.png", "csv-repaired-persisted.png"]
     persist()
     # A full guided preparation uses real fixture files under the registered project root.
@@ -233,6 +245,8 @@ def _exercise(session, out, socket, url, *, visual_only=False):
     csv_outputs=reports[0]
     assert csv_outputs["data_revision_id"]==pinned_revision,csv_outputs
     assert csv_outputs["summary"]["left_row_count"]==1 and csv_outputs["summary"]["right_row_count"]==2,csv_outputs
+    assert csv_outputs["summary"]["matched_count"]==0 and csv_outputs["summary"]["missing_left_count"]==2 and csv_outputs["summary"]["missing_right_count"]==1,csv_outputs
+    assert result["criteria"]["csv_repair"]["content"]==corrected_csv
     assert csv_outputs["all_matched"] is False and csv_outputs["mutation_count"]==0,csv_outputs
     for key in ["report_content_hash","report_digest","left_source_digest","right_source_digest"]:
         assert re.fullmatch(r"sha256:[0-9a-f]{64}",csv_outputs[key]),(key,csv_outputs)

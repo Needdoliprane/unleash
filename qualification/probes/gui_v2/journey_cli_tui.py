@@ -214,6 +214,16 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
                 assert receipts["cli_send"]["body"].split(" :")[0] in chat_screen, "Unique durable CLI message absent in this TUI conversation"
             assert "IA [succeeded]" in chat_screen, f"Assistant provenance absent: {chat_screen}"
             receipts["tui_conversation"]={"conversation_id":conversation,"assistant_state":"succeeded"}
+            os.write(master,b"r")
+            data.extend(read_screen(master,process,2))
+            reloaded_chat="\n".join(terminal_lines(data.decode("utf-8","replace"),180,50))
+            (out/"conversation-tui-reloaded.json").write_text(json.dumps({"screen":reloaded_chat},ensure_ascii=False,indent=2)+"\n")
+            latest_success=next(t for t in reversed(projection["assistant_turns"]) if t["state"]=="succeeded")
+            assert "IA [succeeded]" in reloaded_chat
+            assert latest_success["invocation_id"] in reloaded_chat, "Exact successful invocation absent after TUI reload"
+            assert latest_success["profile_id"] in reloaded_chat, "Exact profile absent after TUI reload"
+            assert latest_success["model_id"] in reloaded_chat, "Model provenance absent after TUI reload"
+            receipts["tui_reload"]={"conversation_id":conversation,"invocation_id":latest_success["invocation_id"],"profile_id":latest_success["profile_id"],"profile_version":latest_success["profile_version"]}
             if exercise_send or tui_send_only:
                 retained=next(t for t in reversed(projection["assistant_turns"]) if t["state"]=="succeeded")
                 assert retained["data_locality"]=="local_only"
