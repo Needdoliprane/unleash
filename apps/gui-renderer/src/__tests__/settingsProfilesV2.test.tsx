@@ -11,7 +11,15 @@ const MANDATE = "00000000-0000-4000-8000-000000000222";
 function reply(result: unknown): QueryResponse {
   return { result, request_id: ID, watermark: null };
 }
-function setup(hasMandate: boolean) {
+function setup(
+  hasMandate: boolean,
+  previousProbe = {
+    phase: "generation_probe",
+    state: "failed",
+    outcome: "refused",
+    reason: "inference_locality_unknown",
+  },
+) {
   let probe: string | null = null;
   let defaultProfile: {
     profile_id: string;
@@ -60,10 +68,7 @@ function setup(hasMandate: boolean) {
               }
             : {
                 probe_id: ID,
-                phase: "generation_probe",
-                state: "failed",
-                outcome: "refused",
-                reason: "inference_locality_unknown",
+                ...previousProbe,
               },
         }),
       ReadPolicySummary: reply({
@@ -170,6 +175,28 @@ describe("F-05 actions directes des profils", () => {
     });
     expect(await screen.findByText("Sonde réussie")).toBeVisible();
     expect(await screen.findByText("Test observé et enregistré.")).toBeVisible();
+  });
+  it("explique une expiration de sonde sur la ligne et conserve son motif technique dans le détail", async () => {
+    const user = userEvent.setup();
+    const explanation = "Le délai autorisé pour la sonde est dépassé.";
+    const transport = setup(false, {
+      phase: "inventory",
+      state: "failed",
+      outcome: "refused",
+      reason: "deadline_expired",
+    });
+    render(<ProviderProfilesPanel transport={transport} />);
+
+    const profiles = within(await screen.findByRole("list", { name: "Profils configurés" }));
+    expect(await profiles.findByText("Sonde refusée")).toBeVisible();
+    expect(profiles.getByText(explanation)).toBeVisible();
+    await user.click(profiles.getByRole("button", { name: "Détails de Fixture locale" }));
+
+    const latestProbe = within(await screen.findByRole("region", { name: "Dernière sonde" }));
+    expect(await latestProbe.findByText(explanation)).toBeVisible();
+    await user.click(latestProbe.getByText("Motif technique", { selector: "summary" }));
+    expect(latestProbe.getByText("deadline_expired", { selector: "code" })).toBeVisible();
+    expect(screen.queryByText("Test observé et enregistré.")).not.toBeInTheDocument();
   });
   it("demande une autorisation lorsqu’aucun mandat n’est applicable et ne soumet aucune sonde", async () => {
     const user = userEvent.setup();
