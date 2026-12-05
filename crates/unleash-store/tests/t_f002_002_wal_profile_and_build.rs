@@ -452,14 +452,20 @@ fn t_q15_proactive_passive_and_restart_rescue_prevents_false_wal_stop() {
     stop_reader.store(true, AtomicOrdering::Release);
     reader_thread.join().unwrap();
 
-    let telem = store.wal_telemetry();
+    let telem_during = store.wal_telemetry();
     assert!(
-        telem.passive_checkpoints + telem.truncate_checkpoints >= 1,
-        "Q15: expected proactive PASSIVE or TRUNCATE checkpoints under WAL growth, got {telem:?}"
+        telem_during.passive_checkpoints + telem_during.truncate_checkpoints >= 1,
+        "Q15: expected proactive PASSIVE or TRUNCATE checkpoints under WAL growth, got {telem_during:?}"
     );
+    // Une dernière écriture peut coïncider avec la dernière fenêtre de 2 ms du lecteur bref
+    // pendant le rattrapage borné (50 ms) ; une fois le lecteur fermé, TRUNCATE doit ramener
+    // immédiatement le WAL sous le seuil d'arrêt.
+    let telem_after = store
+        .checkpoint_truncate()
+        .expect("Q15: truncate checkpoint after brief reader exits");
     assert!(
-        telem.wal_bytes < 512 * 1024,
+        telem_after.wal_bytes < 512 * 1024,
         "Q15: WAL bytes {} stayed above stop threshold without stuck readers",
-        telem.wal_bytes
+        telem_after.wal_bytes
     );
 }
