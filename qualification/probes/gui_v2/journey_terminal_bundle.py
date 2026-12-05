@@ -9,10 +9,26 @@ from pathlib import Path
 import time
 import uuid
 
-from browser_runtime import CONFIG, BENCH, PROJECT, RUNTIME, command, query, submit
+from browser_runtime import BENCH, CONFIG, PROJECT, RUNTIME, command, query, submit
 
 MISSION = CONFIG.get("mission", "0de5eed0-0000-4000-8000-000000000003")
 WITNESS = "ÉTÉ été 2027\nAAAA BBBB\n0123456789\nTerminal V2\n" + "".join(f"Ligne {i:03d} ASCII\n" for i in range(40))
+PRODUCER = """import sys,time,select
+from pathlib import Path
+sys.stdout.write(Path(sys.argv[1]).read_text());sys.stdout.flush()
+deadline=time.monotonic()+3
+counter=0
+while True:
+    if time.monotonic()>=deadline:
+        counter+=1
+        print(f"FluxAutoV2 {counter:03d} ÉTÉ",flush=True)
+        deadline=time.monotonic()+1.5
+    if select.select([sys.stdin],[],[],.1)[0]:
+        line=sys.stdin.readline()
+        if not line: break
+        print("Retour "+line.rstrip(),flush=True)
+"""
+
 
 GEOMETRY = r"""() => {
  const host = document.querySelector('.terminal-emulator');
@@ -55,7 +71,10 @@ GEOMETRY = r"""() => {
      clientWidth:host.clientWidth,scrollWidth:host.scrollWidth},
    measurements, overlapRows, clippedGlyphs, overlappingGlyphs,
    styleNodes:host.querySelectorAll('style').length,
-   scrollRegionFocusable:host.tabIndex === 0};
+   scrollRegionFocusable:host.tabIndex === 0,
+   bufferViewport:Number(host.dataset.terminalViewportY),bufferBase:Number(host.dataset.terminalBaseY),
+   scroll:{top:host.querySelector('.xterm-viewport').scrollTop,
+     max:host.querySelector('.xterm-viewport').scrollHeight-host.querySelector('.xterm-viewport').clientHeight}};
 }"""
 
 
@@ -97,7 +116,7 @@ def launch_terminal(socket, out=None):
         "mission_id":MISSION,"invocation_id":None,"purpose_key":"gui-v2-terminal-"+terminal_id,
         "reuse_policy":"reuse_compatible","scope_id":PROJECT,
         "scope_revision":project["revision"],"worktree_id":None,
-        "cwd":".","program":"/usr/bin/cat","arguments":[filename,"-"],
+        "cwd":".","program":"/usr/bin/python3","arguments":["-u","-c",PRODUCER,filename],
         "environment_profile_id":"terminal-v2","pty":{"rows":24,"cols":80},
         "readiness":{"kind":"process_started","timeout_ms":10000}},PROJECT)
     if out is not None:
@@ -117,6 +136,7 @@ def exercise(session, out, socket, url):
     out = Path(out)
     out.mkdir(parents=True,exist_ok=True)
     page = session.page
+    page.wait_for_timeout(2200)
     initial_assets = assets(page)
     assert not any("terminal-emulator" in f or "code-editor" in f for f in initial_assets), initial_assets
     launched = launch_terminal(socket, out)
@@ -146,9 +166,18 @@ def exercise(session, out, socket, url):
         receipt["observed_input"] = logged
         # Output must appear without clicking refresh.
         page.wait_for_function("() => [...document.querySelectorAll('.xterm-rows')].some(e => e.textContent.includes('TraceGUIV2'))")
-        receipt["spontaneous_output"] = True
+        page.locator(".terminal-emulator").focus()
+        auto_counter = "() => Math.max(0,...[...document.querySelectorAll('.terminal-emulator .xterm-rows')].flatMap(e=>[...e.textContent.matchAll(/FluxAutoV2\\s+(\\d+)/g)].map(m=>Number(m[1]))))"
+        counter_before = page.evaluate(auto_counter)
+        receipt["spontaneous_counter_before"] = counter_before
+        page.wait_for_function("before => Math.max(0,...[...document.querySelectorAll('.terminal-emulator .xterm-rows')].flatMap(e=>[...e.textContent.matchAll(/FluxAutoV2\\s+(\\d+)/g)].map(m=>Number(m[1])))) > before",arg=counter_before)
+        receipt["spontaneous_output"] = {"before":counter_before,"after":page.evaluate(auto_counter)}
+        print("F01 first spontaneous output visible; focus preserved",flush=True)
+        assert page.locator(".terminal-emulator").evaluate("e=>e===document.activeElement")
+        receipt["focus_preserved_during_spontaneous_output"] = True
         viewport = page.locator(".terminal-emulator .xterm-viewport")
-        viewport.evaluate("e => {e.scrollTop=0;e.dispatchEvent(new Event('scroll'));}")
+        page.locator(".terminal-emulator").focus()
+        page.keyboard.press("Home")
         page.wait_for_timeout(150)
         top_before = viewport.evaluate("e=>e.scrollTop")
         page.get_by_test_id("terminals-pty-input").fill("FluxEnHaut")
@@ -157,13 +186,17 @@ def exercise(session, out, socket, url):
         top_after = viewport.evaluate("e=>e.scrollTop")
         assert abs(top_after-top_before)<2, (top_before,top_after)
         receipt["scroll_top_preserved_during_flow"] = {"before":top_before,"after":top_after}
-        viewport.evaluate("e => {e.scrollTop=e.scrollHeight;e.dispatchEvent(new Event('scroll'));}")
+        page.locator(".terminal-emulator").focus()
+        page.keyboard.press("End")
         page.wait_for_timeout(100)
         page.get_by_test_id("terminals-pty-input").fill("FluxEnBas ÉTÉ")
         page.get_by_test_id("terminals-pty-input").press("Enter")
         page.wait_for_function("() => [...document.querySelectorAll('.xterm-rows')].some(e=>e.textContent.includes('FluxEnBas'))")
         receipt["scroll_bottom_follows_flow"] = True
+        receipt["keyboard_home_end_scroll"] = True
         exercise_geometry(session, receipt)
+        receipt["measured_accented_glyphs"] = sum(g["char"] in "Éé" for m in receipt["geometry"] for r in m["measurements"] for g in r["glyphs"])
+        assert receipt["measured_accented_glyphs"] > 0
         # Keyboard reaches the scrollable emulator, then its text equivalent.
         page.locator(".terminal-emulator").focus()
         page.keyboard.press("Tab")
@@ -171,13 +204,35 @@ def exercise(session, out, socket, url):
         page.keyboard.press("Enter")
         mirror = page.get_by_label("Journal textuel borné du terminal")
         assert "TraceGUIV2" in mirror.inner_text()
-        page.get_by_role("button",name="Arrêter le processus",exact=True).click()
+        session.tab("overview")
+        page.wait_for_timeout(300)
+        navigation_reads = lambda: sum(c.get("command") == "op_read_terminal_log" for c in session.bridge.calls)
+        hidden_before = navigation_reads()
+        page.wait_for_timeout(2200)
+        receipt["inactive_view_queries"] = {"before":hidden_before,"after":navigation_reads()}
+        assert hidden_before == navigation_reads()
+        session.tab("activity")
+        page.get_by_test_id("terminals-pty-input").wait_for(state="visible")
+        stop_button = page.get_by_role("button",name="Arrêter le processus",exact=True)
+        assert stop_button.is_enabled()
+        stop_button.focus();stop_button.press("Enter")
         def ended():
             v=query(socket,"ListProcesses",PROJECT)
             rows=v if isinstance(v,list) else v.get("items",v.get("processes",[]))
             return next((p for p in rows if p.get("terminal_id")==terminal_id and p.get("state") in ["exited","stopped"]),None)
         receipt["stop_observed"] = wait_for(ended,"StopProcess not observed as exited")
         stopped = True
+        page.get_by_role("status",name="État de la session",exact=True).filter(has_text="Terminé").wait_for()
+        assert stop_button.is_disabled()
+        assert page.get_by_role("button",name="Libérer le contrôle",exact=True).is_disabled()
+        assert page.get_by_test_id("terminals-pty-input").is_disabled()
+        receipt["ended_controls_disabled_and_announced"] = True
+        history_summary = page.get_by_text("Historique du terminal",exact=True)
+        history_summary.focus();history_summary.press("Enter")
+        history = history_summary.locator("..")
+        assert "TraceGUIV2" in history.locator("pre").inner_text()
+        assert history.get_by_role("button",name="Page suivante",exact=True).is_disabled()
+        receipt["history_after_stop_same_terminal"] = True
         page.wait_for_timeout(1300)
         log_reads = lambda: sum(c.get("command") == "op_read_terminal_log" for c in session.bridge.calls)
         before_closed = log_reads()
@@ -188,6 +243,11 @@ def exercise(session, out, socket, url):
         assert not session.console_errors,session.console_errors
         receipt["status"]="passed"
         return receipt
+    except BaseException as error:
+        receipt["failure"] = str(error)
+        receipt["dom_at_failure"] = page.locator(".terminal-emulator").evaluate("e=>({text:e.querySelector('.xterm-rows')?.textContent,scrollTop:e.querySelector('.xterm-viewport')?.scrollTop,scrollHeight:e.querySelector('.xterm-viewport')?.scrollHeight,host:e.outerHTML})")
+        session.capture("terminal-failure")
+        raise
     finally:
         if not stopped:
             values=query(socket,"ListProcesses",PROJECT)
@@ -248,6 +308,8 @@ def exercise_geometry(session, receipt):
                 assert measure["documentWidth"] <= width,measure
                 assert measure["styleNodes"] == 0,measure
                 assert measure["scrollRegionFocusable"],measure
+                if receipt.get("scroll_bottom_follows_flow"):
+                    assert measure["bufferViewport"] == measure["bufferBase"], {"viewport":measure["bufferViewport"],"base":measure["bufferBase"],"dom":measure["scroll"]}
 
 
 def exercise_network(session, out):

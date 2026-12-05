@@ -72,7 +72,7 @@ def wait_assistant(socket, binary, project, conversation, body, timeout=120, pum
     raise TimeoutError("Assistant outcome not terminal; do not resend this human message")
 
 
-def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False, inspect_workspaces=False):
+def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exercise_send=False, inspect_workspaces=False, preferred_profile=False):
     require_runtime_config()
     binary = binary or f"{BIN}/unleash"
     if binary != f"{BIN}/unleash":
@@ -82,12 +82,36 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         raise ValueError("CLI/TUI receipts must remain in evidence_root")
     out.mkdir(parents=True, exist_ok=True)
     profiles = result_value(cli(socket, binary, "provider", "list", "--project-id", project))["profiles"]
-    assert profiles, "No model profile is registered for the actual project"
     assert all(p.get("data_locality") in ("local_only", "approved_remote") for p in profiles)
-    profile = profiles[0]
-    detail = result_value(cli(socket, binary, "provider", "show", "--project-id", project,
-        "--profile-id", profile["profile_id"], "--profile-version", str(profile["profile_version"])))
-    receipts = {"profiles":profiles, "profile_detail":detail}
+    profile_scope_project = True
+    preference = None
+    if preferred_profile:
+        settings = result_value(cli(socket,binary,"op","query","ReadSettings",
+            "--project",project,"--payload","@/dev/stdin",
+            input_data=json.dumps({"scope_kind":"project","scope_id":project}).encode()))
+        preference = settings.get("chat_default_profile")
+        assert isinstance(preference,dict), "The project has no retained chat preference"
+        matches = [p for p in profiles if p["profile_id"]==preference["profile_id"]]
+        if not matches:
+            profiles = result_value(cli(socket,binary,"provider","list"))["profiles"]
+            profile_scope_project = False
+            matches = [p for p in profiles if p["profile_id"]==preference["profile_id"]]
+        assert len(matches)==1, "The retained exact profile is unavailable in its scope"
+        profile = matches[0]
+        assert profile["profile_version"]==preference["profile_version"], "Do not replace an unavailable retained version"
+    else:
+        assert profiles, "No model profile is registered for the actual project"
+        profile = profiles[0]
+    profile_index = profiles.index(profile)
+    scope_args = ["--project-id",project] if profile_scope_project else []
+    detail = result_value(cli(socket,binary,"provider","show",*scope_args,
+        "--profile-id",profile["profile_id"],"--profile-version",str(profile["profile_version"])))
+    if preferred_profile:
+        assert detail.get("latest_probe_outcome") is not None, "The preferred profile has no retained inventory/probe outcome"
+    if preference is not None and detail.get("configuration_digest") is not None:
+        assert detail["configuration_digest"]==preference["configuration_digest"], "Retained digest differs from the selected exact version"
+    receipts = {"profiles":profiles, "profile_detail":detail, "profile_scope_project":profile_scope_project,
+        "chat_default_profile":preference}
     if inspect_workspaces:
         receipts["workspaces"]=result_value(cli(socket,binary,"op","query","ListWorkspaces",
             "--project",project,"--payload","@/dev/stdin",input_data=b"{}"))
@@ -138,9 +162,11 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         if project_name:
             os.write(master,b"/"+b"\x7f"*256+project_name.encode()+b"\r\x1b[H")
             data.extend(read_screen(master,process,1))
-        os.write(master,b"/"+b"\x7f"*256+b"\r0p")
+        os.write(master,b"/"+b"\x7f"*256+b"\r0")
+        if profile_scope_project:
+            os.write(master,b"p")
         data.extend(read_screen(master,process,3))
-        os.write(master,b"\r")
+        os.write(master,b"\x1b[H"+b"\x1b[B"*profile_index+b"\r")
         data.extend(read_screen(master,process,2))
         (out/"tui-raw.ansi").write_bytes(data)
         if process.poll() is not None:
@@ -152,6 +178,10 @@ def exercise(socket, out, project=PROJECT, conversation=None, binary=None, exerc
         outcome=detail.get("latest_probe_outcome")
         if outcome:
             assert outcome["outcome"] in screen, f"Last probe outcome absent in TUI: {screen}"
+            if outcome.get("phase"):
+                assert outcome["phase"] in screen, f"Last probe phase absent in TUI: {screen}"
+        else:
+            assert "Issue de sonde non fournie" in screen, "Missing probe outcome must remain explicitly unavailable"
         receipts["tui_settings"]={"locality":expected_locality,"outcome":outcome,"process_alive":process.poll() is None}
         if inspect_workspaces:
             os.write(master,b"2r")
@@ -236,10 +266,11 @@ if __name__=="__main__":
     parser.add_argument("--conversation")
     parser.add_argument("--exercise-send",action="store_true")
     parser.add_argument("--inspect-workspaces",action="store_true")
+    parser.add_argument("--preferred-profile",action="store_true")
     parser.add_argument("--out",type=Path,required=True)
     args=parser.parse_args()
     if args.container != BENCH or args.rtk != RTK:
         parser.error("--container/--rtk must match the explicit qualification configuration")
     CONTAINER=args.container
     PREFIX=[args.rtk,"proxy","docker","exec"]
-    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send,args.inspect_workspaces),ensure_ascii=False))
+    print(json.dumps(exercise(args.socket,args.out,args.project,args.conversation,args.binary,args.exercise_send,args.inspect_workspaces,args.preferred_profile),ensure_ascii=False))

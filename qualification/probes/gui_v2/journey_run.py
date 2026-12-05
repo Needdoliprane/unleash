@@ -1,7 +1,8 @@
 """Exercise workflow controls through Chromium, the real daemon, CLI and TUI."""
-import json
 import inspect
 from terminal_screen import terminal_lines
+
+import json
 from pathlib import Path
 import uuid
 
@@ -9,7 +10,7 @@ from playwright.sync_api import expect
 
 from browser_runtime import BENCH, BIN, PROJECT, command, query, submit
 
-TUI_SOURCE = 'import fcntl,json,os,pty,re,select,struct,subprocess,sys,termios,time\n__TERMINAL_SCREEN_SOURCE__\ndef inspect(socket, run_id, expected, version):\n    master, slave = pty.openpty()\n    raw = bytearray()\n    child = None\n    size = (45, 170)\n    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))\n\n    def screen():\n        return "\\n".join(terminal_lines(raw.decode("utf-8", "replace"), size[1], size[0]))\n\n    def wait(match):\n        deadline = time.monotonic() + 4\n        while time.monotonic() < deadline and child.poll() is None:\n            current = screen()\n            if match(current):\n                return current\n            if select.select([master], [], [], 0.05)[0]:\n                raw.extend(os.read(master, 65536))\n        visible = "\\n".join(line for line in screen().splitlines() if line)\n        raise RuntimeError(visible[:2200])\n\n    try:\n        child = subprocess.Popen(\n            ["__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", "--socket", socket, "tui"],\n            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,\n            env={**os.environ, "TERM": "xterm-256color"},\n        )\n        os.close(slave)\n        slave = None\n        wait(lambda screen: "Vue d’ensemble" in screen or "Vue d\'ensemble" in screen or "Projets" in screen)\n        os.write(master, b"5")\n        current = wait(lambda screen: "Choisir un projet" in screen and \'__PROJECT_ID__\' in screen)\n\n        def contents(frame):\n            return (line.removeprefix("│").removesuffix("│").strip()\n                    for line in frame.splitlines())\n\n        def selected(frame, value):\n            return any(line.startswith("> ") and value in line for line in contents(frame))\n\n        if not selected(current, \'__PROJECT_ID__\'):\n            os.write(master, b"j")\n            wait(lambda frame: selected(frame, \'__PROJECT_ID__\'))\n        os.write(master, b"\\r")\n\n        def rows(frame):\n            return [(match[1], match[2]) for line in contents(frame) if\n                    (match := re.match(r"^(> )?([0-9a-f-]{36}) [·|] ", line))]\n\n        current = wait(lambda frame: any(value == run_id for _, value in rows(frame)))\n        run_rows = rows(current)\n        cursor = next(index for index, (marker, _) in enumerate(run_rows) if marker)\n        target = next(index for index, (_, value) in enumerate(run_rows) if value == run_id)\n        for index in range(cursor, target, 1 if cursor <= target else -1):\n            step = 1 if index < target else -1\n            os.write(master, b"j" if step == 1 else b"k")\n            next_run = run_rows[index + step][1]\n            wait(lambda frame: selected(frame, next_run))\n        os.write(master, b"\\r")\n        final = wait(lambda frame: "Run : " + run_id in frame and\n                     expected + " · mission" in frame and\n                     "Version engagée : " + version in frame)\n        os.write(master, b"q")\n        child.wait(timeout=4)\n        print(json.dumps({"socket":socket,"run_id":run_id,"expected":expected,"version":version,\n            "state_read":True,"exit":child.returncode,"screen":final},ensure_ascii=False))\n        return 0 if child.returncode == 0 else 1\n    finally:\n        if child is not None and child.poll() is None:\n            child.terminate()\n            try:\n                child.wait(timeout=3)\n            except subprocess.TimeoutExpired:\n                child.kill()\n                child.wait()\n        os.close(master)\n        if slave is not None:\n            os.close(slave)\nraise SystemExit(inspect(*sys.argv[1:]))\n'.replace("__TERMINAL_SCREEN_SOURCE__", inspect.getsource(terminal_lines))
+TUI_SOURCE = 'import fcntl,json,os,pty,re,select,struct,subprocess,sys,termios,time\n__TERMINAL_SCREEN_SOURCE__\ndef inspect(socket, run_id, expected, version):\n    master, slave = pty.openpty()\n    raw = bytearray()\n    child = None\n    size = (45, 170)\n    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))\n\n    def screen():\n        return "\\n".join(terminal_lines(raw.decode("utf-8", "replace"), size[1], size[0]))\n\n    def wait(match):\n        deadline = time.monotonic() + 4\n        while time.monotonic() < deadline and child.poll() is None:\n            current = screen()\n            if match(current):\n                return current\n            if select.select([master], [], [], 0.05)[0]:\n                raw.extend(os.read(master, 65536))\n        visible = "\\n".join(line for line in screen().splitlines() if line)\n        raise RuntimeError(visible[:2200])\n\n    try:\n        child = subprocess.Popen(\n            ["__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", "--socket", socket, "tui"],\n            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,\n            env={**os.environ, "TERM": "xterm-256color"},\n        )\n        os.close(slave)\n        slave = None\n        wait(lambda screen: "Vue d’ensemble" in screen or "Vue d\'ensemble" in screen or "Projets" in screen)\n        os.write(master, b"5")\n        current = wait(lambda screen: "Choisir un projet" in screen and \'__PROJECT_ID__\' in screen)\n\n        def contents(frame):\n            return (line.removeprefix("│").removesuffix("│").strip()\n                    for line in frame.splitlines())\n\n        def selected(frame, value):\n            return any(line.startswith("> ") and value in line for line in contents(frame))\n\n        if not selected(current, \'__PROJECT_ID__\'):\n            os.write(master, b"j")\n            wait(lambda frame: selected(frame, \'__PROJECT_ID__\'))\n        os.write(master, b"\\r")\n\n        def rows(frame):\n            return [(match[1], match[2]) for line in contents(frame) if\n                    (match := re.match(r"^(> )?([0-9a-f-]{36}) [·|] ", line))]\n\n        current = wait(lambda frame: any(value == run_id for _, value in rows(frame)))\n        run_rows = rows(current)\n        cursor = next(index for index, (marker, _) in enumerate(run_rows) if marker)\n        target = next(index for index, (_, value) in enumerate(run_rows) if value == run_id)\n        for index in range(cursor, target, 1 if cursor <= target else -1):\n            step = 1 if index < target else -1\n            os.write(master, b"j" if step == 1 else b"k")\n            next_run = run_rows[index + step][1]\n            wait(lambda frame: selected(frame, next_run))\n        os.write(master, b"\\r")\n        final = wait(lambda frame: "Run : " + run_id in frame and\n                     expected + " · mission" in frame and\n                     "Version engagée : " + version in frame)\n        os.write(master, b"q")\n        child.wait(timeout=4)\n        print(json.dumps({"socket":socket,"run_id":run_id,"expected":expected,"version":version,\n            "state_read":True,"exit":child.returncode,"screen":final},ensure_ascii=False))\n        return 0 if child.returncode == 0 else 1\n    finally:\n        if child is not None and child.poll() is None:\n            child.terminate()\n            try:\n                child.wait(timeout=3)\n            except subprocess.TimeoutExpired:\n                child.kill()\n                child.wait()\n        os.close(master)\n        if slave is not None:\n            os.close(slave)\nraise SystemExit(inspect(*sys.argv[1:]))\n'.replace("__TERMINAL_SCREEN_SOURCE__", inspect.getsource(terminal_lines)).replace("__PROJECT_ID__", PROJECT)
 
 
 def prepare(socket, count=200):
@@ -114,7 +115,7 @@ def exercise(session, out, socket, url):
         raise
 
 
-def exercise_prepared(session, out, socket, url, run_id, document, receipts, previous=None):
+def exercise_prepared(session, out, socket, url, run_id, document, receipts, previous=None, include_invalid_structure=True, invalid_evidence_ref=None):
     page = session.page
     session.tab("workflows")
     page.get_by_role("button", name="Exécutions", exact=True).click()
@@ -201,12 +202,12 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
     assert detail.locator(".workflow-graph-canvas").count() == 1
     assert detail.locator("[data-workflow-node]").count() == 3
     session.capture("f03-terminal-connected")
-    tui = command(["docker", "exec", BENCH, "python3", "-B", "-c", TUI_SOURCE.replace("__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", str(BIN) + "/unleash").replace("__PROJECT_ID__", PROJECT),
+    tui = command(["docker", "exec", BENCH, "python3", "-B", "-c", TUI_SOURCE.replace("__UNLEASH_CLI_FROM_RUNTIME_MANIFEST__", str(BIN) + "/unleash"),
                    socket, run_id, "cancelled", final["workflow_version_id"]], timeout=30)
     tui_observed = json.loads(tui.stdout)
     assert tui_observed["state_read"], tui_observed
     assert tui_observed["exit"] == 0, tui_observed
-    invalid_report = invalid_structure(session, socket, document)
+    invalid_report = invalid_structure(session, socket, document) if include_invalid_structure else {"status": "not_repeated", "evidence_ref": invalid_evidence_ref}
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
     result = {"status": "passed", "criteria": ["public_draft_validation_publication_preparation",
@@ -214,6 +215,8 @@ def exercise_prepared(session, out, socket, url, run_id, document, receipts, pre
               "exact_step_state_overlay", "f03_terminal_connected", "invalid_structure_diagnostic_and_publication_blocked", "tui_read_cancelled", "zero_pageerror"], "run_id": run_id,
               "receipts": receipts, "observations": evidence,
               "document": document, "invalid_structure": invalid_report, "node_assertions": node_assertions, "tui": tui_observed}
+    if not include_invalid_structure:
+        result["criteria"].remove("invalid_structure_diagnostic_and_publication_blocked")
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return result
 
@@ -330,4 +333,181 @@ def matrix_readbacks(browser, url, socket, out, run_id):
                 (case / "result.json").write_text(json.dumps(rows[-1], ensure_ascii=False, indent=2) + "\n")
     report = {"status": "passed" if all(row["status"] == "passed" for row in rows) else "failed", "rows": rows}
     (out / "matrix.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    return report
+
+GRAPH_LABEL_MEASURE = r"""() => {
+ const rgba = value => { const n=value.match(/[\d.]+/g)?.map(Number); return value.startsWith('rgb')&&n?.length>=3 ? [n[0],n[1],n[2],n[3]??1] : null; };
+ const luminance = c => c.slice(0,3).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+ const edges=[...document.querySelectorAll('.workflow-graph-link')];
+ const rows=[...document.querySelectorAll('.workflow-graph-link-label')].map((text,index) => {
+   const group=text.closest('.workflow-graph-link-label-group'), edge=text.closest('.workflow-graph-link');
+   const bg=group?.querySelector('.workflow-graph-link-label-background'), s=getComputedStyle(text), m=edge?.getScreenCTM();
+   const size=parseFloat(s.fontSize)*Math.hypot(m?.a??0,m?.b??0);
+   const visible=s.visibility!=='hidden'&&s.display!=='none'&&!!text.getClientRects().length&&(!text.checkVisibility||text.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+   const row={index,label:text.textContent.trim(),named:!!edge?.getAttribute('aria-label')&&edge?.getAttribute('tabindex')==='0',painted:visible,effectiveFontSize:Math.round(size*1000)/1000,failures:[]};
+   if(!visible) { row.intentionalOverview=group?.dataset.readable==='false'&&size<9; if(!row.intentionalOverview)row.failures.push('unexpectedly_hidden'); return row; }
+   if(size<9-.0001)row.failures.push('unreadably_small');
+   const fg=rgba(s.fill), background=bg?rgba(getComputedStyle(bg).fill):null;
+   row.foreground=fg; row.background=background;
+   let compositing=true;
+   for(let p=text;p;p=p.parentElement) {const c=getComputedStyle(p); if(Number(c.opacity)!==1||c.filter!=='none'||c.mixBlendMode!=='normal')compositing=false;}
+   const bgs=bg?getComputedStyle(bg):null;
+   row.backdropPainted=!!bg&&bgs.display!=='none'&&bgs.visibility!=='hidden'&&!!bg.getClientRects().length&&(!bg.checkVisibility||bg.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+   row.opaque=row.backdropPainted&&!!background&&background[3]===1&&Number(bgs?.fillOpacity)===1&&Number(bgs?.opacity)===1&&bgs.filter==='none'&&bgs.mixBlendMode==='normal'&&compositing;
+   if(!row.opaque)row.failures.push('nonopaque_or_unresolved_backdrop');
+   if(!fg||fg[3]!==1||Number(s.fillOpacity)!==1)row.failures.push('nonopaque_or_unresolved_text');
+   if(fg&&background) {const a=luminance(fg),b=luminance(background);row.contrast=Math.round(((Math.max(a,b)+.05)/(Math.min(a,b)+.05))*1000)/1000;if(row.contrast<4.5)row.failures.push('text_contrast_below_4_5');}
+   const t=text.getBBox(), b=bg?.getBBox();
+   row.glyphBox=[t.x,t.y,t.width,t.height];
+   row.backdropBox=b?[b.x,b.y,b.width,b.height]:null;
+   row.padding=b?[t.x-b.x,t.y-b.y,b.x+b.width-t.x-t.width,b.y+b.height-t.y-t.height]:null;
+   row.covered=!!b&&row.padding.every(v=>v>=-.01)&&!!(bg.compareDocumentPosition(text)&Node.DOCUMENT_POSITION_FOLLOWING);
+   if(!row.covered)row.failures.push('backdrop_does_not_cover_text_before_paint');
+   const r=text.getBoundingClientRect(), canvas=text.closest('.workflow-graph-canvas').getBoundingClientRect(), x=r.x+r.width/2,y=r.y+r.height/2;
+   row.sampleable=x>=0&&x<innerWidth&&y>=0&&y<innerHeight&&x>=canvas.left&&x<canvas.right&&y>=canvas.top&&y<canvas.bottom;
+   if(row.sampleable) {const hit=document.elementFromPoint(x,y);row.unoccluded=hit?.closest('.workflow-graph-link')===edge;if(!row.unoccluded)row.failures.push('label_occluded_at_glyph_center');}
+   return row;
+ });
+ const painted=rows.filter(r=>r.painted), failures=rows.filter(r=>r.failures.length||!r.named), groups=new Map();
+ for(const row of painted) {const key=JSON.stringify([row.foreground,row.background,row.effectiveFontSize]);const value=groups.get(key)??{foreground:row.foreground,background:row.background,effectiveFontSize:row.effectiveFontSize,count:0,minContrast:Infinity,minPadding:Infinity};value.count++;value.minContrast=Math.min(value.minContrast,row.contrast??0);value.minPadding=Math.min(value.minPadding,...(row.padding??[-1]));groups.set(key,value);}
+ const sampleIndices=[...new Set([0,1,rows.length-1,...failures.map(r=>r.index)])];
+ return {status:failures.length?'failed':'passed',labelCount:rows.length,edgeCount:edges.length,namedEdges:rows.filter(r=>r.named).length,paintedLabels:painted.length,intentionallyHiddenLabels:rows.filter(r=>r.intentionalOverview).length,fullyCoveredLabels:painted.filter(r=>r.covered).length,opaqueBackdrops:painted.filter(r=>r.opaque).length,viewportSamples:painted.filter(r=>r.sampleable).length,minPaintedContrast:painted.length?Math.min(...painted.map(r=>r.contrast??0)):null,minPaintedFontSize:painted.length?Math.min(...painted.map(r=>r.effectiveFontSize)):null,paintGroups:[...groups.values()],failures,samples:sampleIndices.filter(i=>i>=0).map(i=>rows[i]),coverage:'Real Chromium computed SVG fill/fill-opacity/ancestor compositing, native glyph/backdrop getBBox, screen CTM and viewport glyph-center hit test. 4.5:1 required conservatively at all sizes. Offscreen canvas labels are measured in their local paint coordinates; viewport clipping is not page overflow. At <9 rendered CSS px visual labels are intentionally suppressed; named keyboard links, tooltip and inspector are tested separately. Raster antialiasing and full glyph pixel occlusion are not sampled.'};
+}"""
+
+
+def measure_graph_labels(page):
+    return page.evaluate(GRAPH_LABEL_MEASURE)
+
+
+def graph_label_counterexamples(page):
+    text = page.locator(".workflow-graph-link-label").first
+    backdrop = page.locator(".workflow-graph-link-label-background").first
+    original_text = text.get_attribute("style")
+    original_background = backdrop.get_attribute("style")
+    original_width = backdrop.get_attribute("width")
+    trials = []
+    def restore():
+        for locator, value in [(text, original_text), (backdrop, original_background)]:
+            if value is None:
+                locator.evaluate("el=>el.removeAttribute('style')")
+            else:
+                locator.evaluate("(el,value)=>el.setAttribute('style',value)", value)
+        backdrop.evaluate("(el,value)=>el.setAttribute('width',value)", original_width)
+    try:
+        cases = [
+            ("same_colour", lambda: text.evaluate("el=>el.style.setProperty('fill',getComputedStyle(el.previousElementSibling).fill,'important')"), "text_contrast_below_4_5"),
+            ("absent_paint", lambda: backdrop.evaluate("el=>el.style.setProperty('display','none','important')"), "nonopaque_or_unresolved_backdrop"),
+            ("transparent_support", lambda: backdrop.evaluate("el=>el.style.setProperty('fill-opacity','0','important')"), "nonopaque_or_unresolved_backdrop"),
+            ("insufficient_coverage", lambda: backdrop.evaluate("el=>el.setAttribute('width','1')"), "backdrop_does_not_cover_text_before_paint"),
+            ("miniature_text", lambda: text.evaluate("el=>el.style.setProperty('font-size','1px','important')"), "unreadably_small"),
+        ]
+        for name, change, reason in cases:
+            restore()
+            change()
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            changed = text.evaluate("el=>({style:el.getAttribute('style'),fill:getComputedStyle(el).fill,previous:el.previousElementSibling?.outerHTML})")
+            result = measure_graph_labels(page)
+            assert result["status"] == "failed" and any(reason in row["failures"] for row in result["failures"]), (name, changed, result)
+            trials.append({"name": name, "expected_failure": reason, "rejected": True, "failures": result["failures"]})
+    finally:
+        restore()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    restored = measure_graph_labels(page)
+    assert restored["status"] == "passed", restored
+    return {"negative_trials": trials, "positive_restored": restored}
+
+
+def graph_label_case(session, socket, run_id, expected_labels=202):
+    page = session.page
+    session.tab("workflows")
+    page.get_by_role("button", name="Exécutions", exact=True).click()
+    project = page.get_by_role("combobox", name="Projet actif", exact=True)
+    if project.input_value() != "devseed-alpha":
+        project.fill("devseed-alpha")
+        page.get_by_role("option", name="devseed-alpha", exact=True).click()
+    page.get_by_text("Ouvrir par identifiant", exact=True).click()
+    page.get_by_role("textbox", name="Identifiant du run", exact=True).fill(run_id)
+    page.get_by_role("button", name="Consulter le run", exact=True).click()
+    detail = page.locator("section.workflow-run-detail")
+    expect(detail.locator(".workflow-graph-link-label")).to_have_count(expected_labels)
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    first = detail.locator(".workflow-graph-link").first
+    first.focus()
+    first.evaluate("el=>el.scrollIntoView({block:'nearest',inline:'nearest'})")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    first_label = first.locator(".workflow-graph-link-label").text_content().strip()
+    baseline = measure_graph_labels(page)
+    assert baseline["status"] == "passed" and baseline["labelCount"] == expected_labels and baseline["paintedLabels"] == expected_labels, baseline
+    session.capture("labels-native-scale")
+    witnesses = graph_label_counterexamples(page) if session.width == 1440 else None
+    detail.get_by_role("button", name="Réduire le graphe", exact=True).click()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    medium = measure_graph_labels(page)
+    assert medium["status"] == "passed", medium
+    if session.scale == 200:
+        assert medium["paintedLabels"] == expected_labels, medium
+    else:
+        assert medium["intentionallyHiddenLabels"] == expected_labels, medium
+    if expected_labels == 202:
+        detail.get_by_role("button", name="Ajuster à la vue", exact=True).click()
+    else:
+        for _ in range(3):
+            detail.get_by_role("button", name="Réduire le graphe", exact=True).click()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    overview = measure_graph_labels(page)
+    assert overview["status"] == "passed" and overview["intentionallyHiddenLabels"] == expected_labels and overview["namedEdges"] == expected_labels, overview
+    first.focus()
+    first.evaluate("el=>el.scrollIntoView({block:'nearest',inline:'nearest'})")
+    expect(detail.get_by_role("tooltip")).to_have_text(first_label)
+    # Horizontal SVG paths have zero-height geometry, so locator.hover cannot
+    # target their bbox. Move the real pointer to the painted path midpoint.
+    hover_point = first.locator(".workflow-graph-link-target").evaluate("""el => {
+      const p=el.getPointAtLength(el.getTotalLength()/2).matrixTransform(el.getScreenCTM());
+      return {x:p.x,y:p.y};
+    }""")
+    page.mouse.move(hover_point["x"], hover_point["y"])
+    assert first.evaluate("(el,p)=>el.contains(document.elementFromPoint(p.x,p.y))", hover_point), hover_point
+    expect(detail.get_by_role("tooltip")).to_have_text(first_label)
+    first.press("Enter")
+    inspector = detail.get_by_test_id("workflow-graph-inspector")
+    expect(inspector.get_by_role("heading", name=first_label, exact=True)).to_be_visible()
+    from browser_measure import measure
+    accessible = measure(page)
+    assert not accessible["contrastFailures"], accessible["contrastFailures"]
+    session.capture("labels-overview-keyboard-inspector")
+    inspector.get_by_role("button", name="Fermer le détail du graphe", exact=True).click()
+    detail.get_by_role("button", name="Réinitialiser la vue du graphe", exact=True).click()
+    for _ in range(5):
+        detail.get_by_role("button", name="Agrandir le graphe", exact=True).click()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    enlarged = measure_graph_labels(page)
+    assert enlarged["status"] == "passed" and enlarged["paintedLabels"] == expected_labels, enlarged
+    assert not session.errors and not session.console_errors, (session.errors, session.console_errors)
+    return {"status": "passed", "run_id": run_id, "native": baseline, "zoom_80": medium, "overview_20": overview, "enlarged_200": enlarged, "counterexamples": witnesses, "accessible_inspection": {"textContrastFailures": accessible["contrastFailures"], "skipped": accessible["contrastSkipped"], "focus": accessible["focusIndicator"]}}
+
+
+def graph_label_matrix(browser, url, socket, out, run_id):
+    from browser_runtime import BrowserSession
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for width in [320, 390, 768, 1440]:
+        for theme in ["light", "dark"]:
+            for scale in [100, 200]:
+                folder = out / f"{width}-{theme}-{scale}"
+                try:
+                    with BrowserSession(browser, url, socket, folder, width=width, theme=theme, scale=scale) as session:
+                        try:
+                            result = graph_label_case(session, socket, run_id)
+                        except Exception:
+                            session.capture("failure")
+                            raise
+                except Exception as error:
+                    result = {"status": "failed", "error": str(error)}
+                row = {"width": width, "theme": theme, "scale": scale, **result}
+                rows.append(row)
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "result.json").write_text(json.dumps(row, ensure_ascii=False, indent=2) + "\n")
+    report = {"status": "passed" if all(row["status"] == "passed" for row in rows) else "failed", "rows": rows}
+    (out / "labels-matrix.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return report

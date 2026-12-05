@@ -163,9 +163,7 @@ def exercise_default(session, out, socket, profile_id, project=PROJECT):
     assert 'chat_default_profile' in settings, 'This daemon build does not expose the default profile contract'
     session.tab('settings')
     page.get_by_role('tab',name='Modèles IA',exact=True).click()
-    scope=page.get_by_role('combobox',name='Portée',exact=True)
-    if scope.input_value()!=name:
-        scope.click();scope.press('ArrowDown');page.get_by_role('option',name=re.compile(re.escape(name))).click()
+    select_profile_scope(page, name)
     row = public_profile_row(page, profiles, profile_id)
     button=row.get_by_role('button',name=f'Définir {selected["model"]} par défaut',exact=True)
     current=settings.get('chat_default_profile')
@@ -181,9 +179,7 @@ def exercise_default(session, out, socket, profile_id, project=PROJECT):
     page.reload(wait_until='domcontentloaded')
     choose_project(page,socket,project)
     session.tab('settings')
-    scope=page.get_by_role('combobox',name='Portée',exact=True)
-    if scope.input_value()!=name:
-        scope.click();scope.press('ArrowDown');page.get_by_role('option',name=re.compile(re.escape(name))).click()
+    select_profile_scope(page, name)
     expect(page.get_by_text('Par défaut pour cette portée',exact=True)).to_be_visible()
     reloaded=query(socket,'GetProviderProfile',project,expected)
     assert reloaded['qualification']==qualification

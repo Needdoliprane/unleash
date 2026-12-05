@@ -21,13 +21,16 @@ def write_result(out, name, data):
     (target / name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def select_profile(session, socket, project, profile_id):
+def select_profile(session, socket, project, profile_id, expect_default=False):
     page = session.page
     rows = query(socket, "ListProviderProfiles", project, {"limit": 100, "after_profile_id": None})["profiles"]
     profile = next(row for row in rows if row["profile_id"] == profile_id)
     page.get_by_role("button", name="Choisir un modèle", exact=False).first.click()
     dialog = page.get_by_role("dialog", name="Choisir un modèle", exact=True)
     field = dialog.get_by_role("combobox", name="Profil de modèle", exact=True)
+    if expect_default:
+        expect(field).to_have_value(profile["model"])
+        return profile, dialog
     field.click()
     page.get_by_role("button", name="Afficher les choix Profil de modèle", exact=True).click()
     options = page.get_by_role("option")
@@ -72,13 +75,13 @@ def new_question(page):
     expect(page.get_by_role("heading", name="Poser une question", exact=True)).to_be_visible()
 
 
-def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT, qualify=True, cancel=True):
+def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT, qualify=True, cancel=False, use_default=False):
     page = session.page
     choose_project(page, socket, project)
     session.tab("chat")
     if page.locator(".chat-transcript").count():
         new_question(page)
-    profile, dialog = select_profile(session, socket, project, profile_id)
+    profile, dialog = select_profile(session, socket, project, profile_id, expect_default=use_default)
     qualification = None
     if qualify:
         button = dialog.get_by_role("button", name="Qualifier ce modèle", exact=True)
@@ -121,6 +124,8 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     assert envelope["payload"]["assistant_request"]["profile_id"] == profile_id
     assert envelope["payload"]["assistant_request"]["profile_version"] == profile["profile_version"]
     assert any(item["kind"] == "project" and item["id"] == project for item in envelope["payload"]["attachments"])
+    import hashlib
+    write_result(out, "chat-pre-generation-checks.json", {"classification": "real UI gestures verified before generation outcome", "default_selected_without_manual_choice": use_default, "profile": profile, "qualification": qualification, "shift_enter_and_project_reference_verified": True, "send_call": sent, "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
     detail, turn, seen = wait_turn(session, socket, project, conversation_id, {"succeeded", "failed", "outcome_unknown"})
     assert turn["state"] == "succeeded", turn
     assert turn["profile_id"] == profile_id and turn["profile_version"] == profile["profile_version"]
@@ -131,6 +136,9 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     article = page.locator(".chat-message[data-message-id=" + json.dumps(answer["message_id"]) + "]")
     expect(article).to_be_visible(timeout=15000)
     expect(article.get_by_label("Provenance de la réponse", exact=True)).to_be_visible()
+    human_selector = ".chat-message[data-message-id=" + json.dumps(turn["message_id"]) + "]"
+    expect(page.locator(human_selector).get_by_text("Vous", exact=True)).to_be_visible()
+    expect(page.locator(human_selector)).to_have_attribute("data-mine", "true")
     expect(article.locator(".chat-markdown")).to_be_visible()
     article.get_by_role("button", name="Copier la réponse", exact=True).click()
     expect(article.get_by_text("Copié", exact=True)).to_be_visible()
@@ -143,6 +151,8 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     after_reload = query(socket, "GetConversation", project, {"conversation_id": conversation_id, "page_size": 100})
     assert next(item["body"] for item in after_reload["messages"] if item["message_id"] == answer["message_id"]) == answer["body"]
     expect(restored.get_by_label("Provenance de la réponse", exact=True)).to_be_visible()
+    expect(page.locator(human_selector).get_by_text("Vous", exact=True)).to_be_visible()
+    expect(page.locator(human_selector)).to_have_attribute("data-mine", "true")
     session.capture("chat-restored-with-provenance")
     before_transform = len([call for call in session.bridge.calls if call["command"] in ("op_create_workflow_draft", "op_draft_workflow_from_intent")])
     restored.get_by_role("button", name="Transformer en workflow", exact=True).click()
@@ -153,57 +163,92 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     session.capture("chat-to-workflow-intent")
     cancellation = None
     if cancel:
-        session.tab("chat")
-        new_question(page)
-        _, dialog = select_profile(session, socket, project, profile_id)
-        dialog.get_by_text("Options de réponse", exact=True).click()
-        dialog.get_by_role("spinbutton", name="Longueur maximale de réponse (jetons)", exact=True).fill("4096")
-        page.keyboard.press("Escape")
-        composer = page.get_by_role("textbox", name="Votre question", exact=True)
-        composer.fill("Compte chaque nombre de 1 à 10000, sans t’arrêter et sans résumer. Écris tous les nombres, un par ligne.")
-        composer.press("Enter")
-        page.locator(".chat-thread").wait_for()
-        cancelled_call = last_sent(session)
-        cancel_id = cancelled_call["input"]["aggregate_id"]
-        expect(page.get_by_role("button", name="Arrêter", exact=True)).to_be_enabled(timeout=15000)
-        session.capture("chat-generation-before-stop")
-        page.get_by_role("button", name="Arrêter", exact=True).click()
-        cancel_detail, cancelled_turn, observed = wait_turn(session, socket, project, cancel_id, {"cancelled", "failed", "outcome_unknown", "succeeded"}, timeout=30)
-        assert cancelled_turn["state"] == "cancelled", cancelled_turn
-        expect(page.get_by_text("Génération arrêtée", exact=True)).to_be_visible(timeout=15000)
-        session.capture("chat-generation-stopped")
-        page.get_by_role("button", name="Réessayer", exact=True).click()
-        expect(composer).to_have_value("Compte chaque nombre de 1 à 10000, sans t’arrêter et sans résumer. Écris tous les nombres, un par ligne.")
-        cancellation = {"conversation": cancel_detail, "states": observed, "send_call": cancelled_call}
+        cancellation = exercise_cancellation(session, out, socket, profile_id=profile_id, project=project)
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
-    result = {"profile": profile, "qualification": qualification, "conversation": detail, "observed_states": seen, "send_call": sent, "restored": after_reload, "cancellation": cancellation, "pageerrors": session.errors, "console_errors": session.console_errors}
+    result = {"profile": profile, "default_selected_without_manual_choice": use_default, "qualification": qualification, "conversation": detail, "observed_states": seen, "send_call": sent, "restored": after_reload, "cancellation": cancellation, "pageerrors": session.errors, "console_errors": session.console_errors}
     write_result(out, "chat-result.json", result)
     return result
 
 
-def exercise_refusal(session, out, socket, profile_id, project=PROJECT, expected_reason=None):
+
+def open_conversation(session, socket, project, conversation_id):
+    page = session.page
+    detail = query(socket, "GetConversation", project, {"conversation_id": conversation_id, "page_size": 100})
+    title = detail["conversation"]["title"]
+    search = page.get_by_role("searchbox", name="Rechercher une conversation", exact=True)
+    if not search.is_visible():
+        page.get_by_role("button", name="Historique", exact=True).click()
+    import re
+    search.fill(" ".join(re.findall(r"\w+", title)[:1]))
+    row = page.locator(".chat-history-row").filter(has_text=title)
+    expect(row.first).to_be_visible()
+    first_message = detail["messages"][0]["message_id"] if detail["messages"] else None
+    for index in range(row.count()):
+        row.nth(index).click()
+        try:
+            if first_message:
+                expect(page.locator(".chat-message[data-message-id=" + json.dumps(first_message) + "]")).to_be_visible(timeout=2000)
+            expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+            return detail
+        except AssertionError:
+            continue
+    raise AssertionError(f"Exact conversation {conversation_id} not found among matching history titles")
+
+def exercise_refusal(session, out, socket, profile_id, project=PROJECT, expected_reason=None, conversation_id=None, rejection_stage="command"):
     page = session.page
     choose_project(page, socket, project)
     session.tab("chat")
-    if page.locator(".chat-transcript").count():
+    before_detail = None
+    if conversation_id:
+        before_detail = open_conversation(session, socket, project, conversation_id)
+    elif page.locator(".chat-transcript").count():
         new_question(page)
     profile, _ = select_profile(session, socket, project, profile_id)
     page.keyboard.press("Escape")
     composer = page.get_by_role("textbox", name="Votre question", exact=True)
     question = "Cette demande doit être refusée avant tout appel de modèle."
     composer.fill(question)
+    from real_ollama_control import counters
+    peer_before = counters()
     composer.press("Enter")
-    expect(page.get_by_text("Le message a été refusé.", exact=True)).to_be_visible(timeout=15000)
-    expect(composer).to_have_value(question)
+    detail = None
+    turn = None
+    if rejection_stage == "command":
+        expect(page.get_by_text("Le message a été refusé.", exact=True)).to_be_visible(timeout=15000)
+        expect(composer).to_have_value(question)
+        sent = last_sent(session)
+        assert sent["response"]["ok"] is False, sent
+        error = sent["response"]["error"]
+        if expected_reason:
+            assert expected_reason in json.dumps(error), error
+        if before_detail:
+            detail = query(socket, "GetConversation", project, {"conversation_id": conversation_id, "page_size": 100})
+            assert [(m["message_id"], m["body"]) for m in detail["messages"]] == [(m["message_id"], m["body"]) for m in before_detail["messages"]]
+            assert detail.get("assistant_turns", []) == before_detail.get("assistant_turns", [])
+    else:
+        assert rejection_stage == "turn"
+        expect(page.get_by_text("La réponse n’a pas pu être produite", exact=True)).to_be_visible(timeout=20000)
+        sent = last_sent(session)
+        assert sent["response"]["ok"] is True, sent
+        conversation_id = sent["input"]["aggregate_id"]
+        detail, turn, _ = wait_turn(session, socket, project, conversation_id, {"failed", "outcome_unknown", "succeeded"})
+        assert turn["state"] == "failed", turn
+        assert not turn.get("response_message_id"), turn
+        error = turn.get("reason")
+        if expected_reason:
+            assert expected_reason in json.dumps(turn), turn
+        expect(composer).to_have_value("")
+        sends_before_retry = len([call for call in session.bridge.calls if call["command"] == "op_send_human_message"])
+        page.get_by_role("button", name="Réessayer", exact=True).click()
+        expect(composer).to_have_value(question)
+        assert len([call for call in session.bridge.calls if call["command"] == "op_send_human_message"]) == sends_before_retry
     expect(page.locator('.chat-message[data-assistant="true"]')).to_have_count(0)
-    sent = last_sent(session)
-    assert sent["response"]["ok"] is False, sent
-    error = sent["response"]["error"]
-    if expected_reason:
-        assert expected_reason in json.dumps(error), error
+    peer_after = counters()
+    assert peer_after["pid"] == peer_before["pid"] and peer_after["proc_start_ticks"] == peer_before["proc_start_ticks"]
+    assert peer_after["completed_api_chat_requests"] == peer_before["completed_api_chat_requests"]
     session.capture("chat-model-refused")
-    result = {"profile": profile, "send_call": sent, "error": error, "draft_preserved": composer.input_value() == question, "pageerrors": session.errors, "console_errors": session.console_errors}
+    result = {"profile": profile, "real_peer_before": peer_before, "real_peer_after": peer_after, "send_call": sent, "error": error, "conversation_id": conversation_id, "rejection_stage": rejection_stage, "retry_prepares_draft_without_submit": rejection_stage == "turn", "conversation": detail, "turn": turn, "draft_preserved": composer.input_value() == question, "pageerrors": session.errors, "console_errors": session.console_errors}
     assert not session.errors, session.errors
     write_result(out, "chat-refusal-result.json", result)
     return result
@@ -242,3 +287,130 @@ def inspect_model_layout(session, out, socket, profile_id="00000000-0000-4000-80
     assert not session.errors, session.errors
     assert not session.console_errors, session.console_errors
     return {"profile": profile, "measure": metrics}
+
+
+def exercise_cancellation(session, out, socket, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT, max_output_tokens=4096):
+    """Last exclusive model journey: stop a real running invocation."""
+    page = session.page
+    choose_project(page, socket, project)
+    session.tab("chat")
+    new_question(page)
+    _, dialog = select_profile(session, socket, project, profile_id)
+    dialog.get_by_text("Options de réponse", exact=True).click()
+    dialog.get_by_role("spinbutton", name="Longueur maximale de réponse (jetons)", exact=True).fill(str(max_output_tokens))
+    page.keyboard.press("Escape")
+    composer = page.get_by_role("textbox", name="Votre question", exact=True)
+    composer.fill("Compte chaque nombre de 1 à 10000, sans t’arrêter et sans résumer. Écris tous les nombres, un par ligne.")
+    composer.press("Enter")
+    page.locator(".chat-thread").wait_for()
+    cancelled_call = last_sent(session)
+    cancel_id = cancelled_call["input"]["aggregate_id"]
+    expect(page.get_by_role("button", name="Arrêter", exact=True)).to_be_enabled(timeout=15000)
+    session.capture("chat-generation-before-stop")
+    _, running_turn, before_stop_states = wait_turn(session, socket, project, cancel_id, {"running"}, timeout=30)
+    assert running_turn["state"] == "running"
+    from browser_runtime import observe_chat_dispatch
+    dispatch = None
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        dispatch = observe_chat_dispatch(socket, cancel_id)
+        if dispatch:
+            break
+        page.wait_for_timeout(50)
+    assert dispatch, "No durable dispatch was observed before stop"
+    page.get_by_role("button", name="Arrêter", exact=True).click()
+    cancel_detail, cancelled_turn, observed = wait_turn(session, socket, project, cancel_id, {"cancelled", "failed", "outcome_unknown", "succeeded"}, timeout=30)
+    assert cancelled_turn["state"] == "outcome_unknown", cancelled_turn
+    assert cancelled_turn.get("response_message_id") is None, cancelled_turn
+    expect(page.get_by_text("Résultat de génération inconnu", exact=True)).to_be_visible(timeout=15000)
+    expect(page.get_by_role("button", name="Réessayer", exact=True)).to_have_count(0)
+    session.capture("chat-generation-interrupted-unknown")
+    sends_before = len([call for call in session.bridge.calls if call["command"] == "op_send_human_message"])
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("() => document.body.innerText.includes('Connexion locale · connecté')")
+    session.tab("chat")
+    expect(page.get_by_text("Résultat de génération inconnu", exact=True)).to_be_visible(timeout=15000)
+    page.wait_for_timeout(1200)
+    assert len([call for call in session.bridge.calls if call["command"] == "op_send_human_message"]) == sends_before
+    restored = query(socket, "GetConversation", project, {"conversation_id": cancel_id, "page_size": 100})
+    assert restored["assistant_turns"][-1]["state"] == "outcome_unknown"
+    assert restored["assistant_turns"][-1]["attempt_id"] == cancelled_turn["attempt_id"]
+    session.capture("chat-generation-unknown-restored")
+    stop_calls = [call for call in session.bridge.calls if call["command"] == "op_request_interruption"]
+    assert len(stop_calls) == 1, stop_calls
+    assert stop_calls[0]["input"]["aggregate_id"] == cancelled_turn["invocation_id"]
+    cancellation = {"conversation": cancel_detail, "states": observed, "send_call": cancelled_call, "interruption_call": stop_calls[0], "before_stop_states": before_stop_states, "durable_dispatch_before_stop": dispatch, "restored": restored}
+    assert not session.errors, session.errors
+    assert not session.console_errors, session.console_errors
+    write_result(out, "chat-cancellation-result.json", cancellation)
+    return cancellation
+
+
+def exercise_forbidden_contract(session, out, socket, conversation_id, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT):
+    """Contract test through the public native GUI operation, without UI fabrication."""
+    import uuid
+
+    choose_project(session.page, socket, project)
+    session.tab("chat")
+    before = open_conversation(session, socket, project, conversation_id)
+    profile = next(row for row in query(socket, "ListProviderProfiles", project, {"limit": 100, "after_profile_id": None})["profiles"] if row["profile_id"] == profile_id)
+    command_id = str(uuid.uuid4())
+    envelope = {"command_id": command_id, "aggregate_id": conversation_id, "project_id": project, "expected_revision": before["conversation"]["revision"], "payload": {"body": "Le contrat forbidden doit refuser tout appel modèle.", "audience": "project", "assistant_request": {"profile_id": profile_id, "profile_version": profile["profile_version"], "model_policy": "forbidden"}}}
+    from real_ollama_control import counters
+    peer_before = counters()
+    result = session.page.evaluate("""async input => {
+      try { return {ok:true,value:await window.__TAURI_INTERNALS__.invoke('op_send_human_message',{input})}; }
+      catch(error) { return {ok:false,error}; }
+    }""", envelope)
+    assert result["ok"] is False, result
+    assert "forbidden" in json.dumps(result, ensure_ascii=False).lower(), result
+    after = query(socket, "GetConversation", project, {"conversation_id": conversation_id, "page_size": 100})
+    assert [(m["message_id"], m["body"]) for m in after["messages"]] == [(m["message_id"], m["body"]) for m in before["messages"]], (before, after)
+    assert after.get("assistant_turns", []) == before.get("assistant_turns", []), (before, after)
+    peer_after = counters()
+    assert peer_after["pid"] == peer_before["pid"] and peer_after["proc_start_ticks"] == peer_before["proc_start_ticks"]
+    assert peer_after["completed_api_chat_requests"] == peer_before["completed_api_chat_requests"]
+    session.capture("chat-contract-forbidden-existing-thread")
+    observation = {"classification": "public GUI operation contract test; not a composer gesture or fabricated feedback", "real_peer_before": peer_before, "real_peer_after": peer_after, "command": envelope, "response": result, "conversation_before": before, "conversation_after": after, "pageerrors": session.errors, "console_errors": session.console_errors}
+    write_result(out, "chat-forbidden-contract-result.json", observation)
+    return observation
+
+
+def review_restored_attribution(session, out, socket, conversation_id, project=PROJECT, expand_provenance=False):
+    """Read the existing real conversation twice; never trigger inference."""
+    page = session.page
+    choose_project(page, socket, project)
+    session.tab("chat")
+    detail = open_conversation(session, socket, project, conversation_id)
+    status = query(socket, "GetDaemonStatus", None, {})
+    operator_uid = status["owner_uid"]
+    assert isinstance(operator_uid, int)
+    principal = f"uid:{operator_uid}"
+    own = next(item for item in detail["messages"] if item["author"] == principal)
+    selector = ".chat-message[data-message-id=" + json.dumps(own["message_id"]) + "]"
+    article = page.locator(selector)
+    expect(article.get_by_text("Vous", exact=True)).to_be_visible()
+    expect(article).to_have_attribute("data-mine", "true")
+    session.capture("chat-owner-before-reload")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("() => document.body.innerText.includes('Connexion locale · connecté')")
+    session.tab("chat")
+    article = page.locator(selector)
+    expect(article.get_by_text("Vous", exact=True)).to_be_visible(timeout=15000)
+    expect(article).to_have_attribute("data-mine", "true")
+    session.capture("chat-owner-after-reload")
+    expanded_turn = None
+    if expand_provenance:
+        expanded_turn = next(turn for turn in detail["assistant_turns"] if turn["state"] == "succeeded" and turn.get("response_message_id"))
+        response = page.locator(".chat-message[data-message-id=" + json.dumps(expanded_turn["response_message_id"]) + "]")
+        provenance = response.get_by_label("Provenance de la réponse", exact=True)
+        provenance.get_by_text("Provenance complète", exact=True).click()
+        expect(provenance.get_by_text(expanded_turn["invocation_id"], exact=True)).to_be_visible()
+        expect(provenance.get_by_text(expanded_turn["attempt_id"], exact=True)).to_be_visible()
+        assert expanded_turn["profile_id"] in provenance.inner_text()
+        assert "version " + str(expanded_turn["profile_version"]) in provenance.inner_text()
+        session.capture("chat-provenance-expanded-after-reload")
+    assert not [call for call in session.bridge.calls if call["command"] == "op_send_human_message"]
+    observation = {"conversation_id": conversation_id, "message_id": own["message_id"], "author": own["author"], "operator_uid": operator_uid, "source": "authenticated local daemon GetDaemonStatus.owner_uid", "before_after_label": "Vous", "before_after_data_mine": True, "expanded_provenance_turn": expanded_turn, "inference_triggered": False}
+    write_result(out, "chat-restored-attribution-result.json", observation)
+    return observation
