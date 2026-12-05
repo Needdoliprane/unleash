@@ -262,7 +262,12 @@ export function WorkflowInputFields({
                 </select>
               </label>
             ) : null}
-            {source === "path" ? (
+            {source !== "literal" && source !== "path" ? (
+              <p className="space-muted">
+                Source « {source} » conservée. Choisissez une autre source pour la remplacer
+                explicitement.
+              </p>
+            ) : source === "path" ? (
               <SmartField
                 label={`Donnée pour ${key}`}
                 value={readString(input ?? {}, "path")}

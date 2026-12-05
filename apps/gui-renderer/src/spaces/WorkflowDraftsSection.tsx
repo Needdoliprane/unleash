@@ -928,6 +928,76 @@ export function WorkflowDraftsSection({
         </div>
       ) : null}
 
+      {validationReport ? (
+        <div
+          className={
+            validationReport.status === "valid"
+              ? "space-receipt-card space-mt-2"
+              : "space-error-box space-mt-2"
+          }
+          role={validationReport.status === "valid" ? "status" : "alert"}
+          data-testid="workflow-validation-report"
+        >
+          <div>
+            <strong>
+              Rapport de validation :{" "}
+              {validationReport.status === "valid" ? "Valide" : "Invalide (publication bloquée)"}
+            </strong>
+            <details className="q20-tech-details">
+              <summary>Détails du rapport</summary>
+              <p className="mono space-muted">{validationReport.validationReportId}</p>
+              {validationReport.normalizedDigest ? (
+                <p className="mono space-muted">{validationReport.normalizedDigest}</p>
+              ) : null}
+            </details>
+            {validationReport.diagnostics.length > 0 ? (
+              <ul className="space-list space-mt-1">
+                {validationReport.diagnostics.map((diag, idx) => (
+                  <li key={`${diag.code}-${String(idx)}`}>
+                    <strong>{diag.message}</strong>
+                    {diag.suggestion ? <p>{diag.suggestion}</p> : null}
+                    <details>
+                      <summary>Détail technique du diagnostic</summary>
+                      <code>
+                        [{diag.severity}] {diag.code} {diag.pointer}
+                      </code>
+                    </details>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {validationReadNotice ? (
+        <p className="badge badge-attention space-mt-2" role="status">
+          {validationReadNotice}
+        </p>
+      ) : null}
+
+      {simulationReadError ? (
+        <p className="badge badge-danger space-mt-2" role="alert">
+          Lecture simulation impossible : {simulationReadError}
+        </p>
+      ) : null}
+
+      {simulationView ? (
+        <div
+          className="space-receipt-card space-mt-2"
+          role="status"
+          data-testid="workflow-simulation-summary"
+        >
+          <strong>
+            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
+            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
+          </strong>
+          {simulationView.limitations.length > 0 ? (
+            <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
+          ) : null}
+        </div>
+      ) : null}
+
       <details className="q20-tech-details workflow-editor" ref={expert}>
         <summary>Édition JSON avancée et contrôle des exécutions</summary>
         {runs.length > 0 ? (
@@ -1149,7 +1219,7 @@ export function WorkflowDraftsSection({
                         · v{String(wf.version)}
                       </strong>
                       <span className="space-muted" title={wf.id}>
-                        Référence {wf.id.slice(-8)}
+                        Référence {wf.id.match(/^wv-auto-([a-f0-9]{8})/u)?.[1] ?? wf.id.slice(-8)}
                       </span>
                       <span className="badge">{workflowStateLabel(wf.status)}</span>
                       {wf.versionId ? (
@@ -1186,76 +1256,6 @@ export function WorkflowDraftsSection({
             </div>
           ) : null}
         </section>
-      ) : null}
-
-      {validationReport ? (
-        <div
-          className={
-            validationReport.status === "valid"
-              ? "space-receipt-card space-mt-2"
-              : "space-error-box space-mt-2"
-          }
-          role={validationReport.status === "valid" ? "status" : "alert"}
-          data-testid="workflow-validation-report"
-        >
-          <div>
-            <strong>
-              Rapport de validation :{" "}
-              {validationReport.status === "valid" ? "Valide" : "Invalide (publication bloquée)"}
-            </strong>
-            <details className="q20-tech-details">
-              <summary>Détails du rapport</summary>
-              <p className="mono space-muted">{validationReport.validationReportId}</p>
-              {validationReport.normalizedDigest ? (
-                <p className="mono space-muted">{validationReport.normalizedDigest}</p>
-              ) : null}
-            </details>
-            {validationReport.diagnostics.length > 0 ? (
-              <ul className="space-list space-mt-1">
-                {validationReport.diagnostics.map((diag, idx) => (
-                  <li key={`${diag.code}-${String(idx)}`}>
-                    <strong>{diag.message}</strong>
-                    {diag.suggestion ? <p>{diag.suggestion}</p> : null}
-                    <details>
-                      <summary>Détail technique du diagnostic</summary>
-                      <code>
-                        [{diag.severity}] {diag.code} {diag.pointer}
-                      </code>
-                    </details>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {validationReadNotice ? (
-        <p className="badge badge-attention space-mt-2" role="status">
-          {validationReadNotice}
-        </p>
-      ) : null}
-
-      {simulationReadError ? (
-        <p className="badge badge-danger space-mt-2" role="alert">
-          Lecture simulation impossible : {simulationReadError}
-        </p>
-      ) : null}
-
-      {simulationView ? (
-        <div
-          className="space-receipt-card space-mt-2"
-          role="status"
-          data-testid="workflow-simulation-summary"
-        >
-          <strong>
-            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
-            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
-          </strong>
-          {simulationView.limitations.length > 0 ? (
-            <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
-          ) : null}
-        </div>
       ) : null}
 
       <RunControlFeedbackBanner

@@ -386,3 +386,29 @@ it.each(["dr-repaired", "dr-other"])(
     expect(transport.commands("CreateRun")).toHaveLength(1);
   },
 );
+
+it("distingue deux missions homonymes par leur référence exacte", async () => {
+  const user = userEvent.setup();
+  const transport = new FixtureTransport({
+    queries: {
+      ListWorkflows: response({ items: [publication] }),
+      ListMissions: response({ items: [mandate, { ...mandate, mission_id: otherMission }] }),
+      SearchEvents: response({ items: [{ ...assignment, aggregate_id: otherMission }] }),
+    },
+  });
+  render(
+    <WorkflowRunCreateForm
+      projectId={project}
+      transport={transport}
+      onConsult={() => {}}
+      onConfirmed={() => {}}
+    />,
+  );
+  await openPreparation(user);
+  const picker = await screen.findByRole("combobox", { name: "Mission" });
+  await user.type(picker, otherMission);
+  await user.keyboard("{ArrowDown}{Enter}");
+  await screen.findByText("Périmètre de la mission repris");
+  await user.click(screen.getByRole("button", { name: "Préparer l’exécution" }));
+  expect(transport.commands("CreateRun")[0]?.request.payload.mission_id).toBe(otherMission);
+});

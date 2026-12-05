@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
@@ -65,6 +65,15 @@ export function VisualWorkflowEditor({
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const restoreNodeFocus = useCallback(() => {
+    const candidates = panel.current
+      ?.closest(".visual-workflow-editor")
+      ?.querySelectorAll<HTMLElement>("[data-workflow-node]");
+    const selected = candidates
+      ? Array.from(candidates).find((element) => element.dataset.workflowNode === selectedPath)
+      : null;
+    (selected ?? returnFocus.current)?.focus();
+  }, [selectedPath]);
   useEffect(() => {
     const element = panel.current;
     if (!selectedPath || !element) return;
@@ -72,13 +81,13 @@ export function VisualWorkflowEditor({
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.stopPropagation();
       setSelectedPath(null);
-      returnFocus.current?.focus();
+      restoreNodeFocus();
     };
-    element.addEventListener("keydown", close);
+    window.addEventListener("keydown", close);
     return () => {
-      element.removeEventListener("keydown", close);
+      window.removeEventListener("keydown", close);
     };
-  }, [selectedPath]);
+  }, [selectedPath, restoreNodeFocus]);
   const query = useMemo<GuiQueryInput | null>(
     () =>
       projectId
@@ -175,7 +184,11 @@ export function VisualWorkflowEditor({
       },
     };
     const next = appendWorkflowNode(definition, selectedPath, { id, kind, ...fields[kind] });
-    write(kind === "for_each" ? { ...next, schema_version: "unleash.workflow.v1.2" } : next);
+    write(
+      kind === "for_each" && definition.schema_version === "unleash.workflow.v1.1"
+        ? { ...next, schema_version: "unleash.workflow.v1.2" }
+        : next,
+    );
     setAdding(false);
     setNotice(
       "Étape ajoutée. Sélectionnez-la pour renseigner ses paramètres, puis vérifiez le brouillon.",
@@ -270,7 +283,7 @@ export function VisualWorkflowEditor({
               className="control-button"
               onPress={() => {
                 setSelectedPath(null);
-                returnFocus.current?.focus();
+                restoreNodeFocus();
               }}
             >
               Fermer la configuration

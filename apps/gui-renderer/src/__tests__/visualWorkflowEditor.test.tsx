@@ -4,6 +4,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { useState } from "react";
+import { WorkflowInputFields } from "../components/workflows/WorkflowNodeFields";
 import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
 import {
   appendWorkflowNode,
@@ -164,6 +165,7 @@ describe("REQ-UI-007 éditeur visuel de workflow", () => {
     expect(workflowNodeAt(current, "/body/steps/1")).toMatchObject({
       cases: [{ when: { op: "exists", path: "/input/invoice" } }],
     });
+    await user.click(screen.getByRole("button", { name: "Déplacer avant" }));
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Configurer l’étape" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Step 1 · Condition/ })).toHaveFocus();
@@ -299,3 +301,54 @@ it("ouvre la référence exacte depuis le journal sans perdre l’intention du b
     "true",
   );
 });
+
+it("préserve les sources d’entrée inconnues et demande un choix explicite pour les remplacer", async () => {
+  const user = userEvent.setup();
+  const changed = vi.fn();
+  const future = { source: "future_projection", version: 4, parameters: { path: "/input/rows" } };
+  render(
+    <WorkflowInputFields
+      action
+      value={{ future, quantity: { source: "literal", value: 1 } }}
+      onChange={changed}
+      suggestions={[]}
+    />,
+  );
+  expect(screen.queryByLabelText("Valeur de future")).toBeNull();
+  expect(screen.getByLabelText("Source de future")).toHaveValue("future_projection");
+  await user.selectOptions(screen.getByLabelText("Source de quantity"), "path");
+  expect(changed).toHaveBeenLastCalledWith({
+    future,
+    quantity: { source: "path", path: "/input/" },
+  });
+  await user.selectOptions(screen.getByLabelText("Source de future"), "literal");
+  expect(changed).toHaveBeenLastCalledWith({
+    future: { source: "literal", value: "" },
+    quantity: { source: "literal", value: 1 },
+  });
+});
+
+it.each([
+  ["unleash.workflow.v1.1", "unleash.workflow.v1.2"],
+  ["unleash.workflow.v1.2", "unleash.workflow.v1.2"],
+  ["unleash.workflow.future", "unleash.workflow.future"],
+])(
+  "ajoute une itération depuis %s sans abaisser la version du document",
+  async (schema, expected) => {
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    render(
+      <VisualWorkflowEditor
+        source={JSON.stringify({ ...source, schema_version: schema })}
+        onSourceChange={changed}
+        transport={new FixtureTransport({})}
+        projectId={null}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Ajouter une étape" }));
+    await user.click(screen.getByRole("button", { name: /^Pour chaque élément/ }));
+    const updated = JSON.parse(String(changed.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(updated.schema_version).toBe(expected);
+    expect(updated.version).toBe(source.version);
+  },
+);

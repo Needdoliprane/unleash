@@ -711,6 +711,10 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
   await user.tab();
   await user.tab();
   await user.tab();
+  expect(screen.getByText("Plan engagé relu")).toHaveFocus();
+  await user.click(screen.getByText("Plan engagé relu"));
+  expect(screen.getByTestId("run-committed-plan")).toBeVisible();
+  await user.tab();
   expect(screen.getByRole("button", { name: "Démarrer le run" })).toHaveFocus();
   await user.keyboard("{Enter}");
 
@@ -1228,4 +1232,56 @@ it("relit les références automation et le plan engagé du run CSV", async () =
   expect(screen.getByText(automation.automation_mode)).toBeVisible();
   await userEvent.setup().click(screen.getByText("Plan engagé relu"));
   expect(screen.getByTestId("run-committed-plan")).toHaveTextContent(definition);
+});
+
+it("distingue la fin du rapprochement CSV de la concordance et montre les résultats observés", async () => {
+  const outputs = {
+    report_complete: true,
+    all_matched: false,
+    report_content_hash: definition,
+    report_digest: bundle,
+    data_revision_id: "csv.data@2",
+    mutation_count: 0,
+    summary: {
+      left_row_count: 12,
+      right_row_count: 11,
+      matched_count: 9,
+      missing_left_count: 1,
+      missing_right_count: 2,
+      mismatch_count: 1,
+      duplicate_count: 0,
+      amount_totals: [
+        {
+          column: "amount",
+          left_total_minor: "12000000000000000000000000000000000001",
+          right_total_minor: "11999999999999999999999999999999999901",
+          delta_minor: "100",
+        },
+      ],
+    },
+  };
+  const transport = new FixtureTransport({
+    queries: {
+      GetRun: response({
+        ...prepared,
+        state: "succeeded",
+        replay_actions: [{ action_id: "csv-action", state: "observed_success", outputs }],
+      }),
+      GetWorkflowVersion: response({}),
+    },
+  });
+  render(<WorkflowRunViewer transport={transport} projectId={projectId} runId={runId} />);
+  const result = await screen.findByRole("region", { name: "Résultat du rapprochement CSV" });
+  expect(within(result).getByText("Rapport complet")).toBeVisible();
+  expect(within(result).getByText("Écarts détectés")).toBeVisible();
+  expect(within(result).getByText("12")).toBeVisible();
+  expect(within(result).getByText("11")).toBeVisible();
+  expect(within(result).getByText("9")).toBeVisible();
+  expect(within(result).getByText("100")).toBeVisible();
+  expect(within(result).getByText("12000000000000000000000000000000000001")).toBeVisible();
+  expect(within(result).getByText("Mutations appliquées").nextElementSibling).toHaveTextContent(
+    "0",
+  );
+  await userEvent.setup().click(within(result).getByText("Références du rapport observé"));
+  expect(within(result).getByText("csv.data@2")).toBeVisible();
 });

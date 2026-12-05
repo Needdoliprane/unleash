@@ -60,6 +60,7 @@ export async function readRegistryVersionExport(
   versionDigest: string,
   reference: string,
   signal: AbortSignal,
+  registryVersionKey: string,
 ): Promise<Record<string, unknown>> {
   return readVersionExport(
     transport,
@@ -70,6 +71,7 @@ export async function readRegistryVersionExport(
     versionDigest,
     reference,
     signal,
+    registryVersionKey,
   );
 }
 
@@ -82,6 +84,7 @@ async function readVersionExport(
   versionDigest: string,
   reference: string,
   signal: AbortSignal,
+  artifactVersionKey: string = versionId,
 ): Promise<Record<string, unknown>> {
   const [, exportId, exportDigest] = EXPORT_REF.exec(reference) ?? [];
   if (!exportId || !exportDigest) throw new Error("Référence de l’export invalide.");
@@ -153,7 +156,7 @@ async function readVersionExport(
     target.digest !== versionDigest ||
     artifact?.kind !== kind ||
     artifact[kind === "workflow_version" ? "workflow_version_id" : "registry_version_id"] !==
-      versionId ||
+      artifactVersionKey ||
     artifact.content_hash !== versionDigest
   ) {
     throw new Error("L’export ne correspond pas à la version demandée.");

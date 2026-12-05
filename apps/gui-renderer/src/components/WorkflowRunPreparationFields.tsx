@@ -69,7 +69,7 @@ function workflowRow(item: Record<string, unknown>): Workflow | null {
   return {
     value: text(item.workflow_version_id),
     label: `${name} · v${String(version)}`,
-    keywords: [workflowId],
+    keywords: [workflowId, text(item.workflow_version_id)],
     workflowId,
     version,
     digest,
@@ -88,7 +88,8 @@ function missionRow(item: Record<string, unknown>, projectId: string): Mission |
   return {
     value,
     label: UUID.test(title) ? "Mission du projet" : title,
-    description: item.state === "active" ? "Mission active" : "Mission prête",
+    keywords: [value],
+    description: `${item.state === "active" ? "Mission active" : "Mission prête"} · ${value.slice(-8)}`,
     revision: number(item.revision),
   };
 }

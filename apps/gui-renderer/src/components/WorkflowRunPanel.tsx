@@ -114,6 +114,114 @@ type StartFeedback =
   | { kind: "conflict" | "refreshing" }
   | { kind: "refused"; explanation: string | null };
 
+function ObservedCsvReports({ snapshot }: { snapshot: Record<string, unknown> }) {
+  const reports = (Array.isArray(snapshot.replay_actions) ? snapshot.replay_actions : []).flatMap(
+    (entry) => {
+      const action = asOptionalRecord(entry);
+      const outputs = asOptionalRecord(action?.outputs);
+      const summary = asOptionalRecord(outputs?.summary);
+      return action &&
+        outputs &&
+        summary &&
+        typeof outputs.report_complete === "boolean" &&
+        typeof outputs.all_matched === "boolean"
+        ? [{ action, outputs, summary }]
+        : [];
+    },
+  );
+  const count = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value)
+      ? String(value)
+      : typeof value === "string" && /^-?\d+$/.test(value)
+        ? value
+        : "Non observé";
+  return reports.map(({ action, outputs, summary }, index) => (
+    <section
+      key={typeof action.action_id === "string" ? action.action_id : index}
+      className="workflow-run-csv-report"
+      aria-label="Résultat du rapprochement CSV"
+      data-testid="csv-run-report"
+    >
+      <h4>Résultat du rapprochement CSV</h4>
+      <p>
+        {outputs.report_complete === true
+          ? "Rapport complet"
+          : outputs.report_complete === false
+            ? "Rapport incomplet"
+            : "Fin du rapport non observée"}
+      </p>
+      <p>
+        {outputs.all_matched === true
+          ? "Toutes les lignes concordent"
+          : outputs.all_matched === false
+            ? "Écarts détectés"
+            : "Concordance non observée"}
+      </p>
+      <dl>
+        <dt>Lignes à gauche</dt>
+        <dd>{count(summary.left_row_count)}</dd>
+        <dt>Lignes à droite</dt>
+        <dd>{count(summary.right_row_count)}</dd>
+        <dt>Lignes concordantes</dt>
+        <dd>{count(summary.matched_count)}</dd>
+        <dt>Absentes à gauche</dt>
+        <dd>{count(summary.missing_left_count)}</dd>
+        <dt>Absentes à droite</dt>
+        <dd>{count(summary.missing_right_count)}</dd>
+        <dt>Lignes différentes</dt>
+        <dd>{count(summary.mismatch_count)}</dd>
+        <dt>Doublons</dt>
+        <dd>{count(summary.duplicate_count)}</dd>
+        <dt>Mutations appliquées</dt>
+        <dd>{count(outputs.mutation_count)}</dd>
+      </dl>
+      {Array.isArray(summary.amount_totals)
+        ? summary.amount_totals.map((entry, totalIndex) => {
+            const total = asOptionalRecord(entry);
+            return total ? (
+              <div key={totalIndex}>
+                <h5>
+                  Totaux ·{" "}
+                  {typeof total.column === "string" ? total.column : "Colonne non observée"}
+                </h5>
+                <p>Valeurs en unités mineures.</p>
+                <dl>
+                  <dt>Total à gauche</dt>
+                  <dd>{count(total.left_total_minor)}</dd>
+                  <dt>Total à droite</dt>
+                  <dd>{count(total.right_total_minor)}</dd>
+                  <dt>Écart observé</dt>
+                  <dd>{count(total.delta_minor)}</dd>
+                </dl>
+              </div>
+            ) : null;
+          })
+        : null}
+      <details className="workflow-run-expert">
+        <summary>Références du rapport observé</summary>
+        <dl>
+          {[
+            ["Révision des données", "data_revision_id"],
+            ["Empreinte de la source gauche", "left_source_digest"],
+            ["Empreinte de la source droite", "right_source_digest"],
+            ["Empreinte du rapport", "report_digest"],
+            ["Contenu conservé", "report_content_hash"],
+          ].map(([label, key]) =>
+            typeof outputs[key ?? ""] === "string" ? (
+              <div key={key}>
+                <dt>{label}</dt>
+                <dd>
+                  <code>{String(outputs[key ?? ""])}</code>
+                </dd>
+              </div>
+            ) : null,
+          )}
+        </dl>
+      </details>
+    </section>
+  ));
+}
+
 function RunDetail({
   headingId,
   read,
@@ -389,6 +497,7 @@ function RunDetail({
           </dl>
         </section>
       ) : null}
+      {detail ? <ObservedCsvReports snapshot={detail.snapshot} /> : null}
       {detail &&
       typeof detail.snapshot.plan === "object" &&
       detail.snapshot.plan !== null &&
