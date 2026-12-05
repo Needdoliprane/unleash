@@ -441,10 +441,10 @@
 
 .chat-model-pill-name {
   min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   max-inline-size: 12rem;
+  overflow-wrap: anywhere;
+  text-align: start;
+  white-space: normal;
 }
 
 .chat-model-readiness {

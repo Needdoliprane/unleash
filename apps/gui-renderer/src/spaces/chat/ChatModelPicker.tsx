@@ -139,15 +139,15 @@ export function ChatModelPicker({
         version: conversationProfile.profileVersion,
         reference: `chat-pinned:${conversationProfile.profileId}:${String(conversationProfile.profileVersion)}`,
         model: conversationProfile.model,
-        provider: currentPinnedRow?.provider ?? "Profil du fil",
-        qualification: currentPinnedRow?.qualification ?? "required",
+        provider: "Profil du fil",
+        qualification: "required",
         dataLocality:
           conversationProfile.dataLocality === "local_only"
             ? "local_only"
             : conversationProfile.dataLocality === "approved_remote"
               ? "approved_remote"
               : null,
-        projectId: currentPinnedRow?.projectId ?? projectId,
+        projectId: currentPinnedRow === undefined ? projectId : currentPinnedRow.projectId,
       })
     : null;
   const suggested =
@@ -170,24 +170,45 @@ export function ChatModelPicker({
       : profiles;
   const selectedId = selected?.id;
   const selectedVersion = selected?.version;
-  const selectedScope = selected?.projectId ?? null;
+  const profileScope = selected?.projectId ?? null;
   const selectionRequest = useMemo<GuiQueryInput | null>(
     () =>
       selectedId === undefined || selectedVersion === undefined
         ? null
         : {
-            project_id: selectedScope,
+            project_id: profileScope,
             payload: { profile_id: selectedId, profile_version: selectedVersion },
           },
-    [selectedId, selectedScope, selectedVersion],
+    [profileScope, selectedId, selectedVersion],
   );
-  const detail = useIpcRead(
+  const scopedDetail = useIpcRead(
     transport,
     "GetProviderProfile",
     selectionRequest,
     profileDetail,
     attempt,
   );
+  const readPinnedPersonal =
+    selected !== null &&
+    selected === pinned &&
+    currentPinnedRow === undefined &&
+    profileScope !== null &&
+    scopedDetail.state === "error" &&
+    scopedDetail.code === "NotFoundOrHidden";
+  const pinnedPersonalRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      readPinnedPersonal && selectionRequest ? { ...selectionRequest, project_id: null } : null,
+    [readPinnedPersonal, selectionRequest],
+  );
+  const pinnedPersonalDetail = useIpcRead(
+    transport,
+    "GetProviderProfile",
+    pinnedPersonalRequest,
+    profileDetail,
+    attempt,
+  );
+  const detail = readPinnedPersonal ? pinnedPersonalDetail : scopedDetail;
+  const selectedScope = readPinnedPersonal ? null : profileScope;
   const exact =
     detail.state === "ready" &&
     detail.data.id === selected?.id &&
@@ -199,9 +220,19 @@ export function ChatModelPicker({
       detail.data.configurationDigest === preference.preference.configurationDigest)
       ? detail.data
       : null;
-  const detectedModelCount = new Set(
-    exact?.observations.flatMap((item) => item.models ?? []).map((model) => model.name) ?? [],
-  ).size;
+  const latestProbe = exact?.latestProbeOutcome;
+  const inventory =
+    latestProbe?.phase === "inventory" &&
+    latestProbe.state === "ended" &&
+    latestProbe.outcome === "succeeded"
+      ? exact?.observations.find(
+          (item) =>
+            item.id === latestProbe.probeId &&
+            item.observedAt === latestProbe.observedAt &&
+            item.models !== null,
+        )?.models
+      : null;
+  const detectedModels = inventory ? [...new Set(inventory.map((model) => model.name))] : null;
   const exactId = exact?.id;
   const exactVersion = exact?.version;
   useEffect(() => {
@@ -371,7 +402,7 @@ export function ChatModelPicker({
                 options={choices.map((profile) => ({
                   value: profile.reference,
                   label: profile.model,
-                  description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${profile.projectId === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}`,
+                  description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}`,
                 }))}
                 value={selected?.reference ?? ""}
                 onValueChange={(reference) => {
@@ -437,11 +468,20 @@ export function ChatModelPicker({
                   </p>
                 ) : null}
                 <ProviderProbeOutcome outcome={exact.latestProbeOutcome} />
-                {detectedModelCount > 0 ? (
-                  <p className="chat-muted">
-                    {detectedModelCount}{" "}
-                    {detectedModelCount === 1 ? "modèle détecté" : "modèles détectés"}
-                  </p>
+                {detectedModels?.length ? (
+                  <details className="chat-technical">
+                    <summary>
+                      {detectedModels.length}{" "}
+                      {detectedModels.length === 1 ? "modèle détecté" : "modèles détectés"}
+                    </summary>
+                    <ul aria-label="Modèles détectés">
+                      {detectedModels.map((name) => (
+                        <li key={name}>{name}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : detectedModels !== null ? (
+                  <p className="chat-muted">Aucun modèle détecté</p>
                 ) : null}
                 {exact.configurationDigest === null ? null : (
                   <Button
