@@ -13,6 +13,21 @@ import sys
 import termios
 
 
+def visible_field_value(screen, label, expected):
+    match = re.search(r">[ \t]*" + re.escape(label) + r"\*?:[ \t]*([^│|\r\n]*)", screen)
+    assert match is not None, f"Focused form field not observed: {label}"
+    visible = match.group(1).rstrip()
+    if visible != expected:
+        assert visible.startswith("<") or visible.endswith(">"), (
+            label,
+            visible,
+            expected,
+        )
+        fragment = visible.removeprefix("<").removesuffix(">")
+        assert fragment and fragment in expected, (label, visible, expected)
+    return visible
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("config", "binary", "socket", "project", "data-revision", "out"):
@@ -173,9 +188,7 @@ def main():
 
     def observe_field(key, label, typed):
         text = screen("prepared-field-" + key)
-        match = re.search(r">\s*" + re.escape(label) + r"\*?:\s*([^│|]*)", text)
-        assert match is not None, f"Focused form field not observed: {label}"
-        visible = match.group(1).rstrip()
+        visible = visible_field_value(text, label, typed)
         full = visible == typed
         observed_fields.append(
             {

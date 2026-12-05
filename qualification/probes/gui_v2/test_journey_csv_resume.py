@@ -7,6 +7,9 @@ import unittest
 from journey_csv_resume import assert_validation_binding as verify, exercise
 
 
+from read_csv_validation_tui import visible_field_value
+
+
 class ResumeQualificationOracle(unittest.TestCase):
     def setUp(self):
         self.revision = {
@@ -96,6 +99,28 @@ class ResumeQualificationOracle(unittest.TestCase):
             "expected_summary",
         ):
             self.assertIs(arguments[key].default, inspect.Parameter.empty)
+
+
+class CsvTuiFormReadbackTests(unittest.TestCase):
+    def test_only_the_focused_field_proves_the_visible_value(self):
+        self.assertEqual(
+            visible_field_value("> Digest*: sha256:abc  │", "Digest", "sha256:abc"),
+            "sha256:abc",
+        )
+        self.assertEqual(
+            visible_field_value(
+                "> Révision: <1234\nchamp suivant", "Révision", "dr-1234"
+            ),
+            "<1234",
+        )
+        for text in (
+            "> Révision: <différent",
+            "> Révision: dr-B",
+            "> Révision: \ndr-1234",
+            "Révision: dr-1234",
+        ):
+            with self.subTest(text=text), self.assertRaises(AssertionError):
+                visible_field_value(text, "Révision", "dr-1234")
 
 
 if __name__ == "__main__":
