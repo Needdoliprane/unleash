@@ -1827,7 +1827,11 @@ fn validate_direct_coords(
         || coords.scope_ref.trim().is_empty()
         || coords.role_binding_ref.trim().is_empty()
         || coords.objective.trim().is_empty()
-        || (!coords.operator_decision && coords.evidence_bundle_id.as_deref().is_none_or(|id| id.trim().is_empty()))
+        || (!coords.operator_decision
+            && coords
+                .evidence_bundle_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty()))
         || (coords.operator_decision && coords.evidence_bundle_id.is_some())
     {
         return Err(StoreError::InvalidArgument {
@@ -1904,10 +1908,13 @@ where
     }
 
     let (caller_principal_id, caller_agent) = resolve_delegation_caller_tx(tx, caller)?;
-    if coords.operator_decision && (caller.role != CallerRole::HumanOperator || caller_agent.is_some()) {
+    if coords.operator_decision
+        && (caller.role != CallerRole::HumanOperator || caller_agent.is_some())
+    {
         return Err(StoreError::CapabilityDenied {
             reason: ReasonCode::OperationNotAuthorized,
-            message: "Une décision operator_delegation exige un opérateur humain authentifié".into(),
+            message: "Une décision operator_delegation exige un opérateur humain authentifié"
+                .into(),
         });
     }
     let mission = read_mission_conn(tx, coords.mission_id)?;
@@ -1959,15 +1966,27 @@ where
     let prior_delegated_owner_agent_id =
         read_prior_delegated_mission_owner_tx(tx, coords.mission_id)?;
     let mission_owner_epoch = read_mission_owner_epoch_conn(tx, coords.mission_id)?;
-    let role_binding_ref = resolve_delegation_role_binding_tx(tx, project_id, &coords.role_binding_ref)?;
+    let role_binding_ref =
+        resolve_delegation_role_binding_tx(tx, project_id, &coords.role_binding_ref)?;
     delegation_scope::validate(tx, config, project_id, coords)?;
 
-    agent_bootstrap::validate_role_document_level(tx, config, &role_binding_ref, project_id, &coords.level)?;
-    let evidence = coords.evidence_bundle_id.as_deref()
-        .map(|id| load_delegation_evidence_tx(tx, config, id)).transpose()?;
+    agent_bootstrap::validate_role_document_level(
+        tx,
+        config,
+        &role_binding_ref,
+        project_id,
+        &coords.level,
+    )?;
+    let evidence = coords
+        .evidence_bundle_id
+        .as_deref()
+        .map(|id| load_delegation_evidence_tx(tx, config, id))
+        .transpose()?;
     if let Some(evidence) = &evidence
         && (evidence.project_id != Some(project_id)
-            || evidence.mission_id.is_some_and(|ev_mid| ev_mid != coords.mission_id))
+            || evidence
+                .mission_id
+                .is_some_and(|ev_mid| ev_mid != coords.mission_id))
     {
         return Err(StoreError::NotFound(
             "evidence bundle introuvable dans le périmètre de cette mission".to_owned(),
@@ -2377,12 +2396,14 @@ fn resolve_delegation_role_binding_tx(
             AND ((v.scope_kind='global' AND v.scope_owner_key='global')
                  OR (v.scope_kind='project' AND v.scope_owner_key=?1))",
     )?;
-    let ids = statement.query_map([project_id.to_string()], |row| row.get::<_,String>(0))?;
+    let ids = statement.query_map([project_id.to_string()], |row| row.get::<_, String>(0))?;
     let mut resolved = None;
     for id in ids {
         let id = id?;
         let matches = id == reference
-            || public_id.is_some_and(|uuid| crate::registry_studio::deterministic_version_uuid(&id) == uuid);
+            || public_id.is_some_and(|uuid| {
+                crate::registry_studio::deterministic_version_uuid(&id) == uuid
+            });
         if matches && resolved.replace(id).is_some() {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::ContractRejected),
@@ -2483,7 +2504,7 @@ fn load_delegation_evidence_tx(
     })
 }
 
-fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result<(), StoreError> {
+fn enforce_direct_delegation_provenance(snap: &DirectDelegationSnapshot) -> Result<(), StoreError> {
     if snap.operator_decision && snap.caller.role != CallerRole::HumanOperator {
         return Err(StoreError::CapabilityDenied {
             reason: ReasonCode::OperationNotAuthorized,
@@ -2491,32 +2512,39 @@ fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result
         });
     }
     if let Some(evidence) = &snap.evidence {
-    if !matches!(evidence.kind.as_str(), "observation" | "judgment") {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::EvidenceUnavailable),
-            message: format!(
-                "evidence bundle '{}' de type '{}' insuffisant",
-                evidence.evidence_id, evidence.kind
-            ),
-        });
-    }
-    if evidence.project_id != Some(snap.target_project_id) {
-        return Err(StoreError::NotFound(
-            "evidence bundle introuvable dans ce projet".to_owned(),
+        if !matches!(evidence.kind.as_str(), "observation" | "judgment") {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::EvidenceUnavailable),
+                message: format!(
+                    "evidence bundle '{}' de type '{}' insuffisant",
+                    evidence.evidence_id, evidence.kind
+                ),
+            });
+        }
+        if evidence.project_id != Some(snap.target_project_id) {
+            return Err(StoreError::NotFound(
+                "evidence bundle introuvable dans ce projet".to_owned(),
+            ));
+        }
+        if !evidence.available
+            || evidence.expected_digest != evidence.observed_digest
+            || evidence.observed_digest.is_none()
+        {
+            return Err(StoreError::EvidenceUnavailable(format!(
+                "evidence bundle '{}' indisponible ou corrompu",
+                evidence.evidence_id
+            )));
+        }
+    } else if !snap.operator_decision {
+        return Err(StoreError::EvidenceUnavailable(
+            "Preuve de leader requise".into(),
         ));
     }
-    if !evidence.available
-        || evidence.expected_digest != evidence.observed_digest
-        || evidence.observed_digest.is_none()
-    {
-        return Err(StoreError::EvidenceUnavailable(format!(
-            "evidence bundle '{}' indisponible ou corrompu",
-            evidence.evidence_id
-        )));
-    }
-    } else if !snap.operator_decision {
-        return Err(StoreError::EvidenceUnavailable("Preuve de leader requise".into()));
-    }
+    Ok(())
+}
+
+fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result<(), StoreError> {
+    enforce_direct_delegation_provenance(snap)?;
     if let Some(caller_ag) = &snap.caller_agent
         && (caller_ag.level != "N+2" || caller_ag.state == "retired")
     {

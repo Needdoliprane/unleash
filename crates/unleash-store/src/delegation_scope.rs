@@ -1,7 +1,12 @@
 //! Résolution du périmètre canonique publié par `AssignMission`.
 
-use super::*;
+use super::DirectDelegationCoordinates;
 use crate::workflow_run_plan::{ExecutionScope, MissionScopes, scope_field};
+use crate::{StoreError, config::StoreConfig, objects::read_verified_object_bytes_conn};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use unleash_domain::{MissionId, ProjectId, Revision, Sha256Digest};
+use unleash_protocol::ReasonCode;
 
 pub(super) fn validate(
     conn: &Connection,
@@ -14,9 +19,10 @@ pub(super) fn validate(
         [project.to_string()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let revision = Revision::new(u64::try_from(revision).map_err(|_| {
-        StoreError::StorageCorrupt("Révision de projet négative".into())
-    })?);
+    let revision = Revision::new(
+        u64::try_from(revision)
+            .map_err(|_| StoreError::StorageCorrupt("Révision de projet négative".into()))?,
+    );
     if retained_scope(conn, config, project, revision, coords)? {
         return Ok(());
     }
@@ -39,7 +45,9 @@ pub(super) fn validate(
     }
     let settings: Value = serde_json::from_str(&settings)?;
     let named = match settings.get("scopes") {
-        Some(Value::Array(scopes)) => scopes.iter().any(|scope| scope.as_str() == Some(coords.scope_ref.as_str())),
+        Some(Value::Array(scopes)) => scopes
+            .iter()
+            .any(|scope| scope.as_str() == Some(coords.scope_ref.as_str())),
         Some(Value::Object(scopes)) => scopes.contains_key(&coords.scope_ref),
         _ => false,
     };
@@ -62,14 +70,21 @@ fn retained_scope(
          JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
          WHERE r.owner_kind='mission' AND r.owner_id=?1 AND r.source_field=?2 AND r.state='live'",
     )?;
-    let hashes = statement.query_map(
-        params![coords.mission_id.to_string(), scope_field(coords.mission_revision)],
-        |row| row.get::<_, String>(0),
-    )?.collect::<Result<Vec<_>, _>>()?;
+    let hashes = statement
+        .query_map(
+            params![
+                coords.mission_id.to_string(),
+                scope_field(coords.mission_revision)
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
     if hashes.len() > 1 {
         return Err(unavailable(coords.mission_id));
     }
-    let Some(hash) = hashes.first() else { return Ok(false); };
+    let Some(hash) = hashes.first() else {
+        return Ok(false);
+    };
     let hash: Sha256Digest = hash.parse()?;
     let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| unavailable(coords.mission_id))?;

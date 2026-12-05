@@ -1,13 +1,32 @@
 //! Création explicite du premier responsable stratégique d'un projet.
 
-use super::*;
+use super::{resolve_delegation_caller_tx, resolve_delegation_role_binding_tx};
 use crate::workflow_run_plan::{Role, WorkflowLevel};
+use crate::{
+    CommitOutcome, StoreError, UnleashStore,
+    commands::{
+        NewAgent, ensure_scope_not_frozen_tx, insert_agent_and_session, read_daemon_state_tx,
+    },
+    config::{StoreConfig, WriteCriticality},
+    conversations::{TxCommandMeta, check_command_replay_tx, commit_event_and_receipt_tx},
+    objects::read_verified_object_bytes_conn,
+    policies_secrets::{CallerAuthority, CallerRole, SubjectKind, ensure_subject_not_blocked_tx},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use unleash_domain::{AgentId, AgentLevel, AgentState, DaemonMode, ProjectId, Revision};
+use unleash_protocol::{
+    CommandEnvelope, ReasonCode, ReceiptState, Sensitivity, compute_command_digest_v2,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapPayload {
-    mode: BootstrapMode,
-    level: BootstrapLevel,
+    #[serde(rename = "mode")]
+    _mode: BootstrapMode,
+    #[serde(rename = "level")]
+    _level: BootstrapLevel,
     role_binding_ref: String,
     objective: String,
 }
@@ -41,7 +60,10 @@ impl UnleashStore {
     /// # Errors
     /// Refuse toute autre autorité, un rôle non publié/étranger, une version
     /// incompatible, une identité déjà créée ou une révision non nulle.
-    #[expect(clippy::too_many_lines, reason = "Atomic human-authorized root creation, role retention and durable receipt")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Atomic human-authorized root creation, role retention and durable receipt"
+    )]
     pub fn bootstrap_project_leader<F>(
         &self,
         mut envelope: CommandEnvelope,
@@ -58,8 +80,6 @@ impl UnleashStore {
                     message: format!("Bootstrap CreateAgent invalide : {error}"),
                 }
             })?;
-        let _mode = payload.mode;
-        let _level = payload.level;
         if envelope.command_type != "CreateAgent"
             || envelope.aggregate_id.is_nil()
             || envelope.project_id.is_none()
@@ -69,16 +89,20 @@ impl UnleashStore {
         {
             return Err(StoreError::InvalidArgument {
                 reason: None,
-                message: "Bootstrap exige projet, nouvel agent, rôle exact et objectif borné".into(),
+                message: "Bootstrap exige projet, nouvel agent, rôle exact et objectif borné"
+                    .into(),
             });
         }
         if caller.role != CallerRole::HumanOperator {
             return Err(StoreError::CapabilityDenied {
                 reason: ReasonCode::OperationNotAuthorized,
-                message: "Seul un opérateur humain peut initialiser un responsable stratégique".into(),
+                message: "Seul un opérateur humain peut initialiser un responsable stratégique"
+                    .into(),
             });
         }
-        envelope.actor_ref.get_or_insert_with(|| caller.actor_id.to_string());
+        envelope
+            .actor_ref
+            .get_or_insert_with(|| caller.actor_id.to_string());
         let digest = compute_command_digest_v2(&envelope)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -191,22 +215,40 @@ pub(super) fn validate_role_document_level(
     project_id: ProjectId,
     requested_level: &str,
 ) -> Result<(), StoreError> {
-    let (entry_id, version, scope_kind, owner, hash): (String,i64,String,String,String) =
-        conn.query_row(
+    let (entry_id, version, scope_kind, owner, hash): (String, i64, String, String, String) = conn
+        .query_row(
             "SELECT entry_id,version,scope_kind,scope_owner_key,content_hash
                FROM registry_versions WHERE registry_version_id=?1",
-            [role], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            [role],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
     let bytes = read_verified_object_bytes_conn(conn, config, hash.parse()?)?;
-    let content=std::str::from_utf8(&bytes).map_err(|_|StoreError::StorageCorrupt("Le rôle retenu doit être UTF-8".into()))?;
+    let content = std::str::from_utf8(&bytes)
+        .map_err(|_| StoreError::StorageCorrupt("Le rôle retenu doit être UTF-8".into()))?;
     let outer: Value = unleash_protocol::from_json_str_strict(content)?;
-    let document: Role = if let Some(content) = outer.get("instructions_markdown").and_then(Value::as_str) {
-        unleash_protocol::from_json_str_strict(content)?
+    let document: Role =
+        if let Some(content) = outer.get("instructions_markdown").and_then(Value::as_str) {
+            unleash_protocol::from_json_str_strict(content)?
+        } else {
+            serde_json::from_value(outer)?
+        };
+    let expected_owner = if scope_kind == "global" {
+        "global"
     } else {
-        serde_json::from_value(outer)?
+        owner.as_str()
     };
-    let expected_owner = if scope_kind == "global" { "global" } else { owner.as_str() };
-    let observed_owner = document.scope.owner_id.as_deref()
+    let observed_owner = document
+        .scope
+        .owner_id
+        .as_deref()
         .or_else(|| (document.scope.kind == "global").then_some("global"));
     if document.schema_version != "unleash.role.v1"
         || document.id != entry_id
@@ -215,16 +257,23 @@ pub(super) fn validate_role_document_level(
         || observed_owner != Some(expected_owner)
         || (scope_kind == "project" && owner != project_id.to_string())
         || (scope_kind == "global" && owner != "global")
-        || document.level != Some(match requested_level {
-            "N"=>WorkflowLevel::N,
-            "N+1"=>WorkflowLevel::NPlusOne,
-            "N+2"=>WorkflowLevel::NPlusTwo,
-            _=>return Err(StoreError::InvalidArgument{reason:None,message:"Niveau agent inconnu".into()}),
-        })
+        || document.level
+            != Some(match requested_level {
+                "N" => WorkflowLevel::N,
+                "N+1" => WorkflowLevel::NPlusOne,
+                "N+2" => WorkflowLevel::NPlusTwo,
+                _ => {
+                    return Err(StoreError::InvalidArgument {
+                        reason: None,
+                        message: "Niveau agent inconnu".into(),
+                    });
+                }
+            })
     {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
-            message: "Le rôle exact publié doit déclarer le niveau demandé et sa portée retenue".into(),
+            message: "Le rôle exact publié doit déclarer le niveau demandé et sa portée retenue"
+                .into(),
         });
     }
     Ok(())

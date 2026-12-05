@@ -56,8 +56,10 @@ pub(crate) fn get_agent_conn(
             .map(ToString::to_string)
             .collect::<HashSet<_>>()
     });
-    let (governance, global_governance) = crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
-    let role_version_id = crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
+    let (governance, global_governance) =
+        crate::agent_governance::read_agent_governance(conn, agent_id, project_id)?;
+    let role_version_id =
+        crate::agent_role_projection::read_agent_role_version(conn, agent_id, project_id)?;
     conn.query_row(
         "SELECT a.level, a.state, a.revision, s.session_id,
                 parent.agent_id AS parent_id, parent.project_id AS parent_project,

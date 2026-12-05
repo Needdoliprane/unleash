@@ -10,7 +10,9 @@
 pub mod admission;
 mod agent_creation;
 mod agent_from_task;
+pub mod agent_governance;
 mod agent_projection;
+pub mod agent_role_projection;
 pub mod automations;
 pub mod backup;
 pub mod backup_requests;
@@ -22,8 +24,6 @@ pub mod config;
 pub mod connectors;
 pub mod conversations;
 mod daemon_recovery;
-pub mod agent_governance;
-pub mod agent_role_projection;
 pub mod decisions;
 mod discovery;
 pub mod error;
