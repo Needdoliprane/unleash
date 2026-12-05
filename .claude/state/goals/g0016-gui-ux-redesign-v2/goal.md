@@ -1,6 +1,6 @@
 # g0016-gui-ux-redesign-v2 — Refonte GUI et parcours locaux
 
-- Statut : done
+- Statut : in_progress
 - Demandé par Louis le 5 décembre 2026.
 - Branche locale `audit/astra-6.2-gui-ux-redesign-v2`, worktree `.claude/worktrees/audit-astra-6-2-gui-redesign-v2`.
 - Base `443ed69704fe96c81200273affbc9d43fca1f4d6`, Round 1 `75bb1e0e4dce29741892868c04d7c4698b05cfeb`. Intégration et publication réservées à Antigravity.
@@ -26,3 +26,7 @@ La clôture de cette fiche prend effet lorsque le reçu d’intégrité et les c
 ## Périmètre de la revue
 
 La définition qualifiée a suivi le cycle préparation, démarrage, pause, reprise et annulation. Le journal conserve aussi le résultat du run à garde finale fausse, la réaffectation avec conservation de la politique du rôle et les preuves de lecture du fil de 43 messages. Les quatre rapports et le reçu d’intégrité identifient le commit contrôlé, la réponse exacte du modèle local, les preuves propres à chaque parcours et les limites observées. Les décisions de revue et d’intégration relèvent d’Antigravity.
+
+## Suite de qualification
+
+Sur le candidat `71312b9c`, le PTY a refusé une entrée avec un bail expiré. La demande explicite de reprise par son propre titulaire a également échoué. Le contrat F011 autorise une nouvelle acquisition dans ce cas. Le constat V2-71 maintient la remise ouverte jusqu’à la preuve de réacquisition du même PTY, de l’invalidité de l’ancien contrôle et du jeu complet de contrôles au SHA corrigé.
