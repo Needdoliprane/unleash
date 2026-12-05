@@ -422,7 +422,10 @@ function ScopedHierarchyPanel({
               {activity.events.map((item) => {
                 const { envelope } = item;
                 const date = eventDate(envelope.occurred_at);
-                const involved = allAgents.find(({ node }) => eventRelatesToAgent(item, node.id));
+                const involved =
+                  allAgents.find(({ node }) => node.id === envelope.aggregate_id) ??
+                  allAgents.find(({ node }) => node.id === envelope.payload.agent_id) ??
+                  allAgents.find(({ node }) => eventRelatesToAgent(item, node.id));
                 return (
                   <li key={envelope.event_id}>
                     <button

@@ -130,6 +130,7 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
       />,
     );
     await screen.findByRole("button", { name: "Inspecter Exécutant 1 — N" });
+    expect(screen.getByRole("button", { name: /Agent créé.*Exécutant 1/ })).toBeVisible();
     await user.click(screen.getByRole("button", { name: /Agent créé/ }));
     expect(screen.getByText("Agent lié · Exécutant 1")).toBeVisible();
     expect(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" })).toHaveAttribute(
