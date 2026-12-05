@@ -10,6 +10,15 @@ import type {
   TimelineEventItem,
 } from "../ipc/types";
 
+export const M0_PROJECT = {
+  project_id: "00000000-0000-4000-8000-000000000100",
+  name: "Qualification M0",
+  description: "Projet de démonstration",
+  sources: [],
+  repositories: [],
+  revision: 1,
+} as const;
+
 export const M0_MISSION_SUMMARY: MissionSummary = {
   missionId: "mission-m0-vertical-slice",
   title: "Qualification M0 — Réconciliation multi-équipes & intégration",
@@ -187,7 +196,7 @@ export function buildEventPage(
           schema_version: 1,
           occurred_at: "2026-11-17T09:00:00Z",
           recorded_at: "2026-11-17T09:00:01Z",
-          project_id: "00000000-0000-4000-8000-000000000100",
+          project_id: M0_PROJECT.project_id,
           aggregate_id: `00000000-0000-4000-8000-${String((index % 1000) + 1).padStart(12, "0")}`,
           aggregate_revision: (index % 15) + 1,
           actor_ref: "uid:501",

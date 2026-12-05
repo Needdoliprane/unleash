@@ -1,6 +1,16 @@
-import { type SubmitEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type SubmitEvent,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "react-aria-components";
-import { list, number, PROJECTS_REQUEST, projectChoices, record, text } from "../ipc/projections";
+import { ProjectContext } from "../ipc/projectContext";
+import { list, number, record, text } from "../ipc/projections";
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid, UUID_PATTERN } from "../ipc/uuid";
@@ -8,9 +18,18 @@ import {
   RunControlFeedbackBanner,
   type RunControlFeedbackState,
   executeRunControlWithRetry,
+  decodeRecordList,
+  readString,
+  readNumber,
   formatEnumLabel,
   inspectRunControlReceipt,
+  isValidUuid,
+  useProjectDirectory,
 } from "../spaces/shared";
+import { SmartField } from "./SmartField";
+import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
+import { WorkflowGraph } from "./workflows/WorkflowGraph";
+import { buildRunObservationGraph, workflowLabel } from "./workflows/workflowGraphModel";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
 
 const RUN_STATES = new Map([
@@ -65,6 +84,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
     ? fields.replay_workers.length
     : 0;
   return {
+    runId: target.runId,
     rawState: state,
     state: RUN_STATES.get(state) ?? state,
     isPrepared,
@@ -76,6 +96,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
     bundleHash: text(fields.effective_bundle_hash),
     forEachCursors,
     replayWorkersCount,
+    observation: buildRunObservationGraph(fields),
     offersStart:
       isPrepared &&
       purpose === "operational" &&
@@ -116,13 +137,16 @@ function RunDetail({
   const [controlling, setControlling] = useState(false);
   const sending = useRef(false);
   const lastConfirmedStart = useRef<number | null>(null);
-  const detail = read.state === "ready" ? read.data : null;
+  const controls = useRef<HTMLDivElement>(null);
+  const verified = read.state === "ready" ? read.data : null;
+  const previous = read.state === "ready" ? undefined : read.previousData;
+  const detail = verified ?? (previous?.runId === target.runId ? previous : null);
   const waiting =
     feedback?.kind === "observing" &&
-    (detail === null || detail.isPrepared || detail.revision <= feedback.previousRevision);
+    (verified === null || verified.isPrepared || verified.revision <= feedback.previousRevision);
   const confirmedStart =
     feedback?.kind === "observing" && !waiting ? feedback.previousRevision : null;
-  const canStart = detail?.offersStart === true && !waiting && feedback?.kind !== "refused";
+  const canStart = verified?.offersStart === true && !waiting && feedback?.kind !== "refused";
   const retry =
     feedback?.kind === "retryable" && feedback.command.expected_revision === detail?.revision
       ? feedback.command
@@ -183,7 +207,7 @@ function RunDetail({
   }, [daemonReady, rawState, refresh, target.projectId, target.runId, transport]);
 
   async function sendRunControl(op: "PauseRun" | "ResumeRun" | "CancelRun") {
-    if (!detail || controlling) {
+    if (!verified || controlling) {
       return;
     }
     setControlling(true);
@@ -192,7 +216,7 @@ function RunDetail({
         op,
         projectId: target.projectId,
         runId: target.runId,
-        initialRevision: detail.revision,
+        initialRevision: verified.revision,
         reason:
           op === "CancelRun"
             ? "Annulation demandée depuis la fiche du run"
@@ -212,12 +236,12 @@ function RunDetail({
   }
 
   async function start() {
-    if (!canStart || sending.current) return;
+    if (!verified || !canStart || sending.current) return;
     const command = retry ?? {
       command_id: newUuid(),
       project_id: target.projectId,
       aggregate_id: target.runId,
-      expected_revision: detail.revision,
+      expected_revision: verified.revision,
       payload: {},
     };
     sending.current = true;
@@ -259,7 +283,7 @@ function RunDetail({
     } finally {
       sending.current = false;
     }
-    setFeedback({ kind: "observing", previousRevision: detail.revision });
+    setFeedback({ kind: "observing", previousRevision: verified.revision });
     refresh();
   }
 
@@ -275,106 +299,122 @@ function RunDetail({
 
   return (
     <section className="workflow-run-detail" aria-labelledby={headingId}>
-      <h3 id={headingId}>Détail du run</h3>
+      <div className="workflow-run-detail-head">
+        <h3 id={headingId}>Détail du run</h3>
+        {detail ? (
+          <span className="badge" data-testid="workflow-run-state">
+            {detail.state}
+          </span>
+        ) : null}
+        {detail && !verified ? <span className="space-muted">Dernière observation</span> : null}
+      </div>
       {detail === null ? null : (
-        <dl>
-          <dt>Identifiant</dt>
-          <dd>
-            <code>{target.runId}</code>
-          </dd>
-          <dt>État enregistré</dt>
-          <dd>{detail.state}</dd>
-          <dt>Version engagée</dt>
-          <dd>
-            <code>{detail.workflowVersion}</code>
-          </dd>
-          <dt>Révision du run</dt>
-          <dd>{detail.revision}</dd>
-          <dt>Usage</dt>
-          <dd>{detail.purpose}</dd>
-          <dt>Mission</dt>
-          <dd>
-            <code>{detail.missionId}</code>
-          </dd>
-          <dt>Empreinte de la définition</dt>
-          <dd>
-            <code>{detail.definitionHash}</code>
-          </dd>
-          <dt>Empreinte du plan effectif</dt>
-          <dd>
-            <code>{detail.bundleHash}</code>
-          </dd>
-          {detail.forEachCursors.length > 0 ? (
-            <>
-              <dt>Progression (for_each)</dt>
-              <dd data-testid="run-foreach-progress">
-                {detail.forEachCursors.map((c) => (
-                  <div key={c.stepId}>
-                    <code>{c.stepId}</code> : {String(c.nextIndex)} / {String(c.itemCount)} (
-                    {formatEnumLabel(c.phase)})
-                  </div>
-                ))}
-              </dd>
-            </>
-          ) : null}
-          {detail.replayWorkersCount > 0 ? (
-            <>
-              <dt>Workers de replay actifs</dt>
-              <dd>{String(detail.replayWorkersCount)}</dd>
-            </>
-          ) : null}
-        </dl>
+        <details className="workflow-run-expert">
+          <summary>Informations techniques du run</summary>
+          <dl>
+            <dt>Identifiant</dt>
+            <dd>
+              <code>{target.runId}</code>
+            </dd>
+            <dt>Version engagée</dt>
+            <dd>
+              <code>{detail.workflowVersion}</code>
+            </dd>
+            <dt>Révision du run</dt>
+            <dd>{detail.revision}</dd>
+            <dt>Usage</dt>
+            <dd>{detail.purpose}</dd>
+            <dt>Mission</dt>
+            <dd>
+              <code>{detail.missionId}</code>
+            </dd>
+            <dt>Empreinte de la définition</dt>
+            <dd>
+              <code>{detail.definitionHash}</code>
+            </dd>
+            <dt>Empreinte du plan effectif</dt>
+            <dd>
+              <code>{detail.bundleHash}</code>
+            </dd>
+            {detail.forEachCursors.length > 0 ? (
+              <>
+                <dt>Progression (for_each)</dt>
+                <dd data-testid="run-foreach-progress">
+                  {detail.forEachCursors.map((c) => (
+                    <div key={c.stepId}>
+                      <code>{c.stepId}</code> : {String(c.nextIndex)} / {String(c.itemCount)} (
+                      {formatEnumLabel(c.phase)})
+                    </div>
+                  ))}
+                </dd>
+              </>
+            ) : null}
+            {detail.replayWorkersCount > 0 ? (
+              <>
+                <dt>Workers de replay actifs</dt>
+                <dd>{String(detail.replayWorkersCount)}</dd>
+              </>
+            ) : null}
+          </dl>
+        </details>
       )}
-      {canStart || feedback !== null ? (
-        <Button
-          className={startingAction ? "control-button control-button-primary" : "control-button"}
-          isPending={submitting || read.state === "loading"}
-          onPress={() => {
-            if (canStart) {
-              void start();
-            } else {
-              if (feedback?.kind === "refused") setFeedback({ kind: "refreshing" });
-              refresh();
-            }
-          }}
-        >
-          {label}
-        </Button>
-      ) : null}
-      {detail && (detail.rawState === "running" || detail.rawState === "paused") ? (
-        <div className="space-actions space-mt-2">
-          {detail.rawState === "running" ? (
-            <Button
-              className="control-button"
-              isDisabled={controlling}
-              onPress={() => {
-                void sendRunControl("PauseRun");
-              }}
-            >
-              Pause Run
-            </Button>
-          ) : (
-            <Button
-              className="control-button"
-              isDisabled={controlling}
-              onPress={() => {
-                void sendRunControl("ResumeRun");
-              }}
-            >
-              Reprendre Run
-            </Button>
-          )}
+      <div
+        ref={controls}
+        className="workflow-run-controls"
+        tabIndex={-1}
+        aria-label="Commandes de l’exécution"
+      >
+        {canStart || feedback !== null ? (
           <Button
-            className="control-button"
-            isDisabled={controlling}
+            className={startingAction ? "control-button control-button-primary" : "control-button"}
+            isPending={submitting || read.state === "loading"}
             onPress={() => {
-              void sendRunControl("CancelRun");
+              if (canStart) {
+                void start();
+              } else {
+                if (feedback?.kind === "refused") setFeedback({ kind: "refreshing" });
+                refresh();
+              }
             }}
           >
-            Annuler Run
+            {label}
           </Button>
-        </div>
-      ) : null}
+        ) : null}
+        {detail && (detail.rawState === "running" || detail.rawState === "paused") ? (
+          <div className="space-actions space-mt-2">
+            {detail.rawState === "running" ? (
+              <Button
+                className="control-button"
+                isDisabled={controlling || !verified}
+                onPress={() => {
+                  void sendRunControl("PauseRun");
+                }}
+              >
+                Pause Run
+              </Button>
+            ) : (
+              <Button
+                className="control-button"
+                isDisabled={controlling || !verified}
+                onPress={() => {
+                  void sendRunControl("ResumeRun");
+                }}
+              >
+                Reprendre Run
+              </Button>
+            )}
+            <Button
+              className="control-button"
+              isDisabled={controlling || !verified}
+              onPress={() => {
+                void sendRunControl("CancelRun");
+              }}
+            >
+              Annuler Run
+            </Button>
+          </div>
+        ) : null}
+      </div>
       <RunControlFeedbackBanner
         feedback={controlStatus}
         onInspectReceipt={() => {
@@ -395,6 +435,36 @@ function RunDetail({
         <p role="alert">Démarrage refusé. {feedback.explanation}</p>
       ) : null}
       {retry !== null ? <p role="alert">Démarrage temporairement indisponible.</p> : null}
+      {detail ? (
+        <div className="workflow-run-detail-graphs">
+          <WorkflowGraph
+            title="Graphe de l’exécution"
+            description="Statut et activité remontés par le daemon."
+            graph={detail.observation}
+            actionsForNode={(node) =>
+              node.kind === "run" &&
+              (canStart || detail.rawState === "running" || detail.rawState === "paused") ? (
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    controls.current?.focus();
+                    controls.current?.scrollIntoView({ block: "nearest" });
+                  }}
+                >
+                  Afficher les commandes de l’exécution
+                </Button>
+              ) : null
+            }
+          />
+          <PublishedWorkflowGraph
+            transport={transport}
+            projectId={target.projectId}
+            versionId={detail.workflowVersion}
+            digest={detail.definitionHash}
+            title="Étapes de la version engagée"
+          />
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -416,6 +486,19 @@ function runPage(value: unknown, projectId: string) {
       };
     }),
   };
+}
+
+function decodeVersionNames(value: unknown): Map<string, string> {
+  const items = decodeRecordList(value, ["items", "workflows"]);
+  return new Map(
+    items.flatMap((item) => {
+      const logicalId = readString(item, "workflow_id");
+      const id = readString(item, "workflow_version_id");
+      const version = readNumber(item, "version", 0);
+      if (!logicalId || !id || isValidUuid(logicalId) || !version) return [];
+      return [[id, `${workflowLabel(logicalId)} · v${String(version)}`]];
+    }),
+  );
 }
 
 function WorkflowRunList({
@@ -444,12 +527,26 @@ function WorkflowRunList({
   const decode = useCallback((value: unknown) => runPage(value, projectId), [projectId]);
   const read = useIpcRead(transport, "ListRuns", request, decode, attempt);
   const page = read.state === "ready" ? read.data : null;
+  const hasRows = Boolean(
+    (page ?? (read.state !== "ready" ? read.previousData : undefined))?.items.length,
+  );
+  const versionNamesRequest = useMemo<GuiQueryInput | null>(
+    () => (hasRows ? { project_id: projectId, payload: { page_size: 50 } } : null),
+    [hasRows, projectId],
+  );
+  const versionNames = useIpcRead(
+    transport,
+    "ListWorkflows",
+    versionNamesRequest,
+    decodeVersionNames,
+    attempt,
+  );
+  const names = versionNames.state === "ready" ? versionNames.data : versionNames.previousData;
   const nextCursor = page?.nextCursor ?? null;
   const expired = read.state === "error" && read.code === "ResyncRequired" && cursor !== null;
 
   return (
-    <section className="workflow-run-list" id={id} aria-labelledby={`${id}-heading`}>
-      <h3 id={`${id}-heading`}>Runs du projet</h3>
+    <section className="workflow-run-list" id={id} aria-label="Runs du projet">
       {read.state === "loading" ? <p role="status">Lecture des runs…</p> : null}
       {read.state === "error" ? (
         <div>
@@ -468,15 +565,17 @@ function WorkflowRunList({
       {page?.items.length === 0 ? <p>Aucun run sur cette page.</p> : null}
       {page && page.items.length > 0 ? (
         <ul className="workflow-run-rows">
-          {page.items.map((run) => (
+          {page.items.map((run, index) => (
             <li key={run.id}>
               <div className="workflow-run-row">
                 <div className="workflow-run-row-text">
                   <strong>
-                    <code>{run.version}</code>
+                    {names?.get(run.version) ??
+                      (isValidUuid(run.version)
+                        ? `Exécution ${String(index + 1)}`
+                        : workflowLabel(run.version))}
                   </strong>
-                  <span>{run.state}</span>
-                  <code>{run.id}</code>
+                  <span className="space-muted">{run.state}</span>
                 </div>
                 <Button
                   className="control-button"
@@ -492,28 +591,30 @@ function WorkflowRunList({
           ))}
         </ul>
       ) : null}
-      <div className="workflow-run-actions" role="group" aria-label="Pages de runs">
-        <Button
-          className="control-button"
-          isDisabled={cursor === null}
-          isPending={read.state === "loading"}
-          onPress={() => {
-            setCursor(null);
-          }}
-        >
-          Première page
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={nextCursor === null}
-          isPending={read.state === "loading"}
-          onPress={() => {
-            setCursor(nextCursor);
-          }}
-        >
-          Page suivante
-        </Button>
-      </div>
+      {cursor !== null || nextCursor !== null ? (
+        <div className="workflow-run-actions" role="group" aria-label="Pages de runs">
+          <Button
+            className="control-button"
+            isDisabled={cursor === null}
+            isPending={read.state === "loading"}
+            onPress={() => {
+              setCursor(null);
+            }}
+          >
+            Première page
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={nextCursor === null}
+            isPending={read.state === "loading"}
+            onPress={() => {
+              setCursor(nextCursor);
+            }}
+          >
+            Page suivante
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -522,29 +623,32 @@ export function WorkflowRunPanel({
   transport,
   daemonReady = false,
   onMutation,
+  onOpenMissions,
+  onPublishWorkflow,
 }: {
   transport: TransportAdapter;
   daemonReady?: boolean;
+  onOpenMissions?: () => void;
+  onPublishWorkflow?: () => void;
   onMutation?: (() => void) | undefined;
 }) {
   const formId = useId();
   const listId = `${formId}-runs`;
-  const [projectId, setProjectId] = useState("");
-  const [runId, setRunId] = useState("");
-  const [target, setTarget] = useState<RunTarget | null>(null);
-  const [showList, setShowList] = useState(false);
+  const [targetValue, setTarget] = useState<RunTarget | null>(null);
   const [projectsAttempt, setProjectsAttempt] = useState(0);
   const [runsAttempt, setRunsAttempt] = useState(0);
+  const useLocalContext = useContext(ProjectContext) === null;
+  const { projects, projectsRead, selectedProjectId, setSelectedProjectId } = useProjectDirectory(
+    transport,
+    null,
+    projectsAttempt,
+    useLocalContext,
+  );
+  const projectId = selectedProjectId ?? "";
+  const target = targetValue?.projectId === projectId ? targetValue : null;
   const refreshRuns = useCallback(() => {
     setRunsAttempt((attempt) => attempt + 1);
   }, []);
-  const projects = useIpcRead(
-    transport,
-    "ListProjects",
-    PROJECTS_REQUEST,
-    projectChoices,
-    projectsAttempt,
-  );
   const request = useMemo<GuiQueryInput | null>(
     () =>
       target === null ? null : { project_id: target.projectId, payload: { run_id: target.runId } },
@@ -553,21 +657,33 @@ export function WorkflowRunPanel({
   const decode = useCallback((value: unknown) => runDetails(value, target), [target]);
   const read = useIpcRead(transport, "GetRun", request, decode);
   const readingRun = target !== null && read.state === "loading";
-  const hasProjects = projects.state === "ready" && projects.data.length > 0;
-  const listVisible = showList && projectId !== "";
+  const hasProject = projectId !== "";
+
+  const refreshDetail = useCallback(() => {
+    setTarget((current) =>
+      current && current.projectId === target?.projectId && current.runId === target.runId
+        ? { ...current }
+        : current,
+    );
+  }, [target?.projectId, target?.runId]);
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (projectId && runId && !readingRun) {
-      setTarget({ projectId, runId: runId.toLowerCase() });
+    const id = new FormData(event.currentTarget).get("runId");
+    if (projectId && typeof id === "string" && id && !readingRun) {
+      setTarget({ projectId, runId: id.trim().toLowerCase() });
     }
   }
 
   return (
     <section className="workflow-run-panel" aria-labelledby={`${formId}-title`}>
-      <h2 id={`${formId}-title`}>Exécutions de workflow</h2>
-      {projects.state === "loading" ? <p role="status">Lecture des projets…</p> : null}
-      {projects.state === "error" ? (
+      <div className="workflow-run-panel-head">
+        <h2 id={`${formId}-title`}>Exécutions de workflow</h2>
+      </div>
+      {useLocalContext && projectsRead.state === "loading" ? (
+        <p role="status">Lecture des projets…</p>
+      ) : null}
+      {useLocalContext && projectsRead.state === "error" ? (
         <div>
           <p role="alert">Impossible de lire les projets.</p>
           <Button
@@ -580,83 +696,55 @@ export function WorkflowRunPanel({
           </Button>
         </div>
       ) : null}
-      {projects.state === "ready" && !hasProjects ? <p>Aucun projet accessible.</p> : null}
-      {hasProjects ? (
-        <form className="workflow-run-form" onSubmit={submit}>
-          <label className="workflow-run-field" htmlFor={`${formId}-project`}>
-            Projet
-            <select
-              id={`${formId}-project`}
-              className="control-input"
-              value={projectId}
-              required
-              onChange={(event) => {
-                setProjectId(event.currentTarget.value);
-                setRunId("");
-                setTarget(null);
-              }}
-            >
-              <option value="">Choisir un projet</option>
-              {projects.data.map(({ id, name }) => (
-                <option key={id} value={id}>
-                  {name} · {id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Button
-            className="control-button"
-            type="button"
-            aria-expanded={listVisible}
-            {...(listVisible ? { "aria-controls": listId } : {})}
-            isDisabled={projectId === ""}
-            onPress={() => {
-              setShowList((current) => !current);
-            }}
-          >
-            {listVisible ? "Masquer la liste" : "Parcourir les runs"}
-          </Button>
-          <label className="workflow-run-field" htmlFor={`${formId}-run`}>
-            Identifiant du run
-            <input
-              id={`${formId}-run`}
-              className="control-input"
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              pattern={UUID_PATTERN}
-              title="UUID au format 8-4-4-4-12"
-              required
-              value={runId}
-              onChange={(event) => {
-                setRunId(event.currentTarget.value.trim());
-                setTarget(null);
-              }}
-            />
-          </label>
-          <Button
-            className="control-button control-button-primary"
-            type="submit"
-            isPending={readingRun}
-          >
-            Consulter le run
-          </Button>
-        </form>
-      ) : null}
-      {hasProjects && listVisible ? (
-        <WorkflowRunList
-          key={projectId}
-          id={listId}
-          projectId={projectId}
-          attempt={runsAttempt}
-          refresh={refreshRuns}
-          transport={transport}
-          onOpen={(selectedRun) => {
-            setRunId(selectedRun);
-            setTarget({ projectId, runId: selectedRun });
+      {useLocalContext && projects.length ? (
+        <SmartField
+          label="Projet"
+          options={projects.map((p) => ({ value: p.id, label: p.name, keywords: [p.id] }))}
+          value={projectId}
+          onValueChange={(id) => {
+            setSelectedProjectId(id);
+            setTarget(null);
           }}
         />
       ) : null}
+      {hasProject ? (
+        <>
+          <WorkflowRunList
+            key={projectId}
+            id={listId}
+            projectId={projectId}
+            attempt={runsAttempt}
+            refresh={refreshRuns}
+            transport={transport}
+            onOpen={(selectedRun) => {
+              setTarget({ projectId, runId: selectedRun });
+            }}
+          />
+          <details key={`${projectId}-lookup`} className="workflow-run-expert">
+            <summary>Ouvrir par identifiant</summary>
+            <form className="workflow-run-form" onSubmit={submit}>
+              <label className="workflow-run-field" htmlFor={`${formId}-run`}>
+                Identifiant du run
+                <input
+                  id={`${formId}-run`}
+                  name="runId"
+                  className="control-input"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  pattern={UUID_PATTERN}
+                  required
+                />
+              </label>
+              <Button className="control-button" type="submit" isPending={readingRun}>
+                Consulter le run
+              </Button>
+            </form>
+          </details>
+        </>
+      ) : (
+        <p className="space-empty-note">Choisissez un projet pour afficher ses exécutions.</p>
+      )}
       <div aria-live="polite">
         {readingRun ? <p>Lecture du run…</p> : null}
         {target !== null ? (
@@ -669,13 +757,7 @@ export function WorkflowRunPanel({
             transport={transport}
             daemonReady={daemonReady}
             onMutation={onMutation}
-            refresh={() => {
-              setTarget((current) =>
-                current?.projectId === target.projectId && current.runId === target.runId
-                  ? { ...current }
-                  : current,
-              );
-            }}
+            refresh={refreshDetail}
           />
         ) : null}
       </div>
@@ -686,13 +768,14 @@ export function WorkflowRunPanel({
             : "Impossible de lire ce run."}
         </p>
       ) : null}
-      {hasProjects ? (
+      {hasProject ? (
         <WorkflowRunCreateForm
+          {...(onOpenMissions ? { onOpenMissions } : {})}
+          {...(onPublishWorkflow ? { onPublishWorkflow } : {})}
           projectId={projectId}
           transport={transport}
           onConfirmed={refreshRuns}
           onConsult={(createdRunId) => {
-            setRunId(createdRunId);
             setTarget({ projectId, runId: createdRunId });
           }}
         />

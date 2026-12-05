@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { type PointerEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { Button } from "react-aria-components";
+import {
+  type WorkflowGraphData,
+  type WorkflowGraphEdge,
+  type WorkflowGraphNode,
+  type WorkflowNodeKind,
+  workflowNodeKinds,
+  workflowStateLabel,
+} from "./workflowGraphModel";
+import "./workflowGraph.css";
+
+const NODE_WIDTH = 174;
+const NODE_HEIGHT = 68;
+const COLUMN_GAP = 62;
+const ROW_GAP = 32;
+const PAD = 26;
+
+const icons: Record<WorkflowNodeKind, string> = {
+  input: "M3 9h10m-3-3 3 3-3 3M5 4H3v10h2",
+  task: "M9 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM3 16v-2a6 6 0 0 1 12 0v2",
+  action: "m10 2-6 8h5l-1 6 6-8H9z",
+  sequence: "M3 5h12M3 9h12M3 13h12",
+  parallel: "M3 9h4m0 0V4h8m-8 5v5h8",
+  choice: "m9 2 7 7-7 7-7-7 7-7Zm0 5v4",
+  loop: "M14 6V3l3 3-3 3V6H6a3 3 0 1 0 0 6h6",
+  decision: "M3 9h3l2 3 5-6m2-2v10H3V4z",
+  output: "M5 9h10m-3-3 3 3-3 3M13 4h3v10h-3",
+  fail: "M9 2 2 15h14L9 2Zm0 5v4m0 2v.1",
+  run: "m6 3 9 6-9 6V3Z",
+  unknown: "M4 4h10v10H4z",
+};
+
+export function WorkflowIcon({ kind }: { kind: WorkflowNodeKind }) {
+  return (
+    <svg viewBox="0 0 18 18" width={18} height={18} aria-hidden="true">
+      <path
+        d={icons[kind]}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function position(node: WorkflowGraphNode) {
+  return {
+    x: PAD + node.column * (NODE_WIDTH + COLUMN_GAP),
+    y: PAD + node.row * (NODE_HEIGHT + ROW_GAP),
+  };
+}
+
+function curve(from: WorkflowGraphNode, to: WorkflowGraphNode, loop: boolean) {
+  const start = position(from);
+  const end = position(to);
+  if (loop) {
+    return `M${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT)} C${String(start.x + NODE_WIDTH / 2)} ${String(start.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT + 35)}, ${String(end.x + NODE_WIDTH / 2)} ${String(end.y + NODE_HEIGHT)}`;
+  }
+  const x = start.x + NODE_WIDTH;
+  const y = start.y + NODE_HEIGHT / 2;
+  const endY = end.y + NODE_HEIGHT / 2;
+  const midX = (x + end.x) / 2;
+  return `M${String(x)} ${String(y)} C${String(midX)} ${String(y)}, ${String(midX)} ${String(endY)}, ${String(end.x)} ${String(endY)}`;
+}
+
+function valueLabel(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === undefined || value === null) return "—";
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const source = value as Record<string, unknown>;
+    if (source.source === "path" && typeof source.path === "string") {
+      return source.path.startsWith("/input/")
+        ? "Données fournies au lancement"
+        : "Résultat d’une étape précédente";
+    }
+    if (source.source === "literal") return valueLabel(source.value);
+  }
+  if (Array.isArray(value) && value.every((item: unknown) => typeof item === "string")) {
+    return value.join(", ") || "Aucune";
+  }
+  return JSON.stringify(value);
+}
+
+function NodeValues({ title, values }: { title: string; values: Record<string, unknown> }) {
+  const entries = Object.entries(values);
+  return (
+    <div>
+      <h5>{title}</h5>
+      {entries.length === 0 ? (
+        <p className="space-muted">Aucune information disponible.</p>
+      ) : (
+        <dl className="workflow-graph-values">
+          {entries.map(([key, value]) => (
+            <div key={key}>
+              <dt>{key}</dt>
+              <dd>{valueLabel(value)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
+type Selection = { kind: "node"; id: string } | { kind: "edge"; edge: WorkflowGraphEdge };
+
+export function WorkflowGraph({
+  graph,
+  title,
+  description,
+  actionsForNode,
+}: {
+  graph: WorkflowGraphData;
+  title: string;
+  description?: string;
+  actionsForNode?: (node: WorkflowGraphNode) => ReactNode;
+}) {
+  const id = useId();
+  const marker = `${id}-arrow`;
+  const section = useRef<HTMLElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  const origin = useRef<HTMLElement | SVGElement | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const selectedNode = selection?.kind === "node" ? byId.get(selection.id) : undefined;
+  const selectedEdge =
+    selection?.kind === "edge" &&
+    graph.edges.some(
+      (edge) =>
+        edge.from === selection.edge.from &&
+        edge.to === selection.edge.to &&
+        edge.label === selection.edge.label,
+    )
+      ? selection.edge
+      : undefined;
+  const inspectorOpen = Boolean(selectedNode || selectedEdge);
+  useEffect(() => {
+    const graphRegion = section.current;
+    if (!inspectorOpen || !graphRegion) return;
+    inspector.current?.focus({ preventScroll: true });
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.stopPropagation();
+      setSelection(null);
+      origin.current?.focus();
+    };
+    graphRegion.addEventListener("keydown", handleEscape);
+    return () => {
+      graphRegion.removeEventListener("keydown", handleEscape);
+    };
+  }, [inspectorOpen]);
+  const maxColumn = graph.nodes.reduce((maximum, node) => Math.max(node.column, maximum), 0);
+  const maxRow = graph.nodes.reduce((maximum, node) => Math.max(node.row, maximum), 0);
+  const width = PAD * 2 + NODE_WIDTH + maxColumn * (NODE_WIDTH + COLUMN_GAP);
+  const height = PAD * 2 + NODE_HEIGHT + maxRow * (NODE_HEIGHT + ROW_GAP);
+
+  function closeInspector() {
+    setSelection(null);
+    origin.current?.focus();
+  }
+
+  function moveCanvas(event: PointerEvent<HTMLDivElement>) {
+    const active = drag.current;
+    if (active?.id !== event.pointerId) return;
+    event.currentTarget.scrollLeft = active.left + active.x - event.clientX;
+    event.currentTarget.scrollTop = active.top + active.y - event.clientY;
+  }
+
+  function beginPan(event: PointerEvent<HTMLDivElement>) {
+    const target = event.target;
+    if (
+      event.pointerType !== "mouse" ||
+      event.button !== 0 ||
+      !(target instanceof Element) ||
+      target.closest("button, [role=button]")
+    )
+      return;
+    const surface = event.currentTarget;
+    surface.setPointerCapture(event.pointerId);
+    drag.current = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: surface.scrollLeft,
+      top: surface.scrollTop,
+    };
+  }
+
+  return (
+    <section className="workflow-graph" aria-labelledby={`${id}-title`} ref={section}>
+      <div className="workflow-graph-header">
+        <div>
+          <h3 id={`${id}-title`}>{title}</h3>
+          {description ? <p className="space-muted">{description}</p> : null}
+        </div>
+        <div className="workflow-graph-toolbar" role="group" aria-label="Zoom du graphe">
+          <Button
+            className="control-button"
+            isDisabled={zoom <= 0.6}
+            aria-label="Réduire le graphe"
+            onPress={() => {
+              setZoom((level) => Math.max(0.6, level - 0.2));
+            }}
+          >
+            −
+          </Button>
+          <Button
+            className="control-button"
+            aria-label="Réinitialiser la vue du graphe"
+            onPress={() => {
+              setZoom(1);
+              if (scroller.current) {
+                scroller.current.scrollLeft = 0;
+                scroller.current.scrollTop = 0;
+              }
+            }}
+          >
+            {Math.round(zoom * 100)} %
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={zoom >= 1.4}
+            aria-label="Agrandir le graphe"
+            onPress={() => {
+              setZoom((level) => Math.min(1.4, level + 0.2));
+            }}
+          >
+            +
+          </Button>
+        </div>
+      </div>
+      {graph.truncated ? (
+        <p className="space-muted">
+          Une partie du graphe est masquée car la définition dépasse la capacité de cette vue.
+        </p>
+      ) : null}
+      <div className="workflow-graph-layout" data-inspecting={inspectorOpen}>
+        <div
+          className="workflow-graph-canvas"
+          ref={scroller}
+          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- La surface défilable se parcourt avec les flèches.
+          tabIndex={0}
+          role="group"
+          aria-label="Surface du graphe, défilement horizontal et vertical"
+          onPointerDown={beginPan}
+          onPointerMove={moveCanvas}
+          onLostPointerCapture={() => {
+            drag.current = null;
+          }}
+        >
+          <div
+            className="workflow-graph-zoom"
+            style={{ width: width * zoom, height: height * zoom }}
+          >
+            <div
+              className="workflow-graph-plane"
+              style={{ width, height, transform: `scale(${String(zoom)})` }}
+            >
+              <svg
+                className="workflow-graph-edges"
+                width={width}
+                height={height}
+                aria-label="Liaisons du workflow"
+              >
+                <defs>
+                  <marker
+                    id={marker}
+                    viewBox="0 0 8 8"
+                    refX={7}
+                    refY={4}
+                    markerWidth={6}
+                    markerHeight={6}
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M0 0L8 4L0 8Z" fill="currentColor" />
+                  </marker>
+                </defs>
+                {graph.edges.map((edge) => {
+                  const from = byId.get(edge.from);
+                  const to = byId.get(edge.to);
+                  if (!from || !to) return null;
+                  const d = curve(from, to, edge.loop ?? false);
+                  const open =
+                    selectedEdge?.from === edge.from &&
+                    selectedEdge.to === edge.to &&
+                    selectedEdge.label === edge.label;
+                  return (
+                    <g
+                      key={`${edge.from}>${edge.to}:${edge.label}`}
+                      className="workflow-graph-link"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${from.label} → ${to.label} · ${edge.label}`}
+                      aria-pressed={open}
+                      onClick={(event) => {
+                        origin.current = event.currentTarget;
+                        setSelection({ kind: "edge", edge });
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter" && event.key !== " ") return;
+                        event.preventDefault();
+                        origin.current = event.currentTarget;
+                        setSelection({ kind: "edge", edge });
+                      }}
+                    >
+                      <path
+                        className="workflow-graph-link-line"
+                        d={d}
+                        strokeDasharray={edge.loop ? "5 4" : undefined}
+                        markerEnd={`url(#${marker})`}
+                      />
+                      <path className="workflow-graph-link-target" d={d} />
+                    </g>
+                  );
+                })}
+              </svg>
+              {graph.nodes.map((node) => {
+                const { x, y } = position(node);
+                return (
+                  <button
+                    key={node.id}
+                    className="workflow-graph-node"
+                    data-workflow-node={node.id}
+                    type="button"
+                    aria-label={`${node.label} · ${workflowNodeKinds[node.kind]}${node.state ? ` · ${workflowStateLabel(node.state)}` : ""}`}
+                    aria-pressed={selectedNode?.id === node.id}
+                    style={{ left: x, top: y, width: NODE_WIDTH, height: NODE_HEIGHT }}
+                    onClick={(event) => {
+                      origin.current = event.currentTarget;
+                      setSelection({ kind: "node", id: node.id });
+                    }}
+                  >
+                    <span className="workflow-graph-node-icon" data-kind={node.kind}>
+                      <WorkflowIcon kind={node.kind} />
+                    </span>
+                    <span className="workflow-graph-node-label">
+                      <strong>{node.label}</strong>
+                      <span className="workflow-graph-node-state" data-state={node.state}>
+                        {node.state ? workflowStateLabel(node.state) : workflowNodeKinds[node.kind]}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        {inspectorOpen ? (
+          <aside
+            className="workflow-graph-inspector"
+            aria-label="Détail du graphe"
+            tabIndex={-1}
+            ref={inspector}
+            data-testid="workflow-graph-inspector"
+          >
+            <div className="workflow-graph-inspector-head">
+              <div>
+                <span className="space-muted">
+                  {selectedNode ? workflowNodeKinds[selectedNode.kind] : "Liaison"}
+                </span>
+                <h4>{selectedNode?.label ?? selectedEdge?.label}</h4>
+              </div>
+              <Button
+                className="control-button"
+                aria-label="Fermer le détail du graphe"
+                onPress={closeInspector}
+              >
+                Fermer
+              </Button>
+            </div>
+            {selectedNode ? (
+              <>
+                {selectedNode.state ? (
+                  <span className="workflow-graph-node-state" data-state={selectedNode.state}>
+                    {workflowStateLabel(selectedNode.state)}
+                  </span>
+                ) : null}
+                <NodeValues title="Entrées" values={selectedNode.inputs ?? {}} />
+                <NodeValues title="Sorties" values={selectedNode.outputs ?? {}} />
+                {actionsForNode?.(selectedNode)}
+                {selectedNode.technical ? (
+                  <details className="q20-tech-details">
+                    <summary>Détails techniques</summary>
+                    <pre>{JSON.stringify(selectedNode.technical, null, 2)}</pre>
+                  </details>
+                ) : null}
+              </>
+            ) : selectedEdge ? (
+              <NodeValues
+                title="Parcours déclaré"
+                values={{
+                  Départ: byId.get(selectedEdge.from)?.label,
+                  Destination: byId.get(selectedEdge.to)?.label,
+                }}
+              />
+            ) : null}
+          </aside>
+        ) : null}
+      </div>
+    </section>
+  );
+}

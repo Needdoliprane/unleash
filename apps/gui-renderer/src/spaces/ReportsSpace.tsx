@@ -3,12 +3,9 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
+import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
-import {
-  decodeReportSummaryList,
-  reportSnapshotToMarkdownAst,
-  reportSummaryToMarkdownAst,
-} from "../ipc/connectedProjections";
+import { reportSnapshotToMarkdownAst } from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -16,7 +13,19 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { ReportComparison } from "./ReportComparison";
+import { CatalogDetails, CatalogHeader, CatalogMeta, CatalogStatus } from "./catalogPresentation";
+import {
+  decodeReportChoices,
+  decodeReportSnapshot,
+  reportDate,
+  reportScopeLabel,
+  reportSectionLabel,
+  reportStatusLabel,
+  reportTitle,
+  type ReportChoice,
+  type ReportSection,
+} from "./reportPresentation";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
@@ -24,6 +33,84 @@ import {
   useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
+
+function ReportStatus({ status }: { status: string }) {
+  return (
+    <CatalogStatus
+      label={reportStatusLabel(status)}
+      tone={status === "complete" ? "success" : "attention"}
+    />
+  );
+}
+
+function ReportList({
+  reports,
+  selectedReport,
+  projectName,
+  onSelect,
+}: {
+  reports: readonly ReportChoice[];
+  selectedReport: ReportChoice | null;
+  projectName: string | null;
+  onSelect: (id: string | null) => void;
+}) {
+  return (
+    <>
+      {reports.length > 1 ? (
+        <SmartField
+          label="Rechercher un rapport"
+          options={reports.map((report) => ({
+            value: report.reportId,
+            label: reportTitle(report.title, report.scope, report.reportId, projectName),
+            description: reportDate(report.capturedAt) ?? reportScopeLabel(report.scope),
+            keywords: [report.reportId],
+          }))}
+          value={selectedReport?.reportId ?? ""}
+          onValueChange={(value) => {
+            onSelect(value || null);
+          }}
+        />
+      ) : null}
+      <ul className="catalog-list">
+        {reports.map((item) => (
+          <li key={item.reportId}>
+            <Button
+              className="catalog-row"
+              aria-pressed={selectedReport?.reportId === item.reportId}
+              onPress={() => {
+                onSelect(item.reportId);
+              }}
+            >
+              <span className="catalog-row-name">
+                <strong>{reportTitle(item.title, item.scope, item.reportId, projectName)}</strong>
+                <span className="catalog-caption">
+                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
+                </span>
+              </span>
+              <ReportStatus status={item.status} />
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function SnapshotSectionView({ section }: { section: ReportSection }) {
+  return (
+    <section className="catalog-pane" aria-label={section.label}>
+      <h3>{section.label}</h3>
+      {section.status && section.status !== "complete" ? (
+        <ReportStatus status={section.status} />
+      ) : null}
+      {section.measures.length > 0 ? (
+        <CatalogMeta rows={section.measures.map((item) => [item.label, item.value])} />
+      ) : (
+        <p className="catalog-caption">Aucune mesure projetée pour cette section.</p>
+      )}
+    </section>
+  );
+}
 
 export function ReportsSpace({
   transport,
@@ -44,243 +131,292 @@ export function ReportsSpace({
   const [exportFormat, setExportFormat] = useState<"markdown" | "json">("markdown");
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
-
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
-
+  const projectName = projectsDir.selectedProject?.name ?? null;
   const req = useMemo<GuiQueryInput | null>(
     () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
     [activeProject, daemonReady],
   );
-  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportSummaryList, attempt);
+  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportChoices, attempt);
   const refresh = useCallback(() => {
-    setAttempt((n) => n + 1);
+    setAttempt((number) => number + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, () => {
+  const cmd = useSpaceCommand(transport, (operation, receipt) => {
+    if (operation === "CreateReportSnapshot") setSelectedReportId(receipt.aggregate_id);
     refresh();
   });
+  const reports =
+    reportsRead.state === "ready" ? reportsRead.data : (reportsRead.previousData ?? []);
+  const selectedReport =
+    reports.find((report) => report.reportId === selectedReportId) ?? reports[0] ?? null;
+  const reportId = selectedReport?.reportId ?? null;
 
-  const reports = useMemo(
-    () => (reportsRead.state === "ready" ? reportsRead.data : []),
-    [reportsRead],
+  const snapshotReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && !demoMode && providedAst === undefined && activeProject && reportId
+        ? { project_id: activeProject, payload: { report_id: reportId } }
+        : null,
+    [activeProject, daemonReady, demoMode, providedAst, reportId],
   );
-  const selectedReport = useMemo(() => {
-    if (selectedReportId) {
-      const match = reports.find((r) => r.reportId === selectedReportId);
-      if (match) {
-        return match;
-      }
-    }
-    return reports[0] ?? null;
-  }, [reports, selectedReportId]);
-
-  const snapshotReq = useMemo<GuiQueryInput | null>(() => {
-    if (
-      !daemonReady ||
-      demoMode ||
-      providedAst !== undefined ||
-      !activeProject ||
-      !selectedReport
-    ) {
-      return null;
-    }
-    return {
-      project_id: activeProject,
-      payload: { report_id: selectedReport.reportId },
-    };
-  }, [activeProject, daemonReady, demoMode, providedAst, selectedReport]);
-
   const snapshotRead = useIpcRead(
     transport,
     "GetReportSnapshot",
     snapshotReq,
-    reportSnapshotToMarkdownAst,
+    decodeReportSnapshot,
     attempt,
   );
-
+  const snapshot = snapshotRead.state === "ready" ? snapshotRead.data : null;
+  const outcome = snapshot?.sections.find((section) => section.key === "outcome");
+  const supportingSections =
+    snapshot?.sections.filter((section) => section.key !== "outcome") ?? [];
+  const snapshotRows = snapshot?.rows.filter((row) => row.actionRef || row.evidenceRef) ?? [];
   const effectiveDiff = providedDiff !== undefined ? providedDiff : demoDiff;
   const effectiveAst =
     providedAst !== undefined
       ? providedAst
       : demoMode
         ? demoAst
-        : snapshotRead.state === "ready"
-          ? snapshotRead.data
-          : selectedReport
-            ? reportSummaryToMarkdownAst(selectedReport)
-            : null;
+        : snapshot
+          ? reportSnapshotToMarkdownAst({
+              title: reportTitle(snapshot.title, snapshot.scope, snapshot.id, projectName),
+              scope: reportScopeLabel(snapshot.scope),
+              status: reportStatusLabel(snapshot.status),
+              rows: snapshot.rows.map((row) => ({ key: row.label, verdict: row.verdict })),
+            })
+          : null;
+  const busy = cmd.state.kind === "submitting";
+  const actionsEnabled = Boolean(
+    activeProject && selectedReport && reportsRead.state === "ready" && !busy,
+  );
 
   return (
-    <section className="space-stack" aria-labelledby={headingId}>
-      <section className="panel-card space-panel">
-        <div className="panel-header">
-          <div>
-            <h2 id={headingId} className="panel-title">
-              Rapports, Preuves, Exports &amp; Réparation mandatée
-            </h2>
-            <p className="space-subtitle">
-              Séparation des claims, observations et jugements ; aucune issue incertaine convertie
-              en succès ; réparation F019 exécutée comme job séparé.
-            </p>
-          </div>
-          <Button className="control-button" onPress={refresh}>
-            Actualiser rapports
-          </Button>
-        </div>
-
-        {!activeProject ? (
-          projectsDir.projectsRead.state === "error" ? (
-            <div className="space-error-box" role="alert">
-              <span>Lecture IPC indisponible ou daemon déconnecté.</span>
-            </div>
-          ) : (
-            <p className="space-empty-note">Aucun projet actif dans le catalogue.</p>
-          )
-        ) : (
-          <QueryStateView
-            reading={reportsRead}
-            emptyCheck={(items) => items.length === 0}
-            emptyLabel="Aucun rapport généré pour ce projet."
-            onRetry={refresh}
-          >
-            {(items) => (
-              <ul className="space-list">
-                {items.map((rep) => (
-                  <li
-                    key={rep.reportId}
-                    className="space-list-row"
-                    data-selected={selectedReport?.reportId === rep.reportId}
-                  >
-                    <div>
-                      <strong>{rep.title}</strong>
-                      <div className="mono space-muted">
-                        {rep.reportId} · scope={rep.scope} · rev={String(rep.revision)}
-                        {rep.costSummary ? ` · coût=${rep.costSummary}` : ""}
-                      </div>
-                    </div>
-                    <div className="header-meta">
-                      {rep.verdict ? <span className="badge">{rep.verdict}</span> : null}
-                      <span
-                        className={`badge ${
-                          rep.status.includes("unknown") ? "badge-unknown" : "badge-success"
-                        }`}
-                      >
-                        {rep.status}
-                      </span>
-                      <Button
-                        className="control-button"
-                        aria-pressed={selectedReport?.reportId === rep.reportId}
-                        onPress={() => {
-                          setSelectedReportId(rep.reportId);
-                        }}
-                      >
-                        Sélectionner
-                      </Button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </QueryStateView>
-        )}
-
-        <div className="space-inline-form">
-          <label className="space-field">
-            <span>Format d&apos;export</span>
-            <select
-              className="control-input"
-              value={exportFormat}
-              onChange={(e) => {
-                const v = e.currentTarget.value;
-                if (v === "markdown" || v === "json") {
-                  setExportFormat(v);
-                }
+    <section className="catalog-page" aria-labelledby={headingId}>
+      <CatalogHeader
+        id={headingId}
+        title="Rapports"
+        description="Consultez et comparez les résultats de votre projet."
+        actions={
+          <>
+            <Button className="control-button" onPress={refresh}>
+              Actualiser
+            </Button>
+            <Button
+              className="control-button control-button-primary"
+              isDisabled={!activeProject || busy}
+              onPress={() => {
+                if (activeProject)
+                  void cmd.submit("CreateReportSnapshot", {
+                    projectId: activeProject,
+                    payload: { scope: "project" },
+                  });
               }}
             >
-              <option value="markdown">Markdown (.md)</option>
-              <option value="json">JSON structuré (.json)</option>
-            </select>
-          </label>
-          <Button
-            className="control-button control-button-primary"
-            isDisabled={!activeProject}
-            onPress={() => {
-              if (!activeProject) {
-                return;
-              }
-              void cmd.submit("CreateReportSnapshot", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: { scope: "project" },
-              });
-            }}
-          >
-            Créer snapshot rapport
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !selectedReport}
-            onPress={() => {
-              if (!activeProject || !selectedReport) {
-                return;
-              }
-              void cmd.submit("ExportReport", {
-                projectId: activeProject,
-                aggregateId: selectedReport.reportId,
-                expectedRevision: selectedReport.revision,
-                payload: { format: exportFormat },
-              });
-            }}
-          >
-            Exporter rapport
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !selectedReport}
-            onPress={() => {
-              if (!activeProject || !selectedReport) {
-                return;
-              }
-              void cmd.submit("RepairAutomation", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  source_report_id: selectedReport.reportId,
-                  reason: "Réparation séparée après dérive observée",
-                },
-              });
-            }}
-          >
-            Demander réparation séparée (RepairAutomation)
-          </Button>
-        </div>
+              Créer un rapport
+            </Button>
+          </>
+        }
+      />
+      <CommandFeedbackBox
+        state={cmd.state}
+        testId="reports-command-feedback"
+        onRetryPreserved={() => {
+          void cmd.retryPreserved();
+        }}
+        onInspectReceipt={() => {
+          void cmd.inspectReceipt();
+        }}
+      />
+      <div className={reportId || effectiveAst ? "catalog-layout" : "catalog-stack"}>
+        <section className="catalog-pane" aria-label="Rapports disponibles">
+          <h3>Rapports du projet</h3>
+          {!activeProject ? (
+            demoMode ? (
+              <p className="catalog-caption">Le rapport d’exemple est ouvert.</p>
+            ) : projectsDir.projectsRead.state === "error" ? (
+              <div role="alert" className="space-error-box">
+                <span>Impossible de charger les projets.</span>
+                <Button className="control-button" onPress={refresh}>
+                  Réessayer
+                </Button>
+              </div>
+            ) : (
+              <p className="catalog-empty">
+                Sélectionnez un projet pour créer ou consulter un rapport.
+              </p>
+            )
+          ) : (
+            <QueryStateView
+              reading={reportsRead}
+              emptyCheck={(items) => items.length === 0}
+              emptyLabel="Aucun rapport pour ce projet."
+              loadingLabel="Chargement des rapports…"
+              errorLabel="Impossible de charger les rapports."
+              onRetry={refresh}
+            >
+              {(items) => (
+                <ReportList
+                  reports={items}
+                  selectedReport={selectedReport}
+                  projectName={projectName}
+                  onSelect={setSelectedReportId}
+                />
+              )}
+            </QueryStateView>
+          )}
+        </section>
 
-        <CommandFeedbackBox
-          state={cmd.state}
-          testId="reports-command-feedback"
-          onRetryPreserved={() => {
-            void cmd.retryPreserved();
-          }}
-          onInspectReceipt={() => {
-            void cmd.inspectReceipt();
-          }}
-        />
-
-        <ParityOperationDrawer
-          spaceId="reports"
-          transport={transport}
-          projectId={activeProject}
-          defaultAggregateId={selectedReport?.reportId ?? null}
-        />
-      </section>
-
-      <DiffAndReportPanel
-        diff={effectiveDiff}
-        reportAst={effectiveAst}
-        diffEmptyLabel="Aucun diff rattaché à cette vue rapports."
-        reportEmptyLabel="Aucun rapport généré pour ce projet."
+        {reportId || effectiveAst ? (
+          <div className="catalog-stack">
+            {reportId && snapshotReq && snapshotRead.state === "loading" && !effectiveAst ? (
+              <p role="status" className="catalog-pane">
+                Chargement du rapport…
+              </p>
+            ) : (
+              <DiffAndReportPanel
+                mode="report"
+                diff={null}
+                reportAst={effectiveAst}
+                reportErrorLabel={
+                  snapshotReq && snapshotRead.state === "error"
+                    ? "Impossible d’ouvrir ce rapport."
+                    : null
+                }
+              />
+            )}
+            {outcome ? <SnapshotSectionView section={outcome} /> : null}
+            {snapshot?.unavailableSections.length ? (
+              <p className="catalog-pane" role="status">
+                Sections indisponibles dans cette projection.{" "}
+                {snapshot.unavailableSections.map(reportSectionLabel).join(", ")}.
+              </p>
+            ) : null}
+            {snapshot?.missing.length ? (
+              <p className="catalog-pane" role="status">
+                {snapshot.missing.length === 1
+                  ? "Une source indisponible pour ce rapport."
+                  : `${String(snapshot.missing.length)} sources indisponibles pour ce rapport.`}
+              </p>
+            ) : null}
+            {supportingSections.length > 0 ? (
+              <CatalogDetails title="Autres sections du rapport">
+                {supportingSections.map((section) => (
+                  <SnapshotSectionView key={section.key} section={section} />
+                ))}
+              </CatalogDetails>
+            ) : null}
+            {selectedReport ? (
+              <section className="catalog-pane" aria-label="Actions pour le rapport sélectionné">
+                <div className="space-actions">
+                  <label className="space-field">
+                    <span>Format d’export</span>
+                    <select
+                      className="control-input"
+                      value={exportFormat}
+                      onChange={(event) => {
+                        setExportFormat(event.currentTarget.value === "json" ? "json" : "markdown");
+                      }}
+                    >
+                      <option value="markdown">Markdown (.md)</option>
+                      <option value="json">JSON (.json)</option>
+                    </select>
+                  </label>
+                  <Button
+                    className="control-button"
+                    isDisabled={!actionsEnabled}
+                    onPress={() => {
+                      void cmd.submit("ExportReport", {
+                        projectId: activeProject,
+                        aggregateId: selectedReport.reportId,
+                        expectedRevision: selectedReport.revision,
+                        payload: { format: exportFormat },
+                      });
+                    }}
+                  >
+                    Exporter
+                  </Button>
+                </div>
+                {activeProject && reports.length > 1 ? (
+                  <ReportComparison
+                    key={selectedReport.reportId}
+                    transport={transport}
+                    projectId={activeProject}
+                    projectName={projectName}
+                    reportId={selectedReport.reportId}
+                    leftSnapshot={snapshot}
+                    reports={reports}
+                    attempt={attempt}
+                  />
+                ) : null}
+                <CatalogDetails title="Réparation d’automatisation">
+                  <p className="catalog-caption">
+                    La demande ouvre une tâche séparée pour le rapport sélectionné.
+                  </p>
+                  <div className="space-actions">
+                    <Button
+                      className="control-button"
+                      isDisabled={!actionsEnabled}
+                      onPress={() => {
+                        void cmd.submit("RepairAutomation", {
+                          projectId: activeProject,
+                          payload: {
+                            source_report_id: selectedReport.reportId,
+                            reason: "Réparation séparée après dérive observée",
+                          },
+                        });
+                      }}
+                    >
+                      Demander une réparation
+                    </Button>
+                  </div>
+                </CatalogDetails>
+                <CatalogDetails title="Détails techniques">
+                  <CatalogMeta
+                    rows={[
+                      ["Identifiant", selectedReport.reportId],
+                      ["Sujet", snapshot?.subject],
+                      ["Empreinte", snapshot?.contentHash],
+                      ["Séquence de capture", snapshot?.sequence],
+                      ["Portée", selectedReport.scope],
+                      ["Révision", selectedReport.revision],
+                      ["Format", selectedReport.format],
+                      ["Statut", selectedReport.status],
+                      ["Verdict", selectedReport.verdict],
+                      ["Coût rapporté", selectedReport.costSummary],
+                    ]}
+                  />
+                  {snapshot?.missing.length ? (
+                    <ul>
+                      {snapshot.missing.map((source) => (
+                        <li key={source}>{source}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {snapshotRows.map((row) => (
+                    <CatalogMeta
+                      key={row.label}
+                      rows={[
+                        [`${row.label} · Action`, row.actionRef],
+                        [`${row.label} · Preuve`, row.evidenceRef],
+                      ]}
+                    />
+                  ))}
+                </CatalogDetails>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      {effectiveDiff ? (
+        <CatalogDetails title="Modifications Git associées">
+          <DiffAndReportPanel mode="diff" diff={effectiveDiff} reportAst={null} />
+        </CatalogDetails>
+      ) : null}
+      <ParityOperationDrawer
+        spaceId="reports"
+        transport={transport}
+        projectId={activeProject}
+        defaultAggregateId={reportId}
       />
     </section>
   );

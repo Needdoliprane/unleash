@@ -11,7 +11,9 @@ use crate::{SecretReferenceInput, SnapshotProjection, StoreConfig, StoreError, U
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use unleash_domain::{ActorId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs};
+use unleash_domain::{
+    ActorId, DataLocality, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
+};
 use unleash_protocol::{
     EventCausationKind, ProviderAuthentication, ProviderKind, ProviderPricing, Sensitivity,
     SetProviderProfilePayload, canonical_sha256,
@@ -157,6 +159,7 @@ struct ProviderProfileListEntry {
     profile_version_ref: String,
     provider_kind: ProviderKind,
     model: String,
+    data_locality: DataLocality,
     qualification: ProviderProfileQualification,
 }
 
@@ -215,6 +218,7 @@ impl UnleashStore {
                     profile_version_ref: profile.profile_version_ref,
                     provider_kind: payload.provider_kind(),
                     model: payload.model().to_owned(),
+                    data_locality: payload.locality(),
                     qualification: profile.qualification,
                 });
             }

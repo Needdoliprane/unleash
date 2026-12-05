@@ -21,7 +21,7 @@ Harness de tests développé en Rust. Les scénarios utilisent horloge contrôl�
 | T-F012-015 | AC-F012-015 / REQ-MODEL-015 | Cloud via loopback, LM Link distant, proxy inconnu, fallback autorisé/interdit ; dérivé local dans une nouvelle invocation distante. | EV-F012-015 : politiques héritées, preuves de placement, canaris, refus, destinations et manifests distincts |
 | T-F012-016 | AC-F012-016 / REQ-MODEL-016 | Froid/chaud, concurrence, file, mémoire, délais et annulation sans arrêt confirmé. | EV-F012-016 : admissions, réservations, transitions, métriques disponibles et état incertain |
 | T-F012-017 | AC-F012-017 / REQ-MODEL-017 | Digest/build/quantification/usage manquants, alias modifié, redémarrage avant dispatch. | EV-F012-017 : manifest immuable, provenance, absences et coût non confondu avec zéro |
-| T-F012-018 | AC-F012-018 / REQ-MODEL-018 | Parité GUI/TUI, scopes, run forbidden tentant modèle local/embedding/préchauffage et checkpoint supervisé autorisé. | EV-F012-018 : mêmes reçus, capture réseau/processus, zéro effet modèle interdit et checkpoint borné |
+| T-F012-018 | AC-F012-018 / REQ-MODEL-018 | Parité GUI/TUI, scopes, localité déclarée des versions configurées, run forbidden tentant modèle local/embedding/préchauffage et checkpoint supervisé autorisé. | EV-F012-018 : mêmes reçus, réponses IPC par portée et version, capture réseau/processus, zéro effet modèle interdit et checkpoint borné |
 
 ## Oracle et gestion des erreurs
 

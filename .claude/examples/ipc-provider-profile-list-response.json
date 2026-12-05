@@ -12,6 +12,7 @@
         "profile_version_ref": "00000000-0000-4000-8000-000000000053",
         "provider_kind": "lmstudio",
         "model": "first-v2",
+        "data_locality": "local_only",
         "qualification": "required"
       }
     ],

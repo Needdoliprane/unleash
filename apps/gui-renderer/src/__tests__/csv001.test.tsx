@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { parseCsvText } from "../ipc/csvEditor";
 import type { CommandReceipt, QueryResponse } from "../ipc/types";
@@ -54,8 +55,10 @@ describe("CSV-001 — perte de champs et guillemets invalides", () => {
     expect(() => parseCsvText('id,qty\n"abc"x,1\n')).toThrow(/guillemet/i);
   });
   it("ne propose aucune correction tabulaire lorsqu’une cellule excédentaire serait perdue", async () => {
+    const user = userEvent.setup();
     const transport = transportFixture();
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await user.click(screen.getByText("Préparer les données CSV et évaluer une automatisation"));
     fireEvent.change(await screen.findByLabelText(/Contenu CSV à éditer/i), {
       target: { value: "id,qty\n0012,1,PERDU\n" },
     });

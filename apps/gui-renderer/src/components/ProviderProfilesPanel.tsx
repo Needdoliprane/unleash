@@ -1,18 +1,21 @@
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
-import { PROJECTS_REQUEST, projectChoices } from "../ipc/projections";
 import {
   profileDetail,
   profilePage,
   transportProbeMandates,
   type InventoryModel,
+  type ProviderDataLocality,
   type ProviderProfileRow,
   type TransportProbePhase,
 } from "../ipc/providerProfileViews";
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
+import { useProjectDirectory } from "../spaces/shared";
+import { CloudProviderProfileForm } from "./CloudProviderProfileForm";
 import { LocalProviderProfileForm } from "./LocalProviderProfileForm";
+import { SmartField } from "./SmartField";
 
 const PROVIDER_LABELS = new Map([
   ["openai", "OpenAI"],
@@ -31,10 +34,31 @@ const PHASE_LABELS = new Map([
 const DATE_FORMAT = new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeStyle: "short" });
 
 function qualificationLabel(value: string) {
-  return value === "required" ? "Qualification requise" : value;
+  if (value === "required") return "Qualification requise";
+  if (value === "qualified" || value === "ready") return "Prêt";
+  return "Qualification non renseignée";
+}
+
+function providerLabel(provider: string) {
+  return PROVIDER_LABELS.get(provider) ?? provider;
+}
+
+function providerCaption(provider: string, locality: ProviderDataLocality | null) {
+  const name = providerLabel(provider);
+  if (locality === "local_only") return name + " · Local uniquement";
+  if (locality === "approved_remote") return name + " · Distant autorisé (cloud possible)";
+  return name + " · Localité non renseignée";
 }
 
 const OUTCOME_LABELS = new Map([
+  ["complete", "Génération terminée"],
+  ["refusal", "Génération refusée"],
+  ["truncated", "Génération tronquée"],
+  ["invalid_contract", "Sortie incompatible avec le contrat"],
+  ["connected", "Connexion observée"],
+  ["inventory_observed", "Inventaire observé"],
+  ["validated", "Configuration validée"],
+  ["generation_observed", "Génération observée"],
   ["succeeded", "Réussie"],
   ["refused", "Refusée"],
   ["pending", "En attente"],
@@ -43,10 +67,9 @@ const OUTCOME_LABELS = new Map([
 ]);
 
 function observationLabel(phase: string, status: string) {
-  if (phase === "connect" && status === "connected") return "Connexion observée";
-  return status === "validated"
-    ? "Configuration validée"
-    : `${PHASE_LABELS.get(phase) ?? phase} · ${status}`;
+  return (
+    OUTCOME_LABELS.get(status) ?? (PHASE_LABELS.get(phase) ?? "Sonde") + " · Résultat enregistré"
+  );
 }
 
 const MODELS_PER_PAGE = 25;
@@ -260,7 +283,6 @@ function TransportProbeControls({
 }) {
   const [attempt, setAttempt] = useState(0);
   const [reference, setReference] = useState("");
-  const fieldId = useId();
   const labels = TRANSPORT_PROBE_LABELS[phase];
   const opened = attempt > 0;
   const request = useMemo<GuiQueryInput>(() => ({ project_id: scope, payload: {} }), [scope]);
@@ -313,29 +335,26 @@ function TransportProbeControls({
       {mandates.state === "ready" && profile && available.length === 0 ? (
         <p className="space-muted">
           Aucun mandat {labels.mandate} disponible pour cette version. Accordez un mandat pour cette
-          version dans « Paramètres &gt; AI-Guard &amp; Isolation » avant de lancer le test.
+          version dans « Sécurité &amp; Garde » avant de lancer le test.
         </p>
       ) : null}
       {opened && mandates.state === "ready" ? (
-        <div className="provider-mandate-choice">
-          <label htmlFor={fieldId}>Mandat {labels.mandate}</label>
-          <select
-            id={fieldId}
-            className="control-input"
-            value={selected?.reference ?? ""}
-            disabled={available.length === 0 || probe.checking || probe.needsRead || canRetry}
-            onChange={(event) => {
-              setReference(event.currentTarget.value);
-            }}
-          >
-            <option value="">Sélectionner un mandat</option>
-            {available.map((mandate) => (
-              <option key={mandate.reference} value={mandate.reference}>
-                {mandate.principal} · {mandate.reference}
-              </option>
-            ))}
-          </select>
-        </div>
+        <SmartField
+          className="provider-mandate-choice"
+          label={`Mandat ${labels.mandate}`}
+          value={selected?.reference ?? ""}
+          options={available.map((mandate) => ({
+            value: mandate.reference,
+            label: mandate.principal,
+            description:
+              mandate.locality === "local_only"
+                ? "Connexion locale"
+                : "Connexion distante autorisée",
+            keywords: [mandate.reference],
+          }))}
+          disabled={available.length === 0 || probe.checking || probe.needsRead || canRetry}
+          onValueChange={setReference}
+        />
       ) : null}
       {opened ? (
         <Button
@@ -412,14 +431,12 @@ function SelectedProfile({
         <p role="alert">Impossible de lire cette version.</p>
       ) : null}
       {read.state === "ready" ? (
-        <dl className="provider-detail-fields">
-          <dt>Version configurée</dt>
-          <dd>{read.data.version}</dd>
-          <dt>Référence de version</dt>
-          <dd className="mono">{read.data.reference}</dd>
-          <dt>Qualification</dt>
-          <dd>{qualificationLabel(read.data.qualification)}</dd>
-        </dl>
+        <div className="provider-readiness">
+          <span>{providerCaption(profile.provider, read.data.dataLocality)}</span>
+          <span className="provider-qualification">
+            {qualificationLabel(read.data.qualification)}
+          </span>
+        </div>
       ) : null}
       <div className="provider-validation">
         <Button
@@ -465,66 +482,154 @@ function SelectedProfile({
           refresh={refresh}
         />
       ) : null}
-      {read.state === "ready" ? (
-        <>
-          {read.data.latestProbeOutcome !== null ? (
-            <div className="provider-latest-probe" role="status">
-              <h4>Dernière sonde</h4>
-              <p>
-                <span>
-                  {PHASE_LABELS.get(read.data.latestProbeOutcome.phase) ??
-                    read.data.latestProbeOutcome.phase}
-                </span>
-                {" · "}
-                <span>
-                  {OUTCOME_LABELS.get(read.data.latestProbeOutcome.outcome) ??
-                    read.data.latestProbeOutcome.outcome}
-                </span>
-                {read.data.latestProbeOutcome.reason !== null ? (
-                  <span className="mono"> · {read.data.latestProbeOutcome.reason}</span>
-                ) : null}
-              </p>
-              {read.data.latestProbeOutcome.observedAt !== null ? (
-                <time dateTime={read.data.latestProbeOutcome.observedAt}>
-                  {DATE_FORMAT.format(new Date(read.data.latestProbeOutcome.observedAt))}
-                </time>
-              ) : null}
-            </div>
-          ) : null}
-          <h4>Observations enregistrées</h4>
-          {read.data.observations.length === 0 ? (
-            <p>Aucune observation enregistrée pour cette version.</p>
-          ) : (
-            <ul className="provider-observations">
-              {read.data.observations.map(({ id, phase, status, observedAt, models }) => (
-                <li key={id}>
-                  <span>
-                    {models === null ? observationLabel(phase, status) : "Inventaire observé"}
-                  </span>
-                  <time dateTime={observedAt}>{DATE_FORMAT.format(new Date(observedAt))}</time>
-                  {models === null ? null : <InventoryModels models={models} />}
-                </li>
-              ))}
-            </ul>
-          )}
-        </>
-      ) : null}
+      {read.state === "ready" ? <ProfileObservations profile={read.data} /> : null}
     </section>
   );
 }
 
+function ProfileObservations({ profile }: { profile: ProfileDetail }) {
+  const observations = [...profile.observations].sort((a, b) =>
+    b.observedAt.localeCompare(a.observedAt),
+  );
+  return (
+    <>
+      {profile.latestProbeOutcome !== null ? (
+            <div className="provider-latest-probe" role="status">
+              <h4>Dernière sonde</h4>
+              <p>
+                <span>
+                  {PHASE_LABELS.get(profile.latestProbeOutcome.phase) ??
+                    profile.latestProbeOutcome.phase}
+                </span>
+                {" · "}
+                <span>
+                  {OUTCOME_LABELS.get(profile.latestProbeOutcome.outcome) ??
+                    profile.latestProbeOutcome.outcome}
+                </span>
+                {profile.latestProbeOutcome.reason !== null ? (
+                  <span className="mono"> · {profile.latestProbeOutcome.reason}</span>
+                ) : null}
+              </p>
+              {profile.latestProbeOutcome.observedAt !== null ? (
+                <time dateTime={profile.latestProbeOutcome.observedAt}>
+                  {DATE_FORMAT.format(new Date(profile.latestProbeOutcome.observedAt))}
+                </time>
+              ) : null}
+            </div>
+          ) : null}
+      <h4>Observations enregistrées</h4>
+      {observations.length === 0 ? (
+        <p>Aucune observation enregistrée pour cette version.</p>
+      ) : (
+        <ul className="provider-observations">
+          {observations.map(
+            ({ id, phase, status, observedAt, models, generationOutcome }, index) => (
+              <li key={id}>
+                <span>{observationLabel(phase, generationOutcome ?? status)}</span>
+                <time dateTime={observedAt}>{DATE_FORMAT.format(new Date(observedAt))}</time>
+                {index === 0 && !profile.latestProbeOutcome ? (
+                  <small>Dernière observation</small>
+                ) : null}
+                {models === null ? null : <InventoryModels models={models} />}
+              </li>
+            ),
+          )}
+        </ul>
+      )}
+      <details className="local-disclosure">
+        <summary>Détails du profil</summary>
+        <dl className="provider-detail-fields">
+          <dt>Version configurée</dt>
+          <dd>{profile.version}</dd>
+          <dt>Référence de version</dt>
+          <dd className="mono">{profile.reference}</dd>
+          {profile.configurationDigest ? (
+            <>
+              <dt>Empreinte de configuration</dt>
+              <dd className="mono">{profile.configurationDigest}</dd>
+            </>
+          ) : null}
+        </dl>
+      </details>
+    </>
+  );
+}
+
+const USER_SCOPE = "personal";
+type ProfileKind = "local" | "cloud";
+
 export function ProviderProfilesPanel({ transport }: { transport: TransportAdapter }) {
-  const [scope, setScope] = useState<string | null>(null);
+  const [projectScope, setProjectScope] = useState(false);
+  const [projectAttempt, setProjectAttempt] = useState(0);
+  const projects = useProjectDirectory(transport, null, projectAttempt);
+  const scope = projectScope ? projects.selectedProjectId : null;
+
+  return (
+    <section className="provider-settings" aria-labelledby="provider-settings-title">
+      <div className="provider-settings-header">
+        <h2 id="provider-settings-title">Profils de modèles</h2>
+        <SmartField
+          className="provider-scope"
+          label="Portée"
+          value={scope ?? USER_SCOPE}
+          options={[
+            { value: USER_SCOPE, label: "Utilisateur" },
+            ...projects.projects.map(({ id, name, description }) => ({
+              value: id,
+              label: name,
+              description: description || undefined,
+              keywords: [id],
+            })),
+            ...(scope !== null && projects.selectedProject === null
+              ? [{ value: scope, label: "Projet sélectionné" }]
+              : []),
+          ]}
+          loading={projects.projectsRead.state === "loading"}
+          onValueChange={(value) => {
+            if (value === USER_SCOPE) {
+              setProjectScope(false);
+            } else {
+              projects.setSelectedProjectId(value);
+              setProjectScope(true);
+            }
+          }}
+        />
+      </div>
+      {projects.projectsRead.state === "error" ? (
+        <p role="alert">Impossible de lire les projets.</p>
+      ) : null}
+      <ScopedProfiles
+        key={scope ?? USER_SCOPE}
+        transport={transport}
+        scope={scope}
+        refreshProjects={() => {
+          setProjectAttempt((value) => value + 1);
+        }}
+      />
+    </section>
+  );
+}
+
+function ScopedProfiles({
+  transport,
+  scope,
+  refreshProjects,
+}: {
+  transport: TransportAdapter;
+  scope: string | null;
+  refreshProjects: () => void;
+}) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<ProviderProfileRow | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState<ProfileKind | null>(null);
   const listRequest = useMemo(
     () => ({ project_id: scope, payload: { limit: 50, after_profile_id: cursor } }),
     [scope, cursor],
   );
-  const projects = useIpcRead(transport, "ListProjects", PROJECTS_REQUEST, projectChoices, attempt);
   const profiles = useIpcRead(transport, "ListProviderProfiles", listRequest, profilePage, attempt);
+  const knownProfiles =
+    profiles.state === "ready" ? profiles.data.profiles : profiles.previousData?.profiles;
 
   function moveToPage(after: string | null) {
     setCursor(after);
@@ -533,61 +638,50 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
 
   function reload() {
     moveToPage(null);
+    refreshProjects();
     setAttempt((value) => value + 1);
   }
 
-  const showCurrentScope =
-    scope !== null && (projects.state !== "ready" || !projects.data.some(({ id }) => id === scope));
-
   return (
-    <section className="provider-settings" aria-labelledby="provider-settings-title">
-      <div className="provider-settings-header">
-        <h2 id="provider-settings-title">Profils de modèles</h2>
-        <div className="provider-settings-actions">
-          <Button
-            className="control-button"
-            aria-expanded={creating}
-            onPress={() => {
-              setCreating((open) => !open);
-            }}
-          >
-            {creating ? "Fermer l’ajout" : "Ajouter un profil local"}
-          </Button>
-          <Button className="control-button" onPress={reload}>
-            Actualiser les profils
-          </Button>
-        </div>
-      </div>
-      <div className="provider-scope">
-        <label htmlFor="provider-scope">Portée</label>
-        <select
-          id="provider-scope"
-          value={scope ?? ""}
-          className="control-input"
-          onChange={(event) => {
-            setScope(event.currentTarget.value || null);
-            setCreating(false);
-            moveToPage(null);
+    <>
+      <div className="provider-settings-actions">
+        <Button
+          className={creating === null ? "control-button control-button-primary" : "control-button"}
+          aria-expanded={creating === "local"}
+          onPress={() => {
+            setCreating(creating === "local" ? null : "local");
           }}
         >
-          <option value="">Utilisateur</option>
-          {showCurrentScope ? <option value={scope}>Projet {scope}</option> : null}
-          {projects.state === "ready"
-            ? projects.data.map(({ id, name }) => (
-                <option key={id} value={id}>
-                  {name} · {id}
-                </option>
-              ))
-            : null}
-        </select>
-        {projects.state === "loading" ? <span role="status">Lecture des projets…</span> : null}
-        {projects.state === "error" ? (
-          <span role="alert">Impossible de lire les projets.</span>
-        ) : null}
+          {creating === "local" ? "Fermer l’ajout" : "Ajouter un profil local"}
+        </Button>
+        <Button
+          className="control-button"
+          aria-expanded={creating === "cloud"}
+          onPress={() => {
+            setCreating(creating === "cloud" ? null : "cloud");
+          }}
+        >
+          {creating === "cloud" ? "Fermer l’ajout cloud" : "Ajouter un profil cloud"}
+        </Button>
+        <Button className="control-button" onPress={reload}>
+          Actualiser les profils
+        </Button>
       </div>
-
-      {creating ? (
-        <LocalProviderProfileForm transport={transport} scope={scope} onSaved={reload} />
+      {creating === "local" ? (
+        <LocalProviderProfileForm
+          transport={transport}
+          scope={scope}
+          onSaved={reload}
+          profiles={knownProfiles ?? []}
+        />
+      ) : null}
+      {creating === "cloud" ? (
+        <CloudProviderProfileForm
+          transport={transport}
+          scope={scope}
+          onSaved={reload}
+          suggestedModels={knownProfiles ?? []}
+        />
       ) : null}
 
       <div className="provider-layout">
@@ -596,7 +690,7 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
           {profiles.state === "error" ? <p role="alert">Impossible de lire les profils.</p> : null}
           {profiles.state === "ready" ? (
             profiles.data.profiles.length === 0 ? (
-              <p>Aucun profil dans cette portée.</p>
+              <p className="provider-empty">Aucun profil dans cette portée.</p>
             ) : (
               <ul className="provider-list" aria-label="Profils configurés">
                 {profiles.data.profiles.map((profile) => (
@@ -608,9 +702,10 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
                         setSelected(profile);
                       }}
                     >
-                      <strong>{profile.model}</strong>
-                      <span>{PROVIDER_LABELS.get(profile.provider) ?? profile.provider}</span>
-                      <span className="provider-version">Version {profile.version}</span>
+                      <span className="provider-row-name">
+                        <strong>{profile.model}</strong>
+                        <span>{providerCaption(profile.provider, profile.dataLocality)}</span>
+                      </span>
                       <span className="provider-qualification">
                         {qualificationLabel(profile.qualification)}
                       </span>
@@ -652,6 +747,6 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
           />
         ) : null}
       </div>
-    </section>
+    </>
   );
 }

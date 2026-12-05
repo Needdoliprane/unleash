@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import { App } from "../App";
 import type { EventCursor, EventEnvelope, QueryResponse } from "../ipc/types";
@@ -43,6 +44,14 @@ function makeEnvelope(sequence: number, eventType: string, detail: string): Even
 afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
+
+async function openHomeDiagnostics() {
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("tab", { name: "Vue d'ensemble" }));
+  const trigger = screen.getByText("État du système et activité détaillée");
+  expect(trigger.closest("details")).not.toHaveAttribute("open");
+  await user.click(trigger);
+}
 
 describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixtures isolé en mode démo)", () => {
   it("affiche 0 agents, 0 événements, coût/diff absents et aucune fixture M0 sur un daemon connecté vide", async () => {
@@ -87,6 +96,9 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
 
     const { container } = render(<App transport={emptyTransport} />);
 
+    await within(screen.getByRole("banner")).findByText("Connexion locale · connecté");
+    expect(emptyTransport.queries("ListProcesses")).toHaveLength(0);
+    await openHomeDiagnostics();
     expect(await screen.findByText(/Aucun projet ni mission active/i)).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
@@ -295,6 +307,8 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
 
     const { unmount } = render(<App transport={populatedTransport} />);
 
+    await within(screen.getByRole("banner")).findByText("Connexion locale · connecté");
+    await openHomeDiagnostics();
     expect(await screen.findByText("Mission Atlas Réelle")).toBeInTheDocument();
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
       /Coût : est\. 2\.35 \/ eng\. 1\.10 \/ conf\. 0\.95/i,
@@ -343,20 +357,112 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
       /Daemon Unleash déconnecté/i,
     );
-    expect(screen.getByTestId("timeline-disconnected")).toHaveTextContent(
+    expect(screen.getByTestId("connected-home-summary")).toBeVisible();
+    await openHomeDiagnostics();
+    expect(await screen.findByTestId("timeline-disconnected")).toHaveTextContent(
       /Timeline indisponible : daemon déconnecté/i,
     );
     expect(screen.queryByText(/Qualification M0/)).not.toBeInTheDocument();
   });
 
-  it("isole m0Fixtures derrière un mode démo explicite (prop demoMode ou ?demo=1) avec bandeau visible", () => {
+  it("présente les événements lisiblement dans Activité et garde leur provenance dans l’inspecteur", async () => {
+    const event = makeEnvelope(11, "RunCreated", "Exécution Atlas préparée");
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ mode: "ready" }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas" }]),
+        GetActivitySnapshot: okQuery({ recent_events: [event] }, 11),
+        SearchEvents: okQuery({ items: [event] }, 11),
+        ListProcesses: okQuery({ items: [] }, 11),
+        ListAgents: okQuery({ items: [] }, 11),
+        InspectRecovery: okQuery({ items: [] }, 11),
+      },
+      stream: { cursor: { stream_id: STREAM_ID, sequence: 11 } },
+    });
+    const user = userEvent.setup();
+    render(<App transport={transport} />);
+
+    await user.click(screen.getByRole("tab", { name: "Activité et terminaux" }));
+    const journal = await screen.findByRole("region", { name: "Journal du projet" });
+    const entry = await within(journal).findByRole("button", { name: /Exécution préparée/ });
+    expect(entry).not.toHaveTextContent("RunCreated");
+    await user.click(entry);
+    await user.click(screen.getByText("Inspecter la sélection", { selector: "summary" }));
+    expect(await screen.findByText("Type : RunCreated")).toBeVisible();
+    expect(screen.getByText("Séquence : 11")).toBeVisible();
+  });
+
+  it("lit le diff et les terminaux dans le worktree sélectionné depuis le bandeau", async () => {
+    const workspaceId = "00000000-0000-4000-8000-000000000022";
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ mode: "ready" }),
+        GetOverview: okQuery({ mode: "ready", projects_count: 1 }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas" }]),
+        ListWorkspaces: okQuery({
+          items: [
+            {
+              workspace_id: workspaceId,
+              project_id: PROJECT_ID,
+              root_path: "/fixture/transit",
+              repo_id: "repo-transit",
+              worktree_id: "worktree-transit",
+            },
+          ],
+        }),
+        ListAgents: okQuery([]),
+        ListMissions: okQuery([]),
+        ListGoals: okQuery([]),
+        ListReports: okQuery([]),
+        ListProcesses: okQuery([]),
+        GetWorkspaceDiff: okQuery({
+          base_ref: "HEAD",
+          target_ref: "worktree",
+          entries: [],
+          lines: [],
+        }),
+        GetActivitySnapshot: okQuery({ recent_events: [] }),
+        SearchEvents: okQuery({ items: [] }),
+      },
+      stream: { cursor: WATERMARK_ZERO },
+    });
+    const user = userEvent.setup();
+    render(<App transport={transport} />);
+    const context = within(screen.getByRole("banner")).getByRole("combobox", {
+      name: "Projet ou espace de travail",
+    });
+    await waitFor(() => {
+      expect(context).toHaveValue("Atlas");
+    });
+    await openHomeDiagnostics();
+    await user.clear(context);
+    await user.type(context, "transit");
+    await user.click(await screen.findByRole("option", { name: /transit/i }));
+
+    await waitFor(() => {
+      expect(transport.queries("GetWorkspaceDiff").at(-1)?.request).toEqual({
+        project_id: PROJECT_ID,
+        payload: { repo_id: "repo-transit", worktree_id: "worktree-transit" },
+      });
+      expect(transport.queries("ListProcesses").at(-1)?.request).toEqual({
+        project_id: PROJECT_ID,
+        payload: { worktree_id: "worktree-transit" },
+      });
+    });
+    expect(
+      screen.getByText("État du système et activité détaillée").closest("details"),
+    ).toHaveAttribute("open");
+  });
+
+  it("isole m0Fixtures derrière un mode démo explicite (prop demoMode ou ?demo=1) avec bandeau visible", async () => {
     const { unmount } = render(
       <App demoMode agentCount={12} eventTotalCount={50} diffLineCount={40} />,
     );
     expect(screen.getByTestId("demo-mode-banner")).toHaveTextContent(
       /Mode démo — données synthétiques/i,
     );
-    expect(screen.getByText(/Qualification M0/)).toBeInTheDocument();
+    await openHomeDiagnostics();
+    expect(await screen.findByText(/Qualification M0/)).toBeVisible();
     expect(screen.getByText(/Arbre hiérarchique des agents \(12 logiques\)/)).toBeInTheDocument();
     unmount();
 
@@ -365,6 +471,7 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.getByTestId("demo-mode-banner")).toHaveTextContent(
       /Mode démo — données synthétiques/i,
     );
-    expect(screen.getByText(/Qualification M0/)).toBeInTheDocument();
+    await openHomeDiagnostics();
+    expect(await screen.findByText(/Qualification M0/)).toBeVisible();
   });
 });

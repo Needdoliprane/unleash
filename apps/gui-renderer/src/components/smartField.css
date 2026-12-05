@@ -1,0 +1,163 @@
+.smart-field {
+  display: grid;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  flex: 1 1 12rem;
+}
+
+.smart-field-label {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.smart-field-control {
+  display: flex;
+  align-items: stretch;
+  min-inline-size: 0;
+  min-block-size: max(2.5rem, 44px);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+}
+
+.smart-field-control:focus-within {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
+.smart-field[data-invalid] .smart-field-control {
+  border-color: var(--color-danger);
+}
+
+.smart-field[data-disabled] .smart-field-control {
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+}
+
+.smart-field-input {
+  width: 100%;
+  min-inline-size: 0;
+  flex: 1;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.smart-field-input:not(:focus) {
+  text-overflow: ellipsis;
+}
+
+.smart-field-input:focus,
+.smart-field-input[data-focus-visible] {
+  outline: none;
+}
+
+.smart-field-input::placeholder {
+  color: var(--color-text-secondary);
+  opacity: 1;
+}
+
+.smart-field-button {
+  display: grid;
+  place-items: center;
+  min-inline-size: max(2.25rem, 32px);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.smart-field-button[data-disabled] {
+  cursor: default;
+}
+
+.smart-field-button[data-hovered],
+.smart-field-button[data-pressed] {
+  background: var(--color-surface-subtle);
+}
+
+.smart-field-chevron {
+  inline-size: 0.45em;
+  block-size: 0.45em;
+  margin-block-start: -0.25em;
+  border-inline-end: 2px solid currentColor;
+  border-block-end: 2px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.smart-field-popover {
+  z-index: 20;
+  inline-size: max(var(--trigger-width, 0px), 10rem);
+  max-inline-size: calc(100vw - 24px);
+  max-block-size: min(18rem, 50vh);
+  overflow: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-overlay);
+}
+
+.smart-field-option {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.smart-field-option[data-hovered],
+.smart-field-option[data-focused],
+.smart-field-option[data-selected] {
+  background: var(--color-surface-subtle);
+}
+
+.smart-field-option[data-selected] {
+  box-shadow: inset 3px 0 var(--color-accent-border);
+}
+
+.smart-field-option[data-focus-visible] {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: -2px;
+}
+
+.smart-field-description,
+.smart-field-option-description,
+.smart-field-empty,
+.smart-field-error {
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.smart-field-empty {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+}
+
+.smart-field-error {
+  color: var(--color-danger);
+}
+
+.smart-field-empty-action {
+  justify-self: start;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.smart-field-empty-action[data-hovered] {
+  background: var(--color-surface-subtle);
+}

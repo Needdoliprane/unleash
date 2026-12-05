@@ -174,38 +174,36 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(statusBadge).toHaveClass("badge", "badge-success");
 
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(10);
-    expect(tabs[0]).toHaveAttribute("tabindex", "0");
-    expect(tabs[0]).toHaveAttribute("id", "space-tab-overview");
-    expect(tabs[0]).toHaveAttribute("aria-controls", "space-panel-overview");
-    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+    expect(tabs).toHaveLength(13);
+    expect(tabs[1]).toHaveAttribute("tabindex", "0");
+    expect(tabs[1]).toHaveAttribute("id", "space-tab-overview");
+    expect(tabs[1]).toHaveAttribute("aria-controls", "space-panel-overview");
+    expect(tabs[2]).toHaveAttribute("tabindex", "-1");
 
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAttribute("id", "space-panel-overview");
     expect(panel).toHaveAttribute("aria-labelledby", "space-tab-overview");
 
-    const firstTab = tabs[0] as HTMLElement;
+    const firstTab = tabs[1] as HTMLElement;
     firstTab.focus();
     fireEvent.keyDown(firstTab, { key: "ArrowDown" });
-    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
-    expect(tabs[1]).toHaveAttribute("tabindex", "0");
-    expect(tabs[0]).toHaveAttribute("tabindex", "-1");
-    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-workspaces");
+    expect(tabs[2]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[2]).toHaveAttribute("tabindex", "0");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-workflows");
 
     // La région aria-live de statut d'espace reste montée même hors Vue d'ensemble
     const liveStatus = screen.getByTestId("app-live-status");
     expect(liveStatus).toHaveAttribute("aria-live", "polite");
-    expect(liveStatus).toHaveTextContent(/Espace actif : Espaces de travail/i);
-    expect(container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])')).toHaveLength(
-      0,
-    );
+    expect(liveStatus).toHaveTextContent(/Espace actif : Workflows/i);
+
     expect(container.querySelectorAll("section[aria-labelledby]").length).toBeGreaterThanOrEqual(1);
 
-    fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
-    expect(tabs[9]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(tabs[2] as HTMLElement, { key: "End" });
+    expect(tabs[12]).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("app-live-status")).toHaveTextContent(/Espace actif : Paramètres/i);
 
-    fireEvent.keyDown(tabs[9] as HTMLElement, { key: "Home" });
+    fireEvent.keyDown(tabs[12] as HTMLElement, { key: "Home" });
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
 
     // Palette modale : ouverture depuis le bouton, Escape restaure le focus sur le déclencheur
@@ -237,16 +235,20 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     await user.click(
       within(reopened).getByRole("button", { name: /Aller à Atelier Compétences/i }),
     );
-    expect(tabs[5]).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Atelier Compétences" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     // Parcours des 10 espaces : zéro div[aria-labelledby] non-tabpanel, aria-live + badge IPC maintenus
     for (const tab of tabs) {
       await user.click(tab);
       expect(tab).toHaveAttribute("aria-selected", "true");
       expect(await banner.findByText(/Connexion locale · connecté/)).toHaveClass("badge-success");
-      expect(
-        container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])'),
-      ).toHaveLength(0);
+      expect(document.getElementById(tab.getAttribute("aria-controls") ?? "")).toHaveAttribute(
+        "role",
+        "tabpanel",
+      );
     }
   });
 
@@ -298,7 +300,8 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       <OverviewSpace transport={transport} onNavigateSpace={() => {}} />,
     );
 
-    expect(await screen.findByText(/3\s*\/\s*5.*50/)).toBeInTheDocument();
+    await user.click(await screen.findByText("Détails techniques du service"));
+    expect(await screen.findByText(/3\s*\/\s*5.*50/)).toBeVisible();
     // Aucun UUID par défaut ni "synchronized" fabriqué quand le daemon les omet
     expect(screen.getAllByText(/non renseigné/i).length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/synchronized/i)).not.toBeInTheDocument();
@@ -345,7 +348,6 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
   it("MissionsSpace : confirmation humaine décochée par défaut, brouillon préservé et payloads F004 exacts", async () => {
     const user = userEvent.setup();
-    let failFirstMessage = true;
     const transport = new FixtureTransport({
       queries: {
         ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
@@ -363,36 +365,55 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         ListConversations: okQuery([
           {
             conversation_id: AGGREGATE_ID,
+            mission_id: AGGREGATE_ID,
             title: "Fil N+2 / N+1 — Architecture",
-            n2_visibility: "visible_sans_lecture_llm",
-            messages: [{ message_id: "msg-1", author: "N+1 Leader", body: "Point d'avancement" }],
+            revision: 3,
           },
         ]),
+        GetConversation: okQuery({
+          messages: [
+            {
+              message_id: "msg-1",
+              author: "N+1 Leader",
+              body: "Point d'avancement",
+              visible_to_n2: true,
+            },
+          ],
+        }),
+        GetCommandReceipt: ({ payload }) =>
+          okQuery({
+            lineage_status: "current",
+            receipt: okReceipt(String(payload.command_id), AGGREGATE_ID, "accepted", 4),
+          }),
         ListDecisions: okQuery([
           { decision_id: "dec-1", title: "Clôture jalon", status: "pending", revision: 1 },
         ]),
         ListAlerts: okQuery([]),
       },
       commands: {
-        SendHumanMessage: ({ command_id, aggregate_id }) => {
-          if (failFirstMessage) {
-            return Promise.reject(
-              Object.assign(new Error("Coupure message"), {
-                code: "OutcomeUnknown",
-                retry_class: "after_reconciliation",
-              }),
-            );
-          }
-          return okReceipt(command_id, aggregate_id, "accepted", 4);
-        },
+        SendHumanMessage: () =>
+          Promise.reject(
+            Object.assign(new Error("Coupure message"), {
+              code: "OutcomeUnknown",
+              retry_class: "after_reconciliation",
+            }),
+          ),
         RecordMissionDecision: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 4),
       },
     });
 
     render(<MissionsSpace transport={transport} />);
-    expect(await screen.findByText(/Fil N\+2 \/ N\+1/)).toBeInTheDocument();
-    expect(screen.getByText(/visible sans lecture LLM/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Voir les échanges" }));
+    expect(await screen.findByDisplayValue(/Fil N\+2 \/ N\+1/)).toBeVisible();
+    expect(await screen.findByText("Point d'avancement")).toBeVisible();
+    await user.click(screen.getByText("Visibilité du message"));
+    expect(screen.getByText("Visible par N+2")).toBeVisible();
+    const openDecisions = screen.getByRole("button", { name: "Examiner une décision" });
+    await waitFor(() => {
+      expect(openDecisions).toBeEnabled();
+    });
+    await user.click(openDecisions);
 
     // La confirmation humaine est décochée par défaut et bloque le bouton tant qu'elle n'est pas cochée
     const confirmCheckbox = screen.getByRole("checkbox", {
@@ -412,17 +433,21 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(msgInput).toHaveValue("Valider le lot GUI");
     expect(screen.getByText(/Brouillon local non enregistré/i)).toBeInTheDocument();
 
-    // Une soumission réussie vide le brouillon et transmet le payload exact
-    failFirstMessage = false;
-    await user.click(screen.getByRole("button", { name: /Envoyer le message/i }));
+    // La lecture du reçu attendu confirme l'envoi initial et évite une nouvelle soumission.
+    expect(screen.getByRole("button", { name: /Envoyer le message/i })).toBeDisabled();
+    await user.click(
+      screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
+    );
     await waitFor(() => {
       expect(msgInput).toHaveValue("");
     });
-    expect(transport.commands("SendHumanMessage")[1]?.request.payload).toEqual({
+    expect(transport.commands("SendHumanMessage")).toHaveLength(1);
+    expect(transport.commands("SendHumanMessage")[0]?.request.payload).toEqual({
       body: "Valider le lot GUI",
       citations: [],
     });
 
+    await user.type(screen.getByLabelText("Motif de la décision"), "Critères vérifiés");
     await user.click(confirmCheckbox);
     expect(confirmDecisionBtn).toBeEnabled();
     await user.click(confirmDecisionBtn);
@@ -442,6 +467,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
   it("WorkflowsSpace : aligne CreateWorkflowDraft, SaveWorkflowDraft, ValidateWorkflowDraft et PublishWorkflowVersion sur F006", async () => {
     const user = userEvent.setup();
+    let draftId = "";
     const transport = new FixtureTransport({
       queries: {
         ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]),
@@ -466,16 +492,22 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
           text: "workflow demo {}",
           status: "draft",
         }),
-        GetWorkflowValidation: okQuery({
-          validation_report_id: VALIDATION_REPORT_ID,
-          status: "valid",
-          normalized_digest: NORMALIZED_DIGEST,
-          diagnostics: [],
-        }),
+        GetWorkflowValidation: () =>
+          okQuery({
+            project_id: PROJECT_ID,
+            draft_id: draftId,
+            draft_revision: 2,
+            validation_report_id: VALIDATION_REPORT_ID,
+            status: "valid",
+            normalized_digest: NORMALIZED_DIGEST,
+            diagnostics: [],
+          }),
       },
       commands: {
-        CreateWorkflowDraft: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "completed", 1),
+        CreateWorkflowDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, "completed", 1);
+        },
         SaveWorkflowDraft: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 2),
         ValidateWorkflowDraft: ({ command_id, aggregate_id }) =>
@@ -497,8 +529,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
-    expect(await screen.findByText(/wf\.demo@1/)).toBeInTheDocument();
+    expect(await screen.findByText("Wf demo · v1")).toBeInTheDocument();
 
+    await user.click(screen.getByText("Édition JSON avancée et contrôle des exécutions"));
     await user.click(screen.getByRole("button", { name: /Créer un brouillon workflow/i }));
     const createCmd = transport.commands("CreateWorkflowDraft")[0];
     expect(createCmd?.request.project_id).toBe(PROJECT_ID);
@@ -546,6 +579,8 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
   it("AutomationsSpace : zéro dérivation locale, GetSetupPreview réel, libellé live honnête avec confirmation", async () => {
     const user = userEvent.setup();
+    const HUMAN_STEP_ID = "00000000-0000-4000-8000-000000000311";
+    let automationDraftId = "";
     const transport = new FixtureTransport({
       queries: {
         ListGuidedTemplates: okQuery([
@@ -590,15 +625,38 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
             status: "waiting_human_step",
           },
         ]),
-        GetSetupPreview: okQuery({
-          preview_digest: NORMALIZED_DIGEST,
-          template_id: "template.reconcile-csv",
-          planned_effects: ["Création mission mécanique (aucun agent)"],
-        }),
+        GetAutomationDraft: ({ payload }) => {
+          expect(payload).toEqual({ draft_id: automationDraftId });
+          return okQuery({
+            draft_id: automationDraftId,
+            project_id: PROJECT_ID,
+            entry_id: "auto.eval",
+            origin_kind: "manual",
+            content_hash: NORMALIZED_DIGEST,
+            supported_modes: ["replay"],
+            state: "draft",
+            revision: 1,
+            created_by_principal_id: "fixture-user",
+            created_at_ms: 0,
+            updated_at_ms: 0,
+          });
+        },
+        GetSetupPreview: ({ payload }) =>
+          okQuery({
+            draft_id: payload.draft_id,
+            draft_revision: 1,
+            preview_digest: NORMALIZED_DIGEST,
+            template_id: "template.reconcile-csv",
+            planned_effects: ["Création mission mécanique (aucun agent)"],
+          }),
       },
       commands: {
         CreateGuidedSetupDraft: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 1),
+        CreateAutomationDraft: ({ command_id, aggregate_id }) => {
+          automationDraftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, "completed", 1);
+        },
         EvaluateAutomationDraft: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "accepted", 2),
         AcceptStep: ({ command_id, aggregate_id }) =>
@@ -607,8 +665,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await user.click(screen.getByText("Préparer les données CSV et évaluer une automatisation"));
     expect(await screen.findByText(/^Rapprocher deux fichiers CSV$/)).toBeInTheDocument();
-    expect(screen.getByText(/Mode non qualifié : custom_unqualified/i)).toBeInTheDocument();
+    await user.click(screen.getByText(/Autres gabarits disponibles/i));
+    expect(screen.getByText(/Mode non qualifié : custom_unqualified/i)).toBeVisible();
     expect(screen.getAllByText(/Workflow de développement/i).length).toBeGreaterThanOrEqual(2);
 
     // Étape 1 -> Enregistrer et continuer : ne dérive pas localement un mode différent du template
@@ -623,14 +683,46 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
     const previewRegion = await screen.findByTestId("setup-preview-panel");
     expect(previewRegion).toHaveAttribute("aria-live", "polite");
-    expect(previewRegion).toHaveTextContent(NORMALIZED_DIGEST);
+    await waitFor(() => {
+      expect(previewRegion).toHaveTextContent("Création mission mécanique (aucun agent)");
+    });
+    await user.click(
+      within(screen.getByTestId("guided-technical-details")).getByText("Détails techniques", {
+        exact: true,
+      }),
+    );
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(NORMALIZED_DIGEST);
 
-    // En cible fixture : bouton dry-run actif
+    // La préparation Q-20 ne suffit pas à autoriser une évaluation.
     const dryRunBtn = screen.getByRole("button", { name: "Lancer l'évaluation dry-run" });
+    expect(dryRunBtn).toBeDisabled();
+    expect(transport.commands("EvaluateAutomationDraft")).toHaveLength(0);
+
+    const dataTools = within(
+      screen.getByRole("region", {
+        name: "Automatisations, données CSV et supervision",
+      }),
+    );
+    await user.click(dataTools.getByText("Brouillon, publication et références avancées"));
+    await user.type(
+      dataTools.getByRole("combobox", { name: "Identifiant du brouillon" }),
+      "auto.eval",
+    );
+    await user.keyboard("{Escape}");
+    await user.click(dataTools.getByRole("button", { name: /Créer brouillon d'automatisation/i }));
+    await waitFor(() => {
+      expect(dryRunBtn).toBeEnabled();
+    });
     await user.click(dryRunBtn);
-    expect(transport.commands("EvaluateAutomationDraft")[0]?.request.payload).toMatchObject({
-      target: "fixture",
-      dry_run: true,
+    expect(transport.commands("EvaluateAutomationDraft")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: automationDraftId,
+      expected_revision: 1,
+      payload: {
+        target: "fixture",
+        dry_run: true,
+        explicit_real_target_confirmed: false,
+      },
     });
 
     // Passage en cible live : libellé honnête, alerte explicite, confirmation décochée bloquante
@@ -639,7 +731,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       name: "Lancer l'évaluation sur cible réelle (effets explicites)",
     });
     expect(liveEvalBtn).toBeDisabled();
-    expect(screen.getByRole("alert")).toHaveTextContent(/véritables effets externes/i);
+    expect(dataTools.getByRole("alert")).toHaveTextContent(/véritables effets externes/i);
 
     const liveConfirm = screen.getByRole("checkbox", {
       name: /Confirmer l'évaluation sur cible réelle/i,
@@ -654,8 +746,21 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       explicit_real_target_confirmed: true,
     });
 
-    await user.click(screen.getByRole("button", { name: /Reprendre après étape humaine/i }));
+    const acceptStep = dataTools.getByRole("button", { name: /Reprendre après étape humaine/i });
+    expect(acceptStep).toBeDisabled();
+    await user.type(
+      dataTools.getByRole("textbox", { name: "Identifiant de l’étape à accepter" }),
+      HUMAN_STEP_ID,
+    );
+    await user.type(dataTools.getByRole("spinbutton", { name: "Révision de l’étape" }), "4");
+    await user.click(acceptStep);
     expect(transport.commands("AcceptStep")).toHaveLength(1);
+    expect(transport.commands("AcceptStep")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: HUMAN_STEP_ID,
+      expected_revision: 4,
+      payload: { reason: "AUTOMATION_HUMAN_STEP_REQUIRED résolu par l'utilisateur" },
+    });
   });
 
   it("AgentsSpace : CreateAgent envoie mission/task revisions et contrôles ciblent des entités réelles", async () => {
@@ -710,8 +815,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       />,
     );
 
-    expect(await screen.findByText(/File des invocations/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Ajouter un agent" }));
+    await user.click(screen.getByText("Détails techniques de la tâche"));
     await user.type(screen.getByLabelText(/Identifiant de tâche \(task_id\)/i), ACTION_ID);
+    await user.type(screen.getByLabelText(/Révision de tâche/i), "1");
     await user.click(screen.getByRole("button", { name: /Créer agent/i }));
     expect(transport.commands("CreateAgent")[0]?.request).toMatchObject({
       project_id: PROJECT_ID,
@@ -724,10 +831,15 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       },
     });
 
-    await user.click(screen.getByRole("button", { name: /Pause mission/i }));
+    await user.click(screen.getByText("Exécutions et commandes d’agent"));
+    await user.click(await screen.findByRole("button", { name: /Pause mission/i }));
     expect(transport.commands("PauseMission")[0]?.request.aggregate_id).toBe(AGGREGATE_ID);
 
-    await user.click(screen.getByRole("button", { name: /Interrompre invocation/i }));
+    const interrupt = screen.getByRole("button", { name: /Interrompre invocation/i });
+    await waitFor(() => {
+      expect(interrupt).toBeEnabled();
+    });
+    await user.click(interrupt);
     expect(transport.commands("RequestInterruption")[0]?.request.aggregate_id).toBe(DISPATCH_ID);
   });
 
@@ -748,6 +860,15 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         SearchRoles: okQuery([
           { role_id: "role.verifier", version: 1, namespace: "project", status: "draft" },
         ]),
+        SearchKnowledge: okQuery({
+          items: [
+            {
+              entry_id: VALIDATION_REPORT_ID,
+              title: "create",
+              provenance: { source_kind: "discovery_receipt" },
+            },
+          ],
+        }),
       },
       commands: {
         CreateSkillDraft: ({ command_id, aggregate_id }) =>
@@ -762,19 +883,24 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<StudioSpace transport={transport} projectId={PROJECT_ID} />);
-    expect(await screen.findByText(/skill\.tdd/)).toBeInTheDocument();
+    expect(await screen.findByText("skill.tdd")).toBeInTheDocument();
     expect(screen.getByText(/role\.verifier/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Créer brouillon skill/i }));
+    await user.click(screen.getByText("Nouvelle compétence", { selector: "summary" }));
+    await user.click(screen.getByRole("button", { name: "Créer le brouillon" }));
     expect(transport.commands("CreateSkillDraft")).toHaveLength(1);
 
-    await user.click(screen.getByRole("button", { name: /Valider contrat skill/i }));
+    await user.click(screen.getByRole("button", { name: "Vérifier le brouillon" }));
     expect(transport.commands("ValidateSkill")).toHaveLength(1);
 
-    await user.click(screen.getByRole("button", { name: /Publier skill/i }));
+    await user.click(screen.getByRole("combobox", { name: "Reçu de découverte" }));
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "Création consignée" }));
+    await user.click(screen.getByRole("button", { name: "Publier la compétence" }));
     expect(transport.commands("PublishSkillVersion")).toHaveLength(1);
 
-    await user.click(screen.getByRole("button", { name: /Révoquer skill/i }));
+    await user.click(screen.getByText("Gérer skill.tdd · version 1", { selector: "summary" }));
+    await user.click(screen.getByRole("button", { name: "Révoquer la version" }));
     expect(transport.commands("RevokeSkillVersion")[0]?.request.aggregate_id).toBe(AGGREGATE_ID);
   });
 
@@ -819,6 +945,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         ListWorkspaces: okQuery([
           { workspace_id: "ws-core", repo_id: "repo-unleash", status: "ready" },
         ]),
+        ReadPolicySummary: okQuery({ global_policy: { policy_version: "v1" } }),
         BrowseResources: okQuery([]),
       },
       commands: {
@@ -844,9 +971,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       repo_id: "repo-unleash",
     });
 
-    await user.click(
-      screen.getByRole("button", { name: /Déclarer intention \(DeclareWorkIntent\)/i }),
-    );
+    await user.click(screen.getByText("Découvrir une ressource", { selector: "summary" }));
+    await user.type(screen.getByLabelText("Objectif"), "Vérifier provenance ADR-09");
+    await user.click(screen.getByRole("button", { name: "Enregistrer l’objectif" }));
     expect(transport.commands("DeclareWorkIntent")[0]?.request.payload).toMatchObject({
       category: "technical_resource",
       objective: "Vérifier provenance ADR-09",
@@ -855,9 +982,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       deadline_at: null,
     });
 
-    await user.click(
-      screen.getByRole("button", { name: /Lancer découverte \(DiscoverResources\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: "Lancer la recherche" }));
     const discoverReq = transport.commands("DiscoverResources")[0]?.request;
     expect(discoverReq?.payload).toMatchObject({
       intent_revision: 1,
@@ -866,7 +991,8 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       scope: { project_id: PROJECT_ID, repo_ids: ["repo-unleash"], registry_scopes: ["project"] },
     });
 
-    await user.click(screen.getByRole("button", { name: /Décision create\/new/i }));
+    await user.type(screen.getByLabelText("Motif de création"), "Ressource absente");
+    await user.click(screen.getByRole("button", { name: "Consigner la création d’une ressource" }));
     expect(transport.commands("RecordDiscoveryDecision")[0]?.request.payload).toMatchObject({
       purpose: "pre_creation",
       decision: "create",
@@ -876,10 +1002,15 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     unmount();
 
     render(<WorkspacesSpace transport={transport} diff={diff} reportAst={ast} />);
-    expect(await screen.findByText(/ws-core/)).toBeInTheDocument();
+    expect(await screen.findByText("ws-core", { selector: "strong" })).toBeVisible();
+    await user.click(await screen.findByText("Préparer une intégration", { selector: "summary" }));
+    await user.type(screen.getByRole("combobox", { name: "Branche cible" }), "unleash/managed-dev");
+    await user.click(
+      screen.getByText("Détails techniques de l’intégration", { selector: "summary" }),
+    );
     await user.type(screen.getByLabelText(/OID cible attendu/i), OID_HEX_B);
     await user.type(screen.getByLabelText(/ID Run workflow/i), ACTION_ID);
-    await user.click(screen.getByRole("button", { name: /Préparer intégration/i }));
+    await user.click(screen.getByRole("button", { name: "Préparer l’intégration" }));
     expect(transport.commands("PrepareIntegration")[0]?.request.payload).toMatchObject({
       repo_id: "repo-unleash",
       mission_id: AGGREGATE_ID,
@@ -966,7 +1097,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
-    expect(await screen.findByText(/ligne paginée 1/)).toBeInTheDocument();
+    const history = await screen.findByText("Historique du terminal", { selector: "summary" });
+    await user.click(history);
+    if (history.parentElement === null) throw new Error("L’historique doit être dépliable.");
+    expect(await within(history.parentElement).findByText(/ligne paginée 1/)).toBeVisible();
     expect(transport.queries("ReadTerminalLog")[0]?.request.payload).toEqual({
       terminal_id: TERMINAL_ID,
       after_offset: 0,
@@ -1010,7 +1144,14 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     );
 
     // Réconciliation manuelle exacte
-    await user.click(screen.getByRole("button", { name: /Réconcilier action inconnue/i }));
+    await user.click(screen.getByText(/^Actions à réconcilier/u, { selector: "summary" }));
+    const reconcile = screen.getByRole("button", { name: "Enregistrer le constat" });
+    expect(reconcile).toBeDisabled();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Issue constatée" }),
+      "confirmed_failure_no_effect",
+    );
+    await user.click(reconcile);
     expect(transport.commands("ReconcileAction")[0]?.request).toMatchObject({
       aggregate_id: ACTION_ID,
       expected_revision: 4,
@@ -1022,15 +1163,15 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // Disposition humaine explicite (jamais "observed_uncertain")
     const resolveCheckbox = screen.getByRole("checkbox", {
-      name: /Confirmer la disposition humaine ResolveActionOutcome/i,
+      name: "Confirmer la décision. L’issue enregistrée reste inconnue.",
     });
     const resolveBtn = screen.getByRole("button", {
-      name: /Résoudre issue \(ResolveActionOutcome\)/i,
+      name: "Enregistrer la décision",
     });
     expect(resolveCheckbox).not.toBeChecked();
     expect(resolveBtn).toBeDisabled();
     await user.selectOptions(
-      screen.getByLabelText(/Disposition humaine \(ResolveActionOutcome\)/i),
+      screen.getByRole("combobox", { name: "Décision humaine" }),
       "abandon_effect",
     );
     await user.click(resolveCheckbox);
@@ -1042,6 +1183,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
   });
 
   it("TerminalsSpace : désactive ReconcileAction / ReconcileProcess / ResolveActionOutcome sans cible réelle", async () => {
+    const user = userEvent.setup();
     const emptyRecoveryTransport = new FixtureTransport({
       queries: {
         ListProjects: okQuery([]),
@@ -1051,14 +1193,11 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<TerminalsSpace transport={emptyRecoveryTransport} terminal={M0_TERMINAL_INITIAL} />);
-    expect(
-      await screen.findByText(/Aucune action en issue inconnue en attente/i),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Réconcilier action inconnue/i })).toBeDisabled();
+    await user.click(screen.getByText(/^Actions à réconcilier/u, { selector: "summary" }));
+    expect(await screen.findByText(/Aucune action en issue inconnue en attente/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Enregistrer le constat" })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Réconcilier processus/i })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: /Résoudre issue \(ResolveActionOutcome\)/i }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Enregistrer la décision" })).toBeDisabled();
   });
 
   it("ConnectorsSpace : Google Drive / OneDrive / Notion, OAuth PKCE, portées et sync delta", async () => {
@@ -1098,16 +1237,17 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<ConnectorsSpace transport={transport} projectId={PROJECT_ID} />);
-    const accountsRegion = screen.getByRole("region", { name: /Comptes connectés/i });
+    const accountsRegion = screen.getByRole("region", { name: "Comptes documentaires connectés" });
     expect(await within(accountsRegion).findByText("Google Drive")).toBeInTheDocument();
     expect(within(accountsRegion).getByText("OneDrive")).toBeInTheDocument();
     expect(within(accountsRegion).getByText("Notion")).toBeInTheDocument();
-    expect(within(accountsRegion).getByText("user_action_required")).toBeInTheDocument();
+    expect(within(accountsRegion).getByText("Autorisation attendue")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Connecter compte OAuth PKCE/i }));
+    await user.click(screen.getByText("Ajouter un compte", { selector: "summary" }));
+    await user.click(screen.getByRole("button", { name: "Connecter le compte" }));
     expect(transport.commands("ConnectAccount")).toHaveLength(1);
 
-    await user.click(screen.getByRole("button", { name: /Synchronisation delta/i }));
+    await user.click(screen.getByRole("button", { name: "Synchroniser les documents" }));
     expect(transport.commands("RefreshResource")).toHaveLength(1);
   });
 
@@ -1141,7 +1281,8 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       />,
     );
     expect(await screen.findByText(/Rapport M5/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Demander réparation séparée/i }));
+    await user.click(screen.getByText("Réparation d’automatisation", { selector: "summary" }));
+    await user.click(screen.getByRole("button", { name: "Demander une réparation" }));
     expect(transport.commands("RepairAutomation")).toHaveLength(1);
   });
 
@@ -1201,18 +1342,30 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(await screen.findByRole("heading", { name: "Profils de modèles" })).toBeInTheDocument();
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
 
-    // Onglet AI-Guard & Isolation : lit effective_isolation_mode === "strict"
-    await user.click(screen.getByRole("button", { name: /AI-Guard & Isolation/i }));
-    expect(
-      await screen.findByText(/strict \(confinement OS Seatbelt\/bubblewrap\)/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/Pool : 5\/50/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
+    const isolation = screen.getByRole("region", { name: "Mode d’isolation" });
+    expect(await within(isolation).findByText("Strict · confinement OS")).toBeVisible();
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
 
+    await user.click(screen.getByRole("button", { name: "Appliquer le mode strict" }));
+    expect(transport.commands("SetPolicy")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: PROJECT_ID,
+      payload: {
+        scope_kind: "project",
+        scope_id: PROJECT_ID,
+        isolation_mode: "strict",
+      },
+    });
+
+    await user.selectOptions(screen.getByLabelText(/Mode d'isolation cible/i), "standard");
+    expect(screen.getByRole("button", { name: "Appliquer le mode standard" })).toBeVisible();
+
     // SetSettings user/default doit envoyer aggregate_id = authority_generation et revision lue
-    await user.click(
-      screen.getByRole("button", { name: /Enregistrer limite pool \(SetSettings\)/i }),
-    );
+    await user.click(screen.getByRole("tab", { name: "Budgets & Capacité" }));
+    const capacity = screen.getByRole("region", { name: "Capacité des exécutions" });
+    expect(await within(capacity).findByText("5 / 50")).toBeVisible();
+    await user.click(within(capacity).getByRole("button", { name: "Enregistrer la capacité" }));
     expect(transport.commands("SetSettings")[0]?.request).toMatchObject({
       project_id: null,
       aggregate_id: AUTHORITY_GENERATION,
@@ -1221,6 +1374,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         scope_kind: "user",
         scope_id: "default",
         patch: {
+          confirm_retention_shortening: false,
           execution_pool: {
             max_active_executions: 5,
             control_reserve_mode: "soft",
@@ -1233,28 +1387,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       },
     });
 
-    await user.click(screen.getByRole("button", { name: /Appliquer isolation strict/i }));
-    expect(transport.commands("SetPolicy")[0]?.request).toMatchObject({
-      project_id: PROJECT_ID,
-      aggregate_id: PROJECT_ID,
-      payload: {
-        scope_kind: "project",
-        scope_id: PROJECT_ID,
-        isolation_mode: "strict",
-      },
-    });
-
-    await user.selectOptions(screen.getByLabelText(/Mode d'isolation cible/i), "standard");
-    expect(
-      screen.getByRole("button", { name: /Appliquer isolation standard \(SetPolicy\)/i }),
-    ).toBeInTheDocument();
-
-    // Onglet Secrets natifs : déclencheur BeginSecretImport uniquement
-    await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));
+    await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
+    await user.click(screen.getByRole("button", { name: "Coffre de secrets" }));
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
-    await user.click(
-      screen.getByRole("button", { name: /Ouvrir saisie native OS \(BeginSecretImport\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: "Importer un secret" }));
     expect(transport.commands("BeginSecretImport")).toHaveLength(1);
     expect(await screen.findByTestId("settings-command-feedback")).toHaveTextContent(/accepted/);
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
@@ -1286,9 +1422,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // Test dans SettingsSpace (Maintenance) : tiroir structuré avec validation JSON et garde destructive
     const firstRender = render(<SettingsSpace transport={transport} />);
-    await user.click(screen.getByRole("button", { name: /Maintenance & Daemon/i }));
+    await user.click(screen.getByRole("tab", { name: "Système & Sauvegardes" }));
+    await user.click(screen.getByRole("button", { name: "Maintenance" }));
 
-    await user.click(screen.getByText(/Parité catalogue/i));
+    await user.click(screen.getByText("Commandes avancées", { selector: "summary" }));
 
     // Cliquer un verbe destructif (PurgeHistory) ouvre l'inspecteur sans lancer de commande aveugle
     await user.click(screen.getByRole("button", { name: /PurgeHistory \(op_purge_history\)/i }));
@@ -1309,7 +1446,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // Test SubscribeEvents via Activity drawer (reste ouvert et reçoit les notifications jusqu'à Arrêter)
     render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
-    await user.click(screen.getByText(/Parité catalogue/i));
+    await user.click(screen.getByText("Commandes avancées", { selector: "summary" }));
     await user.click(
       screen.getByRole("button", { name: /SubscribeEvents \(op_subscribe_events\)/i }),
     );
@@ -1352,7 +1489,8 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     loadingTransport.hold("ListConversations");
 
     const { unmount } = render(<MissionsSpace transport={loadingTransport} />);
-    const convRegion = screen.getByRole("region", { name: "Conversations structurées" });
+    await userEvent.click(screen.getByRole("button", { name: "Voir les échanges" }));
+    const convRegion = screen.getByRole("region", { name: "Échanges de mission" });
     expect(within(convRegion).getByRole("status")).toHaveTextContent(/Chargement/i);
     await act(async () => {
       await loadingTransport.release("ListConversations");
@@ -1361,7 +1499,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     unmount();
 
     const studioEmpty = render(<StudioSpace transport={loadingTransport} projectId={PROJECT_ID} />);
-    expect(await screen.findByText(/Aucun skill/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Aucune compétence/i)).toBeInTheDocument();
     studioEmpty.unmount();
 
     const disconnectedTransport = new FixtureTransport({});

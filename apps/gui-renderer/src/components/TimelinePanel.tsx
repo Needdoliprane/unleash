@@ -24,6 +24,7 @@ type TimelinePanelProps = {
   transport?: TransportAdapter;
   enabled?: boolean;
   demoMode?: boolean;
+  compact?: boolean;
   connectionStatus?: ConnectionStatusLabel;
   projectId?: string | null;
   totalEvents?: number;
@@ -34,13 +35,82 @@ type TimelinePanelProps = {
   refreshSignal?: number;
 };
 
+const eventLabel = new Map([
+  ["RunCreated", "Exécution préparée"],
+  ["RunStarted", "Exécution démarrée"],
+  ["RunPaused", "Exécution mise en pause"],
+  ["RunResumed", "Exécution reprise"],
+  ["RunCancelled", "Exécution annulée"],
+  ["RunCompleted", "Exécution terminée"],
+  ["WorkflowDraftCreated", "Brouillon créé"],
+  ["WorkflowDraftValidated", "Brouillon vérifié"],
+  ["WorkflowVersionPublished", "Version publiée"],
+  ["MissionCreated", "Mission créée"],
+  ["MissionAssigned", "Mission attribuée"],
+  ["ProviderProfileConfigured", "Profil de modèle configuré"],
+  ["ProjectCreated", "Projet créé"],
+  ["ProjectRevised", "Projet mis à jour"],
+]);
+
+const relativeTime = new Intl.RelativeTimeFormat("fr", { numeric: "auto" });
+const eventDate = new Intl.DateTimeFormat("fr", { dateStyle: "medium", timeStyle: "short" });
+
+function TimelineEventCaption({ item, compact }: { item: TimelineEventItem; compact: boolean }) {
+  const { event_type: eventType, occurred_at: date } = item.envelope;
+  const badgeClass =
+    item.severity === "danger"
+      ? "badge-danger"
+      : item.severity === "attention"
+        ? "badge-attention"
+        : "";
+  if (!compact) {
+    return (
+      <>
+        <span className="workflow-timeline-caption">{item.summary}</span>
+        <span className={`badge ${badgeClass}`}>{item.envelope.sensitivity}</span>
+      </>
+    );
+  }
+  const timestamp = Date.parse(date);
+  const elapsedMinutes = Math.round((timestamp - Date.now()) / 60_000);
+  const when = Number.isFinite(timestamp)
+    ? Math.abs(elapsedMinutes) < 60
+      ? relativeTime.format(elapsedMinutes, "minute")
+      : Math.abs(elapsedMinutes) < 24 * 60
+        ? relativeTime.format(Math.round(elapsedMinutes / 60), "hour")
+        : eventDate.format(timestamp)
+    : null;
+  const name =
+    eventLabel.get(eventType) ??
+    eventType.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/_/g, " ");
+  return (
+    <>
+      <span className="workflow-timeline-caption" title={name}>
+        <span aria-hidden="true" className="workflow-event-dot" data-severity={item.severity} />
+        {name}
+      </span>
+      {when ? (
+        <time
+          className="workflow-timeline-time"
+          title={eventDate.format(timestamp)}
+          dateTime={date}
+        >
+          {when}
+        </time>
+      ) : null}
+    </>
+  );
+}
+
 function DemoTimelinePanel({
+  compact,
   totalEvents,
   pageSize,
   laggingCount,
   selectedEventId,
   onSelectEvent,
 }: {
+  compact: boolean;
   totalEvents: number;
   pageSize: number;
   laggingCount: number | null;
@@ -91,18 +161,34 @@ function DemoTimelinePanel({
   const canNext = pageOffset + pageSize < totalEvents;
 
   return (
-    <section className="panel-card" aria-labelledby="timeline-panel-title">
+    <section
+      className={compact ? "panel-card workflow-timeline" : "panel-card"}
+      aria-labelledby="timeline-panel-title"
+    >
       <div className="panel-header">
         <div>
           <h2 id="timeline-panel-title" className="panel-title">
-            Timeline des événements ({totalEvents.toLocaleString("fr-FR")} total, page de{" "}
-            {page.items.length})
+            {compact
+              ? "Journal du projet"
+              : `Timeline des événements (${totalEvents.toLocaleString("fr-FR")} total, page de ${String(page.items.length)})`}
           </h2>
           <div className="header-meta" style={{ marginTop: "6px" }}>
-            <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
-            <span className="badge">
-              Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
-            </span>
+            {compact ? (
+              <details className="workflow-timeline-details">
+                <summary>État du journal</summary>
+                <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
+                <span className="badge">
+                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                </span>
+              </details>
+            ) : (
+              <>
+                <span className="badge mono">Curseur : seq {page.cursor.sequence}</span>
+                <span className="badge">
+                  Fenêtre : {pageOffset + 1}..{Math.min(totalEvents, pageOffset + pageSize)}
+                </span>
+              </>
+            )}
             {laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
                 Flux retardé : {laggingCount} en attente
@@ -187,22 +273,7 @@ function DemoTimelinePanel({
                     onSelectEvent(item);
                   }}
                 >
-                  <span
-                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                  >
-                    {item.summary}
-                  </span>
-                  <span
-                    className={`badge ${
-                      item.severity === "danger"
-                        ? "badge-danger"
-                        : item.severity === "attention"
-                          ? "badge-attention"
-                          : ""
-                    }`}
-                  >
-                    {item.envelope.sensitivity}
-                  </span>
+                  <TimelineEventCaption item={item} compact={compact} />
                 </button>
               </div>
             );
@@ -241,15 +312,18 @@ function DemoTimelinePanel({
             Fin ({totalEvents.toLocaleString("fr-FR").replace(/[\u202f\u00a0]/g, " ")})
           </Button>
         </div>
-        <span className="mono">
-          Cache borné : {page.items.length} / {pageSize} max par page
-        </span>
+        {compact ? null : (
+          <span className="mono">
+            Cache borné : {page.items.length} / {pageSize} max par page
+          </span>
+        )}
       </div>
     </section>
   );
 }
 
 function ConnectedTimelinePanel({
+  compact,
   transport,
   enabled,
   connectionStatus,
@@ -260,6 +334,7 @@ function ConnectedTimelinePanel({
   onSelectEvent,
   refreshSignal,
 }: {
+  compact: boolean;
   transport: TransportAdapter | undefined;
   enabled: boolean;
   connectionStatus: ConnectionStatusLabel;
@@ -528,24 +603,41 @@ function ConnectedTimelinePanel({
   const countLabel =
     nextCursor !== null ? `${String(items.length)}+ affichés` : String(items.length);
 
+  const metadata = (
+    <>
+      <span className="badge mono">
+        Curseur : seq {connectionStatus === "connected" ? String(watermarkSeq) : "—"}
+      </span>
+      {activityRead.state === "ready" ? (
+        <span className="badge mono">
+          Runs : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
+          {String(activityRead.data.activeTerminals)} · Issues inconnues :{" "}
+          {String(activityRead.data.unknownOutcomeActions)}
+        </span>
+      ) : null}
+    </>
+  );
+
   return (
-    <section className="panel-card" aria-labelledby="timeline-panel-title">
+    <section
+      className={compact ? "panel-card workflow-timeline" : "panel-card"}
+      aria-labelledby="timeline-panel-title"
+    >
       <div className="panel-header">
         <div>
           <h2 id="timeline-panel-title" className="panel-title">
-            Timeline des événements ({countLabel})
+            {compact ? "Journal du projet" : `Timeline des événements (${countLabel})`}
           </h2>
           <div className="header-meta" style={{ marginTop: "6px" }}>
-            <span className="badge mono">
-              Curseur : seq {connectionStatus === "connected" ? String(watermarkSeq) : "—"}
-            </span>
-            {activityRead.state === "ready" ? (
-              <span className="badge mono">
-                Runs : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
-                {String(activityRead.data.activeTerminals)} · Issues inconnues :{" "}
-                {String(activityRead.data.unknownOutcomeActions)}
-              </span>
-            ) : null}
+            {compact ? (
+              <details className="workflow-timeline-details">
+                <summary>État du journal</summary>
+                <span className="badge">{countLabel} événements</span>
+                {metadata}
+              </details>
+            ) : (
+              metadata
+            )}
             {connectionStatus === "disconnected" || activeStreamStatus === "disconnected" ? (
               <span className="badge badge-danger" role="status">
                 Flux interrompu
@@ -680,22 +772,7 @@ function ConnectedTimelinePanel({
                       onSelectEvent(item);
                     }}
                   >
-                    <span
-                      style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                    >
-                      {item.summary}
-                    </span>
-                    <span
-                      className={`badge ${
-                        item.severity === "danger"
-                          ? "badge-danger"
-                          : item.severity === "attention"
-                            ? "badge-attention"
-                            : ""
-                      }`}
-                    >
-                      {item.envelope.sensitivity}
-                    </span>
+                    <TimelineEventCaption item={item} compact={compact} />
                   </button>
                 </div>
               );
@@ -731,9 +808,11 @@ function ConnectedTimelinePanel({
             Page suivante
           </Button>
         </div>
-        <span className="mono">
-          Cache borné : {items.length} / {pageSize} max par page
-        </span>
+        {compact ? null : (
+          <span className="mono">
+            Cache borné : {items.length} / {pageSize} max par page
+          </span>
+        )}
       </div>
     </section>
   );
@@ -743,6 +822,7 @@ export function TimelinePanel({
   transport,
   enabled = true,
   demoMode = false,
+  compact = false,
   connectionStatus = "connected",
   projectId = null,
   totalEvents = 100_000,
@@ -755,6 +835,7 @@ export function TimelinePanel({
   if (demoMode) {
     return (
       <DemoTimelinePanel
+        compact={compact}
         totalEvents={totalEvents}
         pageSize={pageSize}
         laggingCount={laggingCount}
@@ -766,6 +847,7 @@ export function TimelinePanel({
 
   return (
     <ConnectedTimelinePanel
+      compact={compact}
       transport={transport}
       enabled={enabled}
       connectionStatus={connectionStatus}

@@ -864,7 +864,7 @@
                 "additionalProperties": false,
                 "required": [
                   "profile_id", "profile_version", "profile_version_ref",
-                  "provider_kind", "model", "qualification"
+                  "provider_kind", "model", "data_locality", "qualification"
                 ],
                 "properties": {
                   "profile_id": { "$ref": "#/$defs/provider_profile_id" },
@@ -874,6 +874,10 @@
                     "enum": ["openai", "anthropic", "lmstudio", "ollama", "llama_cpp", "openai_compatible"]
                   },
                   "model": { "type": "string", "minLength": 1 },
+                  "data_locality": {
+                    "$ref": "urn:ovpt:unleash:ipc-command:2#/$defs/set_provider_profile/properties/locality",
+                    "description": "Contrainte de localité déclarée pour la version listée."
+                  },
                   "qualification": { "const": "required" }
                 }
               }

@@ -184,7 +184,20 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
           },
         ]),
         SearchAutomations: okQuery([]),
-        ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
+        ListProviderProfiles: okQuery({
+          profiles: [
+            {
+              profile_id: "00000000-0000-4000-8000-000000000209",
+              profile_version_ref: "prof-ancien",
+              provider_kind: "ollama",
+              model: "Modèle du rapprochement",
+              profile_version: 1,
+              data_locality: "local_only",
+              qualification: "qualified",
+            },
+          ],
+          next_after_profile_id: null,
+        }),
         GetGuidedSetupDraft: () =>
           Promise.resolve(
             okQuery(
@@ -243,7 +256,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       />,
     );
 
-    const budgetInput = await screen.findByLabelText(/Budget maximal/i);
+    await user.click(screen.getByText("Détails techniques", { exact: true }));
+    const budgetInput = await screen.findByRole("textbox", { name: /Budget maximal/i });
     await waitFor(() => {
       expect(budgetInput).toHaveValue("500000");
     });
@@ -256,8 +270,12 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await user.click(screen.getByRole("button", { name: /Étape 2/i }));
     expect(await screen.findByLabelText(/Critères de fin/i)).toHaveValue("Critère 1\nCritère 2");
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
-    const profileInput = await screen.findByLabelText(/Profil fournisseur/i);
-    await user.clear(profileInput);
+    const profileInput = await screen.findByRole("combobox", { name: "Profil fournisseur" });
+    await waitFor(() => {
+      expect(profileInput).toHaveValue("Modèle du rapprochement");
+    });
+    await user.click(screen.getByRole("button", { name: "Effacer Profil fournisseur" }));
+    expect(profileInput).toHaveValue("");
 
     await user.click(screen.getByRole("button", { name: /^Sauvegarder le brouillon$/i }));
     await waitFor(() => {
@@ -286,7 +304,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       />,
     );
 
-    const reloadedBudget = await screen.findByLabelText(/Budget maximal/i);
+    await user.click(screen.getByText("Détails techniques", { exact: true }));
+    const reloadedBudget = await screen.findByRole("textbox", { name: /Budget maximal/i });
     await waitFor(() => {
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 2/i);
     });
@@ -294,7 +313,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     expect(screen.getByLabelText(/Paramètres JSON/i)).toHaveValue("{}");
     expect(screen.getByLabelText(/Références de politique/i)).toHaveValue("");
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
-    expect(await screen.findByLabelText(/Profil fournisseur/i)).toHaveValue("");
+    expect(await screen.findByRole("combobox", { name: "Profil fournisseur" })).toHaveValue("");
   });
 
   it("NATIVE-GUI-001 / A04-005 : refuse tout faux completed sans canal natif OS, lie le même identifiant et nettoie namespace/purpose", async () => {
@@ -347,14 +366,15 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
     render(<SettingsSpace transport={transportWithNative} initialSubView="secrets" />);
 
-    const nsInput = await screen.findByLabelText(/Namespace cible/i);
-    const purposeInput = screen.getByLabelText(/Usage \(purpose\)/i);
+    await user.click(screen.getByText("Paramètres avancés de l’import", { selector: "summary" }));
+    const nsInput = screen.getByRole("textbox", { name: "Espace de noms" });
+    const purposeInput = screen.getByRole("textbox", { name: "Usage" });
     await user.clear(nsInput);
     await user.type(nsInput, "  providers.openai  ");
     await user.clear(purposeInput);
     await user.type(purposeInput, "   ");
 
-    const beginBtn = await screen.findByRole("button", { name: /Ouvrir saisie native OS/i });
+    const beginBtn = screen.getByRole("button", { name: "Importer un secret" });
     await user.click(beginBtn);
 
     const statusBox = await screen.findByTestId("native-secret-status");
@@ -393,7 +413,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       target_id: secondBegin?.aggregate_id,
     });
     expect(screen.getByTestId("native-secret-status")).toHaveTextContent(
-      /Référence opaque enregistrée/i,
+      "Référence enregistrée dans le coffre.",
     );
   });
 
@@ -601,6 +621,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       <App transport={transport} agentCount={2} eventTotalCount={5} diffLineCount={5} />,
     );
     const minimalCard = await screen.findByTestId("read-only-recovery-card");
+    expect(minimalCard).toBeVisible();
     await waitFor(() => {
       expect(minimalCard).toHaveTextContent(/mode=read_only_recovery/i);
       expect(minimalCard).toHaveTextContent(/reason=journal_corrompu_minimal/i);
@@ -619,26 +640,39 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       );
       expect(recoveryCard).toHaveTextContent(/arrêtez ce daemon et redémarrez-le/i);
     });
+    expect(recoveryCard).toBeVisible();
+    await user.click(
+      within(recoveryCard).getByRole("button", { name: "Ouvrir Activité et sauvegardes" }),
+    );
+    expect(screen.getByRole("tab", { name: /^Activité/u })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(recoveryCard).toBeVisible();
     expect(screen.queryByText(/dès le passage du daemon à l'état/i)).not.toBeInTheDocument();
     unmount();
 
     // Sauvegarde invalide : badge Invalide, bouton Restaurer désactivé, chemin interne masqué (`A04-111`)
     const onMutation = vi.fn();
     render(<TerminalsSpace transport={transport} onMutation={onMutation} />);
-    await user.type(await screen.findByLabelText(/Ou saisir ID sauvegarde/i), BACKUP_ID);
-    await user.click(screen.getByRole("button", { name: /^Valider sauvegarde$/i }));
+    await user.click(screen.getByText("Sauvegardes et restauration", { selector: "summary" }));
+    await user.click(
+      await screen.findByText("Choisir une sauvegarde par identifiant", { selector: "summary" }),
+    );
+    await user.type(screen.getByRole("textbox", { name: "Identifiant de sauvegarde" }), BACKUP_ID);
+    await user.click(screen.getByRole("button", { name: "Valider la sauvegarde" }));
 
     const summary = await screen.findByTestId("selected-backup-summary");
-    expect(summary).toHaveTextContent(/Invalide/);
-    expect(summary).toHaveTextContent(/\[chemin interne\]/);
+    expect(await within(summary).findByText("Invalide")).toBeVisible();
+    expect(within(summary).getByText(/\[chemin interne\]/u)).toBeVisible();
     expect(summary).not.toHaveTextContent(/\/Users\/louis\/private\/secret\.db/);
-    expect(screen.getByRole("button", { name: /^Restaurer sauvegarde$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restaurer la sauvegarde" })).toBeDisabled();
   });
 
   it("GUI-005 / A04-017 : tous les aria-controls des 10 onglets résolvent vers un tabpanel présent dans le DOM", () => {
     render(<App demoMode agentCount={4} eventTotalCount={10} diffLineCount={10} />);
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(10);
+    expect(tabs).toHaveLength(13);
     for (const tab of tabs) {
       const targetId = tab.getAttribute("aria-controls");
       expect(targetId).toBeTruthy();
@@ -667,6 +701,9 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
   it("GUI-008 / A04-003 / A04-004 / A04-103 : inspecte le rapport de validation workflow, invalide sur édition, bloque la publication invalide et classe OutcomeUnknown sur PauseRun", async () => {
     const user = userEvent.setup();
     let validationStatus: "invalid" | "valid" = "invalid";
+    let createdDraftId = "";
+    let reportDraftId: string | null = null;
+    let reportRevision = 1;
     let pauseAttempt = 0;
     let triggerOutcomeUnknown = false;
     let currentRunRevision = 1;
@@ -701,6 +738,9 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
               validationStatus === "invalid"
                 ? {
                     validation_report_id: VAL_REPORT_ID,
+                    project_id: PROJECT_ID,
+                    draft_id: reportDraftId ?? createdDraftId,
+                    draft_revision: reportRevision,
                     status: "invalid",
                     normalized_digest: DIGEST_A,
                     diagnostics: [
@@ -715,6 +755,9 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
                   }
                 : {
                     validation_report_id: VAL_REPORT_ID,
+                    project_id: PROJECT_ID,
+                    draft_id: reportDraftId ?? createdDraftId,
+                    draft_revision: reportRevision,
                     status: "valid",
                     normalized_digest: DIGEST_B,
                     diagnostics: [],
@@ -731,8 +774,12 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
           Promise.resolve(okQuery({ found: true, command_id: payload.command_id })),
       },
       commands: {
-        CreateWorkflowDraft: (req) => okReceipt(req.command_id, WF_DRAFT_ID, 1),
-        SaveWorkflowDraft: (req) => okReceipt(req.command_id, WF_DRAFT_ID, 2),
+        CreateWorkflowDraft: (req) => {
+          createdDraftId = req.aggregate_id;
+          return okReceipt(req.command_id, createdDraftId, 1);
+        },
+        SaveWorkflowDraft: (req) =>
+          okReceipt(req.command_id, req.aggregate_id, req.expected_revision + 1),
         ValidateWorkflowDraft: (req) =>
           okReceipt(
             req.command_id,
@@ -770,7 +817,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     render(<WorkflowsSpace transport={transport} />);
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
 
-    // Créer puis valider un brouillon invalide -> erreur visible, Publier version bloqué
+    await user.click(screen.getByText("Édition JSON avancée et contrôle des exécutions"));
+    // Créer puis valider un brouillon invalide : le diagnostic doit rester visible.
     await user.click(await screen.findByRole("button", { name: /Créer un brouillon workflow/i }));
     await waitFor(() => {
       expect(transport.commands("CreateWorkflowDraft")).toHaveLength(1);
@@ -782,8 +830,18 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     expect(reportBox).toHaveTextContent(/WF_MISSING_STEP/);
     expect(screen.getByRole("button", { name: /^Publier version$/i })).toBeDisabled();
 
-    // Correction -> validation valide -> simulation déterministe réussie
+    // Un rapport valide sur un autre brouillon ne vaut pas validation ici.
     validationStatus = "valid";
+    reportDraftId = WF_DRAFT_ID;
+    await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
+    expect(
+      await screen.findByText(/Le rapport ne correspond pas à la révision du brouillon/i),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Publier version$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Simuler \(fixtures\)/i })).toBeDisabled();
+
+    // Le rapport valide du brouillon affiché rend la simulation disponible.
+    reportDraftId = null;
     await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
     await waitFor(() => {
       expect(screen.getByTestId("workflow-validation-report")).toHaveTextContent(/Valide/);
@@ -798,24 +856,51 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     expect(simBox).toHaveTextContent(/Simulation déterministe/i);
 
     // Modifier le source réinitialise validationReportId + normalizedDigest et bloque Publier
-    const sourceTextarea = screen.getByLabelText(/Définition JSON AST workflow/i);
-    fireEvent.change(sourceTextarea, { target: { value: '{"edited":true}' } });
+    const sourceTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: /Définition JSON AST workflow/i,
+    });
+    const updatedSource = sourceTextarea.value.replace('"workflow sample"', '"workflow corrigé"');
+    fireEvent.change(sourceTextarea, { target: { value: updatedSource } });
     expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
     expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
     expect(publishBtn).toBeDisabled();
 
-    // Revalider puis SaveWorkflowDraft réinitialise également rapport + digest périmés
-    await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
+    // L’édition non sauvegardée ne doit pas valider l’ancienne révision.
+    const validateBtn = screen.getByRole("button", { name: /Valider brouillon/i });
+    expect(validateBtn).toBeDisabled();
+    await user.click(validateBtn);
+    expect(transport.commands("ValidateWorkflowDraft")).toHaveLength(3);
+
+    const saveBtn = screen.getByRole("button", { name: /Sauvegarder brouillon/i });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(validateBtn).toBeEnabled();
+    });
+    expect(transport.commands("SaveWorkflowDraft")[0]?.request).toMatchObject({
+      aggregate_id: createdDraftId,
+      expected_revision: 1,
+      payload: { text: updatedSource },
+    });
+    expect(publishBtn).toBeDisabled();
+
+    reportRevision = 2;
+    await user.click(validateBtn);
     await waitFor(() => {
       expect(publishBtn).toBeEnabled();
     });
-    await user.click(screen.getByRole("button", { name: /Sauvegarder brouillon/i }));
-    await waitFor(() => {
-      expect(transport.commands("SaveWorkflowDraft")).toHaveLength(1);
+    expect(transport.commands("ValidateWorkflowDraft").at(-1)?.request.payload).toMatchObject({
+      draft_id: createdDraftId,
+      draft_revision: 2,
     });
-    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
-    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
-    expect(publishBtn).toBeDisabled();
+
+    // Une nouvelle sauvegarde invalide la preuve, même si le texte n’a pas changé.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(transport.commands("SaveWorkflowDraft")[1]?.request.expected_revision).toBe(2);
+      expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
+      expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
+      expect(publishBtn).toBeDisabled();
+    });
 
     // PauseRun retente automatiquement après RevisionConflict
     await user.click(screen.getByRole("button", { name: /^Pause Run$/i }));
@@ -837,10 +922,15 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await waitFor(() => {
       expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
     });
+    expect(transport.queries("GetCommandReceipt")[0]?.request.payload.command_id).toBe(
+      lastPauseCmdId,
+    );
+    expect(transport.commands("PauseRun")).toHaveLength(4);
   });
 
   it("UX-CSV-001 / A04-006 : éditeur CSV intégré valide colonnes obligatoires et max_rows >= 1, importe inline et distingue évaluation cible réelle", async () => {
     const user = userEvent.setup();
+    let automationDraftId = "";
     const DATA_REV_ID = "00000000-0000-4000-8000-000000000501";
     const EVAL_ID = "00000000-0000-4000-8000-000000000502";
     let evalTargetCat: "fixture" | "live" = "fixture";
@@ -850,6 +940,22 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
         ListGuidedTemplates: okQuery([]),
         SearchAutomations: okQuery([]),
         ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
+        GetAutomationDraft: ({ payload }) => {
+          expect(payload).toEqual({ draft_id: automationDraftId });
+          return okQuery({
+            draft_id: automationDraftId,
+            project_id: PROJECT_ID,
+            entry_id: "auto.reparation",
+            origin_kind: "manual",
+            content_hash: DIGEST_A,
+            supported_modes: ["replay"],
+            state: "draft",
+            revision: 1,
+            created_by_principal_id: "fixture-user",
+            created_at_ms: 0,
+            updated_at_ms: 0,
+          });
+        },
         GetAutomationDataRevision: okQuery({
           data_revision_id: DATA_REV_ID,
           row_count: 2,
@@ -872,12 +978,17 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       commands: {
         ImportAutomationData: (req) =>
           okReceipt(req.command_id, DATA_REV_ID, 1, "completed", `automation-data:${DATA_REV_ID}`),
+        CreateAutomationDraft: ({ command_id, aggregate_id }) => {
+          automationDraftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
         EvaluateAutomationDraft: (req) =>
           okReceipt(req.command_id, EVAL_ID, 1, "completed", `automation-evaluation:${EVAL_ID}`),
       },
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await user.click(screen.getByText("Préparer les données CSV et évaluer une automatisation"));
 
     // Colonne obligatoire absente du CSV (qty absent alors que required: true) -> bloqué
     const csvTextarea = await screen.findByLabelText(/Contenu CSV à éditer/i);
@@ -918,8 +1029,26 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
     expect(await screen.findByTestId("csv-revision-summary")).toHaveTextContent(DATA_REV_ID);
 
-    // Dry-run fixture -> « Évaluation à blanc »
-    await user.click(screen.getByRole("button", { name: /Lancer l'évaluation dry-run/i }));
+    // Le brouillon d’automatisation et la révision CSV sont relus avant l’évaluation.
+    const dryRunBtn = screen.getByRole("button", { name: /Lancer l'évaluation dry-run/i });
+    expect(dryRunBtn).toBeDisabled();
+    await user.click(screen.getByText("Brouillon, publication et références avancées"));
+    await user.type(
+      screen.getByRole("combobox", { name: "Identifiant du brouillon" }),
+      "auto.reparation",
+    );
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /Créer brouillon d'automatisation/i }));
+    await waitFor(() => {
+      expect(dryRunBtn).toBeEnabled();
+    });
+    await user.click(dryRunBtn);
+    expect(transport.commands("EvaluateAutomationDraft")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: automationDraftId,
+      expected_revision: 1,
+      payload: { data_revision_id: DATA_REV_ID, target: "fixture", dry_run: true },
+    });
     const evalBox = await screen.findByTestId("automation-evaluation-summary");
     expect(evalBox).toHaveTextContent(/Évaluation à blanc/i);
     expect(evalBox).toHaveTextContent(EVAL_ID);
@@ -998,7 +1127,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     // Sous-onglet Affichage & Raccourcis : échelle 200 % + désactivation raccourcis 1..0
     render(<App demoMode agentCount={2} eventTotalCount={5} diffLineCount={5} />);
     await user.click(screen.getByRole("tab", { name: /^Paramètres/u }));
-    await user.click(screen.getByRole("button", { name: /Affichage & Raccourcis/i }));
+    await user.click(screen.getByRole("tab", { name: "Système & Sauvegardes" }));
+    await user.click(screen.getByRole("button", { name: "Affichage & raccourcis" }));
 
     await user.selectOptions(screen.getByLabelText(/Taille du texte de l'interface/i), "200");
     expect(readUiScalePreference()).toBe(200);
@@ -1008,6 +1138,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     expect(readShortcutModePreference()).toBe("disabled");
 
     fireEvent.keyDown(window, { key: "2" });
+    expect(screen.getByRole("tabpanel", { name: "Paramètres" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Menu de navigation" }));
     expect(screen.getByRole("tab", { name: /^Paramètres/u })).toHaveAttribute(
       "aria-selected",
       "true",

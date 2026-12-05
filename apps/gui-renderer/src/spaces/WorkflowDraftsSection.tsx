@@ -1,0 +1,1174 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { useCallback, useMemo, useRef, useState } from "react";
+import { Button } from "react-aria-components";
+import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
+import { SmartField } from "../components/SmartField";
+import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
+import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import {
+  buildWorkflowGraph,
+  parseWorkflowSource,
+  workflowLabel,
+  workflowStateLabel,
+} from "../components/workflows/workflowGraphModel";
+import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
+import { useIpcRead } from "../ipc/useIpcRead";
+import { newUuid } from "../ipc/uuid";
+import {
+  CommandFeedbackBox,
+  ParityOperationDrawer,
+  QueryStateView,
+  RunControlFeedbackBanner,
+  type RunControlFeedbackState,
+  asOptionalRecord,
+  asRecord,
+  decodeRecordList,
+  executeRunControlWithRetry,
+  extractErrorDetails,
+  formatEnumLabel,
+  inspectRunControlReceipt,
+  isValidUuid,
+  readNumber,
+  readOptionalNumber,
+  readOptionalString,
+  readString,
+} from "./shared";
+
+const DEFAULT_WORKFLOW_DRAFT_SOURCE = JSON.stringify(
+  {
+    schema_version: "unleash.workflow.v1.1",
+    workflow_id: "wf.sample",
+    version: 1,
+    name: "workflow sample",
+    description: "workflow sample déterministe sans appel modèle.",
+    model_policy: "forbidden",
+    bindings: {},
+    budget: {
+      max_duration_seconds: 60,
+      max_step_activations: 1,
+      max_llm_calls: 0,
+      max_output_tokens: 0,
+      max_cost_microusd: 0,
+      max_agent_executions: 0,
+      max_concurrent_action_executions: 0,
+    },
+    body: {
+      id: "root",
+      kind: "fail",
+      code: "DONE",
+      message: "terminaison bornée",
+    },
+    completion: {
+      success_when: { op: "exists", path: "/results/root/status" },
+    },
+  },
+  null,
+  2,
+);
+
+type WorkflowCatalogRow = {
+  readonly id: string;
+  readonly versionId: string;
+  readonly version: number;
+  readonly status: string;
+  readonly digest: string;
+};
+
+type RunSummaryRow = {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly state: string;
+  readonly revision: number;
+};
+
+type WorkflowValidationDiagnosticView = {
+  readonly code: string;
+  readonly severity: string;
+  readonly pointer: string;
+  readonly message: string;
+  readonly suggestion: string | null;
+};
+
+type WorkflowValidationReportView = {
+  readonly validationReportId: string;
+  readonly status: "valid" | "invalid" | "unknown";
+  readonly normalizedDigest: string | null;
+  readonly draftRevision: number | null;
+  readonly diagnostics: readonly WorkflowValidationDiagnosticView[];
+};
+
+type WorkflowSimulationView = {
+  readonly simulationId: string;
+  readonly resultStatus: string;
+  readonly exploredPathsCount: number;
+  readonly unexploredBranches: readonly string[];
+  readonly limitations: readonly string[];
+};
+
+function decodeWorkflows(value: unknown): WorkflowCatalogRow[] {
+  return decodeRecordList(value, ["workflows", "items"]).map((rec, idx) => ({
+    id: readString(rec, "workflow_id", readString(rec, "id", `wf-${String(idx)}`)),
+    versionId: readString(rec, "workflow_version_id"),
+    version: readNumber(rec, "version", 1),
+    status: readString(rec, "status", "published"),
+    digest: readString(rec, "digest", "—"),
+  }));
+}
+
+function decodeRuns(value: unknown): RunSummaryRow[] {
+  return decodeRecordList(value, ["items", "runs"]).flatMap((rec) => {
+    const runId = readOptionalString(rec, "run_id");
+    if (!runId) {
+      return [];
+    }
+    return [
+      {
+        runId,
+        workflowId:
+          readOptionalString(rec, "workflow_version_id") ??
+          readString(rec, "workflow_id", "workflow"),
+        state: readString(rec, "state", "prepared"),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
+}
+
+function decodeWorkflowValidationReport(
+  value: unknown,
+  fallbackReportId: string,
+): WorkflowValidationReportView {
+  const rec = asRecord(value);
+  const rawStatus = readString(rec, "status", "unknown").toLowerCase();
+  const status: WorkflowValidationReportView["status"] =
+    rawStatus === "valid" ? "valid" : rawStatus === "invalid" ? "invalid" : "unknown";
+  const normalizedDigest = readOptionalString(rec, "normalized_digest");
+  const diagnostics = Array.isArray(rec.diagnostics)
+    ? rec.diagnostics.flatMap((entry) => {
+        const d = asOptionalRecord(entry);
+        if (!d) {
+          return [];
+        }
+        return [
+          {
+            code: readString(d, "code", "DIAGNOSTIC"),
+            severity: readString(d, "severity", "error"),
+            pointer: readString(d, "pointer", ""),
+            message: readString(d, "message", ""),
+            suggestion: readOptionalString(d, "suggestion"),
+          },
+        ];
+      })
+    : [];
+  return {
+    validationReportId: readOptionalString(rec, "validation_report_id") ?? fallbackReportId,
+    status,
+    normalizedDigest,
+    draftRevision: readOptionalNumber(rec, "draft_revision"),
+    diagnostics,
+  };
+}
+
+function decodeWorkflowSimulationView(value: unknown, fallbackId: string): WorkflowSimulationView {
+  const rec = asRecord(value);
+  const unexploredBranches = Array.isArray(rec.unexplored_branches)
+    ? rec.unexplored_branches.filter((b): b is string => typeof b === "string")
+    : [];
+  const limitations = Array.isArray(rec.limitations)
+    ? rec.limitations.filter((l): l is string => typeof l === "string" && l.length > 0)
+    : [];
+  return {
+    simulationId: readOptionalString(rec, "simulation_id") ?? fallbackId,
+    resultStatus: readString(rec, "result_status", "completed"),
+    exploredPathsCount: readNumber(rec, "explored_paths_count", 0),
+    unexploredBranches,
+    limitations,
+  };
+}
+
+const INTENT_SUGGESTIONS = [
+  "Classer des factures par date",
+  "Compter les lignes de chaque tableau",
+  "Rapprocher deux exports CSV",
+];
+
+type DraftStage = "goal" | "graph" | "review" | "publish";
+
+export function WorkflowDraftsSection({
+  transport,
+  projectId: activeProject,
+  onNavigateRuns,
+  onMutation,
+}: {
+  transport: TransportAdapter;
+  projectId: string | null;
+  onNavigateRuns: () => void;
+  onMutation?: () => void;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const [draftSource, setDraftSource] = useState(DEFAULT_WORKFLOW_DRAFT_SOURCE);
+  const [intent, setIntent] = useState("");
+  const [stage, setStage] = useState<DraftStage>("goal");
+  const [draftId, setDraftId] = useState(() => newUuid());
+  const [draftReadBusy, setDraftReadBusy] = useState(false);
+  const [draftReadError, setDraftReadError] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [published, setPublished] = useState(false);
+  const [selectedVersion, setSelectedVersion] = useState<{ id: string; visible: boolean } | null>(
+    null,
+  );
+  const expert = useRef<HTMLDetailsElement>(null);
+  const sourceEditor = useRef<HTMLTextAreaElement>(null);
+  const [draftRevision, setDraftRevision] = useState<number>(0);
+  const draftEpoch = useRef(0);
+  const [validationReportId, setValidationReportId] = useState("");
+  const [normalizedDigest, setNormalizedDigest] = useState("");
+  const [workflowId, setWorkflowId] = useState("wf.sample");
+  const [expectedPrevVersion, setExpectedPrevVersion] = useState(0);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [validationReport, setValidationReport] = useState<WorkflowValidationReportView | null>(
+    null,
+  );
+  const [validationReadNotice, setValidationReadNotice] = useState<string | null>(null);
+  const [simulationView, setSimulationView] = useState<WorkflowSimulationView | null>(null);
+  const [simulationReadError, setSimulationReadError] = useState<string | null>(null);
+  const [runControlFeedback, setRunControlFeedback] = useState<RunControlFeedbackState | null>(
+    null,
+  );
+  const [runControlBusy, setRunControlBusy] = useState(false);
+
+  const projectReq = useMemo<GuiQueryInput | null>(
+    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject],
+  );
+  const runsReq = useMemo<GuiQueryInput | null>(
+    () => (activeProject ? { project_id: activeProject, payload: { page_size: 25 } } : null),
+    [activeProject],
+  );
+  const workflowsRead = useIpcRead(
+    transport,
+    "ListWorkflows",
+    projectReq,
+    decodeWorkflows,
+    attempt,
+  );
+  const runsRead = useIpcRead(transport, "ListRuns", runsReq, decodeRuns, attempt);
+
+  const refresh = useCallback(() => {
+    setAttempt((n) => n + 1);
+  }, []);
+  const draftsReq = useMemo<GuiQueryInput | null>(
+    () =>
+      activeProject
+        ? { project_id: activeProject, payload: { visibility: "draft", page_size: 50 } }
+        : null,
+    [activeProject],
+  );
+  const draftsRead = useIpcRead(transport, "ListWorkflows", draftsReq, decodeWorkflows, attempt);
+  const clearValidation = () => {
+    draftEpoch.current += 1;
+    setValidationReport(null);
+    setValidationReportId("");
+    setNormalizedDigest("");
+    setValidationReadNotice(null);
+    setSimulationView(null);
+    setSimulationReadError(null);
+    setPublished(false);
+  };
+
+  function resetDraft() {
+    setStage("goal");
+    setDraftId(newUuid());
+    setDraftRevision(0);
+    setDraftSource(DEFAULT_WORKFLOW_DRAFT_SOURCE);
+    setWorkflowId("wf.sample");
+    setExpectedPrevVersion(0);
+    setDirty(false);
+    setDraftReadError(null);
+    clearValidation();
+  }
+
+  async function loadDraft(target: string, revision?: number) {
+    if (!activeProject || draftReadBusy) return;
+    setDraftReadBusy(true);
+    ++draftEpoch.current;
+    setDraftReadError(null);
+    try {
+      const { result } = await transport.executeQuery("GetWorkflowDraft", {
+        project_id: activeProject,
+        payload: { draft_id: target },
+      });
+      const row = asRecord(result);
+      const latestRevision = readOptionalNumber(row, "revision");
+      if (
+        row.project_id !== activeProject ||
+        row.draft_id !== target ||
+        latestRevision === null ||
+        latestRevision < 1 ||
+        (revision !== undefined && latestRevision !== revision) ||
+        typeof row.text !== "string"
+      ) {
+        throw new Error("Le brouillon relu ne correspond pas à la révision demandée.");
+      }
+      const source = parseWorkflowSource(row.text);
+      setDraftId(target);
+      setDraftRevision(latestRevision);
+      setDraftSource(row.text);
+      setWorkflowId(readString(source ?? {}, "workflow_id"));
+      setExpectedPrevVersion(Math.max(0, readNumber(source ?? {}, "version", 1) - 1));
+      setDirty(false);
+      clearValidation();
+      setStage("graph");
+    } catch (error) {
+      setDraftReadError(extractErrorDetails(error).message);
+    } finally {
+      setDraftReadBusy(false);
+    }
+  }
+
+  const cmd = useWorkflowCommand(
+    activeProject,
+    transport,
+    (op, receipt) => {
+      if (op === "DraftWorkflowFromIntent") {
+        if (receipt.aggregate_id === draftId && receipt.new_revision > 0) {
+          void loadDraft(draftId, receipt.new_revision);
+        } else {
+          setDraftReadError("Le reçu ne correspond pas au brouillon demandé.");
+        }
+      } else if (
+        op === "CreateWorkflowDraft" ||
+        op === "SaveWorkflowDraft" ||
+        op === "NormalizeWorkflowDraft"
+      ) {
+        const rev = receipt.new_revision > 0 ? receipt.new_revision : 1;
+        setDraftRevision(rev);
+        setDirty(false);
+        clearValidation();
+        if (op === "NormalizeWorkflowDraft") void loadDraft(draftId, rev);
+      } else if (op === "ValidateWorkflowDraft") {
+        const validationEpoch = ++draftEpoch.current;
+        const refId = receipt.result_ref?.startsWith("workflow-validation:")
+          ? receipt.result_ref.slice("workflow-validation:".length).trim()
+          : "";
+        const reportId = isValidUuid(refId)
+          ? refId
+          : isValidUuid(receipt.aggregate_id)
+            ? receipt.aggregate_id
+            : "";
+        if (reportId) {
+          setValidationReportId(reportId);
+          setValidationReadNotice(null);
+          if (activeProject) {
+            void transport
+              .executeQuery("GetWorkflowValidation", {
+                project_id: activeProject,
+                payload: { validation_report_id: reportId },
+              })
+              .then((resp) => {
+                if (draftEpoch.current !== validationEpoch) return;
+                const report = asRecord(resp.result);
+                if (
+                  report.project_id !== activeProject ||
+                  report.draft_id !== draftId ||
+                  report.draft_revision !== draftRevision ||
+                  report.validation_report_id !== reportId
+                ) {
+                  throw new Error("Le rapport ne correspond pas à la révision du brouillon.");
+                }
+                const decoded = decodeWorkflowValidationReport(report, reportId);
+                setValidationReport(decoded);
+                if (
+                  decoded.status === "valid" &&
+                  decoded.normalizedDigest &&
+                  /^sha256:[0-9a-f]{64}$/.test(decoded.normalizedDigest)
+                ) {
+                  setNormalizedDigest(decoded.normalizedDigest);
+                } else if (decoded.status !== "valid") {
+                  setNormalizedDigest("");
+                }
+              })
+              .catch((err: unknown) => {
+                if (draftEpoch.current !== validationEpoch) return;
+                setValidationReadNotice(
+                  `Impossible de lire le rapport de validation. ${extractErrorDetails(err).message}`,
+                );
+              });
+          }
+        }
+      } else if (op === "SimulateWorkflow") {
+        const simulationEpoch = draftEpoch.current;
+        const simId = receipt.result_ref?.startsWith("workflow-simulation:")
+          ? receipt.result_ref.slice("workflow-simulation:".length).trim()
+          : "";
+        setSimulationReadError(null);
+        if (activeProject && (simId || draftId)) {
+          void transport
+            .executeQuery("GetWorkflowSimulation", {
+              project_id: activeProject,
+              payload: simId ? { simulation_id: simId } : { draft_id: draftId },
+            })
+            .then((resp) => {
+              if (draftEpoch.current === simulationEpoch) {
+                setSimulationView(decodeWorkflowSimulationView(resp.result, simId || draftId));
+              }
+            })
+            .catch((err: unknown) => {
+              const msg = extractErrorDetails(err).message;
+              if (draftEpoch.current === simulationEpoch) setSimulationReadError(msg);
+            });
+        }
+      } else if (op === "PublishWorkflowVersion") {
+        setPublished(true);
+        onMutation?.();
+      }
+      refresh();
+    },
+    (op, details) => {
+      if (op === "SaveWorkflowDraft" && details.code === "RevisionConflict" && activeProject) {
+        void transport
+          .executeQuery("GetWorkflowDraft", {
+            project_id: activeProject,
+            payload: { draft_id: draftId },
+          })
+          .then((resp) => {
+            const rec = asRecord(resp.result);
+            const rev = readOptionalNumber(rec, "revision");
+            if (rev !== null && rev > 0) {
+              setDraftRevision(rev);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+  );
+
+  const runs = useMemo(() => (runsRead.state === "ready" ? runsRead.data : []), [runsRead]);
+  const selectedRun = useMemo(() => {
+    if (selectedRunId) {
+      const found = runs.find((r) => r.runId === selectedRunId);
+      if (found) {
+        return found;
+      }
+    }
+    return runs[0] ?? null;
+  }, [runs, selectedRunId]);
+
+  const sendRunControlWithRetry = useCallback(
+    async (op: "PauseRun" | "ResumeRun" | "CancelRun", targetRun: RunSummaryRow) => {
+      if (!activeProject || runControlBusy) {
+        return;
+      }
+      setRunControlBusy(true);
+      try {
+        await executeRunControlWithRetry(transport, {
+          op,
+          projectId: activeProject,
+          runId: targetRun.runId,
+          initialRevision: targetRun.revision,
+          reason:
+            op === "CancelRun"
+              ? "Annulation demandée depuis Workflows"
+              : op === "PauseRun"
+                ? "Pause demandée depuis Workflows"
+                : "Reprise demandée depuis Workflows",
+          setFeedback: setRunControlFeedback,
+          onSuccess: () => {
+            refresh();
+            onMutation?.();
+          },
+        });
+      } finally {
+        setRunControlBusy(false);
+      }
+    },
+    [onMutation, activeProject, refresh, runControlBusy, transport],
+  );
+
+  const validationFailed = validationReport !== null && validationReport.status !== "valid";
+  const validationPassed =
+    !dirty &&
+    validationReport?.draftRevision === draftRevision &&
+    validationReport.status === "valid" &&
+    validationReport.validationReportId === validationReportId.trim() &&
+    (!validationReport.normalizedDigest ||
+      validationReport.normalizedDigest === normalizedDigest.trim());
+  const canPublish =
+    Boolean(activeProject) &&
+    draftRevision > 0 &&
+    !dirty &&
+    !validationFailed &&
+    validationPassed &&
+    isValidUuid(validationReportId) &&
+    /^sha256:[0-9a-f]{64}$/.test(normalizedDigest.trim()) &&
+    workflowId.trim().length > 0;
+
+  const definition = useMemo(() => parseWorkflowSource(draftSource), [draftSource]);
+  const graph = useMemo(
+    () => buildWorkflowGraph(definition, validationPassed ? "valid" : "draft"),
+    [definition, validationPassed],
+  );
+  const workflowRows =
+    workflowsRead.state === "ready" ? workflowsRead.data : (workflowsRead.previousData ?? []);
+  const draftRows =
+    draftsRead.state === "ready"
+      ? draftsRead.data.filter((wf) => wf.status === "draft" && isValidUuid(wf.versionId))
+      : [];
+  const selectedPublished = workflowRows.find((wf) => wf.versionId === selectedVersion?.id);
+  const blockingCommand =
+    cmd.state.kind === "submitting" ||
+    cmd.state.kind === "outcome_unknown" ||
+    cmd.state.kind === "stale_lineage" ||
+    cmd.state.kind === "retryable";
+  const canCreateIntent = Boolean(
+    activeProject && intent.trim() && !draftReadBusy && !blockingCommand && draftRevision === 0,
+  );
+
+  const updateSource = (source: string) => {
+    setDraftSource(source);
+    setDirty(true);
+    clearValidation();
+  };
+
+  function openEditor(nodeId?: string) {
+    if (!expert.current) return;
+    expert.current.open = true;
+    const field = sourceEditor.current;
+    field?.focus();
+    if (field && nodeId) {
+      const match = field.value.indexOf(JSON.stringify(nodeId));
+      if (match >= 0) field.setSelectionRange(match, match + nodeId.length + 2);
+    }
+  }
+
+  return (
+    <section
+      className="panel-card space-panel workflow-draft-panel"
+      aria-label="Brouillons, validation et publication"
+    >
+      <div className="panel-header">
+        <div>
+          <h3 className="panel-title">Créer un workflow</h3>
+          {draftRevision > 0 ? (
+            <p className="space-subtitle">
+              {readString(definition ?? {}, "name", workflowLabel(workflowId))}
+            </p>
+          ) : null}
+        </div>
+        {draftRevision > 0 || draftReadError ? (
+          <Button
+            className="control-button"
+            isDisabled={draftReadBusy || blockingCommand}
+            onPress={resetDraft}
+          >
+            Nouveau brouillon
+          </Button>
+        ) : null}
+      </div>
+      <ol className="workflow-stages" aria-label="Étapes de création">
+        {(
+          [
+            ["goal", "Objectif et données"],
+            ["graph", "Étapes sur le graphe"],
+            ["review", "Vérification"],
+            ["publish", "Lancer"],
+          ] as const
+        ).map(([id, label]) => (
+          <li key={id} aria-current={stage === id ? "step" : undefined}>
+            {label}
+          </li>
+        ))}
+      </ol>
+      {!activeProject ? (
+        <p className="space-empty-note">
+          Choisissez un projet dans la barre du haut pour enregistrer un brouillon.
+        </p>
+      ) : null}
+      {stage === "goal" ? (
+        <form
+          className="workflow-intent"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!canCreateIntent || !activeProject) return;
+            void cmd.submit("DraftWorkflowFromIntent", {
+              projectId: activeProject,
+              aggregateId: draftId,
+              payload: { intent_text: intent.trim(), target_workflow_id: `wf.intent.${draftId}` },
+            });
+          }}
+        >
+          <label className="space-field">
+            <span>Que voulez-vous automatiser ?</span>
+            <textarea
+              className="control-input"
+              rows={3}
+              value={intent}
+              placeholder="Décrivez le résultat attendu et les données de départ…"
+              onChange={(event) => {
+                setIntent(event.currentTarget.value);
+              }}
+            />
+          </label>
+          <div
+            className="workflow-intent-suggestions"
+            role="group"
+            aria-label="Exemples d’objectifs"
+          >
+            {INTENT_SUGGESTIONS.map((suggestion) => (
+              <Button
+                key={suggestion}
+                className="control-button"
+                type="button"
+                onPress={() => {
+                  setIntent(suggestion);
+                }}
+              >
+                {suggestion}
+              </Button>
+            ))}
+          </div>
+          <Button
+            className="control-button control-button-primary"
+            type="submit"
+            isDisabled={!canCreateIntent}
+            isPending={draftReadBusy || cmd.state.kind === "submitting"}
+          >
+            Créer le brouillon
+          </Button>
+        </form>
+      ) : (
+        <>
+          {graph ? (
+            <WorkflowGraph
+              key={draftId}
+              title="Étapes du brouillon"
+              description="Sélectionnez une étape pour voir ses entrées ou modifier sa définition."
+              graph={graph}
+              actionsForNode={(node) => (
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    const nodeId = readOptionalString(node.technical ?? {}, "id");
+                    openEditor(nodeId ?? undefined);
+                  }}
+                >
+                  Modifier la définition
+                </Button>
+              )}
+            />
+          ) : (
+            <p className="space-empty-note">
+              La source est incomplète. Vous pouvez la corriger dans l’éditeur avancé.
+            </p>
+          )}
+          {stage === "graph" ? (
+            <div className="space-actions">
+              {typeof definition?.name === "string" ? (
+                <label className="space-field">
+                  <span>Titre du workflow</span>
+                  <input
+                    className="control-input"
+                    value={definition.name}
+                    disabled={blockingCommand}
+                    onChange={(event) => {
+                      updateSource(
+                        JSON.stringify({ ...definition, name: event.currentTarget.value }, null, 2),
+                      );
+                    }}
+                  />
+                </label>
+              ) : null}
+              <Button
+                className="control-button control-button-primary"
+                isDisabled={blockingCommand}
+                onPress={() => {
+                  if (dirty && activeProject) {
+                    void cmd
+                      .submit("SaveWorkflowDraft", {
+                        projectId: activeProject,
+                        aggregateId: draftId,
+                        expectedRevision: draftRevision,
+                        payload: { text: draftSource },
+                      })
+                      .then((saved) => {
+                        if (saved) setStage("review");
+                      });
+                  } else {
+                    setStage("review");
+                  }
+                }}
+              >
+                Continuer vers la vérification
+              </Button>
+            </div>
+          ) : null}
+          {stage === "review" || stage === "publish" ? (
+            <div className="space-actions">
+              <Button
+                className="control-button"
+                onPress={() => {
+                  setStage("graph");
+                }}
+              >
+                Revoir les étapes
+              </Button>
+              {stage === "review" ? (
+                <Button
+                  className="control-button"
+                  isDisabled={!canPublish || blockingCommand || draftReadBusy}
+                  onPress={() => {
+                    setStage("publish");
+                  }}
+                >
+                  Continuer vers la publication
+                </Button>
+              ) : null}
+              {published ? (
+                <Button className="control-button control-button-primary" onPress={onNavigateRuns}>
+                  Voir les exécutions
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
+      {draftReadError ? (
+        <p role="alert" className="space-error-box">
+          {draftReadError}
+        </p>
+      ) : null}
+      {draftRows.length > 0 ? (
+        <SmartField
+          label="Ouvrir un brouillon enregistré"
+          value={draftRevision > 0 ? draftId : ""}
+          options={draftRows.map((wf, index) => ({
+            value: wf.versionId,
+            label:
+              isValidUuid(wf.id) || wf.id.startsWith("wf.intent.")
+                ? `Brouillon de workflow ${String(index + 1)}`
+                : workflowLabel(wf.id),
+            description: `Révision ${String(wf.version)}`,
+            keywords: [wf.id, wf.versionId],
+          }))}
+          disabled={draftReadBusy || blockingCommand || dirty}
+          onValueChange={(selectedId) => {
+            if (selectedId) void loadDraft(selectedId);
+          }}
+        />
+      ) : null}
+      {draftRevision > 0 && stage !== "graph" ? (
+        <div className="space-actions workflow-draft-checks">
+          {" "}
+          <Button
+            className={
+              stage === "review" ? "control-button control-button-primary" : "control-button"
+            }
+            isDisabled={
+              !activeProject || draftRevision < 1 || dirty || draftReadBusy || blockingCommand
+            }
+            onPress={() => {
+              if (!activeProject || draftRevision < 1 || dirty) {
+                return;
+              }
+              void cmd.submit("ValidateWorkflowDraft", {
+                projectId: activeProject,
+                aggregateId: newUuid(),
+                expectedRevision: 0,
+                payload: {
+                  draft_id: draftId,
+                  draft_revision: draftRevision,
+                  catalogue_snapshot_ref: null,
+                },
+              });
+            }}
+          >
+            Valider brouillon
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={
+              !activeProject ||
+              blockingCommand ||
+              draftReadBusy ||
+              draftRevision < 1 ||
+              !isValidUuid(validationReportId) ||
+              validationFailed ||
+              !validationPassed
+            }
+            onPress={() => {
+              if (!activeProject || draftRevision < 1 || !isValidUuid(validationReportId)) {
+                return;
+              }
+              void cmd.submit("SimulateWorkflow", {
+                projectId: activeProject,
+                aggregateId: newUuid(),
+                expectedRevision: 0,
+                payload: {
+                  draft_id: draftId,
+                  validation_report_id: validationReportId.trim(),
+                  scenario_name: "default",
+                  seed: 42,
+                  max_paths: 8,
+                  fixtures: { results: { root: { status: "ok" } } },
+                },
+              });
+            }}
+          >
+            Simuler (fixtures)
+          </Button>
+          <Button
+            className={
+              stage === "publish" ? "control-button control-button-primary" : "control-button"
+            }
+            isDisabled={!canPublish || blockingCommand || draftReadBusy}
+            onPress={() => {
+              if (!activeProject || !canPublish) {
+                return;
+              }
+              void cmd.submit("PublishWorkflowVersion", {
+                projectId: activeProject,
+                aggregateId: draftId,
+                expectedRevision: draftRevision,
+                payload: {
+                  draft_id: draftId,
+                  draft_revision: draftRevision,
+                  validation_report_id: validationReportId.trim(),
+                  normalized_digest: normalizedDigest.trim(),
+                  workflow_id: workflowId.trim(),
+                  expected_previous_version: expectedPrevVersion,
+                },
+              });
+            }}
+          >
+            Publier version
+          </Button>
+        </div>
+      ) : null}
+
+      <details className="q20-tech-details workflow-editor" ref={expert}>
+        <summary>Édition JSON avancée et contrôle des exécutions</summary>
+        {runs.length > 0 ? (
+          <SmartField
+            label="Exécution à contrôler"
+            value={selectedRun?.runId ?? ""}
+            options={runs.map((run, index) => ({
+              value: run.runId,
+              label: `Exécution ${String(index + 1)} · ${workflowStateLabel(run.state)}`,
+              description: isValidUuid(run.workflowId) ? undefined : workflowLabel(run.workflowId),
+              keywords: [run.runId, run.workflowId],
+            }))}
+            onValueChange={setSelectedRunId}
+          />
+        ) : null}
+        <label className="space-field space-mt-3">
+          <span>
+            Définition JSON AST workflow (<code>unleash.workflow.v1.1</code> · brouillon{" "}
+            <code className="mono">{draftId}</code> · rév {String(draftRevision)})
+          </span>
+          <textarea
+            className="control-input mono"
+            ref={sourceEditor}
+            rows={8}
+            value={draftSource}
+            disabled={draftReadBusy || blockingCommand}
+            onChange={(e) => {
+              updateSource(e.currentTarget.value);
+            }}
+          />
+        </label>
+
+        <div className="space-form-grid">
+          <SmartField
+            label="Identifiant workflow à publier"
+            options={workflowRows.map((wf) => ({ value: wf.id, label: wf.id }))}
+            value={workflowId}
+            onValueChange={setWorkflowId}
+            allowCustomValue
+          />
+          <label className="space-field">
+            <span>ID rapport de validation (UUID)</span>
+            <input
+              className="control-input mono"
+              value={validationReportId}
+              placeholder="00000000-0000-4000-8000-..."
+              onChange={(e) => {
+                setValidationReportId(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Digest normalisé (sha256:…)</span>
+            <input
+              className="control-input mono"
+              value={normalizedDigest}
+              placeholder="sha256:..."
+              onChange={(e) => {
+                setNormalizedDigest(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Version précédente attendue</span>
+            <input
+              type="number"
+              min={0}
+              className="control-input mono"
+              value={expectedPrevVersion}
+              onChange={(e) => {
+                setExpectedPrevVersion(Number(e.currentTarget.value) || 0);
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="space-actions space-mt-2">
+          <Button
+            className="control-button control-button-primary"
+            isDisabled={!activeProject || blockingCommand || draftReadBusy || draftRevision > 0}
+            onPress={() => {
+              if (!activeProject) {
+                return;
+              }
+              void cmd.submit("CreateWorkflowDraft", {
+                projectId: activeProject,
+                aggregateId: draftId,
+                expectedRevision: 0,
+                payload: { source: { kind: "text", text: draftSource } },
+              });
+            }}
+          >
+            Créer un brouillon workflow
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={!activeProject || draftRevision < 1 || blockingCommand || draftReadBusy}
+            onPress={() => {
+              if (!activeProject || draftRevision < 1) {
+                return;
+              }
+              void cmd.submit("SaveWorkflowDraft", {
+                projectId: activeProject,
+                aggregateId: draftId,
+                expectedRevision: draftRevision,
+                payload: { text: draftSource },
+              });
+            }}
+          >
+            Sauvegarder brouillon
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={!activeProject || draftRevision < 1 || blockingCommand || draftReadBusy}
+            onPress={() => {
+              if (!activeProject || draftRevision < 1) {
+                return;
+              }
+              void cmd.submit("NormalizeWorkflowDraft", {
+                projectId: activeProject,
+                aggregateId: draftId,
+                expectedRevision: draftRevision,
+                payload: {},
+              });
+            }}
+          >
+            Normaliser AST
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            onPress={() => {
+              if (!activeProject || !selectedRun) {
+                return;
+              }
+              void sendRunControlWithRetry("PauseRun", selectedRun);
+            }}
+          >
+            Pause Run
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            onPress={() => {
+              if (!activeProject || !selectedRun) {
+                return;
+              }
+              void sendRunControlWithRetry("ResumeRun", selectedRun);
+            }}
+          >
+            Reprendre Run
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={!activeProject || !selectedRun || runControlBusy}
+            onPress={() => {
+              if (!activeProject || !selectedRun) {
+                return;
+              }
+              void sendRunControlWithRetry("CancelRun", selectedRun);
+            }}
+          >
+            Annuler Run
+          </Button>
+        </div>
+      </details>
+
+      {activeProject ? (
+        <section className="workflow-catalog" aria-label="Versions publiées">
+          <div className="panel-header">
+            <h4>Versions publiées</h4>
+            <Button className="control-button" onPress={refresh}>
+              Actualiser workflows
+            </Button>
+          </div>
+          <QueryStateView
+            reading={workflowsRead}
+            emptyCheck={(items) => items.length === 0}
+            emptyLabel="Aucune version publiée dans ce projet."
+            onRetry={refresh}
+          >
+            {(workflows) => (
+              <ul className="space-list">
+                {workflows.map((wf) => (
+                  <li key={`${wf.id}-${String(wf.version)}`} className="space-list-row">
+                    <strong>
+                      {isValidUuid(wf.id) ? "Workflow publié" : workflowLabel(wf.id)} · v
+                      {String(wf.version)}
+                    </strong>
+                    <span className="badge">{workflowStateLabel(wf.status)}</span>
+                    {wf.versionId ? (
+                      <Button
+                        className="control-button"
+                        aria-pressed={
+                          selectedVersion?.id === wf.versionId && selectedVersion.visible
+                        }
+                        onPress={() => {
+                          setSelectedVersion((current) => ({
+                            id: wf.versionId,
+                            visible: current?.id === wf.versionId ? !current.visible : true,
+                          }));
+                        }}
+                      >
+                        {selectedVersion?.id === wf.versionId && selectedVersion.visible
+                          ? "Masquer le graphe"
+                          : "Voir le graphe"}
+                      </Button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </QueryStateView>
+          {selectedPublished && selectedVersion ? (
+            <div hidden={!selectedVersion.visible}>
+              <PublishedWorkflowGraph
+                transport={transport}
+                projectId={activeProject}
+                versionId={selectedPublished.versionId}
+                digest={selectedPublished.digest}
+              />
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {validationReport ? (
+        <div
+          className={
+            validationReport.status === "valid"
+              ? "space-receipt-card space-mt-2"
+              : "space-error-box space-mt-2"
+          }
+          role={validationReport.status === "valid" ? "status" : "alert"}
+          data-testid="workflow-validation-report"
+        >
+          <div>
+            <strong>
+              Rapport de validation :{" "}
+              {validationReport.status === "valid" ? "Valide" : "Invalide (publication bloquée)"}
+            </strong>
+            <details className="q20-tech-details">
+              <summary>Détails du rapport</summary>
+              <p className="mono space-muted">{validationReport.validationReportId}</p>
+              {validationReport.normalizedDigest ? (
+                <p className="mono space-muted">{validationReport.normalizedDigest}</p>
+              ) : null}
+            </details>
+            {validationReport.diagnostics.length > 0 ? (
+              <ul className="space-list space-mt-1">
+                {validationReport.diagnostics.map((diag, idx) => (
+                  <li key={`${diag.code}-${String(idx)}`}>
+                    <strong>{diag.message}</strong>
+                    {diag.suggestion ? <p>{diag.suggestion}</p> : null}
+                    <details>
+                      <summary>Détail technique du diagnostic</summary>
+                      <code>
+                        [{diag.severity}] {diag.code} {diag.pointer}
+                      </code>
+                    </details>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {validationReadNotice ? (
+        <p className="badge badge-attention space-mt-2" role="status">
+          {validationReadNotice}
+        </p>
+      ) : null}
+
+      {simulationReadError ? (
+        <p className="badge badge-danger space-mt-2" role="alert">
+          Lecture simulation impossible : {simulationReadError}
+        </p>
+      ) : null}
+
+      {simulationView ? (
+        <div
+          className="space-receipt-card space-mt-2"
+          role="status"
+          data-testid="workflow-simulation-summary"
+        >
+          <strong>
+            Simulation déterministe : {formatEnumLabel(simulationView.resultStatus)} (
+            {String(simulationView.exploredPathsCount)} chemin(s) exploré(s))
+          </strong>
+          {simulationView.limitations.length > 0 ? (
+            <div className="space-muted">{simulationView.limitations.join(" · ")}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <RunControlFeedbackBanner
+        feedback={runControlFeedback}
+        testId="run-control-feedback"
+        onInspectReceipt={() => {
+          if (runControlFeedback?.kind === "outcome_unknown") {
+            void inspectRunControlReceipt(transport, runControlFeedback, setRunControlFeedback);
+          }
+        }}
+      />
+
+      <CommandFeedbackBox
+        state={cmd.state}
+        testId="workflows-command-feedback"
+        onRetryPreserved={() => {
+          void cmd.retryPreserved();
+        }}
+        onInspectReceipt={() => {
+          void cmd.inspectReceipt();
+        }}
+      />
+
+      <ParityOperationDrawer
+        spaceId="workflows"
+        transport={transport}
+        projectId={activeProject}
+        defaultAggregateId={draftId}
+      />
+    </section>
+  );
+}

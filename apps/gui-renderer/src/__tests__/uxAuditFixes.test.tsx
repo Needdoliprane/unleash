@@ -293,15 +293,18 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     render(<App transport={transport} />);
-    const homeSummary = await screen.findByTestId("connected-home-summary");
+    await within(screen.getByRole("banner")).findByText("Connexion locale · connecté");
+    await user.click(screen.getByRole("tab", { name: "Vue d'ensemble" }));
+    await user.click(screen.getByText("État du système et activité détaillée"));
+    const homeSummary = () => screen.getByTestId("connected-home-summary");
     await waitFor(() => {
-      expect(homeSummary).toHaveTextContent(/Compteurs indisponibles/i);
+      expect(homeSummary()).toHaveTextContent(/Compteurs indisponibles/i);
     });
-    expect(homeSummary).toHaveTextContent(/Coût inconnu/i);
-    expect(homeSummary).not.toHaveTextContent(/aucune dépense enregistrée/i);
-    expect(homeSummary).not.toHaveTextContent(/\$0\.00/);
-    expect(homeSummary).not.toHaveTextContent(/Aucun projet ni mission active/i);
-    expect(homeSummary).not.toHaveTextContent(/Projets : 0/);
+    expect(homeSummary()).toHaveTextContent(/Coût inconnu/i);
+    expect(homeSummary()).not.toHaveTextContent(/aucune dépense enregistrée/i);
+    expect(homeSummary()).not.toHaveTextContent(/\$0\.00/);
+    expect(homeSummary()).not.toHaveTextContent(/Aucun projet ni mission active/i);
+    expect(homeSummary()).not.toHaveTextContent(/Projets : 0/);
 
     // Le titre principal de mission ne doit pas être l'UUID brut
     const missionHeading = screen.getByRole("heading", {
@@ -313,34 +316,34 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     // Le diff valide vide s'affiche « Alpha · HEAD → WORKTREE · aucun changement »
     overviewMode = "ok";
     projectsMode = "ok";
-    await user.click(within(homeSummary).getByRole("button", { name: /Réessayer/i }));
+    await user.click(within(homeSummary()).getByRole("button", { name: /Réessayer/i }));
     expect(mutationCalls).toBe(0);
 
     expect(
       await screen.findByText(/Alpha · HEAD → WORKTREE · aucun changement/i),
     ).toBeInTheDocument();
     await waitFor(() => {
-      expect(homeSummary).toHaveTextContent(/Projets : 1 · Goals : 2/i);
+      expect(homeSummary()).toHaveTextContent(/Projets : 1 · Goals : 2/i);
     });
 
     // Coupure ultérieure de GetOverview : conserve les compteurs précédents comme périmés sans remplacer par 0
     overviewMode = "error";
     await user.click(screen.getByRole("button", { name: /Actualiser la vue/i }));
     await waitFor(() => {
-      expect(homeSummary).toHaveTextContent(/Compteurs indisponibles/i);
+      expect(homeSummary()).toHaveTextContent(/Compteurs indisponibles/i);
     });
-    expect(homeSummary).toHaveTextContent(/Projets : 1 · Goals : 2/i);
-    expect(homeSummary).toHaveTextContent(/\(périmé\)/i);
-    expect(homeSummary).not.toHaveTextContent(/Projets : 0/);
+    expect(homeSummary()).toHaveTextContent(/Projets : 1 · Goals : 2/i);
+    expect(homeSummary()).toHaveTextContent(/\(périmé\)/i);
+    expect(homeSummary()).not.toHaveTextContent(/Projets : 0/);
 
     // Rétablissement GetOverview puis coupure post-succès de ListProjects : affiche (périmé) + Compteurs indisponibles
     overviewMode = "ok";
     projectsMode = "error";
     await user.click(screen.getByRole("button", { name: /Actualiser la vue/i }));
     await waitFor(() => {
-      expect(homeSummary).toHaveTextContent(/Compteurs indisponibles/i);
+      expect(homeSummary()).toHaveTextContent(/Compteurs indisponibles/i);
     });
-    expect(homeSummary).toHaveTextContent(/\(périmé\)/i);
+    expect(homeSummary()).toHaveTextContent(/\(périmé\)/i);
   });
 
   it("V1-02 : unifie un seul contrôle Envoyer au terminal avec contrat exact, conservation texte et focus au refus", async () => {
@@ -495,17 +498,21 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     render(<TerminalsSpace transport={transport} />);
+    await user.click(screen.getByText("Sauvegardes et restauration", { selector: "summary" }));
     const backupSection = await screen.findByRole("region", {
       name: /Sauvegardes et restauration/i,
     });
+    const summary = within(backupSection).getByTestId("selected-backup-summary");
     await waitFor(() => {
-      const summary = within(backupSection).getByTestId("selected-backup-summary");
-      expect(summary).toHaveTextContent(BACKUP_ID);
       expect(summary).toHaveTextContent(/Sauvegarde sélectionnée/i);
       expect(summary).toHaveTextContent(/Validée/i);
     });
+    await user.click(
+      within(summary).getByText("Détails techniques de la sauvegarde", { selector: "summary" }),
+    );
+    expect(within(summary).getByText(`Identifiant ${BACKUP_ID}`)).toBeVisible();
 
-    await user.click(within(backupSection).getByRole("button", { name: /Valider sauvegarde/i }));
+    await user.click(within(backupSection).getByRole("button", { name: "Valider la sauvegarde" }));
     await waitFor(() => {
       expect(transport.commands("ValidateBackup")).toHaveLength(1);
     });
@@ -517,7 +524,10 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     // Confirmation explicite nommant l'ID et l'impact avant d'exécuter RestoreBackup
-    await user.click(within(backupSection).getByRole("button", { name: /Restaurer sauvegarde/i }));
+    const restoreButton = within(backupSection).getByRole("button", {
+      name: "Restaurer la sauvegarde",
+    });
+    await user.click(restoreButton);
     const confirmBox = await screen.findByTestId("restore-backup-confirmation");
     expect(confirmBox).toHaveTextContent(BACKUP_ID);
     expect(confirmBox).toHaveTextContent(/lignée restaurée/i);
@@ -525,7 +535,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.click(within(confirmBox).getByRole("button", { name: /Annuler/i }));
     expect(transport.commands("RestoreBackup")).toHaveLength(0);
 
-    await user.click(within(backupSection).getByRole("button", { name: /Restaurer sauvegarde/i }));
+    await user.click(restoreButton);
     const confirmBox2 = await screen.findByTestId("restore-backup-confirmation");
     await user.click(
       within(confirmBox2).getByRole("button", { name: /Confirmer la restauration/i }),
@@ -726,27 +736,38 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const guideHeading = await screen.findByTestId("q20-guide-heading");
     expect(document.activeElement).toBe(guideHeading);
     expect(screen.getByText("Rapprocher deux fichiers CSV")).toBeInTheDocument();
-    expect(screen.getByText(/Étape 1 sur 5/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Choisir un modèle" })).toBeInTheDocument();
 
     const nameInput = screen.getByLabelText(/Nom du brouillon/i);
     await user.type(nameInput, "Rapprochement Q4");
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
 
     // Étape 2 : Sources et critères
-    expect(await screen.findByText(/Étape 2 sur 5/i)).toBeInTheDocument();
-    await user.type(screen.getByLabelText(/Sources/i), "ventes.csv\nfactures.csv");
+    expect(
+      await screen.findByRole("heading", { name: "Préparer les données et le résultat" }),
+    ).toBeInTheDocument();
+    await user.type(
+      screen.getByRole("textbox", { name: "Sources (une par ligne)" }),
+      "ventes.csv\nfactures.csv",
+    );
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
 
     // Étape 3 : Valider
-    expect(await screen.findByText(/Étape 3 sur 5/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Contrôle de la procédure et vérification" }),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
 
     // Étape 4 : Prévisualiser
-    expect(await screen.findByText(/Étape 4 sur 5/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Aperçu avant application" }),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     // Étape 5 : Appliquer la préparation + aide « Le run restera à démarrer »
-    expect(await screen.findByText(/Étape 5 sur 5/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Appliquer la préparation" }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/Le run restera à démarrer/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeEnabled();
 
@@ -775,49 +796,39 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_1);
   });
 
-  it("V1-07 : raccourcis numériques alignés TUI (2=Workspaces, 8=Activity, 0=Settings), ignorés dans les champs, et aria-orientation horizontal en largeur étroite", () => {
+  it("V1-07 : raccourcis numériques alignés TUI (2=Workspaces, 8=Activity, 0=Settings), ignorés dans les champs, et tiroir de navigation en largeur étroite", () => {
     window.innerWidth = 390;
     const { container } = render(<App demoMode />);
 
-    const tablist = screen.getByRole("tablist");
-    expect(tablist).toHaveAttribute("aria-orientation", "horizontal");
+    expect(screen.queryByRole("tablist", { name: "Navigation" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Menu de navigation" }));
+    expect(screen.getByRole("tablist", { name: "Navigation" })).toHaveAttribute(
+      "aria-orientation",
+      "vertical",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Fermer le menu" }));
 
     // Raccourci 2 -> Espaces de travail (aligné TUI parity.rs)
     fireEvent.keyDown(window, { key: "2" });
-    expect(screen.getByRole("tab", { name: /^Espaces de travail/u })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(screen.getByRole("main", { name: /Espace Espaces de travail/u })).toBeVisible();
 
     // Raccourci 8 -> Activité
     fireEvent.keyDown(window, { key: "8" });
-    expect(screen.getByRole("tab", { name: /^Activité/u })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(screen.getByRole("main", { name: /Espace Activité/u })).toBeVisible();
 
     // Raccourci 0 -> Paramètres
     fireEvent.keyDown(window, { key: "0" });
-    expect(screen.getByRole("tab", { name: /^Paramètres/u })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(screen.getByRole("main", { name: /Espace Paramètres/u })).toBeVisible();
 
     // Raccourci 1 -> Vue d'ensemble
     fireEvent.keyDown(window, { key: "1" });
-    expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(screen.getByRole("main", { name: /Espace Vue d'ensemble/u })).toBeVisible();
 
     // Dans un champ texte, textarea, select, CodeMirror ou xterm, taper "2" ne change pas d'onglet !
     const projectInput = screen.getByLabelText(/Nom du projet/i);
     projectInput.focus();
     fireEvent.keyDown(projectInput, { key: "2" });
-    expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(screen.getByRole("main", { name: /Espace Vue d'ensemble/u })).toBeVisible();
 
     const textareaEl = document.createElement("textarea");
     const selectEl = document.createElement("select");
@@ -833,10 +844,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
 
     for (const target of [textareaEl, selectEl, cmInner, xtermInner]) {
       fireEvent.keyDown(target, { key: "8" });
-      expect(screen.getByRole("tab", { name: /^Vue d'ensemble/u })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      expect(screen.getByRole("main", { name: /Espace Vue d'ensemble/u })).toBeVisible();
     }
 
     // Passage à 1440 px -> aria-orientation vertical
@@ -990,7 +998,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       /Autres gabarits disponibles \(1\)/i,
     );
 
-    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 4 · Lancer/i }));
     const applyBtn = screen.getByRole("button", { name: /Appliquer la préparation/i });
     expect(applyBtn).toBeEnabled();
     await user.click(applyBtn);
@@ -1017,7 +1025,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
     expect(screen.getByLabelText(/Objectif du setup guidé/i)).toHaveValue("");
     await user.click(screen.getByRole("button", { name: /Étape 2/i }));
-    expect(screen.getByLabelText(/Sources/i)).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Sources (une par ligne)" })).toHaveValue("");
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
       /Validation requise/i,
     );
@@ -1038,8 +1046,11 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
       /Validation requise/i,
     );
-    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
-    expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /Étape 4 · Lancer/i }));
+    expect(
+      screen.queryByRole("button", { name: /Appliquer la préparation/i }),
+    ).not.toBeInTheDocument();
+    expect(transport.commands("ApplyGuidedSetup")).toHaveLength(1);
   });
 
   it("V1-09 : modification en ligne projet (ReviseProject) et goal (ReviseGoal) avec conservation en cas de RevisionConflict", async () => {
@@ -1121,16 +1132,18 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
-    const projectSelect = await screen.findByLabelText(/Projet cible du goal/i);
+    const projectSelect = await screen.findByRole("combobox", { name: /Projet de l’objectif/i });
     await waitFor(() => {
-      expect(within(projectSelect).getByRole("option", { name: /Beta/ })).toBeInTheDocument();
+      expect(projectSelect).toHaveValue("Alpha");
     });
 
     // Ouvre la révision sur Alpha puis bascule vers Beta : resynchronise sans garder les champs d'Alpha
     await user.click(screen.getByRole("button", { name: /Modifier le nom ou le mandat/i }));
     const editProjectInput = screen.getByLabelText(/Nom mis à jour du projet/i);
     expect(editProjectInput).toHaveValue("Alpha");
-    await user.selectOptions(projectSelect, PROJECT_B_ID);
+    const goalForm = screen.getByRole("form", { name: "Création d’un objectif" });
+    await user.click(within(goalForm).getByRole("button", { name: /Afficher les choix/ }));
+    await user.click(await screen.findByRole("option", { name: "Beta" }));
     await waitFor(() => {
       expect(editProjectInput).toHaveValue("Beta");
     });
@@ -1171,19 +1184,20 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     // RevisionConflict sur ReviseGoal : affiche les champs du goal dans le bandeau compare
+    await user.click(screen.getByText("Référence technique du mandat", { selector: "summary" }));
     const goalDefInput = screen.getByLabelText(/Référence définition \/ mandat/i);
     await user.clear(goalDefInput);
     await user.type(goalDefInput, "goal:beta.v2");
-    await user.click(screen.getByRole("button", { name: /Enregistrer goal/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer l’objectif/i }));
     await waitFor(() => {
       expect(screen.getByTestId("revise-conflict-compare")).toHaveTextContent(
-        /Votre saisie goal : « goal:beta\.v2 »/i,
+        /Votre saisie pour cet objectif « goal:beta\.v2 »/i,
       );
     });
     expect(screen.getByTestId("revise-conflict-compare")).toHaveTextContent(/goal:beta/);
 
     failGoalConflict = false;
-    await user.click(screen.getByRole("button", { name: /Enregistrer goal/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer l’objectif/i }));
     await waitFor(() => {
       expect(transport.commands("ReviseGoal")).toHaveLength(2);
     });
@@ -1242,7 +1256,15 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
           execution_pool: { max_active_executions: 5, control_reserve_mode: "soft" },
         }),
         GetSecretReferenceStatus: okQuery({
-          items: [{ secret_ref_id: "sec-guard-token", status: "active", revision: 1 }],
+          items: [
+            {
+              secret_ref_id: "sec-guard-token",
+              namespace: "guard",
+              purpose: "Jeton AI-Guard",
+              status: "active",
+              revision: 1,
+            },
+          ],
         }),
         InspectRecovery: okQuery({
           items: [
@@ -1269,17 +1291,15 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     render(<SettingsSpace transport={transport} />);
-    await user.click(screen.getByRole("button", { name: /AI-Guard & Isolation/i }));
-
-    // Noms lisibles de projets avec UUID
-    const atlasMatches = await screen.findAllByText(
-      /Atlas \(00000000-0000-4000-8000-000000000101\)/,
-    );
-    expect(atlasMatches.length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
 
     // File d'approbations S-02
     const approvalRegion = screen.getByRole("region", { name: /File d'approbations/i });
-    expect(approvalRegion).toHaveTextContent(/Atlas \(00000000-0000-4000-8000-000000000101\)/);
+    expect(await within(approvalRegion).findByText(/^Atlas ·/u)).toBeVisible();
+    await user.click(
+      within(approvalRegion).getByText("Détails techniques", { selector: "summary" }),
+    );
+    expect(within(approvalRegion).getByText(`Projet ${PROJECT_A_ID}`)).toBeVisible();
     expect(approvalRegion).toHaveTextContent(/Publication externe vers Drive/i);
     await user.click(within(approvalRegion).getByRole("button", { name: /Examiner/i }));
     expect(approvalRegion).toHaveTextContent(DIGEST_1);
@@ -1309,6 +1329,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     // Champs Guard + soumission ConfigureGuard (jamais ext_guard.v1 ; enum GuardTransport canonique)
+    await user.click(screen.getByText("Configuration AI-Guard", { selector: "summary" }));
     const transportSelect = screen.getByLabelText(/Transport AI-Guard/i);
     const transportOptionValues = Array.from((transportSelect as HTMLSelectElement).options).map(
       (opt) => opt.value,
@@ -1317,19 +1338,18 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
 
     await user.selectOptions(screen.getByLabelText(/Mode AI-Guard/i), "guard_optional");
     await user.selectOptions(transportSelect, "https_tls");
-    await user.type(screen.getByLabelText(/Endpoint AI-Guard/i), "https://guard.local:8443");
-    await user.selectOptions(
-      screen.getByLabelText(/Référence secret AI-Guard/i),
-      "sec-guard-token",
-    );
     await user.type(
-      screen.getByLabelText(/Politique de repli AI-Guard/i),
-      "policy.local.fallback.v1",
+      screen.getByRole("textbox", { name: "Adresse AI-Guard" }),
+      "https://guard.local:8443",
     );
+    await user.click(screen.getByRole("combobox", { name: "Référence secret AI-Guard" }));
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "Jeton AI-Guard" }));
+    await user.click(screen.getByRole("combobox", { name: "Politique de repli AI-Guard" }));
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "Repli local préautorisé" }));
 
-    await user.click(
-      screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: "Enregistrer AI-Guard" }));
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(1);
     });
@@ -1353,12 +1373,10 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     // Sélection explicite de unleash.guard_mapping.approval_v1 + transport http
     await user.selectOptions(transportSelect, "http");
     await user.selectOptions(
-      screen.getByLabelText(/Profil mapping AI-Guard/i),
+      screen.getByRole("combobox", { name: "Traitement des approbations AI-Guard" }),
       "unleash.guard_mapping.approval_v1",
     );
-    await user.click(
-      screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: "Enregistrer AI-Guard" }));
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(2);
     });
@@ -1436,25 +1454,31 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const { unmount } = render(<ConnectorsSpace transport={transport} />);
     const accountsRegion = await screen.findByRole("region", { name: /Comptes documentaires/i });
     const statusBadge = await within(accountsRegion).findByText(/Actif · lecture/i);
-    expect(statusBadge).toHaveClass("badge", "badge-success");
-    expect(accountsRegion).toHaveTextContent(/read:metadata/);
-    expect(accountsRegion).toHaveTextContent(/read:content/);
+    expect(statusBadge).toHaveAttribute("data-tone", "success");
+    const accountDetails = within(accountsRegion).getByText("Détails techniques du compte", {
+      selector: "summary",
+    });
+    expect(within(accountsRegion).getByText("read:metadata, read:content")).not.toBeVisible();
+    await user.click(accountDetails);
+    expect(within(accountsRegion).getByText("read:metadata, read:content")).toBeVisible();
 
-    // Le sélecteur projet nomme Atlas et Zephyr + ID
-    expect(
-      screen.getByRole("option", { name: /Atlas \(00000000-0000-4000-8000-000000000101\)/ }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Projet cible des portées" })).toHaveValue("Atlas");
 
     // Sélection Notion -> filtre les refs non-connecteur (sec-openai-only exclu) et lie aggregate_id = target_id
-    await user.selectOptions(screen.getByLabelText(/Fournisseur documentaire/i), "notion");
-    const secretSelect = screen.getByLabelText(/Référence secret \(Notion\)/i);
-    expect(within(secretSelect).queryByRole("option", { name: /sec-openai-only/ })).toBeNull();
-    expect(
-      within(secretSelect).getByRole("option", { name: /sec-notion-new/ }),
-    ).toBeInTheDocument();
-
-    await user.selectOptions(secretSelect, "sec-notion-new");
-    await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
+    await user.click(
+      within(accountsRegion).getByText("Ajouter un compte", { selector: "summary" }),
+    );
+    await user.click(screen.getByRole("combobox", { name: "Fournisseur documentaire" }));
+    await user.keyboard("{ArrowDown}");
+    await user.click(await screen.findByRole("option", { name: "Notion" }));
+    const secretSelect = screen.getByRole("combobox", { name: "Référence de secret Notion" });
+    await user.click(secretSelect);
+    await user.keyboard("{ArrowDown}");
+    const secretChoices = await screen.findByRole("listbox");
+    expect(within(secretChoices).getAllByRole("option")).toHaveLength(2);
+    expect(within(secretChoices).queryByText("sec-notion-new")).toBeNull();
+    await user.click(within(secretChoices).getByText("Nouveau compte Notion"));
+    await user.click(screen.getByRole("button", { name: "Connecter avec la référence" }));
     await waitFor(() => {
       expect(transport.commands("ConnectAccount")).toHaveLength(1);
     });
@@ -1471,8 +1495,11 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(notionRequest?.payload).not.toHaveProperty("account_id");
 
     // Reconnexion sur compte existant : expected_revision=2 et account_id explicite
-    await user.selectOptions(secretSelect, "sec-notion-1");
-    await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
+    await user.click(secretSelect);
+    await user.keyboard("{ArrowDown}");
+    const refs = await screen.findByRole("listbox");
+    await user.click(within(refs).getByText("Compte Notion existant"));
+    await user.click(screen.getByRole("button", { name: "Connecter avec la référence" }));
     await waitFor(() => {
       expect(transport.commands("ConnectAccount")).toHaveLength(2);
     });
@@ -1490,14 +1517,14 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
 
     // SettingsSpace -> BeginSecretImport preset connecteur (namespace=connectors, purpose=connector_auth, target_kind=connector)
     render(<SettingsSpace transport={transport} />);
-    await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));
-    await user.selectOptions(screen.getByLabelText(/Cible import secret/i), "connector");
-    const targetInput = screen.getByLabelText(/Compte connecteur cible \(target_id UUID\)/i);
+    await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
+    await user.click(screen.getByRole("button", { name: "Coffre de secrets" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Type de secret" }), "connector");
+    await user.click(screen.getByText("Paramètres avancés de l’import", { selector: "summary" }));
+    const targetInput = screen.getByRole("textbox", { name: "Identifiant du compte" });
     await user.clear(targetInput);
     await user.type(targetInput, NOTION_ACCOUNT_TARGET_ID);
-    await user.click(
-      screen.getByRole("button", { name: /Ouvrir saisie native OS \(BeginSecretImport\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: "Importer un secret" }));
     await waitFor(() => {
       expect(transport.commands("BeginSecretImport")).toHaveLength(1);
     });

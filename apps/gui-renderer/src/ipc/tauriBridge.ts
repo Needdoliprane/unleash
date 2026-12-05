@@ -1,3 +1,4 @@
+import { M0_PROJECT } from "../data/m0Fixtures";
 import type {
   CommandReceipt,
   EventCursor,
@@ -238,7 +239,12 @@ export function createTauriTransportAdapter(options?: { demoMode?: boolean }): T
         return {
           request_id: `demo-req-${operation}`,
           watermark: { stream_id: "00000000-0000-0000-0000-000000000001", sequence: 100000 },
-          result: { operation, demo: true, fixture: true, payload: request.payload },
+          result:
+            operation === "ListProjects"
+              ? [M0_PROJECT]
+              : operation === "ListWorkspaces"
+                ? { items: [], next_cursor: null }
+                : { operation, demo: true, fixture: true, payload: request.payload },
         };
       }
       return tauri.invoke<QueryResponse>(operationToTauriCommand(operation), { input: request });

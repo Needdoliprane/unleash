@@ -1717,7 +1717,7 @@
       "acceptance_id": "AC-F012-018",
       "test_id": "T-F012-018",
       "evidence_id": "EV-F012-018",
-      "evidence_expected": "EV-F012-018 : mêmes reçus, capture réseau/processus, zéro effet modèle interdit et checkpoint borné",
+      "evidence_expected": "EV-F012-018 : mêmes reçus, réponses IPC par portée et version, capture réseau/processus, zéro effet modèle interdit et checkpoint borné",
       "product_test_status": "not_run"
     },
     {

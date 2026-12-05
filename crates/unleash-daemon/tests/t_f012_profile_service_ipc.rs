@@ -357,6 +357,7 @@ async fn t_f012_cli_list_selects_a_version_for_show() {
         .unwrap();
     assert_eq!(id.parse::<Uuid>().unwrap(), first);
     assert_eq!(version, 2);
+    assert_eq!(profile.get("data_locality"), Some(&json!("local_only")));
     assert_eq!(
         listed.pointer("/result/next_after_profile_id"),
         Some(&json!(id))
@@ -386,6 +387,10 @@ async fn t_f012_cli_list_selects_a_version_for_show() {
     assert_eq!(
         detail.pointer("/result/profile_version_ref"),
         profile.get("profile_version_ref")
+    );
+    assert_eq!(
+        detail.pointer("/result/data_locality"),
+        profile.get("data_locality")
     );
     assert_eq!(detail.pointer("/result/observations"), Some(&json!([])));
     assert_eq!(detail.get("watermark"), Some(watermark));
@@ -436,6 +441,7 @@ async fn t_f012_profile_list_latest_versions_in_scope() {
             "profile_version_ref": reference,
             "model": "first-v2",
             "provider_kind": "lmstudio",
+            "data_locality": "local_only",
             "qualification": "required",
         })
     );
@@ -887,7 +893,58 @@ async fn t_f012_013_ipc_scope_f017_binding_and_euro_unknown_prices_are_exact() {
     wrong.expected_revision = Revision::new(1);
     assert!(client.send_command(&wrong).await.is_err());
     assert_eq!(counts(data.path()), before);
+    assert_scoped_profile_localities(&mut client, profile, project, other).await;
     handle.shutdown_graceful("profile-test").await.unwrap();
+}
+
+// T-F012-018 / AC-F012-018 / REQ-MODEL-018 — politique déclarée et portée exacte.
+async fn assert_scoped_profile_localities(
+    client: &mut UnleashClient,
+    profile: Uuid,
+    project: ProjectId,
+    other: ProjectId,
+) {
+    let list = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(714),
+        query_type: "ListProviderProfiles".into(),
+        project_id: Some(project),
+        payload: Map::new(),
+    };
+    let page = client.query(&list).await.unwrap();
+    assert_eq!(
+        only_listed_profile(&page.result).get("data_locality"),
+        Some(&json!("approved_remote"))
+    );
+
+    let mut revision = command(client, profile, 715, 1, "synthetic-local-model");
+    revision.project_id = Some(project);
+    client.send_command(&revision).await.unwrap();
+
+    let detail = |id, scope, version| QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        query_type: "GetProviderProfile".into(),
+        project_id: Some(scope),
+        payload: Map::from_iter([
+            ("profile_id".into(), json!(profile)),
+            ("profile_version".into(), json!(version)),
+        ]),
+    };
+    for (id, version, locality) in [(716, 1, "approved_remote"), (717, 2, "local_only")] {
+        let response = client.query(&detail(id, project, version)).await.unwrap();
+        assert_eq!(response.result.get("data_locality"), Some(&json!(locality)));
+        assert_eq!(
+            response.result.get("qualification"),
+            Some(&json!("required"))
+        );
+        assert_eq!(response.result.get("observations"), Some(&json!([])));
+    }
+
+    let hidden = client.query(&detail(718, other, 1)).await;
+    assert!(
+        matches!(hidden, Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden)
+    );
 }
 
 #[tokio::test]

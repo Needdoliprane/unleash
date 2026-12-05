@@ -81,15 +81,16 @@ describe("T-F019-005 — probe sur la base", () => {
     const user = userEvent.setup();
     const transport = transportFixture();
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await user.click(screen.getByText("Préparer les données CSV et évaluer une automatisation"));
     fireEvent.change(await screen.findByLabelText(/Contenu CSV à éditer/i), {
       target: { value: "\uFEFFid;qty\r\n0012;1\r\n" },
     });
     await user.selectOptions(screen.getByLabelText(/Profil d.analyse CSV/i), "csv_semicolon");
     fireEvent.change(screen.getByLabelText(/Limite de lignes CSV/), { target: { value: "1" } });
+    await user.click(screen.getByText(/Options avancées schéma/i));
     fireEvent.change(screen.getByLabelText(/Provenance de correction/i), {
       target: { value: "fixture:correction" },
     });
-    await user.click(screen.getByText(/Options avancées schéma/i));
     fireEvent.change(screen.getByLabelText(/Révision parente/), { target: { value: PARENT_ID } });
     await user.click(screen.getByRole("button", { name: /Enregistrer révision CSV corrigée/i }));
     await waitFor(() => {

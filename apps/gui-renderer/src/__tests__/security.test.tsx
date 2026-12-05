@@ -1,10 +1,11 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { App } from "../App";
 import { buildSafeFallbackMarkdownAst, sanitizeHttpUrl } from "../ipc/tauriBridge";
 
 describe("AC-F014-014 — Neutralisation des injections et absence de canari secret", () => {
-  it("rend inertes les injections HTML, SVG, attributs onload/onerror et URLs javascript:/data:", () => {
+  it("rend inertes les injections HTML, SVG, attributs onload/onerror et URLs javascript:/data:", async () => {
     const hostileMarkdown = [
       "# Titre <script>window.__xss=1</script>",
       "",
@@ -26,6 +27,10 @@ describe("AC-F014-014 — Neutralisation des injections et absence de canari sec
     const { container } = render(
       <App agentCount={10} eventTotalCount={10} diffLineCount={20} initialReportAst={ast} />,
     );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("tab", { name: "Vue d'ensemble" }));
+    await user.click(screen.getByText("État du système et activité détaillée"));
+    const reportRegion = await screen.findByTestId("markdown-ast-report");
 
     // Aucun élément HTML exécutable injecté dans le DOM
     expect(container.querySelector("script")).toBeNull();
@@ -39,7 +44,6 @@ describe("AC-F014-014 — Neutralisation des injections et absence de canari sec
       expect(href.startsWith("https://") || href.startsWith("http://")).toBe(true);
     }
 
-    const reportRegion = screen.getByTestId("markdown-ast-report");
     expect(reportRegion.textContent).toContain("Lien autorise");
     expect(reportRegion.textContent).toContain("[URL bloquée]");
     expect(sanitizeHttpUrl("javascript:alert(1)")).toBeNull();

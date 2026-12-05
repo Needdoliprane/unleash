@@ -168,6 +168,7 @@ Exigence : REQ-MODEL-018.
 - Étant donné : Même identité/mandat GUI/TUI, préférences de rôle/skill/workflow, run `forbidden` et run supervisé `allowed_bounded`.
 - Lorsque : Configurer, tester et inspecter un profil, puis demander appel, résumé, embedding, chargement ou préchauffage dans le run interdit ; exécuter ensuite un checkpoint autorisé.
 - Alors : Même configuration et mêmes reçus depuis les interfaces ; aucun appel, chargement ou démarrage de moteur au nom du run interdit ; checkpoint autorisé sous budgets et politique de données.
+- La liste et le détail restituent la contrainte de localité déclarée de la version projetée dans sa portée autorisée, indépendamment des observations et de la qualification.
 - Limite : une commande indépendante de test utilisateur ne peut être utilisée comme voie de contournement d’un run interdit.
 
 Les étapes de test et preuves associées sont détaillées dans [local-model-tests](../../testing/local-model-tests.md). Aucun de ces critères n’a été exécuté sur un moteur local durant la rédaction.
