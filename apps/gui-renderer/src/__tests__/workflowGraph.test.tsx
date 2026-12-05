@@ -262,13 +262,81 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     if (!graph) throw new Error("Graphe attendu");
     render(<WorkflowGraph graph={graph} title="Flux simple" />);
     const source = screen.getByRole("button", { name: /Entrées du workflow · Entrée/ });
+    const action = screen.getByRole("button", { name: /Send · Action/ });
+    const reveal = vi.fn();
+    Object.defineProperty(action, "scrollIntoView", { value: reveal });
     source.focus();
     await user.keyboard("{ArrowRight}");
-    expect(screen.getByRole("button", { name: /Send · Action/ })).toHaveFocus();
+    expect(action).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     await user.click(screen.getByRole("button", { name: "Ajuster à la vue" }));
     expect(
       screen.getByRole("group", { name: "Surface du graphe, défilement horizontal et vertical" }),
     ).toHaveAttribute("tabindex", "0");
+  });
+
+  it.each(["long", "active", "sparse"])(
+    "borne le cadrage %s sans rendre les étapes subpixel",
+    async (kind) => {
+      const user = userEvent.setup();
+      const graph = buildWorkflowGraph({
+        body: {
+          id: "chain",
+          kind: "sequence",
+          steps: Array.from({ length: 200 }, (_, index) => ({
+            id: `step_${String(index)}`,
+            kind: "action",
+          })),
+        },
+      });
+      if (!graph) throw new Error("Graphe attendu");
+      if (kind === "active")
+        graph.nodes = graph.nodes.map((node) =>
+          node.id === "/body/steps/100" ? { ...node, state: "running" } : node,
+        );
+      if (kind === "sparse")
+        graph.nodes = graph.nodes.map((node) =>
+          node.id === "/body/steps/180" ? { ...node, column: 2000, row: 400 } : node,
+        );
+      render(
+        <WorkflowGraph
+          graph={graph}
+          title="Grand flux"
+          selectedNodeId={kind === "sparse" ? "/body/steps/180" : null}
+        />,
+      );
+      const canvas = screen.getByRole("group", {
+        name: "Surface du graphe, défilement horizontal et vertical",
+      });
+      Object.defineProperty(canvas, "clientWidth", { value: 320 });
+      Object.defineProperty(canvas, "clientHeight", { value: 180 });
+      const reset = screen.getByRole("button", { name: "Réinitialiser la vue du graphe" });
+      expect(reset).toHaveTextContent(/100\s*%/);
+      await user.click(screen.getByRole("button", { name: "Ajuster à la vue" }));
+      expect(reset).toHaveTextContent(/20\s*%/);
+      expect(screen.getByRole("status")).toHaveTextContent("Vue partielle");
+      expect(canvas.scrollLeft).toBeGreaterThanOrEqual(0);
+      if (kind !== "long") expect(canvas.scrollLeft).toBeGreaterThan(3000);
+      if (kind === "sparse") expect(canvas.scrollTop).toBeGreaterThan(1000);
+    },
+  );
+
+  it("cadre un petit graphe et ses arêtes en entier sans signaler de vue partielle", async () => {
+    const graph = buildWorkflowGraph({ body: { id: "one", kind: "action" } });
+    if (!graph) throw new Error("Graphe attendu");
+    render(<WorkflowGraph graph={graph} title="Petit flux" />);
+    const canvas = screen.getByRole("group", {
+      name: "Surface du graphe, défilement horizontal et vertical",
+    });
+    Object.defineProperty(canvas, "clientWidth", { value: 1200 });
+    Object.defineProperty(canvas, "clientHeight", { value: 400 });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Ajuster à la vue" }));
+    expect(
+      screen.getByRole("button", { name: "Réinitialiser la vue du graphe" }),
+    ).toHaveTextContent(/100\s*%/);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(canvas.querySelectorAll("[data-workflow-node]")).toHaveLength(3);
+    expect(canvas.querySelectorAll(".workflow-graph-link-line")).toHaveLength(2);
   });
 
   it("relie exactement les branches et la boucle sans faire poursuivre un arrêt", () => {

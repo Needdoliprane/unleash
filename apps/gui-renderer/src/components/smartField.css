@@ -96,13 +96,20 @@
   inline-size: max(var(--trigger-width, 0px), 10rem);
   max-inline-size: calc(100vw - 24px);
   max-block-size: min(18rem, 50vh);
-  overflow: auto;
+  overflow: hidden;
   padding: var(--space-1);
   border: 1px solid var(--color-control-border);
   border-radius: var(--radius-panel);
   background: var(--color-surface);
   color: var(--color-text-primary);
   box-shadow: var(--shadow-overlay);
+}
+
+/* React Aria tracks ListBox as its scrollRef; keep scrolling in this element. */
+.smart-field-options {
+  max-block-size: min(18rem, 50vh);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .smart-field-option {

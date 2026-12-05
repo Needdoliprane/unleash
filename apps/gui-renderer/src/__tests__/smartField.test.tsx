@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -185,5 +185,28 @@ describe("SmartField", () => {
     expect(input).toHaveValue("");
     expect(input).toHaveFocus();
     expect(onValueChange).toHaveBeenCalledExactlyOnceWith("");
+  });
+  it("sélectionne par clic une portée filtrée après défilement sans revenir à la valeur précédente", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    render(
+      <ProjectField
+        label="Portée"
+        initialValue="user"
+        options={[
+          { value: "user", label: "Utilisateur" },
+          { value: "project", label: "Projet" },
+        ]}
+        onValueChange={onValueChange}
+      />,
+    );
+    const input = screen.getByRole("combobox", { name: "Portée" });
+    await user.clear(input);
+    await user.type(input, "Projet");
+    const option = await screen.findByRole("option", { name: "Projet" });
+    fireEvent.scroll(screen.getByRole("listbox"));
+    await user.click(option);
+    expect(input).toHaveValue("Projet");
+    expect(onValueChange).toHaveBeenLastCalledWith("project");
   });
 });

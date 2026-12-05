@@ -303,3 +303,7 @@
   overflow-wrap: anywhere;
   overflow: auto;
 }
+
+.workflow-run-csv-report :is(code, dd, h5) {
+  overflow-wrap: anywhere;
+}

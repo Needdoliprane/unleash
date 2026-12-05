@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { type PointerEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type PointerEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "react-aria-components";
 import { asOptionalRecord, readString } from "../../spaces/shared";
 import {
@@ -182,6 +190,8 @@ export function WorkflowGraph({
   const origin = useRef<HTMLElement | SVGElement | null>(null);
   const drag = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [fitLimit, setFitLimit] = useState<string | null>(null);
+  const [fitAnchor, setFitAnchor] = useState<{ left: number; top: number } | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const selectedId =
@@ -216,6 +226,13 @@ export function WorkflowGraph({
       observer.disconnect();
     };
   }, []);
+
+  useLayoutEffect(() => {
+    const surface = scroller.current;
+    if (!surface || !fitAnchor) return;
+    surface.scrollLeft = fitAnchor.left;
+    surface.scrollTop = fitAnchor.top;
+  }, [fitAnchor]);
 
   useEffect(() => {
     const graphRegion = section.current;
@@ -324,6 +341,7 @@ export function WorkflowGraph({
             isDisabled={zoom <= 0.2}
             aria-label="Réduire le graphe"
             onPress={() => {
+              setFitLimit(null);
               setZoom((level) => Math.max(0.2, level - 0.2));
             }}
           >
@@ -333,6 +351,7 @@ export function WorkflowGraph({
             className="control-button"
             aria-label="Réinitialiser la vue du graphe"
             onPress={() => {
+              setFitLimit(null);
               setZoom(1);
               if (scroller.current) {
                 scroller.current.scrollLeft = 0;
@@ -347,6 +366,7 @@ export function WorkflowGraph({
             isDisabled={zoom >= 2}
             aria-label="Agrandir le graphe"
             onPress={() => {
+              setFitLimit(null);
               setZoom((level) => Math.min(2, level + 0.2));
             }}
           >
@@ -357,18 +377,49 @@ export function WorkflowGraph({
             onPress={() => {
               const surface = scroller.current;
               if (!surface) return;
-              setZoom(
-                Math.max(
-                  0.0001,
-                  Math.min(
-                    1,
-                    (surface.clientWidth - 8) / width,
-                    (surface.clientHeight - 8) / height,
-                  ),
-                ),
+              const requested = Math.min(
+                1,
+                (surface.clientWidth - 8) / width,
+                (surface.clientHeight - 8) / height,
               );
-              surface.scrollLeft = 0;
-              surface.scrollTop = 0;
+              const fitted = Math.max(0.2, requested);
+              const active = graph.nodes.find(
+                (node) =>
+                  node.kind !== "input" &&
+                  node.kind !== "output" &&
+                  [
+                    "running",
+                    "queued",
+                    "ready",
+                    "waiting_evidence",
+                    "awaiting_decision",
+                    "blocked",
+                    "dispatched",
+                    "awaiting_observation",
+                    "outcome_unknown",
+                  ].includes(node.state ?? ""),
+              );
+              const anchor = selectedNode ?? active ?? graph.nodes[0];
+              const limited = requested < 0.2 && anchor !== undefined;
+              setFitLimit(limited ? anchor.label : null);
+              setZoom(fitted);
+              const point = anchor ? position(anchor, textScale) : { x: 0, y: 0 };
+              setFitAnchor({
+                left: limited
+                  ? Math.max(
+                      0,
+                      point.x * fitted -
+                        Math.max(0, (surface.clientWidth - NODE_WIDTH * textScale * fitted) / 2),
+                    )
+                  : 0,
+                top: limited
+                  ? Math.max(
+                      0,
+                      point.y * fitted -
+                        Math.max(0, (surface.clientHeight - NODE_HEIGHT * textScale * fitted) / 2),
+                    )
+                  : 0,
+              });
             }}
           >
             Ajuster à la vue
@@ -379,6 +430,12 @@ export function WorkflowGraph({
       <p className="workflow-graph-legend">
         Flèches pour parcourir · Entrée pour inspecter · Échap pour fermer
       </p>
+      {fitLimit ? (
+        <p className="space-muted" role="status">
+          Vue partielle à 20 %, centrée sur {fitLimit}. Le graphe est trop étendu pour tenir à
+          l’écran ; faites défiler la surface ou utilisez les flèches pour parcourir les étapes.
+        </p>
+      ) : null}
       {graph.truncated ? (
         <p className="space-muted">
           Une partie du graphe est masquée car la définition dépasse la capacité de cette vue.

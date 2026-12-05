@@ -17,6 +17,7 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
+import { eventLabel as sharedEventLabel } from "./hierarchyData";
 
 type ConnectionStatusLabel = "connected" | "daemon non prêt" | "disconnected" | "connecting";
 
@@ -80,9 +81,7 @@ function TimelineEventCaption({ item, compact }: { item: TimelineEventItem; comp
         ? relativeTime.format(Math.round(elapsedMinutes / 60), "hour")
         : eventDate.format(timestamp)
     : null;
-  const name =
-    eventLabel.get(eventType) ??
-    eventType.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/_/g, " ");
+  const name = eventLabel.get(eventType) ?? sharedEventLabel(item);
   return (
     <>
       <span className="workflow-timeline-caption" title={name}>
