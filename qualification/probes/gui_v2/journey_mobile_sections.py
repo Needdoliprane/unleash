@@ -1,4 +1,4 @@
-"""Read-only before/after journeys for Missions, Exécutions and Rapports at 320 px."""
+"""Read-only before/after journeys for narrow layouts and top-bar context."""
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +8,8 @@ from playwright.sync_api import expect
 from browser_measure import measure
 from browser_runtime import PROJECT, query
 from journey_dashboard_review import _team_activity_metrics
-from journey_profiles_reports import choose_project
+from journey_profiles_reports import choose_project, rows
+from journey_topbar_overview import choose
 
 
 def _position(locator):
@@ -353,3 +354,95 @@ def exercise_reports(session, out, socket, project=PROJECT, enforce=True, baseli
     summary.scroll_into_view_if_needed()
     session.capture_viewport("report-disclosure")
     return _finish(session, out, "mobile-reports", result, baseline)
+
+
+def _topbar_values(page):
+    page.evaluate("""() => {
+        document.activeElement?.blur();
+        window.scrollTo(0,0);
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }""")
+    return page.locator("header.project-topbar").evaluate("""header => {
+        const context=header.querySelector('.shell-context-v2');
+        const canvas=document.createElement('canvas').getContext('2d');
+        const fields=[...context.querySelectorAll('input[role="combobox"]')].map(field => {
+            const style=getComputedStyle(field), box=field.getBoundingClientRect();
+            canvas.font=`${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const inset=parseFloat(style.paddingLeft)+parseFloat(style.paddingRight);
+            const spacing=parseFloat(style.letterSpacing)||0;
+            const textWidth=canvas.measureText(field.value).width+Math.max(0,field.value.length-1)*spacing;
+            const availableWidth=field.clientWidth-inset;
+            return {value:field.value, textWidth, availableWidth, fullValueFits:textWidth<=availableWidth+1,
+                    inset, textOverflow:style.textOverflow, font:canvas.font, scrollLeft:field.scrollLeft,
+                    x:box.x, y:box.y, width:box.width, height:box.height};
+        });
+        const controls = [...context.querySelectorAll('button')].map(button => {
+            const box=button.getBoundingClientRect();
+            const hit=document.elementFromPoint(box.x+box.width/2, box.y+box.height/2);
+            return {name:button.getAttribute('aria-label'), width:box.width, height:box.height,
+                    centerHits:button.contains(hit)};
+        });
+        const status=context.querySelector('.shell-git-status');
+        return {fields, controls, tracks:getComputedStyle(context).gridTemplateColumns,
+                theme:header.closest('.app-shell').dataset.theme,
+                gitState:status?.dataset.state, gitText:status?.innerText};
+    }""")
+
+
+def exercise_topbar(session, out, socket, project=PROJECT, enforce=True, baseline=None):
+    """V2-42: check the width of unfocused active values and two-click switching."""
+    page = session.page
+    alpha = choose_project(page, socket, project)
+    projects = rows(query(socket, "ListProjects"), "projects", "items")
+    other = next(row for row in projects if row["project_id"] != project)
+    workspaces = rows(
+        query(socket, "ListWorkspaces", project, {"page_size": 200}), "items", "workspaces"
+    )
+    workspace = next(row for row in workspaces if row.get("repo_id"))
+    workspace_name = Path(workspace["root_path"]).name
+    context = page.locator("header.project-topbar")
+    choices = (
+        context.get_by_role("combobox", name="Projet actif", exact=True),
+        context.get_by_role("combobox", name="Espace de travail", exact=True),
+    )
+    session.tab("workflows")
+    expect(choices[0]).to_have_value(alpha)
+    expect(choices[1]).to_have_value("Racine du projet")
+    initial = _team_activity_metrics(page)
+    initial["usefulY"] = _position(choices[1])["y"]
+    before_switch = _topbar_values(page)
+    assert [field["value"] for field in before_switch["fields"]] == [alpha, "Racine du projet"]
+    expect(context.locator(".shell-git-status")).to_be_visible()
+    session.capture_viewport("topbar-project-root-at-rest")
+    result = {
+        "mode": "enforced" if enforce else "baseline",
+        "initial": initial,
+        "root": before_switch,
+        "fixture": hashlib.sha256(json.dumps([projects, workspaces], sort_keys=True).encode()).hexdigest(),
+    }
+
+    switches = []
+    for label, name, field in (
+        ("Projet actif", other["name"], choices[0]),
+        ("Projet actif", alpha, choices[0]),
+        ("Espace de travail", workspace_name, choices[1]),
+    ):
+        clicks = choose(page, label, name)
+        expect(field).to_have_value(name)
+        expect(page.locator("#space-panel-workflows")).to_be_visible()
+        switches.append({"label": label, "value": name, "clicks": clicks})
+    result["switches"] = switches
+    result["workspace"] = _topbar_values(page)
+    assert [field["value"] for field in result["workspace"]["fields"]] == [alpha, workspace_name]
+    expect(context.locator(".shell-git-status")).to_be_visible()
+    session.capture_viewport("topbar-registered-workspace-at-rest")
+    if enforce:
+        assert all(field["fullValueFits"] for field in before_switch["fields"]), before_switch
+        assert all(field["fullValueFits"] for field in result["workspace"]["fields"]), result["workspace"]
+        for state in (before_switch, result["workspace"]):
+            assert len(state["controls"]) == 4, state
+            assert all(control["centerHits"] for control in state["controls"]), state
+        context.get_by_role("button", name="Ajouter un espace de travail", exact=True).click()
+        expect(page.locator("#space-panel-workspaces")).to_be_visible()
+        result["create_workspace_route"] = True
+    return _finish(session, out, "mobile-topbar", result, baseline)

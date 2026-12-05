@@ -74,6 +74,45 @@ describe("REQ-UI-001 — contexte explicite et navigation V2", () => {
     expect(onCreateWorkspace).toHaveBeenCalledOnce();
   });
 
+  it("V2-42 expose les noms du contexte compact et garde les actions accessibles au clavier", async () => {
+    const user = userEvent.setup();
+    const onCreateWorkspace = vi.fn();
+    const longWorkspace = { ...workspace, rootPath: "/fixture/workspace-documents" };
+    render(
+      <div className="app-shell" data-compact-nav="true">
+        <TopBar
+          {...props}
+          projects={props.projects.map((project) => ({ ...project, name: "devseed-alpha" }))}
+          workspaces={[longWorkspace]}
+          workspace={longWorkspace}
+          onCreateWorkspace={onCreateWorkspace}
+        />
+      </div>,
+    );
+    const project = screen.getByRole("combobox", { name: "Projet actif" });
+    const spaces = screen.getByRole("combobox", { name: "Espace de travail" });
+    expect(project).toHaveValue("devseed-alpha");
+    expect(spaces).toHaveValue("workspace-documents");
+
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Menu de navigation" })).toHaveFocus();
+    await user.tab();
+    expect(project).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Nouveau projet" })).toHaveFocus();
+    await user.tab();
+    expect(spaces).toHaveFocus();
+
+    await user.keyboard("{ArrowDown}");
+    expect(await screen.findByRole("option", { name: /workspace-documents/ })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(spaces).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Ajouter un espace de travail" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onCreateWorkspace).toHaveBeenCalledOnce();
+  });
+
   it("affiche une localité Git inconnue tant qu’aucune observation de propreté n’est fournie", () => {
     render(<TopBar {...props} workspace={workspace} />);
     expect(screen.getByText("État Git inconnu")).toBeVisible();

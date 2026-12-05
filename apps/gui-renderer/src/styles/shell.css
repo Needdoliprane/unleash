@@ -473,17 +473,19 @@
   }
 }
 
-/* Let the text scale, not a fixed device breakpoint, determine when selectors stack. */
+/* Wrap the two choices at their usable width and give the Git status its own row. */
 .app-shell[data-compact-nav="true"] .project-topbar .shell-context-v2 {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px 12px;
 }
 .app-shell[data-compact-nav="true"] .project-topbar .shell-context-choice {
   display: grid;
+  flex: 1 1 calc(10rem + var(--space-6));
   grid-template-columns: minmax(0, 1fr) max-content;
 }
 .app-shell[data-compact-nav="true"] .shell-git-status {
-  grid-column: 1 / -1;
+  flex-basis: 100%;
   padding-inline: 8px;
   overflow-wrap: normal;
 }
@@ -517,7 +519,13 @@ html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] > .project-topbar 
     display: flex;
     align-items: center;
     min-block-size: 36px;
-    padding-inline-end: 40px;
+    padding-inline-end: calc(44px + 1.4rem);
+  }
+  html[data-ui-scale="200"] .project-topbar .shell-context-choice .smart-field-button {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 34px;
+    min-block-size: 34px;
   }
   html[data-ui-scale="200"] .project-topbar .shell-context-choice > .shell-icon-button {
     position: absolute;
