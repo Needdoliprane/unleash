@@ -1,8 +1,10 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Button, Input, Label, SearchField } from "react-aria-components";
 import type { AgentNode, PoolStatus } from "../ipc/types";
 import { formatEnumLabel } from "../spaces/shared";
+import { toHierarchyAgents } from "./hierarchyData";
+import "./VirtualRows.css";
 
 type AgentTreePanelProps = {
   agents: readonly AgentNode[];
@@ -26,6 +28,11 @@ export function AgentTreePanel({
   const [isComposing, setIsComposing] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [pendingFocus, setPendingFocus] = useState<string | null>(null);
+  const displayNames = useMemo(
+    () => new Map(toHierarchyAgents(agents).map((agent) => [agent.node.id, agent.name])),
+    [agents],
+  );
 
   const visibleAgents = useMemo(() => {
     const query = committedFilter.trim().toLowerCase();
@@ -33,6 +40,7 @@ export function AgentTreePanel({
       return agents.filter(
         (agent) =>
           agent.name.toLowerCase().includes(query) ||
+          displayNames.get(agent.id)?.toLowerCase().includes(query) ||
           agent.role.toLowerCase().includes(query) ||
           agent.logicalState.toLowerCase().includes(query) ||
           agent.model.toLowerCase().includes(query),
@@ -56,12 +64,15 @@ export function AgentTreePanel({
     };
 
     return agents.filter((agent) => !isAncestorCollapsed(agent));
-  }, [agents, collapsedIds, committedFilter]);
+  }, [agents, collapsedIds, committedFilter, displayNames]);
 
   const virtualizer = useVirtualizer({
     count: visibleAgents.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => 36,
+    getItemKey: (index) => visibleAgents[index]?.id ?? index,
+    measureElement: (element, entry) =>
+      entry?.borderBoxSize[0]?.blockSize || element.getBoundingClientRect().height || 36,
     overscan: 8,
     initialRect: { width: 640, height: 300 },
     observeElementRect: (instance, cb) => {
@@ -86,6 +97,25 @@ export function AgentTreePanel({
       };
     },
   });
+  const virtualRows = virtualizer.getVirtualItems();
+  useLayoutEffect(() => {
+    if (!pendingFocus) return;
+    const row = Array.from(
+      scrollContainerRef.current?.querySelectorAll<HTMLElement>("[role='treeitem']") ?? [],
+    ).find((element) => element.dataset.agentId === pendingFocus);
+    if (row) {
+      row.focus({ preventScroll: true });
+      setPendingFocus(null);
+    }
+  }, [pendingFocus, virtualRows]);
+
+  function moveFocus(index: number) {
+    const agent = visibleAgents[index];
+    if (!agent) return;
+    onSelectAgent(agent);
+    virtualizer.scrollToIndex(index, { align: "auto" });
+    setPendingFocus(agent.id);
+  }
 
   const toggleCollapse = (agentId: string): void => {
     setCollapsedIds((prev) => {
@@ -113,7 +143,7 @@ export function AgentTreePanel({
   );
 
   return (
-    <section className="panel-card" aria-labelledby="agents-panel-title">
+    <section className="panel-card agent-tree-panel" aria-labelledby="agents-panel-title">
       <div className="panel-header">
         <div>
           <h2 id="agents-panel-title" className="panel-title">
@@ -202,18 +232,22 @@ export function AgentTreePanel({
               position: "relative",
             }}
           >
-            {virtualizer.getVirtualItems().map((virtualRow) => {
+            {virtualRows.map((virtualRow) => {
               const agent = visibleAgents[virtualRow.index];
               if (!agent) {
                 return null;
               }
               const isSelected = agent.id === selectedAgentId;
               const isCollapsed = collapsedIds.has(agent.id);
+              const name = displayNames.get(agent.id) ?? agent.name;
               const indentPx = agent.depth * 18 + 12;
 
               return (
                 <div
                   key={agent.id}
+                  ref={virtualizer.measureElement}
+                  data-index={virtualRow.index}
+                  data-agent-id={agent.id}
                   role="treeitem"
                   aria-level={agent.depth + 1}
                   aria-selected={isSelected}
@@ -221,13 +255,12 @@ export function AgentTreePanel({
                   tabIndex={0}
                   data-selected={isSelected}
                   data-testid={`agent-row-${agent.id}`}
-                  className="virtual-row"
+                  className="virtual-row agent-tree-row"
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    height: `${String(virtualRow.size)}px`,
                     transform: `translateY(${String(virtualRow.start)}px)`,
                     paddingLeft: `${String(indentPx)}px`,
                   }}
@@ -245,29 +278,24 @@ export function AgentTreePanel({
                       event.preventDefault();
                       toggleCollapse(agent.id);
                     } else if (event.key === "ArrowDown") {
-                      const next = visibleAgents[virtualRow.index + 1];
-                      if (next) {
-                        event.preventDefault();
-                        onSelectAgent(next);
-                        virtualizer.scrollToIndex(virtualRow.index + 1);
-                      }
+                      event.preventDefault();
+                      moveFocus(virtualRow.index + 1);
                     } else if (event.key === "ArrowUp") {
-                      const prev = visibleAgents[virtualRow.index - 1];
-                      if (prev) {
-                        event.preventDefault();
-                        onSelectAgent(prev);
-                        virtualizer.scrollToIndex(virtualRow.index - 1);
-                      }
+                      event.preventDefault();
+                      moveFocus(virtualRow.index - 1);
+                    } else if (event.key === "Home" || event.key === "End") {
+                      event.preventDefault();
+                      moveFocus(event.key === "Home" ? 0 : visibleAgents.length - 1);
                     }
                   }}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <span className="agent-tree-identity">
                     {agent.hasChildren ? (
                       <button
                         type="button"
                         className="control-button"
                         style={{ padding: "1px 6px", fontSize: "11px" }}
-                        aria-label={isCollapsed ? `Déplier ${agent.name}` : `Replier ${agent.name}`}
+                        aria-label={isCollapsed ? `Déplier ${name}` : `Replier ${name}`}
                         onClick={(event) => {
                           event.stopPropagation();
                           toggleCollapse(agent.id);
@@ -281,10 +309,14 @@ export function AgentTreePanel({
                       </span>
                     )}
                     <span className="badge">{agent.level}</span>
-                    <span>{agent.name}</span>
+                    <span className="agent-tree-name" title={agent.name}>
+                      {name}
+                    </span>
                   </span>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <span className="mono">{agent.model}</span>
+                  <span className="agent-tree-meta">
+                    {agent.model !== "non renseigné" ? (
+                      <span className="mono">{agent.model}</span>
+                    ) : null}
                     <span
                       className={`badge ${
                         agent.logicalState === "active"
@@ -308,7 +340,7 @@ export function AgentTreePanel({
       )}
 
       <p className="mono" style={{ marginTop: "8px", marginBottom: 0 }}>
-        Lignes visibles : {visibleAgents.length} / {agents.length} (virtualisées)
+        Résultats : {visibleAgents.length} / {agents.length} (virtualisés)
       </p>
     </section>
   );

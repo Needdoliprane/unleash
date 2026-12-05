@@ -1,0 +1,73 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.agent-tree-panel,
+.readable-timeline {
+  min-width: 0;
+}
+.agent-tree-row.virtual-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 36px;
+  padding-block: 0.4rem;
+  overflow: visible;
+}
+.agent-tree-row.virtual-row > .agent-tree-identity {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5rem;
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+}
+.agent-tree-name,
+.agent-tree-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-tree-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  max-width: 28rem;
+}
+.agent-tree-row.virtual-row .badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+.readable-timeline .timeline-measured-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 38px;
+  padding-block: 0.4rem;
+  overflow: visible;
+}
+.readable-timeline .timeline-measured-row > span:first-child,
+.readable-timeline .workflow-timeline-caption,
+.readable-timeline .workflow-timeline-time {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+@media (max-width: 600px) {
+  .agent-tree-row.virtual-row,
+  .readable-timeline .timeline-measured-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    padding-block: 0.75rem;
+  }
+  .agent-tree-meta {
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+  .agent-tree-name {
+    grid-column: 1 / -1;
+  }
+}

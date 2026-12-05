@@ -18,6 +18,7 @@ import type {
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { eventLabel as sharedEventLabel } from "./hierarchyData";
+import "./VirtualRows.css";
 
 type ConnectionStatusLabel = "connected" | "daemon non prêt" | "disconnected" | "connecting";
 
@@ -131,6 +132,9 @@ function DemoTimelinePanel({
     count: page.items.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => 38,
+    getItemKey: (index) => page.items[index]?.envelope.event_id ?? index,
+    measureElement: (element, entry) =>
+      entry?.borderBoxSize[0]?.blockSize || element.getBoundingClientRect().height || 38,
     overscan: 10,
     initialRect: { width: 640, height: 300 },
     observeElementRect: (instance, cb) => {
@@ -161,7 +165,9 @@ function DemoTimelinePanel({
 
   return (
     <section
-      className={compact ? "panel-card workflow-timeline" : "panel-card"}
+      className={
+        compact ? "panel-card workflow-timeline readable-timeline" : "panel-card readable-timeline"
+      }
       aria-labelledby="timeline-panel-title"
     >
       <div className="panel-header">
@@ -251,13 +257,14 @@ function DemoTimelinePanel({
             return (
               <div
                 key={item.envelope.event_id}
+                ref={virtualizer.measureElement}
+                data-index={virtualRow.index}
                 role="listitem"
                 style={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   width: "100%",
-                  height: `${String(virtualRow.size)}px`,
                   transform: `translateY(${String(virtualRow.start)}px)`,
                 }}
               >
@@ -266,8 +273,7 @@ function DemoTimelinePanel({
                   aria-pressed={isSelected}
                   data-selected={isSelected}
                   data-testid={`event-row-${String(item.envelope.sequence)}`}
-                  className="virtual-row"
-                  style={{ height: "100%" }}
+                  className="virtual-row timeline-measured-row"
                   onClick={() => {
                     onSelectEvent(item);
                   }}
@@ -565,6 +571,9 @@ function ConnectedTimelinePanel({
     count: items.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => 38,
+    getItemKey: (index) => items[index]?.envelope.event_id ?? index,
+    measureElement: (element, entry) =>
+      entry?.borderBoxSize[0]?.blockSize || element.getBoundingClientRect().height || 38,
     overscan: 10,
     initialRect: { width: 640, height: 300 },
     observeElementRect: (instance, cb) => {
@@ -619,7 +628,9 @@ function ConnectedTimelinePanel({
 
   return (
     <section
-      className={compact ? "panel-card workflow-timeline" : "panel-card"}
+      className={
+        compact ? "panel-card workflow-timeline readable-timeline" : "panel-card readable-timeline"
+      }
       aria-labelledby="timeline-panel-title"
     >
       <div className="panel-header">
@@ -750,13 +761,14 @@ function ConnectedTimelinePanel({
               return (
                 <div
                   key={item.envelope.event_id}
+                  ref={virtualizer.measureElement}
+                  data-index={virtualRow.index}
                   role="listitem"
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    height: `${String(virtualRow.size)}px`,
                     transform: `translateY(${String(virtualRow.start)}px)`,
                   }}
                 >
@@ -765,8 +777,7 @@ function ConnectedTimelinePanel({
                     aria-pressed={isSelected}
                     data-selected={isSelected}
                     data-testid={`event-row-${String(item.envelope.sequence)}`}
-                    className="virtual-row"
-                    style={{ height: "100%" }}
+                    className="virtual-row timeline-measured-row"
                     onClick={() => {
                       onSelectEvent(item);
                     }}
