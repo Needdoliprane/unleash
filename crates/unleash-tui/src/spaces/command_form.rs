@@ -8523,6 +8523,15 @@ fn sync_context_after_completed(
     envelope: &unleash_protocol::CommandEnvelope,
 ) {
     match op {
+        OperationName::ImportAutomationData | OperationName::ValidateAutomationData => {
+            if envelope.project_id == state.spaces.overview.selected_project {
+                state
+                    .spaces
+                    .automations
+                    .csv_mutation_completed(envelope, result_ref);
+                crate::app::clear_csv_inspector(state);
+            }
+        }
         OperationName::CreateProject => {
             let pid = ProjectId::from_uuid(agg);
             state.spaces.overview.selected_project = Some(pid);
@@ -8719,6 +8728,22 @@ fn emit_refresh_queries_secondary(
     new_revision: Revision,
 ) {
     match op {
+        OperationName::ImportAutomationData | OperationName::ValidateAutomationData => {
+            if project_id == state.spaces.overview.selected_project {
+                let _ = request_query(
+                    transport,
+                    OperationName::SearchAutomations,
+                    project_id,
+                    Map::new(),
+                );
+                if let Some(reference) = state.spaces.automations.csv_revision_id.clone() {
+                    let _ = state
+                        .spaces
+                        .automations
+                        .request_data_revision(transport, project_id, reference);
+                }
+            }
+        }
         OperationName::CreateWorkflowDraft
         | OperationName::SaveWorkflowDraft
         | OperationName::ValidateWorkflowDraft
@@ -8755,8 +8780,6 @@ fn emit_refresh_queries_secondary(
         | OperationName::PublishAutomationVersion
         | OperationName::DeprecateAutomationVersion
         | OperationName::RevokeAutomationVersion
-        | OperationName::ImportAutomationData
-        | OperationName::ValidateAutomationData
         | OperationName::RepairAutomation => {
             let _ = request_query(
                 transport,

@@ -407,7 +407,7 @@ fn collect_space_notes(
         spaces.workspaces.apply_update(update),
         spaces.agents.apply_update(update),
         spaces.conversations.apply_update(update),
-        spaces.automations.apply_update(update),
+        spaces.automations.apply_update(update, selected_project),
         spaces.studio.apply_update(update),
         spaces.knowledge.apply_update(update),
         spaces.terminals.apply_update(update),

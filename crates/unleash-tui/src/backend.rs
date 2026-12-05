@@ -47,6 +47,15 @@ pub enum BackendCommand {
         /// Paramètres typés de la lecture.
         payload: Map<String, Value>,
     },
+    /// Lecture CSV avec identité locale de rendu, sans modification de l'enveloppe IPC.
+    ReadCsvRevision {
+        /// Projet demandé.
+        project_id: Option<ProjectId>,
+        /// Révision exacte demandée.
+        reference: String,
+        /// Génération locale de la lecture.
+        ticket: u64,
+    },
     /// Abonnement explicite ou ponctuel au flux d'événements `SubscribeEvents` (`A05-009`).
     SubscribeEvents {
         /// Filtre projet optionnel.
@@ -138,6 +147,17 @@ pub enum BackendUpdate {
         result: Value,
         /// Watermark transactionnel de la vue projetée si l'opération en fournit un.
         watermark: Option<EventCursor>,
+    },
+    /// Réponse CSV corrélée au contexte local de la demande.
+    CsvRevisionRead {
+        /// Projet d'origine.
+        project_id: Option<ProjectId>,
+        /// Révision demandée.
+        reference: String,
+        /// Génération locale d'origine.
+        ticket: u64,
+        /// Projection native ou refus du daemon.
+        result: Result<(Value, Option<EventCursor>), IpcError>,
     },
     /// Lecture refusée par le daemon, restituée telle quelle.
     QueryRefused {
@@ -514,6 +534,14 @@ async fn dispatch(
             execute_query(client, operation).await
         }
         (
+            BackendCommand::ReadCsvRevision {
+                project_id,
+                reference,
+                ticket,
+            },
+            Some(client),
+        ) => dispatch_csv_read(client, project_id, reference, ticket).await,
+        (
             BackendCommand::Query {
                 operation,
                 project_id,
@@ -559,6 +587,36 @@ async fn dispatch(
     match result {
         Ok(update) => announce(upd_tx, update).await,
         Err(error) => cut(session, upd_tx, &error).await,
+    }
+}
+
+async fn dispatch_csv_read(
+    client: &mut UnleashClient,
+    project_id: Option<ProjectId>,
+    reference: String,
+    ticket: u64,
+) -> Result<BackendUpdate, ClientError> {
+    let response = query(
+        client,
+        OperationName::GetAutomationDataRevision,
+        project_id,
+        Map::from_iter([("data_revision_id".into(), Value::String(reference.clone()))]),
+    )
+    .await;
+    match response {
+        Ok(response) => Ok(BackendUpdate::CsvRevisionRead {
+            project_id,
+            reference,
+            ticket,
+            result: Ok((response.result, response.watermark)),
+        }),
+        Err(ClientError::Remote(error)) => Ok(BackendUpdate::CsvRevisionRead {
+            project_id,
+            reference,
+            ticket,
+            result: Err(error),
+        }),
+        Err(error) => Err(error),
     }
 }
 

@@ -1653,24 +1653,42 @@ fn t_ux_csv_001_parser_profile_bounds_tracking_and_data_revision_projection() {
 
     // 4. Projection GetAutomationDataRevision (content_hash + data_revision_id) et TrackedMutation
     let mut state = connected_with_snapshot();
+    let (read_tx, mut read_rx) = mpsc::channel::<BackendCommand>(4);
+    state.filter_query = "dr-daemon-42".into();
+    state.mode = InputMode::Palette;
+    state.palette_query = "GetAutomationDataRevision".into();
+    state.palette_selected = 0;
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&read_tx));
+    let BackendCommand::ReadCsvRevision {
+        project_id,
+        reference,
+        ticket,
+    } = read_rx.try_recv().unwrap()
+    else {
+        panic!("Expected correlated CSV read");
+    };
     apply_backend_update_with_transport(
         &mut state,
-        BackendUpdate::QueryAnswered {
-            operation: OperationName::GetAutomationDataRevision,
-            result: json!({
-                "data_revision_id": "dr-daemon-42",
-                "source_binding_id": "sb-1",
-                "parent_data_revision_id": null,
-                "correction_provenance_ref": null,
-                "schema_hash": ZERO_DIGEST,
-                "parser_profile_hash": ZERO_DIGEST,
-                "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "row_count": 12,
-                "validation_receipt_id": null,
-                "validation_report_id": null,
-                "created_at_ms": 100
-            }),
-            watermark: Some(cursor(70)),
+        BackendUpdate::CsvRevisionRead {
+            project_id,
+            reference,
+            ticket,
+            result: Ok((
+                json!({
+                    "data_revision_id": "dr-daemon-42",
+                    "source_binding_id": "sb-1",
+                    "parent_data_revision_id": null,
+                    "correction_provenance_ref": null,
+                    "schema_hash": ZERO_DIGEST,
+                    "parser_profile_hash": ZERO_DIGEST,
+                    "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "row_count": 12,
+                    "validation_receipt_id": null,
+                    "validation_report_id": null,
+                    "created_at_ms": 100
+                }),
+                Some(cursor(70)),
+            )),
         },
         None,
     );

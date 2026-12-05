@@ -1629,6 +1629,8 @@ pub(crate) fn on_selected_project_changed(
     if previous == next {
         return;
     }
+    state.spaces.automations.clear_csv_observation();
+    crate::app::clear_csv_inspector(state);
     state.spaces.settings.clear_project_scoped_cache();
     if state.spaces.settings.provider_scope.is_some() {
         state.spaces.settings.provider_scope = next;

@@ -380,6 +380,8 @@ pub struct AutomationsState {
     pub csv_validation_report: Option<Value>,
     /// Diagnostics de lignes/colonnes `CSV` (sans correction LLM cachée).
     pub csv_diagnostics: Vec<String>,
+    csv_read_epoch: u64,
+    pending_csv_read: Option<(Option<ProjectId>, u64, String)>,
     /// Dernière évaluation `dry-run` ou checkpoint humain en attente.
     pub dry_run: Option<DryRunSummary>,
     /// Brouillon workflow `F006` courant pour `Create`/`Save`/`Validate`/`PublishWorkflowVersion`.
@@ -402,6 +404,8 @@ impl Default for AutomationsState {
             csv_revision_digest: None,
             csv_validation_report: None,
             csv_diagnostics: Vec::new(),
+            csv_read_epoch: 0,
+            pending_csv_read: None,
             dry_run: None,
             workflow_draft: WorkflowDraftState {
                 draft_id: None,
@@ -419,6 +423,86 @@ impl Default for AutomationsState {
 }
 
 impl AutomationsState {
+    /// Invalide les observations et l’identité de la lecture en vol.
+    pub(crate) fn clear_csv_observation(&mut self) {
+        self.csv_read_epoch = self.csv_read_epoch.saturating_add(1);
+        self.pending_csv_read = None;
+        self.csv_revision_id = None;
+        self.csv_revision_digest = None;
+        self.csv_validation_report = None;
+        self.csv_diagnostics.clear();
+    }
+
+    /// Émet la lecture publique et retient son contexte local, comme les réglages.
+    pub(crate) fn request_data_revision(
+        &mut self,
+        transport: Transport<'_>,
+        project: Option<ProjectId>,
+        reference: String,
+    ) -> bool {
+        let ticket = self.csv_read_epoch.saturating_add(1);
+        if crate::spaces::emit(
+            transport,
+            crate::backend::BackendCommand::ReadCsvRevision {
+                project_id: project,
+                reference: reference.clone(),
+                ticket,
+            },
+        ) != crate::spaces::Emission::Sent
+        {
+            return false;
+        }
+        self.clear_csv_observation();
+        self.pending_csv_read = Some((project, ticket, reference));
+        true
+    }
+
+    /// Accepte uniquement l'identité locale et le projet de la dernière lecture.
+    pub(crate) fn accepts_csv_read(
+        &mut self,
+        project: Option<ProjectId>,
+        ticket: u64,
+        reference: &str,
+        selected: Option<ProjectId>,
+    ) -> bool {
+        let matches = self
+            .pending_csv_read
+            .as_ref()
+            .is_some_and(|(expected, generation, id)| {
+                *expected == project
+                    && project == selected
+                    && *generation == ticket
+                    && id == reference
+            });
+        if matches {
+            self.pending_csv_read = None;
+        }
+        matches
+    }
+
+    /// Un reçu ne constitue pas un rapport ni une empreinte de contenu.
+    pub(crate) fn csv_mutation_completed(
+        &mut self,
+        envelope: &unleash_protocol::CommandEnvelope,
+        result_ref: Option<&str>,
+    ) {
+        self.clear_csv_observation();
+        self.csv_revision_id =
+            if envelope.command_type == OperationName::ImportAutomationData.as_str() {
+                result_ref
+                    .and_then(|value| value.strip_prefix("automation-data:"))
+                    .filter(|value| !value.is_empty())
+                    .map(sanitize_single_line)
+            } else {
+                envelope
+                    .payload
+                    .get("data_revision_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(sanitize_single_line)
+            };
+    }
+
     /// Retourne le gabarit `Q-20` actuellement sélectionné sans indexation directe.
     #[must_use]
     pub fn current_template(&self) -> Option<&GuidedTemplateEntry> {
@@ -533,31 +617,38 @@ impl AutomationsState {
     }
 
     /// Projette les réponses backend dans `AutomationsState`.
-    pub(crate) fn apply_update(&mut self, update: &BackendUpdate) -> Option<String> {
+    pub(crate) fn apply_update(
+        &mut self,
+        update: &BackendUpdate,
+        selected_project: Option<ProjectId>,
+    ) -> Option<String> {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
-            if let BackendUpdate::Receipt { receipt } = update {
-                if tracked.operation == OperationName::CreateWorkflowDraft.as_str()
-                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str()
-                {
-                    self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
-                    self.workflow_draft.draft_revision = receipt.new_revision;
-                } else if tracked.operation == OperationName::ImportAutomationData.as_str()
-                    && receipt.state == unleash_protocol::ReceiptState::Completed
-                    && let Some(dr_id) = receipt
-                        .result_ref
-                        .as_deref()
-                        .and_then(|r| r.strip_prefix("automation-data:"))
-                        .filter(|s| !s.is_empty())
-                {
-                    let clean_dr = sanitize_single_line(dr_id);
-                    self.csv_revision_id = Some(clean_dr.clone());
-                    self.csv_revision_digest = Some(clean_dr);
-                }
+            if let BackendUpdate::Receipt { receipt } = update
+                && (tracked.operation == OperationName::CreateWorkflowDraft.as_str()
+                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str())
+            {
+                self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
+                self.workflow_draft.draft_revision = receipt.new_revision;
             }
-            return Some(tracked.status_line());
+            let status = tracked.status_line();
+            let completed_csv = if let BackendUpdate::Receipt { receipt } = update {
+                (matches!(
+                    tracked.envelope.command_type.as_str(),
+                    "ImportAutomationData" | "ValidateAutomationData"
+                ) && tracked.envelope.project_id == selected_project
+                    && receipt.state == unleash_protocol::ReceiptState::Completed)
+                    .then(|| (tracked.envelope.clone(), receipt.result_ref.clone()))
+            } else {
+                None
+            };
+            if let Some((envelope, result_ref)) = completed_csv {
+                self.csv_mutation_completed(&envelope, result_ref.as_deref());
+            }
+            return Some(status);
         }
+
         match update {
             BackendUpdate::Connected { .. } => {
                 if matches!(self.load_state, SpaceLoadState::Disconnected(_)) {
@@ -634,26 +725,26 @@ impl AutomationsState {
     }
 
     fn project_data_revision(&mut self, result: &Value) {
-        self.csv_validation_report = result
-            .get("validation_report")
-            .filter(|value| value.is_object())
-            .cloned();
         self.csv_revision_id = result
             .get("data_revision_id")
             .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
             .map(sanitize_single_line);
-        self.csv_revision_digest = result
-            .get("content_hash")
-            .or_else(|| result.get("data_revision_id"))
+        self.csv_validation_report = csv_validation_report_for_revision(result).cloned();
+        self.csv_revision_digest = self
+            .csv_revision_id
+            .as_ref()
+            .and_then(|_| result.get("content_hash"))
             .and_then(Value::as_str)
             .map(sanitize_single_line);
-        if let Some(errs) = result.get("errors").and_then(Value::as_array) {
-            self.csv_diagnostics = errs
-                .iter()
-                .filter_map(Value::as_str)
-                .map(sanitize_single_line)
-                .collect();
-        }
+        self.csv_diagnostics = result
+            .get("errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .collect();
         self.load_state = SpaceLoadState::Ready;
     }
 
@@ -1216,6 +1307,18 @@ fn draft_csv_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
     lines
 }
 
+pub(crate) fn csv_validation_report_for_revision(result: &Value) -> Option<&Value> {
+    let id = result
+        .get("data_revision_id")?
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let report = result.get("validation_report")?.as_object()?;
+    (report.get("subject_kind")?.as_str()? == "automation_data_revision"
+        && report.get("subject_id")?.as_str()? == id)
+        .then(|| result.get("validation_report"))
+        .flatten()
+}
+
 pub(crate) fn csv_validation_report_lines(
     report: Option<&Value>,
     ascii: bool,
@@ -1345,6 +1448,357 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
 mod validation_report_tests {
     use super::*;
     use serde_json::json;
+
+    fn revision(id: &str, verdict: &str) -> Value {
+        json!({
+            "data_revision_id":id,"content_hash":format!("sha256:{id}"),
+            "errors":[format!("diagnostic:{id}")],
+            "validation_report":{"schema_version":1,
+                "evaluation_report_id":format!("aer-{id}"),
+                "subject_kind":"automation_data_revision","subject_id":id,
+                "judge_policy":"deterministic.csv.v1","result":verdict,
+                "content_hash":format!("sha256:report-{id}"),"created_at_ms":42,
+                "validated_binding":{"schema_version":1,"automation_version_id":"av-exact",
+                    "automation_mode":"replay","model_policy":"forbidden"}}
+        })
+    }
+
+    fn csv_screen(auto: &AutomationsState) -> String {
+        let backend = ratatui::backend::TestBackend::new(180, 35);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(draft_csv_lines(auto, false)),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    fn mutation(
+        auto: &mut AutomationsState,
+        operation: OperationName,
+        target: &str,
+        result: Option<&str>,
+    ) {
+        use unleash_domain::{AuthorityGeneration, CommandId, RequestId};
+        use unleash_protocol::{CommandEnvelope, CommandReceipt, ProtocolVersion};
+        let envelope = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(10),
+            command_id: CommandId::from_u128(11),
+            authority_generation: AuthorityGeneration::from_u128(12),
+            actor_ref: None,
+            project_id: Some(ProjectId::from_u128(13)),
+            aggregate_id: uuid::Uuid::from_u128(14),
+            expected_revision: Revision::INITIAL,
+            command_type: operation.as_str().into(),
+            payload: Map::from_iter([("data_revision_id".into(), json!(target))]),
+        };
+        auto.tracked_command = Some(TrackedMutation {
+            operation: operation.as_str().into(),
+            target_label: target.into(),
+            envelope,
+            outcome: crate::CommandOutcome::AwaitingReceipt,
+        });
+        let receipt: CommandReceipt = serde_json::from_value(json!({
+            "receipt_id":"00000000-0000-4000-8000-000000000015",
+            "command_id":CommandId::from_u128(11),
+            "accepted_at":"2026-12-05T00:00:00Z",
+            "aggregate_id":uuid::Uuid::from_u128(14),"new_revision":1,
+            "operation_id":null,"state":"completed",
+            "event_cursor":{"stream_id":"00000000-0000-4000-8000-000000000016","sequence":1},
+            "result_ref":result
+        }))
+        .unwrap();
+        auto.apply_update(
+            &BackendUpdate::Receipt { receipt },
+            Some(ProjectId::from_u128(13)),
+        );
+    }
+
+    #[test]
+    fn t_v234_import_receipt_never_relabels_a_previous_report() {
+        for target in ["dr-B", "dr-A"] {
+            let mut auto = AutomationsState::default();
+            auto.project_data_revision(&revision("dr-A", "valid"));
+            mutation(
+                &mut auto,
+                OperationName::ImportAutomationData,
+                target,
+                Some(&format!("automation-data:{target}")),
+            );
+            assert_eq!(auto.csv_revision_id.as_deref(), Some(target));
+            assert!(auto.csv_validation_report.is_none());
+            assert!(
+                auto.csv_revision_digest.is_none(),
+                "A receipt is not a content digest"
+            );
+            assert!(auto.csv_diagnostics.is_empty());
+            assert!(!csv_screen(&auto).contains("aer-dr-A"));
+        }
+        let mut auto = AutomationsState::default();
+        auto.project_data_revision(&revision("dr-A", "valid"));
+        mutation(&mut auto, OperationName::ImportAutomationData, "dr-B", None);
+        assert!(auto.csv_revision_id.is_none());
+        assert!(auto.csv_validation_report.is_none());
+    }
+
+    #[test]
+    fn t_v234_reads_keep_only_the_report_of_the_returned_revision() {
+        let mut auto = AutomationsState::default();
+        for verdict in ["valid", "invalid"] {
+            auto.project_data_revision(&revision("dr-B", verdict));
+            assert!(csv_screen(&auto).contains("aer-dr-B"));
+            assert!(csv_screen(&auto).contains(verdict));
+        }
+        for response in [
+            json!({"data_revision_id":"dr-B","content_hash":"sha256:B","validation_report":null}),
+            json!({"data_revision_id":"dr-B"}),
+            json!({"validation_report":revision("dr-A","valid").get("validation_report").unwrap()}),
+            json!({"data_revision_id":"dr-B","validation_report":revision("dr-A","valid").get("validation_report").unwrap()}),
+        ] {
+            auto.project_data_revision(&revision("dr-A", "valid"));
+            auto.project_data_revision(&response);
+            assert!(auto.csv_validation_report.is_none());
+            assert!(auto.csv_diagnostics.is_empty());
+            assert!(!csv_screen(&auto).contains("aer-dr-A"));
+        }
+    }
+
+    #[test]
+    fn t_v234_validation_receipt_invalidates_the_prior_verdict_until_readback() {
+        for target in ["dr-A", "dr-B"] {
+            let mut auto = AutomationsState::default();
+            auto.project_data_revision(&revision("dr-A", "valid"));
+            mutation(
+                &mut auto,
+                OperationName::ValidateAutomationData,
+                target,
+                None,
+            );
+            assert_eq!(auto.csv_revision_id.as_deref(), Some(target));
+            assert!(auto.csv_validation_report.is_none());
+            assert!(auto.csv_revision_digest.is_none());
+            assert!(auto.csv_diagnostics.is_empty());
+        }
+    }
+
+    fn palette_read(
+        state: &mut TuiState,
+        tx: &tokio::sync::mpsc::Sender<crate::backend::BackendCommand>,
+        id: &str,
+    ) {
+        state.filter_query = id.into();
+        state.mode = InputMode::Palette;
+        state.palette_query = "GetAutomationDataRevision".into();
+        state.palette_selected = 0;
+        crate::app::handle_terminal_event(
+            state,
+            crossterm::event::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(tx),
+        );
+    }
+
+    fn deliver(state: &mut TuiState, command: crate::backend::BackendCommand, id: &str) {
+        let crate::backend::BackendCommand::ReadCsvRevision {
+            project_id,
+            reference,
+            ticket,
+        } = command
+        else {
+            panic!("Expected CSV read");
+        };
+        crate::app::apply_backend_update_with_transport(
+            state,
+            BackendUpdate::CsvRevisionRead {
+                project_id,
+                reference,
+                ticket,
+                result: Ok((revision(id, "valid"), None)),
+            },
+            None,
+        );
+    }
+
+    #[test]
+    fn t_v234_project_switch_drops_cached_and_in_flight_csv_observations() {
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        let project_a = Some(ProjectId::from_u128(13));
+        let project_b = Some(ProjectId::from_u128(17));
+        state.spaces.overview.selected_project = project_a;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        palette_read(&mut state, &tx, "dr-A");
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-A");
+        assert!(csv_screen(&state.spaces.automations).contains("aer-dr-A"));
+        palette_read(&mut state, &tx, "dr-A");
+        state.spaces.overview.selected_project = project_b;
+        crate::spaces::settings::on_selected_project_changed(
+            &mut state, project_a, project_b, None,
+        );
+        assert!(state.spaces.automations.csv_validation_report.is_none());
+        assert!(state.spaces.automations.csv_revision_id.is_none());
+        assert!(state.query_inspector.is_none());
+        palette_read(&mut state, &tx, "dr-B");
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-A");
+        assert!(state.spaces.automations.csv_validation_report.is_none());
+        assert!(
+            state.query_inspector.is_none(),
+            "Late A must not fill B's inspector"
+        );
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-B");
+        assert!(csv_screen(&state.spaces.automations).contains("aer-dr-B"));
+        assert!(!csv_screen(&state.spaces.automations).contains("aer-dr-A"));
+    }
+    #[test]
+    fn t_v234_refusal_disconnect_and_return_to_project_require_a_fresh_read() {
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        let project_a = Some(ProjectId::from_u128(13));
+        let project_b = Some(ProjectId::from_u128(17));
+        state.spaces.overview.selected_project = project_a;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        palette_read(&mut state, &tx, "dr-A");
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-A");
+        let draft = state.spaces.automations.workflow_draft.draft_text.clone();
+        palette_read(&mut state, &tx, "dr-A");
+        let old_request = rx.try_recv().unwrap();
+        state.spaces.overview.selected_project = project_b;
+        crate::spaces::settings::on_selected_project_changed(
+            &mut state, project_a, project_b, None,
+        );
+        state.spaces.overview.selected_project = project_a;
+        crate::spaces::settings::on_selected_project_changed(
+            &mut state, project_b, project_a, None,
+        );
+        palette_read(&mut state, &tx, "dr-A");
+        deliver(&mut state, old_request, "dr-A");
+        assert!(state.spaces.automations.csv_validation_report.is_none());
+        assert!(state.query_inspector.is_none());
+        let crate::backend::BackendCommand::ReadCsvRevision {
+            project_id,
+            reference,
+            ticket,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("CSV read");
+        };
+        crate::app::apply_backend_update(
+            &mut state,
+            BackendUpdate::CsvRevisionRead {
+                project_id,
+                reference,
+                ticket,
+                result: Err(unleash_protocol::IpcError::new(
+                    unleash_protocol::ErrorCode::InvalidArgument,
+                    None,
+                    "CSV read refused",
+                    unleash_protocol::RetryClass::Never,
+                )),
+            },
+        );
+        assert!(state.spaces.automations.csv_validation_report.is_none());
+        assert!(state.query_inspector.is_none());
+        palette_read(&mut state, &tx, "dr-A");
+        let interrupted = rx.try_recv().unwrap();
+        crate::app::apply_backend_update(
+            &mut state,
+            BackendUpdate::Disconnected {
+                reason: "test".into(),
+            },
+        );
+        deliver(&mut state, interrupted, "dr-A");
+        assert!(state.spaces.automations.csv_validation_report.is_none());
+        assert!(state.query_inspector.is_none());
+        palette_read(&mut state, &tx, "dr-A");
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-A");
+        assert!(csv_screen(&state.spaces.automations).contains("aer-dr-A"));
+        assert_eq!(state.spaces.automations.workflow_draft.draft_text, draft);
+    }
+
+    #[test]
+    fn t_v234_csv_read_does_not_take_over_the_space_loading_state() {
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        let project_a = Some(ProjectId::from_u128(13));
+        let project_b = Some(ProjectId::from_u128(17));
+        state.spaces.overview.selected_project = project_a;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        palette_read(&mut state, &tx, "dr-A");
+        assert!(!matches!(
+            state.spaces.automations.load_state,
+            SpaceLoadState::Loading
+        ));
+        state.spaces.overview.selected_project = project_b;
+        crate::spaces::settings::on_selected_project_changed(
+            &mut state, project_a, project_b, None,
+        );
+        deliver(&mut state, rx.try_recv().unwrap(), "dr-A");
+        assert!(!matches!(
+            state.spaces.automations.load_state,
+            SpaceLoadState::Loading
+        ));
+        state.spaces.automations.load_state = SpaceLoadState::Loading;
+        palette_read(&mut state, &tx, "dr-B");
+        state.spaces.overview.selected_project = project_a;
+        crate::spaces::settings::on_selected_project_changed(
+            &mut state, project_b, project_a, None,
+        );
+        assert!(
+            matches!(state.spaces.automations.load_state, SpaceLoadState::Loading),
+            "Independent loading is preserved"
+        );
+    }
+
+    #[test]
+    fn t_v234_csv_response_with_wrong_identity_shows_an_explicit_error() {
+        for response in [revision("dr-B", "valid"), json!({"validation_report":null})] {
+            let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            palette_read(&mut state, &tx, "dr-A");
+            let crate::backend::BackendCommand::ReadCsvRevision {
+                project_id,
+                reference,
+                ticket,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("CSV read");
+            };
+            crate::app::apply_backend_update(
+                &mut state,
+                BackendUpdate::CsvRevisionRead {
+                    project_id,
+                    reference,
+                    ticket,
+                    result: Ok((response, None)),
+                },
+            );
+            assert!(
+                matches!(&state.spaces.automations.load_state, SpaceLoadState::Error(message) if message.contains("identité"))
+            );
+            assert!(state.spaces.automations.csv_revision_id.is_none());
+            assert!(state.query_inspector.is_none());
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(180, 50)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, frame.area(), &state))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            assert!(screen.contains("identité"), "{screen}");
+        }
+    }
 
     #[test]
     fn t_v2_tui_csv_validation_report_is_observed_and_cleared() {

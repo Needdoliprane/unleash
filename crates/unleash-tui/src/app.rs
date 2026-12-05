@@ -702,13 +702,14 @@ fn dispatch_palette_target_query(
                 Some(state.filter_query.trim().to_owned())
             };
             if let Some(reference) = reference.filter(|value| !value.is_empty()) {
-                emit_palette_query(
-                    state,
-                    op,
+                clear_csv_inspector(state);
+                if state.spaces.automations.request_data_revision(
+                    Some(tx),
                     selected_project,
-                    Map::from_iter([("data_revision_id".into(), Value::String(reference))]),
-                    tx,
-                );
+                    reference,
+                ) {
+                    state.last_palette_query = Some(op);
+                }
             } else {
                 state.status_line = String::from(
                     "Révision CSV requise : saisir son ID dans le filtre / puis relancer GetAutomationDataRevision",
@@ -1657,7 +1658,7 @@ fn format_query_inspector_lines(op: OperationName, result: &Value) -> Vec<String
         ];
         lines.extend(
             spaces::automations::csv_validation_report_lines(
-                result.get("validation_report"),
+                spaces::automations::csv_validation_report_for_revision(result),
                 false,
             )
             .into_iter()
@@ -1723,6 +1724,8 @@ pub fn apply_backend_update_with_transport(
             .workflows
             .detail_read_with_transport(ticket, result, backend_tx),
         BackendUpdate::Disconnected { reason } => {
+            state.spaces.automations.clear_csv_observation();
+            clear_csv_inspector(state);
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
             spaces::apply_update(
@@ -1814,11 +1817,110 @@ fn handle_events_batch_update(
     );
 }
 
+pub(crate) fn clear_csv_inspector(state: &mut TuiState) {
+    if state
+        .query_inspector
+        .as_ref()
+        .is_some_and(|(op, _)| *op == OperationName::GetAutomationDataRevision)
+    {
+        state.query_inspector = None;
+    }
+    if state.last_palette_query == Some(OperationName::GetAutomationDataRevision) {
+        state.last_palette_query = None;
+    }
+}
+
+fn correlate_csv_update(state: &mut TuiState, other: BackendUpdate) -> Option<BackendUpdate> {
+    let correlated_csv = matches!(other, BackendUpdate::CsvRevisionRead { .. });
+    let other = if let BackendUpdate::CsvRevisionRead {
+        project_id,
+        reference,
+        ticket,
+        result,
+    } = other
+    {
+        if !state.spaces.automations.accepts_csv_read(
+            project_id,
+            ticket,
+            &reference,
+            state.spaces.overview.selected_project,
+        ) {
+            return None;
+        }
+        match result {
+            Ok((result, watermark))
+                if result.get("data_revision_id").and_then(Value::as_str)
+                    == Some(reference.as_str()) =>
+            {
+                BackendUpdate::QueryAnswered {
+                    operation: OperationName::GetAutomationDataRevision,
+                    result,
+                    watermark,
+                }
+            }
+            Ok(_) => {
+                state.spaces.automations.clear_csv_observation();
+                let message = "Révision CSV : identité de réponse absente ou divergente";
+                state.spaces.automations.load_state =
+                    spaces::theme::SpaceLoadState::Error(message.into());
+                state.status_line = message.into();
+                clear_csv_inspector(state);
+                return None;
+            }
+            Err(error) => {
+                clear_csv_inspector(state);
+                BackendUpdate::QueryRefused {
+                    operation: OperationName::GetAutomationDataRevision,
+                    error,
+                }
+            }
+        }
+    } else {
+        other
+    };
+    if !correlated_csv
+        && matches!(
+            other,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::GetAutomationDataRevision,
+                ..
+            } | BackendUpdate::QueryRefused {
+                operation: OperationName::GetAutomationDataRevision,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    Some(other)
+}
+
 fn handle_other_backend_update(
     state: &mut TuiState,
     other: BackendUpdate,
     backend_tx: Option<&mpsc::Sender<BackendCommand>>,
 ) {
+    let Some(other) = correlate_csv_update(state, other) else {
+        return;
+    };
+    if let BackendUpdate::Receipt { receipt } = &other
+        && receipt.state == unleash_protocol::ReceiptState::Completed
+        && state
+            .spaces
+            .automations
+            .tracked_command
+            .as_ref()
+            .is_some_and(|tracked| {
+                tracked.envelope.command_id == receipt.command_id
+                    && tracked.envelope.project_id == state.spaces.overview.selected_project
+                    && matches!(
+                        tracked.envelope.command_type.as_str(),
+                        "ImportAutomationData" | "ValidateAutomationData"
+                    )
+            })
+    {
+        clear_csv_inspector(state);
+    }
     if let BackendUpdate::QueryAnswered {
         operation,
         ref result,
@@ -2111,25 +2213,22 @@ mod csv_validation_query_tests {
         state.filter_query = "dr-exact".into();
         let (tx, mut rx) = mpsc::channel(4);
         dispatch_palette_query(&mut state, OperationName::GetAutomationDataRevision, &tx);
-        let BackendCommand::Query {
-            operation,
+        let BackendCommand::ReadCsvRevision {
             project_id,
-            payload,
+            reference,
+            ..
         } = rx.try_recv().unwrap()
         else {
-            panic!("Expected a read-only query");
+            panic!("Expected a read-only CSV query");
         };
-        assert_eq!(operation, OperationName::GetAutomationDataRevision);
         assert_eq!(project_id, Some(project));
-        assert_eq!(
-            serde_json::Value::Object(payload),
-            serde_json::json!({"data_revision_id":"dr-exact"})
-        );
+        assert_eq!(reference, "dr-exact");
         let output = format_query_inspector_lines(
             OperationName::GetAutomationDataRevision,
             &serde_json::json!({
                 "data_revision_id":"dr-exact",
                 "validation_report":{"evaluation_report_id":"aer-data-exact",
+                    "subject_kind":"automation_data_revision","subject_id":"dr-exact",
                     "result":"invalid","validated_binding":{"automation_version_id":"av-exact",
                     "automation_mode":"replay","model_policy":"forbidden"}}
             }),
