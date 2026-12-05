@@ -155,7 +155,9 @@ describe("Rapports projetés par le daemon", () => {
 
     await screen.findByTestId("markdown-ast-report");
     const actions = screen.getByRole("region", { name: "Actions pour le rapport sélectionné" });
-    const summary = within(actions).getByText("Réparation d’automatisation", { selector: "summary" });
+    const summary = within(actions).getByText("Réparation d’automatisation", {
+      selector: "summary",
+    });
     expect(summary).toHaveAccessibleName("Réparation d’automatisation");
     const request = within(actions).getByText("Demander une réparation");
     expect(request).not.toBeVisible();
