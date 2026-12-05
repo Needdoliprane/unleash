@@ -13,6 +13,7 @@ import {
   HIERARCHY_LEVELS,
   LEVEL_ROLE,
   decodeHierarchyAgentPage,
+  decodeInvocations,
   eventDate,
   eventLabel,
   eventRelatesToAgent,
@@ -37,10 +38,22 @@ type Props = {
   onRefresh: () => void;
   onOpenActivity?: () => void;
   onOpenDecision?: () => void;
+  showRefresh?: boolean;
+  onCreateAgent?: (level?: AgentNode["level"]) => void;
+  onOpenRelated?: (event: TimelineEventItem) => void;
+  selectedAgentId?: string | null;
+  compactEmpty?: boolean;
+  onOpenTerminal?: (terminalId: string) => void;
+  onOpenRun?: (runId: string) => void;
 };
 
 export function HierarchyPanel(props: Props) {
-  return <ScopedHierarchyPanel key={props.projectId ?? "global"} {...props} />;
+  return (
+    <ScopedHierarchyPanel
+      key={`${props.projectId ?? "global"}:${props.selectedAgentId ?? "none"}`}
+      {...props}
+    />
+  );
 }
 
 function ScopedHierarchyPanel({
@@ -53,10 +66,19 @@ function ScopedHierarchyPanel({
   onRefresh,
   onOpenActivity,
   onOpenDecision,
+  showRefresh = true,
+  onCreateAgent,
+  onOpenRelated,
+  selectedAgentId,
+  compactEmpty = false,
+  onOpenTerminal,
+  onOpenRun,
 }: Props) {
   const titleId = useId();
   const timelineTitleId = useId();
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(() =>
+    selectedAgentId ? { kind: "agent", id: selectedAgentId } : null,
+  );
   const [focusedAgentId, setFocusedAgentId] = useState("");
   const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([]);
   const cursor = cursorHistory.at(-1) ?? null;
@@ -85,6 +107,18 @@ function ScopedHierarchyPanel({
     [cursor],
   );
   const agentsRead = useIpcRead(transport, "ListAgents", request, decodePage, effectiveAttempt);
+  const invocationsRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      enabled && !demo && projectId ? { project_id: projectId, payload: { page_size: 100 } } : null,
+    [enabled, demo, projectId],
+  );
+  const invocationsRead = useIpcRead(
+    transport,
+    "ListInvocations",
+    invocationsRequest,
+    decodeInvocations,
+    effectiveAttempt,
+  );
   const snapshot = agentsRead.state === "ready" ? agentsRead.data : agentsRead.previousData;
   const page = request && snapshot?.requestedCursor === cursor ? snapshot : null;
   const hasMissingParents = useMemo(() => {
@@ -139,7 +173,11 @@ function ScopedHierarchyPanel({
       : null;
   const agent =
     selection?.kind === "event"
-      ? event && (allAgents.find(({ node }) => eventRelatesToAgent(event, node.id)) ?? null)
+      ? event &&
+        (allAgents.find(({ node }) => node.id === event.envelope.aggregate_id) ??
+          allAgents.find(({ node }) => node.id === event.envelope.payload.agent_id) ??
+          allAgents.find(({ node }) => eventRelatesToAgent(event, node.id)) ??
+          null)
       : (allAgents.find(({ node }) => node.id === selection?.id) ?? null);
   const inspecting = selection !== null && (agent !== null || event !== null);
   const parent =
@@ -193,6 +231,16 @@ function ScopedHierarchyPanel({
         <HierarchyDiagram
           agents={visibleAgents}
           selected={selection?.kind === "event" ? null : selection}
+          highlightedIds={
+            event
+              ? allAgents
+                  .filter(({ node }) => eventRelatesToAgent(event, node.id))
+                  .map(({ node }) => node.id)
+              : []
+          }
+          events={activity.events}
+          invocations={invocationsRead.state === "ready" ? invocationsRead.data : null}
+          mission={mission}
           onSelect={activate}
         />
         {visibleAgents.length < allAgents.length ? (
@@ -232,7 +280,7 @@ function ScopedHierarchyPanel({
     <section className="hierarchy-section" aria-labelledby={titleId}>
       <div className="hierarchy-heading">
         <h3 id={titleId}>Organisation des agents</h3>
-        {enabled ? (
+        {enabled && showRefresh ? (
           <Button className="control-button" onPress={onRefresh}>
             Actualiser
           </Button>
@@ -259,6 +307,55 @@ function ScopedHierarchyPanel({
             </QueryStateView>
           )}
           {demo ? null : graph}
+          {enabled &&
+          !demo &&
+          agentsRead.state === "ready" &&
+          allAgents.length === 0 &&
+          compactEmpty ? (
+            <div className="space-actions">
+              {onCreateAgent ? (
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    onCreateAgent("N+2");
+                  }}
+                >
+                  Ajouter un agent
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {enabled &&
+          !demo &&
+          agentsRead.state === "ready" &&
+          allAgents.length === 0 &&
+          !compactEmpty ? (
+            <div className="hierarchy-empty-organization">
+              {HIERARCHY_LEVELS.map((level) => (
+                <div key={level}>
+                  <span className="hierarchy-tier-mark">{level}</span>
+                  <strong>{LEVEL_ROLE[level]}</strong>
+                  <p>
+                    {level === "N+2"
+                      ? "Définir l’objectif et l’organisation."
+                      : level === "N+1"
+                        ? "Coordonner la mission et ses ressources."
+                        : "Réaliser une tâche bornée."}
+                  </p>
+                  {onCreateAgent ? (
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        onCreateAgent(level);
+                      }}
+                    >
+                      Ajouter un agent · {level}
+                    </Button>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
           {agentsRead.state === "ready" && (page?.nextCursor || cursorHistory.length > 0) ? (
             <div className="space-actions">
               <Button
@@ -300,6 +397,8 @@ function ScopedHierarchyPanel({
               onRefresh={onRefresh}
               onClose={closeInspector}
               onOpenActivity={onOpenActivity}
+              onOpenTerminal={onOpenTerminal}
+              onOpenRun={onOpenRun}
               onOpenDecision={onOpenDecision}
               onSelectEvent={(item) => {
                 activate({ kind: "event", item });
@@ -330,16 +429,31 @@ function ScopedHierarchyPanel({
                       className="hierarchy-event"
                       data-severity={item.severity}
                       data-event-id={envelope.event_id}
+                      data-related={agent ? eventRelatesToAgent(item, agent.node.id) : undefined}
                       aria-pressed={event?.envelope.event_id === envelope.event_id}
                       onClick={() => {
                         activate({ kind: "event", item });
                       }}
                     >
                       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                        {item.severity === "info" ? (
-                          <circle cx="12" cy="12" r="4" strokeWidth="2" />
-                        ) : (
+                        {item.severity !== "info" ? (
                           <path d="M12 5v8m0 4h.01" strokeWidth="2" strokeLinecap="round" />
+                        ) : /Run|Workflow|Draft|Task/.test(envelope.event_type) ? (
+                          <path d="M4 5h6v6H4zM14 13h6v6h-6zM10 8h7v5" strokeWidth="1.5" />
+                        ) : /Provider|Model/.test(envelope.event_type) ? (
+                          <path d="m12 3 9 9-9 9-9-9zM8 12h8m-4-4v8" strokeWidth="1.5" />
+                        ) : /Mission|Goal|Agent/.test(envelope.event_type) ? (
+                          <path
+                            d="M9 3h6v6H9zM3 15h6v6H3zM15 15h6v6h-6zM12 9v3m-6 3v-3h12v3"
+                            strokeWidth="1.5"
+                          />
+                        ) : /Guard|Security|Approval|Decision/.test(envelope.event_type) ? (
+                          <path
+                            d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM8 12l3 3 5-6"
+                            strokeWidth="1.5"
+                          />
+                        ) : (
+                          <path d="M3 6h7l2 3h9v12H3zM3 6V3h8l2 3" strokeWidth="1.5" />
                         )}
                       </svg>
                       <span>
@@ -352,6 +466,18 @@ function ScopedHierarchyPanel({
                         ) : null}
                       </span>
                     </button>
+                    {onOpenRelated ? (
+                      <button
+                        type="button"
+                        className="hierarchy-open-event"
+                        aria-label={`Ouvrir l’élément · ${eventLabel(item)}`}
+                        onClick={() => {
+                          onOpenRelated(item);
+                        }}
+                      >
+                        Ouvrir <span aria-hidden="true">↗</span>
+                      </button>
+                    ) : null}
                   </li>
                 );
               })}

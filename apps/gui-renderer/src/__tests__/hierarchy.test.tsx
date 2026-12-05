@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { HierarchyPanel } from "../components/HierarchyPanel";
+import { eventLabel } from "../components/hierarchyData";
 import type { CommandReceipt, EventEnvelope, QueryResponse } from "../ipc/types";
 import { AgentsSpace } from "../spaces/AgentsSpace";
 import { MissionsSpace } from "../spaces/MissionsSpace";
@@ -44,7 +45,14 @@ function okReceipt(
 }
 
 const AGENTS = [
-  { agent_id: STRATEGIST, level: "n_plus2", project_id: PROJECT, revision: 1, state: "active" },
+  {
+    agent_id: STRATEGIST,
+    level: "n_plus2",
+    project_id: PROJECT,
+    revision: 1,
+    state: "active",
+    role_version_id: DESTINATION,
+  },
   {
     agent_id: MANAGER,
     level: "n_plus1",
@@ -84,6 +92,55 @@ const ASSIGNMENT: EventEnvelope = {
 };
 
 describe("T-F014 — organisation et échanges alimentés par les projections du daemon", () => {
+  it("nomme en français les faits d’action et conserve un titre français pour les types inconnus", () => {
+    const item = (eventType: string) => ({
+      envelope: { ...ASSIGNMENT, event_type: eventType },
+      severity: "info" as const,
+      summary: "",
+    });
+    expect(eventLabel(item("ActionDispatchCommitted"))).toBe("Envoi de l’action enregistré");
+    expect(eventLabel(item("ProviderProbeAdmitted"))).toBe("Test du fournisseur admis");
+    expect(eventLabel(item("FutureInternalEvent"))).toBe("Événement du projet");
+  });
+  it("inspecte l’agent créé en priorité et surligne aussi son parent impliqué dans l’événement", async () => {
+    const user = userEvent.setup();
+    const created = {
+      ...ASSIGNMENT,
+      event_type: "AgentCreated",
+      aggregate_id: WORKER,
+      payload: { agent_id: WORKER, organization_parent_id: MANAGER },
+    };
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: AGENTS }),
+        GetActivitySnapshot: okQuery({ sequence: 2, recent_events: [created] }),
+        GetAgent: ({ payload }) =>
+          okQuery({ agent_id: payload.agent_id, project_id: PROJECT, revision: 4 }),
+        ListInvocations: okQuery({ items: [] }),
+        DiscoverTerminals: okQuery({ items: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+      />,
+    );
+    await screen.findByRole("button", { name: "Inspecter Exécutant 1 — N" });
+    await user.click(screen.getByRole("button", { name: /Agent créé/ }));
+    expect(screen.getByText("Agent lié · Exécutant 1")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Inspecter Exécutant 1 — N" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "Inspecter Responsable 1 — N+1" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
   it("inspecte les trois niveaux, leur lien attesté et un événement sans exposer l’une des révisions par défaut", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
@@ -127,6 +184,7 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
     await user.keyboard("{Enter}");
     const inspector = screen.getByRole("complementary", { name: "Détail de la sélection" });
     expect(within(inspector).getByRole("heading", { name: "Stratège 1" })).toBeVisible();
+    expect(within(inspector).getByText(DESTINATION, { exact: true })).toBeVisible();
     await user.keyboard("{Escape}");
     expect(strategy).toHaveFocus();
     expect(screen.queryByRole("complementary", { name: "Détail de la sélection" })).toBeNull();
@@ -141,7 +199,13 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
     await user.click(within(timeline).getByRole("button", { name: /Tâche affectée/i }));
     expect(screen.getByRole("heading", { name: "Tâche affectée" })).toBeVisible();
     expect(screen.getByText("Agent lié · Exécutant 1")).toBeVisible();
+    expect(worker).toHaveAttribute("aria-pressed", "true");
+    expect(manager).toHaveAttribute("aria-pressed", "false");
     await user.click(worker);
+    expect(within(timeline).getByRole("button", { name: /Tâche affectée/i })).toHaveAttribute(
+      "data-related",
+      "true",
+    );
     await user.click(screen.getByText("Préparer une réaffectation"));
     const reassign = await screen.findByRole("button", { name: "Réaffecter au point sûr" });
     expect(reassign).toBeDisabled();
@@ -168,6 +232,36 @@ describe("T-F014 — organisation et échanges alimentés par les projections du
     expect(screen.queryByRole("button", { name: /Inspecter Exécutant/i })).toBeNull();
     expect(screen.queryByRole("button", { name: "Réaffecter au point sûr" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Tâche affectée/i })).toBeNull();
+  });
+
+  it("propose les trois niveaux depuis un état vide et laisse le parent porter l’unique actualisation", async () => {
+    const user = userEvent.setup();
+    const levels: string[] = [];
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({ sequence: 0, recent_events: [] }),
+      },
+    });
+    render(
+      <HierarchyPanel
+        transport={transport}
+        projectId={PROJECT}
+        enabled
+        attempt={0}
+        onRefresh={() => {}}
+        showRefresh={false}
+        onCreateAgent={(level) => {
+          levels.push(level ?? "N");
+        }}
+      />,
+    );
+    const add = await screen.findByRole("button", { name: "Ajouter un agent · N+2" });
+    await user.click(add);
+    await user.click(screen.getByRole("button", { name: "Ajouter un agent · N+1" }));
+    await user.click(screen.getByRole("button", { name: "Ajouter un agent · N" }));
+    expect(levels).toEqual(["N+2", "N+1", "N"]);
+    expect(screen.queryByRole("button", { name: "Actualiser" })).toBeNull();
   });
 
   it("écoute les faits du projet et ferme le flux lors du changement de portée", async () => {

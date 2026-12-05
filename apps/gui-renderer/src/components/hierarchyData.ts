@@ -4,6 +4,7 @@ import { decodeAgentTreeNodes } from "../ipc/connectedProjections";
 import type { AgentNode, TimelineEventItem } from "../ipc/types";
 import {
   asRecord,
+  asOptionalRecord,
   decodeRecordList,
   isValidUuid,
   readOptionalNumber,
@@ -16,7 +17,41 @@ export type HierarchyAgent = {
   name: string;
   projectId: string | null;
   revision: number | null;
+  roleVersionId?: string | null;
+  governance?: AgentGovernance | null;
+  globalGovernance?: AgentGovernance | null;
 };
+
+export type AgentGovernance = {
+  status: "active" | "suspended" | "revoked";
+  scopeKind: "project" | "global";
+  scopeId: string;
+  revision: number;
+  reason: string | null;
+  guardPropagationState: string | null;
+};
+
+export function decodeAgentGovernance(value: unknown): AgentGovernance | null {
+  const row = asOptionalRecord(value);
+  if (!row) return null;
+  const revision = readOptionalNumber(row, "revision");
+  const scopeId = readOptionalString(row, "scope_id");
+  if (
+    (row.status !== "active" && row.status !== "suspended" && row.status !== "revoked") ||
+    (row.scope_kind !== "project" && row.scope_kind !== "global") ||
+    !scopeId ||
+    revision === null
+  )
+    return null;
+  return {
+    status: row.status,
+    scopeKind: row.scope_kind,
+    scopeId,
+    revision,
+    reason: readOptionalString(row, "reason"),
+    guardPropagationState: readOptionalString(row, "guard_propagation_state"),
+  };
+}
 
 export const HIERARCHY_LEVELS = ["N+2", "N+1", "N"] as const;
 
@@ -34,7 +69,16 @@ const ROLE_NAMES = {
 
 export function toHierarchyAgents(
   agents: readonly AgentNode[],
-  metadata = new Map<string, { projectId: string | null; revision: number | null }>(),
+  metadata = new Map<
+    string,
+    {
+      projectId: string | null;
+      revision: number | null;
+      roleVersionId?: string | null;
+      governance?: AgentGovernance | null;
+      globalGovernance?: AgentGovernance | null;
+    }
+  >(),
 ): HierarchyAgent[] {
   const count = { "N+2": 0, "N+1": 0, N: 0 };
   return agents.map((node) => {
@@ -45,6 +89,9 @@ export function toHierarchyAgents(
       name: knownName ? node.name : `${ROLE_NAMES[node.level]} ${String(ordinal)}`,
       projectId: metadata.get(node.id)?.projectId ?? null,
       revision: metadata.get(node.id)?.revision ?? null,
+      roleVersionId: metadata.get(node.id)?.roleVersionId ?? null,
+      governance: metadata.get(node.id)?.governance ?? null,
+      globalGovernance: metadata.get(node.id)?.globalGovernance ?? null,
     };
   });
 }
@@ -61,6 +108,9 @@ export function decodeHierarchyAgentPage(value: unknown) {
               {
                 projectId: readOptionalString(row, "project_id"),
                 revision: readOptionalNumber(row, "revision"),
+                roleVersionId: readOptionalString(row, "role_version_id"),
+                governance: decodeAgentGovernance(row.governance),
+                globalGovernance: decodeAgentGovernance(row.global_governance),
               },
             ] as const,
           ]
@@ -97,6 +147,7 @@ export type InvocationRow = {
   readonly id: string;
   readonly agentId: string;
   readonly sessionId: string | null;
+  readonly runId: string | null;
   readonly waitReason: string | null;
   readonly state: string;
   readonly attempt: number | null;
@@ -115,6 +166,7 @@ export function decodeInvocations(value: unknown): InvocationRow[] {
         id,
         agentId,
         sessionId: readOptionalString(record, "session_id"),
+        runId: readOptionalString(record, "run_id"),
         waitReason: readOptionalString(record, "wait_reason"),
         state: readString(record, "state", "unknown"),
         attempt: readOptionalNumber(record, "attempt"),
@@ -126,9 +178,18 @@ export function decodeInvocations(value: unknown): InvocationRow[] {
 
 const EVENT_LABELS: Readonly<Record<string, string>> = {
   AgentCreated: "Agent créé",
+  ProjectLeaderBootstrapped: "Responsable du projet créé",
   AgentReassignmentRequested: "Réaffectation demandée",
   ApprovalRequested: "Approbation demandée",
   DecisionRecorded: "Décision enregistrée",
+  ActionDispatchCommitted: "Envoi de l’action enregistré",
+  ActionDispatchStarted: "Envoi de l’action démarré",
+  ActionObservedSuccess: "Réussite de l’action observée",
+  ActionIntentRecorded: "Intention d’action enregistrée",
+  ActionAuthorized: "Action autorisée",
+  ActionOutcomeObserved: "Résultat de l’action observé",
+  ActionOutcomeUnknown: "Résultat de l’action inconnu",
+  ActionReconciled: "Action réconciliée",
   GoalCreated: "Objectif créé",
   HumanMessageSent: "Message envoyé",
   InvocationAdmitted: "Exécution admise",
@@ -143,6 +204,13 @@ const EVENT_LABELS: Readonly<Record<string, string>> = {
   ProjectCreated: "Projet créé",
   ProjectRevised: "Projet mis à jour",
   ProviderProfileConfigured: "Profil modèle configuré",
+  ProviderProbeAdmitted: "Test du fournisseur admis",
+  ProviderProbeCompleted: "Test du fournisseur terminé",
+  ProviderProbeFailed: "Échec du test du fournisseur",
+  ProcessStarted: "Processus démarré",
+  ProcessExited: "Processus terminé",
+  TerminalAcquired: "Contrôle du terminal obtenu",
+  TerminalReleased: "Contrôle du terminal libéré",
   WorkflowVersionPublished: "Version du workflow publiée",
   RunCreated: "Exécution du workflow créée",
   GuidedSetupDraftCreated: "Préparation créée",
@@ -150,7 +218,36 @@ const EVENT_LABELS: Readonly<Record<string, string>> = {
   RunStarted: "Workflow lancé",
   RunCompleted: "Workflow terminé",
   RunFailed: "Échec du workflow",
+  RunBlocked: "Workflow bloqué",
+  NodeActivated: "Étape activée",
+  ReplayWorkerAdmitted: "Relecture admise",
+  ReplayWorkerStarted: "Relecture démarrée",
+  ReplayWorkerEnded: "Relecture terminée",
+  AutomationDraftCreated: "Brouillon d’automatisation créé",
+  AutomationDataImported: "Données d’automatisation importées",
+  AutomationDataValidated: "Données d’automatisation validées",
+  AutomationEvaluationCompleted: "Évaluation de l’automatisation terminée",
+  AutomationValidationCompleted: "Validation de l’automatisation terminée",
+  AutomationVersionPublished: "Automatisation publiée",
+  GuidedSetupApplied: "Configuration guidée appliquée",
+  GuidedSetupDraftSaved: "Configuration guidée enregistrée",
+  GuidedSetupValidated: "Configuration guidée validée",
+  WorkflowDraftCreatedFromIntent: "Brouillon de workflow préparé",
   TaskAssigned: "Tâche affectée",
+  ReportSnapshotCreated: "Instantané de rapport créé",
+  RoleVersionPublished: "Rôle publié",
+  RoleValidated: "Rôle validé",
+  RoleDraftCreated: "Brouillon de rôle créé",
+  SkillVersionPublished: "Compétence publiée",
+  SkillValidated: "Compétence validée",
+  SkillDraftCreated: "Brouillon de compétence créé",
+  DiscoveryReceiptRecorded: "Recherche prise en compte",
+  DiscoveryQueryExecuted: "Recherche effectuée",
+  DiscoveryQueryRecorded: "Recherche enregistrée",
+  WorkIntentDeclared: "Intention de travail enregistrée",
+  SubjectSuspended: "Accès suspendu",
+  SubjectResumed: "Accès rétabli",
+  SubjectRevoked: "Accès révoqué",
 };
 
 export function eventLabel({ envelope }: TimelineEventItem): string {
@@ -158,11 +255,7 @@ export function eventLabel({ envelope }: TimelineEventItem): string {
     ? EVENT_LABELS[envelope.event_type]
     : undefined;
   if (known) return known;
-  const humanized = envelope.event_type
-    .replace(/([a-z\d])([A-Z])/g, "$1 $2")
-    .replace(/[_-]+/g, " ")
-    .trim();
-  return humanized ? humanized.slice(0, 88) : "Événement du projet";
+  return "Événement du projet";
 }
 
 export function eventDescription({ envelope }: TimelineEventItem): string | null {
@@ -180,6 +273,12 @@ export function eventRelatesToAgent({ envelope }: TimelineEventItem, agentId: st
     envelope.payload.recipient_agent_id,
     envelope.payload.organization_parent_id,
     envelope.payload.created_by_agent_id,
+    envelope.payload.owner_agent_id,
+    envelope.payload.leader_agent_id,
+    envelope.payload.source_agent_id,
+    envelope.payload.target_agent_id,
+    envelope.payload.sender_agent_id,
+    envelope.actor_ref === `agent:${agentId}` ? agentId : null,
   ].includes(agentId);
 }
 

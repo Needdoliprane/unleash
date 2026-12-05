@@ -1,60 +1,98 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useId, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import type { TimelineEventItem } from "../ipc/types";
 import { formatEnumLabel } from "../spaces/shared";
-import { HIERARCHY_LEVELS, LEVEL_ROLE, type HierarchyAgent } from "./hierarchyData";
-
-const NODE_WIDTH = 174;
-const NODE_HEIGHT = 64;
-const CELL_WIDTH = 194;
-const ROW_HEIGHT = 128;
-const INSET = 14;
-const LINK_ANCHOR = NODE_WIDTH - 26;
-
-type Node = HierarchyAgent & { x: number; y: number };
+import type { HierarchyMission } from "./HierarchyInspector";
+import {
+  HIERARCHY_LEVELS,
+  LEVEL_ROLE,
+  eventRelatesToAgent,
+  type HierarchyAgent,
+  type InvocationRow,
+} from "./hierarchyData";
 
 export type HierarchyTarget =
   { kind: "agent"; id: string } | { kind: "link"; id: string; parentId: string };
 
+type Point = { x: number; y: number; width: number; height: number };
+
 export function HierarchyDiagram({
   agents,
   selected,
+  highlightedIds = [],
+  events = [],
+  invocations = null,
+  mission = null,
   onSelect,
 }: {
   agents: readonly HierarchyAgent[];
   selected: HierarchyTarget | null;
+  highlightedIds?: readonly string[];
+  events?: readonly TimelineEventItem[];
+  invocations?: readonly InvocationRow[] | null;
+  mission?: HierarchyMission | null;
   onSelect: (target: HierarchyTarget) => void;
 }) {
   const arrowId = useId();
-  const graphId = useId();
-  const [zoomed, setZoomed] = useState(false);
-  const tiers = HIERARCHY_LEVELS.map((level, index) => {
-    const y = index * ROW_HEIGHT;
-    const nodes = agents
-      .filter(({ node }) => node.level === level)
-      .map((agent, column): Node => ({
-        ...agent,
-        x: INSET + CELL_WIDTH * column,
-        y: y + 28,
-      }));
-    return { level, y, nodes };
-  });
-  const nodes = tiers.flatMap((tier) => tier.nodes);
-  const byId = new Map(nodes.map((agent) => [agent.node.id, agent]));
-  const width = Math.max(1, ...tiers.map((tier) => tier.nodes.length)) * CELL_WIDTH + INSET;
-  const height = ROW_HEIGHT * tiers.length - 22;
-  const scale = zoomed ? 1.35 : 1;
+  const canvas = useRef<HTMLDivElement>(null);
+  const [positions, setPositions] = useState<Record<string, Point>>({});
+
+  useLayoutEffect(() => {
+    const root = canvas.current;
+    if (!root) return;
+    const measure = () => {
+      const bounds = root.getBoundingClientRect();
+      const next: Record<string, Point> = {};
+      root.querySelectorAll<HTMLButtonElement>("[data-agent-id]").forEach((el) => {
+        const id = el.dataset.agentId;
+        const rect = el.getBoundingClientRect();
+        if (id)
+          next[id] = {
+            x: rect.left - bounds.left,
+            y: rect.top - bounds.top,
+            width: rect.width,
+            height: rect.height,
+          };
+      });
+      setPositions(next);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(root);
+    root.querySelectorAll("[data-agent-id]").forEach((el) => observer?.observe(el));
+    return () => {
+      observer?.disconnect();
+    };
+  }, [agents]);
+
+  function navigate(event: KeyboardEvent<HTMLButtonElement>, id: string) {
+    const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const nodes = [
+      ...(canvas.current?.querySelectorAll<HTMLButtonElement>("[data-agent-id]") ?? []),
+    ];
+    const index = nodes.findIndex((node) => node.dataset.agentId === id);
+    const target =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? nodes.length - 1
+          : Math.max(
+              0,
+              Math.min(
+                nodes.length - 1,
+                index + (["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1),
+              ),
+            );
+    nodes[target]?.focus();
+  }
 
   return (
     <div className="hierarchy-diagram" role="group" aria-label="Graphe des niveaux N+2, N+1 et N">
-      <div id={graphId} className="hierarchy-scroll">
-        <svg
-          className="hierarchy-svg"
-          width={Math.round(width * scale)}
-          height={Math.round(height * scale)}
-          viewBox={`0 0 ${String(width)} ${String(height)}`}
-          data-testid="agent-hierarchy-graph"
-        >
+      <div className="hierarchy-canvas" ref={canvas} data-testid="agent-hierarchy-graph">
+        <svg className="hierarchy-connections" aria-hidden="true">
           <defs>
             <marker
               id={arrowId}
@@ -68,126 +106,160 @@ export function HierarchyDiagram({
               <path d="M 0 0 L 8 4 L 0 8 z" className="hierarchy-arrow" />
             </marker>
           </defs>
-
-          {tiers.map(({ level, y, nodes: tierNodes }) => (
-            <g key={level} aria-hidden="true">
-              <text x={INSET} y={y + 17} className="hierarchy-tier">
-                {level} · {LEVEL_ROLE[level]}
-              </text>
-              {tierNodes.length === 0 ? (
-                <text x={INSET} y={y + 58} className="hierarchy-empty-tier">
-                  Aucun agent affiché
-                </text>
-              ) : null}
-            </g>
-          ))}
-
-          {nodes.map(({ node, x, y, name }) => {
-            const parent = node.parentId ? byId.get(node.parentId) : undefined;
-            if (!parent || parent.node.id === node.id) {
-              return null;
-            }
-            const target: HierarchyTarget = { kind: "link", id: node.id, parentId: parent.node.id };
-            const isSelected = selected?.kind === "link" && selected.id === node.id;
-            const fromX = parent.x + LINK_ANCHOR;
-            const fromY = parent.y + NODE_HEIGHT;
-            const toX = x + LINK_ANCHOR;
-            const toY = y;
-            const midY = (fromY + toY) / 2;
-            const curve =
-              parent.y < y
-                ? `M ${String(fromX)} ${String(fromY)} C ${String(fromX)} ${String(midY)}, ${String(toX)} ${String(midY)}, ${String(toX)} ${String(toY)}`
-                : `M ${String(fromX)} ${String(fromY)} Q ${String((fromX + toX) / 2)} ${String(fromY + 34)} ${String(toX)} ${String(y + NODE_HEIGHT)}`;
-
+          {agents.map(({ node }) => {
+            const from = node.parentId ? positions[node.parentId] : undefined;
+            const to = positions[node.id];
+            if (!from || !to) return null;
+            const horizontal = to.x > from.x;
+            const x1 = from.x + (horizontal ? from.width : from.width / 2);
+            const y1 = from.y + (horizontal ? from.height / 2 : from.height);
+            const x2 = to.x + (horizontal ? 0 : to.width / 2);
+            const y2 = to.y + (horizontal ? to.height / 2 : 0);
+            const d = horizontal
+              ? ["M", x1, y1, "C", (x1 + x2) / 2, y1, (x1 + x2) / 2, y2, x2, y2].join(" ")
+              : ["M", x1, y1, "C", x1, (y1 + y2) / 2, x2, (y1 + y2) / 2, x2, y2].join(" ");
             return (
-              <g
-                role="button"
-                tabIndex={0}
+              <path
                 key={node.id}
-                className="hierarchy-link"
-                data-selected={isSelected}
-                data-hierarchy-link={node.id}
-                aria-pressed={isSelected}
-                aria-label={`Lien de ${parent.name} à ${name}`}
-                onClick={() => {
-                  onSelect(target);
-                }}
-                onKeyDown={(event: KeyboardEvent<SVGGElement>) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelect(target);
-                  }
-                }}
-              >
-                <path className="hierarchy-link-hit" d={curve} />
-                <path className="hierarchy-link-line" d={curve} markerEnd={`url(#${arrowId})`} />
-              </g>
+                className="hierarchy-link-line"
+                d={d}
+                markerEnd={`url(#${arrowId})`}
+                data-highlighted={highlightedIds.includes(node.id) || selected?.id === node.id}
+              />
             );
           })}
-
-          {nodes.map(({ node, x, y, name }) => (
-            <foreignObject
-              key={node.id}
-              x={x}
-              y={y}
-              width={NODE_WIDTH}
-              height={NODE_HEIGHT}
-              className="hierarchy-node-slot"
-            >
-              <button
-                type="button"
-                className="hierarchy-node"
-                aria-label={`Inspecter ${name} — ${node.level}`}
-                aria-pressed={selected?.kind === "agent" && selected.id === node.id}
-                data-agent-id={node.id}
-                data-agent-level={node.level}
-                data-state={node.logicalState}
-                onClick={() => {
-                  onSelect({ kind: "agent", id: node.id });
-                }}
-              >
-                <svg
-                  aria-hidden="true"
-                  className="hierarchy-node-icon"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                >
-                  {node.level === "N+2" ? (
-                    <path d="m12 3 8 9-8 9-8-9zM8 12h8" strokeWidth="1.5" strokeLinejoin="round" />
-                  ) : node.level === "N+1" ? (
-                    <path
-                      d="M9 4h6v6H9zM4 16h6v4H4zM14 16h6v4h-6zM12 10v3m-5 3v-3h10v3"
-                      strokeWidth="1.5"
-                      strokeLinejoin="round"
-                    />
-                  ) : (
-                    <path
-                      d="M4 5h16v14H4zM7 9l3 3-3 3m5 0h5"
-                      strokeWidth="1.5"
-                      strokeLinejoin="round"
-                    />
-                  )}
-                </svg>
-                <span className="hierarchy-node-label">
-                  <strong title={name}>{name}</strong>
-                  <span>{formatEnumLabel(node.logicalState)}</span>
-                </span>
-              </button>
-            </foreignObject>
-          ))}
         </svg>
+        {HIERARCHY_LEVELS.map((level) => (
+          <section
+            key={level}
+            className="hierarchy-tier-column"
+            aria-label={`${level} · ${LEVEL_ROLE[level]}`}
+          >
+            <header>
+              <span className="hierarchy-tier-mark">{level}</span>
+              <h4>{LEVEL_ROLE[level]}</h4>
+              <span className="space-muted">
+                {agents.filter(({ node }) => node.level === level).length}
+              </span>
+            </header>
+            <div className="hierarchy-tier-agents">
+              {agents
+                .filter(({ node }) => node.level === level)
+                .map(({ node, name, governance, globalGovernance, roleVersionId }) => {
+                  const parent = agents.find((agent) => agent.node.id === node.parentId);
+                  const relatedEvents = events.filter((item) => eventRelatesToAgent(item, node.id));
+                  const linkEvents = parent
+                    ? relatedEvents.filter((item) => eventRelatesToAgent(item, parent.node.id))
+                    : [];
+                  const assignedMission =
+                    mission &&
+                    (mission.leaderAgentId === node.id ||
+                      mission.ownerAgentId === node.id ||
+                      relatedEvents.some(
+                        ({ envelope }) => envelope.payload.mission_id === mission.id,
+                      ))
+                      ? mission
+                      : null;
+                  const highlighted = selected?.id === node.id || highlightedIds.includes(node.id);
+                  const governanceState =
+                    globalGovernance && globalGovernance.status !== "active"
+                      ? globalGovernance.status
+                      : governance?.status;
+                  const state =
+                    governanceState && governanceState !== "active"
+                      ? governanceState
+                      : node.logicalState;
+                  return (
+                    <article className="hierarchy-agent-card" key={node.id}>
+                      <button
+                        type="button"
+                        className="hierarchy-node"
+                        aria-label={`Inspecter ${name} — ${level}`}
+                        aria-pressed={highlighted}
+                        data-agent-id={node.id}
+                        data-agent-level={level}
+                        data-state={state}
+                        onClick={() => {
+                          onSelect({ kind: "agent", id: node.id });
+                        }}
+                        onKeyDown={(event) => {
+                          navigate(event, node.id);
+                        }}
+                      >
+                        <span className="hierarchy-node-top">
+                          <span className="hierarchy-node-symbol" aria-hidden="true">
+                            {level === "N+2" ? "◇" : level === "N+1" ? "⌘" : ">_"}
+                          </span>
+                          <span className="hierarchy-node-state">
+                            <span aria-hidden="true" />
+                            {state === "suspended"
+                              ? "Suspendu"
+                              : state === "revoked"
+                                ? "Révoqué"
+                                : formatEnumLabel(state)}
+                          </span>
+                        </span>
+                        <strong>{name}</strong>
+                        {assignedMission ? (
+                          <span className="hierarchy-node-detail">{assignedMission.title}</span>
+                        ) : null}
+                        {roleVersionId ? (
+                          <span className="hierarchy-node-detail" title={roleVersionId}>
+                            Rôle publié · {roleVersionId.slice(0, 8)}
+                          </span>
+                        ) : node.role && node.role !== "non renseigné" ? (
+                          <span className="hierarchy-node-detail">{node.role}</span>
+                        ) : null}
+                        {node.model && node.model !== "non renseigné" ? (
+                          <span className="hierarchy-node-detail">{node.model}</span>
+                        ) : null}
+                        <span className="hierarchy-node-detail">
+                          {relatedEvents.length} événement{relatedEvents.length === 1 ? "" : "s"}{" "}
+                          récent{relatedEvents.length === 1 ? "" : "s"}
+                        </span>
+                        {invocations ? (
+                          <span
+                            className="hierarchy-node-detail"
+                            title="Exécutions visibles parmi les 100 entrées chargées"
+                          >
+                            {invocations.filter((item) => item.agentId === node.id).length}{" "}
+                            exécutions chargées
+                          </span>
+                        ) : null}
+                        {node.blockedReason ? (
+                          <span className="hierarchy-node-detail">{node.blockedReason}</span>
+                        ) : null}
+                      </button>
+                      {parent ? (
+                        <button
+                          type="button"
+                          className="hierarchy-link-badge"
+                          data-hierarchy-link={node.id}
+                          aria-pressed={selected?.kind === "link" && selected.id === node.id}
+                          aria-label={`Lien de ${parent.name} à ${name}`}
+                          onClick={() => {
+                            onSelect({ kind: "link", id: node.id, parentId: parent.node.id });
+                          }}
+                        >
+                          <span aria-hidden="true">↳</span> {parent.name}
+                          {linkEvents.length > 0 ? (
+                            <span title="Événements récents qui concernent les deux agents">
+                              {" "}
+                              · {linkEvents.length} événement{linkEvents.length === 1 ? "" : "s"}
+                            </span>
+                          ) : null}
+                        </button>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              {agents.every(({ node }) => node.level !== level) ? (
+                <p className="hierarchy-empty-tier">Aucun agent affiché</p>
+              ) : null}
+            </div>
+          </section>
+        ))}
       </div>
-      <button
-        type="button"
-        className="control-button hierarchy-zoom"
-        aria-controls={graphId}
-        onClick={() => {
-          setZoomed((value) => !value);
-        }}
-      >
-        {zoomed ? "Rétablir la taille du graphe" : "Agrandir le graphe"}
-      </button>
     </div>
   );
 }

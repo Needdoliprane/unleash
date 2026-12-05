@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { AgentTreePanel } from "../components/AgentTreePanel";
 import { HierarchyPanel } from "../components/HierarchyPanel";
@@ -11,6 +11,7 @@ import { decodeAgentTreeNodes } from "../ipc/connectedProjections";
 import type { AgentNode, GuiQueryInput, PoolStatus, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { AgentCreationForm } from "./AgentCreationForm";
+import { AgentDelegationForm } from "./AgentDelegationForm";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
@@ -42,6 +43,9 @@ export function AgentsSpace({
   onNavigateSpace,
   demoMode = false,
   daemonReady = true,
+  creationRequest,
+  onOpenTerminal,
+  onOpenRun,
 }: {
   transport: TransportAdapter;
   agents?: readonly AgentNode[];
@@ -51,10 +55,27 @@ export function AgentsSpace({
   onNavigateSpace?: (spaceId: "activity") => void;
   demoMode?: boolean;
   daemonReady?: boolean;
+  creationRequest?: { level: AgentNode["level"]; sequence: number } | null;
+  onOpenTerminal?: (terminalId: string) => void;
+  onOpenRun?: (runId: string) => void;
 }) {
   const headingId = useId();
+  const creationPanel = useRef<HTMLElement>(null);
   const [attempt, setAttempt] = useState(0);
   const [creationOpened, setCreationOpened] = useState(false);
+  const [creationLevel, setCreationLevel] = useState<AgentNode["level"]>("N");
+  const [creationMode, setCreationMode] = useState<"task" | "delegation">("task");
+  const [lastCreationRequest, setLastCreationRequest] = useState<number | null>(null);
+  if (creationRequest && creationRequest.sequence !== lastCreationRequest) {
+    setLastCreationRequest(creationRequest.sequence);
+    setCreationLevel(creationRequest.level);
+    setCreationMode("delegation");
+    setCreationOpened(true);
+  }
+  useEffect(() => {
+    if (creationOpened)
+      creationPanel.current?.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
+  }, [creationOpened, creationLevel, lastCreationRequest]);
   const [showDirectory, setShowDirectory] = useState(false);
   const [inspectionOpen, setInspectionOpen] = useState(false);
   const [selectedMissionId, setSelectedMissionId] = useState("");
@@ -156,7 +177,11 @@ export function AgentsSpace({
         </div>
 
         {creationOpened ? (
-          <section className="orchestration-section" aria-label="Mission de l’agent">
+          <section
+            ref={creationPanel}
+            className="orchestration-section"
+            aria-label="Mission de l’agent"
+          >
             {missions.length > 1 ? (
               <SmartField
                 label="Mission"
@@ -165,6 +190,7 @@ export function AgentsSpace({
                   value: item.id,
                   label: item.title,
                   description: formatEnumLabel(item.state),
+                  keywords: [item.id],
                 }))}
                 onValueChange={setSelectedMissionId}
               />
@@ -173,14 +199,46 @@ export function AgentsSpace({
             ) : (
               <p className="space-muted">Préparez une mission pour y rattacher un agent.</p>
             )}
-            <AgentCreationForm
-              key={mission?.id ?? projectId ?? "none"}
-              transport={transport}
-              projectId={projectId}
-              mission={mission}
-              command={command}
-              attempt={attempt}
-            />
+            <div className="space-actions">
+              <Button
+                className="control-button"
+                aria-pressed={creationMode === "task"}
+                onPress={() => {
+                  setCreationMode("task");
+                }}
+              >
+                Depuis une tâche
+              </Button>
+              <Button
+                className="control-button"
+                aria-pressed={creationMode === "delegation"}
+                onPress={() => {
+                  setCreationMode("delegation");
+                }}
+              >
+                Déléguer un mandat
+              </Button>
+            </div>
+            {creationMode === "delegation" && projectId ? (
+              <AgentDelegationForm
+                key={`${mission?.id ?? projectId}-${creationLevel}`}
+                transport={transport}
+                projectId={projectId}
+                mission={mission}
+                command={command}
+                attempt={attempt}
+                initialLevel={creationLevel}
+              />
+            ) : (
+              <AgentCreationForm
+                key={mission?.id ?? projectId ?? "none"}
+                transport={transport}
+                projectId={projectId}
+                mission={mission}
+                command={command}
+                attempt={attempt}
+              />
+            )}
           </section>
         ) : null}
 
@@ -191,6 +249,14 @@ export function AgentsSpace({
           attempt={attempt}
           mission={mission}
           onRefresh={refresh}
+          selectedAgentId={selectedAgentId}
+          {...(onOpenTerminal ? { onOpenTerminal } : {})}
+          {...(onOpenRun ? { onOpenRun } : {})}
+          onCreateAgent={(level = "N") => {
+            setCreationLevel(level);
+            setCreationMode("delegation");
+            setCreationOpened(true);
+          }}
           {...(demoAgents ? { demoAgents } : {})}
           {...(onNavigateSpace
             ? {

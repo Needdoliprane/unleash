@@ -17,9 +17,11 @@ import {
 } from "../spaces/shared";
 import { isOrchestrationCommandLocked } from "../spaces/useOrchestrationCommand";
 import { AgentReassignmentForm } from "./AgentReassignmentForm";
+import { AgentGovernanceActions } from "./AgentGovernanceActions";
 import {
   LEVEL_ROLE,
   decodeInvocations,
+  decodeAgentGovernance,
   eventDate,
   eventDescription,
   eventLabel,
@@ -61,6 +63,9 @@ function decodeAgentDetail(value: unknown) {
     projectId: readOptionalString(row, "project_id"),
     sessionId: readOptionalString(row, "session_id"),
     revision: readOptionalNumber(row, "revision"),
+    roleVersionId: readOptionalString(row, "role_version_id"),
+    governance: decodeAgentGovernance(row.governance),
+    globalGovernance: decodeAgentGovernance(row.global_governance),
   };
 }
 
@@ -79,6 +84,8 @@ export function HierarchyInspector({
   onClose,
   onRefresh,
   onOpenActivity,
+  onOpenTerminal,
+  onOpenRun,
   onOpenDecision,
   onSelectEvent,
 }: {
@@ -96,6 +103,8 @@ export function HierarchyInspector({
   onClose: () => void;
   onRefresh: () => void;
   onOpenActivity: (() => void) | undefined;
+  onOpenTerminal: ((terminalId: string) => void) | undefined;
+  onOpenRun: ((runId: string) => void) | undefined;
   onOpenDecision: (() => void) | undefined;
   onSelectEvent: (item: TimelineEventItem) => void;
 }) {
@@ -259,6 +268,12 @@ export function HierarchyInspector({
             <dt>État</dt>
             <dd>{formatEnumLabel(agent.node.logicalState)}</dd>
           </div>
+          {detail?.roleVersionId || agent.roleVersionId ? (
+            <div>
+              <dt>Version du rôle publié</dt>
+              <dd>{detail?.roleVersionId ?? agent.roleVersionId}</dd>
+            </div>
+          ) : null}
           {linkedMission ? (
             <div>
               <dt>Mandat</dt>
@@ -303,6 +318,16 @@ export function HierarchyInspector({
                           <div className="space-muted">{formatEnumLabel(item.waitReason)}</div>
                         ) : null}
                       </div>
+                      {onOpenRun && item.runId ? (
+                        <Button
+                          className="control-button"
+                          onPress={() => {
+                            if (item.runId) onOpenRun(item.runId);
+                          }}
+                        >
+                          Ouvrir le run lié
+                        </Button>
+                      ) : null}
                       {item.revision !== null && projectId ? (
                         <Button
                           className="control-button"
@@ -339,10 +364,20 @@ export function HierarchyInspector({
               <li key={terminal.id} className="space-list-row">
                 <strong>{terminal.name}</strong>
                 <span>{formatEnumLabel(terminal.state)}</span>
+                {onOpenTerminal ? (
+                  <Button
+                    className="control-button"
+                    onPress={() => {
+                      onOpenTerminal(terminal.id);
+                    }}
+                  >
+                    Ouvrir ce terminal
+                  </Button>
+                ) : null}
               </li>
             ))}
           </ul>
-          {onOpenActivity ? (
+          {onOpenActivity && !onOpenTerminal ? (
             <Button className="control-button" onPress={onOpenActivity}>
               Ouvrir les terminaux
             </Button>
@@ -443,6 +478,16 @@ export function HierarchyInspector({
           disabled={mutationBlocked || !freshAgents}
           command={command}
           refresh={onRefresh}
+        />
+      ) : null}
+      {agentId ? (
+        <AgentGovernanceActions
+          key={agentId}
+          agentId={agentId}
+          governance={detail?.governance ?? null}
+          globalGovernance={detail?.globalGovernance ?? null}
+          command={command}
+          fresh={freshAgents && agentRead.state === "ready"}
         />
       ) : null}
       {feedback}
