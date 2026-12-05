@@ -103,12 +103,10 @@ fn input_request(
     };
     let mut command = registered_request(store, allocation, n);
     command.envelope.command_type = "SendTerminalInput".into();
-    command.envelope.payload.clone_from(
-        serde_json::to_value(&input)
-            .unwrap()
-            .as_object()
-            .unwrap(),
-    );
+    command
+        .envelope
+        .payload
+        .clone_from(serde_json::to_value(&input).unwrap().as_object().unwrap());
     command.receipt_state = ReceiptState::Completed;
     command.mutation = CommandMutation::PrepareTerminalInput {
         caller: CallerAuthority {
