@@ -908,7 +908,12 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await waitFor(() => {
       expect(transport.commands("PauseRun")).toHaveLength(3);
     });
-    expect(screen.getByTestId("run-control-feedback")).toHaveTextContent(/PauseRun confirmé/i);
+    const pauseFeedback = screen.getByTestId("run-control-feedback");
+    expect(pauseFeedback).toHaveTextContent(
+      "Demande de pause traitée. L’état effectif est affiché dans le détail de l’exécution.",
+    );
+    await user.click(within(pauseFeedback).getByText("Détails de la demande"));
+    expect(pauseFeedback).toHaveTextContent(/PauseRun.*état du reçu=completed/u);
 
     // PauseRun sur OutcomeUnknown -> classifié Issue inconnue + réconciliation GetCommandReceipt
     triggerOutcomeUnknown = true;
