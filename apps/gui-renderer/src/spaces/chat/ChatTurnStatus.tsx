@@ -29,6 +29,7 @@ const TURN_REASONS = new Map([
     "La génération a été arrêtée avant l’envoi au modèle.",
   ],
   ["model_calls_forbidden", "La politique interdit les appels au modèle."],
+  ["conversation_output_truncated", "La réponse a atteint la limite de jetons."],
 ]);
 
 export function ChatProvenance({ turn }: { turn: AssistantTurn }) {

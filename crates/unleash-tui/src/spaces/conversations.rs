@@ -850,7 +850,15 @@ fn message_lines(
                 .map_or_else(|| "non fournis".into(), Value::to_string)
         ))));
         if let Some(reason) = turn.get("reason").and_then(Value::as_str) {
-            lines.push(Line::from(sanitize_single_line(reason)));
+            let display = if reason == "conversation_output_truncated" {
+                format!("Limite de sortie atteinte : réponse tronquée. [{reason}]")
+            } else {
+                reason.to_owned()
+            };
+            lines.push(Line::from(ascii_fold_opt(
+                ascii,
+                &sanitize_single_line(&display),
+            )));
         }
     }
     if let Some(live_text) = live_editor {
@@ -956,6 +964,38 @@ mod tests {
     use super::*;
     use crate::terminal::TerminalCapabilities;
 
+    #[test]
+    fn t_v2_tui_chat_truncation_reason_is_explicit_without_partial_answer() {
+        let conv = ConversationsState {
+            assistant_turns: vec![json!({
+                "state":"failed",
+                "reason":"conversation_output_truncated",
+                "output_tokens":64
+            })],
+            ..ConversationsState::default()
+        };
+        let backend = ratatui::backend::TestBackend::new(160, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(message_lines(&conv, None, false)),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Limite de sortie atteinte : réponse tronquée"));
+        assert!(screen.contains("conversation_output_truncated"));
+        assert!(screen.contains("IA [failed]"));
+        assert!(!screen.contains("[assistant]"));
+    }
     #[test]
     fn t_v2_tui_chat_stop_waits_for_exact_invocation_revision() {
         let mut conv = ConversationsState::default();

@@ -286,3 +286,75 @@ fn t_chat_profile_queue_timeout_prevents_late_admission_without_effect() {
     );
     store.shutdown().unwrap();
 }
+
+#[test]
+fn t_chat_truncated_output_projects_its_known_reason_without_a_fake_answer() {
+    let (store, _dir) = setup();
+    let turn = queued(&store, 600);
+    let admitted = admit(&store, turn).unwrap();
+    // Typed synthetic terminal facts isolate the public finish/read projection.
+    // These are not an OS attestation, a network execution or an authorization test.
+    let observation = unleash_store::conversation_turns::ConversationResponseObservation {
+        text: String::new(),
+        terminal: "truncated".into(),
+        reported_model: Some(admitted.context.profile.payload.model().into()),
+        observed_locality: unleash_domain::DataLocality::LocalOnly,
+        input_tokens: Some(407),
+        output_tokens: Some(64),
+        outcome_digest: unleash_domain::Sha256Digest::from_bytes(b"synthetic-truncated-outcome"),
+        dispatch_id: unleash_domain::DispatchId::from_u128(601),
+        observed_at_ms: store.config().clock.now_ms(),
+    };
+    let encoded = serde_json::to_string(&observation).unwrap();
+    let action = admitted.context.action_id;
+    store
+        .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "UPDATE actions SET state='observed_success' WHERE action_id=?1",
+                [action.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE conversation_turns SET output_json=?2 WHERE turn_id=?1",
+                rusqlite::params![turn.to_string(), encoded],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .finish_conversation_turn(turn, "conversation_finished".into())
+        .unwrap();
+    let detail = store
+        .get_conversation(unleash_store::conversations::GetConversationQuery {
+            conversation_id: Uuid::from_u128(600),
+            limit: None,
+            offset: None,
+        })
+        .unwrap()
+        .value;
+    assert_eq!(detail.assistant_turns.len(), 1);
+    let terminal = &detail.assistant_turns[0];
+    assert_eq!(
+        terminal.state,
+        unleash_protocol::ConversationTurnState::Failed
+    );
+    assert_eq!(
+        terminal.reason.as_deref(),
+        Some("conversation_output_truncated")
+    );
+    assert_eq!(terminal.output_tokens, Some(64));
+    assert!(terminal.response_message_id.is_none());
+    assert_eq!(
+        detail.messages.len(),
+        1,
+        "no native partial text was supplied"
+    );
+    assert_eq!(
+        store
+            .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+            .unwrap()
+            .pool
+            .current_occupation,
+        0
+    );
+    store.shutdown().unwrap();
+}

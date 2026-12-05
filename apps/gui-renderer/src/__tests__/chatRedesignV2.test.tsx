@@ -392,6 +392,24 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     expect(transport.calls).toHaveLength(0);
   });
 
+  it("explique la limite de jetons sans relancer la génération", () => {
+    const transport = new FixtureTransport();
+    const onRetry = vi.fn();
+    render(
+      <ChatTurnStatus
+        turn={assistantTurn({ ...turn("failed"), reason: "conversation_output_truncated" })}
+        transport={transport}
+        projectId={project}
+        onRefresh={vi.fn()}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByText("La réponse a atteint la limite de jetons.")).toBeVisible();
+    expect(screen.getByText("conversation_output_truncated")).not.toBeVisible();
+    expect(transport.calls).toHaveLength(0);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
   it("explique le refus de localité et réserve son code aux détails techniques", () => {
     render(
       <ChatTurnStatus

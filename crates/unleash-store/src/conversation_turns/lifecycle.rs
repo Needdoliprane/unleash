@@ -108,6 +108,14 @@ pub(crate) fn finish_tx(
     } else {
         "failed"
     };
+    let reason = if terminal == "failed"
+        && transport_success
+        && observed.as_ref().is_some_and(|o| o.terminal == "truncated")
+    {
+        "conversation_output_truncated"
+    } else {
+        reason
+    };
     if success {
         let retained = output.ok_or_else(|| invalid("conversation_response_missing"))?;
         let observation: ConversationResponseObservation = serde_json::from_str(&retained)?;
