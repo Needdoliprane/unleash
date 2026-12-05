@@ -204,6 +204,12 @@
   padding-block-end: var(--space-1);
 }
 
+/* An open preformatted history must scroll within its panel, rather than
+   setting the grid's implicit min-content column width. */
+.terminals-workbench {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .terminals-workbench .terminal-output-panel {
   background: var(--color-background);
   min-inline-size: 0;
