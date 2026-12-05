@@ -78,6 +78,8 @@ pub struct TerminalProcessEntry {
     pub generation: u64,
     /// État (`running`, `live/ready`, `stopped`, `outcome_unknown`, `exited`).
     pub state: String,
+    /// Horodatage UTC de la dernière observation du processus dans `ListProcesses`.
+    pub last_observed_at_ms: Option<i64>,
     /// État du bail (`none`, `held`, `released`, `suspect`).
     pub lease_state: String,
     /// Propriétaire / lease actif éventuel.
@@ -993,6 +995,7 @@ fn parse_terminal_process_entry(
             .and_then(|s| s.parse::<ProjectId>().ok()),
         generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
         state,
+        last_observed_at_ms: item.get("last_observed_at_ms").and_then(Value::as_i64),
         lease_state: item
             .get("lease_state")
             .and_then(Value::as_str)
@@ -1713,6 +1716,60 @@ fn handle_terminals_action_key(
     KeyFlow::Handled
 }
 
+fn process_state_label(state: &str) -> &str {
+    match state {
+        "running" | "live" => "En cours",
+        "exited" => "Terminé",
+        "stopped" => "Arrêté",
+        "prepared" => "Préparé",
+        "suspect" => "Identité à vérifier",
+        "lost" => "Processus perdu",
+        "identity_mismatch" => "Identité incompatible",
+        "unknown" => "État inconnu",
+        other => other,
+    }
+}
+
+fn format_observation_utc(timestamp_ms: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    // Conversion grégorienne de Howard Hinnant, par cycles de 400 ans débutant en mars.
+    let days = timestamp_ms.div_euclid(DAY_MS) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_in_era = days.rem_euclid(146_097);
+    let year_in_era =
+        (day_in_era - day_in_era / 1_460 + day_in_era / 36_524 - day_in_era / 146_096) / 365;
+    let day_in_year = day_in_era - (365 * year_in_era + year_in_era / 4 - year_in_era / 100);
+    let month_from_march = (5 * day_in_year + 2) / 153;
+    let day = day_in_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = 400 * era + year_in_era + i64::from(month <= 2);
+    let ms_in_day = timestamp_ms.rem_euclid(DAY_MS);
+    let hour = ms_in_day / 3_600_000;
+    let minute = ms_in_day / 60_000 % 60;
+    let second = ms_in_day / 1_000 % 60;
+    let ms = ms_in_day % 1_000;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03} UTC")
+}
+
+fn process_observation_lines(term: &TerminalsState, ascii: bool) -> Option<Vec<Line<'static>>> {
+    let process = term.processes.get(term.selected_process)?;
+    let selected = ascii_fold_opt(ascii, "Processus sélectionné");
+    let status = ascii_fold_opt(ascii, "Dernier état observé");
+    let state = ascii_fold_opt(ascii, process_state_label(&process.state));
+    let observed_at = process.last_observed_at_ms.map_or_else(
+        || ascii_fold_opt(ascii, "Heure d’observation inconnue"),
+        |at| {
+            let observed = ascii_fold_opt(ascii, "Observé le");
+            format!("{observed} {}", format_observation_utc(at))
+        },
+    );
+    Some(vec![
+        Line::from(format!("{selected} : {}", process.terminal_id)),
+        Line::from(format!("{status} : {state}")),
+        Line::from(observed_at),
+    ])
+}
+
 /// Dessine l'espace `Activity / Terminals` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -1730,17 +1787,37 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps,
     );
 
+    let body = if state.mode != InputMode::PtyAttached
+        && (area.width >= 100 || term.pane == TerminalsPane::ProcessesAndPty)
+        && body.height >= 8
+        && let Some(lines) = process_observation_lines(term, caps.ascii_only)
+    {
+        let [observation, rest] =
+            Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).areas(body);
+        draw_text_panel(
+            frame,
+            observation,
+            " Observation du processus ",
+            lines,
+            false,
+            caps,
+        );
+        rest
+    } else {
+        body
+    };
+
     let proc_rows: Vec<String> = term
         .processes
         .iter()
         .map(|p| {
             let lease = p.lease_id.as_deref().unwrap_or(p.lease_state.as_str());
             let gen_lbl = ascii_fold_opt(caps.ascii_only, "gén");
+            let state = ascii_fold_opt(caps.ascii_only, process_state_label(&p.state));
             format!(
-                "{} ({gen_lbl} {}) [{}] lease={lease} rev={}",
+                "{} ({gen_lbl} {}) [{state}] lease={lease} rev={}",
                 p.terminal_id,
                 p.generation,
-                p.state,
                 p.revision.as_u64()
             )
         })
@@ -2112,17 +2189,20 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         )),
         Line::from(format!("Processus PTY : {}", term.processes.len())),
     ];
+    if let Some(observation) = process_observation_lines(term, ascii) {
+        lines.extend(observation);
+    }
     for (idx, p) in term.processes.iter().enumerate() {
         let mark = if idx == term.selected_process {
             "> "
         } else {
             "  "
         };
+        let state = ascii_fold_opt(ascii, process_state_label(&p.state));
         lines.push(Line::from(format!(
-            "{mark}{} ({gen_lbl} {}) [{}] rev={}",
+            "{mark}{} ({gen_lbl} {}) [{state}] rev={}",
             p.terminal_id,
             p.generation,
-            p.state,
             p.revision.as_u64()
         )));
     }
@@ -2136,4 +2216,86 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     lines.extend(checkpoint_lines(term, ascii).into_iter().take(6));
     lines.extend(reconciliation_lines(term, ascii));
     lines
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use crate::{Space, TerminalCapabilities, render_once};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn terminal_fixture() -> TuiState {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Activity;
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ListProcesses,
+            &json!({
+                "items": [
+                    {"terminal_id":"pty-live", "state":"live", "last_observed_at_ms":1_709_210_096_789_i64},
+                    {"terminal_id":"pty-exited", "state":"exited"},
+                    {"terminal_id":"pty-future", "state":"unrecognized_state", "last_observed_at_ms":0},
+                ]
+            }),
+        );
+        state
+    }
+
+    #[expect(clippy::unwrap_used)]
+    fn terminal_screen(state: &mut TuiState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        render_once(&mut terminal, state).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    #[test]
+    fn t_v2_tui_process_observed_state_and_utc_time() {
+        let mut state = terminal_fixture();
+        for (width, height, linear) in [(80, 24, false), (120, 40, false), (80, 24, true)] {
+            state.capabilities.linear_reader_mode = linear;
+            let screen = terminal_screen(&mut state, width, height);
+            assert!(
+                screen.contains("Dernier état observé : En cours"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("Observé le 2024-02-29 12:34:56.789 UTC"),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_v2_tui_process_observation_missing_and_unknown_state() {
+        let mut state = terminal_fixture();
+        state.spaces.terminals.selected_process = 1;
+        for linear in [false, true] {
+            state.capabilities.linear_reader_mode = linear;
+            let screen = terminal_screen(&mut state, 80, 24);
+            assert!(
+                screen.contains("Dernier état observé : Terminé"),
+                "{screen}"
+            );
+            assert!(screen.contains("Heure d’observation inconnue"), "{screen}");
+            assert!(!screen.contains("12:34:56.789"), "{screen}");
+        }
+        state.spaces.terminals.selected_process = 2;
+        state.capabilities.ascii_only = true;
+        let screen = terminal_screen(&mut state, 80, 24);
+        assert!(
+            screen.contains("Dernier etat observe : unrecognized_state"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Observe le 1970-01-01 00:00:00.000 UTC"),
+            "{screen}"
+        );
+    }
 }

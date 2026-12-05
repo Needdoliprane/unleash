@@ -267,6 +267,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         project_id: Some(ProjectId::from_u128(PROJECT)),
         generation: 1,
         state: String::from("running"),
+        last_observed_at_ms: None,
         lease_state: String::from("held"),
         lease_id: Some(String::from("lease-1")),
         fence: 3,

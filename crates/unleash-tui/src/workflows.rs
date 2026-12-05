@@ -875,23 +875,35 @@ fn run_step_lines(result: &Value) -> Vec<String> {
     }
     if let Some(actions) = result.get("replay_actions").and_then(Value::as_array) {
         for action in actions {
+            let local_observation =
+                action.get("action_type").and_then(Value::as_str) == Some("demo.data.observe");
+            let outputs = action.get("outputs");
             if let Some(node) = action.get("definition_node_id").and_then(Value::as_str) {
+                let state = action
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("état non fourni");
                 lines.push(sanitize_single_line(&format!(
-                    "Action {} · nœud {node} · {}",
+                    "Action {} · nœud {node} · {state}",
                     action
                         .get("action_id")
                         .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                    action
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("état non fourni")
+                        .unwrap_or("?")
                 )));
                 if let Some(duration) = action.get("duration_ms").and_then(Value::as_u64) {
                     lines.push(format!("  Durée observée {duration} ms"));
                 }
+                if local_observation
+                    && state == "observed_success"
+                    && outputs.and_then(Value::as_object).is_some_and(|object| {
+                        object.len() == 1
+                            && object.get("mutation_count").and_then(Value::as_u64) == Some(0)
+                    })
+                {
+                    lines.push("  Mutations observées : 0".to_owned());
+                }
             }
-            if let Some(outputs) = action.get("outputs") {
+            if !local_observation && let Some(outputs) = outputs {
                 lines.extend(csv_report_output_lines(outputs));
             }
         }
@@ -1096,6 +1108,42 @@ mod v2_tests {
         assert!(rendered.contains("Durée observée 9 ms"));
         assert!(rendered.contains("Erreur observée CONTRACT_VIOLATION"));
         assert!(rendered.contains("awaiting_decision"));
+    }
+
+    #[test]
+    fn t_v2_tui_run_renders_only_retained_local_observation_mutation_count() {
+        let lines = super::run_step_lines(&serde_json::json!({
+            "replay_actions": [
+                {"definition_node_id":"valid","state":"observed_success",
+                    "action_type":"demo.data.observe","outputs":{"mutation_count":0}},
+                {"definition_node_id":"unknown","state":"outcome_unknown",
+                    "action_type":"demo.data.observe","outputs":{"mutation_count":0}},
+                {"definition_node_id":"unavailable","state":"observed_success",
+                    "action_type":"demo.data.observe"},
+                {"definition_node_id":"malformed","state":"observed_success",
+                    "action_type":"demo.data.observe","outputs":{"mutation_count":1}},
+                {"definition_node_id":"foreign","state":"observed_success",
+                    "action_type":"demo.data.render","outputs":{"mutation_count":0}},
+                {"definition_node_id":"private","state":"observed_success",
+                    "action_type":"demo.data.observe",
+                    "outputs":{"mutation_count":0,"unrecognised":"secret-content"}},
+                {"state":"observed_success","action_type":"demo.data.observe",
+                    "outputs":{"mutation_count":0}}
+            ]
+        }));
+        let evidence = lines
+            .windows(2)
+            .filter(|pair| matches!(pair, [_, output] if output.contains("Mutations observées")))
+            .collect::<Vec<_>>();
+        let [first] = evidence.as_slice() else {
+            panic!("Une seule observation authentifiée attendue : {lines:?}");
+        };
+        let [action, output] = *first else {
+            panic!("L'observation doit rester rattachée à l'action : {first:?}");
+        };
+        assert!(action.contains("nœud valid · observed_success"));
+        assert_eq!(output.trim(), "Mutations observées : 0");
+        assert!(!lines.iter().any(|line| line.contains("secret-content")));
     }
 
     #[test]
