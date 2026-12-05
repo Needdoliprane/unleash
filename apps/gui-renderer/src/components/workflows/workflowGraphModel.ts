@@ -235,7 +235,7 @@ function resultSource(value: unknown): { producer: string; path: string } | unde
     producer.length > 128 ||
     /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u.exec(producer)?.[0] !== producer ||
     /~(?![01])/u.test(path) ||
-    (path.length > 1024 && [...path].length > 1024)
+    (path.length > 1024 && Array.from(path).length > 1024)
   )
     return undefined;
   return { producer, path };

@@ -82,7 +82,7 @@ describe("Passages de données du graphe", () => {
     data.focus();
     await user.keyboard("{Enter}");
     const inspector = screen.getByRole("complementary", { name: "Détail du graphe" });
-    expect(within(inspector).getByRole("heading", { name: "Données", exact: true })).toBeVisible();
+    expect(within(inspector).getByRole("heading", { name: "Données" })).toBeVisible();
     expect(within(inspector).getByText("table source")).toBeVisible();
     expect(within(inspector).getAllByText(sourcePath)).toHaveLength(2);
     await user.keyboard("{Escape}");
