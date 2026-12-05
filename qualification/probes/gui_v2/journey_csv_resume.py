@@ -98,9 +98,13 @@ def exercise(
         page.wait_for_timeout(50)
     session.wait_view()
     version = page.get_by_role("combobox", name="Version à examiner", exact=True)
-    version.fill(entry_id)
-    if version.get_attribute("aria-expanded") != "true":
-        version.press("ArrowDown")
+    # At narrow widths, place the field in view before opening the popover.
+    # Otherwise the first navigation key also scrolls the off-screen anchor.
+    version.evaluate("el => el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    version.click()
+    page.keyboard.press("ArrowDown")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     option = page.locator(f'[role="option"][data-key="{entry_id}@{entry_version}"]')
     option.wait_for(state="visible")
     require_exact_option(
@@ -110,15 +114,36 @@ def exercise(
         entry_id + "@" + str(entry_version),
     )
     exact_key = f"{entry_id}@{entry_version}"
+    option_id = option.get_attribute("id")
+    assert option_id, exact_key
     for _ in range(page.locator('[role="option"]').count() + 1):
-        focused_key = version.evaluate(
-            "el => document.getElementById(el.getAttribute('aria-activedescendant'))?.getAttribute('data-key')"
-        )
-        if focused_key == exact_key:
+        if version.get_attribute("aria-activedescendant") == option_id:
             break
-        version.press("ArrowDown")
-    assert focused_key == exact_key, (focused_key, exact_key)
-    version.press("Enter")
+        page.keyboard.press("ArrowDown")
+    assert version.get_attribute("aria-activedescendant") == option_id, exact_key
+    page.keyboard.press("Enter")
+    deadline = time.monotonic() + 10
+    while True:
+        selected = [
+            call for call in session.bridge.calls
+            if call["command"] == "op_get_automation_version"
+            and call["input"].get("payload") == {"entry_id": entry_id, "version": entry_version}
+            and call["response"].get("ok")
+        ]
+        if selected:
+            projection = selected[-1]["response"]["value"]["result"]
+            assert projection["automation_version_id"] == automation_version_id
+            assert projection["content_hash"] == automation_digest
+            break
+        assert time.monotonic() < deadline, "No read of the version selected with the keyboard"
+        page.wait_for_timeout(50)
+    result["cases"]["catalog_keyboard"] = {
+        "status": "satisfied",
+        "method": "ArrowDown and Enter",
+        "option": exact_key,
+        "projection": projection,
+    }
+    persist()
     page.get_by_text("Reprendre une révision CSV enregistrée", exact=True).click()
     ref = page.get_by_role(
         "textbox", name="Référence de révision CSV enregistrée", exact=True
