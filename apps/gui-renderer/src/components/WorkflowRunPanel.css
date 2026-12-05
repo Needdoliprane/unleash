@@ -1,0 +1,40 @@
+.workflow-run-entry-actions {
+  display: grid;
+  gap: var(--space-3);
+  margin-block: var(--space-3);
+  min-inline-size: 0;
+}
+
+.workflow-run-selection {
+  scroll-margin-block-start: calc(var(--shell-header-height, 60px) + var(--space-3));
+}
+
+.workflow-run-identity {
+  min-inline-size: 0;
+}
+
+.workflow-run-identity > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.workflow-run-identity > summary:focus-visible {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 3px;
+}
+
+.workflow-run-identity:not([open]) > summary > strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.workflow-run-identity[open] > summary > strong,
+.workflow-run-identity dd {
+  overflow-wrap: anywhere;
+}
+
+.workflow-run-identity dd {
+  margin-inline-start: 0;
+}

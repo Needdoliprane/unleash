@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -32,6 +33,7 @@ import { SmartField } from "./SmartField";
 import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
 import { workflowLabel } from "./workflows/workflowGraphModel";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
+import "./WorkflowRunPanel.css";
 
 const RUN_STATES = new Map([
   ["prepared", "Préparé"],
@@ -739,13 +741,29 @@ function WorkflowRunList({
             <li key={run.id}>
               <div className="workflow-run-row">
                 <div className="workflow-run-row-text">
-                  <strong>
-                    {names?.get(run.version) ??
-                      (isValidUuid(run.version)
-                        ? `Exécution ${String(index + 1)}`
-                        : workflowLabel(run.version))}
-                  </strong>
-                  <span className="space-muted">{run.state}</span>
+                  <details className="workflow-run-identity">
+                    <summary>
+                      <strong>
+                        {names?.get(run.version) ??
+                          (isValidUuid(run.version)
+                            ? `Exécution ${String(index + 1)}`
+                            : workflowLabel(run.version))}
+                      </strong>
+                    </summary>
+                    <dl>
+                      <dt>Identifiant du run</dt>
+                      <dd>
+                        <code>{run.id}</code>
+                      </dd>
+                      <dt>Référence de la version</dt>
+                      <dd>
+                        <code>{run.version}</code>
+                      </dd>
+                    </dl>
+                  </details>
+                  <span className="space-muted">
+                    Exécution {String(index + 1)} · <span>{run.state}</span>
+                  </span>
                 </div>
                 <Button
                   className="control-button"
@@ -803,6 +821,8 @@ export function WorkflowRunPanel({
   onMutation?: (() => void) | undefined;
 }) {
   const formId = useId();
+  const selectionView = useRef<HTMLDivElement>(null);
+  const requestedFocus = useRef<RunTarget | null>(null);
   const listId = `${formId}-runs`;
   const navigation = useContext(NavigationTargetContext);
   const [targetValue, setTarget] = useState<RunTarget | null>(null);
@@ -838,6 +858,14 @@ export function WorkflowRunPanel({
   );
   const decode = useCallback((value: unknown) => runDetails(value, target), [target]);
   const read = useIpcRead(transport, "GetRun", request, decode, detailAttempt);
+  useLayoutEffect(() => {
+    const shouldFocus = target !== null && target === requestedFocus.current;
+    requestedFocus.current = null;
+    if (!shouldFocus) return;
+    selectionView.current?.focus({ preventScroll: true });
+    selectionView.current?.scrollIntoView?.({ block: "start" });
+  }, [target]);
+
   const readingRun = target !== null && read.state === "loading";
   const hasProject = projectId !== "";
 
@@ -887,44 +915,52 @@ export function WorkflowRunPanel({
       ) : null}
       {hasProject ? (
         <>
-          <WorkflowRunList
-            key={projectId + ":" + String(navigation?.nonce ?? 0)}
-            id={listId}
-            projectId={projectId}
-            activeOnly={navigation?.kind === "run" && navigation.filter === "active"}
-            attempt={runsAttempt}
-            refresh={refreshRuns}
-            transport={transport}
-            onOpen={(selectedRun) => {
-              setTarget({ projectId, runId: selectedRun, navigationNonce: navigation?.nonce });
-            }}
-          />
-          <details key={`${projectId}-lookup`} className="workflow-run-expert">
-            <summary>Ouvrir par identifiant</summary>
-            <form className="workflow-run-form" onSubmit={submit}>
-              <label className="workflow-run-field" htmlFor={`${formId}-run`}>
-                Identifiant du run
-                <input
-                  id={`${formId}-run`}
-                  name="runId"
-                  className="control-input"
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  pattern={UUID_PATTERN}
-                  required
-                />
-              </label>
-              <Button className="control-button" type="submit" isPending={readingRun}>
-                Consulter le run
-              </Button>
-            </form>
-          </details>
+          <div className="workflow-run-entry-actions">
+            <WorkflowRunCreateForm
+              {...(onOpenMissions ? { onOpenMissions } : {})}
+              {...(onPublishWorkflow ? { onPublishWorkflow } : {})}
+              projectId={projectId}
+              transport={transport}
+              onConfirmed={refreshRuns}
+              onConsult={(createdRunId) => {
+                setTarget({ projectId, runId: createdRunId, navigationNonce: navigation?.nonce });
+              }}
+            />
+            <details key={`${projectId}-lookup`} className="workflow-run-expert">
+              <summary>Ouvrir par identifiant</summary>
+              <form className="workflow-run-form" onSubmit={submit}>
+                <label className="workflow-run-field" htmlFor={`${formId}-run`}>
+                  Identifiant du run
+                  <input
+                    id={`${formId}-run`}
+                    name="runId"
+                    className="control-input"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    pattern={UUID_PATTERN}
+                    required
+                  />
+                </label>
+                <Button className="control-button" type="submit" isPending={readingRun}>
+                  Consulter le run
+                </Button>
+              </form>
+            </details>
+          </div>
         </>
       ) : (
         <p className="space-empty-note">Choisissez un projet pour afficher ses exécutions.</p>
       )}
-      <div aria-live="polite">
+      <div
+        className="workflow-run-selection"
+        aria-live="polite"
+        role="group"
+        aria-label="Exécution sélectionnée"
+        hidden={target === null}
+        ref={selectionView}
+        tabIndex={-1}
+      >
         {readingRun ? <p>Lecture du run…</p> : null}
         {target !== null ? (
           <RunDetail
@@ -939,23 +975,27 @@ export function WorkflowRunPanel({
             refresh={refreshDetail}
           />
         ) : null}
+        {target !== null && read.state === "error" ? (
+          <p role="alert">
+            {read.code === "NotFoundOrHidden" || read.code === "ScopeDenied"
+              ? "Run introuvable ou inaccessible dans ce projet."
+              : "Impossible de lire ce run."}
+          </p>
+        ) : null}
       </div>
-      {target !== null && read.state === "error" ? (
-        <p role="alert">
-          {read.code === "NotFoundOrHidden" || read.code === "ScopeDenied"
-            ? "Run introuvable ou inaccessible dans ce projet."
-            : "Impossible de lire ce run."}
-        </p>
-      ) : null}
       {hasProject ? (
-        <WorkflowRunCreateForm
-          {...(onOpenMissions ? { onOpenMissions } : {})}
-          {...(onPublishWorkflow ? { onPublishWorkflow } : {})}
+        <WorkflowRunList
+          key={projectId + ":" + String(navigation?.nonce ?? 0)}
+          id={listId}
           projectId={projectId}
+          activeOnly={navigation?.kind === "run" && navigation.filter === "active"}
+          attempt={runsAttempt}
+          refresh={refreshRuns}
           transport={transport}
-          onConfirmed={refreshRuns}
-          onConsult={(createdRunId) => {
-            setTarget({ projectId, runId: createdRunId, navigationNonce: navigation?.nonce });
+          onOpen={(selectedRun) => {
+            const selection = { projectId, runId: selectedRun, navigationNonce: navigation?.nonce };
+            requestedFocus.current = selection;
+            setTarget(selection);
           }}
         />
       ) : null}
