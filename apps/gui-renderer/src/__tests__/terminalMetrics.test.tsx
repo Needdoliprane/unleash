@@ -364,6 +364,64 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
     expect(instance.buffer.active.viewportY).toBe(19);
   });
 
+  it.each([4, 12])(
+    "adopte le défilement natif vers la ligne %i sans événement de pointeur",
+    (line) => {
+      render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+      const instance = mock.instances[0];
+      if (!instance) throw new Error("Émulateur absent");
+      instance.buffer.active.baseY = 20;
+      instance.buffer.active.viewportY = line;
+      const viewport = instance.element?.querySelector<HTMLElement>(".xterm-viewport");
+      if (!viewport) throw new Error("Viewport absent");
+      viewport.scrollTop = line * 23 + 5;
+      // xterm handles native scrollbar scrolls with suppressScrollEvent=true:
+      // the buffer changes and renders, without its public onScroll callback.
+      fireEvent.scroll(viewport);
+      act(() => {
+        mock.render();
+      });
+      expect(instance.buffer.active.viewportY).toBe(line);
+      act(() => {
+        mock.resize();
+      });
+      expect(instance.buffer.active.viewportY).toBe(line);
+    },
+  );
+
+  it("attend la convergence du scroll programmatique avant d'adopter une nouvelle position native", () => {
+    render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+    const instance = mock.instances[0];
+    if (!instance) throw new Error("Émulateur absent");
+    const viewport = instance.element?.querySelector<HTMLElement>(".xterm-viewport");
+    if (!viewport) throw new Error("Viewport absent");
+    instance.buffer.active.baseY = 20;
+    fireEvent.keyDown(screen.getByRole("region", { name: "Vue émulateur terminal" }), {
+      key: "End",
+    });
+    act(() => {
+      mock.render();
+    });
+    // A delayed internal scroll can still describe the old top during reflow.
+    instance.buffer.active.viewportY = 0;
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    expect(instance.buffer.active.viewportY).toBe(20);
+    viewport.scrollTop = 20 * 23;
+    fireEvent.scroll(viewport);
+    // Once the requested position is observed, a native drag owns the new anchor.
+    instance.buffer.active.viewportY = 8;
+    viewport.scrollTop = 8 * 23;
+    fireEvent.scroll(viewport);
+    act(() => {
+      mock.render();
+    });
+    expect(instance.buffer.active.viewportY).toBe(8);
+  });
+
   it("ne transforme pas un clamp interne de viewport en intention de lire le haut", () => {
     render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
     const instance = mock.instances[0];

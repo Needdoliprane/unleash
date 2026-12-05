@@ -74,6 +74,7 @@ type TerminalView = {
   // xterm notifications describe layout/parser state and cannot replace it.
   intent: ScrollAnchor;
   restoring: boolean;
+  expectedViewportY: number | null;
 };
 
 function readScrollAnchor(view: TerminalView, atBottom?: boolean): ScrollAnchor {
@@ -99,6 +100,15 @@ function readScrollAnchor(view: TerminalView, atBottom?: boolean): ScrollAnchor 
     anchor.logicalColumn = (active.viewportY - start) * view.instance.cols;
   }
   return anchor;
+}
+
+function viewportMatchesBuffer(view: TerminalView): boolean {
+  const viewport = view.instance.element?.querySelector<HTMLElement>(".xterm-viewport");
+  if (!viewport || viewport.clientHeight <= 0) return false;
+  const rowHeight = viewport.clientHeight / view.instance.rows;
+  // Match xterm Viewport._handleScroll: native thumb positions are pixels,
+  // and xterm rounds them to a buffer row rather than snapping every pixel.
+  return Math.round(viewport.scrollTop / rowHeight) === view.instance.buffer.active.viewportY;
 }
 
 function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
@@ -128,6 +138,9 @@ function restoreScrollAnchor(view: TerminalView, anchor: ScrollAnchor) {
     view.instance.scrollToLine(target);
   } finally {
     view.restoring = false;
+    view.expectedViewportY = viewportMatchesBuffer(view)
+      ? null
+      : view.instance.buffer.active.viewportY;
     readScrollAnchor(view);
   }
 }
@@ -233,6 +246,23 @@ export function TerminalPanel({
     let resizing = false;
     let view: TerminalView | null = null;
     let measureContext: CanvasRenderingContext2D | null = null;
+    let viewportElement: HTMLElement | null = null;
+    const nativeViewportScroll = () => {
+      if (!view || view.disposed || !view.ready || view.writing || resizing || view.restoring)
+        return;
+      if (view.expectedViewportY !== null) {
+        if (
+          view.instance.buffer.active.viewportY === view.expectedViewportY &&
+          viewportMatchesBuffer(view)
+        )
+          view.expectedViewportY = null;
+        return;
+      }
+      // xterm suppresses its public onScroll for native scrollbar events. Its
+      // viewport listener has already updated the buffer before this listener.
+      // Accept that settled pair, without requiring a pointer event from browser chrome.
+      if (viewportMatchesBuffer(view)) view.intent = readScrollAnchor(view);
+    };
     const endPointerScroll = () => {
       if (view && !view.disposed && userScrollRef.current) view.intent = readScrollAnchor(view);
       userScrollRef.current = false;
@@ -381,12 +411,15 @@ export function TerminalPanel({
         renderedOnce: false,
         disposed: false,
         restoring: false,
+        expectedViewportY: null,
         intent:
           saved?.terminalKey === terminalKey && saved.historyKey === initial.historyKey
             ? saved
             : { terminalKey, historyKey: initial.historyKey, line: 0, atBottom: true },
       };
       terminalViewRef.current = view;
+      viewportElement = instance.element?.querySelector<HTMLElement>(".xterm-viewport") ?? null;
+      viewportElement?.addEventListener("scroll", nativeViewportScroll);
       // Native wheel scrolling is asynchronous. Apply the public xterm scroll
       // operation and its reading intent together instead of guessing its timing.
       instance.attachCustomWheelEventHandler((event) => {
@@ -450,6 +483,7 @@ export function TerminalPanel({
         view.disposed = true;
       }
       renderSubscription?.dispose();
+      viewportElement?.removeEventListener("scroll", nativeViewportScroll);
       host.removeEventListener("touchstart", touchStart);
       host.removeEventListener("touchmove", touchMove, true);
       host.removeEventListener("touchend", touchEnd);
