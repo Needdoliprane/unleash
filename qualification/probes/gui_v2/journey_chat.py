@@ -75,7 +75,7 @@ def new_question(page):
     expect(page.get_by_role("heading", name="Poser une question", exact=True)).to_be_visible()
 
 
-def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT, qualify=True, cancel=False, use_default=False):
+def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000221", project=PROJECT, qualify=True, cancel=False, use_default=False, question="Donne deux idées pour organiser ce projet.", max_output_tokens=None):
     page = session.page
     choose_project(page, socket, project)
     session.tab("chat")
@@ -104,9 +104,12 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
             raise AssertionError("No observed inventory outcome for the UI qualification command")
         expect(dialog.get_by_text("Sonde réussie", exact=True)).to_be_visible()
         session.capture("chat-model-qualified")
+    if max_output_tokens is not None:
+        dialog.get_by_text("Options de réponse", exact=True).click()
+        dialog.get_by_role("spinbutton", name="Longueur maximale de réponse (jetons)", exact=True).fill(str(max_output_tokens))
     page.keyboard.press("Escape")
     composer = page.get_by_role("textbox", name="Votre question", exact=True)
-    composer.fill("Donne deux idées pour organiser ce projet.")
+    composer.fill(question)
     composer.press("Shift+Enter")
     composer.press("@")
     references = page.get_by_role("dialog", name="Ajouter une référence", exact=True)
@@ -115,7 +118,7 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     reference.fill("devseed-alpha")
     page.get_by_role("option").filter(has_text="devseed-alpha").first.click()
     expect(references).not_to_be_visible()
-    expect(composer).to_have_value("Donne deux idées pour organiser ce projet.\n")
+    expect(composer).to_have_value(question + "\n")
     composer.press("Enter")
     page.locator(".chat-thread").wait_for()
     sent = last_sent(session)
@@ -123,6 +126,8 @@ def exercise(session, out, socket, profile_id="00000000-0000-4000-8000-000000000
     conversation_id = envelope["aggregate_id"]
     assert envelope["payload"]["assistant_request"]["profile_id"] == profile_id
     assert envelope["payload"]["assistant_request"]["profile_version"] == profile["profile_version"]
+    if max_output_tokens is not None:
+        assert envelope["payload"]["assistant_request"]["max_output_tokens"] == max_output_tokens
     assert any(item["kind"] == "project" and item["id"] == project for item in envelope["payload"]["attachments"])
     import hashlib
     write_result(out, "chat-pre-generation-checks.json", {"classification": "real UI gestures verified before generation outcome", "default_selected_without_manual_choice": use_default, "profile": profile, "qualification": qualification, "shift_enter_and_project_reference_verified": True, "send_call": sent, "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
