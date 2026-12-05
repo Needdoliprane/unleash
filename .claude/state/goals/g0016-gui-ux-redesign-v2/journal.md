@@ -192,3 +192,10 @@ Sur `2aed2626`, le contrôle global de formatage a repéré le sélecteur de tes
 La qualification de `8ee17cda` compte 402 tests du renderer et 368 captures sur le daemon local. L’ouverture des cartes de stratégie a révélé « 1 exécutions chargées ». L’historique des runs affichait une puce et un triangle sur une ligne séparée du titre. Ces constats ont été reproduits sur le même état du daemon.
 
 Le correctif `3af0ec39` accorde le libellé et attend le résultat de la lecture avant d’afficher un nombre. Le correctif `ac6ae35c` place un seul chevron sur la première ligne et préserve le nom complet et la navigation native. Les tests ciblés couvrent respectivement 36 et 73 cas. Les deux parcours Chromium ont échoué sur `8ee17cda` et réussi sur la compilation des correctifs `37cb038fd50c`. Le [registre des constats](/Users/louis/audits/unleash-gui-redesign-v2-astra-6-2-2026-12-05/03-FINDINGS-ET-TESTS.md) conserve les témoins et les contrôles du commit de remise.
+
+
+### 5 décembre — Revue de parité et parcours longs sur eb9247d1
+
+La branche a passé 404 tests du renderer, 2 121 tests Rust et 54 fixtures isolées. Les 368 vues Chromium de cette version restent documentées. Deux ouvertures clavier d’un profil Ollama ont montré que la TUI affichait encore les codes de sonde. Quatre tests de présentation et un test de délai ont reproduit le défaut avant correction. Les nouveaux cas exigent l’explication lisible et l’inventaire de la sonde correspondante. Le journal du banc distingue les sondes refusées des observations du modèle.
+
+Les agents Chat traitent la lecture paginée, les bornes du tour et le profil personnel épinglé. Les propriétaires du graphe traitent insertion, références de données et politique du rôle. L’inspecteur du run doit distinguer décision, approbation et durée réellement mesurée. La qualification Chromium suit un même workflow depuis sa définition jusqu’au cycle de son run, avec vérification auprès des autres clients. La prochaine remise dépend du résultat de ces parcours et des contrôles sur leur tête commune.
