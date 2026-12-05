@@ -2784,6 +2784,15 @@ fn tx_transition_checkpoint_run_state(
                 run_id.to_string()
             ],
         )?;
+        crate::workflow_simulations::cancel_run_children_tx(
+            tx,
+            cfg,
+            &daemon,
+            now,
+            run_id,
+            project,
+            "mechanical cancellation reconciled",
+        )?;
         return append_internal_event(
             tx,
             cfg,

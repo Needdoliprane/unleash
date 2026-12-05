@@ -2018,3 +2018,296 @@ fn t_q15_queued_replay_admission_skips_eligibility_writes_when_pool_full() {
         .unwrap();
     assert!(matches!(outcome, AdmissionOutcome::Admitted(_)));
 }
+
+#[test]
+fn t_f005_cancel_checkpoint_closes_activation_after_pause_resume_and_preserves_unknown() {
+    // The unknown branch runs first: cancellation may not invent quiescence.
+    for unresolved in [true, false] {
+        let dir = local_test_dir("f005-cancel-checkpoint").unwrap();
+        let (f, create, caller) = workflow_run::prepare(
+            StoreConfig::new(dir.path()),
+            ActorId::new("user:workflow-fixture").unwrap(),
+            AgentLevel::N,
+            |w, scopes, project| {
+                scopes["scopes"]["implementation"] =
+                    json!({"scope_id": project, "scope_revision": 1});
+                w["schema_version"] = json!("unleash.workflow.v1.2");
+                w["model_policy"] = json!("forbidden");
+                w["bindings"] = json!({});
+                w["budget"] = json!({
+                    "max_duration_seconds":60,"max_step_activations":10,
+                    "max_llm_calls":0,"max_output_tokens":0,"max_cost_microusd":0,
+                    "max_agent_executions":0,"max_concurrent_action_executions":1
+                });
+                w["body"] = json!({
+                    "id":"controls","kind":"sequence","steps":[
+                        {"id":"observe_0","kind":"action",
+                         "operation":{"id":"demo.data.observe","version":1},
+                         "contract_profile":{"id":"demo.contract.observe","version":1},
+                         "scope_key":"implementation","inputs":{},"timeout_seconds":5,
+                         "max_attempts":1,"retry_policy":"never"},
+                        {"id":"observe_1","kind":"action",
+                         "operation":{"id":"demo.data.observe","version":1},
+                         "contract_profile":{"id":"demo.contract.observe","version":1},
+                         "scope_key":"implementation","inputs":{},"timeout_seconds":5,
+                         "max_attempts":1,"retry_policy":"never"}
+                    ]
+                });
+                w["completion"] = json!({"success_when":
+                    {"op":"eq","path":"/results/controls/status","value":"succeeded"}});
+            },
+        );
+        let project = create.project_id.unwrap();
+        let run = workflow_run::RUN;
+        let pool = PoolId::from_u128(0xF005_C005);
+        f.store
+            .configure_execution_pool(ExecutionPoolParams {
+                pool_id: pool,
+                ..ExecutionPoolParams::default()
+            })
+            .unwrap();
+        f.store
+            .create_prepared_workflow_run(create, caller.clone())
+            .unwrap();
+        f.store
+            .start_prepared_workflow_run(
+                f.envelope(23, run.as_uuid(), Revision::new(1), "StartRun"),
+                caller.clone(),
+            )
+            .unwrap();
+        let initial = f.store.inspect_mechanical_replay_state(run).unwrap();
+        let worker = initial.worker.replay_worker_id;
+        let first = admit_replay(&f.store, pool, worker);
+        f.store
+            .start_mechanical_replay_worker(
+                worker,
+                first.reservation_id,
+                first.lease.lease_id,
+                first.lease.fence,
+            )
+            .unwrap();
+        let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = f
+            .store
+            .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                definition_node_id: Some("observe_0".to_owned()),
+                run_id: run,
+                step_id: initial.step_id,
+                replay_worker_id: worker,
+                lease_id: first.lease.lease_id,
+                fence: first.lease.fence,
+                action_type: "demo.data.observe".to_owned(),
+                scope_key: "implementation".to_owned(),
+                provider_idempotency_key: "cancel-checkpoint:observe_0:root".to_owned(),
+                payload_hash: Sha256Digest::from_bytes(b"observation0"),
+            })
+            .unwrap()
+        else {
+            panic!("fresh local observation");
+        };
+        f.store
+            .finish_mechanical_item_action_with_outputs(
+                FinishMechanicalItemActionRequest {
+                    action_id,
+                    replay_worker_id: worker,
+                    lease_id: first.lease.lease_id,
+                    fence: first.lease.fence,
+                    outcome_state: "observed_success".to_owned(),
+                    advance_item: None,
+                },
+                json!({"mutation_count":0}),
+            )
+            .unwrap();
+        let before_pause = f.store.inspect_mechanical_replay_state(run).unwrap();
+        let action_revision = before_pause.actions[0].revision;
+        let authority = f.store.active_authority_generation().unwrap();
+        let pause = f
+            .store
+            .pause_run(PauseRunRequest {
+                command_id: CommandId::from_u128(0xF005_C001),
+                request_id: RequestId::from_u128(0xF005_C001),
+                actor_id: caller.actor_id.clone(),
+                authority_generation: authority,
+                run_id: run,
+                expected_revision: before_pause.run_revision,
+                activities_reconciled: false,
+                reason: "pause after actual observation".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(pause.state, RunState::Blocked);
+        f.store
+            .checkpoint_mechanical_replay_worker(
+                worker,
+                first.reservation_id,
+                first.lease.lease_id,
+                first.lease.fence,
+                WaitReason::WaitingOwner,
+                true,
+            )
+            .unwrap();
+        let paused = f.store.inspect_mechanical_replay_state(run).unwrap();
+        assert_eq!(paused.run_state, "paused");
+        f.store
+            .resume_run(ResumeRunRequest {
+                command_id: CommandId::from_u128(0xF005_C002),
+                request_id: RequestId::from_u128(0xF005_C002),
+                actor_id: caller.actor_id.clone(),
+                authority_generation: authority,
+                run_id: run,
+                expected_revision: paused.run_revision,
+                reason: "resume before cancellation".to_owned(),
+            })
+            .unwrap();
+        f.store.recover_or_requeue_mechanical_worker(run).unwrap();
+        let second = admit_replay(&f.store, pool, worker);
+        assert!(second.lease.fence > first.lease.fence);
+        f.store
+            .start_mechanical_replay_worker(
+                worker,
+                second.reservation_id,
+                second.lease.lease_id,
+                second.lease.fence,
+            )
+            .unwrap();
+        if unresolved {
+            let BeginMechanicalActionOutcome::Dispatched {
+                action_id: unknown, ..
+            } = f
+                .store
+                .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                    definition_node_id: Some("observe_1".to_owned()),
+                    run_id: run,
+                    step_id: initial.step_id,
+                    replay_worker_id: worker,
+                    lease_id: second.lease.lease_id,
+                    fence: second.lease.fence,
+                    action_type: "demo.data.observe".to_owned(),
+                    scope_key: "implementation".to_owned(),
+                    provider_idempotency_key: "cancel-checkpoint:observe_1:root".to_owned(),
+                    payload_hash: Sha256Digest::from_bytes(b"unknown-observation"),
+                })
+                .unwrap()
+            else {
+                panic!("fresh unresolved effect");
+            };
+            f.store
+                .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+                    action_id: unknown,
+                    replay_worker_id: worker,
+                    lease_id: second.lease.lease_id,
+                    fence: second.lease.fence,
+                    outcome_state: "outcome_unknown".to_owned(),
+                    advance_item: None,
+                })
+                .unwrap();
+        }
+        let before_cancel = f.store.inspect_mechanical_replay_state(run).unwrap();
+        let cancelled = f
+            .store
+            .cancel_run(CancelRunRequest {
+                command_id: CommandId::from_u128(0xF005_C003),
+                request_id: RequestId::from_u128(0xF005_C003),
+                actor_id: caller.actor_id.clone(),
+                authority_generation: authority,
+                run_id: run,
+                expected_revision: before_cancel.run_revision,
+                reconcile_immediately: true,
+                reason: "cancel active resumed replay".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(cancelled.state, RunState::Cancelling);
+        let checkpoint = f.store.checkpoint_mechanical_replay_worker(
+            worker,
+            second.reservation_id,
+            second.lease.lease_id,
+            second.lease.fence,
+            WaitReason::WaitingOwner,
+            false,
+        );
+        let after = f.store.inspect_mechanical_replay_state(run).unwrap();
+        assert_eq!(after.actions[0].action_id, action_id);
+        assert_eq!(after.actions[0].state, "observed_success");
+        assert_eq!(after.actions[0].revision, action_revision);
+        assert_eq!(after.actions[0].outputs, Some(json!({"mutation_count":0})));
+        let (reservation,lease,proofs,terminal_events):(String,String,i64,i64) =
+            f.store.read_snapshot(|conn,_| {
+                let reservation=conn.query_row(
+                    "SELECT state FROM capacity_reservations WHERE reservation_id=?1",
+                    [second.reservation_id.to_string()],|r|r.get(0))?;
+                let lease=conn.query_row("SELECT state FROM resource_leases WHERE lease_id=?1",
+                    [second.lease.lease_id.to_string()],|r|r.get(0))?;
+                let proofs=conn.query_row(
+                    "SELECT COUNT(*) FROM evidence WHERE snapshot_ref LIKE ?1",
+                    [format!("execution-checkpoint:v1:%:{}:%",second.reservation_id)],|r|r.get(0))?;
+                let terminal_events=conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE aggregate_id=?1 AND event_type='RunTerminated'",
+                    [run.to_string()],|r|r.get(0))?;
+                Ok((reservation,lease,proofs,terminal_events))
+            }).unwrap();
+        if unresolved {
+            assert!(matches!(checkpoint, Err(StoreError::CapacityBlocked(_))));
+            assert_eq!(after.run_state, "cancelling");
+            assert_eq!(after.step_state, "running");
+            assert_eq!(after.worker.state, "running");
+            assert!(after.active_reservation.is_some());
+            assert_eq!(after.actions[1].state, "outcome_unknown");
+            assert_eq!(
+                (
+                    reservation.as_str(),
+                    lease.as_str(),
+                    proofs,
+                    terminal_events
+                ),
+                ("held", "held", 0, 0)
+            );
+            continue;
+        }
+        checkpoint.unwrap();
+        assert_eq!(after.run_state, "cancelled");
+        assert_eq!(
+            after.step_state, "cancelled",
+            "a reconciled cancellation must close the actual running activation"
+        );
+        assert_eq!(after.worker.state, "ended");
+        assert!(after.worker.wait_reason.is_none());
+        assert!(after.active_reservation.is_none());
+        assert_eq!(
+            (
+                reservation.as_str(),
+                lease.as_str(),
+                proofs,
+                terminal_events
+            ),
+            ("released", "released", 4, 1)
+        );
+        assert_eq!(after.actions.len(), 1);
+        let projection = f.store.get_run_snapshot(run, project, None).unwrap();
+        assert_eq!(
+            projection.value.steps[0].state,
+            unleash_domain::StepState::Cancelled
+        );
+        assert!(
+            f.store
+                .checkpoint_mechanical_replay_worker(
+                    worker,
+                    second.reservation_id,
+                    second.lease.lease_id,
+                    second.lease.fence,
+                    WaitReason::WaitingOwner,
+                    false
+                )
+                .is_err()
+        );
+        let count: i64 = f
+            .store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE aggregate_id=?1 AND event_type='RunTerminated'",
+            [run.to_string()],|r|r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "a stale repeat must not emit a second termination"
+        );
+    }
+}

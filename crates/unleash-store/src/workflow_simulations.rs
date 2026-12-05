@@ -2010,7 +2010,7 @@ fn execute_cancel_run_tx(
     })
 }
 
-fn cancel_run_children_tx(
+pub(crate) fn cancel_run_children_tx(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
     daemon: &crate::commands::DaemonStateRow,
