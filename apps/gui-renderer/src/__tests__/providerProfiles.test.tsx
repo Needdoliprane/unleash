@@ -820,6 +820,9 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
     );
     expect(await screen.findByRole("button", { name: /^atlas-model/ })).toBeVisible();
     expect(screen.getByRole("combobox", { name: "Portée" })).toHaveValue(project.name);
+    expect(screen.getByRole("combobox", { name: "Portée" })).toHaveAccessibleDescription(
+      "Projet Atlas",
+    );
   });
 
   it("signale un résultat illisible et permet de relire une liste vide authentique", async () => {

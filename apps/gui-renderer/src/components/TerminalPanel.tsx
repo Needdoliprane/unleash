@@ -168,6 +168,9 @@ export function TerminalPanel({
         cols: 64,
       });
       instance.open(host);
+      // Input is exposed by our labelled field; the disabled internal textarea
+      // must not interrupt keyboard access from the scroll region to its mirror.
+      if (instance.textarea) instance.textarea.tabIndex = -1;
       fit();
       const anchor = scrollAnchorRef.current;
       const restoreScroll = () => {

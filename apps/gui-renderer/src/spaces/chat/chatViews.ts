@@ -2,6 +2,7 @@
 
 import { list, number, record, text } from "../../ipc/projections";
 import type { GuiCommandInput } from "../../ipc/types";
+import type { ConversationAssistantRequest } from "../../generated";
 import { asOptionalRecord, isValidUuid } from "../shared";
 
 export type ChatAttachment = {
@@ -71,13 +72,7 @@ export function relativeChatDate(timestamp: number, now = Date.now()) {
   return Math.abs(days) < 7 ? RELATIVE_DATE.format(days, "day") : CHAT_DATE.format(timestamp);
 }
 
-export type AssistantRequest = {
-  profile_id: string;
-  profile_version: number;
-  model_policy: "allowed_bounded" | "forbidden";
-  max_output_tokens?: number;
-  timeout_ms?: number;
-};
+export type AssistantRequest = ConversationAssistantRequest;
 
 export function assistantTurn(value: unknown) {
   const fields = record(value);

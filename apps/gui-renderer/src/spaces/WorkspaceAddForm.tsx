@@ -41,7 +41,9 @@ export function WorkspaceAddForm({
   const projectRead = useIpcRead(transport, "GetProject", request, asRecord, attempt);
   const project = projectRead.state === "ready" ? projectRead.data : null;
   const command = useSpaceCommand(transport, onChange);
-  const completed = command.state.kind === "receipt" && command.state.receipt.state === "completed";
+  const completed =
+    command.state.kind === "receipt" &&
+    ["accepted", "completed"].includes(command.state.receipt.state);
   const blocked =
     command.state.kind === "outcome_unknown" ||
     command.state.kind === "retryable" ||
@@ -99,7 +101,7 @@ export function WorkspaceAddForm({
         adopt_workspace: { root_path: root },
       },
     });
-    if (receipt?.state !== "completed") return;
+    if (!receipt || !["accepted", "completed"].includes(receipt.state)) return;
     try {
       const workspaceId = receipt.result_ref?.startsWith("workspace:")
         ? receipt.result_ref.slice("workspace:".length)

@@ -569,7 +569,9 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     await user.type(validLimit, "4096");
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Envoyer" }));
-    await waitFor(() => { expect(transport.commands("SendHumanMessage")).toHaveLength(1); });
+    await waitFor(() => {
+      expect(transport.commands("SendHumanMessage")).toHaveLength(1);
+    });
     expect(
       transport.commands("SendHumanMessage")[0]?.request.payload.assistant_request,
     ).toMatchObject({ max_output_tokens: 4096 });

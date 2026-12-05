@@ -25,6 +25,7 @@ export function HierarchyDiagram({
   invocations = null,
   mission = null,
   onSelect,
+  onCreateAgent,
 }: {
   agents: readonly HierarchyAgent[];
   selected: HierarchyTarget | null;
@@ -33,6 +34,7 @@ export function HierarchyDiagram({
   invocations?: readonly InvocationRow[] | null;
   mission?: HierarchyMission | null;
   onSelect: (target: HierarchyTarget) => void;
+  onCreateAgent?: ((level: HierarchyAgent["node"]["level"]) => void) | undefined;
 }) {
   const arrowId = useId();
   const canvas = useRef<HTMLDivElement>(null);
@@ -254,7 +256,20 @@ export function HierarchyDiagram({
                   );
                 })}
               {agents.every(({ node }) => node.level !== level) ? (
-                <p className="hierarchy-empty-tier">Aucun agent affiché</p>
+                <div className="hierarchy-empty-tier">
+                  <p>Aucun agent affiché</p>
+                  {onCreateAgent ? (
+                    <button
+                      type="button"
+                      className="control-button"
+                      onClick={() => {
+                        onCreateAgent(level);
+                      }}
+                    >
+                      Ajouter un agent {level}
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           </section>

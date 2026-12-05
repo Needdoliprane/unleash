@@ -157,6 +157,33 @@ export function AgentsSpace({
   }, []);
   const command = useOrchestrationCommand(transport, refresh);
   const commandLocked = isOrchestrationCommandLocked(command.state);
+  const commandFeedback =
+    command.state.kind === "refused" ? (
+      <div className="space-error-box" role="alert" data-testid="agents-command-feedback">
+        <div>
+          <strong>L’action a été refusée par le service.</strong>
+          <p>Vérifiez les paramètres choisis et le périmètre de la mission avant de réessayer.</p>
+          <details className="space-muted">
+            <summary>Détails du refus</summary>
+            <p>{command.state.message}</p>
+            <p>
+              {command.state.code} · {command.state.operation}
+            </p>
+          </details>
+        </div>
+      </div>
+    ) : (
+      <CommandFeedbackBox
+        state={command.state}
+        testId="agents-command-feedback"
+        onRetryPreserved={() => {
+          void command.retryPreserved();
+        }}
+        onInspectReceipt={() => {
+          void command.inspectReceipt();
+        }}
+      />
+    );
 
   return (
     <section className="space-stack orchestration-space" aria-labelledby={headingId}>
@@ -239,6 +266,7 @@ export function AgentsSpace({
                 attempt={attempt}
               />
             )}
+            {commandFeedback}
           </section>
         ) : null}
 
@@ -403,16 +431,7 @@ export function AgentsSpace({
           ) : null}
         </details>
 
-        <CommandFeedbackBox
-          state={command.state}
-          testId="agents-command-feedback"
-          onRetryPreserved={() => {
-            void command.retryPreserved();
-          }}
-          onInspectReceipt={() => {
-            void command.inspectReceipt();
-          }}
-        />
+        {!creationOpened ? commandFeedback : null}
         <ParityOperationDrawer
           spaceId="agents"
           transport={transport}

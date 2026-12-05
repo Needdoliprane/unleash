@@ -13,6 +13,33 @@ const EXPORT = "00000000-0000-4000-8000-000000000313";
 const HASH = `sha256:${"a".repeat(64)}`;
 
 describe("REQ-UI-007/014 — aperçu des consignes et contrats", () => {
+  it("présente les déclarations du rôle canonique emballé comme consignes par le daemon", () => {
+    render(
+      <RegistryDocumentPreview
+        document={{
+          title: "role.relecture",
+          instructions_markdown: JSON.stringify({
+            schema_version: "unleash.role.v1",
+            name: "Relire les preuves",
+            objective: "Vérifier le résultat observé",
+            responsibilities: ["Citer les preuves"],
+            requested_capabilities: ["evidence.read"],
+            contracts: [{ id: "contract.relecture", version: 1 }],
+          }),
+          permissions: [],
+          contract: {},
+          dependencies: [],
+          metadata: { raw_content_mode: "markdown" },
+        }}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Relire les preuves" })).toBeVisible();
+    expect(screen.getByText("Lire les preuves")).toBeVisible();
+    expect(screen.getByText("contract.relecture")).toBeVisible();
+    expect(
+      screen.queryByText("Aucune capacité demandée dans ce document."),
+    ).not.toBeInTheDocument();
+  });
   it("lit la forme RegistryBundleDocument réellement conservée par Rust", () => {
     render(
       <RegistryDocumentPreview
@@ -118,93 +145,114 @@ describe("REQ-UI-007/014 — aperçu des consignes et contrats", () => {
         HASH,
         `export:${EXPORT}:${HASH}`,
         new AbortController().signal,
+        `skill:project:${PROJECT}:skill.fixture@1`,
       ),
     ).rejects.toThrow("L’artefact relu ne correspond pas au reçu d’export.");
   });
 
-  it("demande explicitement l’export puis lit la version globale exacte et expurgée", async () => {
-    const user = userEvent.setup();
-    const bundle = JSON.stringify({
-      schema_version: 1,
-      kind: "bundle_export",
-      export_id: EXPORT,
-      secrets_redacted: true,
-      target_ref: { kind: "skill_version", id: VERSION, digest: HASH },
-      artifact: {
-        kind: "skill",
-        registry_version_id: VERSION,
-        content_hash: HASH,
-        document: {
-          title: "Apercu global",
-          instructions_markdown: "Lire les preuves.",
-          contract: {},
-          permissions: ["workspace.read"],
-          dependencies: [],
-          metadata: {},
-        },
-      },
-    });
-    const digest = `sha256:${Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(bundle))), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-    const transport = new FixtureTransport({
-      queries: {
-        GetSkillVersion: {
-          request_id: "r",
-          result: {
-            version_id: VERSION,
-            version: 3,
-            scope_kind: "global",
-            content_hash: HASH,
-            status: "published",
+  it.each([false, true])(
+    "ne lit que la clé logique exacte du registre (autre clé=%s) après export explicite",
+    async (foreignKey) => {
+      const user = userEvent.setup();
+      const bundle = JSON.stringify({
+        schema_version: 1,
+        kind: "bundle_export",
+        export_id: EXPORT,
+        secrets_redacted: true,
+        target_ref: { kind: "skill_version", id: VERSION, digest: HASH },
+        artifact: {
+          kind: "skill",
+          registry_version_id: foreignKey
+            ? "skill:global:global:skill.voisine@3"
+            : "skill:global:global:skill.preview@3",
+          entry_id: "skill.preview",
+          scope_kind: "global",
+          scope_owner_key: "global",
+          version: 3,
+          content_hash: HASH,
+          document: {
+            title: "Apercu global",
+            instructions_markdown: "Lire les preuves.",
+            contract: {},
+            permissions: ["workspace.read"],
+            dependencies: [],
+            metadata: {},
           },
         },
-        ReadArtifact: {
-          request_id: "r",
-          result: {
-            project_id: null,
-            artifact_ref: {
-              kind: "artifact_export",
-              export_id: EXPORT,
-              digest,
-              media_type: "application/json",
-              size_bytes: bundle.length,
+      });
+      const digest = `sha256:${Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(bundle))), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+      const transport = new FixtureTransport({
+        queries: {
+          GetSkillVersion: {
+            request_id: "r",
+            result: {
+              version_id: VERSION,
+              id: "skill.preview",
+              namespace: "global",
+              entry_kind: "skill",
+              version: 3,
+              scope_kind: "global",
+              content_hash: HASH,
+              status: "published",
             },
-            offset_bytes: 0,
-            data_base64: btoa(bundle),
-            next_offset_bytes: null,
+          },
+          ReadArtifact: {
+            request_id: "r",
+            result: {
+              project_id: null,
+              artifact_ref: {
+                kind: "artifact_export",
+                export_id: EXPORT,
+                digest,
+                media_type: "application/json",
+                size_bytes: bundle.length,
+              },
+              offset_bytes: 0,
+              data_base64: btoa(bundle),
+              next_offset_bytes: null,
+            },
           },
         },
-      },
-      commands: {
-        ExportBundle: ({ command_id }) => ({
-          receipt_id: EXPORT,
-          command_id,
-          aggregate_id: EXPORT,
-          new_revision: 1,
-          state: "completed",
-          result_ref: `export:${EXPORT}:${digest}`,
-          event_cursor: { stream_id: EXPORT, sequence: 1 },
-          accepted_at: "2026-12-05T05:00:00Z",
-          operation_id: null,
-        }),
-      },
-    });
-    render(
-      <RegistryPreview
-        transport={transport}
-        projectId={PROJECT}
-        kind="skill"
-        aggregateId={VERSION}
-        draft={false}
-      />,
-    );
-    expect(await screen.findByRole("button", { name: "Créer l’aperçu local" })).toBeVisible();
-    expect(transport.queries("ReadArtifact")).toHaveLength(0);
-    await user.click(screen.getByRole("button", { name: "Créer l’aperçu local" }));
-    expect(await screen.findByText("Lire les preuves.")).toBeVisible();
-    expect(transport.commands("ExportBundle")[0]?.request.payload).toEqual({
-      target_ref: { kind: "skill_version", id: VERSION, digest: HASH },
-      format: "json",
-      include_dependencies: false,
-    });
-  });
+        commands: {
+          ExportBundle: ({ command_id }) => ({
+            receipt_id: EXPORT,
+            command_id,
+            aggregate_id: EXPORT,
+            new_revision: 1,
+            state: "completed",
+            result_ref: `export:${EXPORT}:${digest}`,
+            event_cursor: { stream_id: EXPORT, sequence: 1 },
+            accepted_at: "2026-12-05T05:00:00Z",
+            operation_id: null,
+          }),
+        },
+      });
+      render(
+        <RegistryPreview
+          transport={transport}
+          projectId={PROJECT}
+          kind="skill"
+          aggregateId={VERSION}
+          draft={false}
+        />,
+      );
+      expect(await screen.findByRole("button", { name: "Créer l’aperçu local" })).toBeVisible();
+      expect(screen.getByText("Publiée")).toBeVisible();
+      expect(transport.queries("ReadArtifact")).toHaveLength(0);
+      await user.click(screen.getByRole("button", { name: "Créer l’aperçu local" }));
+      if (foreignKey) {
+        expect(
+          await screen.findByText("L’export ne correspond pas à la version demandée."),
+        ).toBeVisible();
+        expect(screen.queryByText("Lire les preuves.")).not.toBeInTheDocument();
+        return;
+      }
+      expect(await screen.findByText("Lire les preuves.")).toBeVisible();
+      expect(transport.commands("ExportBundle")[0]?.request.payload).toEqual({
+        target_ref: { kind: "skill_version", id: VERSION, digest: HASH },
+        format: "json",
+        include_dependencies: false,
+      });
+    },
+  );
 });

@@ -19,7 +19,16 @@ import {
   useSpaceCommand,
 } from "./shared";
 
+const publicationLabels: Readonly<Record<string, string>> = {
+  published: "Publiée",
+  retired: "Retirée",
+  deprecated: "Dépréciée",
+  revoked: "Révoquée",
+};
+
 const capabilityLabels: Readonly<Record<string, string>> = {
+  "evidence.read": "Lire les preuves",
+  "leader.decide": "Rendre une décision de supervision",
   "workspace.read": "Lire l’espace de travail",
   "workspace.write": "Modifier l’espace de travail",
   "git.inspect": "Consulter Git",
@@ -42,7 +51,24 @@ function stringItems(value: unknown): string[] {
     : [];
 }
 
+function declaredDefinition(document: Record<string, unknown>): Record<string, unknown> | null {
+  const known = (value: Record<string, unknown> | null) =>
+    value && ["unleash.role.v1", "unleash.skill.v1"].includes(String(value.schema_version))
+      ? value
+      : null;
+  const direct = known(document);
+  if (direct) return direct;
+  const text = readOptionalString(document, "instructions_markdown");
+  if (!text) return null;
+  try {
+    return known(asOptionalRecord(JSON.parse(text)));
+  } catch {
+    return null;
+  }
+}
+
 export function RegistryDocumentPreview({ document }: { document: Record<string, unknown> }) {
+  const definition = declaredDefinition(document);
   const contract = asOptionalRecord(document.contract);
   const rules =
     contract && Array.isArray(contract.rules)
@@ -52,13 +78,43 @@ export function RegistryDocumentPreview({ document }: { document: Record<string,
         })
       : [];
   const dependencies = stringItems(document.dependencies);
-  const capabilities = stringItems(document.permissions);
-  const instructions = readOptionalString(document, "instructions_markdown");
-  const title = readOptionalString(document, "title");
+  const capabilities = [
+    ...new Set([
+      ...stringItems(document.permissions),
+      ...stringItems(definition?.requested_capabilities),
+    ]),
+  ];
+  const responsibilities = stringItems(definition?.responsibilities);
+  const references =
+    definition && Array.isArray(definition.contracts)
+      ? definition.contracts.flatMap((value) => {
+          const item = asOptionalRecord(value);
+          const id = item ? readOptionalString(item, "id") : null;
+          return id ? [id] : [];
+        })
+      : [];
+  const instructions = definition
+    ? readOptionalString(definition, "instructions")
+    : readOptionalString(document, "instructions_markdown");
+  const title =
+    (definition ? readOptionalString(definition, "name") : null) ??
+    readOptionalString(document, "title");
+  const objective = definition ? readOptionalString(definition, "objective") : null;
   const contractRef = contract ? readOptionalString(contract, "contract_ref") : null;
   return (
     <div className="exploration-contract">
       {title ? <h4>{title}</h4> : null}
+      {objective ? <p>{objective}</p> : null}
+      {responsibilities.length > 0 ? (
+        <>
+          <h4>Consignes</h4>
+          <ul>
+            {responsibilities.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </>
+      ) : null}
       {instructions ? (
         <>
           <h4>Consignes</h4>
@@ -90,6 +146,12 @@ export function RegistryDocumentPreview({ document }: { document: Record<string,
         </ul>
       ) : contractRef ? (
         <p>{contractRef}</p>
+      ) : references.length > 0 ? (
+        <ul>
+          {references.map((id) => (
+            <li key={id}>{id}</li>
+          ))}
+        </ul>
       ) : (
         <p className="catalog-caption">
           {contract && Object.keys(contract).length > 0
@@ -133,6 +195,7 @@ function RegistryPublishedPreview({
   versionId,
   digest,
   scope,
+  registryVersionKey,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
@@ -140,6 +203,7 @@ function RegistryPublishedPreview({
   versionId: string;
   digest: string;
   scope: string | null;
+  registryVersionKey: string;
 }) {
   const command = useSpaceCommand(transport);
   const reference = readWorkflowExportRef(command.state);
@@ -161,6 +225,7 @@ function RegistryPublishedPreview({
       digest,
       reference,
       cancel.signal,
+      registryVersionKey,
     ).then(
       (document) => {
         if (!cancel.signal.aborted) setRead({ reference, document });
@@ -176,7 +241,7 @@ function RegistryPublishedPreview({
     return () => {
       cancel.abort();
     };
-  }, [reference, transport, projectId, scope, kind, versionId, digest]);
+  }, [reference, transport, projectId, scope, kind, versionId, digest, registryVersionKey]);
   if (current && "document" in current)
     return <RegistryDocumentPreview document={current.document} />;
   const blocked =
@@ -284,22 +349,40 @@ export function RegistryPreview({
     >
       {(version) => {
         const digest = readOptionalString(version, "content_hash");
+        const entryId = readOptionalString(version, "id");
+        const scope = readOptionalString(version, "scope_kind");
+        const owner = readOptionalString(version, "namespace");
+        const number = version.version;
+        const versionKey =
+          entryId &&
+          scope &&
+          owner &&
+          Number.isSafeInteger(number) &&
+          typeof number === "number" &&
+          number > 0 &&
+          version.entry_kind === kind
+            ? `${kind}:${scope}:${owner}:${entryId}@${String(number)}`
+            : null;
         return (
           <div className="exploration-contract">
             <CatalogMeta
               rows={[
-                ["Publication", readOptionalString(version, "status")],
+                ["Publication", publicationLabels[String(version.status)] ?? "État non renseigné"],
                 ["Version", typeof version.version === "number" ? version.version : null],
               ]}
             />
-            {version.version_id === aggregateId && digest && VERSION_DIGEST.test(digest) ? (
+            {version.version_id === aggregateId &&
+            versionKey &&
+            digest &&
+            VERSION_DIGEST.test(digest) ? (
               <RegistryPublishedPreview
                 transport={transport}
                 projectId={projectId}
                 kind={kind}
                 versionId={aggregateId}
                 digest={digest}
-                scope={readOptionalString(version, "scope_kind")}
+                scope={scope}
+                registryVersionKey={versionKey}
               />
             ) : (
               <p role="alert">La version relue ne correspond pas à la sélection.</p>

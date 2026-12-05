@@ -3,6 +3,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { ProjectContext } from "../ipc/projectContext";
 import type { CommandReceipt, QueryResponse } from "../ipc/types";
 import { KnowledgeSpace } from "../spaces/KnowledgeSpace";
 import { ConnectorsSpace } from "../spaces/ConnectorsSpace";
@@ -30,6 +31,40 @@ const completed = (commandId: string, aggregateId: string): CommandReceipt => ({
 });
 
 describe("REQ-UI-002/009 — exploration V2", () => {
+  it("décrit le dépôt absent dans l’espace sélectionné sans nier les dépôts du projet", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: result([
+          {
+            project_id: PROJECT,
+            name: "Atlas",
+            repositories: [{ repo_id: "atlas", root_path: "/repos/atlas", default_branch: "main" }],
+          },
+        ]),
+        SearchKnowledge: result({ items: [] }),
+        BrowseResources: result({ items: [] }),
+      },
+    });
+    render(
+      <ProjectContext.Provider
+        value={{
+          projectId: PROJECT,
+          setProjectId: () => undefined,
+          workspace: {
+            id: STREAM,
+            projectId: PROJECT,
+            repoId: null,
+            worktreeId: null,
+            rootPath: "/repos/documents",
+          },
+        }}
+      >
+        <KnowledgeSpace transport={transport} />
+      </ProjectContext.Provider>,
+    );
+    expect(await screen.findByText("Aucun dépôt Git dans la sélection actuelle.")).toBeVisible();
+    expect(transport.queries("ListWorktrees")).toHaveLength(0);
+  });
   it("relit une révision concurrente du projet en gardant le chemin saisi avant une nouvelle adoption", async () => {
     const user = userEvent.setup();
     let revision = 2;
@@ -104,12 +139,18 @@ describe("REQ-UI-002/009 — exploration V2", () => {
           baseRevision: "base",
           targetRevision: "travail",
           totalLines: 2,
-          originalText: "avant\n",
-          modifiedText: "après\n",
+          originalText: `avant ${"colonne ".repeat(80)}\n`,
+          modifiedText: `après ${"colonne ".repeat(80)}\n`,
         }}
       />,
     );
     expect(await screen.findByTestId("codemirror-diff-host")).toBeVisible();
+    expect(screen.getByLabelText("Révision de base du diff")).toHaveTextContent("avant colonne");
+    expect(screen.getByLabelText("Révision cible du diff")).toHaveTextContent("après colonne");
+    expect(screen.getByLabelText("Révision cible du diff")).toHaveAttribute(
+      "contenteditable",
+      "false",
+    );
   });
 
   it("propose des autorisations lisibles dès le premier compte sans lancer la connexion", async () => {
@@ -206,7 +247,11 @@ describe("REQ-UI-002/009 — exploration V2", () => {
         commands: {
           ReviseProject: ({ command_id, aggregate_id }) => {
             added = true;
-            return { ...completed(command_id, aggregate_id), result_ref: "workspace:ws-second" };
+            return {
+              ...completed(command_id, aggregate_id),
+              result_ref: "workspace:ws-second",
+              state: readOnly ? "completed" : "accepted",
+            };
           },
         },
       });
@@ -250,6 +295,8 @@ describe("REQ-UI-002/009 — exploration V2", () => {
         },
       });
       expect(await screen.findByText("second", { selector: "strong" })).toBeVisible();
+      expect(await screen.findByText("Espace enregistré et sélectionné.")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Enregistrer cet espace" })).toBeDisabled();
     },
   );
 

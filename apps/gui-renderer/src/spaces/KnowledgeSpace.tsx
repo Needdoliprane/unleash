@@ -432,7 +432,7 @@ export function KnowledgeSpace({
                 </QueryStateView>
               </CatalogDetails>
             ) : (
-              <p className="catalog-caption">Aucun dépôt Git lié à ce projet.</p>
+              <p className="catalog-caption">Aucun dépôt Git dans la sélection actuelle.</p>
             )}
             {activeRepoId || effectiveDiff || effectiveAst ? (
               <CatalogDetails title="Comparer les modifications">

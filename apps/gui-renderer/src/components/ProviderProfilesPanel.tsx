@@ -727,6 +727,11 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
         <SmartField
           className="provider-scope"
           label="Portée"
+          description={
+            scope === null
+              ? "Profils rattachés à votre compte."
+              : `Projet ${projects.selectedProject?.name ?? scope}`
+          }
           value={scope ?? USER_SCOPE}
           options={[
             { value: USER_SCOPE, label: "Utilisateur" },

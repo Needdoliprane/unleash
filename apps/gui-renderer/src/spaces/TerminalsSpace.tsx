@@ -152,7 +152,7 @@ export function TerminalsSpace({
         max_bytes: 4096,
       },
     };
-  }, [activeProject, browsingHistory, logOffset, selectedTerminalId]);
+  }, [activeProject, logOffset, selectedTerminalId]);
   const decodeLogPage = useCallback(
     (value: unknown) => ({
       ...decodeTerminalLog(value),
@@ -200,7 +200,9 @@ export function TerminalsSpace({
     )
       return;
     const timer = window.setTimeout(refresh, 1000);
-    return () => { window.clearTimeout(timer); };
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [daemonReady, selectedTerminalId, selectedProcess, processesRead.state, logRead, refresh]);
 
   const cmd = useSpaceCommand(transport, (op) => {

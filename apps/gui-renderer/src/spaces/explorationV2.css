@@ -101,6 +101,18 @@
   color: var(--color-text-secondary);
 }
 
+.workspace-diff-preview,
+.workspace-diff-preview > div,
+.workspace-diff-preview .panel-card,
+.workspace-diff-preview .codemirror-host {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.workspace-diff-preview .codemirror-host {
+  overflow: auto;
+}
+
 @media (max-width: 580px) {
   .knowledge-index-action,
   .knowledge-index-action > .control-button {

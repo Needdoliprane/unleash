@@ -242,6 +242,7 @@ function ScopedHierarchyPanel({
           invocations={invocationsRead.state === "ready" ? invocationsRead.data : null}
           mission={mission}
           onSelect={activate}
+          onCreateAgent={onCreateAgent}
         />
         {visibleAgents.length < allAgents.length ? (
           <div className="hierarchy-graph-footer">

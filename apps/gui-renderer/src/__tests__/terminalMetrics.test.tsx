@@ -9,6 +9,7 @@ import type { TerminalProjection } from "../ipc/types";
 
 const mock = vi.hoisted(() => ({
   instances: [] as {
+    textarea: HTMLTextAreaElement;
     options: ITerminalOptions;
     cols: number;
     rows: number;
@@ -28,6 +29,7 @@ vi.mock("@xterm/xterm", () => ({
     cols: number;
     rows: number;
     element: HTMLElement | undefined;
+    textarea = document.createElement("textarea");
     dispose = vi.fn();
     buffer = { active: { viewportY: 0, baseY: 0 } };
     scrollToLine = vi.fn();
@@ -55,7 +57,7 @@ vi.mock("@xterm/xterm", () => ({
           width: (this.options.fontSize ?? 15) * 0.6 * 32,
           height: this.options.fontSize,
         }) as DOMRect;
-      this.element.append(measure);
+      this.element.append(measure, this.textarea);
       host.append(this.element);
     }
   },
@@ -170,5 +172,12 @@ describe("F-01 / T-F014-010 — métriques du terminal", () => {
       mock.resize();
     });
     expect(instance.cols).toBe(18);
+  });
+});
+
+it("exclut la saisie interne inactive xterm du parcours clavier", async () => {
+  render(<TerminalPanel terminal={terminal} transport={new FixtureTransport()} />);
+  await waitFor(() => {
+    expect(mock.instances.at(-1)?.textarea.tabIndex).toBe(-1);
   });
 });

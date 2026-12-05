@@ -4,6 +4,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { AgentDelegationForm } from "../spaces/AgentDelegationForm";
+import { AgentsSpace } from "../spaces/AgentsSpace";
 import { useSpaceCommand } from "../spaces/shared";
 import { HierarchyDiagram } from "../components/HierarchyDiagram";
 import { toHierarchyAgents } from "../components/hierarchyData";
@@ -48,6 +49,77 @@ function Form({ transport, level }: { transport: FixtureTransport; level: AgentN
 }
 
 describe("T-F014 V2 — délégation et navigation du graphe", () => {
+  it("guide aussi l’ajout des niveaux vides dans une organisation déjà commencée", async () => {
+    const user = userEvent.setup();
+    const levels: string[] = [];
+    const nodes = toHierarchyAgents([
+      {
+        id: PARENT,
+        name: "Responsable du projet",
+        level: "N+2",
+        parentId: null,
+        role: "",
+        model: "",
+        logicalState: "dormant",
+        blockedReason: null,
+        invocationState: "none",
+        depth: 0,
+        hasChildren: false,
+      },
+    ]);
+    render(
+      <HierarchyDiagram
+        agents={nodes}
+        selected={null}
+        onSelect={() => {}}
+        onCreateAgent={(level) => {
+          levels.push(level);
+        }}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Ajouter un agent N+1" }));
+    await user.click(screen.getByRole("button", { name: "Ajouter un agent N" }));
+    expect(levels).toEqual(["N+1", "N"]);
+    expect(screen.queryByRole("button", { name: "Ajouter un agent N+2" })).toBeNull();
+  });
+  it("place le refus près du formulaire et replie les identifiants techniques", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: reply([{ project_id: PROJECT, name: "Atlas" }]),
+        ListAgents: reply({ items: [] }),
+        ListMissions: reply({ items: [] }),
+        GetActivitySnapshot: reply({ sequence: 0, recent_events: [] }),
+        ListInvocations: reply({ items: [] }),
+        SearchRoles: reply({
+          items: [{ id: "role.coordinate", version_id: ROLE, version: 3, status: "published" }],
+        }),
+      },
+      commands: {
+        CreateAgent: () => {
+          throw Object.assign(
+            new Error("scope_ref sha256:secret-technical-reference introuvable"),
+            {
+              code: "ContractViolation",
+            },
+          );
+        },
+      },
+    });
+    render(<AgentsSpace transport={transport} creationRequest={{ level: "N+2", sequence: 1 }} />);
+    const roleField = await screen.findByRole("combobox", { name: "Rôle publié" });
+    await user.click(within(roleField.parentElement ?? roleField).getByRole("button"));
+    await user.click(await screen.findByRole("option", { name: /role.coordinate/ }));
+    await user.type(screen.getByRole("textbox", { name: "Résultat attendu" }), "Organiser Atlas");
+    await user.click(screen.getByRole("button", { name: "Créer l’agent de niveau N+2" }));
+    const alert = await screen.findByTestId("agents-command-feedback");
+    await waitFor(() => {
+      expect(alert).toHaveAttribute("role", "alert");
+    });
+    expect(alert.closest('[aria-label="Mission de l’agent"]')).not.toBeNull();
+    expect(within(alert).getByText("L’action a été refusée par le service.")).toBeVisible();
+    expect(within(alert).getByText(/scope_ref sha256:/)).not.toBeVisible();
+  });
   it("amorce un responsable N+2 depuis un rôle publié sans inventer de parent ou de preuve", async () => {
     const transport = new FixtureTransport({
       queries: {

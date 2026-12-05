@@ -44,3 +44,16 @@
   color: var(--color-text-secondary);
   font-size: 0.8125rem;
 }
+
+.provider-scope .smart-field-description {
+  overflow-wrap: anywhere;
+}
+@media (min-width: 801px) {
+  .provider-scope .smart-field-description {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
