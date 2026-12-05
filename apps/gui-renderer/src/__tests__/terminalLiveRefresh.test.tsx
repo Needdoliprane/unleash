@@ -28,8 +28,8 @@ it("actualise une sortie spontanée et cesse toute lecture après la fermeture",
   });
   await waitFor(() => {
     expect(transport.queries("ReadTerminalLog").at(-1)?.request.payload).toMatchObject({
-      after_offset: 4464,
-      max_bytes: 65536,
+      after_offset: 65904,
+      max_bytes: 4096,
     });
   });
   text = "sortie spontanée";

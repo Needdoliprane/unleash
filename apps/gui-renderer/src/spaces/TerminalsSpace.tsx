@@ -140,7 +140,7 @@ export function TerminalsSpace({
   const browsingHistory = logs?.key === terminalKey;
   const logOffset = browsingHistory
     ? logs.offset
-    : Math.max(0, (tail?.key === terminalKey ? tail.head : 0) - 65536);
+    : Math.max(0, (tail?.key === terminalKey ? tail.head : 0) - 4096);
   const selectedTerminalId = selectedProcess?.terminalId ?? null;
   const logReq = useMemo<GuiQueryInput | null>(() => {
     if (!activeProject || !selectedTerminalId) return null;
@@ -149,7 +149,7 @@ export function TerminalsSpace({
       payload: {
         terminal_id: selectedTerminalId,
         after_offset: logOffset,
-        max_bytes: browsingHistory ? 4096 : 65536,
+        max_bytes: 4096,
       },
     };
   }, [activeProject, browsingHistory, logOffset, selectedTerminalId]);
