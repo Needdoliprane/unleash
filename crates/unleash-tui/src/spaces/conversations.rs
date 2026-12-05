@@ -989,7 +989,7 @@ mod tests {
             .buffer()
             .content
             .iter()
-            .map(|cell| cell.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect::<String>();
         assert!(screen.contains("Limite de sortie atteinte : réponse tronquée"));
         assert!(screen.contains("conversation_output_truncated"));
