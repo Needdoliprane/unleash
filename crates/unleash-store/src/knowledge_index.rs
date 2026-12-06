@@ -927,6 +927,7 @@ impl UnleashStore {
         request: RebuildIndexRequest,
     ) -> Result<RebuildIndexResult, StoreError> {
         validate_rebuild_index_request(&request)?;
+        self.ensure_sufficient_disk_space()?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let digest = compute_digest("RebuildIndex", &request)?;

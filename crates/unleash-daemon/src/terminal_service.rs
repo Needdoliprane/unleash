@@ -1544,13 +1544,36 @@ fn resolve_terminal_cwd_and_program(
         return Err(invalid());
     }
     let program = std::path::Path::new(program_path);
-    let metadata = std::fs::metadata(program).map_err(|_| invalid())?;
-    if !program.is_absolute()
-        || !metadata.is_file()
-        || metadata.permissions().mode() & 0o111 == 0
-        || metadata.permissions().mode() & 0o6000 != 0
+    if program_path.is_empty()
+        || program_path.contains('\0')
+        || !program.is_absolute()
+        || program
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(invalid());
+    }
+    let unavailable = || unleash_store::StoreError::CapabilityDenied {
+        reason: unleash_protocol::ReasonCode::ToolUnavailable,
+        message: "Requested terminal program is unavailable".into(),
+    };
+    let metadata = match std::fs::metadata(program) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Err(unavailable());
+        }
+        Err(_) => return Err(invalid()),
+    };
+    if !metadata.is_file() || metadata.permissions().mode() & 0o6000 != 0 {
+        return Err(invalid());
+    }
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(unavailable());
     }
     cwd.to_str().ok_or_else(invalid).map(str::to_owned)
 }
