@@ -15,6 +15,12 @@ use crate::error::GuardAdapterError;
 /// Version par défaut du contrat wire AI-Guard (`unleash.guard.v1`).
 pub const DEFAULT_CONTRACT_VERSION: &str = "unleash.guard.v1";
 
+/// Version étendue négociée du contrat wire AI-Guard (`unleash.guard.v1.1`, `ADR-25`).
+pub const CONTRACT_VERSION_V1_1: &str = "unleash.guard.v1.1";
+
+/// Identifiant du profil de mapping qualifiant `RequireApproval` (`unleash.guard_mapping.approval_v1`, `ADR-25`).
+pub const APPROVAL_V1_PROFILE_ID: &str = "unleash.guard_mapping.approval_v1";
+
 /// Délai par défaut d'évaluation et de sonde AI-Guard (2 000 ms).
 pub const DEFAULT_TIMEOUT_MS: u64 = DEFAULT_EVALUATE_TIMEOUT_MS;
 
@@ -40,6 +46,8 @@ pub struct GuardAdapterConfig {
     allow_loopback_http: bool,
     require_mtls: bool,
     contract_version: String,
+    preferred_contract_version: Option<String>,
+    allow_approval_v1: bool,
     mapping_profile: GuardMappingProfile,
     timeout: Duration,
     connect_timeout: Duration,
@@ -57,6 +65,11 @@ impl fmt::Debug for GuardAdapterConfig {
             .field("allow_loopback_http", &self.allow_loopback_http)
             .field("require_mtls", &self.require_mtls)
             .field("contract_version", &self.contract_version)
+            .field(
+                "preferred_contract_version",
+                &self.preferred_contract_version,
+            )
+            .field("allow_approval_v1", &self.allow_approval_v1)
             .field("mapping_profile", &self.mapping_profile)
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
@@ -126,6 +139,8 @@ pub struct GuardAdapterConfigBuilder {
     allow_loopback_http: bool,
     require_mtls: bool,
     contract_version: String,
+    preferred_contract_version: Option<String>,
+    allow_approval_v1: bool,
     mapping_profile: GuardMappingProfile,
     timeout: Duration,
     connect_timeout: Option<Duration>,
@@ -142,6 +157,11 @@ impl fmt::Debug for GuardAdapterConfigBuilder {
             .field("allow_loopback_http", &self.allow_loopback_http)
             .field("require_mtls", &self.require_mtls)
             .field("contract_version", &self.contract_version)
+            .field(
+                "preferred_contract_version",
+                &self.preferred_contract_version,
+            )
+            .field("allow_approval_v1", &self.allow_approval_v1)
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("has_hmac_key", &self.hmac_key.is_some())
             .field("has_client_identity", &self.client_identity_pem.is_some())
@@ -159,6 +179,8 @@ impl GuardAdapterConfigBuilder {
             allow_loopback_http: false,
             require_mtls: false,
             contract_version: String::from(DEFAULT_CONTRACT_VERSION),
+            preferred_contract_version: None,
+            allow_approval_v1: false,
             mapping_profile: GuardMappingProfile::NoneAccepted,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             connect_timeout: None,
@@ -188,6 +210,20 @@ impl GuardAdapterConfigBuilder {
     #[must_use]
     pub fn contract_version(mut self, version: impl Into<String>) -> Self {
         self.contract_version = version.into();
+        self
+    }
+
+    /// Définit la version de contrat préférée à négocier via `/v1/capabilities` (`unleash.guard.v1.1`).
+    #[must_use]
+    pub fn preferred_contract_version(mut self, version: impl Into<String>) -> Self {
+        self.preferred_contract_version = Some(version.into());
+        self
+    }
+
+    /// Active l'opt-in explicite au profil `unleash.guard_mapping.approval_v1` (`GuardPort v1.1`).
+    #[must_use]
+    pub const fn allow_approval_v1(mut self, allow: bool) -> Self {
+        self.allow_approval_v1 = allow;
         self
     }
 
@@ -273,6 +309,10 @@ impl GuardAdapterConfigBuilder {
             allow_loopback_http: self.allow_loopback_http,
             require_mtls: self.require_mtls,
             contract_version: self.contract_version.trim().to_owned(),
+            preferred_contract_version: self
+                .preferred_contract_version
+                .map(|v| v.trim().to_owned()),
+            allow_approval_v1: self.allow_approval_v1,
             mapping_profile: self.mapping_profile,
             timeout: self.timeout,
             connect_timeout,
@@ -324,6 +364,19 @@ impl GuardAdapterConfig {
         {
             return Err(GuardAdapterError::InvalidConfig {
                 reason: String::from("contract_version invalide ou vide"),
+            });
+        }
+
+        if let Some(pref) = &self.preferred_contract_version
+            && !matches!(
+                pref.as_str(),
+                DEFAULT_CONTRACT_VERSION | CONTRACT_VERSION_V1_1
+            )
+        {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from(
+                    "preferred_contract_version non supportée (attendu unleash.guard.v1 ou unleash.guard.v1.1)",
+                ),
             });
         }
 
@@ -429,6 +482,18 @@ impl GuardAdapterConfig {
     #[must_use]
     pub fn contract_version(&self) -> &str {
         &self.contract_version
+    }
+
+    /// Version de contrat préférée lors de la négociation `/v1/capabilities`, si configurée.
+    #[must_use]
+    pub fn preferred_contract_version(&self) -> Option<&str> {
+        self.preferred_contract_version.as_deref()
+    }
+
+    /// Indique si le basculement opt-in vers `GuardPort v1.1` (`approval_v1`) est activé.
+    #[must_use]
+    pub const fn allow_approval_v1(&self) -> bool {
+        self.allow_approval_v1
     }
 
     /// Profil de mapping des obligations configuré.

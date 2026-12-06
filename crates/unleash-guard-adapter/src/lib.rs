@@ -22,15 +22,20 @@ pub mod wire;
 
 pub use adapter::HttpGuardAdapter;
 pub use config::{
-    DEFAULT_CONTRACT_VERSION, DEFAULT_MAX_RESPONSE_BYTES, GuardAdapterConfig,
-    GuardAdapterConfigBuilder, MAX_ALLOWED_RESPONSE_BYTES,
+    APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, DEFAULT_CONTRACT_VERSION,
+    DEFAULT_MAX_RESPONSE_BYTES, GuardAdapterConfig, GuardAdapterConfigBuilder,
+    MAX_ALLOWED_RESPONSE_BYTES,
 };
 pub use error::GuardAdapterError;
 pub use wire::{
-    GUARD_AUDIT_RESPONSE_HMAC_DOMAIN, GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN,
-    GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
-    GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN, GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN,
-    GuardEvaluateRequest as WireGuardEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
+    ApprovalResolutionV1_1, GUARD_AUDIT_RESPONSE_HMAC_DOMAIN,
+    GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN, GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN,
+    GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
+    GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN, GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN,
+    GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN, GuardCapabilitiesBodyV1,
+    GuardEvaluateRequest as WireGuardEvaluateRequest, GuardEvaluateRequestV1_1,
+    GuardEvaluateResponse, GuardEvaluateResponseV1_1, GuardHealthResponse, GuardHealthResponseV1_1,
+    IsolationRequirementsV1_1, MAX_WIRE_RESOURCES, MAX_WIRE_VERB_LEN, ReasonEntryV1_1, SubjectV1_1,
     WireAuditReferenceResponse, WireCapabilitiesResponse, WireGuardDecision, WireGuardErrorDetail,
     WireGuardErrorResponse, WireHealthStatus, WirePolicySummaryResponse, WireRevocationRequest,
     WireRevocationResponse, hmac_sha256_hex, hmac_sha256_hex_with_domain, parse_revocation_subject,

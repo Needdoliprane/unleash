@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use unleash_action_broker::{
     GuardApprovalResolution, GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
-    GuardSubjectActionRequest,
+    GuardSubjectActionRequest, GuardSubjectSnapshot, IsolationCapability, SubjectKind,
 };
 use unleash_domain::ActionId;
 use unleash_protocol::{canonical_sha256, from_json_str_strict};
@@ -37,14 +37,27 @@ pub const MAX_WIRE_STR_LEN: usize = 512;
 /// Nombre maximal de contraintes `Allow` acceptées sur le fil.
 pub const MAX_WIRE_CONSTRAINTS: usize = 64;
 
+/// Nombre maximal de références de ressources explicites dans [`GuardEvaluateRequestV1_1`].
+pub const MAX_WIRE_RESOURCES: usize = 64;
+
+/// Longueur maximale du verbe d'action dans [`GuardEvaluateRequestV1_1`].
+pub const MAX_WIRE_VERB_LEN: usize = 128;
+
 /// Profondeur maximale d'inspection récursive d'une chaîne ressemblant à du JSON.
 const MAX_JSON_INSPECT_DEPTH: usize = 32;
 
 /// Séparateur de domaine HMAC-SHA256 pour [`GuardEvaluateResponse`].
 pub const GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.evaluate_response.v1\0";
 
+/// Séparateur de domaine HMAC-SHA256 pour [`GuardEvaluateResponseV1_1`].
+pub const GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN: &[u8] =
+    b"unleash.guard.evaluate_response.v1_1\0";
+
 /// Séparateur de domaine HMAC-SHA256 pour [`GuardHealthResponse`].
 pub const GUARD_HEALTH_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.health_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`GuardHealthResponseV1_1`].
+pub const GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN: &[u8] = b"unleash.guard.health_response.v1_1\0";
 
 /// Séparateur de domaine HMAC-SHA256 pour [`WireCapabilitiesResponse`].
 pub const GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN: &[u8] =
@@ -151,25 +164,8 @@ impl GuardEvaluateRequest {
         request_id: String,
         mapping_profile_id: &str,
     ) -> Result<Self, GuardAdapterError> {
-        let scope_prefix = req
-            .project_id
-            .map_or_else(|| String::from("global"), |pid| format!("project:{pid}"));
-        let target_scope = format!(
-            "{scope_prefix}|scope_rev:{}|policy_rev:{}",
-            req.scope_revision.as_u64(),
-            req.policy_revision.as_u64()
-        );
-
-        let policy_digest = canonical_sha256(&serde_json::json!({
-            "policy_revision": req.policy_revision.as_u64(),
-            "scope_revision": req.scope_revision.as_u64(),
-            "mapping_profile_id": mapping_profile_id,
-            "isolation_requirements": req.isolation_requirements,
-        }))
-        .map_err(|e| GuardAdapterError::CanonicalizationFailed {
-            detail: e.to_string(),
-        })?
-        .as_prefixed_str();
+        let target_scope = format_target_scope(req);
+        let policy_digest = compute_policy_digest(req, mapping_profile_id)?;
 
         let mut attributes = BTreeMap::new();
         attributes.insert(String::from("evaluation_id"), req.evaluation_id.to_string());
@@ -427,6 +423,728 @@ impl GuardHealthResponse {
     /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide ou incomplet.
     pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
         parse_strict_dto("santé", json_str)
+    }
+}
+
+/// Sujet structuré émis dans [`GuardEvaluateRequestV1_1`] (`unleash.guard.v1.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectV1_1 {
+    /// Catégorie fermée (`"invocation"`, `"replay"`, `"control_plane"`).
+    pub kind: String,
+    /// Clé canonique de révocation/identité principale (`agent:...` > `replay_worker:...` > `invocation:...` > `principal:...`).
+    pub canonical_key: String,
+    /// Identifiant du principal authentifié.
+    pub principal_id: String,
+    /// Référence causale non vide.
+    pub cause_ref: String,
+    /// Identifiant d'invocation (`Invocation` uniquement).
+    #[serde(default)]
+    pub invocation_id: Option<String>,
+    /// Identifiant de tentative (`Invocation` uniquement).
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    /// Identifiant de worker de replay (`Replay` uniquement).
+    #[serde(default)]
+    pub replay_worker_id: Option<String>,
+    /// Identifiant d'agent (`Invocation` uniquement).
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Identifiant de mission associée.
+    #[serde(default)]
+    pub mission_id: Option<String>,
+    /// Identifiant de rôle éventuel.
+    #[serde(default)]
+    pub role_id: Option<String>,
+    /// Version strictement positive du rôle éventuel.
+    #[serde(default)]
+    pub role_version: Option<u64>,
+}
+
+impl SubjectV1_1 {
+    fn from_broker_subject(subject: &GuardSubjectSnapshot) -> Result<Self, GuardAdapterError> {
+        validate_subject_snapshot_consistency(subject)?;
+        let invocation_id = subject.invocation_id.map(|id| id.to_string());
+        let attempt_id = subject.attempt_id.map(|id| id.to_string());
+        let replay_worker_id = subject.replay_worker_id.map(|id| id.to_string());
+        let agent_id = subject.agent_id.map(|id| id.to_string());
+        let mission_id = subject.mission_id.map(|id| id.to_string());
+        let principal_id = subject.principal_id.as_str().to_owned();
+        let canonical_key = if let Some(ref id) = agent_id {
+            format!("agent:{id}")
+        } else if let Some(ref id) = replay_worker_id {
+            format!("replay_worker:{id}")
+        } else if let Some(ref id) = invocation_id {
+            format!("invocation:{id}")
+        } else {
+            format!("principal:{principal_id}")
+        };
+        let (role_id, role_version) = match &subject.role_version {
+            Some(role) => (Some(role.role_id.clone()), Some(role.version)),
+            None => (None, None),
+        };
+        Ok(Self {
+            kind: subject_kind_wire_str(subject.kind).to_owned(),
+            canonical_key,
+            principal_id,
+            cause_ref: subject.cause_ref.clone(),
+            invocation_id,
+            attempt_id,
+            replay_worker_id,
+            agent_id,
+            mission_id,
+            role_id,
+            role_version,
+        })
+    }
+
+    fn validate(&self) -> Result<(), GuardAdapterError> {
+        if !matches!(
+            self.kind.as_str(),
+            "invocation" | "replay" | "control_plane"
+        ) {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("subject.kind invalide en v1.1"),
+            });
+        }
+        validate_non_empty_wire_field(
+            "subject.canonical_key",
+            &self.canonical_key,
+            MAX_WIRE_STR_LEN,
+        )?;
+        validate_non_empty_wire_field(
+            "subject.principal_id",
+            &self.principal_id,
+            MAX_WIRE_STR_LEN,
+        )?;
+        validate_non_empty_wire_field("subject.cause_ref", &self.cause_ref, MAX_WIRE_STR_LEN)?;
+        check_no_sensitive_text("subject.canonical_key", &self.canonical_key)?;
+        check_no_sensitive_text("subject.principal_id", &self.principal_id)?;
+        check_no_sensitive_text("subject.cause_ref", &self.cause_ref)?;
+        for (label, opt) in [
+            ("subject.invocation_id", &self.invocation_id),
+            ("subject.attempt_id", &self.attempt_id),
+            ("subject.replay_worker_id", &self.replay_worker_id),
+            ("subject.agent_id", &self.agent_id),
+            ("subject.mission_id", &self.mission_id),
+            ("subject.role_id", &self.role_id),
+        ] {
+            if let Some(val) = opt {
+                validate_non_empty_wire_field(label, val, MAX_WIRE_STR_LEN)?;
+                check_no_sensitive_text(label, val)?;
+            }
+        }
+        if self.role_version == Some(0) || (self.role_id.is_some() != self.role_version.is_some()) {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("role_id/role_version incohérent ou version nulle en v1.1"),
+            });
+        }
+        if (self.kind != "invocation"
+            && (self.agent_id.is_some()
+                || self.invocation_id.is_some()
+                || self.attempt_id.is_some()))
+            || (self.kind != "replay" && self.replay_worker_id.is_some())
+        {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("identifiants de sujet incompatibles avec subject.kind"),
+            });
+        }
+        let expected_prefix = if let Some(ref id) = self.agent_id {
+            format!("agent:{id}")
+        } else if let Some(ref id) = self.replay_worker_id {
+            format!("replay_worker:{id}")
+        } else if let Some(ref id) = self.invocation_id {
+            format!("invocation:{id}")
+        } else {
+            format!("principal:{}", self.principal_id)
+        };
+        if self.canonical_key != expected_prefix {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from(
+                    "subject.canonical_key discordant avec les identifiants typés",
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Exigences d'isolation structurées portées par [`GuardEvaluateRequestV1_1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationRequirementsV1_1 {
+    /// Mode d'isolation (`"standard"` ou `"strict"`).
+    pub mode: String,
+    /// Indique si le confinement OS du processus est requis.
+    pub require_process_confinement: bool,
+    /// Liste fermée des capacités d'isolation exigées.
+    pub required_capabilities: Vec<String>,
+}
+
+impl IsolationRequirementsV1_1 {
+    fn from_broker(reqs: &unleash_action_broker::IsolationRequirements) -> Self {
+        Self {
+            mode: reqs.mode.as_str().to_owned(),
+            require_process_confinement: reqs.require_process_confinement,
+            required_capabilities: reqs
+                .required_capabilities
+                .iter()
+                .map(|c| isolation_capability_wire_str(*c).to_owned())
+                .collect(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), GuardAdapterError> {
+        if !matches!(self.mode.as_str(), "standard" | "strict") {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("isolation_requirements.mode invalide"),
+            });
+        }
+        if self.mode == "strict" && !self.require_process_confinement {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("mode strict exige require_process_confinement = true"),
+            });
+        }
+        for cap in &self.required_capabilities {
+            if !matches!(
+                cap.as_str(),
+                "filesystem_write_scoping"
+                    | "forbidden_paths_read_deny"
+                    | "network_egress_proxy_only"
+                    | "clean_environment"
+                    | "subprocess_inheritance"
+            ) {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from("capacité d'isolation inconnue en v1.1"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Résolution d'approbation humaine Phase 2 structurée dans [`GuardEvaluateRequestV1_1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalResolutionV1_1 {
+    /// Identifiant unique du reçu d'approbation (`C15`).
+    pub approval_id: String,
+    /// Identifiant exact (`evaluation_id`) retourné par AI-Guard lors de la Phase 1 (`RequireApproval`).
+    pub previous_evaluation_id: String,
+    /// Décision humaine fermée (`"approved"` ou `"denied"`).
+    pub decision: String,
+    /// Identifiant de l'opérateur humain ayant tranché.
+    pub actor_id: String,
+    /// Horodatage UTC (> 0) de la décision en millisecondes.
+    pub decided_at_ms: i64,
+    /// Justification optionnelle expurgée (`<= 512` octets ; omise si vide/blanche).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Empreinte canonique RFC 8785 (`sha256:...`) de la décision d'approbation.
+    pub approval_digest: String,
+}
+
+impl ApprovalResolutionV1_1 {
+    fn from_broker(
+        request_previous_eval_id: Option<&str>,
+        approval: &GuardApprovalResolution,
+    ) -> Result<Self, GuardAdapterError> {
+        if let Some(req_prev) = request_previous_eval_id
+            && req_prev != approval.previous_evaluation_id
+        {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from(
+                    "previous_evaluation_id discordant entre GuardEvaluateRequest et approval_resolution",
+                ),
+            });
+        }
+        let note = approval
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let wire = Self {
+            approval_id: approval.approval_id.clone(),
+            previous_evaluation_id: approval.previous_evaluation_id.clone(),
+            decision: approval.decision.as_wire_str().to_owned(),
+            actor_id: approval.actor_id.as_str().to_owned(),
+            decided_at_ms: approval.decided_at_ms.as_i64(),
+            note,
+            approval_digest: approval.approval_digest.as_prefixed_str(),
+        };
+        wire.validate()?;
+        Ok(wire)
+    }
+
+    fn validate(&self) -> Result<(), GuardAdapterError> {
+        validate_non_empty_wire_field("approval_id", &self.approval_id, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field(
+            "previous_evaluation_id",
+            &self.previous_evaluation_id,
+            MAX_WIRE_STR_LEN,
+        )?;
+        validate_non_empty_wire_field("approval.actor_id", &self.actor_id, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field(
+            "approval.approval_digest",
+            &self.approval_digest,
+            MAX_WIRE_STR_LEN,
+        )?;
+        if !matches!(self.decision.as_str(), "approved" | "denied") {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("approval_resolution.decision invalide"),
+            });
+        }
+        if self.decided_at_ms <= 0 {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("approval_resolution.decided_at_ms doit être > 0"),
+            });
+        }
+        check_no_sensitive_text("approval_id", &self.approval_id)?;
+        check_no_sensitive_text("previous_evaluation_id", &self.previous_evaluation_id)?;
+        check_no_sensitive_text("approval_actor_id", &self.actor_id)?;
+        check_no_sensitive_text("approval_digest", &self.approval_digest)?;
+        if let Some(note) = &self.note {
+            validate_non_empty_wire_field("approval_note", note, MAX_WIRE_STR_LEN)?;
+            check_no_sensitive_text("approval_note", note)?;
+        }
+        Ok(())
+    }
+}
+
+/// Requête JSON structurée envoyée à `POST /v1/evaluate` sous `unleash.guard.v1.1` (`ADR-25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardEvaluateRequestV1_1 {
+    /// Version de schéma négociée (`unleash.guard.v1.1`).
+    pub schema_version: String,
+    /// Identifiant unique de requête HTTP.
+    pub request_id: String,
+    /// Identifiant d'évaluation durable côté broker Unleash.
+    pub authorization_evaluation_id: String,
+    /// Identifiant durable de l'action.
+    pub action_id: ActionId,
+    /// Classe d'effet fermée de l'action.
+    pub action_kind: String,
+    /// Verbe typé de l'action (`<= 128` octets).
+    pub verb: String,
+    /// Sujet structuré et authentifié (jamais dupliqué dans `attributes`).
+    pub subject: SubjectV1_1,
+    /// Périmètre cible normalisé.
+    pub target_scope: String,
+    /// Liste bornée (<= 64) des références de ressources expurgées.
+    pub resources: Vec<String>,
+    /// Nombre total réel de ressources déclarées (peut dépasser `resources.len()` si > 64).
+    pub resource_count: u64,
+    /// Digest canonique de la politique engagée.
+    pub policy_digest: String,
+    /// Digest canonique de l'intention d'action.
+    pub intent_digest: String,
+    /// Échéance limite UTC en millisecondes (> 0).
+    pub action_deadline_ms: i64,
+    /// Exigences d'isolation OS structurées.
+    pub isolation_requirements: IsolationRequirementsV1_1,
+    /// Résolution d'approbation humaine en Phase 2 (`None` en Phase 1).
+    #[serde(default)]
+    pub approval_resolution: Option<ApprovalResolutionV1_1>,
+    /// Attributs complémentaires sans aucune clé d'identité de sujet.
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl GuardEvaluateRequestV1_1 {
+    /// Projette et valide une [`BrokerGuardEvaluateRequest`] au format `unleash.guard.v1.1`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError`] si un champ viole les bornes v1.1 ou contient un secret.
+    pub fn from_broker_request(
+        req: &BrokerGuardEvaluateRequest,
+        schema_version: &str,
+        request_id: String,
+        mapping_profile_id: &str,
+    ) -> Result<Self, GuardAdapterError> {
+        let subject = SubjectV1_1::from_broker_subject(&req.subject)?;
+        let target_scope = format_target_scope(req);
+        let policy_digest = compute_policy_digest(req, mapping_profile_id)?;
+        let isolation_requirements =
+            IsolationRequirementsV1_1::from_broker(&req.isolation_requirements);
+        let approval_resolution = req
+            .approval_resolution
+            .as_ref()
+            .map(|approval| {
+                ApprovalResolutionV1_1::from_broker(req.previous_evaluation_id.as_deref(), approval)
+            })
+            .transpose()?;
+
+        let mut resources = Vec::with_capacity(req.resource_refs.len().min(MAX_WIRE_RESOURCES));
+        for (idx, resource) in req.resource_refs.iter().enumerate() {
+            let field = format!("resource_ref_{idx}");
+            check_no_sensitive_text(&field, resource)?;
+            if resources.len() < MAX_WIRE_RESOURCES {
+                resources.push(resource.clone());
+            }
+        }
+        let resource_count = u64::try_from(req.resource_refs.len()).map_err(|_| {
+            GuardAdapterError::InvalidRequest {
+                reason: String::from("resource_count hors plage u64"),
+            }
+        })?;
+
+        let mut attributes = BTreeMap::new();
+        if let Some(skill) = &req.subject.skill_version {
+            if skill.skill_id.trim().is_empty() || skill.version == 0 {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from(
+                        "skill_version exige un skill_id non vide et une version > 0",
+                    ),
+                });
+            }
+            attributes.insert(String::from("skill_id"), skill.skill_id.clone());
+            attributes.insert(String::from("skill_version"), skill.version.to_string());
+        }
+
+        let wire_req = Self {
+            schema_version: schema_version.to_owned(),
+            request_id,
+            authorization_evaluation_id: req.evaluation_id.to_string(),
+            action_id: req.action_id,
+            action_kind: req.effects_class.as_str().to_owned(),
+            verb: req.verb.clone(),
+            subject,
+            target_scope,
+            resources,
+            resource_count,
+            policy_digest,
+            intent_digest: req.payload_digest.as_prefixed_str(),
+            action_deadline_ms: req.action_deadline.as_i64(),
+            isolation_requirements,
+            approval_resolution,
+            attributes,
+        };
+        wire_req.validate()?;
+        Ok(wire_req)
+    }
+
+    /// Valide strictement tous les champs structurés, l'absence de secrets et l'absence de
+    /// clés de sujet dupliquées dans `attributes`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError`] en cas de champ invalide, hors bornes ou sensible.
+    pub fn validate(&self) -> Result<(), GuardAdapterError> {
+        validate_non_empty_wire_field("schema_version", &self.schema_version, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("request_id", &self.request_id, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field(
+            "authorization_evaluation_id",
+            &self.authorization_evaluation_id,
+            MAX_WIRE_STR_LEN,
+        )?;
+        validate_non_empty_wire_field("action_kind", &self.action_kind, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("verb", &self.verb, MAX_WIRE_VERB_LEN)?;
+        validate_non_empty_wire_field("target_scope", &self.target_scope, MAX_ATTRIBUTE_VALUE_LEN)?;
+        validate_non_empty_wire_field("policy_digest", &self.policy_digest, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("intent_digest", &self.intent_digest, MAX_WIRE_STR_LEN)?;
+        if self.action_deadline_ms <= 0 {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("action_deadline_ms doit être > 0 en v1.1"),
+            });
+        }
+        check_no_sensitive_text("action_kind", &self.action_kind)?;
+        check_no_sensitive_text("verb", &self.verb)?;
+        check_no_sensitive_text("target_scope", &self.target_scope)?;
+        check_no_sensitive_text("policy_digest", &self.policy_digest)?;
+        check_no_sensitive_text("intent_digest", &self.intent_digest)?;
+
+        self.subject.validate()?;
+        self.isolation_requirements.validate()?;
+        if let Some(approval) = &self.approval_resolution {
+            approval.validate()?;
+        }
+
+        if self.resources.len() > MAX_WIRE_RESOURCES {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("resources dépasse le plafond de 64 éléments en v1.1"),
+            });
+        }
+        let visible = u64::try_from(self.resources.len()).unwrap_or(u64::MAX);
+        if self.resource_count < visible {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("resource_count inférieur à resources.len()"),
+            });
+        }
+        for (idx, resource) in self.resources.iter().enumerate() {
+            let field = format!("resources[{idx}]");
+            validate_non_empty_wire_field(&field, resource, MAX_ATTRIBUTE_VALUE_LEN)?;
+            check_no_sensitive_text(&field, resource)?;
+        }
+
+        validate_attributes(&self.attributes)?;
+        if self.attributes.keys().any(|k| is_v1_1_subject_attr_key(k)) {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from(
+                    "clé d'identité sujet interdite dans attributes v1.1 (utiliser request.subject)",
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Entrée structurée de motif incluse dans [`GuardEvaluateResponseV1_1::reasons`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonEntryV1_1 {
+    /// Code machine normalisé du motif.
+    pub code: String,
+    /// Message lisible sans secret.
+    pub message: String,
+    /// Source de décision (`"policy"`, `"revocation"`, `"approval"`, etc.).
+    pub source: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalEvaluateResponseV1_1Payload<'a> {
+    schema_version: &'a str,
+    request_id: &'a str,
+    authorization_evaluation_id: &'a str,
+    decision: WireGuardDecision,
+    evaluation_id: &'a str,
+    policy_version: &'a str,
+    policy_revision: u64,
+    reason_code: &'a str,
+    reason_message: &'a str,
+    reasons: &'a [ReasonEntryV1_1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<i64>,
+    constraints: &'a [GuardConstraint],
+    audit_ref: &'a str,
+    request_hash: &'a str,
+}
+
+/// Réponse JSON fermée renvoyée par `POST /v1/evaluate` sous `unleash.guard.v1.1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardEvaluateResponseV1_1 {
+    /// Version de schéma attendue (`unleash.guard.v1.1`).
+    pub schema_version: String,
+    /// Identifiant de requête HTTP corrélé.
+    pub request_id: String,
+    /// Identifiant d'évaluation Unleash corrélé.
+    pub authorization_evaluation_id: String,
+    /// Décision fermée du garde (`allow`, `deny`, `require_approval`).
+    pub decision: WireGuardDecision,
+    /// Identifiant durable d'évaluation émis par AI-Guard (utilisé en Phase 2 comme `previous_evaluation_id`).
+    pub evaluation_id: String,
+    /// Version textuelle de politique appliquée.
+    pub policy_version: String,
+    /// Révision numérique de politique appliquée.
+    pub policy_revision: u64,
+    /// Code principal normalisé de décision.
+    pub reason_code: String,
+    /// Message lisible principal sans secret.
+    pub reason_message: String,
+    /// Liste structurée des motifs évalués.
+    pub reasons: Vec<ReasonEntryV1_1>,
+    /// Expiration optionnelle UTC en millisecondes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// Contraintes optionnelles attachées à `Allow`.
+    #[serde(default)]
+    pub constraints: Vec<GuardConstraint>,
+    /// Référence durable d'audit émise par AI-Guard.
+    pub audit_ref: String,
+    /// Empreinte canonique de requête calculée par AI-Guard.
+    pub request_hash: String,
+    /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl GuardEvaluateResponseV1_1 {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`) soumis à HMAC-SHA256 v1.1.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalEvaluateResponseV1_1Payload {
+            schema_version: &self.schema_version,
+            request_id: &self.request_id,
+            authorization_evaluation_id: &self.authorization_evaluation_id,
+            decision: self.decision,
+            evaluation_id: &self.evaluation_id,
+            policy_version: &self.policy_version,
+            policy_revision: self.policy_revision,
+            reason_code: &self.reason_code,
+            reason_message: &self.reason_message,
+            reasons: &self.reasons,
+            expires_at_ms: self.expires_at_ms,
+            constraints: &self.constraints,
+            audit_ref: &self.audit_ref,
+            request_hash: &self.request_hash,
+        })
+    }
+
+    /// Signe la réponse v1.1 en place avec [`GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag =
+            hmac_sha256_hex_with_domain(key, GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 v1.1 avec séparation de domaine en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_EVALUATE_RESPONSE_V1_1_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse JSON `v1.1` (zéro champ inconnu ou clé dupliquée).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("évaluation v1.1", json_str)
+    }
+}
+
+/// Bloc capacités partagé embarqué dans [`GuardHealthResponseV1_1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Closed wire DTO mirrors guard-v1 capabilities block embedded in health v1.1"
+)]
+pub struct GuardCapabilitiesBodyV1 {
+    /// Version de protocole `GuardPort` annoncée (`unleash.guard_port.v1`).
+    pub protocol_version: String,
+    /// Liste des versions de contrat HTTP prises en charge.
+    pub contract_versions: Vec<String>,
+    /// Identifiants de profils de mapping connus du service.
+    pub mapping_profiles: Vec<String>,
+    /// Profil de mapping appliqué par défaut côté garde.
+    pub default_mapping_profile: String,
+    /// Support de `POST /v1/revocations` et `GET /v1/revocations/{id}`.
+    pub supports_revocation: bool,
+    /// Support de `SuspendSubject`/`ResumeSubject` distants.
+    pub supports_suspend_resume: bool,
+    /// Support de l'exécution déléguée (`ExecuteAuthorizedAction`).
+    pub supports_execute_authorized_action: bool,
+    /// Support de la résolution d'approbation Phase 2 à distance.
+    pub supports_remote_approval: bool,
+    /// Support d'écriture distante de politique.
+    pub supports_remote_policy_write: bool,
+    /// Support de `GET /v1/policy/summary`.
+    pub supports_policy_summary: bool,
+    /// Support de `GET /v1/audit/{audit_ref}`.
+    pub supports_audit_reference: bool,
+    /// Noms des types d'obligations compris par le service.
+    pub supported_obligations: Vec<String>,
+    /// Classes d'effets prises en charge par le service.
+    pub supported_effect_classes: Vec<String>,
+    /// Délai maximal toléré en millisecondes.
+    pub max_timeout_ms: u64,
+    /// Délai recommandé en millisecondes.
+    pub recommended_timeout_ms: u64,
+}
+
+#[derive(Serialize)]
+struct CanonicalHealthResponseV1_1Payload<'a> {
+    schema_version: &'a str,
+    status: WireHealthStatus,
+    contract_version: &'a str,
+    policy_version: &'a str,
+    policy_revision: u64,
+    policy_digest: &'a str,
+    capabilities: &'a GuardCapabilitiesBodyV1,
+    checked_at_ms: i64,
+}
+
+/// Réponse JSON fermée renvoyée par `GET /v1/health` sous `unleash.guard.v1.1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardHealthResponseV1_1 {
+    /// Version de schéma de la réponse santé (`unleash.guard.v1.1`).
+    pub schema_version: String,
+    /// Statut de santé fermé.
+    pub status: WireHealthStatus,
+    /// Version de contrat supportée (`unleash.guard.v1.1`).
+    pub contract_version: String,
+    /// Version textuelle de politique côté garde.
+    pub policy_version: String,
+    /// Révision numérique de politique côté garde.
+    pub policy_revision: u64,
+    /// Empreinte canonique `sha256:...` de la politique active.
+    pub policy_digest: String,
+    /// Bloc capacités intégré à la sonde v1.1.
+    pub capabilities: GuardCapabilitiesBodyV1,
+    /// Horodatage UTC de la vérification en millisecondes.
+    pub checked_at_ms: i64,
+    /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl GuardHealthResponseV1_1 {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`) soumis à HMAC-SHA256 v1.1.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalHealthResponseV1_1Payload {
+            schema_version: &self.schema_version,
+            status: self.status,
+            contract_version: &self.contract_version,
+            policy_version: &self.policy_version,
+            policy_revision: self.policy_revision,
+            policy_digest: &self.policy_digest,
+            capabilities: &self.capabilities,
+            checked_at_ms: self.checked_at_ms,
+        })
+    }
+
+    /// Signe la réponse santé v1.1 en place avec [`GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag =
+            hmac_sha256_hex_with_domain(key, GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique v1.1 de la réponse santé.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_HEALTH_RESPONSE_V1_1_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse santé JSON `v1.1`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("santé v1.1", json_str)
     }
 }
 
@@ -1129,42 +1847,81 @@ impl WireGuardErrorResponse {
     }
 }
 
-fn project_subject_attributes(
-    subject: &unleash_action_broker::GuardSubjectSnapshot,
-    attributes: &mut BTreeMap<String, String>,
-) -> Result<(), GuardAdapterError> {
-    attributes.insert(
-        String::from("subject_kind"),
-        String::from(match subject.kind {
-            unleash_action_broker::SubjectKind::Invocation => "invocation",
-            unleash_action_broker::SubjectKind::Replay => "replay",
-            unleash_action_broker::SubjectKind::ControlPlane => "control_plane",
-        }),
-    );
-    attributes.insert(
-        String::from("principal_id"),
-        subject.principal_id.as_str().to_owned(),
-    );
-    attributes.insert(String::from("cause_ref"), subject.cause_ref.clone());
+fn format_target_scope(req: &BrokerGuardEvaluateRequest) -> String {
+    let scope_prefix = req
+        .project_id
+        .map_or_else(|| String::from("global"), |pid| format!("project:{pid}"));
+    format!(
+        "{scope_prefix}|scope_rev:{}|policy_rev:{}",
+        req.scope_revision.as_u64(),
+        req.policy_revision.as_u64()
+    )
+}
 
+fn compute_policy_digest(
+    req: &BrokerGuardEvaluateRequest,
+    mapping_profile_id: &str,
+) -> Result<String, GuardAdapterError> {
+    canonical_sha256(&serde_json::json!({
+        "policy_revision": req.policy_revision.as_u64(),
+        "scope_revision": req.scope_revision.as_u64(),
+        "mapping_profile_id": mapping_profile_id,
+        "isolation_requirements": req.isolation_requirements,
+    }))
+    .map_err(|e| GuardAdapterError::CanonicalizationFailed {
+        detail: e.to_string(),
+    })
+    .map(|digest| digest.as_prefixed_str())
+}
+
+const fn subject_kind_wire_str(kind: SubjectKind) -> &'static str {
+    match kind {
+        SubjectKind::Invocation => "invocation",
+        SubjectKind::Replay => "replay",
+        SubjectKind::ControlPlane => "control_plane",
+    }
+}
+
+const fn isolation_capability_wire_str(cap: IsolationCapability) -> &'static str {
+    match cap {
+        IsolationCapability::FilesystemWriteScoping => "filesystem_write_scoping",
+        IsolationCapability::ForbiddenPathsReadDeny => "forbidden_paths_read_deny",
+        IsolationCapability::NetworkEgressProxyOnly => "network_egress_proxy_only",
+        IsolationCapability::CleanEnvironment => "clean_environment",
+        IsolationCapability::SubprocessInheritance => "subprocess_inheritance",
+    }
+}
+
+fn is_v1_1_subject_attr_key(key: &str) -> bool {
+    matches!(
+        key,
+        "subject"
+            | "subject_kind"
+            | "canonical_key"
+            | "principal_id"
+            | "cause_ref"
+            | "invocation_id"
+            | "attempt_id"
+            | "replay_worker_id"
+            | "agent_id"
+            | "mission_id"
+            | "role_id"
+            | "role_version"
+    )
+}
+
+fn validate_subject_snapshot_consistency(
+    subject: &GuardSubjectSnapshot,
+) -> Result<(), GuardAdapterError> {
     match subject.kind {
-        unleash_action_broker::SubjectKind::Invocation => {
+        SubjectKind::Invocation => {
             if subject.replay_worker_id.is_some() {
                 return Err(GuardAdapterError::InvalidRequest {
                     reason: String::from("un sujet Invocation ne peut pas porter replay_worker_id"),
                 });
             }
-            if let Some(invocation_id) = subject.invocation_id {
-                attributes.insert(String::from("invocation_id"), invocation_id.to_string());
-            }
-            if let Some(attempt_id) = subject.attempt_id {
-                attributes.insert(String::from("attempt_id"), attempt_id.to_string());
-            }
-            if let Some(agent_id) = subject.agent_id {
-                attributes.insert(String::from("agent_id"), agent_id.to_string());
-            }
         }
-        unleash_action_broker::SubjectKind::Replay => {
+        SubjectKind::Replay => {
             if subject.agent_id.is_some()
                 || subject.invocation_id.is_some()
                 || subject.attempt_id.is_some()
@@ -1175,14 +1932,8 @@ fn project_subject_attributes(
                     ),
                 });
             }
-            if let Some(replay_worker_id) = subject.replay_worker_id {
-                attributes.insert(
-                    String::from("replay_worker_id"),
-                    replay_worker_id.to_string(),
-                );
-            }
         }
-        unleash_action_broker::SubjectKind::ControlPlane => {
+        SubjectKind::ControlPlane => {
             if subject.agent_id.is_some()
                 || subject.invocation_id.is_some()
                 || subject.attempt_id.is_some()
@@ -1196,15 +1947,57 @@ fn project_subject_attributes(
             }
         }
     }
+    if let Some(role) = &subject.role_version
+        && (role.role_id.trim().is_empty() || role.version == 0)
+    {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: String::from("role_version exige un role_id non vide et une version > 0"),
+        });
+    }
+    Ok(())
+}
+
+fn project_subject_attributes(
+    subject: &GuardSubjectSnapshot,
+    attributes: &mut BTreeMap<String, String>,
+) -> Result<(), GuardAdapterError> {
+    validate_subject_snapshot_consistency(subject)?;
+    attributes.insert(
+        String::from("subject_kind"),
+        subject_kind_wire_str(subject.kind).to_owned(),
+    );
+    attributes.insert(
+        String::from("principal_id"),
+        subject.principal_id.as_str().to_owned(),
+    );
+    attributes.insert(String::from("cause_ref"), subject.cause_ref.clone());
+
+    match subject.kind {
+        SubjectKind::Invocation => {
+            if let Some(invocation_id) = subject.invocation_id {
+                attributes.insert(String::from("invocation_id"), invocation_id.to_string());
+            }
+            if let Some(attempt_id) = subject.attempt_id {
+                attributes.insert(String::from("attempt_id"), attempt_id.to_string());
+            }
+            if let Some(agent_id) = subject.agent_id {
+                attributes.insert(String::from("agent_id"), agent_id.to_string());
+            }
+        }
+        SubjectKind::Replay => {
+            if let Some(replay_worker_id) = subject.replay_worker_id {
+                attributes.insert(
+                    String::from("replay_worker_id"),
+                    replay_worker_id.to_string(),
+                );
+            }
+        }
+        SubjectKind::ControlPlane => {}
+    }
     if let Some(mission_id) = subject.mission_id {
         attributes.insert(String::from("mission_id"), mission_id.to_string());
     }
     if let Some(role) = &subject.role_version {
-        if role.role_id.trim().is_empty() || role.version == 0 {
-            return Err(GuardAdapterError::InvalidRequest {
-                reason: String::from("role_version exige un role_id non vide et une version > 0"),
-            });
-        }
         attributes.insert(String::from("role_id"), role.role_id.clone());
         attributes.insert(String::from("role_version"), role.version.to_string());
     }
@@ -2184,6 +2977,61 @@ mod tests {
                 String::from("v"),
                 "admin",
             ),
+            Err(GuardAdapterError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn guard_evaluate_response_v1_1_matches_jcs_hmac_vector_and_request_rejects_dup_subject_attr() {
+        let key = b"unleash-guard-v1-test-hmac-key-0123456789abcdef";
+        let mut resp = GuardEvaluateResponseV1_1::parse_strict(
+            r#"{"schema_version":"unleash.guard.v1.1","request_id":"0193a8c0-0001-7000-8000-000000000003","authorization_evaluation_id":"0193a8c0-0006-7000-8000-000000000009","decision":"allow","evaluation_id":"0193a8c0-0006-7000-8000-000000000009","policy_version":"12","policy_revision":12,"reason_code":"POLICY_ALLOW","reason_message":"Allowed under v1.1.","reasons":[{"code":"POLICY_ALLOW","message":"Allowed under v1.1.","source":"policy"}],"expires_at_ms":1764860460000,"constraints":[],"audit_ref":"audit:tenant-a:seq:109","request_hash":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","signature_sha256":"8ad0469da76b76948559fb97615bea0f5fff7ab288cab0e8878c78743470bbf7"}"#,
+        )
+        .unwrap();
+        assert!(resp.verify_hmac(key).is_ok());
+        let expected_sig = resp.signature_sha256.clone();
+        resp.sign_hmac(key).unwrap();
+        assert_eq!(resp.signature_sha256, expected_sig);
+
+        let mut req = GuardEvaluateRequestV1_1 {
+            schema_version: String::from("unleash.guard.v1.1"),
+            request_id: String::from("req-v11"),
+            authorization_evaluation_id: String::from("eval-1"),
+            action_id: ActionId::from_u128(1),
+            action_kind: String::from("local_write"),
+            verb: String::from("fs.write"),
+            subject: SubjectV1_1 {
+                kind: String::from("control_plane"),
+                canonical_key: String::from("principal:alice"),
+                principal_id: String::from("alice"),
+                cause_ref: String::from("cmd:1"),
+                invocation_id: None,
+                attempt_id: None,
+                replay_worker_id: None,
+                agent_id: None,
+                mission_id: None,
+                role_id: None,
+                role_version: None,
+            },
+            target_scope: String::from("global|scope_rev:1|policy_rev:1"),
+            resources: vec![String::from("/workspace/a.txt")],
+            resource_count: 1,
+            policy_digest: format!("sha256:{}", "a".repeat(64)),
+            intent_digest: format!("sha256:{}", "b".repeat(64)),
+            action_deadline_ms: 1_767_225_900_000,
+            isolation_requirements: IsolationRequirementsV1_1 {
+                mode: String::from("standard"),
+                require_process_confinement: false,
+                required_capabilities: Vec::new(),
+            },
+            approval_resolution: None,
+            attributes: BTreeMap::new(),
+        };
+        assert!(req.validate().is_ok());
+        req.attributes
+            .insert(String::from("principal_id"), String::from("alice"));
+        assert!(matches!(
+            req.validate(),
             Err(GuardAdapterError::InvalidRequest { .. })
         ));
     }
