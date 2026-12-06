@@ -207,7 +207,7 @@ impl ManagedWorkers {
                     return Ok(());
                 }
             };
-            run_worker(
+            Box::pin(run_worker(
                 store,
                 (*admission).clone(),
                 executable,
@@ -217,7 +217,7 @@ impl ManagedWorkers {
                 move |start| {
                     let _ = reply.send(Ok(InvocationWorkerStep::Admitted { admission, start }));
                 },
-            )
+            ))
             .await
         })
         .await?
