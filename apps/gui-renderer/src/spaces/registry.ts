@@ -407,7 +407,7 @@ export const PARITY_GROUPS: readonly ParityGroupDefinition[] = [
     id: "PAR-WORKFLOWS-03",
     spaceId: "workflows",
     component: "WorkflowsSpace",
-    title: "Normalisation, validation et diagnostics AST",
+    title: "Normalisation, validation et diagnostics du workflow",
     operations: mapOps([
       ["GetWorkflowValidation", "query"],
       ["NormalizeWorkflowDraft", "command"],

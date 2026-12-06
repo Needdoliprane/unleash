@@ -75,7 +75,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
         const cur = entry as Record<string, unknown>;
         return [
           {
-            stepId: typeof cur.step_id === "string" ? cur.step_id : "for_each",
+            stepId: typeof cur.step_id === "string" ? cur.step_id : "étape",
             nextIndex: typeof cur.next_index === "number" ? cur.next_index : 0,
             itemCount: typeof cur.item_count === "number" ? cur.item_count : 0,
             phase: typeof cur.phase === "string" ? cur.phase : "running",
@@ -459,7 +459,7 @@ function RunDetail({
             </dd>
             {detail.forEachCursors.length > 0 ? (
               <>
-                <dt>Progression (for_each)</dt>
+                <dt>Progression par élément</dt>
                 <dd data-testid="run-foreach-progress">
                   {detail.forEachCursors.map((c) => (
                     <div key={c.stepId}>

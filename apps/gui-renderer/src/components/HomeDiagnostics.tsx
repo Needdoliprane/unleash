@@ -50,7 +50,10 @@ export function HomeDiagnostics(props: DiagnosticsProps) {
     >
       <summary>État du système et activité détaillée</summary>
       {opened ? (
-        <SpaceErrorBoundary spaceLabel="le diagnostic système">
+        <SpaceErrorBoundary
+          spaceLabel="le diagnostic système"
+          resetKey={`${props.projectId ?? "all"}/${props.workspace?.id ?? "project"}`}
+        >
           <Suspense fallback={<Skeleton variant="space" label="Ouverture du diagnostic…" />}>
             <HomeDiagnosticsContents
               key={`${props.projectId ?? "all"}/${props.workspace?.id ?? "project"}`}

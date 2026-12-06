@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, isTransportDisconnectError } from "../App";
@@ -8,12 +8,20 @@ import { HomeConnectionNotice } from "../components/HomeConnectionNotice";
 import { InspectorPanel } from "../components/InspectorPanel";
 import { Skeleton } from "../components/Skeleton";
 import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
-import { THEME_PREFERENCE_KEY, writeThemePreference } from "../ipc/uiPreferences";
+import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import {
+  THEME_PREFERENCE_KEY,
+  writeShortcutModePreference,
+  writeThemePreference,
+  writeUiScalePreference,
+} from "../ipc/uiPreferences";
 import { OverviewSpace } from "../spaces/OverviewSpace";
 import { DisplaySettings } from "../spaces/settings/DisplaySettings";
 import { FixtureTransport } from "../test/fixtureTransport";
 import appCssRaw from "virtual:app-css";
+import hierarchyPanelCssRaw from "virtual:hierarchy-panel-css";
 import tokensCssRaw from "virtual:tokens-css";
+import workflowGraphCssRaw from "virtual:workflow-graph-css";
 
 const PROJECT_ID = "00000000-0000-4000-8000-000000000a01";
 const PROFILE_ID = "00000000-0000-4000-8000-000000000b01";
@@ -108,12 +116,126 @@ describe("Lot 3 — Correctifs architecture & modernisation UI 2026", () => {
     expect(document.documentElement).toHaveAttribute("data-theme", "dark");
   });
 
-  it("DisplaySettings expose le sélecteur de thème clair / sombre / système", async () => {
+  it("DisplaySettings expose le sélecteur de thème clair / sombre / système et se synchronise sur changement externe", async () => {
     const user = userEvent.setup();
     render(<DisplaySettings />);
     const select = screen.getByRole("combobox", { name: "Thème de l'interface" });
     await user.selectOptions(select, "dark");
     expect(window.localStorage.getItem(THEME_PREFERENCE_KEY)).toBe("dark");
+    expect(select).toHaveValue("dark");
+
+    act(() => {
+      writeThemePreference("light");
+      writeUiScalePreference(125);
+      writeShortcutModePreference("alt_modifier");
+    });
+
+    expect(select).toHaveValue("light");
+    expect(screen.getByRole("combobox", { name: "Taille du texte de l'interface" })).toHaveValue(
+      "125",
+    );
+    expect(screen.getByRole("combobox", { name: "Raccourcis clavier des espaces" })).toHaveValue(
+      "alt_modifier",
+    );
+  });
+
+  it("SpaceErrorBoundary se réinitialise automatiquement lorsque resetKey change", () => {
+    let shouldThrow = true;
+    function ConditionalCrash() {
+      if (shouldThrow) throw new Error("Crash transitoire");
+      return <p>Vue rétablie via resetKey</p>;
+    }
+
+    const { rerender } = render(
+      <SpaceErrorBoundary spaceLabel="le diagnostic" resetKey="proj-a">
+        <ConditionalCrash />
+      </SpaceErrorBoundary>,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Crash transitoire/);
+
+    shouldThrow = false;
+    rerender(
+      <SpaceErrorBoundary spaceLabel="le diagnostic" resetKey="proj-b">
+        <ConditionalCrash />
+      </SpaceErrorBoundary>,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Vue rétablie via resetKey")).toBeVisible();
+  });
+
+  it("WorkflowGraph place la barre de zoom flottante dans .workflow-graph-stage et utilise les vrais WorkflowNodeKind en CSS", () => {
+    const { container } = render(
+      <WorkflowGraph
+        title="Graphe de test"
+        graph={{
+          nodes: [
+            { id: "n1", label: "Entrée", kind: "input", column: 0, row: 0 },
+            { id: "n2", label: "Condition", kind: "choice", column: 1, row: 0 },
+            { id: "n3", label: "Sortie", kind: "output", column: 2, row: 0 },
+          ],
+          edges: [
+            { from: "n1", to: "n2", label: "Début" },
+            { from: "n2", to: "n3", label: "Fin" },
+          ],
+        }}
+      />,
+    );
+    const stage = container.querySelector(".workflow-graph-stage");
+    expect(stage).not.toBeNull();
+    expect(stage?.querySelector(".workflow-graph-toolbar")).not.toBeNull();
+    expect(workflowGraphCssRaw).not.toContain('[data-kind="trigger"]');
+    expect(workflowGraphCssRaw).not.toContain('[data-kind="condition"]');
+    expect(workflowGraphCssRaw).not.toContain('[data-kind="for_each"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="input"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="choice"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="decision"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="loop"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="output"]');
+    expect(workflowGraphCssRaw).toContain('[data-kind="fail"]');
+    expect(workflowGraphCssRaw).toContain("@media (max-width: 480px)");
+    expect(workflowGraphCssRaw).not.toMatch(/\.workflow-graph-node:hover\s*\{[^}]*\bborder-color:/);
+    expect(workflowGraphCssRaw).not.toMatch(
+      /\.workflow-graph-node\[aria-pressed="true"\]\s*\{[^}]*\bborder-color:/,
+    );
+    expect(hierarchyPanelCssRaw).toContain('[data-agent-level="N+2"]');
+    expect(hierarchyPanelCssRaw).toContain('[data-agent-level="N+1"]');
+    expect(hierarchyPanelCssRaw).toContain('[data-agent-level="N"]');
+    expect(hierarchyPanelCssRaw).not.toMatch(
+      /\.hierarchy-node\[aria-pressed="true"\]\s*\{[^}]*\bborder-color:/,
+    );
+  });
+
+  it("WorkflowGraph Ajuster à la vue déduit la marge réservée à la barre flottante", async () => {
+    const user = userEvent.setup();
+    render(
+      <WorkflowGraph
+        title="Graphe ajusté"
+        graph={{
+          nodes: [
+            { id: "n1", label: "Haut", kind: "input", column: 0, row: 0 },
+            { id: "n2", label: "Milieu", kind: "choice", column: 0, row: 1 },
+            { id: "n3", label: "Bas", kind: "output", column: 0, row: 2 },
+          ],
+          edges: [
+            { from: "n1", to: "n2", label: "Début" },
+            { from: "n2", to: "n3", label: "Fin" },
+          ],
+        }}
+      />,
+    );
+    const canvas = screen.getByRole("group", {
+      name: "Surface du graphe, défilement horizontal et vertical",
+    });
+    Object.defineProperty(canvas, "clientWidth", { value: 1200, configurable: true });
+    Object.defineProperty(canvas, "clientHeight", { value: 360, configurable: true });
+    canvas.style.paddingBottom = "68px";
+    await user.click(screen.getByRole("button", { name: "Ajuster à la vue" }));
+    const reset = screen.getByRole("button", { name: "Réinitialiser la vue du graphe" });
+    const pctMatch = /(\d+(?:,\d+)?)\s*%/.exec(reset.textContent);
+    expect(pctMatch).not.toBeNull();
+    const pct = Number((pctMatch?.[1] ?? "100").replace(",", "."));
+    // Without subtracting 68px padding, (360-8)/364 = 96.7%; with 68px subtracted, (292-8)/364 = 78.0%.
+    expect(pct).toBeLessThan(85);
   });
 
   it("TopBar ferme le popover de connexion sur clic extérieur et affiche ⌘K sur macOS", async () => {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   readShortcutModePreference,
   readThemePreference,
   readUiScalePreference,
+  UI_PREFERENCES_CHANGED_EVENT,
   writeShortcutModePreference,
   writeThemePreference,
   writeUiScalePreference,
@@ -21,6 +22,20 @@ export function DisplaySettings() {
     readShortcutModePreference(),
   );
   const [uiScale, setUiScale] = useState<UiScalePercent>(() => readUiScalePreference());
+
+  useEffect(() => {
+    const syncPreferences = (): void => {
+      setThemePref(readThemePreference() ?? "system");
+      setShortcutMode(readShortcutModePreference());
+      setUiScale(readUiScalePreference());
+    };
+    window.addEventListener(UI_PREFERENCES_CHANGED_EVENT, syncPreferences);
+    window.addEventListener("storage", syncPreferences);
+    return () => {
+      window.removeEventListener(UI_PREFERENCES_CHANGED_EVENT, syncPreferences);
+      window.removeEventListener("storage", syncPreferences);
+    };
+  }, []);
 
   return (
     <section

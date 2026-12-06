@@ -312,7 +312,10 @@ export function OverviewSpace({
       )}
 
       {showGuidedSetup ? (
-        <SpaceErrorBoundary spaceLabel="l’assistant d’automatisation">
+        <SpaceErrorBoundary
+          spaceLabel="l’assistant d’automatisation"
+          resetKey={`${projectId ?? "all"}/${resumeDraftTarget?.draftId ?? "new"}`}
+        >
           <Suspense
             fallback={
               <Skeleton variant="space" label="Chargement de l’assistant d’automatisation…" />

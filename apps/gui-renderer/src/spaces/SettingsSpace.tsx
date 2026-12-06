@@ -109,7 +109,10 @@ export function SettingsSpace({
           {security === "guard_isolation" ? <GuardSettings transport={transport} /> : null}
           {security === "secrets" ? <NativeSecretsSettings transport={transport} /> : null}
           {security === "connectors" ? (
-            <SpaceErrorBoundary spaceLabel="les connecteurs">
+            <SpaceErrorBoundary
+              spaceLabel="les connecteurs"
+              resetKey={`${selectedCategory}/${security}`}
+            >
               <Suspense fallback={<Skeleton variant="space" label="Chargement des connecteurs…" />}>
                 <ConnectorsSpace transport={transport} />
               </Suspense>

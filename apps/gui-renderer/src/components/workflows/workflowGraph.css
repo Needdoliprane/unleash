@@ -27,14 +27,33 @@
   margin-top: var(--space-1);
 }
 
-.workflow-graph-toolbar {
+.workflow-graph-header-actions {
   display: inline-flex;
   flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.workflow-graph-stage {
+  position: relative;
+  min-width: 0;
+}
+
+.workflow-graph-toolbar {
+  position: absolute;
+  inset-block-end: var(--space-3);
+  inset-inline-end: var(--space-3);
+  z-index: 2;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: calc(100% - var(--space-5));
   gap: var(--space-1);
   padding: var(--space-1);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface-subtle);
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--color-surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-overlay);
 }
 
 .workflow-graph-toolbar .control-button {
@@ -49,8 +68,9 @@
 .workflow-graph-canvas {
   position: relative;
   min-width: 0;
-  min-height: 180px;
+  min-height: 220px;
   max-height: min(60vh, 480px);
+  padding-block-end: 68px;
   overflow: auto;
   overscroll-behavior: contain;
   border-block-start: 1px solid var(--color-border);
@@ -61,6 +81,19 @@
   );
   background-size: 16px 16px;
   cursor: grab;
+}
+
+@media (max-width: 480px) {
+  .workflow-graph-toolbar {
+    position: static;
+    width: fit-content;
+    max-width: calc(100% - var(--space-4));
+    margin: var(--space-2) var(--space-3) var(--space-2) auto;
+  }
+
+  .workflow-graph-canvas {
+    padding-block-end: var(--space-3);
+  }
 }
 
 .workflow-graph-canvas:active {
@@ -116,6 +149,7 @@
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--color-border);
+  border-top: 3px solid var(--color-control-border);
   border-radius: var(--radius-panel);
   background: var(--color-surface);
   box-shadow: var(--shadow-card);
@@ -130,24 +164,41 @@
     box-shadow var(--transition-fast);
 }
 
-.workflow-graph-node[data-kind="trigger"],
+.workflow-graph-node[data-kind="input"],
 .workflow-graph-node[data-kind="run"] {
-  border-top: 2px solid var(--color-accent-border);
+  border-top-color: var(--color-accent-border);
 }
 
-.workflow-graph-node[data-kind="condition"],
-.workflow-graph-node[data-kind="for_each"],
-.workflow-graph-node[data-kind="loop"] {
-  border-top: 2px solid var(--ovpt-focus);
+.workflow-graph-node[data-kind="choice"],
+.workflow-graph-node[data-kind="decision"],
+.workflow-graph-node[data-kind="loop"],
+.workflow-graph-node[data-kind="parallel"] {
+  border-top-color: var(--ovpt-focus);
+}
+
+.workflow-graph-node[data-kind="task"],
+.workflow-graph-node[data-kind="action"],
+.workflow-graph-node[data-kind="sequence"] {
+  border-top-color: var(--color-control-border);
+}
+
+.workflow-graph-node[data-kind="output"] {
+  border-top-color: var(--color-success);
+}
+
+.workflow-graph-node[data-kind="fail"] {
+  border-top-color: var(--color-danger);
 }
 
 .workflow-graph-node:hover {
   background: var(--color-surface-subtle);
-  border-color: var(--color-control-border);
+  border-inline-color: var(--color-control-border);
+  border-block-end-color: var(--color-control-border);
 }
 
 .workflow-graph-node[aria-pressed="true"] {
-  border-color: var(--color-accent-border);
+  border-inline-color: var(--color-accent-border);
+  border-block-end-color: var(--color-accent-border);
   box-shadow: inset 0 0 0 1px var(--color-accent-border);
 }
 
@@ -304,7 +355,8 @@
   [data-state="in_flight"],
   [data-active="true"]
 ) {
-  border-color: var(--color-success);
+  border-inline-color: var(--color-success);
+  border-block-end-color: var(--color-success);
   box-shadow: inset 3px 0 var(--color-success);
 }
 .workflow-graph-node:is(
@@ -312,10 +364,12 @@
   [data-state="observed_failure"],
   [data-state="outcome_unknown"]
 ) {
-  border-color: var(--color-danger);
+  border-inline-color: var(--color-danger);
+  border-block-end-color: var(--color-danger);
 }
 .workflow-graph-node[data-approval="true"] {
-  border-color: var(--color-attention);
+  border-inline-color: var(--color-attention);
+  border-block-end-color: var(--color-attention);
   box-shadow: inset 3px 0 var(--color-attention);
 }
 .workflow-graph-observation {

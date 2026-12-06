@@ -750,7 +750,7 @@ export function App({
   const handleRefreshAstFromHost = async (): Promise<void> => {
     const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
     setDemoReportAstOverride(parsed);
-    setLiveStatus(`AST Markdown recalculé côté hôte (${String(parsed.total_nodes)} nœuds)`);
+    setLiveStatus(`Rendu Markdown actualisé côté hôte (${String(parsed.total_nodes)} blocs)`);
   };
 
   const projectsError = connectedProjectsDir.projectsRead.state === "error";
@@ -808,7 +808,7 @@ export function App({
                         void handleRefreshAstFromHost();
                       }}
                     >
-                      Rafraîchir AST Rust
+                      Actualiser le rendu
                     </Button>
                   </>
                 ) : (

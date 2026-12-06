@@ -8,7 +8,12 @@ export default defineConfig({
     {
       name: "virtual-styles-raw",
       resolveId(id) {
-        if (id === "virtual:tokens-css" || id === "virtual:app-css") {
+        if (
+          id === "virtual:tokens-css" ||
+          id === "virtual:app-css" ||
+          id === "virtual:workflow-graph-css" ||
+          id === "virtual:hierarchy-panel-css"
+        ) {
           return `\0${id}`;
         }
         return null;
@@ -19,6 +24,12 @@ export default defineConfig({
         }
         if (id === "\0virtual:app-css") {
           return `export default ${JSON.stringify(readFileSync(new URL("./src/styles/app.css", import.meta.url), "utf8"))};`;
+        }
+        if (id === "\0virtual:workflow-graph-css") {
+          return `export default ${JSON.stringify(readFileSync(new URL("./src/components/workflows/workflowGraph.css", import.meta.url), "utf8"))};`;
+        }
+        if (id === "\0virtual:hierarchy-panel-css") {
+          return `export default ${JSON.stringify(readFileSync(new URL("./src/components/HierarchyPanel.css", import.meta.url), "utf8"))};`;
         }
         return null;
       },

@@ -1143,7 +1143,7 @@ export function WorkflowDraftsSection({
               });
             }}
           >
-            Normaliser AST
+            Normaliser le brouillon
           </Button>
           <Button
             className="control-button"

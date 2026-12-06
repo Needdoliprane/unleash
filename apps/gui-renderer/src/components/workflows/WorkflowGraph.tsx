@@ -542,97 +542,9 @@ export function WorkflowGraph({
           <h3 id={`${id}-title`}>{title}</h3>
           {description ? <p className="space-muted">{description}</p> : null}
         </div>
-        <div className="workflow-graph-toolbar" role="group" aria-label="Zoom du graphe">
-          <Button
-            className="control-button"
-            isDisabled={zoom <= 0.2}
-            aria-label="Réduire le graphe"
-            onPress={() => {
-              setFitLimit(null);
-              setZoom((level) => Math.max(0.2, level - 0.2));
-            }}
-          >
-            −
-          </Button>
-          <Button
-            className="control-button"
-            aria-label="Réinitialiser la vue du graphe"
-            onPress={() => {
-              setFitLimit(null);
-              setZoom(1);
-              if (scroller.current) {
-                scroller.current.scrollLeft = 0;
-                scroller.current.scrollTop = 0;
-              }
-            }}
-          >
-            {new Intl.NumberFormat("fr", { maximumFractionDigits: 2 }).format(zoom * 100)} %
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={zoom >= 2}
-            aria-label="Agrandir le graphe"
-            onPress={() => {
-              setFitLimit(null);
-              setZoom((level) => Math.min(2, level + 0.2));
-            }}
-          >
-            +
-          </Button>
-          <Button
-            className="control-button"
-            onPress={() => {
-              const surface = scroller.current;
-              if (!surface) return;
-              const requested = Math.min(
-                1,
-                (surface.clientWidth - 8) / width,
-                (surface.clientHeight - 8) / height,
-              );
-              const fitted = Math.max(0.2, requested);
-              const active = graph.nodes.find(
-                (node) =>
-                  node.kind !== "input" &&
-                  node.kind !== "output" &&
-                  [
-                    "running",
-                    "queued",
-                    "ready",
-                    "waiting_evidence",
-                    "awaiting_decision",
-                    "blocked",
-                    "dispatched",
-                    "awaiting_observation",
-                    "outcome_unknown",
-                  ].includes(node.state ?? ""),
-              );
-              const anchor = selectedNode ?? active ?? graph.nodes[0];
-              const limited = requested < 0.2 && anchor !== undefined;
-              setFitLimit(limited ? anchor.label : null);
-              setZoom(fitted);
-              const point = anchor ? position(anchor, textScale) : { x: 0, y: 0 };
-              setFitAnchor({
-                left: limited
-                  ? Math.max(
-                      0,
-                      point.x * fitted -
-                        Math.max(0, (surface.clientWidth - NODE_WIDTH * textScale * fitted) / 2),
-                    )
-                  : 0,
-                top: limited
-                  ? Math.max(
-                      0,
-                      point.y * fitted -
-                        Math.max(0, (surface.clientHeight - NODE_HEIGHT * textScale * fitted) / 2),
-                    )
-                  : 0,
-              });
-            }}
-          >
-            Ajuster à la vue
-          </Button>
-          {toolbarActions}
-        </div>
+        {toolbarActions ? (
+          <div className="workflow-graph-header-actions">{toolbarActions}</div>
+        ) : null}
       </div>
       <p className="workflow-graph-legend">
         Flèches pour parcourir · Entrée pour inspecter · Échap pour fermer
@@ -662,192 +574,289 @@ export function WorkflowGraph({
         </p>
       ) : null}
       <div className="workflow-graph-layout" data-inspecting={inspectorOpen}>
-        {/* The scrollable canvas implements arrow-key and pointer panning. */}
-        {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-        <div
-          className="workflow-graph-canvas"
-          ref={scroller}
-          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- La surface défilable se parcourt avec les flèches.
-          tabIndex={0}
-          role="group"
-          aria-label="Surface du graphe, défilement horizontal et vertical"
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            const offset = {
-              ArrowLeft: [-80, 0],
-              ArrowRight: [80, 0],
-              ArrowUp: [0, -80],
-              ArrowDown: [0, 80],
-            }[event.key];
-            if (!offset) return;
-            event.preventDefault();
-            event.currentTarget.scrollLeft += offset[0] ?? 0;
-            event.currentTarget.scrollTop += offset[1] ?? 0;
-          }}
-          onPointerUp={(event) => {
-            if (!drag.current) return;
-            drag.current = null;
-            const surface = event.currentTarget as Partial<
-              Pick<HTMLDivElement, "hasPointerCapture" | "releasePointerCapture">
-            >;
-            if (surface.hasPointerCapture?.(event.pointerId))
-              surface.releasePointerCapture?.(event.pointerId);
-          }}
-          onPointerDown={beginPan}
-          onPointerMove={moveCanvas}
-          onLostPointerCapture={() => {
-            drag.current = null;
-          }}
-        >
+        <div className="workflow-graph-stage">
+          {/* The scrollable canvas implements arrow-key and pointer panning. */}
+          {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
           <div
-            className="workflow-graph-zoom"
-            style={{ width: width * zoom, height: height * zoom }}
+            className="workflow-graph-canvas"
+            ref={scroller}
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- La surface défilable se parcourt avec les flèches.
+            tabIndex={0}
+            role="group"
+            aria-label="Surface du graphe, défilement horizontal et vertical"
+            onKeyDown={(event) => {
+              if (event.target !== event.currentTarget) return;
+              const offset = {
+                ArrowLeft: [-80, 0],
+                ArrowRight: [80, 0],
+                ArrowUp: [0, -80],
+                ArrowDown: [0, 80],
+              }[event.key];
+              if (!offset) return;
+              event.preventDefault();
+              event.currentTarget.scrollLeft += offset[0] ?? 0;
+              event.currentTarget.scrollTop += offset[1] ?? 0;
+            }}
+            onPointerUp={(event) => {
+              if (!drag.current) return;
+              drag.current = null;
+              const surface = event.currentTarget as Partial<
+                Pick<HTMLDivElement, "hasPointerCapture" | "releasePointerCapture">
+              >;
+              if (surface.hasPointerCapture?.(event.pointerId))
+                surface.releasePointerCapture?.(event.pointerId);
+            }}
+            onPointerDown={beginPan}
+            onPointerMove={moveCanvas}
+            onLostPointerCapture={() => {
+              drag.current = null;
+            }}
           >
             <div
-              className="workflow-graph-plane"
-              style={{ width, height, transform: `scale(${String(zoom)})` }}
+              className="workflow-graph-zoom"
+              style={{ width: width * zoom, height: height * zoom }}
             >
-              <svg
-                className="workflow-graph-edges"
-                width={width}
-                height={height}
-                aria-label="Liaisons du workflow"
+              <div
+                className="workflow-graph-plane"
+                style={{ width, height, transform: `scale(${String(zoom)})` }}
               >
-                <defs>
-                  <marker
-                    id={marker}
-                    viewBox="0 0 8 8"
-                    refX={7}
-                    refY={4}
-                    markerWidth={6}
-                    markerHeight={6}
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M0 0L8 4L0 8Z" fill="currentColor" />
-                  </marker>
-                </defs>
-                <g transform={`scale(${String(textScale)})`}>
-                  {graph.edges.map((edge) => {
-                    const from = byId.get(edge.from);
-                    const to = byId.get(edge.to);
-                    if (!from || !to) return null;
-                    const { d, labelX, labelY } = edgePlacement(from, to, edge);
-                    const open = selectedEdge === edge;
-                    return (
-                      <g
-                        key={`${edge.from}>${edge.to}:${edge.label}`}
-                        className="workflow-graph-link"
-                        role="button"
-                        data-edge-kind={edge.bindings ? "data" : "control"}
-                        tabIndex={0}
-                        aria-label={`${from.label} → ${to.label} · ${edge.label}`}
-                        aria-pressed={open}
-                        aria-describedby={labelsReadable ? undefined : `${id}-edge-label-help`}
-                        onMouseEnter={() => {
-                          setHintEdge(edge);
-                        }}
-                        onMouseLeave={(event) => {
-                          if (document.activeElement !== event.currentTarget) setHintEdge(null);
-                        }}
-                        onFocus={() => {
-                          setHintEdge(edge);
-                        }}
-                        onBlur={() => {
-                          setHintEdge(null);
-                        }}
-                        onClick={(event) => {
-                          selectEdge(edge, event.currentTarget);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key !== "Enter" && event.key !== " ") return;
-                          event.preventDefault();
-                          selectEdge(edge, event.currentTarget);
-                        }}
-                      >
-                        <path
-                          className="workflow-graph-link-line"
-                          d={d}
-                          strokeDasharray={edge.bindings ? "3 3" : edge.loop ? "5 4" : undefined}
-                          markerEnd={`url(#${marker})`}
-                        />
-                        <path className="workflow-graph-link-target" d={d} />
-                        <GraphLinkLabel
-                          label={edge.label}
-                          readable={labelsReadable}
-                          renderedFontSize={renderedLabelSize}
-                          x={labelX}
-                          y={labelY}
-                        />
-                      </g>
-                    );
-                  })}
-                </g>
-              </svg>
-              {graph.nodes.map((node) => {
-                const { x, y } = position(node, textScale);
-                const activity = nodeActivity(node);
-                const approvalRequired =
-                  activity.attempts.some((attempt) => attempt.approval_required === true) ||
-                  activity.actions.some((action) => action.state === "approval_required");
-                const showApproval = approvalRequired && node.state !== "approval_required";
-                const isActive = activity.attempts.some((attempt) => attempt.state === "running");
-                const summary = showApproval
-                  ? workflowStateLabel("approval_required")
-                  : activitySummary(activity);
-                const summaryId = summary ? `${id}-activity-${node.id}` : undefined;
-                return (
-                  <button
-                    key={node.id}
-                    className="workflow-graph-node"
-                    data-workflow-node={node.id}
-                    data-kind={node.kind}
-                    data-state={node.state}
-                    data-approval={
-                      approvalRequired || node.state === "approval_required" || undefined
-                    }
-                    data-active={isActive || undefined}
-                    type="button"
-                    aria-label={`${node.label} · ${workflowNodeKinds[node.kind]}${node.state ? ` · ${workflowStateLabel(node.state)}` : ""}`}
-                    aria-describedby={summaryId}
-                    aria-pressed={selectedNode?.id === node.id}
-                    style={{
-                      left: x,
-                      top: y,
-                      width: NODE_WIDTH * textScale,
-                      height: NODE_HEIGHT * textScale,
-                    }}
-                    onClick={(event) => {
-                      selectNode(node, event.currentTarget);
-                    }}
-                    onKeyDown={(event) => {
-                      if (focusNeighbour(node, event.key)) event.preventDefault();
-                    }}
-                  >
-                    <span className="workflow-graph-node-icon" data-kind={node.kind}>
-                      <WorkflowIcon kind={node.kind} />
-                    </span>
-                    <span className="workflow-graph-node-label">
-                      <strong>{node.label}</strong>
-                      <span className="workflow-graph-node-state" data-state={node.state}>
-                        {node.state ? workflowStateLabel(node.state) : workflowNodeKinds[node.kind]}
-                      </span>
-                      {summaryId ? (
-                        <span
-                          id={summaryId}
-                          className={
-                            showApproval
-                              ? "workflow-graph-observation workflow-graph-approval"
-                              : "workflow-graph-observation"
-                          }
+                <svg
+                  className="workflow-graph-edges"
+                  width={width}
+                  height={height}
+                  aria-label="Liaisons du workflow"
+                >
+                  <defs>
+                    <marker
+                      id={marker}
+                      viewBox="0 0 8 8"
+                      refX={7}
+                      refY={4}
+                      markerWidth={6}
+                      markerHeight={6}
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M0 0L8 4L0 8Z" fill="currentColor" />
+                    </marker>
+                  </defs>
+                  <g transform={`scale(${String(textScale)})`}>
+                    {graph.edges.map((edge) => {
+                      const from = byId.get(edge.from);
+                      const to = byId.get(edge.to);
+                      if (!from || !to) return null;
+                      const { d, labelX, labelY } = edgePlacement(from, to, edge);
+                      const open = selectedEdge === edge;
+                      return (
+                        <g
+                          key={`${edge.from}>${edge.to}:${edge.label}`}
+                          className="workflow-graph-link"
+                          role="button"
+                          data-edge-kind={edge.bindings ? "data" : "control"}
+                          tabIndex={0}
+                          aria-label={`${from.label} → ${to.label} · ${edge.label}`}
+                          aria-pressed={open}
+                          aria-describedby={labelsReadable ? undefined : `${id}-edge-label-help`}
+                          onMouseEnter={() => {
+                            setHintEdge(edge);
+                          }}
+                          onMouseLeave={(event) => {
+                            if (document.activeElement !== event.currentTarget) setHintEdge(null);
+                          }}
+                          onFocus={() => {
+                            setHintEdge(edge);
+                          }}
+                          onBlur={() => {
+                            setHintEdge(null);
+                          }}
+                          onClick={(event) => {
+                            selectEdge(edge, event.currentTarget);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key !== "Enter" && event.key !== " ") return;
+                            event.preventDefault();
+                            selectEdge(edge, event.currentTarget);
+                          }}
                         >
-                          {summary}
+                          <path
+                            className="workflow-graph-link-line"
+                            d={d}
+                            strokeDasharray={edge.bindings ? "3 3" : edge.loop ? "5 4" : undefined}
+                            markerEnd={`url(#${marker})`}
+                          />
+                          <path className="workflow-graph-link-target" d={d} />
+                          <GraphLinkLabel
+                            label={edge.label}
+                            readable={labelsReadable}
+                            renderedFontSize={renderedLabelSize}
+                            x={labelX}
+                            y={labelY}
+                          />
+                        </g>
+                      );
+                    })}
+                  </g>
+                </svg>
+                {graph.nodes.map((node) => {
+                  const { x, y } = position(node, textScale);
+                  const activity = nodeActivity(node);
+                  const approvalRequired =
+                    activity.attempts.some((attempt) => attempt.approval_required === true) ||
+                    activity.actions.some((action) => action.state === "approval_required");
+                  const showApproval = approvalRequired && node.state !== "approval_required";
+                  const isActive = activity.attempts.some((attempt) => attempt.state === "running");
+                  const summary = showApproval
+                    ? workflowStateLabel("approval_required")
+                    : activitySummary(activity);
+                  const summaryId = summary ? `${id}-activity-${node.id}` : undefined;
+                  return (
+                    <button
+                      key={node.id}
+                      className="workflow-graph-node"
+                      data-workflow-node={node.id}
+                      data-kind={node.kind}
+                      data-state={node.state}
+                      data-approval={
+                        approvalRequired || node.state === "approval_required" || undefined
+                      }
+                      data-active={isActive || undefined}
+                      type="button"
+                      aria-label={`${node.label} · ${workflowNodeKinds[node.kind]}${node.state ? ` · ${workflowStateLabel(node.state)}` : ""}`}
+                      aria-describedby={summaryId}
+                      aria-pressed={selectedNode?.id === node.id}
+                      style={{
+                        left: x,
+                        top: y,
+                        width: NODE_WIDTH * textScale,
+                        height: NODE_HEIGHT * textScale,
+                      }}
+                      onClick={(event) => {
+                        selectNode(node, event.currentTarget);
+                      }}
+                      onKeyDown={(event) => {
+                        if (focusNeighbour(node, event.key)) event.preventDefault();
+                      }}
+                    >
+                      <span className="workflow-graph-node-icon" data-kind={node.kind}>
+                        <WorkflowIcon kind={node.kind} />
+                      </span>
+                      <span className="workflow-graph-node-label">
+                        <strong>{node.label}</strong>
+                        <span className="workflow-graph-node-state" data-state={node.state}>
+                          {node.state
+                            ? workflowStateLabel(node.state)
+                            : workflowNodeKinds[node.kind]}
                         </span>
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })}
+                        {summaryId ? (
+                          <span
+                            id={summaryId}
+                            className={
+                              showApproval
+                                ? "workflow-graph-observation workflow-graph-approval"
+                                : "workflow-graph-observation"
+                            }
+                          >
+                            {summary}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+          </div>
+          <div className="workflow-graph-toolbar" role="group" aria-label="Zoom du graphe">
+            <Button
+              className="control-button"
+              isDisabled={zoom <= 0.2}
+              aria-label="Réduire le graphe"
+              onPress={() => {
+                setFitLimit(null);
+                setZoom((level) => Math.max(0.2, level - 0.2));
+              }}
+            >
+              −
+            </Button>
+            <Button
+              className="control-button"
+              aria-label="Réinitialiser la vue du graphe"
+              onPress={() => {
+                setFitLimit(null);
+                setZoom(1);
+                if (scroller.current) {
+                  scroller.current.scrollLeft = 0;
+                  scroller.current.scrollTop = 0;
+                }
+              }}
+            >
+              {new Intl.NumberFormat("fr", { maximumFractionDigits: 2 }).format(zoom * 100)} %
+            </Button>
+            <Button
+              className="control-button"
+              isDisabled={zoom >= 2}
+              aria-label="Agrandir le graphe"
+              onPress={() => {
+                setFitLimit(null);
+                setZoom((level) => Math.min(2, level + 0.2));
+              }}
+            >
+              +
+            </Button>
+            <Button
+              className="control-button"
+              onPress={() => {
+                const surface = scroller.current;
+                if (!surface) return;
+                const padBottom =
+                  Number.parseFloat(window.getComputedStyle(surface).paddingBottom) || 0;
+                const usableHeight = Math.max(1, surface.clientHeight - padBottom);
+                const requested = Math.min(
+                  1,
+                  (surface.clientWidth - 8) / width,
+                  (usableHeight - 8) / height,
+                );
+                const fitted = Math.max(0.2, requested);
+                const active = graph.nodes.find(
+                  (node) =>
+                    node.kind !== "input" &&
+                    node.kind !== "output" &&
+                    [
+                      "running",
+                      "queued",
+                      "ready",
+                      "waiting_evidence",
+                      "awaiting_decision",
+                      "blocked",
+                      "dispatched",
+                      "awaiting_observation",
+                      "outcome_unknown",
+                    ].includes(node.state ?? ""),
+                );
+                const anchor = selectedNode ?? active ?? graph.nodes[0];
+                const limited = requested < 0.2 && anchor !== undefined;
+                setFitLimit(limited ? anchor.label : null);
+                setZoom(fitted);
+                const point = anchor ? position(anchor, textScale) : { x: 0, y: 0 };
+                setFitAnchor({
+                  left: limited
+                    ? Math.max(
+                        0,
+                        point.x * fitted -
+                          Math.max(0, (surface.clientWidth - NODE_WIDTH * textScale * fitted) / 2),
+                      )
+                    : 0,
+                  top: limited
+                    ? Math.max(
+                        0,
+                        point.y * fitted -
+                          Math.max(0, (usableHeight - NODE_HEIGHT * textScale * fitted) / 2),
+                      )
+                    : 0,
+                });
+              }}
+            >
+              Ajuster à la vue
+            </Button>
           </div>
         </div>
         {inspectorOpen ? (
