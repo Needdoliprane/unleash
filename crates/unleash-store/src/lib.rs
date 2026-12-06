@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod accounting_reconciliation;
 pub mod admission;
 mod agent_creation;
 mod agent_from_task;
@@ -85,6 +86,10 @@ mod workflow_validation_registry;
 mod worktree_registry;
 pub mod writer;
 
+pub use accounting_reconciliation::{
+    AccountingDivergence, AccountingDivergenceKind, AccountingReconciliationReport,
+    RepairAccountingOutcome, RepairAccountingRequest,
+};
 pub use admission::{
     ActiveAdmission, AdmissionCandidate, AdmissionCommit, AdmissionDecision,
     AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit,

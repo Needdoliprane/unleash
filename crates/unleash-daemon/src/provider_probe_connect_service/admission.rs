@@ -1379,6 +1379,7 @@ mod tests {
             in_flight_mutations: Arc::new(tokio::sync::Semaphore::new(1)),
             drain_started_tx,
             stop_tx,
+            supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
         })
     }
 

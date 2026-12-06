@@ -12,14 +12,16 @@ pub(crate) use replay_driver::{spawn_mechanical_replay_for_run, wake_mechanical_
 
 use std::sync::Arc;
 
+use rusqlite::OptionalExtension;
 use serde_json::Value;
-use unleash_domain::DraftId;
+use unleash_domain::{DraftId, Sha256Digest};
 use unleash_harness::contract::{
-    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+    ExecutionVersionsPin, SchemaCheck, SchemaRuleError, SchemaVerdict, VersionedComponentRef,
+    evaluate_schema_rule, validate_contract_profile_value,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, IpcError, QueryEnvelope, QueryResponse, ReasonCode,
-    ReceiptState, RetryClass, canonical_sha256,
+    ReceiptState, RetryClass, canonical_sha256, from_json_str_strict,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitOutcome, StoreError,
@@ -27,8 +29,11 @@ use unleash_store::{
 };
 
 use crate::auth::AuthenticatedSession;
+use crate::config::ExecutionVersionsAvailability;
 use crate::error::store_error_to_ipc_error;
-use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
+use crate::workflow_validation_catalogue::{
+    local_contract_rules_with_catalog, matches_local_contract_profile_with_availability,
+};
 
 use super::{
     DaemonRuntimeState, DispatchRequest, DispatchResponse, PreparedCommand, decode_query_payload,
@@ -98,7 +103,14 @@ async fn try_dispatch_command(
 ) -> Option<Result<CommandReceipt, IpcError>> {
     match cmd.command_type.as_str() {
         "CreateRun" | "StartRun" => Some(
-            match commit_workflow_run(Arc::clone(&state.store), session, cmd.clone()).await {
+            match commit_workflow_run(
+                Arc::clone(&state.store),
+                state.supported_execution_versions.clone(),
+                session,
+                cmd.clone(),
+            )
+            .await
+            {
                 Ok((outcome, event_count)) => {
                     let receipt = finish_direct_command(state, outcome, event_count, false).await;
                     if cmd.command_type == "StartRun" {
@@ -254,6 +266,7 @@ async fn query_workflow_validation(
 
 async fn commit_workflow_run(
     store: Arc<UnleashStore>,
+    availability: ExecutionVersionsAvailability,
     session: &AuthenticatedSession,
     command: CommandEnvelope,
 ) -> Result<(CommitOutcome, usize), IpcError> {
@@ -283,11 +296,10 @@ async fn commit_workflow_run(
                 .create_prepared_workflow_run(command, caller)
                 .map(|outcome| (outcome, 1))
         } else {
-            store.start_prepared_workflow_run_with_contract(
-                command,
-                caller,
-                evaluate_workflow_entry_contract,
-            )
+            validate_prepared_run_pinned_execution_versions(&store, &command, &availability)?;
+            store.start_prepared_workflow_run_with_contract(command, caller, move |evidence| {
+                evaluate_workflow_entry_contract_with_versions(evidence, &availability)
+            })
         }
     })
     .await
@@ -300,21 +312,144 @@ async fn commit_workflow_run(
     .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
 }
 
-fn evaluate_workflow_entry_contract(
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawComponentRef {
+    id: String,
+    version: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExecutionVersionsPin {
+    compiler: RawComponentRef,
+    evaluator: RawComponentRef,
+    validator_catalog: RawComponentRef,
+}
+
+impl From<RawExecutionVersionsPin> for ExecutionVersionsPin {
+    fn from(raw: RawExecutionVersionsPin) -> Self {
+        Self {
+            compiler: VersionedComponentRef {
+                id: raw.compiler.id,
+                version: raw.compiler.version,
+            },
+            evaluator: VersionedComponentRef {
+                id: raw.evaluator.id,
+                version: raw.evaluator.version,
+            },
+            validator_catalog: VersionedComponentRef {
+                id: raw.validator_catalog.id,
+                version: raw.validator_catalog.version,
+            },
+        }
+    }
+}
+
+fn validate_prepared_run_pinned_execution_versions(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    availability: &ExecutionVersionsAvailability,
+) -> Result<(), StoreError> {
+    let run_id = unleash_domain::RunId::from_uuid(command.aggregate_id).to_string();
+    let expected_rev = i64::try_from(command.expected_revision.as_u64()).ok();
+    let prepared_bundle: Option<String> = store.read_snapshot(|conn, _| {
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT effective_bundle_hash, state, revision
+                   FROM workflow_runs
+                  WHERE run_id = ?1",
+                [&run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((hash, state, rev)) if state == "prepared" && expected_rev == Some(rev) => {
+                Some(hash)
+            }
+            _ => None,
+        })
+    })?;
+    let Some(bundle_hash_str) = prepared_bundle else {
+        return Ok(());
+    };
+    let bundle_hash: Sha256Digest = bundle_hash_str.parse().map_err(|_| {
+        StoreError::EvidenceUnavailable(String::from("manifeste de run préparé invalide"))
+    })?;
+    let bytes = store.read_verified_object_bytes(bundle_hash)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        StoreError::EvidenceUnavailable(String::from("manifeste de run préparé non UTF-8"))
+    })?;
+    let manifest: Value = from_json_str_strict(text).map_err(|_| {
+        StoreError::EvidenceUnavailable(String::from("manifeste de run préparé JSON invalide"))
+    })?;
+    let Some(bindings) = manifest.get("bindings").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for binding in bindings.values() {
+        if let Some(ev_val) = binding.get("execution_versions") {
+            let raw: RawExecutionVersionsPin =
+                serde_json::from_value(ev_val.clone()).map_err(|err| {
+                    StoreError::EvidenceUnavailable(format!(
+                        "versions d'exécution épinglées invalides : {err}"
+                    ))
+                })?;
+            let pin: ExecutionVersionsPin = raw.into();
+            let _ = availability.validate_pinned(&pin)?;
+        }
+        let Some(contracts) = binding.get("contracts").and_then(Value::as_array) else {
+            continue;
+        };
+        for c in contracts {
+            let Some(hash_str) = c.get("content_hash").and_then(Value::as_str) else {
+                continue;
+            };
+            let digest: Sha256Digest = hash_str.parse().map_err(|_| {
+                StoreError::EvidenceUnavailable(String::from("hash de contrat épinglé invalide"))
+            })?;
+            let c_bytes = store.read_verified_object_bytes(digest)?;
+            let c_text = std::str::from_utf8(&c_bytes).map_err(|_| {
+                StoreError::EvidenceUnavailable(String::from("profil de contrat non UTF-8"))
+            })?;
+            let doc: Value = from_json_str_strict(c_text).map_err(|_| {
+                StoreError::EvidenceUnavailable(String::from("profil de contrat JSON invalide"))
+            })?;
+            if doc.get("schema_version").and_then(Value::as_str)
+                == Some("unleash.contract-profile.v1")
+            {
+                let profile = validate_contract_profile_value(&doc).map_err(|err| {
+                    StoreError::EvidenceUnavailable(format!(
+                        "profil de contrat épinglé invalide : {err}"
+                    ))
+                })?;
+                let _ = availability.validate_pinned(&profile.execution_versions)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_workflow_entry_contract_with_versions(
     evidence: WorkflowEntryContract<'_>,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<Vec<WorkflowEntryRulePass>, StoreError> {
     let unavailable =
         || StoreError::EvidenceUnavailable("pinned input contract unavailable".into());
     let contract_id = evidence.contract.entry_id.as_str();
     let version = evidence.contract.version;
+    let validated_profile =
+        validate_contract_profile_value(evidence.profile).map_err(|_| unavailable())?;
+    let pinned_catalog = availability.validate_pinned(&validated_profile.execution_versions)?;
     let rules =
-        local_contract_rules(evidence.skill, contract_id, version).ok_or_else(unavailable)?;
-    if !matches_local_contract_profile(
+        local_contract_rules_with_catalog(evidence.skill, contract_id, version, pinned_catalog)
+            .ok_or_else(unavailable)?;
+    if !matches_local_contract_profile_with_availability(
         evidence.profile,
         contract_id,
         version,
         evidence.skill,
         rules,
+        availability,
     )? {
         return Err(unavailable());
     }
