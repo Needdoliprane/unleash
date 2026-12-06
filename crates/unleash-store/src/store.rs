@@ -1318,10 +1318,7 @@ impl UnleashStore {
         decode_command_envelope_json(raw_json)
     }
 
-    fn run_command_prechecks(
-        &self,
-        req: &CommitCommandRequest,
-    ) -> Result<(Sha256Digest, u32), StoreError> {
+    pub(crate) fn ensure_sufficient_disk_space(&self) -> Result<(), StoreError> {
         if let Some(available_bytes) = self
             .config
             .disk_space_probe
@@ -1338,6 +1335,14 @@ impl UnleashStore {
                 required_bytes: self.config.min_free_space_bytes,
             });
         }
+        Ok(())
+    }
+
+    fn run_command_prechecks(
+        &self,
+        req: &CommitCommandRequest,
+    ) -> Result<(Sha256Digest, u32), StoreError> {
+        self.ensure_sufficient_disk_space()?;
 
         check_injected_fault(
             self.config.fault_injector.as_ref(),
