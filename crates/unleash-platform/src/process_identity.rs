@@ -236,11 +236,16 @@ fn inspect_process_executable_os(pid: u32) -> Result<std::path::PathBuf, Platfor
 }
 
 #[cfg(target_os = "linux")]
+fn is_linux_proc_missing(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
 fn inspect_process_executable_os(pid: u32) -> Result<std::path::PathBuf, PlatformError> {
     let exe_link = format!("/proc/{pid}/exe");
     let raw_target = match std::fs::read_link(&exe_link) {
         Ok(target) => target,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if is_linux_proc_missing(&err) => {
             return Err(PlatformError::ProcessNotFound { pid });
         }
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -490,7 +495,7 @@ fn inspect_process_identity_and_state_os(
     let stat_path = format!("{proc_dir}/stat");
     let stat_content = match std::fs::read_to_string(&stat_path) {
         Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if is_linux_proc_missing(&e) => {
             return Err(PlatformError::ProcessNotFound { pid });
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -504,7 +509,7 @@ fn inspect_process_identity_and_state_os(
     let (process_group_id, start_ticks) = parse_linux_proc_stat(&stat_content, pid)?;
     let proc_meta = match std::fs::metadata(&proc_dir) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if is_linux_proc_missing(&e) => {
             return Err(PlatformError::ProcessNotFound { pid });
         }
         Err(e) => return Err(PlatformError::Io(e)),
