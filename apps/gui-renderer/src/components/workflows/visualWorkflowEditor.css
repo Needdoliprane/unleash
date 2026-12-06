@@ -47,12 +47,13 @@
   padding: 1.25rem;
   border: 1px solid var(--color-border);
   background: var(--color-surface);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-card);
   margin-block: 1rem;
   min-width: 0;
 }
 .visual-workflow-inspector {
-  border-inline-start: 3px solid var(--color-accent);
+  border-inline-start: 3px solid var(--color-accent-border);
 }
 .visual-workflow-categories {
   display: grid;
@@ -67,10 +68,11 @@
   text-align: start;
   gap: 0.4rem;
   border: 1px solid var(--color-border);
-  border-radius: 0.4rem;
+  border-radius: var(--radius-control);
   background: var(--color-surface);
   color: var(--color-text-primary);
   cursor: pointer;
+  transition: background-color var(--transition-fast);
 }
 .visual-workflow-category:hover {
   background: var(--color-surface-subtle);
@@ -97,7 +99,7 @@
 .visual-workflow-group {
   padding: 0.8rem;
   border: 1px solid var(--color-border);
-  border-radius: 0.4rem;
+  border-radius: var(--radius-control);
   min-width: 0;
   display: grid;
   gap: 0.75rem;
