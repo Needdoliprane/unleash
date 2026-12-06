@@ -132,8 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0017-audit-2026 — Tests live cloud, audit complet pré-V1 et modernisation UI/UX 2026 — En cours
-
-[Fiche](goals/g0017-audit-2026/goal.md) · [Journal](goals/g0017-audit-2026/journal.md)
-
 ## Travaux à venir

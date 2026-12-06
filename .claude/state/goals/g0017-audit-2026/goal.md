@@ -1,6 +1,6 @@
 # g0017-audit-2026 — Tests live cloud, audit complet pré-V1 et modernisation UI/UX 2026
 
-- Statut : in_progress
+- Statut : done
 - Demandé par Louis le 6 décembre 2026.
 - Branche locale `goal/g0017-audit-2026`, worktree `.claude/worktrees/g0017-audit-2026` (base `dev@c33220e6`).
 - Lots parallèles intégrés :

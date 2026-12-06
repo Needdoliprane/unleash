@@ -23,6 +23,10 @@
 - **Lot 2 (`task/g0017-rust-hardening` @ `2e2287c2`)** : 75 fichiers, `2 228/2 228` tests workspace + `58/58` fixtures `--ignored`, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `cargo deny check` OK, `validate.py` 0 erreurs, `generate_sbom.py --check` OK, `unittest discover -s tools` 35 OK.
 - Fusion sans conflit dans `goal/g0017-audit-2026` (`a1bfcac9`).
 
-## 2026-12-06 — Gates finales et double revue
+## 2026-12-06 — Gates finales et double revue sur `4fef849b`
 
-- En cours sur le commit fusionné.
+- **Banc Docker Linux Rust (`/cargo-target/shared`)** : `cargo +1.94.1 fmt --check`, `clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `2 203` tests workspace (`0` échec, `103` ignorés), `TS_RS_DRIFT=0`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `54` fixtures `--ignored` (`0` échec).
+- **Contrôles hôte** : `cargo-deny --offline check` OK (`advisories`, `bans`, `licenses`, `sources`) ; **5/5 tests live cloud** (`claude-haiku-5-5` & `gpt-6-luna` : `3/3` `live_cloud_plumbing` en `2,26 s` + `2/2` `live_cloud_chat_e2e` en `2,38 s`) ; GUI Renderer SSD APFS (`format:check`, `typecheck`, `lint`, `61/61` fichiers / `484/484` tests, `vite build` `1,51 s`, `index` `306,28 kB`, `AutomationsSpace` `69,10 kB`, `ConnectorsSpace` `13,91 kB`).
+- **Dossier & outillage** : `validate.py` `0 errors`, `current_state.py --check` OK, `generate_sbom.py --check` OK, `unittest discover -s tools` `35/35` OK (`1` skip).
+- **Double relecture indépendante (`pro`)** : **2/2 `APPROUVER`** (`0` constat bloquant ; 4 pistes mineures non bloquantes consignées).
+- **Clôture** : fast-forward sur `dev`, push `origin/dev`, retrait des 3 worktrees/branches `g0017`, contrôle CI GitHub Actions.
