@@ -121,3 +121,26 @@ Sur la branche `task/g0014-v1-deep-closure` (issue de `dev@503d7a5c` via `audit/
 | Stress Q15 (`f834975e`, copie `/tmp/` Docker supprimée) | `stress_replay_pools.py` à `AUDIT_REPLAY_CAPACITY=1` et `5` + audit SQLite/stderr | **`3/3` & `7/7` burst `succeeded`**, **`final_pool=[1,50,0]` / `[5,50,0]`**, `next_replay_state=succeeded`, `evidence=17`/`36`, **`post_stop_wal_bytes=0`**, **`0` WAL error / `0` action orpheline** |
 | Sonde réelle Q09+Q10 (`f834975e`, script `/tmp/` Docker supprimé) | Vrais binaires `unleashd`/`unleash` contre relais HTTP Python loopback (`127.0.0.1` & `localhost`) | Refus immédiat **`246.2 ms` / `262.2 ms`** (`ended`, `refused`, `inference_locality_unknown`, **`0` `/api/show`**, **`0` `/api/chat`**, `observations=[]`, `active_slots=0`) |
 | Dossier & Outillage (`HEAD` final) | `validate.py .` (sans `jsonschema` local -> 1 warning attendu), `current_state.py --check .`, `generate_sbom.py --check`, `tools` & `design-package` unit tests | Vérifiés après le commit final de clôture |
+
+## Campagne pré-tag V1 (`g0018`) et socle universel `ADR-25 / worker-missions.v2` (`g0019`) — 6 décembre 2026
+
+Campagne exécutée sur `goal/g0018-v1-qualification-evidence@4f7c4039992c37495230778643a777b0eb7f0322` (intégrant `g0015` AI-Guard v1, `g0016` Chat/V2-71, `g0017` Live Cloud/Audit 4 axes/UI 2026, `/boost` découpage `skills_reports` & `command_form` + icônes OVPT + ancres `release.yml`, `g0018` comblement des `19` `not_run` internes, et `g0019` `ADR-25` Lots 1, 2 et 3).
+
+| Contrôle / Banc (`4f7c4039`) | Commandes / Périmètre | Résultat observé (réel) |
+| --- | --- | --- |
+| Docker Linux Rust Gates | `fmt --check`, `clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `RUSTDOCFLAGS="-D warnings" doc`, `TS_RS_DRIFT=0` | **`code 0`** |
+| Docker Linux Test Campaign | `cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast` | **`2 254` passés, `0` échec, `103` ignorés** |
+| Docker Linux Fixture `--ignored` | `unleash`, `unleash-process-host`, `unleash-agent-worker` (hors `live_`/`t_f002_mysql_`/enfants) | **`54` passés, `0` échec** |
+| macOS Apple Silicon hôte | `cargo-deny --offline check` + `cargo +1.94.1 test --workspace --all-features --locked --offline` | **`2 279` passés, `0` échec, `112` ignorés** |
+| macOS Fixture `--ignored` | Inclut `t_f001_001_macos_default_rendezvous_starts_the_real_daemon` & Seatbelt | **`58` passés, `0` échec** |
+| Tests live cloud bornés | `UNLEASH_LIVE_TESTS=1` (`claude-haiku-5-5` & `gpt-6-luna`) : `live_cloud_plumbing` + `live_cloud_chat_e2e` | **`5` passés (`3+2`), `0` échec**, zéro octet secret dans SQLite/WAL/IPC |
+| GUI Renderer + Chromium | `format:check`, `typecheck`, `lint`, `vitest run`, `vite build` (`index` `306,41 kB`) + Playwright `320/390/768/1440 px` clair/sombre | **`61` fichiers / `487` tests passés**, `0` erreur JS, `0` débordement |
+| Outillage, SBOM & Standalone | `tools/test_*.py`, `generate_sbom.py --check`, `check_standalone_dependencies.py`, `validate.py .`, audit `240` `EV-*.json` | **`37` OK (`1` skip `dpkg`), SBOM OK, Standalone OK, `0 errors`, `0` artefact/témoin manquant** |
+
+### Bilan réconcilié des `240` preuves `qualification/evidence/EV-*.json` (`4f7c4039`)
+
+- **`22 passed`** (`+11` vs `e39d2431` : `EV-F005-007`, `EV-F006-005`, `EV-F007-004`, `EV-F007-007`, `EV-F007-011`, `EV-F007-015`, `EV-F010-002`, `EV-F010-005`, `EV-F010-008`, `EV-F011-009`, `EV-F018-006` promues après exécution réelle Linux + macOS avec `clauses_not_run = []` et `external_gates = []`).
+- **`216 partial`** (`+8` ex-`not_run` internes désormais exécutées avec limites V1 honnêtes documentées : `EV-F004-009/010`, `EV-F009-006/007/012`, `EV-F010-007/010`, `EV-F011-007` ; `EV-F001-001` enrichie du témoin natif macOS ; `EV-F012-012` enrichie des `5/5` tests live `claude-haiku-5-5` / `gpt-6-luna` tout en conservant `gpt-6.1-sol` / `claude-fable-5-2` sous `EXT-MODEL` ; `EV-F001-008`, `EV-F012-001`, `EV-F017-001/006` enrichies des suites `ADR-25`).
+- **`2 not_run`** (`-19` : **`0` `not_run` interne restant** ; seules subsistent les `2` exigences matérielles `EXT-OS` `EV-F018-003` [reboot inter-boot] et `EV-F018-008` [mise en veille/hibernation OS]).
+- **`0 failed`** ; **`0`** chemin d’artefact brisé ; **`0`** témoin absent des journaux réels ; **`240/240`** commandes `/bin/sh -n` rc `0`.
+- Remise croisée `ADR-25` / `worker-missions.v2` consignée dans [`qualification/aifm/v2-handoff.md`](../aifm/v2-handoff.md).
