@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
+/// Standalone-safe AIFM C14 LLM relay transport (`ADR-25` Lot 1).
+pub mod aifm_relay;
 /// Bounded, explicitly restricted Anthropic Messages SSE dialect.
 pub mod anthropic;
 /// One-attempt Anthropic Messages HTTPS executor using the existing broker port.
@@ -24,6 +26,8 @@ pub mod context_v2;
 pub mod conversation_transport;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
+/// Strict `Hector Local Pro` (`allow_external=false`) local model guardrails (`ADR-25` Lot 3).
+pub mod local_pro;
 /// Bounded decoder for the native Ollama Chat response stream.
 pub mod ollama;
 /// One-attempt Ollama Chat transport for the action-broker port.
