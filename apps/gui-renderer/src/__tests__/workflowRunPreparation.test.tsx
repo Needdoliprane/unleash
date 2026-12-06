@@ -133,7 +133,9 @@ it("utilise la version publiée et le périmètre exact de la mission sans saisi
       scope_ref: scope,
     },
   });
-  expect(onConfirmed).toHaveBeenCalledOnce();
+  await waitFor(() => {
+    expect(onConfirmed).toHaveBeenCalledOnce();
+  });
   await user.click(screen.getByRole("button", { name: "Consulter le run créé" }));
   expect(onConsult).toHaveBeenCalledWith(created?.aggregate_id);
   expect(transport.commands("StartRun")).toHaveLength(0);
@@ -377,7 +379,9 @@ it.each(["dr-repaired", "dr-other"])(
     await user.click(screen.getByRole("button", { name: "Préparer l’exécution" }));
     if (observedData === "dr-repaired") {
       await screen.findByRole("heading", { name: "Run créé" });
-      expect(confirmed).toHaveBeenCalledOnce();
+      await waitFor(() => {
+        expect(confirmed).toHaveBeenCalledOnce();
+      });
     } else {
       await screen.findByText(/Préparation non confirmée/);
       expect(confirmed).not.toHaveBeenCalled();
