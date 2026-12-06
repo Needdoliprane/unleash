@@ -657,7 +657,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                   scope_id: "global",
                   isolation_mode: targetIsolation,
                   policy_version: "v1",
-                  reason: `Application isolation ${targetIsolation} Q-05`,
+                  reason: `Application isolation ${targetIsolation}`,
                 },
               });
             } else if (activeProject) {
@@ -670,7 +670,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                   scope_id: activeProject,
                   isolation_mode: targetIsolation,
                   policy_version: "v1",
-                  reason: `Application isolation ${targetIsolation} Q-05`,
+                  reason: `Application isolation ${targetIsolation}`,
                 },
               });
             }

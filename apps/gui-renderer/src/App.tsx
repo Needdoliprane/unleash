@@ -14,6 +14,8 @@ import { ChatSpace } from "./spaces/ChatSpace";
 import { operatorUidFromDaemonStatus } from "./spaces/chat/chatViews";
 import { NavigationTargetContext, type NavigationTarget } from "./ipc/navigationTarget";
 import { CommandPalette } from "./components/CommandPalette";
+import { Skeleton } from "./components/Skeleton";
+import { SpaceErrorBoundary } from "./components/SpaceErrorBoundary";
 import { TopBar } from "./components/TopBar";
 import {
   ShellNavigation,
@@ -53,8 +55,13 @@ import { useIpcRead } from "./ipc/useIpcRead";
 import {
   UI_PREFERENCES_CHANGED_EVENT,
   readShortcutModePreference,
+  readSystemDarkPreference,
+  readThemePreference,
   readUiScalePreference,
+  resolveThemePreference,
+  writeThemePreference,
   type SpaceShortcutMode,
+  type ThemePreference,
   type UiScalePercent,
 } from "./ipc/uiPreferences";
 import { OverviewSpace, decodeDaemonStatusSummary } from "./spaces/OverviewSpace";
@@ -114,15 +121,15 @@ function formatHeaderConnectionLabel(state: ConnectionNoticeState): string {
   }
 }
 
-function isTransportDisconnectError(error: unknown): boolean {
+export function isTransportDisconnectError(error: unknown): boolean {
   const details = extractErrorDetails(error);
-  if (details.code === "ServiceUnavailable" || details.code === "OutcomeUnknown") {
+  if (details.code === "OutcomeUnknown") {
     return true;
   }
   if (details.code !== null && details.code !== "InternalFailure") {
     return false;
   }
-  return /(?:connexion ipc|délai dépassé sur l'opération ipc|timeout ipc|client daemon non initialisé|erreur i\/o client ipc|issue inconnue pour la commande|erreur ipc backend|service indisponible|econnrefused|epipe|broken pipe|connection refused|socket[_ ]closed)/i.test(
+  return /(?:connexion ipc|délai dépassé sur l'opération ipc|timeout ipc|client daemon non initialisé|erreur i\/o client ipc|issue inconnue pour la commande|erreur ipc backend|service indisponible|non démarré|no such file or directory|econnrefused|epipe|broken pipe|connection refused|socket[_ ]closed)/i.test(
     details.message,
   );
 }
@@ -180,7 +187,7 @@ export type AppProps = {
 
 export function App({
   transport: providedTransport,
-  initialTheme = "light",
+  initialTheme,
   demoMode,
   agentCount = 1000,
   eventTotalCount = 100_000,
@@ -192,7 +199,11 @@ export function App({
     () => providedTransport ?? createTauriTransportAdapter({ demoMode: effectiveDemoMode }),
     [effectiveDemoMode, providedTransport],
   );
-  const [theme, setTheme] = useState<ThemeMode>(initialTheme);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(
+    () => initialTheme ?? readThemePreference() ?? "system",
+  );
+  const [systemDark, setSystemDark] = useState<boolean>(() => readSystemDarkPreference());
+  const theme = resolveThemePreference(themePreference, systemDark);
   const [uiScale, setUiScale] = useState<UiScalePercent>(() => readUiScalePreference());
   const [shortcutMode, setShortcutMode] = useState<SpaceShortcutMode>(() =>
     readShortcutModePreference(),
@@ -218,6 +229,7 @@ export function App({
   const [connectedAttempt, setConnectedAttempt] = useState(0);
   const [healthProbeAttempt, setHealthProbeAttempt] = useState(0);
   const [transportDisconnectDetected, setTransportDisconnectDetected] = useState(false);
+  const [transportDisconnectMessage, setTransportDisconnectMessage] = useState<string | null>(null);
   const transportFailureSeqRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectBackoffIndexRef = useRef(0);
@@ -256,9 +268,12 @@ export function App({
   );
 
   const transport = useMemo<TransportAdapter>(() => {
-    const flagTransportDrop = (probeDelayMs: number): void => {
+    const flagTransportDrop = (probeDelayMs: number, message?: string): void => {
       transportFailureSeqRef.current += 1;
       setTransportDisconnectDetected(true);
+      if (message) {
+        setTransportDisconnectMessage(message);
+      }
       if (!effectiveDemoMode) {
         scheduleHealthProbe(probeDelayMs);
       }
@@ -271,10 +286,12 @@ export function App({
             const res = await baseTransport.executeQuery(operation, request);
             if (transportFailureSeqRef.current === seqBefore) {
               setTransportDisconnectDetected(false);
+              setTransportDisconnectMessage(null);
             }
             return res;
           } catch (error) {
             setTransportDisconnectDetected(true);
+            setTransportDisconnectMessage(extractErrorDetails(error).message);
             throw error;
           }
         }
@@ -282,7 +299,7 @@ export function App({
           return await baseTransport.executeQuery(operation, request);
         } catch (error) {
           if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80);
+            flagTransportDrop(80, extractErrorDetails(error).message);
           }
           throw error;
         }
@@ -292,7 +309,7 @@ export function App({
           return await baseTransport.submitCommand(operation, request);
         } catch (error) {
           if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80);
+            flagTransportDrop(80, extractErrorDetails(error).message);
           }
           throw error;
         }
@@ -302,12 +319,12 @@ export function App({
           return await baseTransport.subscribeEvents(request, (notification) => {
             onNotification(notification);
             if (notification.kind === "disconnected") {
-              flagTransportDrop(150);
+              flagTransportDrop(150, notification.reason);
             }
           });
         } catch (error) {
           if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80);
+            flagTransportDrop(80, extractErrorDetails(error).message);
           }
           throw error;
         }
@@ -351,12 +368,31 @@ export function App({
     const syncPreferences = (): void => {
       setUiScale(readUiScalePreference());
       setShortcutMode(readShortcutModePreference());
+      const storedTheme = readThemePreference();
+      if (storedTheme !== null) {
+        setThemePreference(storedTheme);
+      }
     };
     window.addEventListener(UI_PREFERENCES_CHANGED_EVENT, syncPreferences);
     window.addEventListener("storage", syncPreferences);
     return () => {
       window.removeEventListener(UI_PREFERENCES_CHANGED_EVENT, syncPreferences);
       window.removeEventListener("storage", syncPreferences);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSchemeChange = (): void => {
+      setSystemDark(media.matches);
+    };
+    onSchemeChange();
+    media.addEventListener("change", onSchemeChange);
+    return () => {
+      media.removeEventListener("change", onSchemeChange);
     };
   }, []);
 
@@ -750,7 +786,9 @@ export function App({
             onPalette={openPalette}
             theme={theme}
             onTheme={() => {
-              setTheme((value) => (value === "light" ? "dark" : "light"));
+              const next: ThemeMode = theme === "light" ? "dark" : "light";
+              setThemePreference(next);
+              writeThemePreference(next);
             }}
             status={formatHeaderConnectionLabel(connectionState)}
             statusClass={connectionBadgeClass(connectionState)}
@@ -819,6 +857,10 @@ export function App({
                 <HomeConnectionNotice
                   status={connectionState}
                   mode={effectiveDaemonStatusData?.mode ?? null}
+                  disconnectReason={
+                    transportDisconnectMessage ??
+                    (daemonStatus.state === "error" ? (daemonStatus.message ?? null) : null)
+                  }
                   transport={transport}
                   refreshSignal={connectedAttempt + healthProbeAttempt}
                   onRefresh={refreshConnectedHome}
@@ -847,278 +889,295 @@ export function App({
                     hidden={!isActive}
                     className="space-tabpanel"
                   >
-                    <Suspense
-                      fallback={
-                        <p role="status" className="space-loading">
-                          Ouverture de l’espace…
-                        </p>
-                      }
+                    <SpaceErrorBoundary
+                      spaceLabel={destinationLabel(id)}
+                      resetKey={`${id}:${selectedProjectId ?? ""}`}
+                      onReturnHome={() => {
+                        selectSpace("overview");
+                      }}
                     >
-                      {id === "chat" ? (
-                        <ChatSpace
-                          active={isActive}
-                          {...(composeRequest > 0 ? { composeRequest } : {})}
-                          onOpenJourney={(destination, source) => {
-                            selectSpace(destination);
-                            if (destination === "workflows" && source) {
-                              setWorkflowIntent((current) => ({
-                                intent: source.intent,
-                                sourceRef: `message:${source.sourceMessageId}`,
-                                nonce: (current?.nonce ?? 0) + 1,
-                              }));
-                            }
-                          }}
-                          transport={transport}
-                          projectId={selectedProjectId}
-                          operatorUid={effectiveDaemonStatusData?.operatorUid ?? null}
-                          daemonReady={daemonReady}
-                          demoMode={effectiveDemoMode}
-                          onConfigureModel={() => {
-                            setSettingsSubView("profiles");
-                            selectSpace("settings");
-                          }}
-                        />
-                      ) : !isActive ? null : id === "connectors" ? (
-                        <ConnectorsSpace transport={transport} projectId={selectedProjectId} />
-                      ) : id === "overview" ? (
-                        <>
-                          <OverviewSpace
-                            transport={transport}
-                            daemonStatus={daemonStatus}
-                            onNavigateSpace={(id) => {
-                              if (id === "chat") setComposeRequest((n) => n + 1);
-                              selectSpace(id);
+                      <Suspense
+                        fallback={
+                          <Skeleton
+                            variant="space"
+                            label="Ouverture de l’espace…"
+                            className="space-loading"
+                          />
+                        }
+                      >
+                        {id === "chat" ? (
+                          <ChatSpace
+                            active={isActive}
+                            {...(composeRequest > 0 ? { composeRequest } : {})}
+                            onOpenJourney={(destination, source) => {
+                              selectSpace(destination);
+                              if (destination === "workflows" && source) {
+                                setWorkflowIntent((current) => ({
+                                  intent: source.intent,
+                                  sourceRef: `message:${source.sourceMessageId}`,
+                                  nonce: (current?.nonce ?? 0) + 1,
+                                }));
+                              }
                             }}
-                            onOpenApprovals={() => {
-                              setSettingsSubView("guard_isolation");
+                            transport={transport}
+                            projectId={selectedProjectId}
+                            operatorUid={effectiveDaemonStatusData?.operatorUid ?? null}
+                            daemonReady={daemonReady}
+                            demoMode={effectiveDemoMode}
+                            onConfigureModel={() => {
+                              setSettingsSubView("profiles");
                               selectSpace("settings");
                             }}
-                            focusRequest={overviewFocusReq}
-                            refreshSignal={connectedAttempt}
-                            onRefresh={refreshConnectedHome}
-                            autoLoad={!effectiveDemoMode && daemonReady}
-                            onMutation={refreshConnectedHome}
-                            onOpenTarget={openTarget}
-                            onCreateAgent={(level) => {
-                              selectSpace("agents");
-                              setAgentCreationRequest((current) => ({
-                                level: level ?? "N+2",
-                                sequence: (current?.sequence ?? 0) + 1,
-                              }));
-                            }}
-                            {...(effectiveDemoMode ? { demoAgents: effectiveAgents } : {})}
                           />
-                          <HomeDiagnostics
-                            status={connectionState}
-                            transport={transport}
-                            refreshSignal={connectedAttempt}
-                            onRefresh={refreshConnectedHome}
-                            projectId={selectedProjectId}
-                            project={connectedProjectsDir.selectedProject}
-                            projects={connectedProjectsDir.projectsRead}
-                            workspace={workspace}
-                            overview={connectedOverviewRead}
-                            initialReportAst={initialReportAst ?? null}
-                            demo={
-                              effectiveDemoMode
-                                ? { diff: demoDiff, reportAst: demoReportAst }
-                                : null
-                            }
-                            agentTree={{
-                              agents: effectiveAgents,
-                              pool: effectivePool,
-                              loading:
-                                shouldFetchConnectedHome && connectedAgentsRead.state === "loading",
-                              errorMessage:
-                                shouldFetchConnectedHome && connectedAgentsRead.state === "error"
-                                  ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
-                                  : null,
-                              selectedAgentId: effectiveSelectedAgent?.id ?? null,
-                              onSelectAgent: (agent) => {
-                                setUserSelectedAgent(agent);
-                                setLiveStatus(`Agent sélectionné : ${agent.name}`);
-                              },
-                            }}
-                            timeline={{
-                              totalEvents: eventTotalCount,
-                              selectedEventId: selectedEvent?.envelope.event_id ?? null,
-                              onSelectEvent: (item) => {
-                                setSelectedEvent(item);
-                                setLiveStatus(
-                                  `Événement sélectionné : #${String(item.envelope.sequence)}`,
-                                );
-                              },
-                            }}
-                          />
-                        </>
-                      ) : id === "agents" ? (
-                        <AgentsSpace
-                          onOpenRun={(runId) => {
-                            openTarget({
-                              kind: "run",
-                              id: runId,
-                              projectId: selectedProjectId,
-                              nonce: Date.now(),
-                            });
-                          }}
-                          onOpenTerminal={(terminalId) => {
-                            setTerminalSelection({
-                              id: terminalId,
-                              projectId: selectedProjectId,
-                              nonce: Date.now(),
-                            });
-                            selectSpace("activity");
-                          }}
-                          {...(agentCreationRequest
-                            ? { creationRequest: agentCreationRequest }
-                            : {})}
-                          onNavigateSpace={selectSpace}
-                          transport={transport}
-                          {...(effectiveDemoMode ? { agents: effectiveAgents } : {})}
-                          pool={effectivePool}
-                          demoMode={effectiveDemoMode}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                          selectedAgentId={effectiveSelectedAgent?.id ?? null}
-                          onSelectAgent={(agent) => {
-                            setUserSelectedAgent(agent);
-                            setLiveStatus(`Agent sélectionné : ${agent.name}`);
-                          }}
-                        />
-                      ) : id === "conversations" ? (
-                        <MissionsSpace
-                          transport={transport}
-                          onNavigateSpace={selectSpace}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                          {...(effectiveDemoMode ? { demoAgents: effectiveAgents } : {})}
-                        />
-                      ) : id === "workspaces" ? (
-                        <WorkspacesSpace
-                          transport={transport}
-                          createRequest={workspaceCreateRequest}
-                          {...(effectiveDemoMode
-                            ? { diff: demoDiff, reportAst: demoReportAst }
-                            : initialReportAst
-                              ? { reportAst: initialReportAst }
-                              : {})}
-                          demoMode={effectiveDemoMode}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                        />
-                      ) : id === "workflows" || id === "automations" ? (
-                        <WorkflowsSpace
-                          {...(id === "workflows" && workflowIntent
-                            ? {
-                                initialIntent: workflowIntent.intent,
-                                intentRequest: workflowIntent.nonce,
-                                sourceRef: workflowIntent.sourceRef,
+                        ) : !isActive ? null : id === "connectors" ? (
+                          <ConnectorsSpace transport={transport} projectId={selectedProjectId} />
+                        ) : id === "overview" ? (
+                          <>
+                            <OverviewSpace
+                              transport={transport}
+                              daemonStatus={daemonStatus}
+                              onNavigateSpace={(id) => {
+                                if (id === "chat") setComposeRequest((n) => n + 1);
+                                selectSpace(id);
+                              }}
+                              onConfigureModel={() => {
+                                setSettingsSubView("profiles");
+                                selectSpace("settings");
+                              }}
+                              onOpenApprovals={() => {
+                                setSettingsSubView("guard_isolation");
+                                selectSpace("settings");
+                              }}
+                              focusRequest={overviewFocusReq}
+                              refreshSignal={connectedAttempt}
+                              onRefresh={refreshConnectedHome}
+                              autoLoad={!effectiveDemoMode && daemonReady}
+                              onMutation={refreshConnectedHome}
+                              onOpenTarget={openTarget}
+                              onCreateAgent={(level) => {
+                                selectSpace("agents");
+                                setAgentCreationRequest((current) => ({
+                                  level: level ?? "N+2",
+                                  sequence: (current?.sequence ?? 0) + 1,
+                                }));
+                              }}
+                              {...(effectiveDemoMode ? { demoAgents: effectiveAgents } : {})}
+                            />
+                            <HomeDiagnostics
+                              status={connectionState}
+                              transport={transport}
+                              refreshSignal={connectedAttempt}
+                              onRefresh={refreshConnectedHome}
+                              projectId={selectedProjectId}
+                              project={connectedProjectsDir.selectedProject}
+                              projects={connectedProjectsDir.projectsRead}
+                              workspace={workspace}
+                              overview={connectedOverviewRead}
+                              initialReportAst={initialReportAst ?? null}
+                              demo={
+                                effectiveDemoMode
+                                  ? { diff: demoDiff, reportAst: demoReportAst }
+                                  : null
                               }
-                            : {})}
-                          onOpenMissions={() => {
-                            selectSpace("conversations");
-                          }}
-                          {...(id === "automations" ? { initialView: "automations" as const } : {})}
-                          transport={transport}
-                          demoMode={effectiveDemoMode}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                          connectionStatus={connectionState}
-                          totalEvents={eventTotalCount}
-                          laggingCount={effectiveDemoMode ? 0 : null}
-                          selectedEventId={selectedEvent?.envelope.event_id ?? null}
-                          onSelectEvent={(item) => {
-                            setSelectedEvent(item);
-                            setLiveStatus(
-                              `Événement sélectionné : #${String(item.envelope.sequence)}`,
-                            );
-                          }}
-                          onApplied={refreshConnectedHome}
-                          onMutation={refreshConnectedHome}
-                        />
-                      ) : id === "skills" ? (
-                        <StudioSpace transport={transport} />
-                      ) : id === "knowledge" ? (
-                        <KnowledgeSpace
-                          transport={transport}
-                          {...(effectiveDemoMode
-                            ? { diff: demoDiff, reportAst: demoReportAst }
-                            : initialReportAst
-                              ? { reportAst: initialReportAst }
+                              agentTree={{
+                                agents: effectiveAgents,
+                                pool: effectivePool,
+                                loading:
+                                  shouldFetchConnectedHome &&
+                                  connectedAgentsRead.state === "loading",
+                                errorMessage:
+                                  shouldFetchConnectedHome && connectedAgentsRead.state === "error"
+                                    ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
+                                    : null,
+                                selectedAgentId: effectiveSelectedAgent?.id ?? null,
+                                onSelectAgent: (agent) => {
+                                  setUserSelectedAgent(agent);
+                                  setLiveStatus(`Agent sélectionné : ${agent.name}`);
+                                },
+                              }}
+                              timeline={{
+                                totalEvents: eventTotalCount,
+                                selectedEventId: selectedEvent?.envelope.event_id ?? null,
+                                onSelectEvent: (item) => {
+                                  setSelectedEvent(item);
+                                  setLiveStatus(
+                                    `Événement sélectionné : #${String(item.envelope.sequence)}`,
+                                  );
+                                },
+                              }}
+                            />
+                          </>
+                        ) : id === "agents" ? (
+                          <AgentsSpace
+                            onOpenRun={(runId) => {
+                              openTarget({
+                                kind: "run",
+                                id: runId,
+                                projectId: selectedProjectId,
+                                nonce: Date.now(),
+                              });
+                            }}
+                            onOpenTerminal={(terminalId) => {
+                              setTerminalSelection({
+                                id: terminalId,
+                                projectId: selectedProjectId,
+                                nonce: Date.now(),
+                              });
+                              selectSpace("activity");
+                            }}
+                            {...(agentCreationRequest
+                              ? { creationRequest: agentCreationRequest }
                               : {})}
-                          demoMode={effectiveDemoMode}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                        />
-                      ) : id === "activity" ? (
-                        <>
-                          <TerminalsSpace
-                            {...(terminalSelection?.projectId === selectedProjectId
-                              ? {
-                                  selectedTerminalId: terminalSelection.id,
-                                  selectionRequest: terminalSelection.nonce,
-                                }
-                              : {})}
+                            onNavigateSpace={selectSpace}
                             transport={transport}
+                            {...(effectiveDemoMode ? { agents: effectiveAgents } : {})}
+                            pool={effectivePool}
                             demoMode={effectiveDemoMode}
                             daemonReady={effectiveDemoMode || daemonReady}
-                            showActivityHeading
-                            onMutation={refreshConnectedHome}
-                          />
-                          <TimelinePanel
-                            compact
-                            transport={transport}
-                            demoMode={effectiveDemoMode}
-                            enabled={daemonReady}
-                            connectionStatus={connectionState}
-                            projectId={selectedProjectId}
-                            totalEvents={eventTotalCount}
-                            laggingCount={effectiveDemoMode ? 0 : null}
-                            selectedEventId={
-                              navigationTarget?.kind === "event"
-                                ? (navigationTarget.id ?? null)
-                                : (selectedEvent?.envelope.event_id ?? null)
-                            }
-                            onSelectEvent={(item) => {
-                              setSelectedEvent(item);
-                              setLiveStatus(
-                                `Événement sélectionné : #${String(item.envelope.sequence)}`,
-                              );
-                            }}
-                            refreshSignal={connectedAttempt}
-                          />
-                          <AgentTreePanel
-                            agents={effectiveAgents}
-                            pool={effectivePool}
-                            loading={
-                              shouldFetchConnectedHome && connectedAgentsRead.state === "loading"
-                            }
-                            errorMessage={
-                              shouldFetchConnectedHome && connectedAgentsRead.state === "error"
-                                ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
-                                : null
-                            }
                             selectedAgentId={effectiveSelectedAgent?.id ?? null}
                             onSelectAgent={(agent) => {
                               setUserSelectedAgent(agent);
                               setLiveStatus(`Agent sélectionné : ${agent.name}`);
                             }}
                           />
-                        </>
-                      ) : id === "reports" ? (
-                        <ReportsSpace
-                          transport={transport}
-                          {...(effectiveDemoMode
-                            ? { diff: demoDiff, reportAst: demoReportAst }
-                            : initialReportAst
-                              ? { reportAst: initialReportAst }
+                        ) : id === "conversations" ? (
+                          <MissionsSpace
+                            transport={transport}
+                            onNavigateSpace={selectSpace}
+                            daemonReady={effectiveDemoMode || daemonReady}
+                            {...(effectiveDemoMode ? { demoAgents: effectiveAgents } : {})}
+                          />
+                        ) : id === "workspaces" ? (
+                          <WorkspacesSpace
+                            transport={transport}
+                            createRequest={workspaceCreateRequest}
+                            {...(effectiveDemoMode
+                              ? { diff: demoDiff, reportAst: demoReportAst }
+                              : initialReportAst
+                                ? { reportAst: initialReportAst }
+                                : {})}
+                            demoMode={effectiveDemoMode}
+                            daemonReady={effectiveDemoMode || daemonReady}
+                          />
+                        ) : id === "workflows" || id === "automations" ? (
+                          <WorkflowsSpace
+                            {...(id === "workflows" && workflowIntent
+                              ? {
+                                  initialIntent: workflowIntent.intent,
+                                  intentRequest: workflowIntent.nonce,
+                                  sourceRef: workflowIntent.sourceRef,
+                                }
                               : {})}
-                          demoMode={effectiveDemoMode}
-                          daemonReady={effectiveDemoMode || daemonReady}
-                        />
-                      ) : (
-                        <SettingsSpace
-                          transport={transport}
-                          initialSubView={settingsSubView}
-                          onMutation={refreshConnectedHome}
-                        />
-                      )}
-                    </Suspense>
+                            onOpenMissions={() => {
+                              selectSpace("conversations");
+                            }}
+                            {...(id === "automations"
+                              ? { initialView: "automations" as const }
+                              : {})}
+                            transport={transport}
+                            demoMode={effectiveDemoMode}
+                            daemonReady={effectiveDemoMode || daemonReady}
+                            connectionStatus={connectionState}
+                            totalEvents={eventTotalCount}
+                            laggingCount={effectiveDemoMode ? 0 : null}
+                            selectedEventId={selectedEvent?.envelope.event_id ?? null}
+                            onSelectEvent={(item) => {
+                              setSelectedEvent(item);
+                              setLiveStatus(
+                                `Événement sélectionné : #${String(item.envelope.sequence)}`,
+                              );
+                            }}
+                            onApplied={refreshConnectedHome}
+                            onMutation={refreshConnectedHome}
+                          />
+                        ) : id === "skills" ? (
+                          <StudioSpace transport={transport} />
+                        ) : id === "knowledge" ? (
+                          <KnowledgeSpace
+                            transport={transport}
+                            {...(effectiveDemoMode
+                              ? { diff: demoDiff, reportAst: demoReportAst }
+                              : initialReportAst
+                                ? { reportAst: initialReportAst }
+                                : {})}
+                            demoMode={effectiveDemoMode}
+                            daemonReady={effectiveDemoMode || daemonReady}
+                          />
+                        ) : id === "activity" ? (
+                          <>
+                            <TerminalsSpace
+                              {...(terminalSelection?.projectId === selectedProjectId
+                                ? {
+                                    selectedTerminalId: terminalSelection.id,
+                                    selectionRequest: terminalSelection.nonce,
+                                  }
+                                : {})}
+                              transport={transport}
+                              demoMode={effectiveDemoMode}
+                              daemonReady={effectiveDemoMode || daemonReady}
+                              showActivityHeading
+                              onMutation={refreshConnectedHome}
+                            />
+                            <TimelinePanel
+                              compact
+                              transport={transport}
+                              demoMode={effectiveDemoMode}
+                              enabled={daemonReady}
+                              connectionStatus={connectionState}
+                              projectId={selectedProjectId}
+                              totalEvents={eventTotalCount}
+                              laggingCount={effectiveDemoMode ? 0 : null}
+                              selectedEventId={
+                                navigationTarget?.kind === "event"
+                                  ? (navigationTarget.id ?? null)
+                                  : (selectedEvent?.envelope.event_id ?? null)
+                              }
+                              onSelectEvent={(item) => {
+                                setSelectedEvent(item);
+                                setLiveStatus(
+                                  `Événement sélectionné : #${String(item.envelope.sequence)}`,
+                                );
+                              }}
+                              refreshSignal={connectedAttempt}
+                            />
+                            <AgentTreePanel
+                              agents={effectiveAgents}
+                              pool={effectivePool}
+                              loading={
+                                shouldFetchConnectedHome && connectedAgentsRead.state === "loading"
+                              }
+                              errorMessage={
+                                shouldFetchConnectedHome && connectedAgentsRead.state === "error"
+                                  ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
+                                  : null
+                              }
+                              selectedAgentId={effectiveSelectedAgent?.id ?? null}
+                              onSelectAgent={(agent) => {
+                                setUserSelectedAgent(agent);
+                                setLiveStatus(`Agent sélectionné : ${agent.name}`);
+                              }}
+                            />
+                          </>
+                        ) : id === "reports" ? (
+                          <ReportsSpace
+                            transport={transport}
+                            {...(effectiveDemoMode
+                              ? { diff: demoDiff, reportAst: demoReportAst }
+                              : initialReportAst
+                                ? { reportAst: initialReportAst }
+                                : {})}
+                            demoMode={effectiveDemoMode}
+                            daemonReady={effectiveDemoMode || daemonReady}
+                          />
+                        ) : (
+                          <SettingsSpace
+                            transport={transport}
+                            initialSubView={settingsSubView}
+                            onMutation={refreshConnectedHome}
+                          />
+                        )}
+                      </Suspense>
+                    </SpaceErrorBoundary>
                   </div>
                 );
               })}

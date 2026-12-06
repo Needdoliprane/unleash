@@ -53,23 +53,17 @@ export function TerminalsSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [selectedProcessUuid, setSelectedProcessUuid] = useState<string | null>(null);
-  const [externalSelection, setExternalSelection] = useState({
-    id: requestedTerminalId,
-    request: selectionRequest,
-    target: requestedTerminalId,
-  });
-  if (
-    externalSelection.id !== requestedTerminalId ||
-    externalSelection.request !== selectionRequest
-  ) {
-    setExternalSelection({
-      id: requestedTerminalId,
-      request: selectionRequest,
-      target: requestedTerminalId,
-    });
-    setSelectedProcessUuid(null);
-  }
+  const [manualSelection, setManualSelection] = useState<{
+    uuid: string;
+    forId: string | null;
+    forRequest: number;
+  } | null>(null);
+  const clearedExternal =
+    manualSelection !== null &&
+    manualSelection.forId === requestedTerminalId &&
+    manualSelection.forRequest === selectionRequest;
+  const externalTarget = clearedExternal ? null : requestedTerminalId;
+  const selectedProcessUuid = clearedExternal ? manualSelection.uuid : null;
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
   const [logs, setLogs] = useState<{ key: string; offset: number } | null>(null);
   const [tail, setTail] = useState<{ key: string; head: number } | null>(null);
@@ -118,8 +112,8 @@ export function TerminalsSpace({
   const selectedProcess = useMemo(() => {
     const processes =
       processesRead.state === "ready" ? processesRead.data : (processesRead.previousData ?? []);
-    if (externalSelection.target) {
-      return processes.find((process) => process.terminalId === externalSelection.target) ?? null;
+    if (externalTarget) {
+      return processes.find((process) => process.terminalId === externalTarget) ?? null;
     }
     if (selectedProcessUuid) {
       const match = processes.find((p) => p.processRunUuid === selectedProcessUuid);
@@ -133,7 +127,7 @@ export function TerminalsSpace({
       processes[0] ??
       null
     );
-  }, [processesRead, selectedProcessUuid, externalSelection.target]);
+  }, [processesRead, selectedProcessUuid, externalTarget]);
   const lastObservation = formatProcessObservationTime(selectedProcess?.lastObservedAtMs ?? null);
 
   const terminalKey = selectedProcess
@@ -298,7 +292,7 @@ export function TerminalsSpace({
           Actualiser les sessions
         </Button>
       </div>
-      {externalSelection.target && processesRead.state === "ready" && !selectedProcess && (
+      {externalTarget && processesRead.state === "ready" && !selectedProcess && (
         <p role="status">Le terminal demandé n’est pas présent dans les sessions de ce projet.</p>
       )}
       <section className="panel-card space-panel terminals-workbench">
@@ -321,8 +315,11 @@ export function TerminalsSpace({
                   options={processSessionOptions(items)}
                   onValueChange={(id) => {
                     if (id) {
-                      setExternalSelection((selection) => ({ ...selection, target: null }));
-                      setSelectedProcessUuid(id);
+                      setManualSelection({
+                        uuid: id,
+                        forId: requestedTerminalId,
+                        forRequest: selectionRequest,
+                      });
                     }
                   }}
                 />

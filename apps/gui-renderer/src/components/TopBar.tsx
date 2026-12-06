@@ -5,7 +5,19 @@ import type { WorkspaceChoice } from "../ipc/projectContext";
 import type { ProjectSummaryItem } from "../spaces/shared";
 import { SmartField } from "./SmartField";
 import { ShellIcon } from "./ShellIcon";
+import { Icon } from "./Icons";
 import "./dashboard.css";
+
+function isApplePlatform(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const applePattern = /mac|iphone|ipad|ipod/i;
+  return (
+    applePattern.test(nav.userAgentData?.platform ?? "") || applePattern.test(navigator.userAgent)
+  );
+}
 
 type Props = {
   projects: readonly ProjectSummaryItem[];
@@ -42,9 +54,19 @@ export function TopBar(props: Props) {
         details.querySelector("summary")?.focus();
       }
     }
+    function closeOnOutsidePointerDown(event: PointerEvent) {
+      if (details?.open && event.target instanceof Node && !details.contains(event.target)) {
+        details.open = false;
+      }
+    }
     details?.addEventListener("keydown", closeOnEscape);
-    return () => details?.removeEventListener("keydown", closeOnEscape);
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown);
+    return () => {
+      details?.removeEventListener("keydown", closeOnEscape);
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown);
+    };
   }, []);
+  const paletteShortcut = isApplePlatform() ? "⌘K" : "Ctrl+K";
   useLayoutEffect(() => {
     const element = bar.current;
     if (!element || typeof ResizeObserver === "undefined") return;
@@ -171,7 +193,7 @@ export function TopBar(props: Props) {
             data-state={props.gitState ?? "unknown"}
             title={props.gitBranch ?? undefined}
           >
-            <span aria-hidden="true">●</span>
+            <Icon name="dot" />
             {props.gitState === "clean"
               ? "Git propre"
               : props.gitState === "dirty"
@@ -183,8 +205,8 @@ export function TopBar(props: Props) {
       <div className="shell-tools">
         <button
           type="button"
-          aria-label="Palette de commandes (Ctrl+K)"
-          title="Palette de commandes (Ctrl+K)"
+          aria-label={`Palette de commandes (${paletteShortcut})`}
+          title={`Palette de commandes (${paletteShortcut})`}
           className="shell-icon-button"
           onClick={props.onPalette}
         >
@@ -206,13 +228,16 @@ export function TopBar(props: Props) {
           <section className="connection-detail" aria-label="Détails de connexion">
             <strong>Daemon local</strong>
             <span>État · {props.status}</span>
-            <code>unleash.ipc.v2</code>
             {props.diagnostics}
             {props.workspacesError && (
               <span>
                 Catalogue des espaces indisponible ou incomplet. Le dernier choix est conservé.
               </span>
             )}
+            <details className="space-muted">
+              <summary>Protocole</summary>
+              <code className="mono">unleash.ipc.v2</code>
+            </details>
           </section>
         </details>
         <button

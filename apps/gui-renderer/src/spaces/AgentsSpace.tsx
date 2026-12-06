@@ -62,20 +62,29 @@ export function AgentsSpace({
   const headingId = useId();
   const creationPanel = useRef<HTMLElement>(null);
   const [attempt, setAttempt] = useState(0);
-  const [creationOpened, setCreationOpened] = useState(false);
-  const [creationLevel, setCreationLevel] = useState<AgentNode["level"]>("N");
-  const [creationMode, setCreationMode] = useState<"task" | "delegation">("task");
-  const [lastCreationRequest, setLastCreationRequest] = useState<number | null>(null);
-  if (creationRequest && creationRequest.sequence !== lastCreationRequest) {
-    setLastCreationRequest(creationRequest.sequence);
-    setCreationLevel(creationRequest.level);
-    setCreationMode("delegation");
-    setCreationOpened(true);
-  }
+  const requestSeq = creationRequest?.sequence ?? null;
+  const [localCreation, setLocalCreation] = useState<{
+    opened: boolean;
+    mode: "task" | "delegation";
+    level: AgentNode["level"];
+    overriddenSeq: number | null;
+  }>(() => ({
+    opened: Boolean(creationRequest),
+    mode: creationRequest ? "delegation" : "task",
+    level: creationRequest?.level ?? "N",
+    overriddenSeq: requestSeq,
+  }));
+  const usesIncomingRequest =
+    creationRequest !== undefined &&
+    creationRequest !== null &&
+    localCreation.overriddenSeq !== creationRequest.sequence;
+  const creationOpened = usesIncomingRequest ? true : localCreation.opened;
+  const creationMode = usesIncomingRequest ? "delegation" : localCreation.mode;
+  const creationLevel = usesIncomingRequest ? creationRequest.level : localCreation.level;
   useEffect(() => {
     if (creationOpened)
       creationPanel.current?.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
-  }, [creationOpened, creationLevel, lastCreationRequest]);
+  }, [creationOpened, creationLevel, requestSeq]);
   const [showDirectory, setShowDirectory] = useState(false);
   const [inspectionOpen, setInspectionOpen] = useState(false);
   const [selectedMissionId, setSelectedMissionId] = useState("");
@@ -196,7 +205,12 @@ export function AgentsSpace({
             className="control-button control-button-primary"
             aria-expanded={creationOpened}
             onPress={() => {
-              setCreationOpened((open) => !open);
+              setLocalCreation({
+                opened: !creationOpened,
+                mode: creationMode,
+                level: creationLevel,
+                overriddenSeq: requestSeq,
+              });
             }}
           >
             {creationOpened ? "Fermer la création" : "Ajouter un agent"}
@@ -231,7 +245,12 @@ export function AgentsSpace({
                 className="control-button"
                 aria-pressed={creationMode === "task"}
                 onPress={() => {
-                  setCreationMode("task");
+                  setLocalCreation({
+                    opened: true,
+                    mode: "task",
+                    level: creationLevel,
+                    overriddenSeq: requestSeq,
+                  });
                 }}
               >
                 Depuis une tâche
@@ -240,7 +259,12 @@ export function AgentsSpace({
                 className="control-button"
                 aria-pressed={creationMode === "delegation"}
                 onPress={() => {
-                  setCreationMode("delegation");
+                  setLocalCreation({
+                    opened: true,
+                    mode: "delegation",
+                    level: creationLevel,
+                    overriddenSeq: requestSeq,
+                  });
                 }}
               >
                 Déléguer un mandat
@@ -281,9 +305,12 @@ export function AgentsSpace({
           {...(onOpenTerminal ? { onOpenTerminal } : {})}
           {...(onOpenRun ? { onOpenRun } : {})}
           onCreateAgent={(level = "N") => {
-            setCreationLevel(level);
-            setCreationMode("delegation");
-            setCreationOpened(true);
+            setLocalCreation({
+              opened: true,
+              mode: "delegation",
+              level,
+              overriddenSeq: requestSeq,
+            });
           }}
           {...(demoAgents ? { demoAgents } : {})}
           {...(onNavigateSpace

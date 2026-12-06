@@ -33,19 +33,22 @@
   margin-bottom: 3px;
 }
 .shell-git-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   align-self: end;
   padding-bottom: 12px;
   color: var(--color-text-secondary);
   font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
-.shell-git-status span {
-  margin-right: 5px;
+.shell-git-status :is(span, svg) {
+  flex: none;
 }
-.shell-git-status[data-state="clean"] span {
+.shell-git-status[data-state="clean"] :is(span, svg) {
   color: var(--color-success);
 }
-.shell-git-status[data-state="dirty"] span {
+.shell-git-status[data-state="dirty"] :is(span, svg) {
   color: var(--color-attention);
 }
 .overview-space .overview-stats {
@@ -80,6 +83,7 @@
 }
 .overview-stat-action dd {
   margin: 0;
+  font-variant-numeric: tabular-nums;
 }
 .overview-stat-action button {
   border: 0;
@@ -95,6 +99,9 @@
   position: absolute;
   inset: 0;
   border-radius: var(--radius-panel);
+}
+.overview-stat-action {
+  transition: background-color var(--transition-fast);
 }
 .overview-stat-action:has(button:hover) {
   background: var(--color-surface-subtle);
@@ -128,10 +135,14 @@
   padding: 18px;
   text-align: left;
   color: var(--color-text-primary);
-  background: var(--color-surface-subtle);
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-card);
   cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
 }
 .overview-resume-row > svg,
 .overview-resume-arrow {

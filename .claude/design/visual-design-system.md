@@ -14,40 +14,47 @@ La palette, le rythme éditorial et les composants génériques sont communs à 
 
 ## Tokens OVPT
 
-| Token de référence | Valeur | Rôle |
-| --- | --- | --- |
-| `--ovpt-bg` | `#FAFAF8` | Fond clair |
-| `--ovpt-text` | `#101010` | Texte principal |
-| `--ovpt-ink` | `#111111` | Identité et boutons sombres |
-| `--ovpt-nav` | `#161714` | Navigation sombre |
-| `--ovpt-accent` | `#E2F471` | Action primaire, sélection importante et progression |
-| `--ovpt-accent-hover` | `#EFFFA1` | Survol de l’action citron |
-| `--ovpt-accent-text` | `#171B07` | Texte sur le citron |
-| `--ovpt-panel` | `#F0F0ED` | Panneaux neutres |
-| `--ovpt-border` | `#D4D4CF` | Traits et séparateurs |
-| `--ovpt-muted` | `#666662` | Texte secondaire et métadonnées |
-| `--ovpt-title-muted` | `#8A8A84` | Seconde partie des grands titres |
-| `--ovpt-focus` | `#5555FF` | Focus de référence sur surface claire |
+| Token de référence | Valeur clair | Valeur sombre | Rôle |
+| --- | --- | --- | --- |
+| `--ovpt-bg` | `#F8F8F6` | `#0F100E` | Fond principal de l’espace de travail |
+| `--color-surface` | `#FFFFFF` | `#161815` | Surface des cartes et panneaux |
+| `--ovpt-panel` (`--color-surface-subtle`) | `#F1F1ED` | `#1F221D` | Surface secondaire, en-têtes et fonds de puces |
+| `--ovpt-text` / `--ovpt-ink` | `#111210` | `#F3F4EF` | Texte principal et encre de marque |
+| `--ovpt-muted` (`--color-text-secondary`) | `#575852` | `#A4AA9B` | Texte secondaire, aides et métadonnées |
+| `--ovpt-title-muted` | `#676961` | `#8B9282` | Seconde partie des grands titres (≥ 5,2:1 sur clair) |
+| `--ovpt-border` (`--color-border`) | `#E4E4DE` | `#282C25` | Séparateurs hairline et bordures de cartes |
+| `--color-control-border` | `#85877E` | `#73796C` | Contours de champs et boutons (≥ 3,2:1 WCAG 1.4.11) |
+| `--ovpt-nav` (`--color-nav-bg`) | `#111210` | `#111210` | Rail de navigation sombre et encre d’identité |
+| `--ovpt-accent` | `#E2F471` | `#E2F471` | Action primaire, sélection active et progression |
+| `--ovpt-accent-hover` | `#EAF98B` | `#EAF98B` | Survol de l’action citron |
+| `--ovpt-accent-text` | `#141805` | `#141805` | Texte sur le citron (contraste ≈ 15:1) |
+| `--color-accent-border` | `#637014` | `#E2F471` | Bordure et repère actif à fort contraste |
+| `--ovpt-focus` | `#4F46E5` | `#818CF8` | Anneau de focus accessible (clair et sombre / nav `#818CF8`) |
 
-Centraliser ces valeurs dans la feuille de tokens existante. Relier les tokens sémantiques consommés par les composants aux rôles de cette palette au moment de leur adaptation. Préserver le thème sombre et le choix de thème. Adapter ses valeurs à ses surfaces et mesurer les couples réellement rendus dans chaque thème. Conserver des rôles distincts pour succès, attente, erreur et issue incertaine. Ajouter un libellé ou un autre repère perceptible à la couleur. Les résultats illustratifs AIFM restent propres au simulateur.
+Centraliser ces valeurs dans la feuille de tokens existante (`apps/gui-renderer/src/styles/tokens.css`) pour les deux thèmes (`light`, `dark` et `system` suivant `prefers-color-scheme`). Relier les tokens sémantiques consommés par les composants aux rôles de cette palette. Conserver des rôles distincts pour succès (`#156840` / `#6EE7B7`), attente (`#854D0E` / `#FCD34D`), erreur (`#B42338` / `#FDA4AF`) et issue incertaine (`#5B4F78` / `#C4B5FD`), toujours accompagnés d’un libellé ou d’un repère perceptible. Les résultats illustratifs AIFM restent propres au simulateur.
 
-Vérifier les contrastes selon le référentiel [WCAG 2.2](https://www.w3.org/TR/WCAG22/) AA adopté par [ADR-14](../architecture/adr/ADR-14-local-data-oss.md). Viser au moins 4,5:1 pour le texte normal et 3:1 pour le grand texte et les éléments concernés. Vérifier particulièrement le gris de titre, les contours, l’accent sur clair et le focus sur fond sombre. Utiliser un contour de focus validé sur la surface de navigation sombre.
+Vérifier les contrastes selon le référentiel [WCAG 2.2](https://www.w3.org/TR/WCAG22/) AA adopté par [ADR-14](../architecture/adr/ADR-14-local-data-oss.md). Viser au moins 4,5:1 pour le texte normal et 3:1 pour le grand texte et les bordures d’éléments interactifs. L’accent citron, le gris de titre `--ovpt-title-muted` et le focus `#818CF8` sur navigation sombre satisfont ces seuils.
 
-Utiliser `Arial, Helvetica, sans-serif` pour texte, titres et actions et `"Courier New", monospace` pour les repères et légendes. Choisir des piles locales et vérifier ce qui est effectivement rendu sur les plateformes visées. Le texte courant de référence est de 16 px avec un interligne de 1,55. Respecter les choix de taille et de densité de l’utilisateur. Donner accès aux valeurs essentielles lorsque l’espace manque.
+Typographie système 100 % locale sans CDN (compatible CSP `default-src 'self'` et WKWebView macOS) :
+- `--font-sans` : `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif` ;
+- `--font-mono` : `ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, monospace` ;
+- `font-variant-numeric: tabular-nums` sur compteurs, métriques, latences, budgets et horodatages.
+
+Le texte courant de référence reste à 16 px avec un interligne de 1,55, en respectant les échelles d’agrandissement utilisateur (jusqu’à 200 %).
 
 ## Composition
 
-La grille utilise des espacements de 4, 8, 12, 16, 24 et 32 unités logiques. Sur les pages de contenu pouvant s’étendre, la largeur maximale de référence est de 1800 px, avec marges `clamp(20px, 3.2vw, 56px)` adaptées à la densité d’un espace de travail. Les panneaux ont des traits de 1 px et des rayons de 4 à 5 px. Une seule action primaire domine chaque zone de décision.
+La grille utilise des espacements de 4, 8, 12, 16, 24 et 32 px. L’échelle de rayons est unifiée : `--radius-xs` (`4px`), `--radius-control` (`8px`), `--radius-panel` (`12px`) et `--radius-pill` (`9999px`). Les surfaces se distinguent par contraste de fond, bordure hairline `--color-border` et ombre douce (`--shadow-card` / `--shadow-overlay`), en évitant l’accumulation de cadres durs imbriqués. Sur les pages de contenu pouvant s’étendre, la largeur maximale de référence est de 1800 px, avec marges adaptées à la densité d’un espace de travail. Une seule action primaire domine chaque zone de décision.
 
-Sur une fenêtre large, prévoir la navigation latérale (220–260 unités), une zone principale flexible et l’inspecteur (320–440 lorsqu’ouvert). En dessous d’environ 1100 unités, utiliser un inspecteur superposé ou une vue dédiée et préserver la lecture des tableaux. À 800 unités de large, maintenir le parcours desktop complet avec une navigation compacte. Dans le renderer aux largeurs étroites, empiler les zones de contenu, préserver les commandes et limiter tout défilement horizontal nécessaire au composant concerné.
+Sur une fenêtre large (≥ 1180 px), prévoir la navigation latérale (220 px, ou 64 px repliée), une zone principale flexible et l’inspecteur en rail droit propre (ou panneau contextuel dédié). Entre 800 et 1179 px, empiler ou replier l’inspecteur sans chevauchement tout en maintenant le parcours desktop complet. Dans le renderer aux largeurs étroites (320, 390, 768 px), empiler les zones de contenu, préserver les commandes et limiter tout défilement horizontal nécessaire au composant concerné.
 
-Les statuts comportent icône, libellé et description accessible. Une tâche « tests exécutés, revue en attente » reste distincte de « validée ». Les coûts montrent estimé, engagé et confirmé ; une incertitude n’est pas dissimulée sous un total précis.
+Les statuts comportent icône géométrique (SVG 16 px local sans dépendance réseau, `strokeWidth` 1,75), libellé et description accessible. Une tâche « tests exécutés, revue en attente » reste distincte de « validée ». Les coûts montrent estimé, engagé et confirmé ; une incertitude n’est pas dissimulée sous un total précis.
 
-Le workflow peut être affiché en étapes horizontales courtes ou verticales si nombreuses. Les nœuds parallèles sont groupés ; l’utilisateur peut ouvrir le détail. L’arbre d’agents est une vue, pas la structure de navigation exclusive.
+Le workflow peut être affiché en graphe nodal lisible (cartes 12 px avec bandeau de type et connecteurs courbes) ou en étapes structurées. Les nœuds parallèles sont groupés ; l’utilisateur peut ouvrir le détail. L’arbre d’agents est une vue, pas la structure de navigation exclusive.
 
 ## Interaction
 
-Animations fonctionnelles de 120–180 ms proposées pour ouverture/transition, désactivables avec réduction des mouvements. Aucun clignotement de token ou repositionnement permanent d’une ligne active. Le focus reste stable lors d’une mise à jour événementielle ; un nouveau blocage apparaît sans voler le clavier.
+Transitions courtes et nettes (`120ms cubic-bezier(0.2, 0, 0, 1)`), intégralement réduites avec `prefers-reduced-motion: reduce`. États de chargement matérialisés par squelettes accessibles (`role="status"` avec libellé caché pour lecteurs d’écran). Aucun clignotement de token ou repositionnement permanent d’une ligne active. Le focus reste stable lors d’une mise à jour événementielle ; un nouveau blocage apparaît sans voler le clavier.
 
 Les actions courantes restent proches de leur cible. Un menu contient les actions secondaires ; les opérations à effets irréversibles montrent ressource et portée. Les demandes de permission ne sont pas universelles : les mandats préautorisés sont respectés, avec un reçu visible.
 
@@ -63,11 +70,11 @@ Consigne réutilisable pour un agent d’interface.
 
 > Lis ce design system et inventorie le code et les assets du dépôt. Applique l’identité OVPT aux écrans du mandat en réutilisant les composants, en centralisant les tokens et en préservant les comportements, les routes et l’accessibilité. Vérifie les dimensions et les états applicables avec les outils du projet. Dans la remise, distingue les observations du code, les adaptations choisies et les résultats réellement vérifiés.
 
-### Écart observé dans Unleash lors de l’adoption
+### État d’adoption dans Unleash
 
-Le renderer centralise déjà ses tokens dans `apps/gui-renderer/src/styles/tokens.css`. Le clair emploie un fond `#F5F6F8`, un accent `#4D46C8`, un corps de 14 px et une pile système démarrant par `-apple-system`. Les panneaux utilisent un rayon de 12 px. Un thème sombre est présent. Le dépôt contient une icône d’application `crates/unleash-gui/icons/icon.png` dont l’inventaire ne confirme pas la provenance comme logo officiel OVPT. La migration visuelle relève des écrans effectivement traités et de leurs tests.
+Le renderer centralise ses tokens OVPT 2026 dans `apps/gui-renderer/src/styles/tokens.css` (clair, sombre et préférence système persistée), avec corps de 16 px (`line-height: 1.55`), piles locales sans CDN (`-apple-system` / `ui-monospace`), rayons `4/8/12/9999 px`, icônes SVG locales 16 px et inspecteur en rail droit à partir de 1180 px. Le dépôt contient une icône d’application `crates/unleash-gui/icons/icon.png` dont l’inventaire ne confirme pas la provenance comme logo officiel OVPT.
 
-La fenêtre Tauri a une largeur minimale de 800 unités. Les mesures à 320, 390 et 768 px se font dans le renderer jusqu’à une évolution explicite de cette limite. Le document HTML indique le français et certains libellés sont en anglais. L’inventaire de ce renderer n’a pas identifié de sélecteur ou de catalogue de traductions. La TUI actuelle utilise des couleurs terminal dont le cyan et le jaune et dispose de modes `NO_COLOR`, ASCII et lecture linéaire.
+La fenêtre Tauri a une largeur minimale de 800 unités. Les mesures à 320, 390 et 768 px se font dans le renderer jusqu’à une évolution explicite de cette limite. Le document HTML indique le français et les libellés techniques nécessaires (noms de modèles, commandes, identifiants) conservent leur forme canonique. La TUI actuelle utilise des couleurs terminal dont le cyan et le jaune et dispose de modes `NO_COLOR`, ASCII et lecture linéaire.
 
 ## Qualification visuelle
 

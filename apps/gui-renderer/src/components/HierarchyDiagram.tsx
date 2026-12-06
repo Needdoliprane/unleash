@@ -4,6 +4,7 @@ import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "re
 import type { TimelineEventItem } from "../ipc/types";
 import { formatEnumLabel } from "../spaces/shared";
 import type { HierarchyMission } from "./HierarchyInspector";
+import { Icon } from "./Icons";
 import {
   HIERARCHY_LEVELS,
   LEVEL_ROLE,
@@ -225,7 +226,15 @@ export function HierarchyDiagram({
                       >
                         <span className="hierarchy-node-top">
                           <span className="hierarchy-node-symbol" aria-hidden="true">
-                            {level === "N+2" ? "◇" : level === "N+1" ? "⌘" : ">_"}
+                            <Icon
+                              name={
+                                level === "N+2"
+                                  ? "diamond"
+                                  : level === "N+1"
+                                    ? "command"
+                                    : "terminal"
+                              }
+                            />
                           </span>
                           <span className="hierarchy-node-state">
                             <span aria-hidden="true" />
@@ -288,7 +297,7 @@ export function HierarchyDiagram({
                             onSelect({ kind: "link", id: node.id, parentId: parent.node.id });
                           }}
                         >
-                          <span aria-hidden="true">↳</span> {parent.name}
+                          <Icon name="corner-down-right" /> {parent.name}
                           {linkActivityLabel ? (
                             <span title="Événements récents qui concernent les deux agents">
                               {" "}

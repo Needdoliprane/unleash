@@ -564,36 +564,37 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const lightVars = collectCssVars(lightBlock ?? "");
     const darkVars = collectCssVars(darkBlock ?? "");
 
-    expect(extractCssVar(lightBlock ?? "", "--ovpt-bg", lightVars).toLowerCase()).toBe("#fafaf8");
-    expect(extractCssVar(lightBlock ?? "", "--ovpt-text", lightVars).toLowerCase()).toBe("#101010");
-    expect(extractCssVar(lightBlock ?? "", "--ovpt-ink", lightVars).toLowerCase()).toBe("#111111");
-    expect(extractCssVar(lightBlock ?? "", "--ovpt-nav", lightVars).toLowerCase()).toBe("#161714");
+    expect(extractCssVar(lightBlock ?? "", "--ovpt-bg", lightVars).toLowerCase()).toBe("#f8f8f6");
+    expect(extractCssVar(lightBlock ?? "", "--ovpt-text", lightVars).toLowerCase()).toBe("#111210");
+    expect(extractCssVar(lightBlock ?? "", "--ovpt-ink", lightVars).toLowerCase()).toBe("#111210");
+    expect(extractCssVar(lightBlock ?? "", "--ovpt-nav", lightVars).toLowerCase()).toBe("#111210");
     expect(extractCssVar(lightBlock ?? "", "--ovpt-accent", lightVars).toLowerCase()).toBe(
       "#e2f471",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-accent-hover", lightVars).toLowerCase()).toBe(
-      "#efffa1",
+      "#eaf98b",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-accent-text", lightVars).toLowerCase()).toBe(
-      "#171b07",
+      "#141805",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-panel", lightVars).toLowerCase()).toBe(
-      "#f0f0ed",
+      "#f1f1ed",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-border", lightVars).toLowerCase()).toBe(
-      "#d4d4cf",
+      "#e4e4de",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-muted", lightVars).toLowerCase()).toBe(
-      "#666662",
+      "#575852",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-title-muted", lightVars).toLowerCase()).toBe(
-      "#8a8a84",
+      "#676961",
     );
     expect(extractCssVar(lightBlock ?? "", "--ovpt-focus", lightVars).toLowerCase()).toBe(
-      "#5555ff",
+      "#4f46e5",
     );
 
-    expect(contrastRatio("#e2f471", "#171b07")).toBeGreaterThanOrEqual(14);
+    expect(contrastRatio("#e2f471", "#141805")).toBeGreaterThanOrEqual(14);
+    expect(contrastRatio("#676961", "#f8f8f6")).toBeGreaterThanOrEqual(4.5);
     const lightCtrlBorder = extractCssVar(lightBlock ?? "", "--color-control-border", lightVars);
     const lightBg = extractCssVar(lightBlock ?? "", "--color-background", lightVars);
     const lightSubtle = extractCssVar(lightBlock ?? "", "--color-surface-subtle", lightVars);
@@ -606,8 +607,10 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(contrastRatio(darkCtrlBorder, darkSurface)).toBeGreaterThanOrEqual(3);
     expect(contrastRatio(darkCtrlBorder, darkSubtle)).toBeGreaterThanOrEqual(3);
 
-    expect(lightVars.get("--radius-control")).toBe("4px");
-    expect(lightVars.get("--radius-panel")).toBe("5px");
+    expect(lightVars.get("--radius-xs")).toBe("4px");
+    expect(lightVars.get("--radius-control")).toBe("8px");
+    expect(lightVars.get("--radius-panel")).toBe("12px");
+    expect(lightVars.get("--radius-pill")).toBe("9999px");
     expect(appCssRaw).toMatch(/font-size:\s*16px/);
     expect(appCssRaw).toMatch(/line-height:\s*1\.55/);
     expect(appCssRaw).toMatch(/--color-control-border/);

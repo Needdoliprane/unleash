@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Button } from "react-aria-components";
+import { Skeleton } from "../../components/Skeleton";
 import { sanitizeHttpUrl } from "../../ipc/tauriBridge";
 import type {
   MarkdownBlockNode,
@@ -196,15 +197,22 @@ export function ChatMarkdown({ body, transport }: { body: string; transport: Tra
     };
   }, [body, transport]);
   if (parsed?.body !== body) {
-    return (
-      <p className="chat-message-body">
-        {body}
-        {failed === body ? (
+    if (failed === body) {
+      return (
+        <p className="chat-message-body">
+          {body}
           <small className="chat-markdown-fallback">
             Mise en forme indisponible. Texte intégral conservé.
           </small>
-        ) : null}
-      </p>
+        </p>
+      );
+    }
+    return (
+      <Skeleton
+        variant="inline"
+        label="Mise en forme de la réponse…"
+        className="chat-markdown-pending"
+      />
     );
   }
   return (

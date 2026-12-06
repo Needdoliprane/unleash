@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { GuiCommandInput, TransportAdapter } from "../../ipc/types";
 import { newUuid } from "../../ipc/uuid";
 import { asOptionalRecord, extractErrorDetails, isOutcomeUnknownError } from "../shared";
@@ -33,6 +33,8 @@ export function useChatSend(
   const [checking, setChecking] = useState(false);
   const inFlight = useRef(false);
   const locked = state.kind === "pending" || state.kind === "unknown" || state.kind === "retryable";
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
 
   function accept(data: MessageCommit) {
     setState({ kind: "committed", data });
@@ -147,6 +149,10 @@ export function useChatSend(
     }
   }
 
+  const reset = useCallback(() => {
+    if (!lockedRef.current) setState({ kind: "idle" });
+  }, []);
+
   return {
     state,
     locked,
@@ -156,9 +162,7 @@ export function useChatSend(
     retry() {
       if (state.kind === "retryable") void send(state.command);
     },
-    reset() {
-      if (!locked) setState({ kind: "idle" });
-    },
+    reset,
   };
 }
 

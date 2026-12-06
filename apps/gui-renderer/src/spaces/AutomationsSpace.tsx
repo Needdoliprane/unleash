@@ -25,6 +25,7 @@ import {
   readStringArray,
   splitNonEmptyLines,
   stringListField,
+  type GuidedResumeTarget,
   type ValidationReportSummary,
 } from "../components/workflows/guidedSetupViews";
 import {
@@ -53,14 +54,7 @@ import {
   readString,
 } from "./shared";
 
-export type GuidedResumeTarget = {
-  readonly draftId: string;
-  readonly name?: string;
-  readonly templateVersionId?: string;
-  readonly revision?: number;
-  readonly state?: string;
-  readonly nonce: number;
-};
+export type { GuidedResumeTarget };
 
 type SetupPreviewState =
   | { readonly status: "idle" }

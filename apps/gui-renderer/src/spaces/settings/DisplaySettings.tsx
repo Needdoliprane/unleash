@@ -3,14 +3,20 @@
 import { useState } from "react";
 import {
   readShortcutModePreference,
+  readThemePreference,
   readUiScalePreference,
   writeShortcutModePreference,
+  writeThemePreference,
   writeUiScalePreference,
   type SpaceShortcutMode,
+  type ThemePreference,
   type UiScalePercent,
 } from "../../ipc/uiPreferences";
 
 export function DisplaySettings() {
+  const [themePref, setThemePref] = useState<ThemePreference>(
+    () => readThemePreference() ?? "system",
+  );
   const [shortcutMode, setShortcutMode] = useState<SpaceShortcutMode>(() =>
     readShortcutModePreference(),
   );
@@ -31,6 +37,26 @@ export function DisplaySettings() {
       </div>
 
       <div className="space-form-grid">
+        <label className="space-field">
+          <span>Thème de l&apos;interface</span>
+          <select
+            aria-label="Thème de l'interface"
+            className="control-input"
+            value={themePref}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              if (v === "light" || v === "dark" || v === "system") {
+                setThemePref(v);
+                writeThemePreference(v);
+              }
+            }}
+          >
+            <option value="system">Système (automatique)</option>
+            <option value="light">Clair</option>
+            <option value="dark">Sombre</option>
+          </select>
+        </label>
+
         <label className="space-field">
           <span>Taille du texte de l&apos;interface</span>
           <select

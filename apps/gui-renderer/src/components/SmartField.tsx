@@ -14,6 +14,7 @@ import {
   Text,
   useFilter,
 } from "react-aria-components";
+import { Icon } from "./Icons";
 import "./smartField.css";
 
 export interface SmartFieldOption {
@@ -149,7 +150,7 @@ export function SmartField({
               inputRef.current?.focus();
             }}
           >
-            <span aria-hidden="true">×</span>
+            <Icon name="close" />
           </Button>
         ) : null}
         <Button className="smart-field-button" aria-label="Afficher les choix">

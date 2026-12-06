@@ -10,6 +10,7 @@ import {
   ModalOverlay,
   Popover,
 } from "react-aria-components";
+import { Icon } from "../../components/Icons";
 import { LocalProviderProfileForm } from "../../components/LocalProviderProfileForm";
 import { ProviderProbeOutcome } from "../../components/ProviderProbeOutcome";
 import { SmartField } from "../../components/SmartField";
@@ -359,7 +360,7 @@ export function ChatModelPicker({
           isDisabled={writeLocked}
           aria-label={selected ? `Choisir un modèle, ${selected.model}` : "Choisir un modèle"}
         >
-          <span aria-hidden="true">{selected?.dataLocality === "local_only" ? "◉" : "◎"}</span>
+          <Icon name={selected?.dataLocality === "local_only" ? "local" : "cloud"} />
           <span className="chat-model-pill-name">
             {selected?.model ?? (loading ? "Lecture des modèles…" : "Modèle")}
           </span>
@@ -368,7 +369,7 @@ export function ChatModelPicker({
               {qualificationLabel(exact?.qualification ?? selected.qualification)}
             </span>
           ) : null}
-          <span aria-hidden="true">⌄</span>
+          <Icon name="chevron-down" />
         </Button>
         <Popover className="chat-model-popover" placement="top start" offset={8}>
           <Dialog className="chat-model-dialog" aria-label="Choisir un modèle">

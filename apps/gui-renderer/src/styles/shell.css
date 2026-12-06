@@ -184,6 +184,42 @@
 .shell-inspection[open] > :is(section, article, aside) {
   margin-bottom: 16px;
 }
+@media (min-width: 1180px) {
+  .app-shell:not([data-compact-nav="true"])
+    .workspace-grid.redesigned-grid[data-space]:has(> .inspector-disclosure) {
+    grid-template-columns: var(--rail-width, 220px) minmax(0, 1fr) auto;
+  }
+  .app-shell:not([data-compact-nav="true"])
+    .workspace-grid.redesigned-grid[data-space]:has(> .inspector-disclosure[open]) {
+    grid-template-columns: var(--rail-width, 220px) minmax(0, 1fr) clamp(290px, 24vw, 360px);
+  }
+  .app-shell:not([data-compact-nav="true"]) .redesigned-grid .inspector-disclosure {
+    grid-column: 3;
+    grid-row: 1;
+    position: sticky;
+    top: calc(var(--shell-header-height, 60px) + var(--space-4));
+    align-self: start;
+    margin: clamp(20px, 2.8vw, 44px) clamp(16px, 2.4vw, 32px) var(--space-5) 0;
+    padding: var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-panel);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-card);
+  }
+  .app-shell:not([data-compact-nav="true"]) .redesigned-grid .inspector-disclosure > summary {
+    padding: 4px 2px;
+  }
+  .app-shell:not([data-compact-nav="true"])
+    .redesigned-grid
+    .inspector-disclosure[open]
+    > .inspector-card {
+    position: static;
+    border: 0;
+    box-shadow: none;
+    padding: var(--space-3) 0 0;
+    margin-bottom: 0;
+  }
+}
 .workspace-grid.redesigned-grid[data-collapsed="true"] {
   grid-template-columns: 64px minmax(0, 1fr);
 }
@@ -211,7 +247,7 @@
   background: transparent;
   color: var(--color-nav-text);
   border: 1px solid var(--color-nav-muted);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 8px;
   margin-bottom: 16px;
   cursor: pointer;
@@ -452,14 +488,10 @@
 .redesigned-grid .control-button {
   line-height: 1.35;
 }
-.redesigned-grid .control-button:enabled:not(.control-button-primary):is(:hover, [data-hovered]) {
-  background-color: var(--color-surface);
-  border-color: var(--color-text-primary);
-}
 .app-shell .connection-popover summary .badge {
   min-block-size: 27px;
   padding-inline: 10px;
-  border-radius: 1.5rem;
+  border-radius: var(--radius-pill);
   white-space: normal;
 }
 @media (max-width: 800px) {

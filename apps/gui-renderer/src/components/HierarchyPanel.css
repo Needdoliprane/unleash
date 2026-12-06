@@ -100,9 +100,10 @@
   align-content: start;
   gap: 0.5rem;
   padding: 1rem;
-  border: 1px solid var(--color-control-border);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-panel);
   background: var(--color-surface);
+  box-shadow: var(--shadow-card);
   color: var(--color-text-primary);
   font: inherit;
   text-align: start;
@@ -110,8 +111,9 @@
   min-width: 0;
   overflow-wrap: anywhere;
   transition:
-    background 140ms,
-    border-color 140ms;
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
 }
 .hierarchy-node-top {
   display: flex;

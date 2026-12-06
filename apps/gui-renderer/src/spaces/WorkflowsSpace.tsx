@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useContext, useEffect, useId, useState } from "react";
+import { Suspense, useContext, useEffect, useId, useState } from "react";
+import { Skeleton } from "../components/Skeleton";
+import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
 import { TimelinePanel } from "../components/TimelinePanel";
 import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
 import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
 import { ProjectContext } from "../ipc/projectContext";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import type { CommandReceipt, TimelineEventItem, TransportAdapter } from "../ipc/types";
-import { AutomationsSpace } from "./AutomationsSpace";
+import { AutomationsSpace } from "./lazySpaces";
 import { WorkflowDraftsSection } from "./WorkflowDraftsSection";
 import { SpaceSubNav, useProjectDirectory } from "./shared";
 
@@ -130,17 +132,21 @@ export function WorkflowsSpace({
         />
       ) : null}
       {subView === "automations" ? (
-        <AutomationsSpace
-          key={selectedProjectId ?? "none"}
-          transport={transport}
-          projectId={selectedProjectId}
-          onDescribeWorkflow={describe}
-          onApplied={(receipt) => {
-            setAttempt((n) => n + 1);
-            onApplied?.(receipt);
-          }}
-          onNavigateWorkflows={runs}
-        />
+        <SpaceErrorBoundary spaceLabel="les automatisations" resetKey={selectedProjectId ?? "none"}>
+          <Suspense fallback={<Skeleton variant="space" label="Chargement des automatisations…" />}>
+            <AutomationsSpace
+              key={selectedProjectId ?? "none"}
+              transport={transport}
+              projectId={selectedProjectId}
+              onDescribeWorkflow={describe}
+              onApplied={(receipt) => {
+                setAttempt((n) => n + 1);
+                onApplied?.(receipt);
+              }}
+              onNavigateWorkflows={runs}
+            />
+          </Suspense>
+        </SpaceErrorBoundary>
       ) : null}
       {subView === "timeline" ? (
         <TimelinePanel

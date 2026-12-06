@@ -2,6 +2,7 @@
 import { useMemo } from "react";
 import { Button } from "react-aria-components";
 import { ShellIcon } from "../components/ShellIcon";
+import { Icon } from "../components/Icons";
 import { decodeMissionRows, missionTitle } from "../components/hierarchyData";
 import type { NavigationTarget } from "../ipc/navigationTarget";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
@@ -79,9 +80,7 @@ export function OverviewResume({
                 }
               </span>
             </span>
-            <span className="overview-resume-arrow" aria-hidden="true">
-              ↗
-            </span>
+            <Icon name="arrow-up-right" className="overview-resume-arrow" />
           </Button>
         ) : null}
         {mission ? (
@@ -96,9 +95,7 @@ export function OverviewResume({
               <strong>{missionTitle(mission, 0, projectName ?? undefined)}</strong>
               <span>Mission active</span>
             </span>
-            <span className="overview-resume-arrow" aria-hidden="true">
-              ↗
-            </span>
+            <Icon name="arrow-up-right" className="overview-resume-arrow" />
           </Button>
         ) : null}
       </div>

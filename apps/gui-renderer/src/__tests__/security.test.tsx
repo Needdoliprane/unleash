@@ -48,6 +48,9 @@ describe("AC-F014-014 — Neutralisation des injections et absence de canari sec
     expect(reportRegion.textContent).toContain("[URL bloquée]");
     expect(sanitizeHttpUrl("javascript:alert(1)")).toBeNull();
     expect(sanitizeHttpUrl("data:text/html,hi")).toBeNull();
+    expect(sanitizeHttpUrl("https://user:secret@unleash.local/doc")).toBeNull();
+    expect(sanitizeHttpUrl("http://token@localhost:8080/api")).toBeNull();
+    expect(sanitizeHttpUrl("https://user:@example.org/")).toBeNull();
     expect(sanitizeHttpUrl("https://unleash.local/doc")).toBe("https://unleash.local/doc");
   });
 

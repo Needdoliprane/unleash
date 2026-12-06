@@ -344,6 +344,7 @@ function GraphLinkLabel({
         <rect
           className="workflow-graph-link-label-background"
           aria-hidden="true"
+          rx={4}
           x={bounds.x - 3}
           y={bounds.y - 3}
           width={bounds.width + 6}
@@ -389,8 +390,8 @@ export function WorkflowGraph({
   const drag = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null);
   const [zoom, setZoom] = useState(1);
   const [hintEdge, setHintEdge] = useState<WorkflowGraphEdge | null>(null);
-  const renderedLabelSize = 10 * textScale * zoom;
-  const labelsReadable = renderedLabelSize >= 9 - 0.0001;
+  const renderedLabelSize = 12 * textScale * zoom;
+  const labelsReadable = renderedLabelSize >= 10.8 - 0.0001;
   const [fitLimit, setFitLimit] = useState<string | null>(null);
   const [fitAnchor, setFitAnchor] = useState<{ left: number; top: number } | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -799,6 +800,7 @@ export function WorkflowGraph({
                     key={node.id}
                     className="workflow-graph-node"
                     data-workflow-node={node.id}
+                    data-kind={node.kind}
                     data-state={node.state}
                     data-approval={
                       approvalRequired || node.state === "approval_required" || undefined

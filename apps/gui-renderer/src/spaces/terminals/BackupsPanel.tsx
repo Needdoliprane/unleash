@@ -447,7 +447,7 @@ export function BackupsPanel({
         >
           <div>
             <strong>Confirmation requise — restauration {restoreConfirmTarget}</strong>
-            <p className="space-muted" style={{ margin: "4px 0 0 0" }}>
+            <p className="space-muted backup-confirm-note">
               État :{" "}
               {backupManifestRead.state === "ready"
                 ? `${formatEnumLabel(backupManifestRead.data.state)} (${backupManifestRead.data.manifestDigest ?? "sans digest"})`

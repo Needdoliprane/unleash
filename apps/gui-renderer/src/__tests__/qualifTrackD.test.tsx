@@ -858,7 +858,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
     // Modifier le source réinitialise validationReportId + normalizedDigest et bloque Publier
     const sourceTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
-      name: /Définition JSON AST workflow/i,
+      name: /Source JSON du workflow/i,
     });
     const updatedSource = sourceTextarea.value.replace('"workflow sample"', '"workflow corrigé"');
     fireEvent.change(sourceTextarea, { target: { value: updatedSource } });

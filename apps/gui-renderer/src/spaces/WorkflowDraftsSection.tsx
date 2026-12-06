@@ -38,7 +38,7 @@ import {
 
 const DEFAULT_WORKFLOW_DRAFT_SOURCE = JSON.stringify(
   {
-    schema_version: "unleash.workflow.v1.1",
+    schema_version: "unleash.workflow.v1.2",
     workflow_id: "wf.sample",
     version: 1,
     name: "workflow sample",
@@ -1028,7 +1028,7 @@ export function WorkflowDraftsSection({
         ) : null}
         <label className="space-field space-mt-3">
           <span>
-            Définition JSON AST workflow (<code>unleash.workflow.v1.1</code> · brouillon{" "}
+            Source JSON du workflow (<code>unleash.workflow.v1.2</code> · brouillon{" "}
             <code className="mono">{draftId}</code> · rév {String(draftRevision)})
           </span>
           <textarea

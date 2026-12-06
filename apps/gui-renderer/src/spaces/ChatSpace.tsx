@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { Button } from "react-aria-components";
+import { Icon } from "../components/Icons";
 import type { TransportAdapter } from "../ipc/types";
 import { newUuid } from "../ipc/uuid";
 import { QueryStateView } from "./shared";
@@ -72,20 +81,50 @@ function savedThread(projectId: string | null) {
   }
 }
 
+const MAX_OPEN_PROJECTS = 4;
+
 export function ChatSpace({ active = true, composeRequest, ...props }: ChatSpaceProps) {
   const [openedProjects, setOpenedProjects] = useState<(string | null)[]>(() =>
     active ? [props.projectId] : [],
   );
   const [requestScope, setRequestScope] = useState<{ id: number; projectId: string | null } | null>(
-    null,
+    () =>
+      active && composeRequest !== undefined
+        ? { id: composeRequest, projectId: props.projectId }
+        : null,
   );
-  if (active && !openedProjects.includes(props.projectId)) {
-    setOpenedProjects([...openedProjects, props.projectId]);
-  }
-  if (active && composeRequest !== undefined && requestScope?.id !== composeRequest) {
-    setRequestScope({ id: composeRequest, projectId: props.projectId });
-  }
-  return openedProjects.map((projectId) => (
+
+  useEffect(() => {
+    if (!active) return;
+    setOpenedProjects((previous) => {
+      if (previous.at(-1) === props.projectId) {
+        return previous;
+      }
+      const next = [...previous.filter((id) => id !== props.projectId), props.projectId].slice(
+        -MAX_OPEN_PROJECTS,
+      );
+      return next;
+    });
+  }, [active, props.projectId]);
+
+  useEffect(() => {
+    if (active && composeRequest !== undefined) {
+      setRequestScope((previous) =>
+        previous?.id === composeRequest
+          ? previous
+          : { id: composeRequest, projectId: props.projectId },
+      );
+    }
+  }, [active, composeRequest, props.projectId]);
+
+  const visibleProjects = useMemo(() => {
+    if (!active || openedProjects.includes(props.projectId)) {
+      return openedProjects;
+    }
+    return [...openedProjects, props.projectId].slice(-MAX_OPEN_PROJECTS);
+  }, [active, openedProjects, props.projectId]);
+
+  return visibleProjects.map((projectId) => (
     <ScopedChat
       {...props}
       key={projectId ?? "personal"}
@@ -231,29 +270,73 @@ function ScopedChat({
     if (next === null) textbox.current?.focus();
   }
 
+  const { locked: senderLocked, reset: resetSender } = sender;
+
   function changeThread(next: string | null) {
     setThreadId(next);
     setShownCount(CHAT_PAGE_SIZE);
     openedTail.current = null;
     followedMessage.current = null;
-    sender.reset();
-  }
-
-  if (
-    active &&
-    composeRequest !== undefined &&
-    composeRequest !== appliedComposeRequest &&
-    (threadId === null || !enabled || reading.state !== "loading" || sender.locked)
-  ) {
-    if (readOnlyThread && !sender.locked) changeThread(null);
-    setAppliedComposeRequest(composeRequest);
+    resetSender();
   }
 
   useEffect(() => {
-    if (!active || appliedComposeRequest === focusedComposeRequest.current) return;
+    if (
+      active &&
+      composeRequest !== undefined &&
+      composeRequest !== appliedComposeRequest &&
+      (threadId === null || !enabled || reading.state !== "loading" || senderLocked)
+    ) {
+      if (readOnlyThread && !senderLocked) {
+        setThreadId(null);
+        setShownCount(CHAT_PAGE_SIZE);
+        openedTail.current = null;
+        followedMessage.current = null;
+        resetSender();
+      }
+      setAppliedComposeRequest(composeRequest);
+    }
+  }, [
+    active,
+    appliedComposeRequest,
+    composeRequest,
+    enabled,
+    readOnlyThread,
+    reading.state,
+    resetSender,
+    senderLocked,
+    threadId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !active ||
+      appliedComposeRequest === undefined ||
+      appliedComposeRequest === focusedComposeRequest.current
+    ) {
+      return;
+    }
     focusedComposeRequest.current = appliedComposeRequest;
     textbox.current?.focus();
   }, [active, appliedComposeRequest]);
+
+  useLayoutEffect(() => {
+    const element = textbox.current;
+    if (!element || !active || readOnlyThread) {
+      return;
+    }
+    const supportsFieldSizing =
+      typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("field-sizing", "content");
+    if (supportsFieldSizing) {
+      return;
+    }
+    element.style.height = "auto";
+    if (element.scrollHeight > 0) {
+      element.style.height = `${String(Math.max(72, Math.min(element.scrollHeight, 240)))}px`;
+    }
+  }, [active, draft.body, readOnlyThread]);
 
   function startWith(body: string) {
     setDraft((previous) => ({ ...previous, body }));
@@ -345,7 +428,7 @@ function ScopedChat({
             setHistoryOpen((open) => !open);
           }}
         >
-          <span aria-hidden="true">☰</span>
+          <Icon name="menu" />
         </Button>
         {!historyOpen ? (
           <Button
@@ -355,7 +438,7 @@ function ScopedChat({
               selectThread(null);
             }}
           >
-            <span aria-hidden="true">＋</span> Nouvelle question
+            <Icon name="plus" /> Nouvelle question
           </Button>
         ) : null}
       </header>
@@ -378,6 +461,9 @@ function ScopedChat({
         {threadId === null ? (
           <div className="chat-welcome">
             <h1 id={titleId}>Poser une question</h1>
+            <p className="chat-welcome-subtitle">
+              Posez une question sur votre code, préparez un workflow ou lancez une mission.
+            </p>
             <div className="chat-intentions" role="group" aria-label="Suggestions de questions">
               {INTENTIONS.map((intention) => (
                 <Button
@@ -390,10 +476,18 @@ function ScopedChat({
                   }}
                 >
                   <span>{intention.label}</span>
-                  <span aria-hidden="true">↗</span>
+                  <Icon name="arrow-up-right" />
                 </Button>
               ))}
             </div>
+            {enabled && selectedModel === null ? (
+              <div className="chat-welcome-model-tip">
+                <span>Sélectionnez ou configurez un modèle prêt pour démarrer.</span>
+                <Button className="control-button" onPress={onConfigureModel}>
+                  Paramétrer les modèles
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : (
           <div className="chat-thread">
@@ -549,7 +643,7 @@ function ScopedChat({
                         }));
                       }}
                     >
-                      ×
+                      <Icon name="close" />
                     </Button>
                   </li>
                 ))}
@@ -586,7 +680,7 @@ function ScopedChat({
                 className="control-button control-button-primary"
                 isDisabled={!canSend}
               >
-                Envoyer <span aria-hidden="true">↑</span>
+                Envoyer <Icon name="arrow-up" />
               </Button>
             </div>
           </form>

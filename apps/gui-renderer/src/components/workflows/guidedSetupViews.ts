@@ -13,6 +13,15 @@ import {
   readString,
 } from "../../spaces/shared";
 
+export type GuidedResumeTarget = {
+  readonly draftId: string;
+  readonly name?: string;
+  readonly templateVersionId?: string;
+  readonly revision?: number;
+  readonly state?: string;
+  readonly nonce: number;
+};
+
 export type TemplateRow = {
   readonly id: string;
   readonly version: number;
@@ -50,7 +59,7 @@ const Q20_TEMPLATE_META: Readonly<
   },
   "template.replay-rows": {
     label: "Rejouer une procédure publiée ligne par ligne",
-    summary: "Profil v1.2 for_each · runtime navigateur si requis",
+    summary: "Traitement ligne par ligne · navigateur requis si l’action l’exige",
   },
   "template.supervised-report": {
     label: "Rapport avec supervision par blocs",

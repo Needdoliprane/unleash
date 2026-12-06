@@ -125,6 +125,7 @@
   font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 1.1;
+  font-variant-numeric: tabular-nums;
 }
 
 .overview-zones,
