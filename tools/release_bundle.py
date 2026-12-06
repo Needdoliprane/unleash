@@ -394,6 +394,27 @@ def stage_deb(
     _write_text_with_mode(apps_out / "ovpt-unleash.desktop", desktop_entry, 0o644)
     total_bytes += len(desktop_entry.encode("utf-8"))
 
+    icons_src_dir = repo_root / "crates" / "unleash-gui" / "icons"
+    for icon_src_name, hicolor_size in (
+        ("32x32.png", "32x32"),
+        ("128x128.png", "128x128"),
+        ("128x128@2x.png", "256x256"),
+        ("icon.png", "512x512"),
+    ):
+        icon_src = icons_src_dir / icon_src_name
+        if icon_src.is_file():
+            hicolor_apps = usr_dir / "share" / "icons" / "hicolor" / hicolor_size / "apps"
+            hicolor_apps.mkdir(parents=True, exist_ok=True)
+            for p in (
+                usr_dir / "share" / "icons",
+                usr_dir / "share" / "icons" / "hicolor",
+                usr_dir / "share" / "icons" / "hicolor" / hicolor_size,
+                hicolor_apps,
+            ):
+                p.chmod(0o755)
+            _copy_with_mode(icon_src, hicolor_apps / "ovpt-unleash.png", 0o644)
+            total_bytes += icon_src.stat().st_size
+
     for doc_name, doc_src in docs.items():
         _copy_with_mode(doc_src, doc_out / doc_name, 0o644)
         total_bytes += doc_src.stat().st_size
@@ -448,6 +469,7 @@ def stage_macos_app(
     _ = commit
     short_version, bundle_version = macos_bundle_versions(valid_tag)
 
+    icns_src = repo_root / "crates" / "unleash-gui" / "icons" / "icon.icns"
     plist_payload = {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": "OVPT Unleash",
@@ -464,6 +486,8 @@ def stage_macos_app(
         "NSHumanReadableCopyright": "Copyright 2026 OVPT. Licensed under Apache-2.0.",
         "NSSupportsAutomaticGraphicsSwitching": True,
     }
+    if icns_src.is_file():
+        plist_payload["CFBundleIconFile"] = "icon.icns"
     plist_bytes = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=True)
     plist_path = contents_dir / "Info.plist"
     plist_path.write_bytes(plist_bytes)
@@ -473,6 +497,8 @@ def stage_macos_app(
     _copy_with_mode(binaries["unleash-gui"], macos_dir / "unleash-gui", 0o755)
     for helper in MACOS_HELPER_BINARIES:
         _copy_with_mode(binaries[helper], helpers_dir / helper, 0o755)
+    if icns_src.is_file():
+        _copy_with_mode(icns_src, resources_dir / "icon.icns", 0o644)
     for doc_name, doc_src in docs.items():
         _copy_with_mode(doc_src, resources_dir / doc_name, 0o644)
 

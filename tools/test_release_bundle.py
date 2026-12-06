@@ -929,6 +929,78 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("macos-latest", text)
         self.assertIn("EXT-DIST", text)
         self.assertIn("EXT-OSS", text)
+        self.assertIn("vars.UNLEASH_RELEASE_MANIFEST_URL", text)
+        self.assertIn("vars.UNLEASH_RELEASE_PUBLIC_KEY_HEX", text)
+        self.assertIn("vars.UNLEASH_RELEASE_KEY_ID", text)
+        self.assertEqual(
+            text.count("Partial Ed25519 updater trust anchor configuration"),
+            2,
+            "both build-linux and build-macos must fail closed on partial updater anchors",
+        )
+
+    def test_stage_macos_and_deb_bundle_icons_when_present(self):
+        mod = load_release_bundle()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir, repo_root = create_fixture_inputs(tmp_path)
+            icons_dir = repo_root / "crates" / "unleash-gui" / "icons"
+            icons_dir.mkdir(parents=True, exist_ok=True)
+            (icons_dir / "icon.icns").write_bytes(b"icns\x00\x00\x00\x08")
+            for name in ("32x32.png", "128x128.png", "128x128@2x.png", "icon.png"):
+                (icons_dir / name).write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode("ascii"))
+
+            app_dir = mod.stage_macos_app(
+                "v0.2.0", bin_dir, repo_root, tmp_path / "dmg-stage"
+            )
+            plist = plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(plist["CFBundleIconFile"], "icon.icns")
+            bundled_icns = app_dir / "Contents" / "Resources" / "icon.icns"
+            self.assertTrue(bundled_icns.is_file())
+            self.assertEqual(bundled_icns.read_bytes(), b"icns\x00\x00\x00\x08")
+
+            deb_dir = mod.stage_deb(
+                "v0.2.0", "amd64", bin_dir, repo_root, tmp_path / "deb-stage"
+            )
+            for size in ("32x32", "128x128", "256x256", "512x512"):
+                icon_path = (
+                    deb_dir
+                    / "usr"
+                    / "share"
+                    / "icons"
+                    / "hicolor"
+                    / size
+                    / "apps"
+                    / "ovpt-unleash.png"
+                )
+                self.assertTrue(icon_path.is_file(), f"missing hicolor icon {icon_path}")
+
+    def test_repo_gui_icons_present_and_valid_headers(self):
+        icons_dir = WORKTREE_ROOT / "crates" / "unleash-gui" / "icons"
+        icns = icons_dir / "icon.icns"
+        self.assertTrue(icns.is_file())
+        self.assertEqual(icns.read_bytes()[:4], b"icns")
+        for png_name in ("32x32.png", "128x128.png", "128x128@2x.png", "icon.png"):
+            p = icons_dir / png_name
+            self.assertTrue(p.is_file(), f"missing {p}")
+            self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        tauri_conf = json.loads(
+            (WORKTREE_ROOT / "crates" / "unleash-gui" / "tauri.conf.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        configured_icons = tauri_conf.get("bundle", {}).get("icon", [])
+        self.assertEqual(
+            configured_icons,
+            [
+                "icons/32x32.png",
+                "icons/128x128.png",
+                "icons/128x128@2x.png",
+                "icons/icon.icns",
+                "icons/icon.png",
+            ],
+        )
+        for rel in configured_icons:
+            self.assertTrue((WORKTREE_ROOT / "crates" / "unleash-gui" / rel).is_file())
 
 
 if __name__ == "__main__":

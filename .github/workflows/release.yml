@@ -214,7 +214,26 @@ jobs:
         run: python3 -B tools/generate_sbom.py --check
 
       - name: Build release binaries
+        shell: bash
+        env:
+          OPT_UNLEASH_RELEASE_MANIFEST_URL: ${{ vars.UNLEASH_RELEASE_MANIFEST_URL }}
+          OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX: ${{ vars.UNLEASH_RELEASE_PUBLIC_KEY_HEX }}
+          OPT_UNLEASH_RELEASE_KEY_ID: ${{ vars.UNLEASH_RELEASE_KEY_ID }}
         run: |
+          set -euo pipefail
+          # Fail-closed Ed25519 updater trust anchors: only exported to option_env! when provisioned
+          # via repository variables (EXT-DIST); refuse partial configuration; omit when all unset
+          # so unleash-gui remains fail-closed.
+          if [[ -n "${OPT_UNLEASH_RELEASE_MANIFEST_URL:-}" && -n "${OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX:-}" ]]; then
+            export UNLEASH_RELEASE_MANIFEST_URL="$OPT_UNLEASH_RELEASE_MANIFEST_URL"
+            export UNLEASH_RELEASE_PUBLIC_KEY_HEX="$OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX"
+            if [[ -n "${OPT_UNLEASH_RELEASE_KEY_ID:-}" ]]; then
+              export UNLEASH_RELEASE_KEY_ID="$OPT_UNLEASH_RELEASE_KEY_ID"
+            fi
+          elif [[ -n "${OPT_UNLEASH_RELEASE_MANIFEST_URL:-}" || -n "${OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX:-}" || -n "${OPT_UNLEASH_RELEASE_KEY_ID:-}" ]]; then
+            echo "::error::Partial Ed25519 updater trust anchor configuration: set both UNLEASH_RELEASE_MANIFEST_URL and UNLEASH_RELEASE_PUBLIC_KEY_HEX, or leave all three unset."
+            exit 1
+          fi
           cargo build --release --locked \
             -p unleash-cli \
             -p unleash-daemon \
@@ -322,7 +341,26 @@ jobs:
         run: python3 -B tools/generate_sbom.py --check
 
       - name: Build release binaries
+        shell: bash
+        env:
+          OPT_UNLEASH_RELEASE_MANIFEST_URL: ${{ vars.UNLEASH_RELEASE_MANIFEST_URL }}
+          OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX: ${{ vars.UNLEASH_RELEASE_PUBLIC_KEY_HEX }}
+          OPT_UNLEASH_RELEASE_KEY_ID: ${{ vars.UNLEASH_RELEASE_KEY_ID }}
         run: |
+          set -euo pipefail
+          # Fail-closed Ed25519 updater trust anchors: only exported to option_env! when provisioned
+          # via repository variables (EXT-DIST); refuse partial configuration; omit when all unset
+          # so unleash-gui remains fail-closed.
+          if [[ -n "${OPT_UNLEASH_RELEASE_MANIFEST_URL:-}" && -n "${OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX:-}" ]]; then
+            export UNLEASH_RELEASE_MANIFEST_URL="$OPT_UNLEASH_RELEASE_MANIFEST_URL"
+            export UNLEASH_RELEASE_PUBLIC_KEY_HEX="$OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX"
+            if [[ -n "${OPT_UNLEASH_RELEASE_KEY_ID:-}" ]]; then
+              export UNLEASH_RELEASE_KEY_ID="$OPT_UNLEASH_RELEASE_KEY_ID"
+            fi
+          elif [[ -n "${OPT_UNLEASH_RELEASE_MANIFEST_URL:-}" || -n "${OPT_UNLEASH_RELEASE_PUBLIC_KEY_HEX:-}" || -n "${OPT_UNLEASH_RELEASE_KEY_ID:-}" ]]; then
+            echo "::error::Partial Ed25519 updater trust anchor configuration: set both UNLEASH_RELEASE_MANIFEST_URL and UNLEASH_RELEASE_PUBLIC_KEY_HEX, or leave all three unset."
+            exit 1
+          fi
           cargo build --release --locked \
             -p unleash-cli \
             -p unleash-daemon \
