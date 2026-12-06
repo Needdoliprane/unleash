@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "ovpt-unleash",
       "name": "ovpt-unleash",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "licenses": [
         {
           "license": {
@@ -30,7 +30,7 @@
     "properties": [
       {
         "name": "unleash:lockfile:Cargo.lock:sha256",
-        "value": "48817cc1cb36d3c6c6b3520854584e86fdda4d6077ec56aa3734118fba342b69"
+        "value": "969f4c4c260404a313b3caed047f5a0230a7eb927f6521c7dd027754dad6fa31"
       },
       {
         "name": "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256",
@@ -66,7 +66,7 @@
       },
       {
         "name": "unleash:gui_renderer:package",
-        "value": "@unleash/gui-renderer@0.1.0"
+        "value": "@unleash/gui-renderer@1.0.0"
       }
     ]
   },
@@ -15977,11 +15977,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-action-broker@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-action-broker@1.0.0",
       "name": "unleash-action-broker",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-action-broker@0.1.0",
+      "purl": "pkg:cargo/unleash-action-broker@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16002,11 +16002,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-agent-worker@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-agent-worker@1.0.0",
       "name": "unleash-agent-worker",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-agent-worker@0.1.0",
+      "purl": "pkg:cargo/unleash-agent-worker@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16027,11 +16027,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-aifm-bootstrap@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-aifm-bootstrap@1.0.0",
       "name": "unleash-aifm-bootstrap",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-aifm-bootstrap@0.1.0",
+      "purl": "pkg:cargo/unleash-aifm-bootstrap@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16052,11 +16052,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-browser@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-browser@1.0.0",
       "name": "unleash-browser",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-browser@0.1.0",
+      "purl": "pkg:cargo/unleash-browser@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16077,11 +16077,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-cli@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-cli@1.0.0",
       "name": "unleash-cli",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-cli@0.1.0",
+      "purl": "pkg:cargo/unleash-cli@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16102,11 +16102,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-client@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-client@1.0.0",
       "name": "unleash-client",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-client@0.1.0",
+      "purl": "pkg:cargo/unleash-client@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16127,11 +16127,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-connectors@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-connectors@1.0.0",
       "name": "unleash-connectors",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-connectors@0.1.0",
+      "purl": "pkg:cargo/unleash-connectors@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16152,11 +16152,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-daemon@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-daemon@1.0.0",
       "name": "unleash-daemon",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-daemon@0.1.0",
+      "purl": "pkg:cargo/unleash-daemon@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16177,11 +16177,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-domain@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-domain@1.0.0",
       "name": "unleash-domain",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-domain@0.1.0",
+      "purl": "pkg:cargo/unleash-domain@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16202,11 +16202,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-guard-adapter@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-guard-adapter@1.0.0",
       "name": "unleash-guard-adapter",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-guard-adapter@0.1.0",
+      "purl": "pkg:cargo/unleash-guard-adapter@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16227,11 +16227,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-gui@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-gui@1.0.0",
       "name": "unleash-gui",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-gui@0.1.0",
+      "purl": "pkg:cargo/unleash-gui@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16252,11 +16252,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-harness@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-harness@1.0.0",
       "name": "unleash-harness",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-harness@0.1.0",
+      "purl": "pkg:cargo/unleash-harness@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16277,11 +16277,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-model-router@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-model-router@1.0.0",
       "name": "unleash-model-router",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-model-router@0.1.0",
+      "purl": "pkg:cargo/unleash-model-router@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16302,11 +16302,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-platform@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-platform@1.0.0",
       "name": "unleash-platform",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-platform@0.1.0",
+      "purl": "pkg:cargo/unleash-platform@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16327,11 +16327,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-process-host@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-process-host@1.0.0",
       "name": "unleash-process-host",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-process-host@0.1.0",
+      "purl": "pkg:cargo/unleash-process-host@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16352,11 +16352,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-protocol@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-protocol@1.0.0",
       "name": "unleash-protocol",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-protocol@0.1.0",
+      "purl": "pkg:cargo/unleash-protocol@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16377,11 +16377,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-scheduler@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-scheduler@1.0.0",
       "name": "unleash-scheduler",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-scheduler@0.1.0",
+      "purl": "pkg:cargo/unleash-scheduler@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16402,11 +16402,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-store@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-store@1.0.0",
       "name": "unleash-store",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-store@0.1.0",
+      "purl": "pkg:cargo/unleash-store@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16427,11 +16427,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-testkit@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-testkit@1.0.0",
       "name": "unleash-testkit",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-testkit@0.1.0",
+      "purl": "pkg:cargo/unleash-testkit@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16452,11 +16452,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-tui@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-tui@1.0.0",
       "name": "unleash-tui",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-tui@0.1.0",
+      "purl": "pkg:cargo/unleash-tui@1.0.0",
       "licenses": [
         {
           "license": {
@@ -16477,11 +16477,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/unleash-update@0.1.0",
+      "bom-ref": "pkg:cargo/unleash-update@1.0.0",
       "name": "unleash-update",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "scope": "required",
-      "purl": "pkg:cargo/unleash-update@0.1.0",
+      "purl": "pkg:cargo/unleash-update@1.0.0",
       "licenses": [
         {
           "license": {

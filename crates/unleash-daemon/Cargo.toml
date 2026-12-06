@@ -24,7 +24,7 @@ unleash-protocol.workspace = true
 unleash-platform.workspace = true
 unleash-store.workspace = true
 unleash-harness.workspace = true
-unleash-model-router = { version = "0.1.0", path = "../unleash-model-router" }
+unleash-model-router = { version = "1.0.0", path = "../unleash-model-router" }
 unleash-scheduler.workspace = true
 unleash-agent-worker.workspace = true
 unleash-browser.workspace = true
@@ -47,7 +47,7 @@ sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 unleash-aifm-bootstrap.workspace = true
-unleash-cli = { version = "0.1.0", path = "../unleash-cli" }
+unleash-cli = { version = "1.0.0", path = "../unleash-cli" }
 unleash-client.workspace = true
 unleash-testkit.workspace = true
 unleash-tui.workspace = true
