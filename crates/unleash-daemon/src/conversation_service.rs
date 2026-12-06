@@ -701,11 +701,19 @@ async fn execute_admitted(
                 .map_err(|_| invalid("conversation_local_exchange_failed"))?;
         }
         Request::Remote(request) => {
-            let _ = unleash_model_router::conversation_transport::execute_remote(
+            let execution = unleash_model_router::conversation_transport::execute_remote(
                 *request, dispatch, sink,
             )
             .await
             .map_err(|_| invalid("conversation_remote_exchange_failed"))?;
+            if let Err(ref err) = execution.receipt {
+                tracing::warn!(
+                    %err,
+                    refusal = ?execution.refusal,
+                    rate_limited = ?execution.rate_limited,
+                    "Remote conversation broker execution failed"
+                );
+            }
         }
     }
     Ok(())

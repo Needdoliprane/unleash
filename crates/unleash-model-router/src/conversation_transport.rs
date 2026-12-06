@@ -202,7 +202,7 @@ impl FrozenRemoteConversationRequest {
                 json!({"model":model,"messages":history.messages,"stream":true,"max_tokens":limits.output_tokens})
             }
             ConversationDialect::OpenaiChatCompletions => {
-                json!({"model":model,"messages":history.messages,"stream":true,"max_tokens":limits.output_tokens,"stream_options":{"include_usage":true}})
+                json!({"model":model,"messages":history.messages,"stream":true,"max_completion_tokens":limits.output_tokens,"stream_options":{"include_usage":true}})
             }
         };
         // Assistant history is explicit; there are no remotely stored continuation references.

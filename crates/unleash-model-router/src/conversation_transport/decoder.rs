@@ -121,6 +121,8 @@ struct Chunk {
     usage: Option<WireUsage>,
     system_fingerprint: Option<String>,
     service_tier: Option<String>,
+    #[serde(rename = "obfuscation")]
+    _obfuscation: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +152,9 @@ struct WireUsage {
 #[serde(deny_unknown_fields)]
 struct InputDetails {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    #[serde(rename = "cache_write_tokens_details")]
+    _cache_write_tokens_details: Option<serde_json::Value>,
     audio_tokens: Option<u64>,
 }
 #[derive(Deserialize)]
@@ -307,6 +312,10 @@ impl CompletionStream {
                 .prompt_tokens_details
                 .as_ref()
                 .and_then(|d| d.cached_tokens);
+            let cache_write = u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cache_write_tokens);
             let reasoning = u
                 .completion_tokens_details
                 .as_ref()
@@ -329,7 +338,7 @@ impl CompletionStream {
                 self.usage = Some(ConversationUsage {
                     input,
                     cached_input: cache,
-                    cache_write: None,
+                    cache_write,
                     output: Some(u.completion_tokens),
                     reasoning,
                 });

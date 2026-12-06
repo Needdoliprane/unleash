@@ -69,6 +69,8 @@ enum Item {
         status: String,
         role: String,
         content: Vec<Part>,
+        #[serde(rename = "phase")]
+        _phase: Option<String>,
     },
     #[serde(rename = "function_call")]
     Function {
@@ -76,6 +78,16 @@ enum Item {
         call_id: String,
         name: String,
         arguments: String,
+        status: Option<String>,
+    },
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        id: String,
+        #[serde(default)]
+        summary: Vec<Value>,
+        #[serde(default)]
+        content: Vec<Value>,
+        encrypted_content: Option<String>,
         status: Option<String>,
     },
 }
@@ -112,6 +124,8 @@ impl Part {
 struct InputDetail {
     cached_tokens: u64,
     cache_write_tokens: Option<u64>,
+    #[serde(rename = "cache_write_tokens_details")]
+    _cache_write_tokens_details: Option<Value>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,11 +168,17 @@ struct Reasoning {
     _effort: Option<String>,
     #[serde(rename = "summary")]
     _summary: Option<String>,
+    #[serde(rename = "context")]
+    _context: Option<String>,
+    #[serde(rename = "mode")]
+    _mode: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextSettings {
     format: TextFormat,
+    #[serde(rename = "verbosity")]
+    _verbosity: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,24 +217,46 @@ struct Response {
     _input: Option<Vec<()>>,
     #[serde(rename = "access_programs")]
     _access_programs: Option<()>,
+    #[serde(rename = "background")]
+    _background: Option<bool>,
     #[serde(rename = "completed_at")]
     _completed_at: Option<f64>,
     #[serde(rename = "error")]
     _error: Option<()>,
+    #[serde(rename = "frequency_penalty")]
+    _frequency_penalty: Option<f64>,
+    #[serde(rename = "image")]
+    _image: Option<Value>,
+    #[serde(rename = "input_transformations")]
+    _input_transformations: Option<Vec<Value>>,
     #[serde(rename = "instructions")]
     _instructions: Option<String>,
     #[serde(rename = "max_output_tokens")]
     _max_output_tokens: Option<u64>,
+    #[serde(rename = "max_tool_calls")]
+    _max_tool_calls: Option<u64>,
     #[serde(rename = "model")]
     model: Option<String>,
+    #[serde(rename = "moderation")]
+    _moderation: Option<Value>,
     #[serde(rename = "parallel_tool_calls")]
     _parallel_tool_calls: Option<bool>,
+    #[serde(rename = "presence_penalty")]
+    _presence_penalty: Option<f64>,
     #[serde(rename = "previous_response_id")]
     _previous_response_id: Option<String>,
+    #[serde(rename = "prompt_cache_key")]
+    _prompt_cache_key: Option<String>,
+    #[serde(rename = "prompt_cache_retention")]
+    _prompt_cache_retention: Option<String>,
     #[serde(rename = "reasoning")]
     _reasoning: Option<Reasoning>,
     #[serde(rename = "reasoning_effort")]
     _reasoning_effort: Option<String>,
+    #[serde(rename = "safety_identifier")]
+    _safety_identifier: Option<String>,
+    #[serde(rename = "service_tier")]
+    _service_tier: Option<String>,
     #[serde(rename = "store")]
     _store: Option<bool>,
     #[serde(rename = "temperature")]
@@ -222,7 +264,11 @@ struct Response {
     text: Option<TextSettings>,
     #[serde(rename = "tool_choice")]
     _tool_choice: Option<String>,
+    #[serde(rename = "tool_usage")]
+    _tool_usage: Option<Value>,
     tools: Option<Vec<ToolDefinition>>,
+    #[serde(rename = "top_logprobs")]
+    _top_logprobs: Option<u64>,
     #[serde(rename = "top_p")]
     _top_p: Option<f64>,
     #[serde(rename = "truncation")]
@@ -292,6 +338,8 @@ enum Event {
         content_index: u32,
         delta: String,
         logprobs: Vec<Value>,
+        #[serde(rename = "obfuscation")]
+        _obfuscation: Option<String>,
     },
     #[serde(rename = "response.output_text.done")]
     TextDone {
@@ -309,6 +357,8 @@ enum Event {
         item_id: String,
         content_index: u32,
         delta: String,
+        #[serde(rename = "obfuscation")]
+        _obfuscation: Option<String>,
     },
     #[serde(rename = "response.refusal.done")]
     RefusalDone {
@@ -324,6 +374,8 @@ enum Event {
         output_index: u32,
         item_id: String,
         delta: String,
+        #[serde(rename = "obfuscation")]
+        _obfuscation: Option<String>,
     },
     #[serde(rename = "response.function_call_arguments.done")]
     ArgsDone {
@@ -678,10 +730,12 @@ impl OpenAiStream {
             return Err(StreamError::InvalidEvent);
         }
         let incoming_id = match &item {
-            Item::Message { id, .. } | Item::Function { id, .. } => id,
+            Item::Message { id, .. } | Item::Function { id, .. } | Item::Reasoning { id, .. } => id,
         };
         if self.items.values().any(|state| match &state.item {
-            Item::Message { id, .. } | Item::Function { id, .. } => id == incoming_id,
+            Item::Message { id, .. } | Item::Function { id, .. } | Item::Reasoning { id, .. } => {
+                id == incoming_id
+            }
         }) {
             return Err(StreamError::InvalidEvent);
         }
@@ -691,10 +745,12 @@ impl OpenAiStream {
                 status,
                 role,
                 content,
+                ..
             } if !id.is_empty()
                 && status == "in_progress"
                 && role == "assistant"
                 && content.is_empty() => {}
+            Item::Reasoning { id, .. } if !id.is_empty() => {}
             Item::Function {
                 id,
                 call_id,
@@ -732,7 +788,7 @@ impl OpenAiStream {
             .get_mut(&index)
             .ok_or(StreamError::InvalidEvent)?;
         let expected = match &state.item {
-            Item::Message { id, .. } | Item::Function { id, .. } => id,
+            Item::Message { id, .. } | Item::Function { id, .. } | Item::Reasoning { id, .. } => id,
         };
         if expected != id || state.done {
             return Err(StreamError::InvalidEvent);
@@ -858,12 +914,14 @@ impl OpenAiStream {
                     status,
                     role,
                     content,
+                    ..
                 },
             ) if id == new_id
                 && status == "completed"
                 && role == "assistant"
                 && state.part_done
                 && content.as_slice() == state.part.as_slice() => {}
+            (Item::Reasoning { id, .. }, Item::Reasoning { id: new_id, .. }) if id == new_id => {}
             (
                 Item::Function {
                     id,

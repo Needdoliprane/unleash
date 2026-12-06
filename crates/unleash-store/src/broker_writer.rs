@@ -1595,7 +1595,12 @@ fn validate_executor_profile(
     intent: &BrokerIntent,
     decision: &BrokerAuthorizationDecision,
 ) -> Result<(), StoreError> {
-    validate_executor_policy(tx, intent, decision, false)
+    // Une conversation distante validée par `conversation_turns::broker::validate_intent`
+    // (appelé juste avant via `validate_live_intent_for_phase`) a déjà recoupé sa référence
+    // secrète opaque unique avec son profil fournisseur (`verify_secret`).
+    let remote_conversation_secret_bound = matches!(intent.origin, ActionOrigin::Invocation { .. })
+        && intent.manifest.get("verb").and_then(Value::as_str) == Some("model.conversation.remote");
+    validate_executor_policy(tx, intent, decision, remote_conversation_secret_bound)
 }
 
 /// Profil de l'exécuteur d'un dispatch de génération de sonde, lié au marqueur par son port

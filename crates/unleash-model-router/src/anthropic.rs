@@ -74,7 +74,7 @@ pub enum AnthropicOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireUsage {
     #[serde(rename = "input_tokens")]
@@ -85,10 +85,20 @@ struct WireUsage {
     cache_read: Option<u64>,
     #[serde(rename = "cache_creation_input_tokens")]
     cache_creation: Option<u64>,
+    #[serde(rename = "cache_creation")]
+    _cache_creation_breakdown: Option<Value>,
+    #[serde(rename = "service_tier")]
+    _service_tier: Option<String>,
+    #[serde(rename = "inference_geo")]
+    _inference_geo: Option<String>,
+    #[serde(rename = "speed")]
+    _speed: Option<String>,
+    #[serde(rename = "output_tokens_details")]
+    _output_tokens_details: Option<Value>,
 }
 
 impl AnthropicUsage {
-    fn update(&mut self, u: WireUsage) -> Result<(), StreamError> {
+    fn update(&mut self, u: &WireUsage) -> Result<(), StreamError> {
         fn cumulative(old: &mut Option<u64>, new: Option<u64>) -> Result<(), StreamError> {
             if let Some(value) = new {
                 if old.is_some_and(|previous| value < previous) {
@@ -119,6 +129,12 @@ struct Message {
     model: String,
     stop_reason: Option<String>,
     stop_sequence: Option<String>,
+    #[serde(rename = "stop_details")]
+    _stop_details: Option<StopDetails>,
+    #[serde(rename = "container")]
+    _container: Option<Value>,
+    #[serde(rename = "diagnostics")]
+    _diagnostics: Option<Value>,
     usage: Option<WireUsage>,
 }
 
@@ -163,6 +179,8 @@ struct MessageDelta {
     sequence: Option<String>,
     #[serde(rename = "stop_details")]
     details: Option<StopDetails>,
+    #[serde(rename = "container")]
+    _container: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,7 +353,7 @@ impl AnthropicStream {
                     return Err(StreamError::InvalidEvent);
                 }
                 if let Some(usage) = message.usage {
-                    self.usage.update(usage)?;
+                    self.usage.update(&usage)?;
                 }
                 self.reported_model = Some(message.model);
                 self.started = true;
@@ -479,7 +497,7 @@ impl AnthropicStream {
             self.explanation = details.explanation;
         }
         if let Some(usage) = usage {
-            self.usage.update(usage)?;
+            self.usage.update(&usage)?;
         }
         Ok(())
     }
