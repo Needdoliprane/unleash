@@ -90,10 +90,7 @@ pub(super) async fn wait_for_admission_wakeup(
     draining: &mut tokio::sync::watch::Receiver<bool>,
     changes: &mut crate::subscriptions::InternalEventSubscription,
     deadline: tokio::time::Instant,
-    activity: &mut GenerationActivity,
 ) -> bool {
-    // Relâcher le permis IPC pendant l'attente asynchrone pour ne pas bloquer d'autres commandes.
-    activity.mutation_permit.take();
     tokio::select! {
         biased;
         _ = draining.changed() => false,
@@ -190,9 +187,7 @@ pub(super) async fn fail_queued_probe_on_timeout_or_drain(
 
 pub(super) async fn wait_for_retry_backoff_or_drain(
     draining: &mut tokio::sync::watch::Receiver<bool>,
-    activity: &mut GenerationActivity,
 ) -> bool {
-    activity.mutation_permit.take();
     tokio::select! {
         biased;
         _ = draining.changed() => false,
@@ -206,7 +201,6 @@ async fn mark_probe_budget_exhausted_and_wait(
     draining: &mut tokio::sync::watch::Receiver<bool>,
     changes: &mut crate::subscriptions::InternalEventSubscription,
     deadline: tokio::time::Instant,
-    activity: &mut GenerationActivity,
 ) -> bool {
     let store = Arc::clone(&state.store);
     if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
@@ -216,7 +210,7 @@ async fn mark_probe_budget_exhausted_and_wait(
     {
         publish_cursor(state, cursor).await;
     }
-    wait_for_admission_wakeup(state, draining, changes, deadline, activity).await
+    wait_for_admission_wakeup(state, draining, changes, deadline).await
 }
 
 pub(super) async fn compute_wait_deadline(
@@ -245,7 +239,7 @@ pub(super) async fn try_acquire_remote_admission_waiting_if_needed(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &mut GenerationActivity,
+    activity: &GenerationActivity,
 ) -> Result<bool, GenerationDecisionError> {
     Ok(
         acquire_remote_admission_waiting_if_needed(state, command, caller, activity)
@@ -258,7 +252,7 @@ async fn acquire_remote_admission_waiting_if_needed(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &mut GenerationActivity,
+    activity: &GenerationActivity,
 ) -> Result<Option<GenerationAdmission>, GenerationDecisionError> {
     let mut changes = state.subscriptions.observe_internal();
     let mut draining = state.drain_started_tx.subscribe();
@@ -290,14 +284,8 @@ async fn acquire_remote_admission_waiting_if_needed(
                 consecutive_conflicts = 0;
                 if !check_queued_probe_waiting_budget(state, probe_id, &mut last_failure_reason)
                     .await?
-                    || !wait_for_admission_wakeup(
-                        state,
-                        &mut draining,
-                        &mut changes,
-                        deadline,
-                        activity,
-                    )
-                    .await
+                    || !wait_for_admission_wakeup(state, &mut draining, &mut changes, deadline)
+                        .await
                 {
                     return Ok(None);
                 }
@@ -311,7 +299,6 @@ async fn acquire_remote_admission_waiting_if_needed(
                     &mut draining,
                     &mut changes,
                     deadline,
-                    activity,
                 )
                 .await
                 {
@@ -320,15 +307,7 @@ async fn acquire_remote_admission_waiting_if_needed(
             }
             Err(StoreError::CapacityBlocked(_)) => {
                 consecutive_conflicts = 0;
-                if !wait_for_admission_wakeup(
-                    state,
-                    &mut draining,
-                    &mut changes,
-                    deadline,
-                    activity,
-                )
-                .await
-                {
+                if !wait_for_admission_wakeup(state, &mut draining, &mut changes, deadline).await {
                     return Ok(None);
                 }
             }
@@ -336,7 +315,7 @@ async fn acquire_remote_admission_waiting_if_needed(
                 consecutive_conflicts = consecutive_conflicts.saturating_add(1);
                 if consecutive_conflicts <= 4 {
                     tokio::task::yield_now().await;
-                } else if !wait_for_retry_backoff_or_drain(&mut draining, activity).await {
+                } else if !wait_for_retry_backoff_or_drain(&mut draining).await {
                     return Ok(None);
                 }
             }
@@ -345,7 +324,7 @@ async fn acquire_remote_admission_waiting_if_needed(
                 | StoreError::Backpressure { .. }
                 | StoreError::ReadTimeout { .. },
             ) => {
-                if !wait_for_retry_backoff_or_drain(&mut draining, activity).await {
+                if !wait_for_retry_backoff_or_drain(&mut draining).await {
                     return Ok(None);
                 }
             }
@@ -377,7 +356,7 @@ async fn admit_staged_generation(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &mut GenerationActivity,
+    activity: &GenerationActivity,
     evidence: Uuid,
     route: AdmissionRouteKind,
 ) -> Result<Option<GenerationAdmission>, GenerationDecisionError> {
@@ -414,15 +393,14 @@ pub(super) async fn continue_staged_generation(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    mut activity: GenerationActivity,
+    activity: GenerationActivity,
     placement: (Uuid, BrokerEvaluation),
     transport: GenerationTransport,
 ) -> Result<(), GenerationDecisionError> {
     let (evidence, evaluation) = placement;
     let route_kind = AdmissionRouteKind::from(&transport.route);
     let Some(admission) =
-        admit_staged_generation(state, command, caller, &mut activity, evidence, route_kind)
-            .await?
+        admit_staged_generation(state, command, caller, &activity, evidence, route_kind).await?
     else {
         return Ok(());
     };

@@ -328,7 +328,15 @@ pub fn validate_rendezvous_dir(dir: &Path) -> Result<(), PlatformError> {
     assert_not_under_claude(dir)?;
     check_ancestor_symlinks(dir)?;
 
-    let meta = fs::symlink_metadata(dir)?;
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PlatformError::NotFound {
+                path: dir.display().to_string(),
+            });
+        }
+        Err(e) => return Err(PlatformError::Io(e)),
+    };
     if meta.file_type().is_symlink() {
         return Err(PlatformError::SymlinkNotAllowed {
             path: dir.display().to_string(),
@@ -480,7 +488,15 @@ pub fn validate_socket_file(socket_path: &Path) -> Result<(), PlatformError> {
         })?;
     validate_rendezvous_dir(parent)?;
 
-    let meta = fs::symlink_metadata(socket_path)?;
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PlatformError::NotFound {
+                path: socket_path.display().to_string(),
+            });
+        }
+        Err(e) => return Err(PlatformError::Io(e)),
+    };
     if meta.file_type().is_symlink() {
         return Err(PlatformError::SymlinkNotAllowed {
             path: socket_path.display().to_string(),

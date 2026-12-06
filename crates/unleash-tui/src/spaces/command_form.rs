@@ -5310,7 +5310,16 @@ fn spec_terminals_process(state: &TuiState, op: OperationName) -> Option<Command
         .spaces
         .terminals
         .uncertain_actions
-        .get(state.spaces.terminals.selected_uncertain);
+        .get(state.spaces.terminals.selected_uncertain)
+        .filter(|u| u.kind == crate::spaces::terminals::UncertainEntryKind::BrokerAction)
+        .or_else(|| {
+            state
+                .spaces
+                .terminals
+                .uncertain_actions
+                .iter()
+                .find(|u| u.kind == crate::spaces::terminals::UncertainEntryKind::BrokerAction)
+        });
 
     Some(match op {
         OperationName::StopProcess => {
@@ -5875,7 +5884,16 @@ fn spec_action_reconcile_outcome(state: &TuiState, op: OperationName) -> Option<
         .spaces
         .terminals
         .uncertain_actions
-        .get(state.spaces.terminals.selected_uncertain);
+        .get(state.spaces.terminals.selected_uncertain)
+        .filter(|u| u.kind == crate::spaces::terminals::UncertainEntryKind::BrokerAction)
+        .or_else(|| {
+            state
+                .spaces
+                .terminals
+                .uncertain_actions
+                .iter()
+                .find(|u| u.kind == crate::spaces::terminals::UncertainEntryKind::BrokerAction)
+        });
     let aid = uncertain.and_then(|u| u.action_id.parse::<Uuid>().ok());
     let rev = uncertain.map_or(Revision::new(1), |u| u.revision);
 

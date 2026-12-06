@@ -132,6 +132,8 @@ struct ChatFrame {
 enum StopReason {
     Stop,
     Length,
+    Load,
+    Unload,
 }
 
 #[derive(Deserialize)]
@@ -146,8 +148,7 @@ struct ErrorFrame {
 struct Message {
     role: String,
     content: String,
-    #[serde(rename = "thinking")]
-    _thinking: Option<String>,
+    thinking: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ToolCall>,
 }
@@ -187,6 +188,7 @@ pub struct OllamaStream {
     line: Vec<u8>,
     received: usize,
     text: String,
+    has_thinking: bool,
     tools: Vec<OllamaToolProposal>,
     terminal: Option<Terminal>,
     failed: bool,
@@ -201,9 +203,9 @@ impl fmt::Debug for OllamaStream {
 }
 
 impl OllamaStream {
-    /// Whether an accepted complete native frame supplied nonempty assistant text.
+    /// Whether an accepted complete native frame supplied nonempty assistant text or thinking tokens.
     pub(crate) fn observed_content(&self) -> bool {
-        !self.failed && !self.text.is_empty()
+        !self.failed && (!self.text.is_empty() || self.has_thinking)
     }
 
     /// Create a decoder for an expected model and the caller's tool contracts.
@@ -224,6 +226,7 @@ impl OllamaStream {
             line: Vec::new(),
             received: 0,
             text: String::new(),
+            has_thinking: false,
             tools: Vec::new(),
             terminal: None,
             failed: false,
@@ -250,6 +253,9 @@ impl OllamaStream {
         }
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             if self.terminal.is_some() {
+                if self.line.is_empty() && segment.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
                 return Err(StreamError::InvalidEvent);
             }
             let before_lf = segment.strip_suffix(b"\n");
@@ -290,7 +296,7 @@ impl OllamaStream {
     fn accept_chat(&mut self, frame: ChatFrame) -> Result<(), StreamError> {
         if frame.model != self.model
             || frame.message.role != "assistant"
-            || frame.done != frame.done_reason.is_some()
+            || (!frame.done && frame.done_reason.is_some())
         {
             return Err(StreamError::InvalidEvent);
         }
@@ -323,8 +329,17 @@ impl OllamaStream {
                 arguments: Value::Object(tool.function.arguments),
             });
         }
+        if frame
+            .message
+            .thinking
+            .as_deref()
+            .is_some_and(|thinking| !thinking.is_empty())
+        {
+            self.has_thinking = true;
+        }
         self.text.push_str(&frame.message.content);
-        if let Some(reason) = frame.done_reason {
+        if frame.done {
+            let reason = frame.done_reason.unwrap_or(StopReason::Stop);
             let durations = if frame.total_duration.is_some()
                 || frame.load_duration.is_some()
                 || frame.prompt_eval_duration.is_some()
@@ -366,7 +381,11 @@ impl OllamaStream {
             return Err(StreamError::Interrupted);
         }
         match self.terminal.ok_or(StreamError::Interrupted)? {
-            Terminal::End(StopReason::Stop, usage, durations) => {
+            Terminal::End(
+                StopReason::Stop | StopReason::Load | StopReason::Unload,
+                usage,
+                durations,
+            ) => {
                 if self.tools.iter().any(|proposal| {
                     !self
                         .schemas

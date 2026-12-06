@@ -75,8 +75,51 @@ fn endpoint_destination_does_not_relax_endpoint_rejections() {
         "https://localhost/v1#fragment",
         "ftp://localhost/v1",
         "https://localhost:0/v1",
+        "https://169.254.169.254/latest/meta-data",
+        "https://169.254.0.1/v1",
+        "https://[fe80::1]/v1",
+        "https://[::ffff:169.254.169.254]/v1",
+        "https://224.0.0.1/v1",
+        "https://[ff02::1]/v1",
+        "https://255.255.255.255/v1",
+        "https://0.0.0.0/v1",
+        "https://[::]/v1",
     ] {
-        assert!(serde_json::from_value::<SetProviderProfilePayload>(wire(endpoint)).is_err());
+        assert!(
+            serde_json::from_value::<SetProviderProfilePayload>(wire(endpoint)).is_err(),
+            "endpoint interdit accepté : {endpoint}"
+        );
+    }
+}
+
+#[test]
+fn sec_p2_3_approved_remote_forbids_imds_link_local_multicast_unspecified() {
+    let mut remote_wire = wire("https://api.example.com/v1");
+    remote_wire
+        .as_object_mut()
+        .unwrap()
+        .insert(String::from("locality"), json!("approved_remote"));
+    assert!(serde_json::from_value::<SetProviderProfilePayload>(remote_wire).is_ok());
+
+    for bad in [
+        "https://169.254.169.254/v1",
+        "https://[fe80::1]/v1",
+        "https://[::ffff:169.254.169.254]/v1",
+        "https://224.0.0.1/v1",
+        "https://[ff02::1]/v1",
+        "https://0.0.0.0/v1",
+        "https://[::]/v1",
+        "https://255.255.255.255/v1",
+    ] {
+        let mut bad_wire = wire(bad);
+        bad_wire
+            .as_object_mut()
+            .unwrap()
+            .insert(String::from("locality"), json!("approved_remote"));
+        assert!(
+            serde_json::from_value::<SetProviderProfilePayload>(bad_wire).is_err(),
+            "ApprovedRemote ne doit pas accepter {bad}"
+        );
     }
 }
 

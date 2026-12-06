@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005, schéma 34, ADR-23) : catalogue V1 complet (136 tables STRICT).
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 34, ADR-23) : catalogue V1 complet (137 tables STRICT).
 -- Inclut le socle M2/M3/M4, les tables V1 F004/F006/F008/F009/F010/F013/F016/F017/F018/F019
 -- et les enrichissements ADR-23 de `guided_setup_drafts` et `automation_data_revisions`.
 
@@ -2316,6 +2316,23 @@ CREATE INDEX idx_automation_evaluations_state ON automation_evaluations(state, c
 CREATE INDEX idx_supervision_checkpoints_run ON supervision_checkpoints(run_id, ordinal);
 
 CREATE INDEX idx_supervision_checkpoints_state ON supervision_checkpoints(state, created_at_ms DESC);
+
+-- Index chauds et partiels BUG-P1-8
+CREATE INDEX idx_missions_project_state ON missions(project_id, state);
+
+CREATE INDEX idx_workflow_runs_mission_run ON workflow_runs(mission_id, run_id);
+
+CREATE INDEX idx_tasks_mission ON tasks(mission_id);
+
+CREATE INDEX idx_actions_run ON actions(run_id);
+
+CREATE INDEX idx_actions_invocation ON actions(invocation_id);
+
+CREATE INDEX idx_actions_state ON actions(state);
+
+CREATE INDEX idx_capacity_reservations_pool_state ON capacity_reservations(pool_id, state);
+
+CREATE INDEX idx_events_tombstone_stream_seq ON events(stream_id, sequence) WHERE payload_state = 'tombstone';
 
 CREATE TRIGGER trg_command_receipts_immutable_fields
 BEFORE UPDATE ON command_receipts

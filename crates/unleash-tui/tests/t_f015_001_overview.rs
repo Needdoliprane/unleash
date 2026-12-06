@@ -79,6 +79,7 @@ fn mission(state: &str, revision: u64) -> serde_json::Value {
 fn snapshot_with(missions: &serde_json::Value, sequence: u64) -> BackendUpdate {
     BackendUpdate::QueryAnswered {
         operation: OperationName::GetStateSnapshot,
+        project_id: None,
         result: json!({
             "daemon": {
                 "authority_generation": AuthorityGeneration::from_u128(LINEAGE).to_string(),

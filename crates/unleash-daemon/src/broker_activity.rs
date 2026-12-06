@@ -60,6 +60,23 @@ impl BrokerActivity {
             .contains_key(&invocation)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_until_assignment_observation_finishes(
+        &self,
+        invocation: InvocationId,
+    ) {
+        let mut active = self.active.subscribe();
+        loop {
+            let _ = active.borrow_and_update();
+            if !self.assignment_observation_pending(invocation) {
+                return;
+            }
+            if active.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     fn admit_work(
         self: &Arc<Self>,
         assignment_observation: Option<InvocationId>,

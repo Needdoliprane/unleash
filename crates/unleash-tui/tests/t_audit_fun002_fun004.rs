@@ -219,6 +219,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: snap,
             watermark: Some(cursor(10)),
         },
@@ -228,6 +229,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListGoals,
+            project_id: None,
             result: json!({
                 "items": [{
                     "goal_id": Uuid::from_u128(0xFEED_0201).to_string(),
@@ -246,6 +248,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListWorktrees,
+            project_id: None,
             result: json!({
                 "repo_id": "repo.alpha",
                 "items": [{
@@ -266,6 +269,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListAgents,
+            project_id: None,
             result: json!({
                 "items": [{
                     "agent_id": Uuid::from_u128(0xFEED_6001).to_string(),
@@ -284,6 +288,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListInvocations,
+            project_id: None,
             result: json!({
                 "items": [{
                     "invocation_id": Uuid::from_u128(0xFEED_6003).to_string(),
@@ -300,6 +305,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListConversations,
+            project_id: None,
             result: json!({
                 "items": [{
                     "conversation_id": Uuid::from_u128(0xFEED_7001).to_string(),
@@ -315,6 +321,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListDecisions,
+            project_id: None,
             result: json!({
                 "items": [{
                     "decision_id": Uuid::from_u128(0xFEED_7002).to_string(),
@@ -331,6 +338,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::InspectRecovery,
+            project_id: None,
             result: json!({
                 "actions": [
                     {
@@ -362,6 +370,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetBackupManifest,
+            project_id: None,
             result: json!({
                 "backup_id": Uuid::from_u128(0xFEED_8003).to_string(),
                 "action_state": "validated",
@@ -378,6 +387,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListReports,
+            project_id: None,
             result: json!({
                 "items": [{
                     "report_id": Uuid::from_u128(0xFEED_9001).to_string(),
@@ -394,6 +404,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSecretReferenceStatus,
+            project_id: None,
             result: json!({
                 "items": [{
                     "secret_ref_id": Uuid::from_u128(0xFEED_A001).to_string(),
@@ -417,6 +428,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProviderProfiles,
+            project_id: None,
             result: json!({
                 "items": [{
                     "profile_id": Uuid::from_u128(0xFEED_B001).to_string(),
@@ -438,6 +450,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListConnectorAccounts,
+            project_id: None,
             result: json!({
                 "accounts": [{
                     "account_id": Uuid::from_u128(0xFEED_C001).to_string(),
@@ -455,6 +468,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::SearchKnowledge,
+            project_id: None,
             result: json!({
                 "items": [{
                     "id": Uuid::from_u128(0xFEED_D001).to_string(),
@@ -473,6 +487,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetWorkflowDraft,
+            project_id: None,
             result: json!({
                 "draft_id": Uuid::from_u128(0xFEED_3001).to_string(),
                 "revision": 2,
@@ -486,6 +501,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::SearchSkills,
+            project_id: None,
             result: json!({
                 "items": [{
                     "skill_id": Uuid::from_u128(0xFEED_2001).to_string(),
@@ -507,6 +523,7 @@ fn connected_populated_state() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetAutomationEvaluation,
+            project_id: None,
             result: json!({
                 "draft_id": Uuid::from_u128(0xFEED_3001).to_string(),
                 "step_id": Uuid::from_u128(0xFEED_3002).to_string(),
@@ -626,6 +643,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListGuidedTemplates,
+            project_id: None,
             result: json!({
                 "items": [
                     {
@@ -739,6 +757,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Rapprochement CSV",
@@ -793,6 +812,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": val1.to_string(),
                 "draft_id": draft_id.to_string(),
@@ -841,6 +861,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -916,6 +937,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Rapprochement CSV",
@@ -958,6 +980,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": val2.to_string(),
                 "draft_id": draft_id.to_string(),
@@ -983,6 +1006,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -1082,6 +1106,7 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetOverview,
+            project_id: None,
             result: json!({
                 "mode": "ready",
                 "effective_isolation_mode": "standard",
@@ -1159,6 +1184,7 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": val_id.to_string(),
                 "draft_id": draft_id.to_string(),
@@ -1184,6 +1210,7 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -2818,6 +2845,7 @@ fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_bl
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::GetGuidedSetupValidation,
+                project_id: None,
                 result: json!({
                     "validation_id": val_id.to_string(),
                     "draft_id": draft_id.to_string(),
@@ -2879,6 +2907,7 @@ fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_bl
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": val_id.to_string(),
                 "draft_id": draft_id.to_string(),
@@ -2903,6 +2932,7 @@ fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_bl
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -3430,6 +3460,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
         &mut auto_state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetAutomationEvaluation,
+            project_id: None,
             result: json!({
                 "draft_id": eval_draft.to_string(),
                 "step_id": eval_step.to_string(),
@@ -3580,6 +3611,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
         &mut sec_state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSecretReferenceStatus,
+            project_id: None,
             result: json!({
                 "items": [{
                     "secret_ref_id": "sec-1",

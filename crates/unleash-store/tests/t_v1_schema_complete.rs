@@ -300,6 +300,28 @@ fn t_v1_schema_complete_version_and_all_137_tables_present()
         assert_enriched_and_extended_columns(conn)?;
         assert_conversation_turn_schema(conn)?;
 
+        let mut idx_stmt = conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT GLOB 'sqlite_*'",
+        )?;
+        let idx_names: BTreeSet<String> = idx_stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for required_index in [
+            "idx_missions_project_state",
+            "idx_workflow_runs_mission_run",
+            "idx_tasks_mission",
+            "idx_actions_run",
+            "idx_actions_invocation",
+            "idx_actions_state",
+            "idx_capacity_reservations_pool_state",
+            "idx_events_tombstone_stream_seq",
+        ] {
+            assert!(
+                idx_names.contains(required_index),
+                "index BUG-P1-8 manquant : {required_index}"
+            );
+        }
+
         let integrity: String =
             conn.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
         assert_eq!(integrity, "ok");

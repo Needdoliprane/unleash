@@ -645,6 +645,29 @@ pub(crate) fn tx_record_non_transient_failure(
     Ok(is_dead)
 }
 
+fn map_dead_letter_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeadLetterItem> {
+    let ev_str: String = r.get(1)?;
+    let ev_id: Uuid = ev_str
+        .parse()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let auth_opt: Option<String> = r.get(5)?;
+    let auth = match auth_opt {
+        Some(s) => Some(
+            s.parse::<AuthorityGeneration>()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        ),
+        None => None,
+    };
+    Ok(DeadLetterItem {
+        consumer_id: r.get(0)?,
+        event_id: ev_id,
+        last_error: r.get(2)?,
+        delivery_attempt: r.get(3)?,
+        consumer_version: r.get(4)?,
+        authority_generation: auth,
+    })
+}
+
 pub(crate) fn read_dead_letters_conn(conn: &Connection) -> Result<Vec<DeadLetterItem>, StoreError> {
     let mut stmt = conn
         .prepare(
@@ -653,28 +676,36 @@ pub(crate) fn read_dead_letters_conn(conn: &Connection) -> Result<Vec<DeadLetter
         )
         .map_err(StoreError::from_rusqlite)?;
     let rows = stmt
-        .query_map([], |r| {
-            let ev_str: String = r.get(1)?;
-            let ev_id: Uuid = ev_str
-                .parse()
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let auth_opt: Option<String> = r.get(5)?;
-            let auth = match auth_opt {
-                Some(s) => Some(
-                    s.parse::<AuthorityGeneration>()
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                ),
-                None => None,
-            };
-            Ok(DeadLetterItem {
-                consumer_id: r.get(0)?,
-                event_id: ev_id,
-                last_error: r.get(2)?,
-                delivery_attempt: r.get(3)?,
-                consumer_version: r.get(4)?,
-                authority_generation: auth,
-            })
-        })
+        .query_map([], map_dead_letter_row)
+        .map_err(StoreError::from_rusqlite)?;
+    let mut items = Vec::new();
+    for item in rows {
+        items.push(item.map_err(StoreError::from_rusqlite)?);
+    }
+    Ok(items)
+}
+
+pub(crate) fn read_dead_letters_for_projects_conn(
+    conn: &Connection,
+    allowed_projects: &std::collections::HashSet<unleash_domain::ProjectId>,
+) -> Result<Vec<DeadLetterItem>, StoreError> {
+    if allowed_projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_ids: Vec<String> = allowed_projects.iter().map(ToString::to_string).collect();
+    let scope_json = serde_json::to_string(&project_ids)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT o.destination, o.event_id, COALESCE(o.last_error, ''), o.delivery_attempt, o.consumer_version, o.authority_generation
+             FROM outbox o
+             JOIN events e ON e.event_id = o.event_id
+             WHERE o.state = 'dead_letter'
+               AND e.project_id IN (SELECT value FROM json_each(?1))
+             ORDER BY o.event_id ASC, o.destination ASC",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([scope_json], map_dead_letter_row)
         .map_err(StoreError::from_rusqlite)?;
     let mut items = Vec::new();
     for item in rows {

@@ -20,9 +20,7 @@ use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
-use crate::secret_vault::{
-    OS_KEYRING_SERVICE, RedactedSecretBuffer, SecretVaultBackend, UnavailableSecretVault,
-};
+use crate::secret_vault::{OS_KEYRING_SERVICE, RedactedSecretBuffer, SecretVaultBackend};
 use crate::spaces::command_form::CommandFormState;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
@@ -939,24 +937,43 @@ impl SettingsState {
         )
     }
 
-    /// Compatibilité pour les appels sans coffre injecté (échoue fermé sur `BeginSecretImport`).
-    #[allow(dead_code)]
-    pub(crate) fn apply_update_with_transport(
+    pub(crate) fn discard_stale_query_expectation(
         &mut self,
-        update: &BackendUpdate,
-        transport: Transport<'_>,
-    ) -> Option<String> {
-        let vault: Arc<dyn SecretVaultBackend> = Arc::new(UnavailableSecretVault::default());
-        self.apply_update_with_context(
-            update,
-            None,
-            transport,
-            &ConnectionBanner::Disconnected {
-                reason: String::from("contexte absent"),
-            },
-            None,
-            &vault,
-        )
+        operation: OperationName,
+        response_project_id: ProjectId,
+    ) {
+        match operation {
+            OperationName::ListProviderProfiles => {
+                if self
+                    .requested_profile_scopes
+                    .front()
+                    .is_some_and(|scope| *scope == Some(response_project_id))
+                {
+                    let _ = self.requested_profile_scopes.pop_front();
+                }
+            }
+            OperationName::ReadPolicySummary => {
+                if matches!(
+                    self.requested_policy_scopes.front(),
+                    Some(SettingsScopeExpectation::SelectedProject(Some(pid)))
+                        if *pid == response_project_id
+                ) {
+                    let _ = self.requested_policy_scopes.pop_front();
+                }
+            }
+            OperationName::ReadSettings => {
+                if matches!(
+                    self.requested_settings_scopes.front(),
+                    Some(
+                        SettingsScopeExpectation::SelectedProject(Some(pid))
+                            | SettingsScopeExpectation::ChatUserFallback(Some(pid))
+                    ) if *pid == response_project_id
+                ) {
+                    let _ = self.requested_settings_scopes.pop_front();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Consigne une requête `ReadPolicySummary` émise vers le daemon (`Q19`).
@@ -3146,6 +3163,7 @@ mod tests {
     fn policy_summary_answer(mode: &str) -> BackendUpdate {
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadPolicySummary,
+            project_id: None,
             result: json!({
                 "effective_isolation_mode": mode,
                 "global_policy": { "revision": 1 },
@@ -3159,6 +3177,7 @@ mod tests {
     fn projects_snapshot_answer(alpha: ProjectId, beta: ProjectId) -> BackendUpdate {
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: json!({
                 "daemon": { "mode": "ready" },
                 "projects": [
@@ -3591,6 +3610,7 @@ mod tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::ListProviderProfiles,
+                project_id: None,
                 result: json!({
                     "profiles": [{
                         "profile_id": "prof-q10",
@@ -3609,6 +3629,7 @@ mod tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::GetProviderProfile,
+                project_id: None,
                 result: json!({
                     "profile_id": "prof-q10",
                     "profile_version": 1,

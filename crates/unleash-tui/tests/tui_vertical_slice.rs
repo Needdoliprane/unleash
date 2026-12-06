@@ -863,6 +863,7 @@ async fn t_f015_001_worker_loads_startup_snapshot_once_per_session() {
             operation: OperationName::GetStateSnapshot,
             result,
             watermark,
+            ..
         } = answer
         else {
             panic!("projection de snapshot attendue : {answer:?}");

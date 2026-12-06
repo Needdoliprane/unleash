@@ -8,7 +8,6 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::OwnedSemaphorePermit;
 use unleash_domain::{
     ActionId, AgentId, AgentLevel, AgentState, CommandId, CompletionPolicy, DaemonMode, DraftId,
     GoalId, GoalState, InvocationId, InvocationState, MissionId, MissionState, ModelPolicy,
@@ -112,11 +111,9 @@ pub(super) async fn try_dispatch(
         DispatchRequest::Query(query) => try_dispatch_query(state, session, query)
             .await
             .map(|res| res.map(DispatchResponse::Query)),
-        DispatchRequest::Command { cmd, permit } => {
-            try_dispatch_command(state, session, cmd, permit)
-                .await
-                .map(|res| res.map(DispatchResponse::Command))
-        }
+        DispatchRequest::Command { cmd, .. } => try_dispatch_command(state, session, cmd)
+            .await
+            .map(|res| res.map(DispatchResponse::Command)),
     }
 }
 
@@ -158,12 +155,9 @@ async fn try_dispatch_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-    permit: &Arc<OwnedSemaphorePermit>,
 ) -> Option<Result<CommandReceipt, IpcError>> {
     match cmd.command_type.as_str() {
-        "CreateAgent" | "AssignTask" => {
-            Some(handle_agent_task_command(state, session, cmd, permit).await)
-        }
+        "CreateAgent" | "AssignTask" => Some(handle_agent_task_command(state, session, cmd).await),
         "AssignMission" => Some(match prepare_assign_mission(session, cmd.clone()) {
             Ok(prepared) => run_prepared_command(state, session, prepared).await,
             Err(err) => Err(err),
@@ -198,7 +192,6 @@ async fn handle_agent_task_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-    permit: &Arc<OwnedSemaphorePermit>,
 ) -> Result<CommandReceipt, IpcError> {
     let event_count = if cmd.command_type == "CreateAgent" {
         1
@@ -218,7 +211,7 @@ async fn handle_agent_task_command(
             .and_then(|reference| reference.strip_prefix("invocation:"))
             .and_then(|id| id.parse().ok());
         if let Some(invocation) = invocation {
-            state.start_invocation_eligibility_observation(invocation, Arc::clone(permit));
+            state.start_invocation_eligibility_observation(invocation);
         } else {
             tracing::warn!(
                 command_id = %receipt.command_id,

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "944c90f34badd804c144edabca0e12c1e3ffbcedb84866fa946eed1982885870",
+  "source_tree_digest": "af1e3c86b621b158e116b7340343049206c8c3b6f0547f7dfd1abece59626279",
   "files": [
     {
       "path": "INDEX.md",
@@ -372,8 +372,8 @@
     },
     {
       "path": "architecture/ipc-and-apis.md",
-      "sha256": "51409bc71c06377527cf443437fa870054061f527508e73f78efa936b184fd7b",
-      "bytes": 39496,
+      "sha256": "5c26dafa7be7dd515fbcf9ba4cd82934877eec99565f40d17e07236ddae370e1",
+      "bytes": 39935,
       "media_type": "text/markdown"
     },
     {

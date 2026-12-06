@@ -647,6 +647,7 @@ pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
             operation,
             result,
             watermark,
+            ..
         } => answer(state, operation, &result, watermark),
         BackendUpdate::QueryRefused { operation, error } => {
             let detail = refusal_text(&error);
@@ -1248,7 +1249,7 @@ fn step_overview_selection(state: &mut TuiState, code: KeyCode, transport: Trans
                 (prev, ov.selected_project)
             };
             if prev != next_selected {
-                crate::spaces::settings::on_selected_project_changed(
+                crate::spaces::notify_selected_project_changed(
                     state,
                     prev,
                     next_selected,

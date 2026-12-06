@@ -21,9 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(all(test, feature = "mysql"))]
 use tokio::sync::MutexGuard;
-use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch,
-};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ProjectId,
@@ -705,10 +703,7 @@ impl DaemonRuntimeState {
 #[derive(Clone, Copy)]
 pub(super) enum DispatchRequest<'a> {
     Query(&'a QueryEnvelope),
-    Command {
-        cmd: &'a CommandEnvelope,
-        permit: &'a Arc<OwnedSemaphorePermit>,
-    },
+    Command { cmd: &'a CommandEnvelope },
 }
 
 /// Réponse produite par un sous-module thématique pour une requête ou commande.
@@ -1683,7 +1678,6 @@ async fn execute_guarded_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-    permit: &Arc<OwnedSemaphorePermit>,
     upload_slot: Option<ConnectionUploadSlot>,
 ) -> Result<DispatchResponse, IpcError> {
     let scoped_upload = (cmd.command_type == "ImportAutomationData")
@@ -1693,11 +1687,11 @@ async fn execute_guarded_command(
         PENDING_COMMAND_UPLOAD
             .scope(
                 Mutex::new(scoped_upload),
-                dispatch_operation(state, session, DispatchRequest::Command { cmd, permit }),
+                dispatch_operation(state, session, DispatchRequest::Command { cmd }),
             )
             .await
     } else {
-        dispatch_operation(state, session, DispatchRequest::Command { cmd, permit }).await
+        dispatch_operation(state, session, DispatchRequest::Command { cmd }).await
     }
 }
 
@@ -1728,12 +1722,11 @@ async fn handle_command_frame(
     }
 
     // Backpressure immédiate côté serveur IPC avant attente
-    let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
+    let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = mutation_backpressure(cmd.command_id);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     };
-    let permit = Arc::new(in_flight_permit);
     let non_restore_guard = if cmd.command_type == "RestoreBackup" {
         None
     } else {
@@ -1745,7 +1738,7 @@ async fn handle_command_frame(
         Some(guard)
     };
 
-    let dispatch_res = execute_guarded_command(state, session, &cmd, &permit, upload_slot).await;
+    let dispatch_res = execute_guarded_command(state, session, &cmd, upload_slot).await;
     drop(non_restore_guard);
 
     let receipt = match dispatch_res {

@@ -91,6 +91,15 @@ pub enum PlatformError {
         path: String,
     },
 
+    /// Chemin de socket ou répertoire de rendez-vous absent : le daemon `unleashd` n'est pas démarré.
+    #[error(
+        "Chemin daemon introuvable '{path}' : daemon `unleashd` non démarré ; lancez `unleashd` ou précisez `--socket`"
+    )]
+    NotFound {
+        /// Chemin inspecté absent.
+        path: String,
+    },
+
     /// Racine runtime requise par le rendez-vous canonique par défaut absente ou non qualifiée :
     /// le démarrage échoue (`failed_start`) avant toute création (`REQ-CORE-001`).
     #[error(

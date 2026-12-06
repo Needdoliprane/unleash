@@ -138,7 +138,7 @@ fn validate_loopback_test_url(url: &Url) -> Result<(), ConnectorError> {
     }
 }
 
-const fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+pub(crate) const fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
     ip.is_loopback()
@@ -151,7 +151,7 @@ const fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
         || is_cgnat
 }
 
-const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
     let is_ula = (segments[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;

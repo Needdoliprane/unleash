@@ -475,3 +475,31 @@ fn test_keyring_port_and_local_secure_adapter() {
         Err(KeyringError::Unavailable { .. })
     ));
 }
+
+#[test]
+fn first_launch_missing_rendezvous_or_socket_reports_explicit_not_found_remediation() {
+    let sandbox = local_test_dir("rdv-notfound").unwrap();
+    let missing_dir = sandbox.path().join("absent-rdv");
+    let dir_err = validate_rendezvous_dir(&missing_dir).unwrap_err();
+    assert!(matches!(dir_err, PlatformError::NotFound { .. }));
+    let dir_msg = dir_err.to_string();
+    assert!(
+        dir_msg.contains(&missing_dir.display().to_string()),
+        "{dir_msg}"
+    );
+    assert!(dir_msg.contains("unleashd"), "{dir_msg}");
+    assert!(dir_msg.contains("--socket"), "{dir_msg}");
+
+    let existing_rdv = sandbox.path().join("present-rdv");
+    ensure_private_rendezvous_dir(&existing_rdv).unwrap();
+    let missing_sock = existing_rdv.join("control.sock");
+    let sock_err = validate_socket_file(&missing_sock).unwrap_err();
+    assert!(matches!(sock_err, PlatformError::NotFound { .. }));
+    let sock_msg = sock_err.to_string();
+    assert!(
+        sock_msg.contains(&missing_sock.display().to_string()),
+        "{sock_msg}"
+    );
+    assert!(sock_msg.contains("unleashd"), "{sock_msg}");
+    assert!(sock_msg.contains("--socket"), "{sock_msg}");
+}

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
@@ -238,7 +238,6 @@ async fn run_assignment_eligibility_observation(
     state: std::sync::Weak<DaemonRuntimeState>,
     invocation: InvocationId,
     mut activity: crate::broker_activity::BrokerActivityGuard,
-    _mutation_permit: Arc<OwnedSemaphorePermit>,
     mut drain_started: watch::Receiver<bool>,
 ) {
     let mut attempt = 0_u8;
@@ -297,7 +296,6 @@ impl DaemonRuntimeState {
     pub(crate) fn start_invocation_eligibility_observation(
         self: &Arc<Self>,
         invocation: InvocationId,
-        mutation_permit: Arc<OwnedSemaphorePermit>,
     ) {
         if self.current_mode() != DaemonMode::Ready {
             return;
@@ -314,7 +312,6 @@ impl DaemonRuntimeState {
             state,
             invocation,
             activity,
-            mutation_permit,
             drain_started,
         )));
     }

@@ -10,6 +10,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "OVPT Unleash",
         "width": 1280,
         "height": 840,

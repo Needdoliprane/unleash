@@ -708,3 +708,32 @@ async fn t_gui_subscribe_events_streams_continuously() {
     // La destruction de GuiAppState annule proprement la tâche de lecture continue
     drop(gui_state);
 }
+
+#[test]
+fn sec_p3_4_main_window_creation_deferred_to_setup_with_fail_closed_new_window() {
+    let mut app = build_test_app(GuiAppState::new(None));
+    let main_cfg = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .expect("fenêtre main configurée");
+    assert!(
+        !main_cfg.create,
+        "SEC-P3-4: tauri.conf.json doit déférer la création de `main` vers `.setup` afin d'attacher `.on_new_window`"
+    );
+    assert!(
+        app.get_webview_window("main").is_none(),
+        "SEC-P3-4: `main` ne doit pas être auto-créée avant `.setup`"
+    );
+    #[expect(
+        deprecated,
+        reason = "Exécute le hook `.setup` sur MockRuntime sans boucle bloquante"
+    )]
+    app.run_iteration(|_, _| {});
+    assert!(
+        app.get_webview_window("main").is_some(),
+        "SEC-P3-4: `.setup` doit créer la fenêtre `main` avec `.on_new_window`"
+    );
+}

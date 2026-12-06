@@ -148,6 +148,7 @@ fn connected_with_snapshot() -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: snap,
             watermark: Some(cursor(10)),
         },
@@ -181,6 +182,7 @@ fn t_tui_001_q20_cas_conflict_must_reload_and_never_overwrite_concurrent_paramet
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Rapprocher deux fichiers CSV",
@@ -262,6 +264,7 @@ fn t_tui_001_q20_cas_conflict_must_reload_and_never_overwrite_concurrent_paramet
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Rapprocher deux fichiers CSV",
@@ -367,6 +370,7 @@ fn t_tui_003_q20_form_must_expose_and_edit_all_8_cas_fields() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Brouillon CAS",
@@ -676,6 +680,7 @@ fn t_tui_007_terminals_never_shows_issue_inconnue_for_confirmed_success() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::InspectRecovery,
+            project_id: None,
             result: json!({
                 "items": [{
                     "action_id": "act-confirmed-1",
@@ -1004,6 +1009,7 @@ fn t_a05_012_013_014_015_016_019_remaining_ui_and_state_contracts() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListWorkspaces,
+            project_id: None,
             result: json!({ "items": [], "next_cursor": null }),
             watermark: Some(cursor(20)),
         },
@@ -1455,6 +1461,13 @@ async fn t_ux_csv_001_local_csv_repair_modal_fixes_cell_preserves_disk_and_uploa
                         };
                         write_ipc_frame(&mut stream, serde_json::to_vec(&rcpt).unwrap()).await;
                         break;
+                    } else if let Ok(q) = from_json_str_strict::<QueryEnvelope>(&raw) {
+                        let resp = QueryResponse {
+                            request_id: q.request_id,
+                            result: json!({"daemon": {"mode": "ready"}, "projects": [], "missions": [], "terminals": []}),
+                            watermark: Some(cursor(54)),
+                        };
+                        write_ipc_frame(&mut stream, serde_json::to_vec(&resp).unwrap()).await;
                     } else if from_json_str_strict::<SubscribeEventsRequest>(&raw).is_ok() {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         break;
@@ -1852,6 +1865,7 @@ fn t_tui_003_palette_save_guided_draft_preserves_all_9_fields_and_syncs_state() 
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -2236,4 +2250,124 @@ fn t_tui_010_empty_secret_and_blocked_dispatch_clear_completed_tracker() {
         !blocked_screen.contains("[OK] reçu completed") && blocked_screen.contains("[BLOQUE]"),
         "DispatchAttempt::Blocked : Settings ne doit pas conserver [OK] reçu completed et doit afficher [BLOQUE] :\n{blocked_screen}"
     );
+}
+
+#[tokio::test]
+async fn bug_p1_10_live_worker_bootstraps_snapshot_and_resync_emits_snapshot() {
+    let dir = local_test_dir("tui-bug-p1-10").expect("local_test_dir");
+    let rdv = dir.path().join("rdv");
+    unleash_platform::ensure_private_rendezvous_dir(&rdv).unwrap();
+    let socket_path = rdv.join("daemon.sock");
+    let listener = tokio::net::UnixListener::from_std({
+        let l = bind_private_unix_listener(&socket_path).expect("listener");
+        l.set_nonblocking(true).unwrap();
+        l
+    })
+    .unwrap();
+
+    let observed_after_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let observed_bg = Arc::clone(&observed_after_seqs);
+    let snap_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let snap_bg = Arc::clone(&snap_calls);
+    let sub_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sub_bg = Arc::clone(&sub_calls);
+    let shutdown = Arc::new(Notify::new());
+    let shut_bg = Arc::clone(&shutdown);
+
+    let server = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        loop {
+            tokio::select! {
+                () = shut_bg.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let obs = Arc::clone(&observed_bg);
+                    let snaps = Arc::clone(&snap_bg);
+                    let subs = Arc::clone(&sub_bg);
+                    let shut_c = Arc::clone(&shut_bg);
+                    conns.push(tokio::spawn(async move {
+                        let Some(raw_hello) = read_ipc_frame(&mut stream).await else { return; };
+                        let _hello: HelloRequest = from_json_str_strict(&raw_hello).unwrap();
+                        write_ipc_frame(&mut stream, serde_json::to_vec(&mock_hello_response()).unwrap()).await;
+                        while let Some(raw) = read_ipc_frame(&mut stream).await {
+                            if let Ok(q) = from_json_str_strict::<QueryEnvelope>(&raw) {
+                                let idx = snaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let seq = if idx == 0 { 40 } else { 50 };
+                                let tag = if idx == 0 { "init-snap" } else { "resync-snap" };
+                                let resp = QueryResponse {
+                                    request_id: q.request_id,
+                                    result: json!({
+                                        "daemon": {"mode": "ready"},
+                                        "projects": [{"project_id": Uuid::from_u128(PROJECT_A).to_string(), "name": tag, "state": "active", "revision": 1}],
+                                        "missions": [],
+                                        "terminals": []
+                                    }),
+                                    watermark: Some(cursor(seq)),
+                                };
+                                write_ipc_frame(&mut stream, serde_json::to_vec(&resp).unwrap()).await;
+                            } else if let Ok(sub) = from_json_str_strict::<SubscribeEventsRequest>(&raw) {
+                                obs.lock().unwrap().push(sub.after_sequence.as_u64());
+                                let sub_idx = subs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if sub_idx == 0 {
+                                    let frame = SubscribeEventsFrame::ResyncRequired {
+                                        stream_id: StreamId::from_u128(STREAM),
+                                        current_watermark: cursor(45),
+                                        reason: String::from("cursor pruned"),
+                                    };
+                                    write_ipc_frame(&mut stream, serde_json::to_vec(&frame).unwrap()).await;
+                                    break;
+                                }
+                                shut_c.notified().await;
+                                break;
+                            }
+                        }
+                    }));
+                }
+            }
+        }
+        for c in conns {
+            let _ = c.await;
+        }
+    });
+
+    let cfg = ClientConfig::new(socket_path, ClientKind::Tui, "0.1.0");
+    let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>(8);
+    let (upd_tx, mut upd_rx) = mpsc::channel::<BackendUpdate>(32);
+    let worker = tokio::spawn(run_live_backend_io_worker(Some(cfg), cmd_rx, upd_tx));
+
+    let mut snap_tags = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while snap_tags.len() < 2 {
+            if let Some(BackendUpdate::QueryAnswered {
+                operation: OperationName::GetStateSnapshot,
+                result,
+                ..
+            }) = upd_rx.recv().await
+                && let Some(name) = result["projects"][0]["name"].as_str()
+            {
+                snap_tags.push(name.to_owned());
+            }
+        }
+    })
+    .await
+    .expect("snapshots initial et resync attendus");
+    assert_eq!(snap_tags, vec!["init-snap", "resync-snap"]);
+
+    // Attendre que la seconde souscription soit bien reçue avec after_sequence == 50
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if observed_after_seqs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("seconde souscription attendue");
+    assert_eq!(*observed_after_seqs.lock().unwrap(), vec![40, 50]);
+
+    shutdown.notify_waiters();
+    drop(cmd_tx);
+    let _ = worker.await;
+    let _ = server.await;
 }

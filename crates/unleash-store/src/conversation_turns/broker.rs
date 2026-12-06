@@ -90,6 +90,16 @@ pub(crate) fn validate_intent(
     if !local && destination.scheme() != "https" {
         return Err(invalid("conversation_remote_requires_https"));
     }
+    if !local
+        && let Ok(ip) = destination
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+        && unleash_protocol::is_forbidden_remote_ip(ip)
+    {
+        return Err(invalid("conversation_remote_forbidden_ip"));
+    }
     let provider = if local {
         "ollama"
     } else {

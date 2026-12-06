@@ -16,8 +16,9 @@ mod pool;
 use pool::probe_bench::generation as profile;
 
 use unleash_domain::{
-    AccountId, AgentId, CommandId, InvocationId, MicrosAmount, ProjectId, RequestId, Revision,
-    Sha256Digest,
+    AccountId, ActionOrigin, AgentId, AuthorizationEvaluationId, CommandId, DispatchId,
+    InvocationId, LineageFence, MicrosAmount, ProjectId, ReconcileOutcome, ReconcileStrategy,
+    RequestId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, ConversationAssistantRequest, ProtocolVersion, ReceiptState, canonical_sha256,
@@ -25,12 +26,16 @@ use unleash_protocol::{
 };
 use unleash_store::conversation_turns::AdmittedConversationTurn;
 use unleash_store::conversations::{
-    ConversationSubjectKind, MessageAudience, SendHumanMessageRequest,
+    ConversationSubjectKind, ListConversationsQuery, MessageAudience, SendHumanMessageRequest,
 };
 use unleash_store::{
-    AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind, BudgetScopeType,
-    CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, ExecutionPoolParams,
-    SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    ActionOutcomeDisposition, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
+    BrokerAuthorizationCause, BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerCause,
+    BrokerEvaluation, BrokerExecutor, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
+    BudgetScopeType, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
+    ExecutionPoolParams, ProviderServiceProcessIdentity, SettingsPatch, SettingsScopeKind,
+    StoreConfig, StoreError, UnleashStore, UserManagedLocalPeerObservation,
+    UserManagedLocalShowEvidence, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -688,5 +693,679 @@ fn t_v2_chat_active_source_revocation_releases_once_without_dispatch_then_new_tu
     }).unwrap();
     no_dispatch_or_assistant(&store, turn);
     no_dispatch_or_assistant(&store, next);
+    store.shutdown().unwrap();
+}
+
+fn dispatch_chat_turn_to_unknown(
+    store: &UnleashStore,
+    admitted: &AdmittedConversationTurn,
+    local_peer: Option<&UserManagedLocalPeerObservation>,
+    dispatch_seed: u128,
+) {
+    let context = &admitted.context;
+    let payload_digest =
+        Sha256Digest::from_bytes(format!("chat-request-{dispatch_seed}").as_bytes());
+    store
+        .bind_conversation_request(admitted.turn_id, payload_digest)
+        .unwrap();
+    if let Some(peer) = local_peer {
+        let show = UserManagedLocalShowEvidence {
+            show_endpoint: "http://127.0.0.1:1234/api/show".into(),
+            response_digest: Sha256Digest::from_bytes(b"local-show"),
+        };
+        store
+            .adopt_conversation_local_attestation(admitted.turn_id, peer.clone(), show)
+            .unwrap();
+    }
+    let destination = context.profile.payload.endpoint_destination().unwrap();
+    let local = context.profile.payload.locality() == unleash_domain::DataLocality::LocalOnly;
+    let provider = if local { "ollama" } else { "openai-compatible" };
+    let verb = if local {
+        "model.ollama.chat"
+    } else {
+        "model.conversation.remote"
+    };
+    let attempt_id = admitted.admission.attempt_id.unwrap();
+    let fence = LineageFence::new(
+        context.authority_generation,
+        context.daemon_epoch,
+        admitted.admission.lease.fence,
+    );
+    let subject = json!({
+        "kind": "invocation",
+        "principal_id": context.principal_id,
+        "cause_ref": format!("receipt:{}", admitted.receipt_id),
+        "invocation_id": context.invocation_id,
+        "attempt_id": attempt_id,
+        "replay_worker_id": null,
+        "agent_id": context.agent_id,
+        "mission_id": null,
+        "role_version": null,
+    });
+    let manifest = json!({
+        "action_id": context.action_id,
+        "subject": subject,
+        "project_id": context.project_id,
+        "verb": verb,
+        "resource_refs": [
+            {
+                "kind": "model_target",
+                "value": {
+                    "provider": provider,
+                    "model_id": context.profile.payload.model(),
+                    "locality": context.profile.payload.locality(),
+                }
+            },
+            {
+                "kind": "network_endpoint",
+                "value": {
+                    "host": destination.host(),
+                    "port": destination.port(),
+                    "is_private_or_loopback": local,
+                }
+            }
+        ],
+        "payload_digest": payload_digest,
+        "reconcile_strategy": "observe_then_decide",
+        "effects_class": "model_dispatch",
+        "scope_revision": context.scope_revision,
+        "policy_revision": context.policy_revision,
+        "lineage_fence": fence,
+        "action_deadline": context.deadline_ms.as_i64(),
+        "isolation_requirements": {
+            "mode": "standard",
+            "require_process_confinement": false,
+            "required_capabilities": []
+        },
+        "secret_refs": [],
+        "provenance": { "origin": "engine_internal" }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let intent = BrokerIntent {
+        action_id: context.action_id,
+        origin: ActionOrigin::Invocation {
+            invocation_id: context.invocation_id,
+            attempt_id,
+        },
+        principal_id: context.principal_id.clone(),
+        cause: BrokerCause::CommandReceipt {
+            receipt_id: admitted.receipt_id,
+        },
+        project_id: context.project_id,
+        payload_digest,
+        scope_revision: Revision::new(context.scope_revision),
+        policy_revision: Revision::new(context.policy_revision),
+        lineage_fence: fence,
+        action_deadline: context.deadline_ms,
+        reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+        intent_digest: canonical_sha256(&manifest).unwrap(),
+        manifest,
+    };
+    let evaluation = BrokerEvaluation {
+        evaluation_id: AuthorizationEvaluationId::from_u128(dispatch_seed),
+        previous_evaluation_id: None,
+    };
+    store
+        .commit_broker_phase(BrokerPhaseRequest {
+            authority_generation: context.authority_generation,
+            expected_revision: Revision::INITIAL,
+            evaluation,
+            phase: BrokerPhase::Authorizing {
+                intent: intent.clone(),
+            },
+        })
+        .unwrap();
+    let decision = BrokerAuthorizationDecision {
+        action_id: intent.action_id,
+        evaluation_id: evaluation.evaluation_id,
+        source_evaluation_id: None,
+        decision_ref: format!("decision:chat:{dispatch_seed}"),
+        policy_revision: intent.policy_revision,
+        scope_revision: intent.scope_revision,
+        payload_digest: intent.payload_digest,
+        expiry: None,
+        applied_obligations: vec![],
+        fallback_policy_ref: None,
+        from_cache: false,
+        executor: BrokerExecutor::Unleash,
+    };
+    store
+        .commit_broker_phase(BrokerPhaseRequest {
+            authority_generation: context.authority_generation,
+            expected_revision: Revision::new(1),
+            evaluation,
+            phase: BrokerPhase::Authorization {
+                action_id: intent.action_id,
+                intent_digest: intent.intent_digest,
+                outcome: BrokerAuthorizationOutcome::Authorized {
+                    decision: decision.clone(),
+                },
+                cause: BrokerAuthorizationCause::Evaluation,
+            },
+        })
+        .unwrap();
+    store
+        .commit_broker_phase(BrokerPhaseRequest {
+            authority_generation: context.authority_generation,
+            expected_revision: Revision::new(2),
+            evaluation,
+            phase: BrokerPhase::Dispatch {
+                action_id: intent.action_id,
+                intent_digest: intent.intent_digest,
+                decision,
+                dispatch_id: DispatchId::from_u128(dispatch_seed + 1),
+                fence,
+            },
+        })
+        .unwrap();
+    store
+        .finish_conversation_turn(admitted.turn_id, "network_disconnect_after_dispatch".into())
+        .unwrap();
+}
+
+fn commit_reconcile_action(
+    store: &UnleashStore,
+    cmd_seed: u128,
+    action_id: unleash_domain::ActionId,
+    outcome: ReconcileOutcome,
+) {
+    let authority = store.active_authority_generation().unwrap();
+    let rev: i64 = store
+        .read_snapshot(move |db, _| {
+            Ok(db.query_row(
+                "SELECT revision FROM actions WHERE action_id=?1",
+                [action_id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let digest = Sha256Digest::from_bytes(b"reconciled-chat-evidence");
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: profile::actor(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(cmd_seed),
+                command_id: CommandId::from_u128(cmd_seed),
+                authority_generation: authority,
+                actor_ref: None,
+                project_id: Some(PROJECT),
+                aggregate_id: action_id.as_uuid(),
+                expected_revision: Revision::new(u64::try_from(rev).unwrap()),
+                command_type: "ReconcileAction".into(),
+                payload: json!({
+                    "action_id": action_id,
+                    "outcome": outcome.to_string(),
+                    "reason": "opérateur confirme l'issue",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            target_aggregate: AggregateKind::Action,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(format!("action:{action_id}")),
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::ReconcileAction {
+                action_id,
+                caller: CallerAuthority {
+                    actor_id: profile::actor(),
+                    role: CallerRole::ReconcileCoordinator,
+                },
+                outcome,
+                evidence_digest: (outcome == ReconcileOutcome::ConfirmedSuccess).then_some(digest),
+                receipt_hash: None,
+                reason: "opérateur confirme l'issue".into(),
+                expected_source_epoch: None,
+                expected_source_fence: None,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+}
+
+fn commit_resolve_action_outcome(
+    store: &UnleashStore,
+    cmd_seed: u128,
+    action_id: unleash_domain::ActionId,
+    disposition: ActionOutcomeDisposition,
+) {
+    let authority = store.active_authority_generation().unwrap();
+    let rev: i64 = store
+        .read_snapshot(move |db, _| {
+            Ok(db.query_row(
+                "SELECT revision FROM actions WHERE action_id=?1",
+                [action_id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: profile::actor(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(cmd_seed),
+                command_id: CommandId::from_u128(cmd_seed),
+                authority_generation: authority,
+                actor_ref: None,
+                project_id: Some(PROJECT),
+                aggregate_id: action_id.as_uuid(),
+                expected_revision: Revision::new(u64::try_from(rev).unwrap()),
+                command_type: "ResolveActionOutcome".into(),
+                payload: json!({
+                    "action_id": action_id,
+                    "disposition": disposition.as_str(),
+                    "reason": "opérateur arbitre l'issue inconnue",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            target_aggregate: AggregateKind::Action,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(format!("action:{action_id}")),
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::ResolveActionOutcome {
+                action_id,
+                caller: CallerAuthority {
+                    actor_id: profile::actor(),
+                    role: CallerRole::HumanOperator,
+                },
+                disposition,
+                reason: "opérateur arbitre l'issue inconnue".into(),
+                evidence_ref: None,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+}
+
+fn send_same_conv(store: &UnleashStore, conv_id: Uuid, cmd_seed: u128) -> Result<Uuid, StoreError> {
+    let mut req = request(store, cmd_seed, false);
+    req.conversation_id = Some(conv_id);
+    let result = store.send_human_message_with_assistant(
+        req,
+        assistant(64, 60_000),
+        unleash_store::decisions::active_progress_policy(),
+    )?;
+    store.read_snapshot(move |db, _| {
+        Ok(db
+            .query_row(
+                "SELECT turn_id FROM conversation_turns WHERE message_id=?1",
+                [result.message.message_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse()
+            .unwrap())
+    })
+}
+
+fn assert_turn_settled_state(
+    store: &UnleashStore,
+    admitted: &AdmittedConversationTurn,
+    expected_turn_state: &str,
+    expected_invocation_state: &str,
+    expected_attempt_state: &str,
+) {
+    let turn_id = admitted.turn_id;
+    let inv_id = admitted.context.invocation_id;
+    let action_id = admitted.context.action_id;
+    let agent_id = admitted.context.agent_id;
+    store
+        .read_snapshot(move |db, _| {
+            let (turn_st, inv_st, attempt_st, call_st, agent_st, cap_held, lease_held): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+            ) = db.query_row(
+                "SELECT t.state, i.state, a.state, mc.state, ag.state,
+                    (SELECT COUNT(*) FROM capacity_reservations WHERE owner_type='agent_invocation' AND owner_id=?2 AND state IN ('held','reconciling')),
+                    (SELECT COUNT(*) FROM resource_leases WHERE owner_type='agent_invocation' AND owner_id=?2 AND state IN ('held','suspect','reconciling'))
+                 FROM conversation_turns t
+                 JOIN invocations i ON i.invocation_id = t.invocation_id
+                 JOIN invocation_attempts a ON a.invocation_id = t.invocation_id
+                 JOIN model_calls mc ON mc.action_id = t.action_id
+                 JOIN agents ag ON ag.agent_id = t.agent_id
+                 WHERE t.turn_id = ?1 AND t.action_id = ?3 AND t.agent_id = ?4",
+                rusqlite::params![
+                    turn_id.to_string(),
+                    inv_id.to_string(),
+                    action_id.to_string(),
+                    agent_id.to_string()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )?;
+            assert_eq!(turn_st, expected_turn_state);
+            assert_eq!(inv_st, expected_invocation_state);
+            assert_eq!(attempt_st, expected_attempt_state);
+            assert_eq!(call_st, expected_turn_state);
+            assert_eq!(agent_st, "dormant");
+            assert_eq!((cap_held, lease_held), (0, 0));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn bug_p0_1_reconcile_and_resolve_action_outcome_free_chat_slot_local_server_and_agent() {
+    // 1. Remote turn -> ReconcileAction (ConfirmedFailureNoEffect & ConfirmedSuccess)
+    // and ResolveActionOutcome (AbandonEffect & ExternalEffectConfirmedByEvidence)
+    for (idx, via_resolve, confirmed_success) in [
+        (0_u128, false, false),
+        (1_u128, false, true),
+        (2_u128, true, false),
+        (3_u128, true, true),
+    ] {
+        let (store, _dir, _clock, _) = fixture(false, true);
+        budgets(&store, 1_000_000);
+        let conv_id = Uuid::from_u128(0xcc00 + idx);
+        let turn1 = send_same_conv(&store, conv_id, 0xcc10 + idx * 10).unwrap();
+        let admitted1 = admit(&store, turn1).unwrap().unwrap();
+        let expected_micros = u64::try_from(
+            canonicalize_to_vec(&admitted1.context.messages)
+                .unwrap()
+                .len(),
+        )
+        .unwrap()
+            * 3
+            + 64 * 2;
+        dispatch_chat_turn_to_unknown(&store, &admitted1, None, 0xcd00 + idx * 10);
+
+        // Before fix: slot leaked, agent blocked, follow-up message refused!
+        assert_eq!(
+            store
+                .execution_pool_state(pool::POOL)
+                .unwrap()
+                .current_occupation,
+            1
+        );
+        assert!(send_same_conv(&store, conv_id, 0xcc11 + idx * 10).is_err());
+
+        match (via_resolve, confirmed_success) {
+            (false, false) => commit_reconcile_action(
+                &store,
+                0xcc12 + idx * 10,
+                admitted1.context.action_id,
+                ReconcileOutcome::ConfirmedFailureNoEffect,
+            ),
+            (false, true) => commit_reconcile_action(
+                &store,
+                0xcc12 + idx * 10,
+                admitted1.context.action_id,
+                ReconcileOutcome::ConfirmedSuccess,
+            ),
+            (true, false) => commit_resolve_action_outcome(
+                &store,
+                0xcc12 + idx * 10,
+                admitted1.context.action_id,
+                ActionOutcomeDisposition::AbandonEffect,
+            ),
+            (true, true) => commit_resolve_action_outcome(
+                &store,
+                0xcc12 + idx * 10,
+                admitted1.context.action_id,
+                ActionOutcomeDisposition::ExternalEffectConfirmedByEvidence,
+            ),
+        }
+
+        assert_eq!(
+            store
+                .execution_pool_state(pool::POOL)
+                .unwrap()
+                .current_occupation,
+            0
+        );
+        for acc_id in [GLOBAL, PROJECT_ACCOUNT, PROVIDER] {
+            let acc = store.budget_account(acc_id).unwrap();
+            let expected_spent = if confirmed_success {
+                MicrosAmount::new(expected_micros)
+            } else {
+                MicrosAmount::ZERO
+            };
+            assert_eq!(
+                (acc.reserved_micros, acc.spent_micros),
+                (MicrosAmount::ZERO, expected_spent)
+            );
+        }
+        assert_turn_settled_state(
+            &store,
+            &admitted1,
+            if confirmed_success {
+                "succeeded"
+            } else {
+                "failed"
+            },
+            if confirmed_success {
+                "completed"
+            } else {
+                "failed"
+            },
+            if confirmed_success { "ended" } else { "failed" },
+        );
+
+        let turn2 = send_same_conv(&store, conv_id, 0xcc13 + idx * 10).unwrap();
+        let admitted2 = admit(&store, turn2).unwrap().unwrap();
+        assert_eq!(
+            store
+                .execution_pool_state(pool::POOL)
+                .unwrap()
+                .current_occupation,
+            1
+        );
+        store
+            .finish_conversation_turn(admitted2.turn_id, "clean_finish".into())
+            .unwrap();
+        assert_eq!(
+            store
+                .execution_pool_state(pool::POOL)
+                .unwrap()
+                .current_occupation,
+            0
+        );
+        store.shutdown().unwrap();
+    }
+
+    // 2. LocalOnly turn with shared local_server_key -> slot AND local_server_key unblocked after ResolveActionOutcome / ReconcileAction
+    for (idx, via_resolve) in [(0_u128, false), (1_u128, true)] {
+        let dir = local_test_dir("bug-p0-1-local-server").unwrap();
+        let clock = Arc::new(ManualClock::new(10_000));
+        let mut config = StoreConfig::new(dir.path());
+        config.clock = clock.clone();
+        let store = UnleashStore::open(config).unwrap();
+        store
+            .configure_execution_pool(ExecutionPoolParams::default())
+            .unwrap();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms,updated_at_ms) VALUES(?1,'Local chat',1,'active',1,?2,?2)",
+                    rusqlite::params![PROJECT.to_string(), now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .register_principal("user:profile", "user", "user:profile")
+            .unwrap();
+        let mut prepared = profile::prepare(&store, 1, Some(PROJECT), "qwen-local");
+        let mut payload = serde_json::to_value(&prepared.configuration.payload).unwrap();
+        payload["provider_kind"] = json!("ollama");
+        payload["dialect"] = json!({"kind": "ollama_chat", "version": 1});
+        payload["endpoint"] = json!("http://127.0.0.1:1234/");
+        payload["limits"]["max_inflight"] = json!(50);
+        prepared.configuration.payload = serde_json::from_value(payload).unwrap();
+        prepared.content_object_hash = profile::publish(&store, &prepared.configuration);
+        store
+            .commit_command(profile::request(&store, prepared, 0xce01 + idx * 10))
+            .unwrap();
+
+        let peer = UserManagedLocalPeerObservation {
+            endpoint: "127.0.0.1:1234".parse().unwrap(),
+            process: ProviderServiceProcessIdentity {
+                pid: 4242,
+                pgid: 4242,
+                owner_uid: 501,
+                boot_identity: "boot-fixed".into(),
+                start_identity: "start-fixed".into(),
+            },
+            identity_backend: "macos_proc_pidinfo".into(),
+            executable_basename: "ollama".into(),
+            executable_digest: None,
+            observed_at_ms: TimestampMs::new(10_000),
+        };
+        let conv1 = Uuid::from_u128(0xce10 + idx);
+        let conv2 = Uuid::from_u128(0xce20 + idx);
+        let turn1 = send_same_conv(&store, conv1, 0xce02 + idx * 10).unwrap();
+        store
+            .bind_conversation_local_server(turn1, peer.clone())
+            .unwrap();
+        let admitted1 = admit(&store, turn1).unwrap().unwrap();
+        dispatch_chat_turn_to_unknown(&store, &admitted1, Some(&peer), 0xcf00 + idx * 10);
+
+        let blocked_turn2 = send_same_conv(&store, conv2, 0xce03 + idx * 10).unwrap();
+        store
+            .bind_conversation_local_server(blocked_turn2, peer.clone())
+            .unwrap();
+        assert!(
+            matches!(
+                admit(&store, blocked_turn2),
+                Err(StoreError::CapacityBlocked(_))
+            ),
+            "local_server_key must stay blocked while first turn is outcome_unknown"
+        );
+
+        if via_resolve {
+            commit_resolve_action_outcome(
+                &store,
+                0xce04 + idx * 10,
+                admitted1.context.action_id,
+                ActionOutcomeDisposition::AbandonEffect,
+            );
+        } else {
+            commit_reconcile_action(
+                &store,
+                0xce04 + idx * 10,
+                admitted1.context.action_id,
+                ReconcileOutcome::ConfirmedFailureNoEffect,
+            );
+        }
+
+        assert_eq!(
+            store
+                .execution_pool_state(pool::POOL)
+                .unwrap()
+                .current_occupation,
+            0
+        );
+        // Same local_server_key is now unblocked on conv2, and conv1 accepts a new turn!
+        assert!(admit(&store, blocked_turn2).unwrap().is_some());
+        store
+            .finish_conversation_turn(blocked_turn2, "clean_second_conv".into())
+            .unwrap();
+        let resumed_turn1 = send_same_conv(&store, conv1, 0xce05 + idx * 10).unwrap();
+        store
+            .bind_conversation_local_server(resumed_turn1, peer)
+            .unwrap();
+        assert!(admit(&store, resumed_turn1).unwrap().is_some());
+        store.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn bug_p1_8_list_conversations_populates_last_message_preview_in_single_query() {
+    let (store, _dir, _clock, _) = fixture(false, false);
+    let conv_empty = Uuid::from_u128(0xcf10);
+    let conv_with_msgs = Uuid::from_u128(0xcf11);
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            tx.execute(
+                "INSERT INTO conversations(conversation_id,project_id,subject_kind,subject_id,title,participants_json,state,revision,created_at_ms,updated_at_ms)
+                 VALUES(?1,?2,'project',?2,'Empty conversation','[]','open',1,?3,?3)",
+                rusqlite::params![conv_empty.to_string(), PROJECT.to_string(), now.as_i64()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut first_msg = request(&store, 0xcf12, false);
+    first_msg.conversation_id = Some(conv_with_msgs);
+    first_msg.body_text = "Première question".into();
+    store
+        .send_human_message_with_assistant(
+            first_msg,
+            assistant(64, 60_000),
+            unleash_store::decisions::active_progress_policy(),
+        )
+        .unwrap();
+
+    let page = store
+        .list_conversations(ListConversationsQuery {
+            project_id: Some(PROJECT),
+            mission_id: None,
+            subject_kind: None,
+            state: None,
+            limit: Some(10),
+            offset: None,
+        })
+        .unwrap()
+        .value;
+    assert_eq!(page.items.len(), 2);
+    let empty_item = page
+        .items
+        .iter()
+        .find(|item| item.conversation_id == conv_empty)
+        .unwrap();
+    let msg_item = page
+        .items
+        .iter()
+        .find(|item| item.conversation_id == conv_with_msgs)
+        .unwrap();
+    assert_eq!(empty_item.last_message_preview, "");
+    assert_eq!(msg_item.last_message_preview, "Première question");
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn sec_p2_3_conversation_remote_rejects_imds_link_local_and_unspecified_ips() {
+    let (store, _dir, _clock, _) = fixture(false, true);
+    let prepared = profile::prepare(&store, 10, Some(PROJECT), "sec-p2-3");
+    for bad_endpoint in [
+        "https://169.254.169.254/v1",
+        "https://[fe80::1]/v1",
+        "https://0.0.0.0/v1",
+        "https://[::]/v1",
+    ] {
+        let mut payload = serde_json::to_value(&prepared.configuration.payload).unwrap();
+        payload["provider_kind"] = json!("openai_compatible");
+        payload["endpoint"] = json!(bad_endpoint);
+        payload["locality"] = json!("approved_remote");
+        payload["pricing"] = json!({"kind":"user_declared","entry":{
+            "currency":"USD","input_micros_per_million":1_000_000,
+            "cached_input_micros_per_million":null,"cache_write_micros_per_million":null,
+            "output_micros_per_million":2_000_000,
+            "observed_at_ms":0,"valid_until_ms":120_000,"source_url":null
+        },"stale_policy":"block"});
+        let parsed: Result<unleash_protocol::SetProviderProfilePayload, _> =
+            serde_json::from_value(payload);
+        assert!(
+            parsed.is_err(),
+            "{bad_endpoint} doit être refusée pour approved_remote"
+        );
+    }
     store.shutdown().unwrap();
 }

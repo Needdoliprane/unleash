@@ -692,3 +692,59 @@ async fn generation_deadline_includes_blocked_result_persistence_compatible_tls(
     assert!(!worker.await??.second_socket);
     Ok(())
 }
+
+#[tokio::test]
+async fn bug_p1_3_post_persistence_clock_advance_preserves_completed_response() -> TestResult {
+    struct ClockAdvancingAdoption {
+        clock: std::sync::Arc<unleash_testkit::ManualClock>,
+        advance_ms: u64,
+    }
+    impl ConversationObservationPort for ClockAdvancingAdoption {
+        fn persist<'a>(
+            &'a self,
+            _: &'a ConversationObservation,
+            _: &'a ConversationOutcome,
+        ) -> BoxFuture<'a, Result<(), TransportError>> {
+            Box::pin(async move {
+                self.clock
+                    .advance(std::time::Duration::from_millis(self.advance_ms));
+                Ok(())
+            })
+        }
+    }
+
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let adopt = ClockAdvancingAdoption {
+        clock: broker.clock.clone(),
+        advance_ms: 120_000,
+    };
+    let result = run(
+        &broker,
+        request(port, ConversationDialect::OpenaiChatCompletions)?,
+        &adopt,
+        tls.ca.clone(),
+    )
+    .await?;
+    assert!(
+        result.receipt.is_ok(),
+        "post-persist wall-clock expiry must not reject persisted response: {:?}",
+        result.receipt
+    );
+    let res = result.result.ok_or("ConversationResult expected")?;
+    assert_eq!(res.outcome.text, "Hello");
+    assert!(!worker.await??.second_socket);
+    Ok(())
+}

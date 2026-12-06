@@ -369,7 +369,17 @@ impl KeyringPort for UnavailableOsKeyring {
 const DEFAULT_OS_KEYRING_SERVICE: &str = "ovpt.unleash";
 const MACOS_SECURITY_BIN: &str = "/usr/bin/security";
 const MACOS_KEYCHAIN_B64_PREFIX: &str = "ovpt-b64v1:";
-const LINUX_SECRET_TOOL_BIN: &str = "secret-tool";
+const LINUX_SECRET_TOOL_CANDIDATES: [&str; 2] = ["/usr/bin/secret-tool", "/bin/secret-tool"];
+
+fn resolve_linux_secret_tool_bin() -> Option<&'static str> {
+    LINUX_SECRET_TOOL_CANDIDATES
+        .into_iter()
+        .find(|candidate| std::path::Path::new(candidate).is_file())
+}
+
+fn linux_secret_tool_bin() -> &'static str {
+    resolve_linux_secret_tool_bin().unwrap_or(LINUX_SECRET_TOOL_CANDIDATES[0])
+}
 
 /// Sortie capturée d'un outil natif de trousseau OS, avec tampon `stdout` zéroïsé à la destruction.
 ///
@@ -419,6 +429,7 @@ impl KeyringCommandRunner for SystemKeyringCommandRunner {
         required_env: &[(&str, &str)],
     ) -> Result<KeyringCommandOutput, std::io::Error> {
         let mut cmd = Command::new(program);
+        cmd.env_clear();
         cmd.args(args)
             .stdin(if stdin_bytes.is_some() {
                 Stdio::piped()
@@ -525,9 +536,9 @@ impl OsNativeKeyring {
                     "Trousseau OS Linux Secret Service indisponible (DBUS_SESSION_BUS_ADDRESS absent, EXT-DIST)",
                 ));
             };
-            if !binary_on_path(LINUX_SECRET_TOOL_BIN) {
+            if resolve_linux_secret_tool_bin().is_none() {
                 return Arc::new(UnavailableOsKeyring::new(
-                    "Trousseau OS Linux Secret Service indisponible (secret-tool absent, EXT-DIST)",
+                    "Trousseau OS Linux Secret Service indisponible (/usr/bin/secret-tool ou /bin/secret-tool absent, EXT-DIST)",
                 ));
             }
             Arc::new(Self::linux_default(dbus))
@@ -596,14 +607,6 @@ impl OsNativeKeyring {
         }
         Ok(key)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn binary_on_path(bin_name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
 }
 
 fn strip_single_trailing_newline(raw: &mut Zeroizing<Vec<u8>>) {
@@ -901,7 +904,7 @@ impl KeyringPort for OsNativeKeyring {
                 let out = self
                     .runner
                     .run_command(
-                        LINUX_SECRET_TOOL_BIN,
+                        linux_secret_tool_bin(),
                         &[
                             "store",
                             "--label",
@@ -965,7 +968,7 @@ impl KeyringPort for OsNativeKeyring {
                 let mut out = self
                     .runner
                     .run_command(
-                        LINUX_SECRET_TOOL_BIN,
+                        linux_secret_tool_bin(),
                         &["lookup", "service", &self.service, "account", account],
                         None,
                         &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
@@ -1024,7 +1027,7 @@ impl KeyringPort for OsNativeKeyring {
                 let out = self
                     .runner
                     .run_command(
-                        LINUX_SECRET_TOOL_BIN,
+                        linux_secret_tool_bin(),
                         &["clear", "service", &self.service, "account", account],
                         None,
                         &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
@@ -1072,7 +1075,7 @@ impl KeyringPort for OsNativeKeyring {
                 let out = self
                     .runner
                     .run_command(
-                        LINUX_SECRET_TOOL_BIN,
+                        linux_secret_tool_bin(),
                         &[
                             "search",
                             "--all",
@@ -1096,6 +1099,38 @@ impl KeyringPort for OsNativeKeyring {
                     other => Err(other),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sec_p3_3_tests {
+    use super::*;
+
+    #[test]
+    fn linux_secret_tool_path_is_absolute_and_runner_clears_environment() {
+        let bin = linux_secret_tool_bin();
+        assert!(
+            bin == "/usr/bin/secret-tool" || bin == "/bin/secret-tool",
+            "chemin secret-tool non absolu: {bin}"
+        );
+        if std::path::Path::new("/usr/bin/env").is_file() {
+            let runner = SystemKeyringCommandRunner;
+            let out = runner
+                .run_command(
+                    "/usr/bin/env",
+                    &[],
+                    None,
+                    &[("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/test-dbus")],
+                )
+                .expect("exécution /usr/bin/env");
+            assert_eq!(out.exit_code, Some(0));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(
+                lines,
+                vec!["DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/test-dbus"]
+            );
         }
     }
 }

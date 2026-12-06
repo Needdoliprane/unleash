@@ -100,6 +100,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: json!({
                 "daemon": { "mode": "ready", "authority_generation": AuthorityGeneration::from_u128(LINEAGE).to_string() },
                 "projects": [{
@@ -713,8 +714,94 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
     );
     assert!(drain(&mut cmd_rx).is_empty());
 
-    // Aller dans Activity/Terminals ('8') et demander réconciliation explicite ('c' -> confirmation -> 'y')
+    // Aller dans Activity/Terminals ('8') : CommandOutcomeUnknown trace un reçu IPC perdu,
+    // jamais une action domaine réconciliable par ReconcileAction / ResolveActionOutcome.
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].kind,
+        unleash_tui::spaces::terminals::UncertainEntryKind::CommandReceipt(unknown_cmd)
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('o')), transport);
+    assert!(
+        state.spaces.terminals.pending_confirm.is_none() && drain(&mut cmd_rx).is_empty(),
+        "ResolveActionOutcome doit être refusé sur une entrée CommandReceipt"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    let receipt_queries = drain(&mut cmd_rx);
+    assert!(
+        matches!(
+            receipt_queries.as_slice(),
+            [BackendCommand::Query { operation: OperationName::GetCommandReceipt, payload, .. }]
+            if payload.get("command_id").and_then(Value::as_str) == Some(unknown_cmd.to_string().as_str())
+        ),
+        "'c' sur CommandOutcomeUnknown doit inspecter GetCommandReceipt sans émettre ReconcileAction : {receipt_queries:?}"
+    );
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].status,
+        ReconciliationStatus::ReconcilingAwaitingReceipt
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetCommandReceipt,
+            project_id: None,
+            result: json!({
+                "receipt": {
+                    "receipt_id": ReceiptId::from_u128(0x7000).to_string(),
+                    "command_id": unknown_cmd.to_string(),
+                    "accepted_at": "2026-12-01T00:00:00Z",
+                    "aggregate_id": uuid::Uuid::from_u128(0x0001).to_string(),
+                    "new_revision": 2,
+                    "operation_id": null,
+                    "state": "completed",
+                    "event_cursor": {
+                        "stream_id": StreamId::from_u128(STREAM).to_string(),
+                        "sequence": 98
+                    },
+                    "result_ref": null
+                },
+                "authority_generation": AuthorityGeneration::from_u128(LINEAGE).to_string(),
+                "lineage_status": "current",
+                "provenance_ref": null
+            }),
+            watermark: None,
+        },
+    );
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].status,
+        ReconciliationStatus::Resolved(String::from("completed"))
+    );
+
+    // Une vraie action courtier (`InspectRecovery`) ouvre confirmation et émet une fois `ReconcileAction`.
+    let broker_act = uuid::Uuid::from_u128(0xDEAD_1001);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::InspectRecovery,
+            project_id: None,
+            result: json!({
+                "items": [{
+                    "action_id": broker_act.to_string(),
+                    "state": "outcome_unknown",
+                    "classification": "unknown",
+                    "reconcile_strategy": "attest",
+                    "reason": "timeout dispatch courtier",
+                    "revision": 1
+                }]
+            }),
+            watermark: None,
+        },
+    );
+    assert_eq!(state.spaces.terminals.uncertain_actions.len(), 2);
+    state.spaces.terminals.selected_uncertain = 1;
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[1].kind,
+        unleash_tui::spaces::terminals::UncertainEntryKind::BrokerAction
+    );
+
     handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
     assert!(
         drain(&mut cmd_rx).is_empty(),
@@ -733,7 +820,11 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
     };
     assert_eq!(envelope.command_type, "ReconcileAction");
     assert_eq!(
-        state.spaces.terminals.uncertain_actions[0].status,
+        envelope.payload.get("action_id").and_then(Value::as_str),
+        Some(broker_act.to_string().as_str())
+    );
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[1].status,
         ReconciliationStatus::ReconcilingAwaitingReceipt
     );
 
@@ -760,7 +851,7 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
         },
     );
     assert_eq!(
-        state.spaces.terminals.uncertain_actions[0].status,
+        state.spaces.terminals.uncertain_actions[1].status,
         ReconciliationStatus::ReconcilingAwaitingReceipt,
         "Accepted n'est pas résolu tant que Completed/observation n'est pas reçu"
     );
@@ -910,6 +1001,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadGuardHealth,
+            project_id: None,
             result: Value::Null,
             watermark: None,
         },
@@ -930,6 +1022,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadGuardHealth,
+            project_id: None,
             result: json!({
                 "guard_mode": "broker_only",
                 "guard_mapping_profile": "none_accepted",
@@ -952,6 +1045,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadSettings,
+            project_id: None,
             result: json!({
                 "scope_kind": "user",
                 "scope_id": "default",
@@ -986,6 +1080,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadPolicySummary,
+            project_id: None,
             result: json!({
                 "global_policy": null,
                 "project_policy": null,
@@ -1002,6 +1097,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProviderProfiles,
+            project_id: None,
             result: json!({
                 "profiles": [{
                     "profile_id": "00000000-0000-4000-8000-000000000901",
@@ -1038,6 +1134,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetProviderProfile,
+            project_id: None,
             result: json!({"profile_id":selected.profile_id,"profile_version":selected.profile_version,"configuration_receipt_id":"00000000-0000-0000-0000-000000007711","data_locality":selected.data_locality}),
             watermark: None,
         },
@@ -1080,6 +1177,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProviderProfiles,
+            project_id: None,
             result: json!({
                 "profiles": [
                     {
@@ -1149,6 +1247,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetProviderProfile,
+            project_id: None,
             result: json!({"profile_id":selected.profile_id,"profile_version":selected.profile_version,"configuration_receipt_id":"00000000-0000-0000-0000-000000007711","data_locality":selected.data_locality}),
             watermark: None,
         },
@@ -1352,6 +1451,7 @@ fn t_f015_workspaces_real_worktrees_never_propre_on_dirty_or_unknown() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetProject,
+            project_id: None,
             result: json!({
                 "project_id": ProjectId::from_u128(PROJECT),
                 "name": "Alpha",
@@ -1395,6 +1495,7 @@ fn t_f015_workspaces_real_worktrees_never_propre_on_dirty_or_unknown() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListWorktrees,
+            project_id: None,
             result: json!({
                 "project_id": ProjectId::from_u128(PROJECT),
                 "repo_id": "repo-main",
@@ -1480,6 +1581,7 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: json!({
                 "daemon": { "mode": "ready" },
                 "projects": [{
@@ -1555,7 +1657,8 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
         "expected_revision d'origine doit être préservée"
     );
 
-    // Une commande non-réconciliation ('b') reste bloquée (zéro auto-retry), mais ReconcileAction ('c' -> 'y') DOIT passer !
+    // Une commande non-réconciliation ('b') reste bloquée (zéro auto-retry), et 'c' inspecte
+    // le reçu perdu via GetCommandReceipt (sans émettre ReconcileAction avec un command_id) !
     handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     assert!(
@@ -1564,24 +1667,34 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
     );
 
     handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
-    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
-    let rec_cmds = drain(&mut cmd_rx);
-    assert_eq!(
-        rec_cmds.len(),
-        1,
-        "ReconcileAction ne doit PAS être deadlocké après CommandOutcomeUnknown sur tracked_command"
+    let receipt_cmds = drain(&mut cmd_rx);
+    assert!(
+        matches!(
+            receipt_cmds.as_slice(),
+            [BackendCommand::Query { operation: OperationName::GetCommandReceipt, payload, .. }]
+            if payload.get("command_id").and_then(Value::as_str) == Some(acq_env.command_id.to_string().as_str())
+        ),
+        "GetCommandReceipt attendu sur CommandOutcomeUnknown : {receipt_cmds:?}"
     );
-    let BackendCommand::SendCommand { envelope: rec_env } = &rec_cmds[0] else {
-        panic!("ReconcileAction attendu");
-    };
-    assert_eq!(rec_env.command_type, "ReconcileAction");
-    assert_eq!(rec_env.expected_revision, Revision::new(7));
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetCommandReceipt,
+            project_id: None,
+            result: json!({
+                "command_id": acq_env.command_id.to_string(),
+                "state": "completed"
+            }),
+            watermark: None,
+        },
+    );
 
     // ReadTerminalLog réel avec ANSI/OSC52/CSI/CR injectés dans `text`
     apply_backend_update(
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadTerminalLog,
+            project_id: None,
             result: json!({
                 "terminal_id": terminal_uuid.to_string(),
                 "process_run_uuid": run_uuid.to_string(),
@@ -1613,6 +1726,7 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::InspectRecovery,
+            project_id: None,
             result: json!({
                 "daemon_mode": "degraded",
                 "storage_corrupt": false,
@@ -1638,6 +1752,28 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
             .iter()
             .any(|a| a.action_id == act_uuid.to_string() && a.revision == Revision::new(4))
     );
+
+    // Sélectionner l'action courtier issue d'InspectRecovery : 'c' -> 'y' DOIT émettre ReconcileAction sans deadlock !
+    state.spaces.terminals.selected_uncertain = state
+        .spaces
+        .terminals
+        .uncertain_actions
+        .iter()
+        .position(|a| a.action_id == act_uuid.to_string())
+        .unwrap();
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let rec_cmds = drain(&mut cmd_rx);
+    assert_eq!(
+        rec_cmds.len(),
+        1,
+        "ReconcileAction ne doit PAS être deadlocké sur une action courtier d'InspectRecovery"
+    );
+    let BackendCommand::SendCommand { envelope: rec_env } = &rec_cmds[0] else {
+        panic!("ReconcileAction attendu");
+    };
+    assert_eq!(rec_env.command_type, "ReconcileAction");
+    assert_eq!(rec_env.expected_revision, Revision::new(4));
 }
 
 /// `E4` + `E6` + `B1` + `S2` + `S3` + `S5` + `M1` + `M2` :
@@ -1756,6 +1892,7 @@ fn t_f015_agents_knowledge_conversations_palette_ascii_and_linear_remediation() 
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::SearchKnowledge,
+            project_id: None,
             result: json!({
                 "index": { "count": 0 },
                 "items": []
@@ -1854,6 +1991,7 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetDaemonStatus,
+            project_id: None,
             result: json!({
                 "mode": "degraded",
                 "dead_letter_count": 3
@@ -1983,6 +2121,7 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetWorkflowValidation,
+            project_id: None,
             result: json!({
                 "validation_report_id": "00000000-0000-4000-8000-000000000777",
                 "normalized_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",

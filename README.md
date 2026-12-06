@@ -46,7 +46,13 @@ La dernière commande lance le daemon de développement au premier plan ; la GUI
 
 La racine doit être absente, vide, déjà amorcée, ou une base Unleash à recréer par `--reset`. Ni un répertoire étranger, ni un chemin relatif, ni la racine du dépôt, ni un emplacement de la plateforme ne sont admis ; un daemon en cours sur le rendez-vous visé fait refuser l’amorçage avant toute destruction. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`) ; une base posée par un autre plan est refusée, et `--reset` la recrée. Sous Linux, le daemon exige par défaut une racine runtime `/run/user/<uid>` privée ; sans elle (conteneur, session sans gestionnaire), passer `--rendezvous-dir` suivi d’un répertoire en `0700` à `dev seed`, comme au daemon.
 
-Le jeu `unleash-dev-seed-v1` est déterministe : deux projets (`devseed-alpha` et son dépôt Git de fixture locale, `devseed-beta`) et leurs missions, un profil déclaré pour chacun des moteurs locaux (Ollama, LM Studio, llama.cpp) en boucle et sans secret, une politique standard, une politique stricte sur `devseed-beta` et une politique de modèle publiée. Il ne comporte ni run ni workflow tant que le daemon n’expose pas leur publication ; agents et terminaux viennent d’une exécution réelle.
+Le jeu `unleash-dev-seed-v1` est déterministe : deux projets (`devseed-alpha` et son dépôt Git de fixture locale, `devseed-beta`) et leurs missions, un profil déclaré pour chacun des moteurs locaux (Ollama, LM Studio, llama.cpp) en boucle et sans secret, un brouillon de workflow validé, publié et rattaché à un run opérationnel préparé sur `devseed-alpha`, une politique standard, une politique stricte sur `devseed-beta` et une politique de modèle publiée ; agents et terminaux viennent d’une exécution réelle.
+
+Sur ce poste de développement (dépôt sur partage SMB et cache Rust unifié sur SSD), charger `tools/bench/env.sh` avant toute compilation ou test local :
+
+```sh
+source tools/bench/env.sh
+```
 
 ## Ouvrir l’interface graphique sur macOS
 
@@ -131,7 +137,7 @@ cargo run --locked -p unleash-cli -- --json process log \
 
 Pour lire la page suivante, passer l’`end_offset` du dernier segment dans `--after-offset`. La réponse distingue les segments durables et volatils. Si la rétention a supprimé l’offset demandé, le daemon renvoie `ResyncRequired` avec la raison `CURSOR_EXPIRED`. Avec `--json`, la sortie d’erreur expose `code`, `reason_code` et `retry_class` pour les erreurs renvoyées par le daemon.
 
-Pour rejouer une révision ou une configuration, conserver le fichier, la révision, le `--command-id` et l’`--authority-generation` d’origine. La saisie interactive reste en développement.
+Pour rejouer une révision ou une configuration, conserver le fichier, la révision, le `--command-id` et l’`--authority-generation` d’origine. L’interface terminal interactive (`unleash tui`, y compris la saisie PTY dans `Activity` et le mode linéaire accessible `unleash tui --linear`) complète les commandes `process input` de la CLI.
 
 ## Envoyer des octets à un terminal
 

@@ -1005,3 +1005,40 @@ async fn t_f012_r04_probe_preserves_terminal_kind_and_reported_model_divergence(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn bug_p1_4_anthropic_missing_usage_returns_none_not_zero_default() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
+    let anthropic_no_usage = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (_, ex) = exchange(
+        &tls,
+        RemoteProbeDialect::AnthropicMessages,
+        |_| sse(anthropic_no_usage),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    ex.execution.receipt?;
+    let obs = persisted(&ex.port)
+        .into_iter()
+        .next()
+        .ok_or("observation Anthropic attendue")?;
+    assert_eq!(obs.terminal_kind, ProbeTerminalKind::Complete);
+    assert_eq!(obs.usage, None);
+    Ok(())
+}

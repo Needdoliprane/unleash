@@ -1,7 +1,7 @@
 //! Durable conversation assistant work, admitted in the shared invocation queue.
 pub(crate) mod admission;
 pub(crate) mod broker;
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(crate) mod preparation;
 mod source;
 

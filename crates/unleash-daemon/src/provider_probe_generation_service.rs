@@ -11,7 +11,6 @@ use crate::auth::AuthenticatedSession;
 use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::Arc;
-use tokio::sync::OwnedSemaphorePermit;
 #[cfg(test)]
 use unleash_action_broker::{ActionExecutionFailure, BoxFuture};
 use unleash_action_broker::{
@@ -24,11 +23,13 @@ use unleash_domain::{
 use unleash_model_router::connect_transport::OwnedLoopbackPeer;
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
-    BrokerPhaseRequest, CallerAuthority, ManagedProviderListener, PolicyIsolationMode,
-    PreparedProviderProbe, StagedManagedGenerationPlacement, StoreError, UnleashStore,
+    BrokerEvaluation, BrokerPhaseRequest, CallerAuthority, ManagedProviderListener,
+    PolicyIsolationMode, PreparedProviderProbe, StagedManagedGenerationPlacement, StoreError,
+    UnleashStore,
 };
 #[cfg(test)]
 use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
+use uuid::Uuid;
 
 mod decision;
 pub(crate) mod local_ollama;
@@ -123,11 +124,10 @@ enum GenerationRoute {
     NativeStream(std::net::SocketAddr),
 }
 
-/// Clones in queued writer operations keep both original guards through cancellation.
+/// Clones in queued writer operations keep the broker activity guard through cancellation.
 #[derive(Clone)]
 struct GenerationActivity {
     broker_activity: Arc<BrokerActivityGuard>,
-    mutation_permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 enum GenerationListenerTarget<'a> {
@@ -261,7 +261,6 @@ pub(crate) fn start(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     command: &CommandEnvelope,
-    mutation_permit: Arc<OwnedSemaphorePermit>,
 ) {
     let Ok(caller) = crate::provider_profile_service::caller_for(session, command) else {
         return;
@@ -272,7 +271,6 @@ pub(crate) fn start(
     let state = Arc::clone(state);
     let activity = GenerationActivity {
         broker_activity: Arc::new(activity),
-        mutation_permit: Some(mutation_permit),
     };
     let command = command.clone();
     tokio::spawn(async move {
@@ -326,11 +324,12 @@ async fn run_start_job<Observation: Send + 'static>(
     command: &CommandEnvelope,
     caller: &CallerAuthority,
     activity: GenerationActivity,
-    observe: impl FnOnce(
+    observe: impl Fn(
         &UnleashStore,
         GenerationListenerTarget<'_>,
     ) -> Result<Option<ListenerObservation<Observation>>, StoreError>
     + Send
+    + Sync
     + 'static,
     transport: impl FnOnce(
         &UnleashStore,
@@ -400,16 +399,138 @@ async fn commit_authorizing_phase(
     }
 }
 
+enum PlacementStepResult {
+    Placed((Uuid, BrokerEvaluation), GenerationTransport),
+    NotYetPlaced,
+    Terminal,
+}
+
+async fn try_place_generation_once<Observation: Send + 'static>(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &GenerationActivity,
+    observe: &Arc<
+        impl Fn(
+            &UnleashStore,
+            GenerationListenerTarget<'_>,
+        ) -> Result<Option<ListenerObservation<Observation>>, StoreError>
+        + Send
+        + Sync
+        + 'static,
+    >,
+    transport_fn: &mut Option<
+        impl FnOnce(
+            &UnleashStore,
+            StagedManagedGenerationPlacement,
+            Observation,
+        ) -> Result<GenerationTransport, StoreError>
+        + Send
+        + 'static,
+    >,
+    observer: &Arc<dyn LoopbackPeerObserver>,
+) -> Result<PlacementStepResult, GenerationDecisionError> {
+    enum NonLocalPlacement<Obs> {
+        Managed(BrokerEvaluation, StagedManagedGenerationPlacement, Obs),
+        Remote(Uuid, BrokerEvaluation),
+        Pending,
+    }
+
+    let local_outcome =
+        local_ollama::resolve_or_verify(state, command, caller, activity, observer).await?;
+    match local_outcome {
+        LocalOllamaPlacementOutcome::Ready((evidence_id, evaluation, local_transport)) => {
+            return Ok(PlacementStepResult::Placed(
+                (evidence_id, evaluation),
+                local_transport,
+            ));
+        }
+        LocalOllamaPlacementOutcome::RefusedLocalityUnknown => {
+            let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+            decision::fail_queued_probe_on_timeout_or_drain(
+                state,
+                probe_id,
+                "inference_locality_unknown",
+                activity,
+            )
+            .await;
+            return Ok(PlacementStepResult::Terminal);
+        }
+        LocalOllamaPlacementOutcome::NotApplicable => {}
+    }
+
+    let store = Arc::clone(&state.store);
+    let writer_activity = activity.clone();
+    let request = command.clone();
+    let actor = caller.clone();
+    let observe_fn = Arc::clone(observe);
+    let step = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        if let Some((staged, evaluation)) =
+            store.read_managed_generation_placement(&request, &actor)?
+        {
+            let Some((placement, observation)) = observe_or_stage_generation_placement(
+                &store,
+                &request,
+                &actor,
+                staged,
+                observe_fn.as_ref(),
+            )?
+            else {
+                return Ok(NonLocalPlacement::Pending);
+            };
+            return Ok::<_, StoreError>(NonLocalPlacement::Managed(
+                evaluation,
+                placement,
+                observation,
+            ));
+        }
+        // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
+        let Some(decision) = store.decide_remote_provider_generation_placement(&request, &actor)?
+        else {
+            return Ok(NonLocalPlacement::Pending);
+        };
+        Ok(NonLocalPlacement::Remote(
+            decision.evidence_id,
+            decision.evaluation,
+        ))
+    })
+    .await??;
+
+    match step {
+        NonLocalPlacement::Managed(evaluation, placement, observation) => {
+            let build_transport = transport_fn.take().ok_or_else(unavailable)?;
+            let store = Arc::clone(&state.store);
+            let writer_activity = activity.clone();
+            let transport = tokio::task::spawn_blocking(move || {
+                let _activity = writer_activity;
+                build_transport(&store, placement, observation)
+            })
+            .await??;
+            Ok(PlacementStepResult::Placed(
+                (placement.0, evaluation),
+                transport,
+            ))
+        }
+        NonLocalPlacement::Remote(evidence_id, evaluation) => Ok(PlacementStepResult::Placed(
+            (evidence_id, evaluation),
+            GenerationTransport::remote(),
+        )),
+        NonLocalPlacement::Pending => Ok(PlacementStepResult::NotYetPlaced),
+    }
+}
+
 async fn run_start_job_inner<Observation: Send + 'static>(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
     activity: GenerationActivity,
-    observe: impl FnOnce(
+    observe: impl Fn(
         &UnleashStore,
         GenerationListenerTarget<'_>,
     ) -> Result<Option<ListenerObservation<Observation>>, StoreError>
     + Send
+    + Sync
     + 'static,
     transport: impl FnOnce(
         &UnleashStore,
@@ -424,61 +545,56 @@ async fn run_start_job_inner<Observation: Send + 'static>(
     if *state.drain_started_tx.borrow() {
         return Ok(());
     }
-    let placed = match local_ollama::resolve_or_verify(state, command, caller, &activity, &observer)
-        .await?
-    {
-        LocalOllamaPlacementOutcome::Ready((evidence_id, evaluation, local_transport)) => {
-            Some(((evidence_id, evaluation), local_transport))
-        }
-        LocalOllamaPlacementOutcome::RefusedLocalityUnknown => {
-            let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
-            decision::fail_queued_probe_on_timeout_or_drain(
-                state,
-                probe_id,
-                "inference_locality_unknown",
-                &activity,
-            )
-            .await;
+    let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let mut draining = state.drain_started_tx.subscribe();
+    let mut changes = state.subscriptions.observe_internal();
+    let observe = Arc::new(observe);
+    let mut transport_fn = Some(transport);
+    let mut deadline: Option<tokio::time::Instant> = None;
+
+    let (placement, transport) = loop {
+        if *state.drain_started_tx.borrow() {
             return Ok(());
         }
-        LocalOllamaPlacementOutcome::NotApplicable => {
-            let store = Arc::clone(&state.store);
-            let writer_activity = activity.clone();
-            let request = command.clone();
-            let actor = caller.clone();
-            tokio::task::spawn_blocking(move || {
-                let _activity = writer_activity;
-                if let Some((staged, evaluation)) =
-                    store.read_managed_generation_placement(&request, &actor)?
-                {
-                    let Some((placement, observation)) = observe_or_stage_generation_placement(
-                        &store, &request, &actor, staged, observe,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let transport = transport(&store, placement, observation)?;
-                    let (evidence, _) = placement;
-                    return Ok::<_, StoreError>(Some(((evidence, evaluation), transport)));
-                }
-                // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
-                let Some(decision) =
-                    store.decide_remote_provider_generation_placement(&request, &actor)?
-                else {
-                    return Ok(None);
-                };
-                Ok(Some((
-                    (decision.evidence_id, decision.evaluation),
-                    GenerationTransport::remote(),
-                )))
-            })
-            .await??
+        match try_place_generation_once(
+            state,
+            command,
+            caller,
+            &activity,
+            &observe,
+            &mut transport_fn,
+            &observer,
+        )
+        .await?
+        {
+            PlacementStepResult::Placed(placement, transport) => break (placement, transport),
+            PlacementStepResult::Terminal => return Ok(()),
+            PlacementStepResult::NotYetPlaced => {}
+        }
+        let target_deadline = if let Some(dl) = deadline {
+            dl
+        } else {
+            let Some(dl) = decision::compute_wait_deadline(state, probe_id, &activity).await?
+            else {
+                return Ok(());
+            };
+            deadline = Some(dl);
+            dl
+        };
+        if !await_unplaced_probe_deadline(
+            state,
+            probe_id,
+            &activity,
+            target_deadline,
+            &mut draining,
+            &mut changes,
+        )
+        .await?
+        {
+            return Ok(());
         }
     };
-    let Some((placement, transport)) = placed else {
-        await_unplaced_probe_deadline(state, command, activity).await?;
-        return Ok(());
-    };
+
     if *state.drain_started_tx.borrow() {
         return Ok(());
     }
@@ -490,74 +606,60 @@ async fn run_start_job_inner<Observation: Send + 'static>(
 
 async fn await_unplaced_probe_deadline(
     state: &Arc<DaemonRuntimeState>,
-    command: &CommandEnvelope,
-    mut activity: GenerationActivity,
-) -> Result<(), GenerationDecisionError> {
-    let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
-    let mut draining = state.drain_started_tx.subscribe();
-    let mut changes = state.subscriptions.observe_internal();
-    let remaining_ms = decision::compute_probe_remaining_ms(state, probe_id).await?;
-    if remaining_ms == 0 {
+    probe_id: unleash_domain::ProviderProbeId,
+    activity: &GenerationActivity,
+    deadline: tokio::time::Instant,
+    draining: &mut tokio::sync::watch::Receiver<bool>,
+    changes: &mut crate::subscriptions::InternalEventSubscription,
+) -> Result<bool, GenerationDecisionError> {
+    let store = Arc::clone(&state.store);
+    let still_queued = tokio::task::spawn_blocking(move || {
+        store.read_snapshot(move |conn, _| {
+            let st: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM provider_probes WHERE probe_id=?1",
+                    [probe_id.to_string()],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(st.as_deref() == Some("queued"))
+        })
+    })
+    .await??;
+    if !still_queued || *state.drain_started_tx.borrow() {
+        return Ok(false);
+    }
+    if tokio::time::Instant::now() >= deadline {
         decision::fail_queued_probe_on_timeout_or_drain(
             state,
             probe_id,
             "provider_probe_queue_deadline_expired",
-            &activity,
+            activity,
         )
         .await;
-        return Ok(());
+        return Ok(false);
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
-    activity.mutation_permit.take();
-    loop {
-        let store = Arc::clone(&state.store);
-        let still_queued = tokio::task::spawn_blocking(move || {
-            store.read_snapshot(move |conn, _| {
-                let st: Option<String> = conn
-                    .query_row(
-                        "SELECT state FROM provider_probes WHERE probe_id=?1",
-                        [probe_id.to_string()],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                Ok(st.as_deref() == Some("queued"))
-            })
-        })
-        .await??;
-        if !still_queued || *state.drain_started_tx.borrow() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
+    tokio::select! {
+        biased;
+        _ = draining.changed() => Ok(false),
+        () = tokio::time::sleep_until(deadline) => {
             decision::fail_queued_probe_on_timeout_or_drain(
                 state,
                 probe_id,
                 "provider_probe_queue_deadline_expired",
-                &activity,
+                activity,
             )
             .await;
-            return Ok(());
+            Ok(false)
         }
-        tokio::select! {
-            biased;
-            _ = draining.changed() => return Ok(()),
-            () = tokio::time::sleep_until(deadline) => {
-                decision::fail_queued_probe_on_timeout_or_drain(
-                    state,
-                    probe_id,
-                    "provider_probe_queue_deadline_expired",
-                    &activity,
-                )
-                .await;
-                return Ok(());
-            }
-            notification = changes.changed() => {
-                if notification.is_err() {
-                    if *state.drain_started_tx.borrow() {
-                        return Ok(());
-                    }
-                    changes = state.subscriptions.observe_internal();
+        notification = changes.changed() => {
+            if notification.is_err() {
+                if *state.drain_started_tx.borrow() {
+                    return Ok(false);
                 }
+                *changes = state.subscriptions.observe_internal();
             }
+            Ok(true)
         }
     }
 }

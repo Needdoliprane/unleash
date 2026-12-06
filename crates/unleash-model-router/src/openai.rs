@@ -588,21 +588,29 @@ impl OpenAiStream {
             Event::Completed { response, .. } => return self.complete(response),
             Event::Incomplete { response, .. } => {
                 self.check_response(&response, "incomplete")?;
-                if !self.started
-                    || !matches!(
-                        response
-                            .incomplete_details
-                            .as_ref()
-                            .map(|v| v.reason.as_str()),
-                        Some("max_output_tokens")
-                    )
-                {
+                if !self.started {
                     return Err(StreamError::InvalidEvent);
                 }
-                self.terminal = true;
-                return Ok(Some(OpenAiOutcome::Truncated {
-                    usage: response.usage.map(Into::into),
-                }));
+                match response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|v| v.reason.as_str())
+                {
+                    Some("max_output_tokens") => {
+                        self.terminal = true;
+                        return Ok(Some(OpenAiOutcome::Truncated {
+                            usage: response.usage.map(Into::into),
+                        }));
+                    }
+                    Some("content_filter") => {
+                        self.terminal = true;
+                        return Ok(Some(OpenAiOutcome::Refusal {
+                            reason: String::from("content_filter"),
+                            usage: response.usage.map(Into::into),
+                        }));
+                    }
+                    _ => return Err(StreamError::InvalidEvent),
+                }
             }
             Event::ItemAdded {
                 output_index, item, ..
@@ -917,11 +925,22 @@ impl OpenAiStream {
                     ..
                 },
             ) if id == new_id
-                && status == "completed"
                 && role == "assistant"
-                && state.part_done
-                && content.as_slice() == state.part.as_slice() => {}
-            (Item::Reasoning { id, .. }, Item::Reasoning { id: new_id, .. }) if id == new_id => {}
+                && ((status == "completed"
+                    && state.part_done
+                    && content.as_slice() == state.part.as_slice())
+                    || (status == "incomplete"
+                        && (content.is_empty()
+                            || content.as_slice() == state.part.as_slice()))) => {}
+            (
+                Item::Reasoning { id, .. },
+                Item::Reasoning {
+                    id: new_id, status, ..
+                },
+            ) if id == new_id
+                && status
+                    .as_deref()
+                    .is_none_or(|s| matches!(s, "completed" | "incomplete")) => {}
             (
                 Item::Function {
                     id,
@@ -941,11 +960,13 @@ impl OpenAiStream {
                 && call_id == nc
                 && name == nn
                 && arguments == na
-                && state.args_done
-                && status.as_deref().is_none_or(|s| s == "completed") =>
+                && ((status.as_deref().is_none_or(|s| s == "completed") && state.args_done)
+                    || status.as_deref() == Some("incomplete")) =>
             {
-                self.tools
-                    .accept(&json!({"type":"tool_end","index":index}).to_string())?;
+                if status.as_deref() != Some("incomplete") {
+                    self.tools
+                        .accept(&json!({"type":"tool_end","index":index}).to_string())?;
+                }
             }
             _ => return Err(StreamError::InvalidEvent),
         }
@@ -955,9 +976,21 @@ impl OpenAiStream {
     }
     fn complete(&mut self, response: Response) -> Result<Option<OpenAiOutcome>, StreamError> {
         self.check_response(&response, "completed")?;
+        let all_items_completed = self.items.values().all(|state| {
+            state.done
+                && match &state.item {
+                    Item::Message { status, .. } => status == "completed" && state.part_done,
+                    Item::Function { status, .. } => {
+                        status.as_deref().is_none_or(|s| s == "completed") && state.args_done
+                    }
+                    Item::Reasoning { status, .. } => {
+                        status.as_deref().is_none_or(|s| s == "completed")
+                    }
+                }
+        });
         if !self.started
             || response.incomplete_details.is_some()
-            || self.items.values().any(|item| !item.done)
+            || !all_items_completed
             || !response
                 .output
                 .iter()

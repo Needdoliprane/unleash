@@ -41,8 +41,9 @@ use crate::config::{
 use crate::error::StoreError;
 use crate::events::{
     DeadLetterItem, InboxApplyOutcome, OutboxDispatchItem, PurgeStats, ReadEventsOutcome,
-    RetentionPurgeReport, RetentionPurgeRequest, read_dead_letters_conn, read_events_with_window,
-    tx_ack_outbox, tx_apply_inbox_event, tx_execute_retention_purge, tx_lease_outbox_batch,
+    RetentionPurgeReport, RetentionPurgeRequest, read_dead_letters_conn,
+    read_dead_letters_for_projects_conn, read_events_with_window, tx_ack_outbox,
+    tx_apply_inbox_event, tx_execute_retention_purge, tx_lease_outbox_batch,
     tx_purge_expired_inbox, tx_purge_history, tx_record_non_transient_failure,
     tx_record_transient_failure,
 };
@@ -1793,6 +1794,18 @@ impl UnleashStore {
     /// Retourne [`StoreError`] en cas d'erreur de lecture.
     pub fn list_dead_letters(&self) -> Result<Vec<DeadLetterItem>, StoreError> {
         self.read_snapshot(|conn, _ctx| read_dead_letters_conn(conn))
+    }
+
+    /// Liste les entrées `dead_letter` limitées aux projets autorisés de la session (`SEC-P2-1`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur de lecture.
+    pub fn list_dead_letters_for_projects(
+        &self,
+        allowed_projects: &HashSet<ProjectId>,
+    ) -> Result<Vec<DeadLetterItem>, StoreError> {
+        let scope = allowed_projects.clone();
+        self.read_snapshot(move |conn, _ctx| read_dead_letters_for_projects_conn(conn, &scope))
     }
 
     /// Purge les entrées `inbox` dont l'outbox est `acked` depuis au moins 7 jours.

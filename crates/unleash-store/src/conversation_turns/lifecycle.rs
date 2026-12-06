@@ -2,9 +2,9 @@
 use super::{ConversationResponseObservation, ConversationTurnContext, invalid, read_context};
 use crate::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::json;
-use unleash_domain::{MicrosAmount, ReservationId, Sequence, TimestampMs};
-use unleash_protocol::{EventCursor, canonical_sha256};
+use serde_json::{Map, Value, json};
+use unleash_domain::{ActionId, MicrosAmount, ReservationId, Revision, Sequence, TimestampMs};
+use unleash_protocol::{EventCausationKind, EventCursor, Sensitivity, canonical_sha256};
 use uuid::Uuid;
 
 fn append_event(
@@ -42,7 +42,7 @@ fn append_event(
     Ok(cursor)
 }
 
-fn release_execution(
+pub(crate) fn release_execution(
     tx: &Transaction<'_>,
     now: TimestampMs,
     context: &ConversationTurnContext,
@@ -60,6 +60,223 @@ fn release_execution(
         )?;
     }
     tx.execute("UPDATE resource_leases SET state='released' WHERE resource_kind='execution' AND owner_type='agent_invocation' AND owner_id=?1 AND state IN ('held','suspect','reconciling')",[context.invocation_id.to_string()])?;
+    Ok(())
+}
+
+fn settle_or_release_action_budget_tx(
+    tx: &Transaction<'_>,
+    action_id: ActionId,
+    settle_conservative: bool,
+) -> Result<(), StoreError> {
+    if settle_conservative {
+        // A billable dispatch without an exact native price/usage keeps the conservative reserve
+        // charged, rather than inventing zero consumption.
+        let maximum: Option<i64> = tx.query_row(
+            "SELECT MAX(reserved_micros) FROM budget_reservations WHERE action_id=?1 AND state IN ('held','unknown')",
+            [action_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if let Some(maximum) = maximum {
+            crate::budgets::tx_settle_action_budget(
+                tx,
+                action_id,
+                MicrosAmount::new(u64::try_from(maximum).map_err(|_| invalid("negative_budget"))?),
+            )?;
+        }
+    } else {
+        crate::budgets::tx_release_action_budget_if_open(tx, action_id)?;
+    }
+    Ok(())
+}
+
+fn release_turn_agent_if_clear_tx(
+    tx: &Transaction<'_>,
+    agent_id: unleash_domain::AgentId,
+    action_str: &str,
+    turn_str: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE agents
+         SET state = 'dormant',
+             revision = revision + 1
+         WHERE agent_id = ?1
+           AND state IN ('blocked', 'active')
+           AND NOT EXISTS (
+               SELECT 1
+               FROM actions a
+               JOIN invocations i ON i.invocation_id = a.invocation_id
+               WHERE i.agent_id = ?1
+                 AND a.action_id != ?2
+                 AND (
+                     a.state IN ('dispatching', 'in_flight', 'cancel_requested')
+                     OR (
+                         a.state = 'outcome_unknown'
+                         AND (a.disposition IS NULL OR a.disposition = 'accept_risk_retry')
+                     )
+                 )
+           )
+           AND NOT EXISTS (
+               SELECT 1
+               FROM invocation_attempts at
+               JOIN invocations i ON i.invocation_id = at.invocation_id
+               WHERE i.agent_id = ?1
+                 AND at.state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+           )
+           AND NOT EXISTS (
+               SELECT 1
+               FROM conversation_turns t
+               WHERE t.agent_id = ?1
+                 AND t.turn_id != ?3
+                 AND t.state IN ('queued', 'running', 'outcome_unknown')
+           )",
+        params![agent_id.to_string(), action_str, turn_str],
+    )?;
+    Ok(())
+}
+
+fn append_turn_reconciled_event_tx(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    context: &ConversationTurnContext,
+    terminal_turn_state: &str,
+    generated_events: &mut Vec<crate::commands::EventAppendSpec>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE conversations SET revision = revision + 1, updated_at_ms = ?2 WHERE conversation_id = ?1",
+        params![context.conversation_id.to_string(), now.as_i64()],
+    )?;
+    let conv_revision: i64 = tx.query_row(
+        "SELECT revision FROM conversations WHERE conversation_id = ?1",
+        [context.conversation_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(context.conversation_id.to_string()),
+    );
+    payload.insert(
+        "invocation_id".to_owned(),
+        Value::String(context.invocation_id.to_string()),
+    );
+    payload.insert(
+        "state".to_owned(),
+        Value::String(terminal_turn_state.to_owned()),
+    );
+    generated_events.push(crate::commands::EventAppendSpec {
+        event_type: "ConversationAssistantTurnChanged".to_owned(),
+        aggregate_type: crate::commands::AggregateKind::Conversation,
+        aggregate_id: context.conversation_id,
+        aggregate_revision: Revision::new(u64::try_from(conv_revision).unwrap_or(1)),
+        project_id: context.project_id,
+        correlation_id: context.invocation_id.as_uuid(),
+        causation_kind: EventCausationKind::Command,
+        causation_id: None,
+        payload,
+        sensitivity: Sensitivity::Restricted,
+        outbox_destinations: vec!["clients".to_owned(), "harness".to_owned()],
+    });
+    Ok(())
+}
+
+/// Reconciles execution slot, lease, budget, invocation, turn, model call, and agent state
+/// when an `outcome_unknown` (or active) conversation action reaches terminal reconciliation (`BUG-P0-1`).
+pub(crate) fn reconcile_action_turn_tx(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    action_id: ActionId,
+    confirmed_success: bool,
+    transport_state: &str,
+    reason: &str,
+    generated_events: &mut Vec<crate::commands::EventAppendSpec>,
+) -> Result<(), StoreError> {
+    let action_str = action_id.to_string();
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT turn_id, state FROM conversation_turns WHERE action_id = ?1",
+            [&action_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((turn_str, turn_state)) = row else {
+        return Ok(());
+    };
+    if !matches!(turn_state.as_str(), "outcome_unknown" | "running") {
+        return Ok(());
+    }
+    let turn_id: Uuid = turn_str.parse().map_err(|_| invalid("invalid_turn"))?;
+    let context = read_context(tx, turn_id)?;
+
+    tx.execute(
+        "UPDATE action_dispatches
+         SET ended_at_ms = COALESCE(ended_at_ms, ?1),
+             transport_state = ?2
+         WHERE action_id = ?3 AND ended_at_ms IS NULL",
+        params![now.as_i64(), transport_state, &action_str],
+    )?;
+
+    settle_or_release_action_budget_tx(tx, action_id, confirmed_success)?;
+    release_execution(tx, now, &context)?;
+
+    let attempt_state = if confirmed_success { "ended" } else { "failed" };
+    tx.execute(
+        "UPDATE invocation_attempts
+         SET state = ?2,
+             ended_at_ms = COALESCE(ended_at_ms, ?3)
+         WHERE invocation_id = ?1
+           AND state IN ('admitted', 'running', 'reconciling')",
+        params![
+            context.invocation_id.to_string(),
+            attempt_state,
+            now.as_i64()
+        ],
+    )?;
+
+    let inv_state = if confirmed_success {
+        "completed"
+    } else {
+        "failed"
+    };
+    tx.execute(
+        "UPDATE invocations
+         SET state = ?2,
+             revision = revision + 1,
+             terminal_at_ms = COALESCE(terminal_at_ms, ?3)
+         WHERE invocation_id = ?1
+           AND state NOT IN ('completed', 'failed', 'cancelled')",
+        params![context.invocation_id.to_string(), inv_state, now.as_i64()],
+    )?;
+
+    let terminal_turn_state = if confirmed_success {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let terminal_reason = (!confirmed_success).then_some(reason);
+    tx.execute(
+        "UPDATE conversation_turns
+         SET state = ?2,
+             reason = ?3,
+             finished_at_ms = ?4
+         WHERE turn_id = ?1",
+        params![
+            &turn_str,
+            terminal_turn_state,
+            terminal_reason,
+            now.as_i64()
+        ],
+    )?;
+
+    tx.execute(
+        "UPDATE model_calls
+         SET state = ?2,
+             revision = revision + 1
+         WHERE action_id = ?1",
+        params![&action_str, terminal_turn_state],
+    )?;
+
+    release_turn_agent_if_clear_tx(tx, context.agent_id, &action_str, &turn_str)?;
+    append_turn_reconciled_event_tx(tx, now, &context, terminal_turn_state, generated_events)?;
     Ok(())
 }
 
@@ -153,21 +370,10 @@ pub(crate) fn finish_tx(
     } else {
         release_execution(tx, now, &context)?;
         if dispatched {
-            // A billable dispatch without an exact native price/usage keeps the conservative reserve
-            // charged, rather than inventing zero consumption.
-            let maximum:Option<i64>=tx.query_row("SELECT MAX(reserved_micros) FROM budget_reservations WHERE action_id=?1 AND state IN ('held','unknown')",[context.action_id.to_string()],|r|r.get(0))?;
-            if let Some(maximum) = maximum {
-                crate::budgets::tx_settle_action_budget(
-                    tx,
-                    context.action_id,
-                    MicrosAmount::new(
-                        u64::try_from(maximum).map_err(|_| invalid("negative_budget"))?,
-                    ),
-                )?;
-            }
+            settle_or_release_action_budget_tx(tx, context.action_id, true)?;
         } else {
             tx.execute("UPDATE actions SET state='denied',revision=revision+1,updated_at_ms=?2 WHERE action_id=?1 AND state IN ('prepared','authorizing','authorized','approval_required')",params![context.action_id.to_string(),now.as_i64()])?;
-            crate::budgets::tx_release_action_budget_if_open(tx, context.action_id)?;
+            settle_or_release_action_budget_tx(tx, context.action_id, false)?;
         }
         tx.execute("UPDATE invocation_attempts SET state=?2,ended_at_ms=?3 WHERE invocation_id=?1 AND state IN ('admitted','running','reconciling')",
    params![context.invocation_id.to_string(),if success {"ended"}else{"failed"},now.as_i64()])?;

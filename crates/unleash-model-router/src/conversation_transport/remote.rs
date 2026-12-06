@@ -128,7 +128,7 @@ struct RemoteExecutor<'a> {
     ca: Option<reqwest::Certificate>,
 }
 impl RemoteExecutor<'_> {
-    fn bound(
+    fn bound_invariants(
         &self,
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
@@ -146,6 +146,14 @@ impl RemoteExecutor<'_> {
             && intent.resource_refs == self.request.resources()
             && intent.secret_refs == self.request.secret_refs()
             && secrets.len() == self.request.secret_refs().len()
+    }
+    fn bound(
+        &self,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secrets: &[ResolvedSecret],
+    ) -> bool {
+        self.bound_invariants(intent, decision, secrets)
             && self.clock.now_ms() < intent.action_deadline
             && decision.expiry.is_none_or(|v| self.clock.now_ms() < v)
     }
@@ -212,17 +220,22 @@ impl RemoteExecutor<'_> {
         // Reqwest exposes no connect-complete or load-complete event here. The
         // opaque startup ceiling includes connection and headers from POST invocation.
         let phase = PhaseClock::new(self.request.limits, total_deadline).map_err(|()| unknown())?;
+        let persisted = AtomicBool::new(false);
         phase
-            .bound(self.exchange(
-                dispatch_id,
-                intent,
-                decision,
-                secrets,
-                client,
-                credential,
-                started,
-                &phase,
-            ))
+            .bound_before_commit(
+                &persisted,
+                self.exchange(
+                    dispatch_id,
+                    intent,
+                    decision,
+                    secrets,
+                    client,
+                    credential,
+                    started,
+                    &phase,
+                    &persisted,
+                ),
+            )
             .await
             .map_err(|()| unknown())?
     }
@@ -244,6 +257,7 @@ impl RemoteExecutor<'_> {
         credential: Option<reqwest::header::HeaderValue>,
         started: Instant,
         phase: &PhaseClock,
+        persisted: &AtomicBool,
     ) -> Result<ActionExecutionResult, ActionExecutionFailure> {
         let unknown = || ActionExecutionFailure::OutcomeUnknown {
             dispatch_id,
@@ -344,12 +358,16 @@ impl RemoteExecutor<'_> {
             observed_at_ms: self.clock.now_ms(),
         };
         phase.ensure_live().map_err(|()| unknown())?;
+        if !self.bound(intent, decision, secrets) {
+            return Err(unknown());
+        }
         // Persistence belongs to the durable runtime, never to this in-memory staging area.
         self.port
             .persist(&observation, &outcome)
             .await
             .map_err(|_| unknown())?;
-        if phase.ensure_live().is_err() || !self.bound(intent, decision, secrets) {
+        persisted.store(true, Ordering::SeqCst);
+        if !self.bound_invariants(intent, decision, secrets) {
             return Err(unknown());
         }
         let observed_at_ms = observation.observed_at_ms;
@@ -361,7 +379,6 @@ impl RemoteExecutor<'_> {
             observation,
             outcome,
         });
-        phase.ensure_live().map_err(|()| unknown())?;
         Ok(ActionExecutionResult {
             dispatch_id,
             provider_request_id,

@@ -186,19 +186,29 @@ enum Frame {
     },
 }
 
-/// Valide qu'une URL utilise exclusivement `http://` ou `https://` et aucun caractère de contrôle.
+/// Valide qu'une URL utilise exclusivement `http://` ou `https://`, un hôte non vide,
+/// aucun identifiant (`user:pass@` / `@`), et aucun caractère de contrôle.
 #[must_use]
 pub fn sanitize_external_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Some(trimmed.to_owned())
-    } else {
-        None
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))?;
+    if after_scheme.is_empty() || after_scheme.contains('@') {
+        return None;
     }
+    let url = tauri::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 const fn heading_level_num(level: HeadingLevel) -> u8 {
@@ -674,5 +684,36 @@ fn commit_inline_frame(
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod sec_p3_4_tests {
+    use super::sanitize_external_url;
+
+    #[test]
+    fn rejects_empty_authority_and_userinfo_urls() {
+        for bad in [
+            "",
+            "https://",
+            "http://",
+            "https:///path",
+            "https://user:pass@example.com/path",
+            "https://user@example.com/",
+            "https://@example.com/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://example.com/\nfoo",
+        ] {
+            assert_eq!(sanitize_external_url(bad), None, "devrait rejeter {bad}");
+        }
+        assert_eq!(
+            sanitize_external_url(" https://example.org/docs?a=1#h "),
+            Some(String::from("https://example.org/docs?a=1#h"))
+        );
+        assert_eq!(
+            sanitize_external_url("http://127.0.0.1:8080/ok"),
+            Some(String::from("http://127.0.0.1:8080/ok"))
+        );
     }
 }

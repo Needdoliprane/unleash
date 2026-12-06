@@ -551,7 +551,7 @@ impl GuardAdapterConfig {
                     reason: String::from("échec de chargement du bundle CA PEM AI-Guard"),
                 }
             })?;
-            builder = builder.tls_certs_merge(certs);
+            builder = builder.tls_certs_only(certs);
         }
 
         builder

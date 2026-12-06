@@ -330,6 +330,32 @@ pub(crate) fn mark_resync_required(state: &mut TuiState, reason: &str) {
         .mark_resync_required(reason);
 }
 
+/// Répercute un changement de projet sélectionné dans tous les espaces dépendants du périmètre.
+pub(crate) fn notify_selected_project_changed(
+    state: &mut TuiState,
+    previous: Option<unleash_domain::ProjectId>,
+    next: Option<unleash_domain::ProjectId>,
+    transport: Transport<'_>,
+) {
+    if previous == next {
+        return;
+    }
+    state.spaces.conversations.change_project();
+    studio::clear_role_version_read(state);
+    settings::on_selected_project_changed(state, previous, next, transport);
+    if previous.is_some()
+        || state
+            .spaces
+            .terminals
+            .processes
+            .get(state.spaces.terminals.selected_process)
+            .and_then(|p| p.project_id)
+            .is_some_and(|pid| Some(pid) != next)
+    {
+        state.spaces.terminals.reset_log_stream();
+    }
+}
+
 /// Projette une mise à jour backend dans les espaces concernés, quel que soit l'espace actif.
 pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transport: Transport<'_>) {
     if let BackendUpdate::QueryResult { operation, summary } = update {
@@ -382,8 +408,7 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
 
     let next_selected_project = state.spaces.overview.selected_project;
     if previous_selected_project != next_selected_project {
-        state.spaces.conversations.change_project();
-        settings::on_selected_project_changed(
+        notify_selected_project_changed(
             state,
             previous_selected_project,
             next_selected_project,

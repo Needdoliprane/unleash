@@ -429,17 +429,21 @@ async fn assign_and_wait_for_attestation(
         .unwrap()
         .parse()
         .unwrap();
-    // The receipt and its post-commit observer retain the same IPC permit.
+    // BUG-P1-5 : l'observateur post-commit détaché ne retient plus le sémaphore `in_flight_mutations`,
+    // qui redevient disponible dès le reçu IPC ; l'attente de fin d'observation passe par `broker_activity`.
     let runtime = route.daemon.test_runtime_state();
-    let permits = u32::try_from(route.config.max_in_flight_mutations).unwrap();
-    let released = tokio::time::timeout(
+    assert_eq!(
+        runtime.in_flight_mutations.available_permits(),
+        route.config.max_in_flight_mutations
+    );
+    tokio::time::timeout(
         Duration::from_secs(5),
-        Arc::clone(&runtime.in_flight_mutations).acquire_many_owned(permits),
+        runtime
+            .broker_activity
+            .wait_until_assignment_observation_finishes(invocation),
     )
     .await
-    .expect("the assignment observer must finish")
-    .unwrap();
-    drop(released);
+    .expect("the assignment observer must finish");
     let project = command.project_id;
     let store = Arc::clone(&runtime.store);
     tokio::task::spawn_blocking(move || {

@@ -6884,18 +6884,67 @@ struct BindRunPlan {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BindRoleDoc {
     schema_version: String,
     #[serde(rename = "role_id")]
     id: String,
     version: u32,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    name: Option<String>,
     scope: BindRegistryScope,
     level: Option<BindWorkflowLevel>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    objective: Option<String>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    responsibilities: Vec<String>,
     entry_skill: BindVersionRef,
     skills: Vec<BindVersionRef>,
     contracts: Vec<BindVersionRef>,
     #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    model_policy: Option<Value>,
+    #[serde(default)]
     requested_capabilities: Vec<String>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    permission_constraints: Option<Value>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    context_policy: Option<Value>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    scope_policy: Option<Value>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "Champ canonique du schéma unleash.role.v1 accepté par deny_unknown_fields"
+    )]
+    provenance: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -16410,6 +16459,34 @@ mod delta_tests {
             redact_url_credentials("https://host.example/no-creds"),
             "https://host.example/no-creds"
         );
+    }
+
+    #[test]
+    fn sec_p3_2_bind_role_doc_denies_unknown_fields() {
+        let valid = serde_json::json!({
+            "schema_version": "unleash.role.v1",
+            "role_id": "role.impl",
+            "version": 1,
+            "name": "Impl",
+            "scope": { "kind": "global" },
+            "level": "N",
+            "entry_skill": { "id": "skill.entry", "version": 1 },
+            "skills": [],
+            "contracts": [],
+            "requested_capabilities": [],
+            "context_policy": {
+                "allowed_sources": ["mission"],
+                "max_input_tokens": 1024,
+                "include_private_reasoning": false
+            }
+        });
+        assert!(serde_json::from_value::<BindRoleDoc>(valid.clone()).is_ok());
+
+        let mut extra = valid;
+        if let Some(obj) = extra.as_object_mut() {
+            obj.insert(String::from("unexpected_field"), serde_json::json!(true));
+        }
+        assert!(serde_json::from_value::<BindRoleDoc>(extra).is_err());
     }
 
     #[test]

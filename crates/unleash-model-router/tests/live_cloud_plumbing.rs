@@ -82,6 +82,10 @@ impl ConversationObservationPort for RecordingAdoption {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scénario E2E live séquentiel d'une conversation fournisseur réelle"
+)]
 async fn run_live_conversation_plumbing(
     model: LiveModel,
     provider: &str,
@@ -193,7 +197,7 @@ async fn run_live_conversation_plumbing(
 
     let decision = match broker.authorize_action(intent.clone(), &authority).await? {
         AuthorizationOutcome::Authorized(authorized) => authorized,
-        other => {
+        other @ AuthorizationOutcome::ApprovalRequired { .. } => {
             return Err(format!("autorisation broker inattendue : {other:?}").into());
         }
     };

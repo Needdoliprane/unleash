@@ -259,3 +259,223 @@ async fn t_f001_009_bounded_writer_queue_backpressure_and_slow_subscriber_isolat
 
     handle.shutdown_graceful("done").await.unwrap();
 }
+
+#[tokio::test]
+async fn bug_p1_5_detached_probe_does_not_exhaust_in_flight_mutations() {
+    let rdv = local_test_dir("bug-p1-5-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("bug-p1-5-dat").unwrap();
+
+    // Serveur TCP muet qui garde la connexion ouverte tant que le test ne le libère pas.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_tx = Arc::clone(&accepted);
+    let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            accepted_tx.notify_one();
+            let _ = (&mut release_rx).await;
+            drop(stream);
+        }
+    });
+
+    let cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        max_in_flight_mutations: 1,
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("Daemon attendu démarré");
+    };
+    let sock = handle.socket_path().to_path_buf();
+
+    let mut client =
+        UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Cli, "bug-p1-5"))
+            .await
+            .unwrap();
+    let auth = client.hello().authority_generation;
+
+    let profile_id = uuid::Uuid::from_u128(0xB501_0001);
+    let profile_rcpt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xB501_0010),
+            command_id: CommandId::from_u128(0xB501_0011),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: profile_id,
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("SetProviderProfile"),
+            payload: json!({
+                "provider_kind": "lmstudio",
+                "dialect": { "kind": "openai_chat_completions", "version": 1 },
+                "endpoint": format!("http://{addr}/v1"),
+                "model": "p1-5-model",
+                "locality": "local_only",
+                "server_management": "user_managed",
+                "auth": { "kind": "none" },
+                "limits": {
+                    "max_inflight": 1,
+                    "connect_timeout_ms": 15_000,
+                    "queue_timeout_ms": 1_000,
+                    "load_timeout_ms": 15_000,
+                    "first_token_timeout_ms": 15_000,
+                    "generation_timeout_ms": 15_000
+                },
+                "declared_capabilities": ["text"],
+                "pricing": { "kind": "none_local" }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    let db_path = data.path().join("unleash-authority.db");
+    let rcpt_id_str = profile_rcpt.receipt_id.to_string();
+    let principal: String = tokio::task::spawn_blocking(move || {
+        let ro = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        ro.query_row(
+            "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id = p.actor_id
+             WHERE c.receipt_id = ?1 AND p.state = 'active'",
+            [rcpt_id_str],
+            |r| r.get(0),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let expires = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 120_000;
+    let mandate_rcpt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xB501_0020),
+            command_id: CommandId::from_u128(0xB501_0021),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("SetPolicy"),
+            payload: json!({
+                "scope_kind": "global",
+                "scope_id": "global",
+                "isolation_mode": "standard",
+                "policy_version": "p1-5-probe",
+                "reason": "p1-5 backpressure isolation test",
+                "provider_probe_mandate": {
+                    "kind": "issue",
+                    "principal_id": principal,
+                    "profile_id": profile_id,
+                    "profile_version": 1,
+                    "phase": "connect",
+                    "locality": "local_only",
+                    "capability_set": [],
+                    "limits": {
+                        "timeout_ms": 15_000,
+                        "max_calls": 0,
+                        "max_output_tokens": 0,
+                        "max_cost_usd_micros": 0
+                    },
+                    "expires_at_ms": expires
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    let probe_id = uuid::Uuid::from_u128(0xB501_0030);
+    let probe_rcpt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xB501_0031),
+            command_id: CommandId::from_u128(0xB501_0032),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: probe_id,
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("TestProviderProfile"),
+            payload: json!({
+                "profile_id": profile_id,
+                "profile_version": 1,
+                "phase": "connect",
+                "capability_set": [],
+                "limits": {
+                    "timeout_ms": 15_000,
+                    "max_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_usd_micros": 0
+                },
+                "locality": "local_only",
+                "mandate_ref": mandate_rcpt.receipt_id.to_string()
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(probe_rcpt.state, unleash_protocol::ReceiptState::Accepted);
+
+    // Attendre que la sonde détachée ait réellement ouvert la connexion HTTP vers notre serveur muet.
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+        .await
+        .expect("la sonde connect détachée doit atteindre le listener");
+
+    // Avec max_in_flight_mutations = 1, une nouvelle mutation synchrone ne doit PAS subir
+    // BACKPRESSURE tant que la sonde détachée tourne en arrière-plan.
+    let proj = ProjectId::from_u128(0xB501_0040);
+    let mut second_client =
+        UnleashClient::connect(ClientConfig::new(sock, ClientKind::Cli, "bug-p1-5-second"))
+            .await
+            .unwrap();
+    let proj_rcpt = second_client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xB501_0041),
+            command_id: CommandId::from_u128(0xB501_0042),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(proj),
+            aggregate_id: proj.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("CreateProject"),
+            payload: json!({ "name": "UnblockedDuringProbe", "weight": 1 })
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .expect("BUG-P1-5: detached background probe must not retain in_flight_mutations");
+    assert_eq!(proj_rcpt.state, unleash_protocol::ReceiptState::Completed);
+
+    let _ = release_tx.send(());
+    let _ = srv_task.await;
+    handle.shutdown_graceful("p1-5 done").await.unwrap();
+}

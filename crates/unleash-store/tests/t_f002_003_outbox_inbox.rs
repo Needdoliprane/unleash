@@ -229,6 +229,29 @@ fn test_t_f002_003_outbox_inbox_dedup_dead_letter_rearm_and_cursor_window() {
     assert_eq!(dls.len(), 1);
     assert_eq!(dls.first().unwrap().consumer_id, "consumer-fail");
 
+    let empty_scope = std::collections::HashSet::new();
+    assert!(
+        store
+            .list_dead_letters_for_projects(&empty_scope)
+            .unwrap()
+            .is_empty()
+    );
+    let foreign_scope = std::collections::HashSet::from([ProjectId::from_u128(0xdead_0001)]);
+    assert!(
+        store
+            .list_dead_letters_for_projects(&foreign_scope)
+            .unwrap()
+            .is_empty()
+    );
+    let own_scope = std::collections::HashSet::from([project_id]);
+    assert_eq!(
+        store
+            .list_dead_letters_for_projects(&own_scope)
+            .unwrap()
+            .len(),
+        1
+    );
+
     // Agrégat mission bloqué avec DELIVERY_DEAD_LETTER
     let mission_state: String = store
         .read_snapshot(|conn, _| {

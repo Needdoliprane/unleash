@@ -22,7 +22,6 @@ use unleash_client::{
 };
 use unleash_domain::{
     AgentId, AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, RunId,
-    Sequence,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, OperationName,
@@ -155,6 +154,8 @@ pub enum BackendUpdate {
     QueryAnswered {
         /// Opération concernée.
         operation: OperationName,
+        /// Périmètre projet associé à la requête (`None` pour une lecture globale).
+        project_id: Option<ProjectId>,
         /// Résultat brut, non fiable et à projeter strictement.
         result: Value,
         /// Watermark transactionnel de la vue projetée si l'opération en fournit un.
@@ -390,6 +391,7 @@ async fn execute_query(
         {
             Ok((result, watermark)) => Ok(BackendUpdate::QueryAnswered {
                 operation,
+                project_id: None,
                 result,
                 watermark: Some(watermark),
             }),
@@ -552,7 +554,7 @@ async fn dispatch(
                 aggregate_id,
             },
             Some(client),
-        ) => dispatch_subscribe_events(config, client, project_id, aggregate_id).await,
+        ) => dispatch_subscribe_events(config, client, upd_tx, project_id, aggregate_id).await,
         (BackendCommand::ExecuteQuery { operation }, Some(client)) => {
             if operation == OperationName::GetStateSnapshot {
                 if session.initial_snapshot_attempted {
@@ -651,6 +653,7 @@ async fn dispatch_query(
     Ok(match response {
         Ok(response) => BackendUpdate::QueryAnswered {
             operation,
+            project_id,
             result: response.result,
             watermark: response.watermark,
         },
@@ -732,6 +735,7 @@ async fn dispatch_get_run(
                 upd_tx,
                 BackendUpdate::QueryAnswered {
                     operation: OperationName::GetRun,
+                    project_id: Some(project_id),
                     result: detail.result.clone(),
                     watermark: Some(detail.watermark),
                 },
@@ -754,22 +758,52 @@ async fn dispatch_get_run(
     }
 }
 
+async fn fetch_and_announce_snapshot(
+    client: &mut UnleashClient,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+) -> Result<EventCursor, ClientError> {
+    let (snap, wm) = client
+        .get_state_snapshot(RequestId::from_uuid(fresh_uuid()), None, Map::new())
+        .await?;
+    announce(
+        upd_tx,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            project_id: None,
+            result: snap,
+            watermark: Some(wm),
+        },
+    )
+    .await;
+    Ok(wm)
+}
+
 async fn dispatch_subscribe_events(
     config: Option<&ClientConfig>,
     client: &mut UnleashClient,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
     project_id: Option<ProjectId>,
     aggregate_id: Option<Uuid>,
 ) -> Result<BackendUpdate, ClientError> {
-    let stream_id = client.hello().stream_id;
     let Some(cfg) = config else {
         return Ok(BackendUpdate::QueryResult {
             operation: OperationName::SubscribeEvents,
             summary: String::from("Configuration daemon absente pour SubscribeEvents"),
         });
     };
+    let wm = match fetch_and_announce_snapshot(client, upd_tx).await {
+        Ok(wm) => wm,
+        Err(ClientError::Remote(error)) => {
+            return Ok(BackendUpdate::QueryRefused {
+                operation: OperationName::SubscribeEvents,
+                error,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let req = SubscribeEventsRequest {
-        stream_id,
-        after_sequence: Sequence::new(0),
+        stream_id: wm.stream_id,
+        after_sequence: wm.sequence,
         project_id,
         aggregate_id,
         batch_limit: 64,
@@ -777,7 +811,11 @@ async fn dispatch_subscribe_events(
     match EventStreamReader::subscribe(cfg, &req).await {
         Ok(_) => Ok(BackendUpdate::QueryResult {
             operation: OperationName::SubscribeEvents,
-            summary: format!("Flux SubscribeEvents prêt sur stream {stream_id}"),
+            summary: format!(
+                "Flux SubscribeEvents prêt sur stream {} (seq {})",
+                wm.stream_id,
+                wm.sequence.as_u64()
+            ),
         }),
         Err(ClientError::Remote(error)) => Ok(BackendUpdate::QueryRefused {
             operation: OperationName::SubscribeEvents,
@@ -833,15 +871,18 @@ pub async fn run_backend_io_worker(
 async fn open_live_subscription(
     config: &ClientConfig,
     client: &mut UnleashClient,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
     last_cursor: &mut Option<EventCursor>,
 ) -> Option<EventStreamReader> {
     let stream_id = client.hello().stream_id;
-    let after_sequence = last_cursor
-        .filter(|c| c.stream_id == stream_id)
-        .map_or_else(|| Sequence::new(0), |c| c.sequence);
+    if last_cursor.is_none_or(|c| c.stream_id != stream_id) {
+        let wm = fetch_and_announce_snapshot(client, upd_tx).await.ok()?;
+        *last_cursor = Some(wm);
+    }
+    let cursor = last_cursor.filter(|c| c.stream_id == stream_id)?;
     let req = SubscribeEventsRequest {
-        stream_id,
-        after_sequence,
+        stream_id: cursor.stream_id,
+        after_sequence: cursor.sequence,
         project_id: None,
         aggregate_id: None,
         batch_limit: 128,
@@ -849,10 +890,7 @@ async fn open_live_subscription(
     match EventStreamReader::subscribe(config, &req).await {
         Ok(reader) => Some(reader),
         Err(ClientError::Remote(ipc_err)) if ipc_err.code == ErrorCode::ResyncRequired => {
-            if let Ok((_snap, wm)) = client
-                .get_state_snapshot(RequestId::from_uuid(fresh_uuid()), None, Map::new())
-                .await
-            {
+            if let Ok(wm) = fetch_and_announce_snapshot(client, upd_tx).await {
                 *last_cursor = Some(wm);
                 let retry_req = SubscribeEventsRequest {
                     stream_id: wm.stream_id,
@@ -945,6 +983,7 @@ impl LiveReaderSlot {
         &mut self,
         config: &ClientConfig,
         session: &mut Session,
+        upd_tx: &mpsc::Sender<BackendUpdate>,
         last_cursor: &mut Option<EventCursor>,
         respect_backoff: bool,
     ) {
@@ -961,7 +1000,7 @@ impl LiveReaderSlot {
         let Some(client) = session.client.as_mut() else {
             return;
         };
-        if let Some(reader) = open_live_subscription(config, client, last_cursor).await {
+        if let Some(reader) = open_live_subscription(config, client, upd_tx, last_cursor).await {
             self.attach(reader);
         } else {
             self.schedule_retry();
@@ -1011,7 +1050,7 @@ pub async fn run_live_backend_io_worker(
     let mut last_cursor: Option<EventCursor> = None;
     let mut reader_slot = LiveReaderSlot::new();
     reader_slot
-        .try_open(&config, &mut session, &mut last_cursor, false)
+        .try_open(&config, &mut session, &upd_tx, &mut last_cursor, false)
         .await;
     let mut backoff_ms: u64 = 200;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
@@ -1038,7 +1077,7 @@ pub async fn run_live_backend_io_worker(
                         backoff_ms = 200;
                         reader_slot.reset_backoff();
                         reader_slot
-                            .try_open(&config, &mut session, &mut last_cursor, false)
+                            .try_open(&config, &mut session, &upd_tx, &mut last_cursor, false)
                             .await;
                     } else {
                         backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
@@ -1075,7 +1114,7 @@ pub async fn run_live_backend_io_worker(
                     poll_heartbeat(&mut session, &upd_tx).await;
                     if session.is_open() {
                         reader_slot
-                            .try_open(&config, &mut session, &mut last_cursor, true)
+                            .try_open(&config, &mut session, &upd_tx, &mut last_cursor, true)
                             .await;
                     }
                 }
@@ -1130,6 +1169,7 @@ async fn poll_heartbeat(session: &mut Session, upd_tx: &mpsc::Sender<BackendUpda
                 upd_tx,
                 BackendUpdate::QueryAnswered {
                     operation: OperationName::GetDaemonStatus,
+                    project_id: None,
                     result: resp.result,
                     watermark: resp.watermark,
                 },
@@ -1219,24 +1259,12 @@ async fn resync_live_subscription(
     let Some(client) = session.client.as_mut() else {
         return;
     };
-    match client
-        .get_state_snapshot(RequestId::from_uuid(fresh_uuid()), None, Map::new())
-        .await
-    {
-        Ok((snap, wm)) => {
+    match fetch_and_announce_snapshot(client, upd_tx).await {
+        Ok(wm) => {
             *last_cursor = Some(wm);
-            announce(
-                upd_tx,
-                BackendUpdate::QueryAnswered {
-                    operation: OperationName::GetStateSnapshot,
-                    result: snap,
-                    watermark: Some(wm),
-                },
-            )
-            .await;
             reader_slot.reset_backoff();
             reader_slot
-                .try_open(config, session, last_cursor, false)
+                .try_open(config, session, upd_tx, last_cursor, false)
                 .await;
         }
         Err(err) => cut(session, upd_tx, &err).await,

@@ -283,7 +283,11 @@ impl ProbeTlsRoots {
         if self.pinned.is_empty() {
             builder
         } else {
-            builder.tls_certs_only(self.pinned.iter().cloned())
+            builder
+                .tls_certs_only(self.pinned.iter().cloned())
+                .dns_resolver(Arc::new(crate::transport::RemoteHttpsDnsResolver {
+                    allow_loopback: true,
+                }))
         }
     }
 }

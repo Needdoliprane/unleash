@@ -70,6 +70,7 @@ pub use provider_profile::{
     InlineProviderPrice, ProviderAuthentication, ProviderDialect, ProviderDialectKind,
     ProviderKind, ProviderPricing, ProviderPricingStalePolicy, ProviderProfileLimits,
     ProviderProfilePayloadError, ProviderServerManagement, SetProviderProfilePayload,
+    is_forbidden_remote_ip, is_loopback_ip,
 };
 pub use strict_json::{from_json_str_strict, parse_json_value_strict};
 pub use terminal_reconcile::{

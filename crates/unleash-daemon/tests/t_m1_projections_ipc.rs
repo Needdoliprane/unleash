@@ -460,3 +460,216 @@ async fn q14_inspect_recovery_4096_capsule_actions_fits_ipc_frame_without_discon
 
     handle.shutdown_graceful("q14 done").await.unwrap();
 }
+
+#[tokio::test]
+async fn sec_p2_1_scoped_session_does_not_leak_foreign_dead_letters_or_global_telemetry() {
+    use std::os::unix::fs::PermissionsExt;
+    use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+
+    let rdv = local_test_dir("sec-p2-1-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("sec-p2-1-data").unwrap();
+    let allowed_pid = ProjectId::from_u128(0x91);
+    let foreign_pid = ProjectId::from_u128(0x92);
+
+    // D'abord injecter une dead letter appartenant au projet étranger (0x92).
+    {
+        let data_clone = data.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(StoreConfig::new(data_clone)).unwrap();
+            let stream_id = store.daemon_state().unwrap().stream_id;
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let foreign_event_id = uuid::Uuid::from_u128(0xDEAD_0092).to_string();
+                    let foreign_proj = foreign_pid.to_string();
+                    let payload_hash = format!("sha256:{:064x}", 1_u64);
+                    tx.execute(
+                        "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,
+                            event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,
+                            occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,
+                            causation_kind,causation_id,correlation_id)
+                         VALUES(?1,?2,'project',?3,1,0,'ProjectCreated',1,?3,'user:seed','user:seed',
+                            ?4,?4,'{\"secret\":\"foreign-dlq\"}','full',?5,'project','external',?1,?1)",
+                        rusqlite::params![foreign_event_id, stream_id.to_string(), foreign_proj, now.as_i64(), payload_hash],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO outbox(event_id,destination,state,delivery_attempt,next_attempt_at_ms,delivery_key,last_error)
+                         VALUES(?1,'foreign-hook','dead_letter',3,?2,'key-foreign-dlq','secret foreign error')",
+                        rusqlite::params![foreign_event_id, now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: std::sync::Arc::new(ScopedTestVerifier),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("daemon attendu");
+    };
+
+    // Un client non restreint (Cli) voit la dead letter étrangère et la télémétrie globale.
+    let mut admin = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "sec-p2-1-admin",
+    ))
+    .await
+    .unwrap();
+    let admin_status = admin
+        .query(&query("GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(admin_status.result["dead_letter_count"], 1);
+    assert_eq!(
+        admin_status.result["dead_letter"].as_array().unwrap().len(),
+        1
+    );
+    assert!(admin_status.result["owner_uid"].is_number());
+    assert!(admin_status.result["daemon_instance_id"].is_string());
+
+    let admin_health = admin
+        .query(&query("GetHealth", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_health.result["dead_letter"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(admin_health.result["status"], "degraded");
+    assert!(admin_health.result["sqlite_runtime"].is_object());
+    assert!(admin_health.result["wal_telemetry"].is_object());
+
+    // Une session restreinte à 0x91 ne doit voir NI les dead letters de 0x92, NI la télémétrie globale.
+    let mut scoped = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Tui,
+        "sec-p2-1-scoped",
+    ))
+    .await
+    .unwrap();
+    let scoped_status = scoped
+        .query(&query("GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(scoped_status.result["dead_letter_count"], 0);
+    assert!(
+        scoped_status.result["dead_letter"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(scoped_status.result["owner_uid"].is_null());
+    assert!(scoped_status.result["daemon_instance_id"].is_null());
+
+    let scoped_health = scoped
+        .query(&query("GetHealth", None, json!({})))
+        .await
+        .unwrap();
+    assert!(
+        scoped_health.result["dead_letter"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(scoped_health.result["status"], "healthy");
+    assert!(scoped_health.result["sqlite_runtime"].is_null());
+    assert!(scoped_health.result["wal_telemetry"].is_null());
+    assert!(scoped_health.result["browser_runtimes"].is_null());
+
+    // Si une dead letter appartient au projet autorisé 0x91, elle seule devient visible au client restreint.
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x9101),
+            command_id: CommandId::from_u128(0x9102),
+            authority_generation: admin.hello().authority_generation,
+            actor_ref: None,
+            project_id: Some(allowed_pid),
+            aggregate_id: allowed_pid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".into(),
+            payload: json!({"name": "Allowed", "weight": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .unwrap();
+    handle
+        .shutdown_graceful("restart-with-allowed-dlq")
+        .await
+        .unwrap();
+
+    {
+        let data_clone = data.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(StoreConfig::new(data_clone)).unwrap();
+            let stream_id = store.daemon_state().unwrap().stream_id;
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let allowed_event_id = uuid::Uuid::from_u128(0xDEAD_0091).to_string();
+                    let payload_hash = format!("sha256:{:064x}", 2_u64);
+                    tx.execute(
+                        "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,
+                            event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,
+                            occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,
+                            causation_kind,causation_id,correlation_id)
+                         VALUES(?1,?2,'project',?3,2,0,'ProjectUpdated',1,?3,'user:seed','user:seed',
+                            ?4,?4,'{}','full',?5,'project','external',?1,?1)",
+                        rusqlite::params![allowed_event_id, stream_id.to_string(), allowed_pid.to_string(), now.as_i64(), payload_hash],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO outbox(event_id,destination,state,delivery_attempt,next_attempt_at_ms,delivery_key,last_error)
+                         VALUES(?1,'allowed-hook','dead_letter',3,?2,'key-allowed-dlq','allowed project err')",
+                        rusqlite::params![allowed_event_id, now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let cfg2 = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: std::sync::Arc::new(ScopedTestVerifier),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle2) = UnleashDaemon::start(cfg2).await.unwrap() else {
+        panic!("daemon 2 attendu");
+    };
+    let mut scoped2 = UnleashClient::connect(ClientConfig::new(
+        handle2.socket_path().to_path_buf(),
+        ClientKind::Tui,
+        "sec-p2-1-scoped-2",
+    ))
+    .await
+    .unwrap();
+    let status2 = scoped2
+        .query(&query("GetDaemonStatus", None, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(status2.result["dead_letter_count"], 1);
+    let health2 = scoped2
+        .query(&query("GetHealth", None, json!({})))
+        .await
+        .unwrap();
+    let dls = health2.result["dead_letter"].as_array().unwrap();
+    assert_eq!(dls.len(), 1);
+    assert_eq!(dls[0]["consumer_id"], "allowed-hook");
+    assert_eq!(health2.result["status"], "degraded");
+
+    handle2.shutdown_graceful("sec-p2-1 done").await.unwrap();
+}

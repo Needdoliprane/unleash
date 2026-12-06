@@ -82,6 +82,17 @@ impl PhaseClock {
     }
     /// Bounds reads, synchronous decoding, adoption and finalization in the same interval.
     pub(crate) async fn bound<F: Future>(&self, future: F) -> Result<F::Output, ()> {
+        let never_committed = std::sync::atomic::AtomicBool::new(false);
+        self.bound_before_commit(&never_committed, future).await
+    }
+
+    /// Bounds reads, synchronous decoding and durable adoption; once `committed` becomes true,
+    /// wall-clock deadline ticks no longer cancel or discard the already-persisted response.
+    pub(crate) async fn bound_before_commit<F: Future>(
+        &self,
+        committed: &std::sync::atomic::AtomicBool,
+        future: F,
+    ) -> Result<F::Output, ()> {
         tokio::pin!(future);
         loop {
             let deadline = self.deadline()?;
@@ -89,12 +100,16 @@ impl PhaseClock {
                 biased;
                 () = tokio::time::sleep_until(deadline) => {
                     // First content can retire the startup interval while both
-                    // branches are ready. An expired interval never resurrects.
-                    self.ensure_live()?;
+                    // branches are ready. An expired interval never resurrects before commit.
+                    if !committed.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.ensure_live()?;
+                    }
                 }
                 () = self.inner.changed.notified() => {}
                 result = &mut future => {
-                    self.ensure_live()?;
+                    if !committed.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.ensure_live()?;
+                    }
                     return Ok(result);
                 }
             }

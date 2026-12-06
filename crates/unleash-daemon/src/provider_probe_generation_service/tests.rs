@@ -645,6 +645,7 @@ enum FixtureGenerationResponse {
     ExpiredPermit,
 }
 
+#[derive(Clone)]
 enum FixtureListener {
     First(ManagedProviderListener),
     AfterWait(ManagedProviderListener),
@@ -734,9 +735,6 @@ fn run_fixture_generation_job(
                 .admit()
                 .ok_or("fixture broker closed")?,
         ),
-        mutation_permit: Some(Arc::new(
-            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
-        )),
     };
     let probe = ProviderProbeId::from_uuid(command.aggregate_id);
     let transport_store = Arc::clone(&fixture.store);
@@ -751,9 +749,9 @@ fn run_fixture_generation_job(
         command,
         &fixture.caller,
         activity,
-        move |store, target| observe_fixture_listener(store, target, listener),
+        move |store, target| observe_fixture_listener(store, target, listener.clone()),
         move |store, staged, observation| {
-            assert_eq!(mutation_slots.available_permits(), 0);
+            assert_eq!(mutation_slots.available_permits(), 1);
             assert!(
                 store
                     .read_waiting_managed_generation(&checked_command, &checked_caller)?
@@ -1036,7 +1034,7 @@ fn fixture_generation_transport(
         let request_digest = permit.transport_digest();
         let cursor = permit.commit().event_cursor;
         Box::pin(async move {
-            assert_eq!(mutation_slots.available_permits(), 0);
+            assert_eq!(mutation_slots.available_permits(), 1);
             calls.fetch_add(1, Ordering::SeqCst);
             let writer_store = Arc::clone(&store);
             let retained = tokio::task::spawn_blocking(move || {
@@ -1592,9 +1590,6 @@ fn run_ollama_metrics_trial(body: String) -> TestResult<(Value, Value)> {
     fixture.clock.advance_ms(1);
     let activity = GenerationActivity {
         broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
-        mutation_permit: Some(Arc::new(
-            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
-        )),
     };
     let listener_clone = listener.clone();
     fixture.runtime.block_on(run_start_job(
@@ -1604,10 +1599,8 @@ fn run_ollama_metrics_trial(body: String) -> TestResult<(Value, Value)> {
         activity,
         move |store, target| match target {
             GenerationListenerTarget::Waiting(_) => {
-                let current = ManagedProviderListener {
-                    observed_at: store.config().clock.now_ms(),
-                    ..listener_clone
-                };
+                let mut current = listener_clone.clone();
+                current.observed_at = store.config().clock.now_ms();
                 Ok(Some((current.clone(), current)))
             }
             GenerationListenerTarget::AttestedLaunch(_) => unreachable!(),
@@ -1744,18 +1737,12 @@ fn t_g0011_remote_probe_zero_remaining_ms_fails_without_leaving_queued() -> Test
 
     // Advance past the 5_000 ms deadline so compute_probe_remaining_ms returns 0 on entry.
     fixture.clock.advance_ms(6_000);
-    let mut activity = GenerationActivity {
+    let activity = GenerationActivity {
         broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
-        mutation_permit: Some(Arc::new(
-            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
-        )),
     };
     let admitted = fixture.runtime.block_on(
         super::decision::try_acquire_remote_admission_waiting_if_needed(
-            &state,
-            &command,
-            caller,
-            &mut activity,
+            &state, &command, caller, &activity,
         ),
     )?;
     assert!(!admitted);
@@ -1980,9 +1967,6 @@ fn assert_q09_refusal_case(
     let state = build_runtime_state_for_q09(&store, &directory, accepted.event_cursor)?;
     let activity = GenerationActivity {
         broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
-        mutation_permit: Some(Arc::new(
-            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
-        )),
     };
     let observer: Arc<dyn super::LoopbackPeerObserver> = Arc::new(observer);
     runtime.block_on(super::run_start_job_with_local_ollama_observer(
@@ -2162,9 +2146,6 @@ fn assert_q09_attested_success_for(use_localhost: bool) -> TestResult {
     for _ in 0..2 {
         let activity = GenerationActivity {
             broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
-            mutation_permit: Some(Arc::new(
-                Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
-            )),
         };
         runtime.block_on(super::run_start_job_with_local_ollama_observer(
             &state,
@@ -2184,4 +2165,112 @@ fn assert_q09_attested_success_for(use_localhost: bool) -> TestResult {
 fn t_q09_user_managed_local_ollama_executes_attested_loopback_and_localhost_e2e() -> TestResult {
     assert_q09_attested_success_for(false)?;
     assert_q09_attested_success_for(true)
+}
+
+#[test]
+fn bug_p1_6_managed_generation_retries_placement_on_change_wakeup() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = recorded_service(store, caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    let cursor = accepted.event_cursor;
+    let state = fixture.runtime_state(cursor)?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+
+    let ReadEventsOutcome::Events {
+        events: wakeup_events,
+        ..
+    } = store.read_events(cursor.stream_id, unleash_domain::Sequence::new(0), 4, None)?
+    else {
+        return Err("missing journal events for wakeup fixture".into());
+    };
+    assert!(!wakeup_events.is_empty());
+
+    let observe_calls = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let listener_ready = Arc::new(AtomicBool::new(false));
+    let activity = GenerationActivity {
+        broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+    };
+
+    let job_state = Arc::clone(&state);
+    let job_cmd = command.clone();
+    let job_caller = caller.clone();
+    let job_obs_calls = Arc::clone(&observe_calls);
+    let job_ready = Arc::clone(&listener_ready);
+    let job_exec_calls = Arc::clone(&exec_calls);
+    let job_store = Arc::clone(store);
+    let job_mut_slots = Arc::clone(&state.in_flight_mutations);
+
+    fixture.runtime.block_on(async {
+        let job = tokio::spawn(async move {
+            run_start_job(
+                &job_state,
+                &job_cmd,
+                &job_caller,
+                activity,
+                move |st, target| {
+                    job_obs_calls.fetch_add(1, Ordering::SeqCst);
+                    if !job_ready.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    observe_fixture_listener(
+                        st,
+                        target,
+                        Some(FixtureListener::First(listener.clone())),
+                    )
+                },
+                move |_st, _staged, obs| {
+                    Ok(GenerationTransport {
+                        peer: Some(fixture_owned_peer(obs)?),
+                        route: GenerationRoute::Fixture(fixture_generation_transport(
+                            job_store,
+                            probe,
+                            job_exec_calls,
+                            job_mut_slots,
+                            FixtureGenerationResponse::Success,
+                        )),
+                    })
+                },
+            )
+            .await
+        });
+
+        let wait_first = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while observe_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Allow the loop to reach await_unplaced_probe_deadline before notifying.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        })
+        .await;
+        assert!(wait_first.is_ok(), "initial observe attempt did not run");
+
+        listener_ready.store(true, Ordering::SeqCst);
+        state.subscriptions.publish_events(&wakeup_events);
+
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), job)
+            .await
+            .map_err(|_| "BUG-P1-6: generation start job stalled after change wakeup")?;
+        completed.map_err(|e| format!("join error: {e}"))??;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+
+    assert!(observe_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    let completed = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after wakeup retry")?;
+    assert_eq!(completed.state, ActionState::ObservedSuccess);
+    Ok(())
 }

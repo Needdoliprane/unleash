@@ -830,10 +830,10 @@ impl ActionExecutorPort for Executor<'_> {
             let authority_deadline = Instant::now()
                 .checked_add(Duration::from_millis(window))
                 .ok_or_else(unknown)?;
-            let (observed, phase_deadline) = tokio::time::timeout_at(
+            let (observed, phase_deadline) = Box::pin(tokio::time::timeout_at(
                 authority_deadline,
                 self.exchange(dispatch_id, intent, decision, authority_deadline, decoder),
-            )
+            ))
             .await
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;

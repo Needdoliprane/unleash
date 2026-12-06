@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unleash_domain::{
     AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ManifestId,
     OperationId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId, RequestId, Revision, Sequence,
@@ -78,11 +78,9 @@ pub(super) async fn try_dispatch(
         DispatchRequest::Query(query) => try_dispatch_query(state, session, query)
             .await
             .map(|res| res.map(DispatchResponse::Query)),
-        DispatchRequest::Command { cmd, permit } => {
-            try_dispatch_command(state, session, cmd, permit)
-                .await
-                .map(|res| res.map(DispatchResponse::Command))
-        }
+        DispatchRequest::Command { cmd, .. } => try_dispatch_command(state, session, cmd)
+            .await
+            .map(|res| res.map(DispatchResponse::Command)),
     }
 }
 
@@ -106,7 +104,7 @@ async fn try_dispatch_query(
     }
     match query.query_type.as_str() {
         "GetDaemonStatus" => Some(query_daemon_status(state, session, query.request_id).await),
-        "GetHealth" => Some(query_health(state, query.request_id).await),
+        "GetHealth" => Some(query_health(state, session, query.request_id).await),
         "GetStateSnapshot" => Some(query_state_snapshot(state, session, query).await),
         "GetCommandReceipt" => Some(query_command_receipt(state, session, query).await),
         "ReadTerminalLog" => {
@@ -158,7 +156,6 @@ async fn try_dispatch_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-    permit: &Arc<OwnedSemaphorePermit>,
 ) -> Option<Result<CommandReceipt, IpcError>> {
     match cmd.command_type.as_str() {
         "ReconcileProcess" => Some(
@@ -168,7 +165,7 @@ async fn try_dispatch_command(
             },
         ),
         "SetProviderProfile" | "TestProviderProfile" => {
-            Some(handle_provider_profile_command(state, session, cmd, permit).await)
+            Some(handle_provider_profile_command(state, session, cmd).await)
         }
         "CreateProject" => Some(match prepare_create_project(session, cmd.clone()) {
             Ok(prepared) => run_prepared_command(state, session, prepared).await,
@@ -201,7 +198,6 @@ async fn handle_provider_profile_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-    permit: &Arc<OwnedSemaphorePermit>,
 ) -> Result<CommandReceipt, IpcError> {
     let outcome = if cmd.command_type == "SetProviderProfile" {
         crate::provider_profile_service::commit(
@@ -230,7 +226,7 @@ async fn handle_provider_profile_command(
         && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
         && receipt.state == ReceiptState::Accepted
     {
-        crate::provider_probe_generation_service::start(state, session, cmd, Arc::clone(permit));
+        crate::provider_probe_generation_service::start(state, session, cmd);
     }
     Ok(receipt)
 }
@@ -668,8 +664,13 @@ async fn query_daemon_status(
     }
     let store = Arc::clone(&state.store);
     let mode_mem = state.current_mode();
+    let allowed = session.allowed_projects.clone();
+    let is_scoped = allowed.is_some();
     let (daemon_row, watermark, dead_letters) = tokio::task::spawn_blocking(move || {
-        let dl = store.list_dead_letters()?;
+        let dl = match allowed {
+            Some(ref allowed_projects) => store.list_dead_letters_for_projects(allowed_projects)?,
+            None => store.list_dead_letters()?,
+        };
         let snap = store.read_snapshot(|conn, _ctx| {
             let row = read_daemon_row_conn(conn)?;
             let wm = read_watermark_conn(conn, row.stream_id)?;
@@ -686,10 +687,10 @@ async fn query_daemon_status(
         "persisted_mode": daemon_row.mode.to_string(),
         "authority_generation": daemon_row.authority_generation,
         "daemon_epoch": daemon_row.daemon_epoch.as_u64(),
-        "daemon_instance_id": daemon_row.daemon_instance_id,
+        "daemon_instance_id": if is_scoped { Value::Null } else { json!(daemon_row.daemon_instance_id) },
         "stream_id": daemon_row.stream_id,
         "revision": daemon_row.revision.as_u64(),
-        "owner_uid": daemon_row.owner_uid,
+        "owner_uid": if is_scoped { Value::Null } else { json!(daemon_row.owner_uid) },
         "started_at_ms": daemon_row.started_at_ms.as_i64(),
         "dead_letter": dead_letters,
         "dead_letter_count": dead_letters.len(),
@@ -704,41 +705,78 @@ async fn query_daemon_status(
 
 async fn query_health(
     state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
     request_id: RequestId,
 ) -> Result<QueryResponse, IpcError> {
     let store = Arc::clone(&state.store);
     let search_paths = state.browser_search_paths.clone();
     let mode_mem = state.current_mode();
-    let (daemon_row, watermark, dead_letters, wal, sqlite_manifest) =
-        tokio::task::spawn_blocking(move || {
-            let dl = store.list_dead_letters()?;
-            let wal = store.wal_telemetry();
-            let manifest = store.runtime_manifest().clone();
-            let snap = store.read_snapshot(|conn, _ctx| {
-                let row = read_daemon_row_conn(conn)?;
-                let wm = read_watermark_conn(conn, row.stream_id)?;
-                Ok((row, wm))
-            })?;
-            Ok::<_, StoreError>((snap.0, snap.1, dl, wal, manifest))
-        })
-        .await
-        .map_err(|e| internal_ipc_error(&format!("Join error GetHealth: {e}"), None))?
-        .map_err(|e| store_error_to_ipc_error(&e, None))?;
+    let allowed = session.allowed_projects.clone();
+    let is_scoped = allowed.is_some();
+    let (daemon_row, watermark, dead_letters, telemetry) = tokio::task::spawn_blocking(move || {
+        let dl = match allowed {
+            Some(ref allowed_projects) => store.list_dead_letters_for_projects(allowed_projects)?,
+            None => store.list_dead_letters()?,
+        };
+        let telemetry = if allowed.is_some() {
+            None
+        } else {
+            Some((store.wal_telemetry(), store.runtime_manifest().clone()))
+        };
+        let snap = store.read_snapshot(|conn, _ctx| {
+            let row = read_daemon_row_conn(conn)?;
+            let wm = read_watermark_conn(conn, row.stream_id)?;
+            Ok((row, wm))
+        })?;
+        Ok::<_, StoreError>((snap.0, snap.1, dl, telemetry))
+    })
+    .await
+    .map_err(|e| internal_ipc_error(&format!("Join error GetHealth: {e}"), None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
     // Inventaire hors de la fermeture Store et borné dans le temps (ENG-ASYNC-003) :
     // une métadonnée/entrée bloquante ne doit ni retenir le Store ni suspendre l'arrêt.
-    let inventory_task = tokio::task::spawn_blocking(move || {
-        unleash_browser::inventory_local_runtimes(&search_paths)
-    });
-    let browser_runtimes =
-        match tokio::time::timeout(std::time::Duration::from_secs(2), inventory_task).await {
-            Ok(Ok(inv)) => inv,
-            Ok(Err(_)) | Err(_) => unleash_browser::LocalRuntimeInventory {
-                chrome_for_testing: Vec::new(),
-                chromedrivers: Vec::new(),
-                paired_chrome_driver_ready: false,
-                status_note: "Inventaire local navigateur indisponible ou expiré".to_owned(),
-            },
-        };
+    // En portée projet restreinte (`SEC-P2-1`), la télémétrie globale multi-projets reste masquée.
+    let browser_runtimes = if is_scoped {
+        Value::Null
+    } else {
+        let inventory_task = tokio::task::spawn_blocking(move || {
+            unleash_browser::inventory_local_runtimes(&search_paths)
+        });
+        let inv =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), inventory_task).await {
+                Ok(Ok(inv)) => inv,
+                Ok(Err(_)) | Err(_) => unleash_browser::LocalRuntimeInventory {
+                    chrome_for_testing: Vec::new(),
+                    chromedrivers: Vec::new(),
+                    paired_chrome_driver_ready: false,
+                    status_note: "Inventaire local navigateur indisponible ou expiré".to_owned(),
+                },
+            };
+        serde_json::to_value(inv).unwrap_or(Value::Null)
+    };
+
+    let (sqlite_runtime_json, wal_telemetry_json) = match telemetry {
+        Some((wal, manifest)) => (
+            serde_json::to_value(manifest).unwrap_or(Value::Null),
+            json!({
+                "queue_depth": wal.queue_depth,
+                "max_queue_depth_observed": wal.max_queue_depth_observed,
+                "total_submitted": wal.total_submitted,
+                "total_rejected_backpressure": wal.total_rejected_backpressure,
+                "total_rejected_wal_stop": wal.total_rejected_wal_stop,
+                "wal_bytes": wal.wal_bytes,
+                "max_wal_bytes_observed": wal.max_wal_bytes_observed,
+                "passive_checkpoints": wal.passive_checkpoints,
+                "truncate_checkpoints": wal.truncate_checkpoints,
+                "last_checkpoint_frames": wal.last_checkpoint_frames,
+                "active_readers": wal.active_readers,
+                "oldest_reader_age_ms": wal.oldest_reader_age_ms,
+                "expired_readers_terminated": wal.expired_readers_terminated,
+                "reader_neutralization_blocked": wal.reader_neutralization_blocked,
+            }),
+        ),
+        None => (Value::Null, Value::Null),
+    };
 
     let health_status = if matches!(
         mode_mem,
@@ -758,23 +796,8 @@ async fn query_health(
         "dead_letter": dead_letters,
         "dead_letter_count": dead_letters.len(),
         "browser_runtimes": browser_runtimes,
-        "sqlite_runtime": sqlite_manifest,
-        "wal_telemetry": {
-            "queue_depth": wal.queue_depth,
-            "max_queue_depth_observed": wal.max_queue_depth_observed,
-            "total_submitted": wal.total_submitted,
-            "total_rejected_backpressure": wal.total_rejected_backpressure,
-            "total_rejected_wal_stop": wal.total_rejected_wal_stop,
-            "wal_bytes": wal.wal_bytes,
-            "max_wal_bytes_observed": wal.max_wal_bytes_observed,
-            "passive_checkpoints": wal.passive_checkpoints,
-            "truncate_checkpoints": wal.truncate_checkpoints,
-            "last_checkpoint_frames": wal.last_checkpoint_frames,
-            "active_readers": wal.active_readers,
-            "oldest_reader_age_ms": wal.oldest_reader_age_ms,
-            "expired_readers_terminated": wal.expired_readers_terminated,
-            "reader_neutralization_blocked": wal.reader_neutralization_blocked,
-        },
+        "sqlite_runtime": sqlite_runtime_json,
+        "wal_telemetry": wal_telemetry_json,
         "watermark": watermark,
     });
     Ok(QueryResponse {
@@ -1474,20 +1497,46 @@ fn read_watermark_conn(conn: &Connection, stream_id: StreamId) -> Result<EventCu
     ))
 }
 
+fn project_scope_sql_filter(
+    column: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Option<(String, Option<String>)>, StoreError> {
+    match (proj_filter, allowed) {
+        (Some(project), Some(allowed_set)) if !allowed_set.contains(&project) => Ok(None),
+        (Some(project), _) => Ok(Some((format!("{column} = ?1"), Some(project.to_string())))),
+        (None, Some(allowed_set)) if allowed_set.is_empty() => Ok(None),
+        (None, Some(allowed_set)) => {
+            let ids: Vec<String> = allowed_set.iter().map(ToString::to_string).collect();
+            Ok(Some((
+                format!("{column} IN (SELECT value FROM json_each(?1))"),
+                Some(serde_json::to_string(&ids)?),
+            )))
+        }
+        (None, None) => Ok(Some((String::from("?1 IS NULL"), None))),
+    }
+}
+
 fn read_projects_conn(
     conn: &Connection,
     project_filter: Option<ProjectId>,
     allowed_projects: Option<&std::collections::HashSet<ProjectId>>,
 ) -> Result<Vec<Value>, StoreError> {
+    let Some((predicate, scope)) =
+        project_scope_sql_filter("project_id", project_filter, allowed_projects)?
+    else {
+        return Ok(Vec::new());
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT project_id, name, weight, state, revision, created_at_ms
              FROM projects
-             ORDER BY created_at_ms ASC, project_id ASC",
-        )
+             WHERE {predicate}
+             ORDER BY created_at_ms ASC, project_id ASC"
+        ))
         .map_err(StoreError::from_rusqlite)?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([scope], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1502,10 +1551,7 @@ fn read_projects_conn(
     for item in rows {
         let (pid_str, name, weight, state, rev, created_at_ms) =
             item.map_err(StoreError::from_rusqlite)?;
-        let pid = pid_str.parse::<ProjectId>()?;
-        if !project_row_visible(Some(pid), project_filter, allowed_projects) {
-            continue;
-        }
+        let _ = pid_str.parse::<ProjectId>()?;
         out.push(json!({
             "project_id": pid_str,
             "name": name,
@@ -1523,15 +1569,21 @@ fn read_missions_conn(
     project_filter: Option<ProjectId>,
     allowed_projects: Option<&std::collections::HashSet<ProjectId>>,
 ) -> Result<Vec<Value>, StoreError> {
+    let Some((predicate, scope)) =
+        project_scope_sql_filter("project_id", project_filter, allowed_projects)?
+    else {
+        return Ok(Vec::new());
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT mission_id, goal_id, project_id, owner_kind, completion_policy, state, revision
              FROM missions
-             ORDER BY project_id ASC, mission_id ASC",
-        )
+             WHERE {predicate}
+             ORDER BY project_id ASC, mission_id ASC"
+        ))
         .map_err(StoreError::from_rusqlite)?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([scope], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -1547,10 +1599,7 @@ fn read_missions_conn(
     for item in rows {
         let (mid_str, goal_id, pid_str, owner_kind, policy, state, rev) =
             item.map_err(StoreError::from_rusqlite)?;
-        let pid = pid_str.parse::<ProjectId>()?;
-        if !project_row_visible(Some(pid), project_filter, allowed_projects) {
-            continue;
-        }
+        let _ = pid_str.parse::<ProjectId>()?;
         out.push(json!({
             "mission_id": mid_str,
             "goal_id": goal_id,
@@ -2536,21 +2585,39 @@ fn read_overview_projection_conn(
     }))
 }
 
+fn count_scoped_query(
+    conn: &Connection,
+    sql_prefix: &str,
+    has_where: bool,
+    column: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let Some((predicate, scope)) = project_scope_sql_filter(column, proj_filter, allowed)? else {
+        return Ok(0);
+    };
+    let joiner = if has_where { "AND" } else { "WHERE" };
+    let count: i64 = conn.query_row(
+        &format!("{sql_prefix} {joiner} ({predicate})"),
+        [scope],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
 fn count_scoped_projects(
     conn: &Connection,
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<u64, StoreError> {
-    let mut stmt = conn.prepare("SELECT project_id FROM projects")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut count = 0_u64;
-    for item in rows {
-        let pid = item?.parse::<ProjectId>()?;
-        if project_row_visible(Some(pid), proj_filter, allowed) {
-            count = count.saturating_add(1);
-        }
-    }
-    Ok(count)
+    count_scoped_query(
+        conn,
+        "SELECT COUNT(*) FROM projects",
+        false,
+        "project_id",
+        proj_filter,
+        allowed,
+    )
 }
 
 fn count_scoped_goals(
@@ -2558,16 +2625,14 @@ fn count_scoped_goals(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<u64, StoreError> {
-    let mut stmt = conn.prepare("SELECT project_id FROM goals WHERE state = 'active'")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut count = 0_u64;
-    for item in rows {
-        let pid = item?.parse::<ProjectId>()?;
-        if project_row_visible(Some(pid), proj_filter, allowed) {
-            count = count.saturating_add(1);
-        }
-    }
-    Ok(count)
+    count_scoped_query(
+        conn,
+        "SELECT COUNT(*) FROM goals WHERE state = 'active'",
+        true,
+        "project_id",
+        proj_filter,
+        allowed,
+    )
 }
 
 fn count_scoped_missions(
@@ -2575,16 +2640,14 @@ fn count_scoped_missions(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<u64, StoreError> {
-    let mut stmt = conn.prepare("SELECT project_id FROM missions WHERE state = 'active'")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut count = 0_u64;
-    for item in rows {
-        let pid = item?.parse::<ProjectId>()?;
-        if project_row_visible(Some(pid), proj_filter, allowed) {
-            count = count.saturating_add(1);
-        }
-    }
-    Ok(count)
+    count_scoped_query(
+        conn,
+        "SELECT COUNT(*) FROM missions WHERE state = 'active'",
+        true,
+        "project_id",
+        proj_filter,
+        allowed,
+    )
 }
 
 fn count_scoped_runs(
@@ -2592,21 +2655,14 @@ fn count_scoped_runs(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<u64, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT m.project_id
-         FROM workflow_runs r
-         JOIN missions m ON m.mission_id = r.mission_id
-         WHERE r.state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling')",
-    )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut count = 0_u64;
-    for item in rows {
-        let pid = item?.parse::<ProjectId>()?;
-        if project_row_visible(Some(pid), proj_filter, allowed) {
-            count = count.saturating_add(1);
-        }
-    }
-    Ok(count)
+    count_scoped_query(
+        conn,
+        "SELECT COUNT(*) FROM workflow_runs r JOIN missions m ON m.mission_id = r.mission_id WHERE r.state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling')",
+        true,
+        "m.project_id",
+        proj_filter,
+        allowed,
+    )
 }
 
 fn read_pool_capacity_overview(conn: &Connection) -> Result<(u32, u32, u32), StoreError> {
@@ -2642,38 +2698,36 @@ fn read_overview_tasks_conn(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<Vec<OverviewTaskSummary>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT t.task_id, t.contract_version_id, t.scope_id, t.state, t.mission_id, m.project_id
+    let Some((predicate, scope)) = project_scope_sql_filter("m.project_id", proj_filter, allowed)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT t.task_id, t.contract_version_id, t.scope_id, t.state, t.mission_id
          FROM tasks t
          JOIN missions m ON m.mission_id = t.mission_id
-         ORDER BY t.rowid DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
+         WHERE {predicate}
+         ORDER BY t.rowid DESC
+         LIMIT 50"
+    ))?;
+    let rows = stmt.query_map([scope], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for item in rows {
-        let (task_id, contract, scope_id, state, mission_id, proj_s) = item?;
-        let pid = proj_s.parse::<ProjectId>()?;
-        if !project_row_visible(Some(pid), proj_filter, allowed) {
-            continue;
-        }
+        let (task_id, contract, scope_id, state, mission_id) = item?;
         out.push(OverviewTaskSummary {
             task_id,
             title: format!("{contract} ({scope_id})"),
             state,
             mission_id: Some(mission_id),
         });
-        if out.len() >= 50 {
-            break;
-        }
     }
     Ok(out)
 }
@@ -2683,29 +2737,29 @@ fn read_overview_alerts_conn(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<Vec<OverviewAlertSummary>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT alert_id, severity, title, summary, blocking, project_id
+    let Some((predicate, scope)) = project_scope_sql_filter("project_id", proj_filter, allowed)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT alert_id, severity, title, summary, blocking
          FROM alerts
-         WHERE state = 'active'
-         ORDER BY blocking DESC, created_at_ms DESC, alert_id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
+         WHERE state = 'active' AND ({predicate})
+         ORDER BY blocking DESC, created_at_ms DESC, alert_id ASC
+         LIMIT 50"
+    ))?;
+    let rows = stmt.query_map([scope], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for item in rows {
-        let (alert_id, severity, title, message, blocking_i64, proj_opt) = item?;
-        let pid = parse_opt_project_id(proj_opt.as_deref())?;
-        if !project_row_visible(pid, proj_filter, allowed) {
-            continue;
-        }
+        let (alert_id, severity, title, message, blocking_i64) = item?;
         out.push(OverviewAlertSummary {
             alert_id,
             severity,
@@ -2713,9 +2767,6 @@ fn read_overview_alerts_conn(
             message,
             blocking: blocking_i64 != 0,
         });
-        if out.len() >= 50 {
-            break;
-        }
     }
     Ok(out)
 }
@@ -2727,16 +2778,9 @@ fn read_overview_drafts_conn(
     page_req: &OverviewPageRequest<'_>,
     authority_generation: AuthorityGeneration,
 ) -> Result<(Vec<GuidedSetupDraftOverviewItem>, Option<String>), StoreError> {
-    let (predicate, scope) = match (proj_filter, allowed) {
-        (Some(project), Some(allowed)) if !allowed.contains(&project) => {
-            return Ok((Vec::new(), None));
-        }
-        (Some(project), _) => ("project_id = ?1", Some(project.to_string())),
-        (None, Some(allowed)) => (
-            "project_id IN (SELECT value FROM json_each(?1))",
-            Some(serde_json::to_string(allowed)?),
-        ),
-        (None, None) => ("?1 IS NULL", None),
+    let Some((predicate, scope)) = project_scope_sql_filter("project_id", proj_filter, allowed)?
+    else {
+        return Ok((Vec::new(), None));
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT draft_id, name, project_id, template_version_id, state, revision, saved_at_ms
@@ -4673,7 +4717,7 @@ async fn run_readonly_git_stdout_with_timeout(
         .args(args)
         .env_clear()
         .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -4683,7 +4727,7 @@ async fn run_readonly_git_stdout_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"] {
+    for key in ["PATH", "TMPDIR", "TEMP", "TMP"] {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
@@ -7813,5 +7857,45 @@ mod workspace_repository_tests {
     #[test]
     fn t_v2_workspace_repository_corrupt_declarations_are_errors() {
         assert!(workspace_repository_for_root("{broken", "/project/a").is_err());
+    }
+
+    #[test]
+    fn sec_p3_1_git_diff_uses_dev_null_global_config_without_home() {
+        let dir = unleash_testkit::local_test_dir("sec-p3-1-git-cfg").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let init = tokio::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["init", "-q"])
+                .status()
+                .await
+                .unwrap();
+            assert!(init.success());
+
+            let args = [
+                String::from("config"),
+                String::from("--list"),
+                String::from("--show-origin"),
+            ];
+            let (out, truncated) = super::run_readonly_git_stdout_with_timeout(
+                dir.path(),
+                &args,
+                64 * 1024,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(!truncated);
+            let text = String::from_utf8_lossy(&out);
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                assert!(
+                    line.starts_with("file:.git/config\t") || line.starts_with("command line:\t"),
+                    "config git hors dépôt inattendue (HOME/global/system) : {line}"
+                );
+            }
+        });
     }
 }

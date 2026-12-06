@@ -1013,7 +1013,7 @@ fn dispatch_palette_terminal_query(
         if op == OperationName::ReadTerminalLog {
             payload.insert(
                 String::from("after_offset"),
-                Value::from(state.spaces.terminals.log_offset as u64),
+                Value::from(state.spaces.terminals.log_byte_offset),
             );
             payload.insert(String::from("max_bytes"), Value::from(65_536u64));
         }
@@ -1916,6 +1916,7 @@ fn correlate_csv_update(state: &mut TuiState, other: BackendUpdate) -> Option<Ba
             {
                 BackendUpdate::QueryAnswered {
                     operation: OperationName::GetAutomationDataRevision,
+                    project_id,
                     result,
                     watermark,
                 }
@@ -1968,6 +1969,30 @@ fn handle_other_backend_update(
     let Some(other) = correlate_csv_update(state, other) else {
         return;
     };
+    if let BackendUpdate::QueryAnswered {
+        operation,
+        project_id: Some(resp_pid),
+        ..
+    } = &other
+    {
+        let selected = state.spaces.overview.selected_project;
+        let log_for_selected_proc = *operation == OperationName::ReadTerminalLog
+            && selected.is_none()
+            && state
+                .spaces
+                .terminals
+                .processes
+                .get(state.spaces.terminals.selected_process)
+                .is_some_and(|p| p.project_id == Some(*resp_pid));
+        let receipt_lookup = *operation == OperationName::GetCommandReceipt;
+        if !log_for_selected_proc && !receipt_lookup && Some(*resp_pid) != selected {
+            state
+                .spaces
+                .settings
+                .discard_stale_query_expectation(*operation, *resp_pid);
+            return;
+        }
+    }
     if let BackendUpdate::AgentTerminals {
         agent_id,
         project_id,
@@ -2369,6 +2394,7 @@ mod terminal_discovery_tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::ListAgents,
+                project_id: Some(project),
                 result: json!({"items":[
                     {"agent_id":OTHER_AGENT,"name":"Premier"},
                     {"agent_id":VISIBLE_AGENT,"name":"Agent recherché"}
@@ -2437,6 +2463,7 @@ mod terminal_discovery_tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::ListProcesses,
+                project_id: Some(project),
                 result: json!({"items":[{"terminal_id":"project-terminal"}]}),
                 watermark: None,
             },
@@ -2524,6 +2551,7 @@ mod role_version_query_tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::SearchRoles,
+                project_id: Some(project),
                 result: json!({"items":[{
                     "id":"role.contract", "version_id":ROLE_VERSION, "version":3,
                     "namespace":project, "status":"published", "revision":1
@@ -2588,6 +2616,7 @@ mod role_version_query_tests {
                 &mut state,
                 BackendUpdate::QueryAnswered {
                     operation: OperationName::GetRoleVersion,
+                    project_id: Some(project),
                     result,
                     watermark: None,
                 },
@@ -2606,6 +2635,7 @@ mod role_version_query_tests {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::GetRoleVersion,
+                project_id: Some(project),
                 result: with_policy,
                 watermark: None,
             },
@@ -2678,5 +2708,96 @@ mod csv_validation_query_tests {
         ] {
             assert!(output.contains(expected), "{expected}: {output}");
         }
+    }
+
+    #[test]
+    fn bug_p1_11_stale_project_query_ignored_and_overview_switch_clears_dependent_spaces() {
+        let mut state = TuiState::new(crate::terminal::TerminalCapabilities::default());
+        let project_a = unleash_domain::ProjectId::from_u128(0x1111_0001);
+        let project_b = unleash_domain::ProjectId::from_u128(0x2222_0002);
+        apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::GetStateSnapshot,
+                project_id: None,
+                result: serde_json::json!({
+                    "daemon": {"mode": "ready"},
+                    "projects": [
+                        {"project_id": project_a, "name": "Alpha", "state": "active", "revision": 1},
+                        {"project_id": project_b, "name": "Beta", "state": "active", "revision": 1}
+                    ],
+                    "missions": []
+                }),
+                watermark: None,
+            },
+        );
+        assert_eq!(state.spaces.overview.selected_project, Some(project_a));
+
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListConversations,
+                project_id: Some(project_a),
+                result: serde_json::json!({
+                    "items": [{"thread_id": "conv-alpha", "title": "Fil Alpha", "state": "open"}]
+                }),
+                watermark: None,
+            },
+        );
+        assert_eq!(state.spaces.conversations.threads.len(), 1);
+
+        let (tx, _rx) = mpsc::channel(16);
+        state.active_space = Space::Overview;
+        handle_terminal_event(
+            &mut state,
+            Event::Key(KeyEvent::from(KeyCode::Down)),
+            Some(&tx),
+        );
+        assert_eq!(state.spaces.overview.selected_project, Some(project_b));
+        assert!(
+            state.spaces.conversations.threads.is_empty(),
+            "changer de projet depuis Overview doit vider le cache Conversations de l'ancien projet"
+        );
+
+        let stale_agent = "00000000-0000-4000-8000-0000000000aa";
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListAgents,
+                project_id: Some(project_a),
+                result: serde_json::json!({
+                    "items": [{"agent_id": stale_agent, "name": "Agent Alpha périmé"}]
+                }),
+                watermark: None,
+            },
+        );
+        assert!(
+            state.spaces.agents.entries.is_empty(),
+            "une réponse tardive scopée à project_a doit être écartée après bascule vers project_b"
+        );
+
+        let fresh_agent = "00000000-0000-4000-8000-0000000000bb";
+        apply_backend_update(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListAgents,
+                project_id: Some(project_b),
+                result: serde_json::json!({
+                    "items": [{"agent_id": fresh_agent, "name": "Agent Beta actif"}]
+                }),
+                watermark: None,
+            },
+        );
+        assert_eq!(state.spaces.agents.entries.len(), 1);
+        assert_eq!(
+            state
+                .spaces
+                .agents
+                .entries
+                .first()
+                .map(|e| e.agent_id.as_str()),
+            Some(fresh_agent)
+        );
     }
 }

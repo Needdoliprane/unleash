@@ -200,20 +200,27 @@ fn responses_usage(outcome: &OpenAiOutcome) -> (Option<ProbeUsage>, bool) {
 
 /// Compteurs d'un flux `Anthropic Messages` ; déjà disjoints des catégories de cache sur le fil.
 /// Ce dialecte ne rapporte pas de compteur de raisonnement : il reste absent, jamais zéro.
-fn messages_usage(outcome: &AnthropicOutcome) -> ProbeUsage {
+fn messages_usage(outcome: &AnthropicOutcome) -> Option<ProbeUsage> {
     let usage = match outcome {
         AnthropicOutcome::Success { usage, .. }
         | AnthropicOutcome::Refusal { usage, .. }
         | AnthropicOutcome::Truncated { usage, .. }
         | AnthropicOutcome::InvalidSchema { usage, .. } => usage,
     };
-    ProbeUsage {
+    if usage.input.is_none()
+        && usage.cache_read.is_none()
+        && usage.cache_creation.is_none()
+        && usage.output.is_none()
+    {
+        return None;
+    }
+    Some(ProbeUsage {
         input: usage.input,
         cached_input: usage.cache_read,
         cache_write: usage.cache_creation,
         output: usage.output,
         reasoning: None,
-    }
+    })
 }
 
 /// Décodeur borné du dialecte de la sonde.
@@ -287,7 +294,7 @@ impl Decoder {
                             crate::anthropic_transport::output_value(&outcome),
                             terminal_kind,
                             reported_model,
-                            Some(messages_usage(&outcome)),
+                            messages_usage(&outcome),
                             false,
                         )
                     })

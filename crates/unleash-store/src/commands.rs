@@ -3450,7 +3450,15 @@ fn apply_command_mutation(
                 outcome,
                 ReconcileOutcome::ConfirmedSuccess | ReconcileOutcome::ConfirmedFailureNoEffect
             ) {
-                reconcile_action_domain_resources_tx(tx, config, now_ms, *action_id, *outcome)?;
+                reconcile_action_domain_resources_tx(
+                    tx,
+                    config,
+                    now_ms,
+                    *action_id,
+                    *outcome,
+                    reason,
+                    generated_events,
+                )?;
             }
             Ok(new_rev)
         }
@@ -3488,6 +3496,30 @@ fn apply_command_mutation(
                 *action_id,
                 IntegrationPublicationResolution::Disposition(*disposition),
             )?;
+            if matches!(
+                disposition,
+                ActionOutcomeDisposition::AbandonEffect
+                    | ActionOutcomeDisposition::ExternalEffectConfirmedByEvidence
+            ) {
+                let confirmed_success = matches!(
+                    disposition,
+                    ActionOutcomeDisposition::ExternalEffectConfirmedByEvidence
+                );
+                let transport_state = if confirmed_success {
+                    "effect_observed"
+                } else {
+                    "abandoned_effect"
+                };
+                reconcile_conversation_turn_resources_tx(
+                    tx,
+                    now_ms,
+                    *action_id,
+                    confirmed_success,
+                    transport_state,
+                    reason,
+                    generated_events,
+                )?;
+            }
             Ok(new_rev)
         }
         CommandMutation::ResolveActionApproval {
@@ -3714,12 +3746,34 @@ enum IntegrationPublicationResolution {
     Disposition(ActionOutcomeDisposition),
 }
 
+fn reconcile_conversation_turn_resources_tx(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    action_id: ActionId,
+    confirmed_success: bool,
+    transport_state: &str,
+    reason: &str,
+    generated_events: &mut Vec<EventAppendSpec>,
+) -> Result<(), StoreError> {
+    crate::conversation_turns::lifecycle::reconcile_action_turn_tx(
+        tx,
+        now_ms,
+        action_id,
+        confirmed_success,
+        transport_state,
+        reason,
+        generated_events,
+    )
+}
+
 fn reconcile_action_domain_resources_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     action_id: ActionId,
     outcome: ReconcileOutcome,
+    reason: &str,
+    generated_events: &mut Vec<EventAppendSpec>,
 ) -> Result<(), StoreError> {
     let (transport_state, release_budget_no_effect) = match outcome {
         ReconcileOutcome::ConfirmedSuccess => (Some("effect_observed"), false),
@@ -3739,6 +3793,15 @@ fn reconcile_action_domain_resources_tx(
         now_ms,
         action_id,
         IntegrationPublicationResolution::Reconcile(outcome),
+    )?;
+    reconcile_conversation_turn_resources_tx(
+        tx,
+        now_ms,
+        action_id,
+        outcome == ReconcileOutcome::ConfirmedSuccess,
+        transport_state.unwrap_or("outcome_unknown"),
+        reason,
+        generated_events,
     )
 }
 

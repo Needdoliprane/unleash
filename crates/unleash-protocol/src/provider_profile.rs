@@ -387,6 +387,55 @@ fn bounded_text(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 
+/// Returns `true` when an IP address belongs to link-local/IMDS (`169.254.0.0/16`, `fe80::/10`),
+/// multicast, broadcast, unspecified (`0.0.0.0`, `::`), or an IPv4-mapped/compatible wrapper
+/// around one of those ranges.
+#[must_use]
+pub const fn is_forbidden_remote_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_remote_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_forbidden_remote_ipv6(v6),
+    }
+}
+
+const fn is_forbidden_remote_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_multicast() || ip.is_unspecified() || ip.is_broadcast()
+}
+
+const fn is_forbidden_remote_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let mapped_forbidden = match ip.to_ipv4_mapped() {
+        Some(v4) => is_forbidden_remote_ipv4(v4),
+        None => false,
+    };
+    let compat_forbidden = if let Some(v4) = ip.to_ipv4() {
+        !ip.is_loopback() && is_forbidden_remote_ipv4(v4)
+    } else {
+        false
+    };
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || mapped_forbidden
+        || compat_forbidden
+}
+
+/// Returns `true` when an IPv4/IPv6 address is loopback (`127.0.0.0/8`, `::1`, or mapped loopback).
+#[must_use]
+pub const fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || match v6.to_ipv4_mapped() {
+                    Some(v4) => v4.is_loopback(),
+                    None => false,
+                }
+        }
+    }
+}
+
 // Vérification uniquement structurelle. Placement, TLS, DNS et autorisation sont serveur.
 fn endpoint_shape(s: &str) -> bool {
     if !s.is_ascii()
@@ -424,6 +473,11 @@ fn endpoint_shape(s: &str) -> bool {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.port() != Some(0)
+            && !match url.host() {
+                Some(url::Host::Ipv4(ip)) => is_forbidden_remote_ip(std::net::IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => is_forbidden_remote_ip(std::net::IpAddr::V6(ip)),
+                Some(url::Host::Domain(_)) | None => false,
+            }
             && (url.scheme() == "https"
                 || match url.host() {
                     Some(url::Host::Domain(name)) => name == "localhost",

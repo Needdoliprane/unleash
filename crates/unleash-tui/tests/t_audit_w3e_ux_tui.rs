@@ -132,6 +132,7 @@ fn connected_state(caps: TerminalCapabilities) -> TuiState {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: json!({
                 "daemon": {
                     "authority_generation": AuthorityGeneration::from_u128(LINEAGE).to_string(),
@@ -303,6 +304,7 @@ fn v1_05_ascii_mode_zero_unicode_box_drawing_preserving_french_business_text() {
             &mut state,
             BackendUpdate::QueryAnswered {
                 operation: OperationName::ListProcesses,
+                project_id: None,
                 result: json!({
                     "processes": [{
                         "terminal_id": Uuid::from_u128(0xABCD_0001).to_string(),
@@ -415,6 +417,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Rapprocher deux fichiers CSV",
@@ -483,6 +486,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": val_id.to_string(),
                 "draft_id": draft_id.to_string(),
@@ -505,6 +509,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -582,6 +587,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetOverview,
+            project_id: None,
             result: json!({
                 "mode": "ready",
                 "effective_isolation_mode": "strict",
@@ -649,6 +655,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": saved_b_id.to_string(),
                 "name": "Brouillon sauvegardé B",
@@ -704,6 +711,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": draft_id.to_string(),
                 "name": "Nom serveur concurrent",
@@ -738,6 +746,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetOverview,
+            project_id: None,
             result: json!({
                 "mode": "ready",
                 "active_slots": 0,
@@ -767,6 +776,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": cold_id.to_string(),
                 "name": "Brouillon froid validé",
@@ -812,6 +822,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": cold_val_id.to_string(),
                 "draft_id": cold_id.to_string(),
@@ -847,6 +858,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": cold_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -913,6 +925,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": reval_id.to_string(),
                 "draft_id": cold_id.to_string(),
@@ -957,6 +970,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold_prev,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetOverview,
+            project_id: None,
             result: json!({
                 "mode": "ready",
                 "active_slots": 0,
@@ -985,6 +999,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold_prev,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupDraft,
+            project_id: None,
             result: json!({
                 "draft_id": cold_prev_id.to_string(),
                 "name": "Brouillon froid prévisualisé",
@@ -1020,6 +1035,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold_prev,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetGuidedSetupValidation,
+            project_id: None,
             result: json!({
                 "validation_id": cold_prev_val_id.to_string(),
                 "draft_id": cold_prev_id.to_string(),
@@ -1051,6 +1067,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         &mut cold_prev,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetSetupPreview,
+            project_id: None,
             result: json!({
                 "draft_id": cold_prev_id.to_string(),
                 "template_id": "template.reconcile-csv",
@@ -1128,6 +1145,7 @@ fn v2_71_terminal_discovery_preserves_the_list_and_refreshes_expired_control() {
             state,
             BackendUpdate::QueryAnswered {
                 operation,
+                project_id: None,
                 result,
                 watermark: Some(cursor(sequence)),
             },
@@ -1221,6 +1239,7 @@ fn v2_71_terminal_snapshot_does_not_replace_the_observed_process_list() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProcesses,
+            project_id: None,
             result: json!({"items":[{
                 "terminal_id":terminal_id, "process_run_uuid":run_id, "state":"live",
                 "project_id":project, "resource_fence":4, "next_input_seq":7,
@@ -1235,6 +1254,7 @@ fn v2_71_terminal_snapshot_does_not_replace_the_observed_process_list() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetStateSnapshot,
+            project_id: None,
             result: json!({"terminals":{"items":[{
                 "terminal_id":terminal_id, "process_run_uuid":run_id, "project_id":project,
                 "terminal_state":"ready", "process_state":"live", "lease_state":"held",
@@ -1261,6 +1281,7 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProcesses,
+            project_id: None,
             result: json!({
                 "processes": [{
                     "terminal_id": term_id.to_string(),
@@ -1293,6 +1314,7 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::DiscoverTerminals,
+            project_id: None,
             result: json!({
                 "items": [{
                     "terminal_id": term_id.to_string(),
@@ -1435,6 +1457,7 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetBackupManifest,
+            project_id: None,
             result: json!({
                 "backup_id": backup_1.to_string(),
                 "lineage_status": "current",
@@ -1455,6 +1478,7 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetBackupManifest,
+            project_id: None,
             result: json!({
                 "backup_id": backup_2.to_string(),
                 "lineage_status": "historical",
@@ -1642,6 +1666,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListGoals,
+            project_id: None,
             result: json!({
                 "items": [{
                     "goal_id": goal_id.to_string(),
@@ -1677,6 +1702,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetProject,
+            project_id: None,
             result: json!({
                 "project_id": Uuid::from_u128(PROJECT_A).to_string(),
                 "name": "Projet Principal",
@@ -1795,6 +1821,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetProject,
+            project_id: None,
             result: json!({
                 "project_id": Uuid::from_u128(PROJECT_A).to_string(),
                 "name": "Nom Concurrent Serveur",
@@ -1883,6 +1910,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::InspectRecovery,
+            project_id: None,
             result: json!({
                 "daemon_mode": "ready",
                 "storage_corrupt": false,
@@ -1947,6 +1975,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::InspectRecovery,
+            project_id: None,
             result: json!({
                 "daemon_mode": "ready",
                 "storage_corrupt": false,
@@ -2017,6 +2046,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ReadGuardHealth,
+            project_id: None,
             result: json!({
                 "guard_mode": "guard_optional",
                 "guard_mapping_profile": "unverified",
@@ -2248,6 +2278,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListConnectorAccounts,
+            project_id: None,
             result: json!({
                 "accounts": [
                     {
@@ -2458,6 +2489,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProcesses,
+            project_id: None,
             result: json!({
                 "processes": [
                     { "terminal_id": term_1.to_string(), "process_run_uuid": term_1.to_string(), "state": "running", "revision": 1 },
@@ -2478,6 +2510,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListProcesses,
+            project_id: None,
             result: json!({
                 "processes": [
                     { "terminal_id": term_2.to_string(), "process_run_uuid": term_2.to_string(), "state": "running", "revision": 3 },
@@ -2549,6 +2582,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::GetRun,
+            project_id: None,
             result: json!({
                 "run_id": run_id.to_string(),
                 "project_id": ProjectId::from_u128(PROJECT_A).to_string(),
@@ -2589,6 +2623,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::SearchEvents,
+            project_id: None,
             result: json!({
                 "items": [
                     {

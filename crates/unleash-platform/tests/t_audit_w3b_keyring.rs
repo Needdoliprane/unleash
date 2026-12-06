@@ -229,7 +229,7 @@ impl KeyringCommandRunner for MockOsKeyringRunner {
                     stderr: b"unknown security command".to_vec(),
                 }),
             }
-        } else if program == "secret-tool" {
+        } else if program == "/usr/bin/secret-tool" || program == "/bin/secret-tool" {
             let subcmd = owned_args.first().map_or("", String::as_str);
             let service = parse_attr_value(&owned_args, "service").unwrap_or_default();
             let account = parse_attr_value(&owned_args, "account").unwrap_or_default();
@@ -402,7 +402,11 @@ fn t_audit_w3b_linux_secret_tool_stdin_dbus_required_and_roundtrip() {
     assert_eq!(keyring.load(&sref).unwrap().expose_secret(), CANARY);
 
     for call in runner.calls() {
-        assert_eq!(call.program, "secret-tool");
+        assert!(
+            call.program == "/usr/bin/secret-tool" || call.program == "/bin/secret-tool",
+            "binaire secret-tool non absolu : {}",
+            call.program
+        );
         assert!(!call.args.iter().any(|a| a.contains(CANARY)));
         assert_eq!(
             call.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),

@@ -1203,3 +1203,68 @@ async fn t_f012_010_wire_explicit_context_uses_store_false_and_no_continuation()
     assert!(wire_body.contains("Hello explicit."));
     Ok(())
 }
+
+#[tokio::test]
+async fn sec_p2_3_and_bug_p1_1_transport_route_and_dns_resolver_hardening() -> TestResult {
+    use reqwest::dns::Resolve as _;
+
+    for bad in [
+        "https://169.254.169.254/v1/responses",
+        "https://[fe80::1]/v1/responses",
+        "https://[::ffff:169.254.169.254]/v1/responses",
+        "https://224.0.0.1/v1/responses",
+        "https://[ff02::1]/v1/responses",
+        "https://0.0.0.0/v1/responses",
+        "https://[::]/v1/responses",
+        "https://255.255.255.255/v1/responses",
+    ] {
+        assert!(
+            crate::transport::parse_https_route(bad, "/v1/responses", "gpt-6.1-sol").is_err(),
+            "route interdite acceptée: {bad}"
+        );
+    }
+
+    let prod_resolver = crate::transport::RemoteHttpsDnsResolver {
+        allow_loopback: false,
+    };
+    for forbidden_name in [
+        "127.0.0.1",
+        "::1",
+        "169.254.169.254",
+        "fe80::1",
+        "::ffff:169.254.169.254",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+    ] {
+        let name = forbidden_name
+            .parse::<reqwest::dns::Name>()
+            .map_err(|_| format!("invalid test DNS name {forbidden_name}"))?;
+        assert!(
+            prod_resolver.resolve(name).await.is_err(),
+            "résolveur prod ne doit pas autoriser {forbidden_name}"
+        );
+    }
+
+    let fixture_resolver = crate::transport::RemoteHttpsDnsResolver {
+        allow_loopback: true,
+    };
+    let loopback_ok = "127.0.0.1"
+        .parse::<reqwest::dns::Name>()
+        .map_err(|_| "invalid loopback")?;
+    let addrs: Vec<_> = fixture_resolver
+        .resolve(loopback_ok)
+        .await
+        .map_err(|err| format!("dns resolve failed: {err}"))?
+        .collect();
+    assert_eq!(addrs.len(), 1);
+    let imds_blocked = "169.254.169.254"
+        .parse::<reqwest::dns::Name>()
+        .map_err(|_| "invalid imds")?;
+    assert!(fixture_resolver.resolve(imds_blocked).await.is_err());
+
+    // BUG-P1-1 : https_client_builder accepte un délai > 10 s dans la borne 60 s sans couper à 10 s.
+    let _client = crate::transport::https_client_builder(45_000).build()?;
+    Ok(())
+}

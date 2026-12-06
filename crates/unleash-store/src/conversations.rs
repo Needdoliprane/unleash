@@ -1345,7 +1345,8 @@ fn upsert_conversation_tx(
     let existing = tx
         .query_row(
             "SELECT conversation_id, project_id, mission_id, subject_kind, subject_id,
-                    title, participants_json, state, revision, created_at_ms, updated_at_ms
+                    title, participants_json, state, revision, created_at_ms, updated_at_ms,
+                    '' AS last_message_preview
                FROM conversations
               WHERE conversation_id = ?1",
             [conv_id.to_string()],
@@ -2325,19 +2326,25 @@ fn read_conversation_conn(
 ) -> Result<ConversationRecord, StoreError> {
     let row = conn
         .query_row(
-            "SELECT conversation_id, project_id, mission_id, subject_kind, subject_id,
-                    title, participants_json, state, revision, created_at_ms, updated_at_ms
-               FROM conversations
-              WHERE conversation_id = ?1",
+            "SELECT c.conversation_id, c.project_id, c.mission_id, c.subject_kind, c.subject_id,
+                    c.title, c.participants_json, c.state, c.revision, c.created_at_ms, c.updated_at_ms,
+                    COALESCE(
+                        (
+                            SELECT substr(m.body_text, 1, 160)
+                              FROM conversation_messages m
+                             WHERE m.conversation_id = c.conversation_id
+                             ORDER BY m.created_at_ms DESC, m.rowid DESC
+                             LIMIT 1
+                        ),
+                        ''
+                    ) AS last_message_preview
+               FROM conversations c
+              WHERE c.conversation_id = ?1",
             [conversation_id.to_string()],
             map_conversation_row,
         )
         .optional()?;
-    let mut record = row.ok_or_else(|| {
-        StoreError::NotFound(format!("conversation {conversation_id} introuvable"))
-    })?;
-    record.last_message_preview = conversation_preview(conn, conversation_id)?;
-    Ok(record)
+    row.ok_or_else(|| StoreError::NotFound(format!("conversation {conversation_id} introuvable")))
 }
 
 fn read_conversation_detail_conn(
@@ -2404,25 +2411,32 @@ fn list_conversations_conn(
         |r| r.get(0),
     )?;
     let mut stmt = conn.prepare(
-        "SELECT conversation_id, project_id, mission_id, subject_kind, subject_id,
-                title, participants_json, state, revision, created_at_ms, updated_at_ms
-           FROM conversations
-          WHERE (?1 IS NULL OR project_id = ?1)
-            AND (?2 IS NULL OR mission_id = ?2)
-            AND (?3 IS NULL OR subject_kind = ?3)
-            AND (?4 IS NULL OR state = ?4)
-          ORDER BY updated_at_ms DESC, conversation_id ASC
+        "SELECT c.conversation_id, c.project_id, c.mission_id, c.subject_kind, c.subject_id,
+                c.title, c.participants_json, c.state, c.revision, c.created_at_ms, c.updated_at_ms,
+                COALESCE(
+                    (
+                        SELECT substr(m.body_text, 1, 160)
+                          FROM conversation_messages m
+                         WHERE m.conversation_id = c.conversation_id
+                         ORDER BY m.created_at_ms DESC, m.rowid DESC
+                         LIMIT 1
+                    ),
+                    ''
+                ) AS last_message_preview
+           FROM conversations c
+          WHERE (?1 IS NULL OR c.project_id = ?1)
+            AND (?2 IS NULL OR c.mission_id = ?2)
+            AND (?3 IS NULL OR c.subject_kind = ?3)
+            AND (?4 IS NULL OR c.state = ?4)
+          ORDER BY c.updated_at_ms DESC, c.conversation_id ASC
           LIMIT ?5 OFFSET ?6",
     )?;
-    let mut items = stmt
+    let items = stmt
         .query_map(
             params![proj, miss, subj, query.state, limit, offset],
             map_conversation_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    for item in &mut items {
-        item.last_message_preview = conversation_preview(conn, item.conversation_id)?;
-    }
     let next_offset = compute_next_offset(offset, items.len(), total);
     Ok(ConversationPage {
         items,
@@ -2729,13 +2743,6 @@ fn latest_assignment_epoch_conn(
     Ok(val.map(|v| u64::try_from(v).unwrap_or(0)))
 }
 
-fn conversation_preview(conn: &Connection, conversation: Uuid) -> Result<String, StoreError> {
-    Ok(conn.query_row(
-        "SELECT substr(body_text,1,160) FROM conversation_messages WHERE conversation_id=?1 ORDER BY created_at_ms DESC,rowid DESC LIMIT 1",
-        [conversation.to_string()], |row| row.get::<_,String>(0)
-    ).optional()?.unwrap_or_default())
-}
-
 fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
     let id_str: String = row.get(0)?;
     let proj_opt: Option<String> = row.get(1)?;
@@ -2769,7 +2776,7 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
     })?;
 
     Ok(ConversationRecord {
-        last_message_preview: String::new(),
+        last_message_preview: row.get(11)?,
         conversation_id,
         project_id,
         mission_id,

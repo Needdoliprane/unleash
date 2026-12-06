@@ -369,7 +369,7 @@ pub(super) async fn wait_and_admit_local_ollama(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &mut GenerationActivity,
+    activity: &GenerationActivity,
 ) -> Result<Option<unleash_store::ManagedGenerationAdmission>, decision::GenerationDecisionError> {
     let mut changes = state.subscriptions.observe_internal();
     let mut draining = state.drain_started_tx.subscribe();
@@ -408,7 +408,6 @@ pub(super) async fn wait_and_admit_local_ollama(
                     &mut draining,
                     &mut changes,
                     deadline,
-                    activity,
                 )
                 .await
                 {
@@ -419,8 +418,7 @@ pub(super) async fn wait_and_admit_local_ollama(
                 consecutive_conflicts = consecutive_conflicts.saturating_add(1);
                 if consecutive_conflicts <= 4 {
                     tokio::task::yield_now().await;
-                } else if !decision::wait_for_retry_backoff_or_drain(&mut draining, activity).await
-                {
+                } else if !decision::wait_for_retry_backoff_or_drain(&mut draining).await {
                     return Ok(None);
                 }
             }
@@ -429,7 +427,7 @@ pub(super) async fn wait_and_admit_local_ollama(
                 | unleash_store::StoreError::Backpressure { .. }
                 | unleash_store::StoreError::ReadTimeout { .. },
             ) => {
-                if !decision::wait_for_retry_backoff_or_drain(&mut draining, activity).await {
+                if !decision::wait_for_retry_backoff_or_drain(&mut draining).await {
                     return Ok(None);
                 }
             }

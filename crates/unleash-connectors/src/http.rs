@@ -2,14 +2,19 @@
 //! Socle HTTP interne partagé : client `reqwest` (`rustls`, sans redirection ni retry caché),
 //! streaming borné avec `SHA-256` à la volée, lecture `Retry-After` et classification d'erreurs.
 
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, RETRY_AFTER};
 use sha2::{Digest, Sha256};
 use unleash_domain::{Sha256Digest, TimestampMs};
 use url::Url;
 
-use crate::policy::{EndpointSecurityPolicy, HttpTimeouts, redact_url};
+use crate::policy::{
+    EndpointSecurityPolicy, HttpTimeouts, is_forbidden_ipv4, is_forbidden_ipv6, redact_url,
+};
 use crate::types::{ConnectorError, ConnectorProvider, ConnectorSecret};
 
 /// Taille maximale des réponses JSON de métadonnées ou OAuth (2 MiB).
@@ -21,11 +26,44 @@ pub(crate) enum RequestMode {
     Write { operation: &'static str },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StrictHttpsDnsResolver;
+
+impl Resolve for StrictHttpsDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<SocketAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((trimmed, 0)).await?.collect()
+            };
+            let allowed: Vec<SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| match addr.ip() {
+                    IpAddr::V4(v4) => !is_forbidden_ipv4(v4),
+                    IpAddr::V6(v6) => !is_forbidden_ipv6(v6),
+                })
+                .collect();
+            if allowed.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "résolution DNS refusée par la politique SSRF StrictHttps",
+                ));
+                return Err(err);
+            }
+            let addrs: Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 pub(crate) fn build_client(
     security: EndpointSecurityPolicy,
     timeouts: HttpTimeouts,
 ) -> Result<reqwest::Client, ConnectorError> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_rustls()
         .https_only(matches!(security, EndpointSecurityPolicy::StrictHttps))
         .no_proxy()
@@ -33,7 +71,11 @@ pub(crate) fn build_client(
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_millis(timeouts.connect_ms.max(1)))
         .read_timeout(Duration::from_millis(timeouts.read_ms.max(1)))
-        .timeout(Duration::from_millis(timeouts.total_ms.max(1)))
+        .timeout(Duration::from_millis(timeouts.total_ms.max(1)));
+    if matches!(security, EndpointSecurityPolicy::StrictHttps) {
+        builder = builder.dns_resolver(Arc::new(StrictHttpsDnsResolver));
+    }
+    builder
         .build()
         .map_err(|_| ConnectorError::InvalidConfiguration {
             reason: "impossible de construire le client HTTP TLS".to_owned(),
@@ -584,5 +626,39 @@ mod tests {
             classify_403(ConnectorProvider::Notion, notion_revoked, None),
             ConnectorError::AccessRevoked { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn sec_p2_2_strict_https_dns_resolver_blocks_ssrf_and_rebinding_ips() {
+        for forbidden in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let name = forbidden
+                .parse::<Name>()
+                .expect("nom DNS de test syntaxiquement valide");
+            assert!(
+                StrictHttpsDnsResolver.resolve(name).await.is_err(),
+                "StrictHttpsDnsResolver aurait dû rejeter {forbidden}"
+            );
+        }
+
+        let public_ip = "93.184.216.34".parse::<Name>().expect("IP publique");
+        let resolved: Vec<SocketAddr> = StrictHttpsDnsResolver
+            .resolve(public_ip)
+            .await
+            .expect("IP publique autorisée")
+            .collect();
+        assert_eq!(resolved.len(), 1);
     }
 }

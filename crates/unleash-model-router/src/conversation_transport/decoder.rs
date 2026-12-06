@@ -303,8 +303,46 @@ impl CompletionStream {
         let _ = (chunk.created, chunk.system_fingerprint, chunk.service_tier);
         self.id = Some(chunk.id);
         self.model = Some(chunk.model);
+        for choice in chunk.choices {
+            if self.terminal.is_some()
+                || choice.index != 0
+                || choice.logprobs.is_some()
+                || choice
+                    .delta
+                    .role
+                    .as_deref()
+                    .is_some_and(|r| r != "assistant")
+            {
+                return Err(StreamError::InvalidEvent);
+            }
+            if let Some(value) = choice.delta.content {
+                self.text.push_str(&value);
+            }
+            if let Some(value) = choice.delta.refusal {
+                self.refusal.push_str(&value);
+            }
+            if self.text.len().saturating_add(self.refusal.len())
+                > super::MAX_CONVERSATION_RESPONSE_BYTES
+            {
+                return Err(StreamError::LimitExceeded);
+            }
+            if let Some(reason) = choice.finish_reason {
+                self.terminal = Some(match reason.as_str() {
+                    "stop" => {
+                        if self.refusal.is_empty() {
+                            ConversationTerminal::Complete
+                        } else {
+                            ConversationTerminal::Refusal
+                        }
+                    }
+                    "length" => ConversationTerminal::Truncated,
+                    "content_filter" => ConversationTerminal::Refusal,
+                    _ => return Err(StreamError::InvalidEvent),
+                });
+            }
+        }
         if let Some(u) = chunk.usage {
-            if self.usage_seen || self.terminal.is_none() || !chunk.choices.is_empty() {
+            if self.usage_seen || self.terminal.is_none() {
                 return Err(StreamError::InvalidEvent);
             }
             self.usage_seen = true;
@@ -344,44 +382,6 @@ impl CompletionStream {
                 });
             }
         }
-        for choice in chunk.choices {
-            if self.terminal.is_some()
-                || choice.index != 0
-                || choice.logprobs.is_some()
-                || choice
-                    .delta
-                    .role
-                    .as_deref()
-                    .is_some_and(|r| r != "assistant")
-            {
-                return Err(StreamError::InvalidEvent);
-            }
-            if let Some(value) = choice.delta.content {
-                self.text.push_str(&value);
-            }
-            if let Some(value) = choice.delta.refusal {
-                self.refusal.push_str(&value);
-            }
-            if self.text.len().saturating_add(self.refusal.len())
-                > super::MAX_CONVERSATION_RESPONSE_BYTES
-            {
-                return Err(StreamError::LimitExceeded);
-            }
-            if let Some(reason) = choice.finish_reason {
-                self.terminal = Some(match reason.as_str() {
-                    "stop" => {
-                        if self.refusal.is_empty() {
-                            ConversationTerminal::Complete
-                        } else {
-                            ConversationTerminal::Refusal
-                        }
-                    }
-                    "length" => ConversationTerminal::Truncated,
-                    "content_filter" => ConversationTerminal::Refusal,
-                    _ => return Err(StreamError::InvalidEvent),
-                });
-            }
-        }
         Ok(())
     }
     fn finish(mut self) -> Result<ConversationOutcome, StreamError> {
@@ -404,5 +404,39 @@ impl CompletionStream {
             usage_incoherent: self.incoherent,
             locality: DataLocality::ApprovedRemote,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug_p0_3_accepts_final_chat_chunk_carrying_both_finish_reason_and_usage()
+    -> Result<(), StreamError> {
+        let sse = concat!(
+            "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Bonjour\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut progress = ProgressDecoder::new(ConversationDialect::OpenaiChatCompletions)?;
+        progress.push(sse.as_bytes())?;
+        assert!(progress.observed_content());
+
+        let outcome = decode(ConversationDialect::OpenaiChatCompletions, sse.as_bytes())?;
+        assert_eq!(outcome.terminal, ConversationTerminal::Complete);
+        assert_eq!(outcome.text, "Bonjour");
+        assert!(!outcome.usage_incoherent);
+        assert_eq!(
+            outcome.usage,
+            Some(ConversationUsage {
+                input: Some(10),
+                cached_input: Some(2),
+                cache_write: None,
+                output: Some(5),
+                reasoning: None,
+            })
+        );
+        Ok(())
     }
 }

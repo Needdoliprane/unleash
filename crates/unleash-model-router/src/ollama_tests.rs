@@ -141,8 +141,72 @@ fn t_f012_014_ollama_rejects_pairing_and_trailing_data() -> Result<(), StreamErr
     }
     let mut decoded = OllamaStream::new(MODEL, BTreeMap::new())?;
     decoded.push(terminal.as_bytes())?;
-    assert_eq!(decoded.push(b"\n"), Err(StreamError::InvalidEvent));
+    assert_eq!(decoded.push(b"\n"), Ok(()));
+    assert_eq!(decoded.push(b"   \r\n"), Ok(()));
+    assert_eq!(
+        decoded.push(b"{\"done\":false}\n"),
+        Err(StreamError::InvalidEvent)
+    );
     assert_eq!(decoded.finish(), Err(StreamError::InvalidEvent));
+    Ok(())
+}
+
+#[test]
+fn bug_p1_2_ollama_tolerates_load_unload_missing_reason_and_tracks_thinking_progress()
+-> Result<(), StreamError> {
+    // 1. `thinking` tokens mark observed_content without leaking into final text.
+    let mut stream = OllamaStream::new(MODEL, BTreeMap::new())?;
+    let think_chunk = chat(
+        &json!({"role":"assistant","content":"","thinking":"step 1"}),
+        None,
+    );
+    stream.push(think_chunk.as_bytes())?;
+    assert!(stream.observed_content());
+    let done_no_reason = json!({
+        "model": MODEL,
+        "created_at": "2026-11-18T00:00:00Z",
+        "message": {"role": "assistant", "content": "final"},
+        "done": true
+    })
+    .to_string()
+        + "\n";
+    stream.push(done_no_reason.as_bytes())?;
+    stream.push(b"\n\r\n")?;
+    assert_eq!(
+        stream.finish()?,
+        OllamaOutcome::Completed {
+            text: String::from("final"),
+            tools: vec![],
+            usage: Usage {
+                input: None,
+                output: None,
+                cache: None,
+                reasoning: None,
+            },
+            durations: None,
+        }
+    );
+
+    // 2. `done_reason` "load" and "unload" accepted cleanly.
+    for reason in ["load", "unload"] {
+        let mut s = OllamaStream::new(MODEL, BTreeMap::new())?;
+        let frame = chat(&json!({"role":"assistant","content":"ok"}), Some(reason));
+        s.push(frame.as_bytes())?;
+        assert!(matches!(s.finish()?, OllamaOutcome::Completed { text, .. } if text == "ok"));
+    }
+
+    // 3. Invariant preserved: `done: false` with a `done_reason` is still rejected.
+    let mut bad = OllamaStream::new(MODEL, BTreeMap::new())?;
+    let invalid = json!({
+        "model": MODEL,
+        "created_at": "2026-11-18T00:00:00Z",
+        "message": {"role": "assistant", "content": ""},
+        "done": false,
+        "done_reason": "stop"
+    })
+    .to_string()
+        + "\n";
+    assert_eq!(bad.push(invalid.as_bytes()), Err(StreamError::InvalidEvent));
     Ok(())
 }
 

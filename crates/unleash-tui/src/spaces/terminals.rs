@@ -12,7 +12,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Widget;
 use serde_json::{Map, Value};
 use unleash_domain::{CommandId, ProjectId, Revision};
-use unleash_protocol::{OperationName, ReceiptState};
+use unleash_protocol::{CommandReceipt, OperationName, ReasonCode, ReceiptState};
 use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
@@ -30,6 +30,7 @@ use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
 
 const MAX_LOG_READ_BYTES: usize = 65_536;
+const MAX_CACHED_LOG_LINES: usize = 10_000;
 
 /// Panneau actif dans `Activity / Terminals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,11 +106,22 @@ pub enum ReconciliationStatus {
     Resolved(String),
 }
 
+/// Origine exacte d'une entrée d'action incertaine (`OutcomeUnknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncertainEntryKind {
+    /// Action domaine / courtier (`InspectRecovery`) réconciliable par `ReconcileAction` / `ResolveActionOutcome`.
+    BrokerAction,
+    /// Commande IPC dont le reçu a été perdu après émission (`GetCommandReceipt` requis).
+    CommandReceipt(CommandId),
+}
+
 /// Entrée d'action à réconcilier explicitement (`PAR-AUTOMATION-05`, `PAR-ACTIVITY-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UncertainActionEntry {
     /// Identifiant de l'action externe, dispatch ou commande incertaine.
     pub action_id: String,
+    /// Nature exacte de l'incertitude (reçu de commande IPC vs action durable du courtier).
+    pub kind: UncertainEntryKind,
     /// Description de l'effet engagé.
     pub description: String,
     /// Raison de l'incertitude (`timeout`, `disconnect`, `crash`).
@@ -208,8 +220,14 @@ pub struct TerminalsState {
     pub editing_input: bool,
     /// Lignes de journal paginées (toutes séquences ANSI/OSC neutralisées).
     pub log_lines: Vec<String>,
-    /// Offset de pagination du journal.
-    pub log_offset: usize,
+    /// Position de défilement (ligne) dans `log_lines`.
+    pub log_scroll_line: usize,
+    /// Curseur d'octets atteint pour les lectures incrémentales `ReadTerminalLog`.
+    pub log_byte_offset: u64,
+    /// Identifiant du terminal actuellement reflété par le tampon de journal.
+    log_terminal_id: Option<String>,
+    /// Vrai si le dernier morceau de texte reçu ne se terminait pas par un saut de ligne.
+    log_tail_incomplete: bool,
     /// Total estimé de lignes ou séquence durable côté daemon.
     pub log_total: usize,
     /// Checkpoints de supervision (`leader_decision`, assertions).
@@ -285,6 +303,16 @@ impl TerminalsState {
             item.revision = rev;
         }
     }
+    /// Réinitialise le tampon et le curseur d'octets du journal terminal sélectionné.
+    pub fn reset_log_stream(&mut self) {
+        self.log_lines.clear();
+        self.log_scroll_line = 0;
+        self.log_byte_offset = 0;
+        self.log_terminal_id = None;
+        self.log_tail_incomplete = false;
+        self.log_total = 0;
+    }
+
     /// Enregistre une action `OutcomeUnknown` à réconcilier manuellement (jamais réessayée).
     pub fn record_outcome_unknown(
         &mut self,
@@ -295,6 +323,7 @@ impl TerminalsState {
     ) {
         self.record_outcome_unknown_with_coords(
             action_id,
+            UncertainEntryKind::BrokerAction,
             description,
             reason,
             revision,
@@ -313,6 +342,7 @@ impl TerminalsState {
     fn record_outcome_unknown_with_coords(
         &mut self,
         action_id: impl Into<String>,
+        kind: UncertainEntryKind,
         description: impl Into<String>,
         reason: impl Into<String>,
         revision: Revision,
@@ -328,6 +358,7 @@ impl TerminalsState {
             .iter_mut()
             .find(|item| item.action_id == id)
         {
+            existing.kind = kind;
             existing.revision = revision;
             if aggregate_id.is_some() {
                 existing.aggregate_id = aggregate_id;
@@ -339,6 +370,7 @@ impl TerminalsState {
         }
         self.uncertain_actions.push(UncertainActionEntry {
             action_id: id,
+            kind,
             description: sanitize_single_line(&description.into()),
             reason: sanitize_single_line(&reason.into()),
             revision,
@@ -418,11 +450,17 @@ impl TerminalsState {
                 None
             }
             BackendUpdate::CommandOutcomeUnknown { command_id, reason } => {
-                self.record_outcome_unknown(
+                self.record_outcome_unknown_with_coords(
                     command_id.to_string(),
+                    UncertainEntryKind::CommandReceipt(*command_id),
                     "Mutation IPC interrompue",
                     reason.clone(),
                     Revision::INITIAL,
+                    None,
+                    None,
+                    "command_receipt_unknown",
+                    "get_command_receipt",
+                    None,
                 );
                 None
             }
@@ -438,8 +476,24 @@ impl TerminalsState {
                         | OperationName::InspectRecovery
                         | OperationName::GetBackupManifest
                         | OperationName::SearchEvents
+                        | OperationName::GetCommandReceipt
                 ) =>
             {
+                if *operation == OperationName::ReadTerminalLog
+                    && (error.reason_code == Some(ReasonCode::CursorExpired)
+                        || error.message.to_ascii_lowercase().contains("expir"))
+                {
+                    self.reset_log_stream();
+                }
+                if *operation == OperationName::GetCommandReceipt {
+                    for item in &mut self.uncertain_actions {
+                        if matches!(item.kind, UncertainEntryKind::CommandReceipt(_))
+                            && item.status == ReconciliationStatus::ReconcilingAwaitingReceipt
+                        {
+                            item.status = ReconciliationStatus::OutcomeUnknown;
+                        }
+                    }
+                }
                 let msg = format_ipc_error(error);
                 self.load_state = SpaceLoadState::Error(msg.clone());
                 Some(format!("Activity ({}) : {msg}", operation.as_str()))
@@ -485,13 +539,14 @@ impl TerminalsState {
         {
             self.record_outcome_unknown_with_coords(
                 command_id.to_string(),
+                UncertainEntryKind::CommandReceipt(*command_id),
                 format!("{tracked_op} ({tracked_label})"),
                 reason.clone(),
                 tracked_rev,
                 Some(tracked_agg_id),
                 tracked_proj,
-                "unknown",
-                "reconcile_action",
+                "command_receipt_unknown",
+                "get_command_receipt",
                 None,
             );
         }
@@ -591,6 +646,10 @@ impl TerminalsState {
             }
             OperationName::SearchEvents => {
                 self.project_search_events(result);
+                None
+            }
+            OperationName::GetCommandReceipt => {
+                self.project_command_receipt(result);
                 None
             }
             _ => None,
@@ -733,23 +792,130 @@ impl TerminalsState {
         self.load_state = self.compute_load_state();
     }
 
-    fn project_read_terminal_log(&mut self, result: &Value) {
-        let mut lines: Vec<String> = if let Some(text) = result.get("text").and_then(Value::as_str)
+    fn project_command_receipt(&mut self, result: &Value) {
+        let receipt_val = result.get("receipt").unwrap_or(result);
+        if let Ok(receipt) = serde_json::from_value::<CommandReceipt>(receipt_val.clone())
+            && self
+                .tracked_command
+                .as_ref()
+                .is_some_and(|tracked| tracked.envelope.command_id == receipt.command_id)
         {
-            text.lines().map(sanitize_single_line).collect()
-        } else if let Some(arr) = result.get("lines").and_then(Value::as_array) {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(sanitize_single_line)
-                .collect()
-        } else {
+            let _ = self.apply_tracked_update(&BackendUpdate::Receipt {
+                receipt: receipt.clone(),
+            });
+        }
+        let Some(cmd_id_str) = receipt_val.get("command_id").and_then(Value::as_str) else {
             return;
         };
-        if lines.is_empty() && result.get("text").is_some() {
-            lines.push(String::new());
+        let state_str = receipt_val
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for item in &mut self.uncertain_actions {
+            let matches_cmd = match item.kind {
+                UncertainEntryKind::CommandReceipt(id) => id.to_string() == cmd_id_str,
+                UncertainEntryKind::BrokerAction => false,
+            };
+            if !matches_cmd {
+                continue;
+            }
+            item.status = match state_str {
+                "completed" => ReconciliationStatus::Resolved(String::from("completed")),
+                "blocked" => ReconciliationStatus::Resolved(String::from("blocked")),
+                "rejected" => ReconciliationStatus::Resolved(String::from("rejected")),
+                "accepted" => ReconciliationStatus::Resolved(String::from(
+                    "reçu accepted (InspectRecovery 'r')",
+                )),
+                _ => ReconciliationStatus::OutcomeUnknown,
+            };
         }
-        self.log_lines = lines;
-        self.log_total = usize::try_from(
+        self.load_state = self.compute_load_state();
+    }
+
+    fn project_read_terminal_log(&mut self, result: &Value) {
+        if let Some(resp_tid) = result.get("terminal_id").and_then(Value::as_str) {
+            if let Some(selected) = self.processes.get(self.selected_process)
+                && selected.terminal_id != resp_tid
+            {
+                return;
+            }
+            if self.log_terminal_id.as_deref() != Some(resp_tid) {
+                if self.log_terminal_id.is_some() {
+                    self.reset_log_stream();
+                }
+                self.log_terminal_id = Some(resp_tid.to_owned());
+            }
+        }
+        let (lines, ends_with_nl, starts_with_nl) =
+            if let Some(text) = result.get("text").and_then(Value::as_str) {
+                (
+                    text.lines().map(sanitize_single_line).collect::<Vec<_>>(),
+                    text.ends_with('\n'),
+                    text.starts_with('\n'),
+                )
+            } else if let Some(arr) = result.get("lines").and_then(Value::as_array) {
+                (
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_single_line)
+                        .collect::<Vec<_>>(),
+                    true,
+                    false,
+                )
+            } else {
+                return;
+            };
+
+        let log_meta = result.get("log");
+        let segments = log_meta
+            .and_then(|l| l.get("segments"))
+            .and_then(Value::as_array);
+        let seg_min_start = segments.and_then(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("start_offset").and_then(Value::as_u64))
+                .min()
+        });
+        let seg_max_end = segments.and_then(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("end_offset").and_then(Value::as_u64))
+                .max()
+        });
+        let oldest_available = log_meta
+            .and_then(|l| l.get("oldest_available_offset"))
+            .and_then(Value::as_u64);
+
+        let incremental = self.log_byte_offset > 0
+            && seg_min_start.is_none_or(|start| start >= self.log_byte_offset);
+        if incremental {
+            if !lines.is_empty() {
+                let mut iter = lines.into_iter();
+                if self.log_tail_incomplete
+                    && !starts_with_nl
+                    && let (Some(last), Some(first)) = (self.log_lines.last_mut(), iter.next())
+                {
+                    last.push_str(&first);
+                }
+                self.log_lines.extend(iter);
+                self.log_tail_incomplete = !ends_with_nl;
+            }
+        } else {
+            self.log_tail_incomplete = !lines.is_empty() && !ends_with_nl;
+            self.log_lines = lines;
+        }
+        if let Some(end_off) = seg_max_end {
+            self.log_byte_offset = self.log_byte_offset.max(end_off);
+        } else if let Some(oldest) = oldest_available {
+            self.log_byte_offset = self.log_byte_offset.max(oldest);
+        }
+        if self.log_lines.len() > MAX_CACHED_LOG_LINES {
+            let overflow = self.log_lines.len() - MAX_CACHED_LOG_LINES;
+            self.log_lines.drain(..overflow);
+            self.log_scroll_line = self.log_scroll_line.saturating_sub(overflow);
+        }
+        self.log_scroll_line = self
+            .log_scroll_line
+            .min(self.log_lines.len().saturating_sub(1));
+        let daemon_seq = usize::try_from(
             result
                 .get("durable_log_seq")
                 .or_else(|| result.get("total"))
@@ -757,6 +923,7 @@ impl TerminalsState {
                 .unwrap_or(0),
         )
         .unwrap_or(self.log_lines.len());
+        self.log_total = daemon_seq.max(self.log_lines.len());
         self.load_state = self.compute_load_state();
     }
 
@@ -881,6 +1048,7 @@ impl TerminalsState {
             .map(str::to_owned);
         self.record_outcome_unknown_with_coords(
             id,
+            UncertainEntryKind::BrokerAction,
             desc,
             reason,
             rev,
@@ -941,6 +1109,13 @@ impl TerminalsState {
         self.selected_process = prev_id
             .and_then(|id| self.processes.iter().position(|p| p.terminal_id == id))
             .unwrap_or(0);
+        let next_tid = self
+            .processes
+            .get(self.selected_process)
+            .map(|p| p.terminal_id.as_str());
+        if self.log_terminal_id.is_some() && self.log_terminal_id.as_deref() != next_tid {
+            self.reset_log_stream();
+        }
         self.load_state = self.compute_load_state();
     }
 }
@@ -1085,10 +1260,14 @@ fn parse_approval_item(
 fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
     match term.pane {
         TerminalsPane::ProcessesAndPty => {
+            let prev = term.selected_process;
             move_index(&mut term.selected_process, term.processes.len(), down);
+            if term.selected_process != prev {
+                term.reset_log_stream();
+            }
         }
         TerminalsPane::PaginatedLogs => {
-            move_index(&mut term.log_offset, term.log_lines.len(), down);
+            move_index(&mut term.log_scroll_line, term.log_lines.len(), down);
         }
         TerminalsPane::ReconciliationAndBackups => {
             if term.uncertain_actions.is_empty() {
@@ -1126,10 +1305,14 @@ fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
 fn step_terminals_page_nav(term: &mut TerminalsState, code: KeyCode) {
     match term.pane {
         TerminalsPane::ProcessesAndPty => {
+            let prev = term.selected_process;
             let _ = step_list_navigation(&mut term.selected_process, term.processes.len(), code);
+            if term.selected_process != prev {
+                term.reset_log_stream();
+            }
         }
         TerminalsPane::PaginatedLogs => {
-            let _ = step_list_navigation(&mut term.log_offset, term.log_lines.len(), code);
+            let _ = step_list_navigation(&mut term.log_scroll_line, term.log_lines.len(), code);
         }
         TerminalsPane::ReconciliationAndBackups => {
             if term.approval_focus && !term.approvals.is_empty() {
@@ -1197,7 +1380,7 @@ fn refresh_terminals(state: &mut TuiState, transport: Transport<'_>) {
         );
         log_payload.insert(
             String::from("after_offset"),
-            Value::from(state.spaces.terminals.log_offset as u64),
+            Value::from(state.spaces.terminals.log_byte_offset),
         );
         log_payload.insert(
             String::from("max_bytes"),
@@ -1512,7 +1695,7 @@ fn queue_send_pty_input(state: &mut TuiState) {
     state.spaces.terminals.pending_confirm = Some(confirm);
 }
 
-fn queue_reconcile_action(state: &mut TuiState) {
+fn queue_reconcile_action(state: &mut TuiState, transport: Transport<'_>) {
     let Some(entry) = state
         .spaces
         .terminals
@@ -1528,6 +1711,37 @@ fn queue_reconcile_action(state: &mut TuiState) {
             "Réconciliation déjà en attente pour {} (aucun retry aveugle)",
             entry.action_id
         );
+        return;
+    }
+    if let UncertainEntryKind::CommandReceipt(cmd_id) = entry.kind {
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("command_id"),
+            Value::String(cmd_id.to_string()),
+        );
+        let project_id = entry.project_id.or(state.spaces.overview.selected_project);
+        if request_query(
+            transport,
+            OperationName::GetCommandReceipt,
+            project_id,
+            payload,
+        ) {
+            if let Some(target) = state
+                .spaces
+                .terminals
+                .uncertain_actions
+                .get_mut(state.spaces.terminals.selected_uncertain)
+            {
+                target.status = ReconciliationStatus::ReconcilingAwaitingReceipt;
+            }
+            state.status_line = format!(
+                "Vérification du reçu via GetCommandReceipt pour {cmd_id} (aucun retry aveugle)",
+            );
+        } else {
+            state.status_line = String::from(
+                "Transport indisponible : GetCommandReceipt non émis (aucun retry aveugle)",
+            );
+        }
         return;
     }
     let mut payload = Map::new();
@@ -1572,6 +1786,13 @@ fn queue_resolve_action_outcome(state: &mut TuiState) {
         state.status_line = String::from("Aucune action OutcomeUnknown pour ResolveActionOutcome");
         return;
     };
+    if matches!(entry.kind, UncertainEntryKind::CommandReceipt(_)) {
+        state.status_line = format!(
+            "Commande {} sans action courtier : vérifier le reçu via 'c' (GetCommandReceipt) ou 'r' (InspectRecovery)",
+            entry.action_id
+        );
+        return;
+    }
     let mut payload = Map::new();
     payload.insert(
         String::from("action_id"),
@@ -1620,6 +1841,7 @@ fn queue_reconcile_process(state: &mut TuiState) {
         .terminals
         .uncertain_actions
         .get(state.spaces.terminals.selected_uncertain)
+        .filter(|u| u.kind == UncertainEntryKind::BrokerAction)
         .and_then(|u| {
             u.last_dispatch_id
                 .as_ref()
@@ -1706,7 +1928,7 @@ fn handle_terminals_action_key(
         KeyCode::Char('{') => cycle_selected_approval(state, false),
         KeyCode::Char('}') => cycle_selected_approval(state, true),
         KeyCode::Char('I') => open_terminal_input_form(state),
-        KeyCode::Char('c') => queue_reconcile_action(state),
+        KeyCode::Char('c') => queue_reconcile_action(state, transport),
         KeyCode::Char('o') => queue_resolve_action_outcome(state),
         KeyCode::Char('p') => queue_reconcile_process(state),
         KeyCode::Char('b') => queue_acquire_or_release_lease(state),
@@ -1850,7 +2072,7 @@ fn paginated_log_lines(term: &TerminalsState, ascii: bool) -> Vec<Line<'static>>
     }
     term.log_lines
         .iter()
-        .skip(term.log_offset)
+        .skip(term.log_scroll_line)
         .take(25)
         .map(|l| Line::from(sanitize_single_line(l)))
         .collect()
@@ -1910,8 +2132,8 @@ fn draw_wide(
                 frame,
                 area,
                 &format!(
-                    " Logs paginés (offset {}, total {}) ",
-                    term.log_offset, term.log_total
+                    " Logs paginés (ligne {}, total {}, {} o) ",
+                    term.log_scroll_line, term.log_total, term.log_byte_offset
                 ),
                 log_view,
                 term.pane == TerminalsPane::PaginatedLogs,
@@ -2209,10 +2431,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         )));
     }
     lines.push(Line::from(format!(
-        "Extrait logs (offset {}, total {}) :",
-        term.log_offset, term.log_total
+        "Extrait logs (ligne {}, total {}, {} o) :",
+        term.log_scroll_line, term.log_total, term.log_byte_offset
     )));
-    for l in term.log_lines.iter().skip(term.log_offset).take(8) {
+    for l in term.log_lines.iter().skip(term.log_scroll_line).take(8) {
         lines.push(Line::from(format!("  | {}", sanitize_single_line(l))));
     }
     lines.extend(checkpoint_lines(term, ascii).into_iter().take(6));
@@ -2223,7 +2445,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
-    use crate::{Space, TerminalCapabilities, render_once};
+    use crate::{BackendCommand, Space, TerminalCapabilities, render_once};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -2297,6 +2519,187 @@ mod observation_tests {
         assert!(
             screen.contains("Observe le 1970-01-01 00:00:00.000 UTC"),
             "{screen}"
+        );
+    }
+
+    #[test]
+    fn bug_p1_9_log_scroll_decoupled_from_byte_offset_and_incremental_append() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Activity;
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ListProcesses,
+            &json!({
+                "items": [
+                    {"terminal_id": "pty-1", "state": "live"},
+                    {"terminal_id": "pty-2", "state": "live"}
+                ]
+            }),
+        );
+
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ReadTerminalLog,
+            &json!({
+                "terminal_id": "pty-1",
+                "text": "ligne 1\nligne 2\nligne 3\n",
+                "durable_log_seq": 1,
+                "log": {
+                    "segments": [{"start_offset": 0, "end_offset": 24}],
+                    "volatile_head_offset": 24
+                }
+            }),
+        );
+        assert_eq!(state.spaces.terminals.log_byte_offset, 24);
+        assert_eq!(state.spaces.terminals.log_scroll_line, 0);
+        assert_eq!(
+            state.spaces.terminals.log_lines,
+            vec!["ligne 1", "ligne 2", "ligne 3"]
+        );
+
+        state.spaces.terminals.pane = TerminalsPane::PaginatedLogs;
+        move_terminals_selection(&mut state.spaces.terminals, true);
+        move_terminals_selection(&mut state.spaces.terminals, true);
+        assert_eq!(state.spaces.terminals.log_scroll_line, 2);
+        assert_eq!(state.spaces.terminals.log_byte_offset, 24);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        refresh_terminals(&mut state, Some(&tx));
+        let cmds: Vec<BackendCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                BackendCommand::Query { operation: OperationName::ReadTerminalLog, payload, .. }
+                if payload.get("after_offset").and_then(Value::as_u64) == Some(24)
+            )),
+            "after_offset doit utiliser log_byte_offset=24, jamais log_scroll_line=2 : {cmds:?}"
+        );
+
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ReadTerminalLog,
+            &json!({
+                "terminal_id": "pty-1",
+                "text": "",
+                "durable_log_seq": 1,
+                "log": { "segments": [], "volatile_head_offset": 24 }
+            }),
+        );
+        assert_eq!(
+            state.spaces.terminals.log_lines,
+            vec!["ligne 1", "ligne 2", "ligne 3"]
+        );
+
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ReadTerminalLog,
+            &json!({
+                "terminal_id": "pty-1",
+                "text": "ligne 4\n",
+                "durable_log_seq": 1,
+                "log": {
+                    "segments": [{"start_offset": 24, "end_offset": 32}],
+                    "volatile_head_offset": 32
+                }
+            }),
+        );
+        assert_eq!(
+            state.spaces.terminals.log_lines,
+            vec!["ligne 1", "ligne 2", "ligne 3", "ligne 4"]
+        );
+        assert_eq!(state.spaces.terminals.log_byte_offset, 32);
+
+        state.spaces.terminals.pane = TerminalsPane::ProcessesAndPty;
+        move_terminals_selection(&mut state.spaces.terminals, true);
+        assert_eq!(state.spaces.terminals.selected_process, 1);
+        assert_eq!(state.spaces.terminals.log_byte_offset, 0);
+        assert_eq!(state.spaces.terminals.log_scroll_line, 0);
+        assert!(state.spaces.terminals.log_lines.is_empty());
+    }
+
+    #[test]
+    fn bug_p1_9_cursor_expired_resets_log_stream() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Activity;
+        let _ = state.spaces.terminals.project_query(
+            OperationName::ReadTerminalLog,
+            &json!({
+                "terminal_id": "pty-2",
+                "text": "autre\n",
+                "log": { "segments": [{"start_offset": 0, "end_offset": 6}], "volatile_head_offset": 6 }
+            }),
+        );
+        assert_eq!(state.spaces.terminals.log_byte_offset, 6);
+        let _ = state
+            .spaces
+            .terminals
+            .apply_update(&BackendUpdate::QueryRefused {
+                operation: OperationName::ReadTerminalLog,
+                error: unleash_protocol::IpcError::from_reason(
+                    ReasonCode::CursorExpired,
+                    "curseur expiré",
+                ),
+            });
+        assert_eq!(state.spaces.terminals.log_byte_offset, 0);
+        assert!(state.spaces.terminals.log_lines.is_empty());
+    }
+
+    #[test]
+    fn bug_p0_4_command_receipt_never_prefills_reconcile_action_and_refusal_unblocks() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        let cmd_id = CommandId::from_u128(0xABCD_0001);
+        let _ = state
+            .spaces
+            .terminals
+            .apply_update(&BackendUpdate::CommandOutcomeUnknown {
+                command_id: cmd_id,
+                reason: String::from("EOF transport"),
+            });
+        let drawer = CommandFormState::open_operation(&state, OperationName::ReconcileAction)
+            .expect("drawer ReconcileAction");
+        assert!(
+            drawer
+                .fields
+                .iter()
+                .find(|f| f.key == "action_id")
+                .is_some_and(|f| f.value.is_empty()),
+            "ReconcileAction ne doit jamais pré-remplir action_id avec un command_id IPC"
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        queue_reconcile_action(&mut state, Some(&tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendCommand::Query {
+                operation: OperationName::GetCommandReceipt,
+                ..
+            })
+        ));
+        assert_eq!(
+            state
+                .spaces
+                .terminals
+                .uncertain_actions
+                .first()
+                .map(|a| &a.status),
+            Some(&ReconciliationStatus::ReconcilingAwaitingReceipt)
+        );
+        let _ = state
+            .spaces
+            .terminals
+            .apply_update(&BackendUpdate::QueryRefused {
+                operation: OperationName::GetCommandReceipt,
+                error: unleash_protocol::IpcError::new(
+                    unleash_protocol::ErrorCode::NotFoundOrHidden,
+                    None,
+                    "absent",
+                    unleash_protocol::RetryClass::Never,
+                ),
+            });
+        assert_eq!(
+            state
+                .spaces
+                .terminals
+                .uncertain_actions
+                .first()
+                .map(|a| &a.status),
+            Some(&ReconciliationStatus::OutcomeUnknown)
         );
     }
 }

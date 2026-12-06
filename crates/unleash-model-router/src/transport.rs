@@ -97,8 +97,52 @@ pub struct ProfileRef {
 }
 
 // Shared security policy only; native request bodies, credentials and parsers stay distinct.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RemoteHttpsDnsResolver {
+    pub(crate) allow_loopback: bool,
+}
+
+impl RemoteHttpsDnsResolver {
+    fn allows_ip(self, ip: std::net::IpAddr) -> bool {
+        if unleash_protocol::is_forbidden_remote_ip(ip) {
+            return false;
+        }
+        self.allow_loopback || !unleash_protocol::is_loopback_ip(ip)
+    }
+}
+
+impl reqwest::dns::Resolve for RemoteHttpsDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = *self;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<std::net::SocketAddr> =
+                if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    vec![std::net::SocketAddr::new(ip, 0)]
+                } else {
+                    tokio::net::lookup_host((trimmed, 0)).await?.collect()
+                };
+            let allowed: Vec<std::net::SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| policy.allows_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolved remote endpoint IP address rejected by SSRF policy",
+                ));
+                return Err(err);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 pub(crate) fn https_client_builder(remaining_ms: u64) -> reqwest::ClientBuilder {
-    https_client_builder_without_read_timeout(remaining_ms).read_timeout(Duration::from_secs(10))
+    https_client_builder_without_read_timeout(remaining_ms)
+        .read_timeout(Duration::from_millis(remaining_ms.min(60_000)))
 }
 
 pub(crate) fn https_client_builder_without_read_timeout(
@@ -110,6 +154,9 @@ pub(crate) fn https_client_builder_without_read_timeout(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(RemoteHttpsDnsResolver {
+            allow_loopback: cfg!(test),
+        }))
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_millis(remaining_ms.min(60_000)))
 }
@@ -153,6 +200,12 @@ pub(crate) fn parse_https_route(
         || url.fragment().is_some()
         || model.trim().is_empty()
         || model.len() > MAX_MODEL_NAME
+        || url.host_str().is_some_and(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(unleash_protocol::is_forbidden_remote_ip)
+        })
     {
         return Err(TransportError::InvalidRequest);
     }

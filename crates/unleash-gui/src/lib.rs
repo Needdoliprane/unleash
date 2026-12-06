@@ -54,7 +54,21 @@ pub use update_bridge::{
     gui_check_update, parse_ed25519_public_key_hex,
 };
 
+use tauri::Manager as _;
 use unleash_client::ClientConfig;
+
+/// Politique fail-closed appliquée à toute tentative d'ouverture de nouvelle fenêtre `WebView` (`window.open`, liens `target="_blank"`, `SEC-P3-4`).
+#[must_use]
+pub fn deny_new_window<R: tauri::Runtime>(
+    url: &tauri::Url,
+) -> tauri::webview::NewWindowResponse<R> {
+    tracing::warn!(
+        scheme = url.scheme(),
+        host = url.host_str().unwrap_or(""),
+        "Ouverture de nouvelle fenêtre WebView refusée (fail-closed)"
+    );
+    tauri::webview::NewWindowResponse::Deny
+}
 
 /// Vérifie qu'une navigation de la `WebView` reste strictement confinée aux origines locales
 /// de l'application Tauri (`tauri://localhost` ou `http(s)://tauri.localhost` sans port, `A04-204`).
@@ -95,7 +109,21 @@ pub fn configure_builder<R: tauri::Runtime>(
             allowed
         })
         .build();
-    let builder = builder.plugin(nav_guard).manage(state);
+    let builder = builder.plugin(nav_guard).manage(state).setup(|app| {
+        if app.get_webview_window("main").is_none() {
+            let win_builder = if let Some(cfg) =
+                app.config().app.windows.iter().find(|w| w.label == "main")
+            {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), cfg)?
+            } else {
+                tauri::WebviewWindowBuilder::new(app.handle(), "main", tauri::WebviewUrl::default())
+            };
+            win_builder
+                .on_new_window(|url, _features| deny_new_window(&url))
+                .build()?;
+        }
+        Ok(())
+    });
     commands::install_invoke_handler(builder)
 }
 
@@ -150,6 +178,17 @@ mod tests {
                 !is_allowed_webview_navigation(&url),
                 "devrait refuser {denied}"
             );
+        }
+    }
+
+    #[test]
+    fn sec_p3_4_new_window_policy_denies_all_popups() {
+        for raw in ["https://example.com/", "tauri://localhost/"] {
+            let url = tauri::Url::parse(raw).expect("URL de test valide");
+            assert!(matches!(
+                super::deny_new_window::<tauri::test::MockRuntime>(&url),
+                tauri::webview::NewWindowResponse::Deny
+            ));
         }
     }
 }

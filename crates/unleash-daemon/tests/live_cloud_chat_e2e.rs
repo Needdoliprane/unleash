@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tests live payants de bout en bout à travers le vrai daemon (`UnleashDaemon`, SQLite,
+//! Tests live payants de bout en bout à travers le vrai daemon (`UnleashDaemon`, `SQLite`,
 //! socket IPC Unix, `LocalSecureKeyring`, `conversation_service`, `provider_probe_generation_service`).
 //!
 //! Exécutés uniquement sur demande explicite avec `UNLEASH_LIVE_TESTS=1`
@@ -212,6 +212,10 @@ fn assert_no_secret_in_sqlite(data_root: &Path, secret_bytes: &[u8]) -> TestResu
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scénario E2E live séquentiel d'intégration"
+)]
 async fn run_live_daemon_chat_e2e(
     model: LiveModel,
     provider_kind: &str,
@@ -346,9 +350,17 @@ async fn run_live_daemon_chat_e2e(
             sandbox.path().join("unleash-authority.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let mut stmt = db.prepare("SELECT event_type, payload_json FROM events ORDER BY sequence DESC LIMIT 6")?;
+        let mut stmt = db.prepare(
+            "SELECT event_type, payload_json FROM events ORDER BY sequence DESC LIMIT 6",
+        )?;
         let evs: Vec<String> = stmt
-            .query_map([], |r| Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}: {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })?
             .collect::<Result<_, _>>()?;
         let action_diag = evs.join(" | ");
         return Err(format!(
