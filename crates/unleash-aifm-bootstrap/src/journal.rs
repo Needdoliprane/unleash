@@ -18,15 +18,22 @@ use uuid::Uuid;
 use crate::bootstrap::PinnedWorkflowBinding;
 use crate::error::BootstrapError;
 use crate::wire::{
-    AppliedWorkflowReport, WorkerReviewContext, WorkerReviewReportReceipt,
-    WorkerReviewReportRequest, validate_report_markdown,
+    AppliedWorkflowReport, MissionKind, WorkerModelPolicy, WorkerReviewContext,
+    WorkerReviewReportReceipt, WorkerReviewReportRequest, validate_report_markdown,
 };
+use crate::wire_v2::{CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, ResumeApprovalDecision};
 
 /// Version de schéma du fichier d'état de reprise `0600` bootstrap/claim/start.
 pub(crate) const SCHEMA_BOOTSTRAP_STATE_V1: &str = "unleash.aifm-bootstrap-state.v1";
 
 /// Version de schéma du journal de soumission et réconciliation de revue `0600`.
 pub(crate) const SCHEMA_REVIEW_JOURNAL_V1: &str = "unleash.aifm-review-journal.v1";
+
+/// Version de schéma du journal privé `0600` de checkpoint suspendu (`GuardPort v1.1`).
+pub(crate) const SCHEMA_CHECKPOINT_JOURNAL_V2: &str = "unleash.aifm-checkpoint-journal.v2";
+
+/// Version de schéma du journal privé `0600` de reprise/dispatch unique Tool Proxy `C15`.
+pub(crate) const SCHEMA_RESUME_JOURNAL_V2: &str = "unleash.aifm-resume-journal.v2";
 
 /// Taille maximale des fichiers d'état et de journal `0600` (`256 KiB` pour inclure `task` et `report_markdown`).
 pub(crate) const MAX_STATE_FILE_BYTES: usize = 256 * 1024;
@@ -114,6 +121,14 @@ pub(crate) struct PersistedBootstrapState {
     pub(crate) pinned_workflow: Option<PinnedWorkflowBinding>,
     #[serde(default)]
     pub(crate) local_run_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mission_kind: Option<MissionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_allow_external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_model_policy: Option<WorkerModelPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_egress_profile: Option<String>,
 }
 
 impl PersistedBootstrapState {
@@ -148,6 +163,82 @@ pub(crate) struct PersistedReviewState {
     pub(crate) request: Option<WorkerReviewReportRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt: Option<WorkerReviewReportReceipt>,
+}
+
+/// Étape durcie du journal privé de checkpoint (`Pod 1` -> `Pod 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointJournalStage {
+    /// Checkpoint `WAITING_HUMAN_APPROVAL` sauvegardé ; arrêt propre du Pod 1 effectué.
+    WaitingHumanApproval,
+}
+
+/// État persisté dans `<state>.checkpoint.json` (`0600`) lors de la suspension `Pod 1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedCheckpointState {
+    pub(crate) schema_version: String,
+    pub(crate) stage: CheckpointJournalStage,
+    pub(crate) mission_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) mission_kind: MissionKind,
+    pub(crate) state: String,
+    pub(crate) approval_request_id: String,
+    pub(crate) action_id: String,
+    pub(crate) action_intent_digest: String,
+    pub(crate) step_id: String,
+    pub(crate) checkpoint_sha256: String,
+    pub(crate) recorded_at: i64,
+}
+
+/// Étape durcie du journal privé de reprise (`Pod 2`, `<state>.resume.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeDispatchStage {
+    /// Émission unique vers Tool Proxy `C15` engagée ; toute interruption empêche tout rejeu.
+    Dispatching,
+    /// Issue de transport incertaine après envoi (`OutcomeUnknown`), aucun rejeu automatique.
+    Unknown,
+    /// Exécution approuvée confirmée et observée côté Tool Proxy `C15`.
+    Executed,
+    /// Décision `denied` ou `revoked` appliquée avec `0` effet externe.
+    DeniedOrRevoked,
+}
+
+impl ResumeDispatchStage {
+    /// Libellé stable exposé dans [`BootstrapError::UncertainStartState`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatching => "dispatching",
+            Self::Unknown => "unknown",
+            Self::Executed => "executed",
+            Self::DeniedOrRevoked => "denied_or_revoked",
+        }
+    }
+}
+
+/// État persisté dans `<state>.resume.json` (`0600`) avant/après dispatch Tool Proxy `C15`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedResumeDispatchState {
+    pub(crate) schema_version: String,
+    pub(crate) mission_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) stage: ResumeDispatchStage,
+    pub(crate) approval_id: String,
+    pub(crate) previous_evaluation_id: String,
+    pub(crate) decision: ResumeApprovalDecision,
+    pub(crate) action_id: String,
+    pub(crate) action_intent_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) execution_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_digest: Option<String>,
 }
 
 /// Verrou exclusif `flock` porté par un fichier compagnon `0600` (`<state>.lock`).
@@ -315,28 +406,47 @@ pub(crate) async fn acquire_lock_blocking(path: &Path) -> Result<JournalLock, Bo
         })?
 }
 
-/// Dérive le chemin par défaut du journal de revue (`<state_file_path>.review.json`).
-///
-/// # Errors
-/// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin
-/// touche `.claude/` ou n'a pas de nom de fichier valide.
-pub(crate) fn default_review_journal_path(state_path: &Path) -> Result<PathBuf, BootstrapError> {
+/// Dérive le chemin par défaut d'un journal compagnon (`<state_file_path><suffix>`).
+fn derive_companion_journal_path(
+    state_path: &Path,
+    suffix: &str,
+    label: &str,
+) -> Result<PathBuf, BootstrapError> {
     assert_not_under_claude(state_path)?;
     let Some(file_name) = state_path.file_name() else {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from(
-                "state_file_path sans nom de fichier pour dériver le journal de revue",
-            ),
+            reason: format!("state_file_path sans nom de fichier pour dériver le journal {label}"),
         });
     };
     let mut derived = OsString::from(file_name);
-    derived.push(".review.json");
+    derived.push(suffix);
     let full = match state_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(derived),
         _ => PathBuf::from(derived),
     };
     assert_not_under_claude(&full)?;
     Ok(full)
+}
+
+/// Dérive le chemin par défaut du journal de revue (`<state_file_path>.review.json`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin
+/// touche `.claude/` ou n'a pas de nom de fichier valide.
+pub(crate) fn default_review_journal_path(state_path: &Path) -> Result<PathBuf, BootstrapError> {
+    derive_companion_journal_path(state_path, ".review.json", "de revue")
+}
+
+/// Dérive le chemin par défaut du journal checkpoint (`<state_file_path>.checkpoint.json`).
+pub(crate) fn default_checkpoint_journal_path(
+    state_path: &Path,
+) -> Result<PathBuf, BootstrapError> {
+    derive_companion_journal_path(state_path, ".checkpoint.json", "checkpoint")
+}
+
+/// Dérive le chemin par défaut du journal de reprise Pod 2 (`<state_file_path>.resume.json`).
+pub(crate) fn default_resume_journal_path(state_path: &Path) -> Result<PathBuf, BootstrapError> {
+    derive_companion_journal_path(state_path, ".resume.json", "de reprise")
 }
 
 fn lock_path_for(path: &Path) -> Result<PathBuf, BootstrapError> {
@@ -447,15 +557,110 @@ pub(crate) fn save_review_state(
     path: &Path,
     state: &PersistedReviewState,
 ) -> Result<(), BootstrapError> {
+    save_private_json_state(path, state, "journal de revue")
+}
+
+pub(crate) fn load_checkpoint_state(
+    path: &Path,
+    mission_id: Uuid,
+) -> Result<Option<PersistedCheckpointState>, BootstrapError> {
+    assert_not_under_claude(path)?;
+    let Some(content) = read_verified_private_state_file(path)? else {
+        return Ok(None);
+    };
+    let parsed: PersistedCheckpointState =
+        from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("journal checkpoint JSON corrompu : {err}"),
+        })?;
+    if parsed.schema_version != SCHEMA_CHECKPOINT_JOURNAL_V2 {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "schema_version checkpoint inattendu '{}'",
+                parsed.schema_version
+            ),
+        });
+    }
+    if parsed.mission_id != mission_id.hyphenated().to_string() {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: String::from("journal checkpoint appartient à une autre mission_id"),
+        });
+    }
+    if parsed.state != CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("état checkpoint invalide '{}'", parsed.state),
+        });
+    }
+    Ok(Some(parsed))
+}
+
+pub(crate) fn save_checkpoint_state(
+    path: &Path,
+    state: &PersistedCheckpointState,
+) -> Result<(), BootstrapError> {
+    save_private_json_state(path, state, "journal checkpoint")
+}
+
+pub(crate) fn load_resume_dispatch_state(
+    path: &Path,
+    mission_id: Uuid,
+    attempt_id: Uuid,
+) -> Result<Option<PersistedResumeDispatchState>, BootstrapError> {
+    assert_not_under_claude(path)?;
+    let Some(content) = read_verified_private_state_file(path)? else {
+        return Ok(None);
+    };
+    let parsed: PersistedResumeDispatchState =
+        from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("journal de reprise JSON corrompu : {err}"),
+        })?;
+    if parsed.schema_version != SCHEMA_RESUME_JOURNAL_V2 {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "schema_version journal de reprise inattendu '{}'",
+                parsed.schema_version
+            ),
+        });
+    }
+    if parsed.mission_id != mission_id.hyphenated().to_string()
+        || parsed.attempt_id != attempt_id.hyphenated().to_string()
+    {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: String::from(
+                "journal de reprise appartient à une autre paire (mission_id, attempt_id)",
+            ),
+        });
+    }
+    Ok(Some(parsed))
+}
+
+pub(crate) fn save_resume_dispatch_state(
+    path: &Path,
+    state: &PersistedResumeDispatchState,
+) -> Result<(), BootstrapError> {
+    save_private_json_state(path, state, "journal de reprise")
+}
+
+fn save_private_json_state<T: Serialize>(
+    path: &Path,
+    state: &T,
+    label: &str,
+) -> Result<(), BootstrapError> {
     let serialized = serde_json::to_vec(state).map_err(|err| BootstrapError::StatePersistence {
         path: path.display().to_string(),
-        reason: format!("sérialisation journal de revue impossible : {err}"),
+        reason: format!("sérialisation {label} impossible : {err}"),
     })?;
     if serialized.len() > MAX_STATE_FILE_BYTES {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
             reason: format!(
-                "journal de revue dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
+                "{label} dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
                 serialized.len()
             ),
         });
@@ -464,22 +669,24 @@ pub(crate) fn save_review_state(
     Ok(())
 }
 
-/// Lit et valide de façon bornée (`O_NOFOLLOW`, UID, non inscriptible par autrui, UTF-8) un
-/// fichier Markdown de rapport de revue fourni via CLI (`--review-report-file`).
+/// Lit et valide de façon bornée (`O_NOFOLLOW`, UID, non inscriptible par autrui, `nlink == 1`) un
+/// fichier d'entrée CLI (`--review-report-file`, `--artifact-file`, `--step-action-file`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError`] si le chemin touche `.claude/`, est un lien symbolique ou un
-/// lien matériel, a des permissions trop larges (`& 0o022 != 0`), dépasse `65 536` octets, est
-/// non UTF-8 ou viole les bornes `validate_report_markdown`.
+/// Retourne [`BootstrapError`] si le chemin touche `.claude/`, est un lien symbolique ou matériel,
+/// est inscriptible par le groupe/tiers (`& 0o022 != 0`) ou sort de `1..=max_bytes`.
 #[cfg(unix)]
-pub fn read_verified_review_report_file(path: &Path) -> Result<String, BootstrapError> {
+pub fn read_confined_cli_input_file(
+    path: &Path,
+    max_bytes: usize,
+    flag_name: &str,
+) -> Result<Vec<u8>, BootstrapError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use rustix::fs::{Mode, OFlags, open};
     use rustix::io::Errno;
 
-    const MAX_REPORT_FILE_BYTES: u64 = 65_536;
-
+    let max_file_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     assert_not_under_claude(path)?;
     let fd = match open(
         path,
@@ -490,14 +697,14 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
         Err(Errno::LOOP) => {
             return Err(BootstrapError::ConfigValidation {
                 reason: format!(
-                    "--review-report-file '{}' refuse les liens symboliques",
+                    "{flag_name} '{}' refuse les liens symboliques",
                     path.display()
                 ),
             });
         }
         Err(errno) => {
             return Err(BootstrapError::Io {
-                operation: "open_review_report_file",
+                operation: "open_cli_worker_input",
                 path: path.display().to_string(),
                 source: std::io::Error::from(errno),
             });
@@ -506,7 +713,7 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
 
     let file = File::from(fd);
     let meta = file.metadata().map_err(|source| BootstrapError::Io {
-        operation: "fstat_review_report_file",
+        operation: "fstat_cli_worker_input",
         path: path.display().to_string(),
         source,
     })?;
@@ -514,7 +721,7 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
     if !meta.is_file() || meta.nlink() != 1 || (meta.uid() != expected_uid && meta.uid() != 0) {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "--review-report-file '{}' doit être un fichier régulier direct sans lien matériel appartenant à l'utilisateur courant",
+                "{flag_name} '{}' doit être un fichier régulier direct sans lien matériel appartenant à l'utilisateur courant",
                 path.display()
             ),
         });
@@ -522,36 +729,65 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
     if (meta.permissions().mode() & 0o022) != 0 {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "--review-report-file '{}' ne doit pas être inscriptible par le groupe ou les tiers",
+                "{flag_name} '{}' ne doit pas être inscriptible par le groupe ou les tiers",
                 path.display()
             ),
         });
     }
-    if meta.len() == 0 || meta.len() > MAX_REPORT_FILE_BYTES {
+    if meta.len() == 0 || meta.len() > max_file_bytes {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "--review-report-file '{}' hors bornes (1..={MAX_REPORT_FILE_BYTES} octets)",
+                "{flag_name} '{}' hors bornes (1..={max_file_bytes} octets)",
                 path.display()
             ),
         });
     }
 
     let mut bytes = Vec::new();
-    file.take(MAX_REPORT_FILE_BYTES.saturating_add(1))
+    file.take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| BootstrapError::Io {
-            operation: "read_review_report_file",
+            operation: "read_cli_worker_input",
             path: path.display().to_string(),
             source,
         })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_REPORT_FILE_BYTES {
+    if bytes.is_empty() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_bytes {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "--review-report-file '{}' dépasse {MAX_REPORT_FILE_BYTES} octets",
+                "{flag_name} '{}' hors bornes (1..={max_file_bytes} octets)",
                 path.display()
             ),
         });
     }
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+/// Lit et valide un fichier d'entrée CLI sur plateforme non-Unix.
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] hors Unix.
+pub fn read_confined_cli_input_file(
+    path: &Path,
+    _max_bytes: usize,
+    _flag_name: &str,
+) -> Result<Vec<u8>, BootstrapError> {
+    assert_not_under_claude(path)?;
+    Err(BootstrapError::ConfigValidation {
+        reason: String::from("lecture POSIX sécurisée non prise en charge hors Unix"),
+    })
+}
+
+/// Lit et valide de façon bornée (`O_NOFOLLOW`, UID, non inscriptible par autrui, UTF-8) un
+/// fichier Markdown de rapport de revue fourni via CLI (`--review-report-file`).
+///
+/// # Errors
+/// Retourne [`BootstrapError`] si le chemin touche `.claude/`, est un lien symbolique ou un
+/// lien matériel, a des permissions trop larges (`& 0o022 != 0`), dépasse `65 536` octets, est
+/// non UTF-8 ou viole les bornes `validate_report_markdown`.
+pub fn read_verified_review_report_file(path: &Path) -> Result<String, BootstrapError> {
+    const MAX_REPORT_FILE_BYTES: usize = 65_536;
+    let bytes = read_confined_cli_input_file(path, MAX_REPORT_FILE_BYTES, "--review-report-file")?;
     let markdown = String::from_utf8(bytes).map_err(|_| BootstrapError::ConfigValidation {
         reason: format!(
             "--review-report-file '{}' doit contenir de l'UTF-8 valide",
@@ -560,18 +796,6 @@ pub fn read_verified_review_report_file(path: &Path) -> Result<String, Bootstrap
     })?;
     validate_report_markdown(&markdown)?;
     Ok(markdown)
-}
-
-#[cfg(not(unix))]
-/// Lit et valide un fichier Markdown de rapport de revue sur plateforme non-Unix.
-///
-/// # Errors
-/// Retourne [`BootstrapError::ConfigValidation`] hors Unix.
-pub fn read_verified_review_report_file(path: &Path) -> Result<String, BootstrapError> {
-    assert_not_under_claude(path)?;
-    Err(BootstrapError::ConfigValidation {
-        reason: String::from("lecture POSIX sécurisée de rapport non prise en charge hors Unix"),
-    })
 }
 
 #[cfg(unix)]
@@ -742,6 +966,10 @@ mod tests {
             claim_id: None,
             pinned_workflow: None,
             local_run_started: false,
+            mission_kind: None,
+            manifest_allow_external: None,
+            manifest_model_policy: None,
+            manifest_egress_profile: None,
         };
         save_bootstrap_state(&state_path, &st).unwrap();
         let hl = dir.path().join("state-hl.json");
@@ -780,6 +1008,10 @@ mod tests {
             claim_id: None,
             pinned_workflow: None,
             local_run_started: false,
+            mission_kind: None,
+            manifest_allow_external: None,
+            manifest_model_policy: None,
+            manifest_egress_profile: None,
         };
         assert_eq!(base.effective_stage(), BootstrapStage::AckDispatched);
 

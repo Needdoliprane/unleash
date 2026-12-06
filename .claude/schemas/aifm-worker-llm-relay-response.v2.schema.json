@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-llm-relay-response:2",
+  "title": "AIFM Worker LLM Relay Response v2",
+  "description": "Réponse fermée du relais LLM C14 incluant le reçu d'usage C11 vérifié par X-AIFM-Receipt-SHA256 (ADR-25).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id",
+    "step_id",
+    "idempotency_key",
+    "assistant_output",
+    "finish_reason",
+    "usage"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-llm-relay-response.v2"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "step_id": { "$ref": "#/$defs/BoundedIdentifier" },
+    "idempotency_key": { "$ref": "#/$defs/BoundedIdentifier" },
+    "assistant_output": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 131072
+    },
+    "finish_reason": {
+      "type": "string",
+      "enum": [
+        "stop",
+        "length",
+        "content_filter"
+      ]
+    },
+    "usage": {
+      "$ref": "#/$defs/UsageReceipt"
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "BoundedIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "UsageReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receipt_id",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "duration_ms"
+      ],
+      "properties": {
+        "receipt_id": {
+          "type": "string",
+          "pattern": "^[!-~]{1,128}$"
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": ".*\\S.*"
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost_microusd": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

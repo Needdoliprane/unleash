@@ -893,5 +893,27 @@ mod tests {
             uncertain_payload.get("reason"),
             Some(&json!("network drop"))
         );
+
+        for status in [
+            "waiting_human_approval",
+            "executed",
+            "denied",
+            "revoked",
+            "paired",
+            "completed",
+        ] {
+            assert_eq!(
+                success_exit(&json!({ "status": status })),
+                CliExit::Success,
+                "statut {status} doit sortir avec 0"
+            );
+        }
+        assert_exit(
+            &CliError::Bootstrap(BootstrapError::UncertainStartState {
+                stage: "dispatching".into(),
+                reason: "tool proxy drop".into(),
+            }),
+            CliExit::Unknown,
+        );
     }
 }

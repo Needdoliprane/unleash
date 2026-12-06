@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-resume-context:2",
+  "title": "AIFM Worker Resume Context v2",
+  "description": "Contexte de reprise vérifié + reçu d'approbation C15/GuardPort v1.1 retourné au Pod 2 par POST /internal/v1/worker-missions/resume-context (ADR-25).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id",
+    "approval_id",
+    "previous_evaluation_id",
+    "decision",
+    "actor_id",
+    "decided_at_ms",
+    "approval_digest",
+    "action_id",
+    "action_intent_digest",
+    "checkpoint_blob",
+    "checkpoint_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-resume-context.v2"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "approval_id": {
+      "type": "string",
+      "pattern": "^[!-~]{1,256}$"
+    },
+    "previous_evaluation_id": {
+      "type": "string",
+      "pattern": "^[!-~]{1,256}$"
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approved",
+        "denied",
+        "revoked"
+      ]
+    },
+    "actor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": ".*\\S.*"
+    },
+    "decided_at_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "approval_digest": { "$ref": "#/$defs/PrefixedSha256" },
+    "tool_proxy_url": {
+      "type": ["string", "null"],
+      "minLength": 10,
+      "maxLength": 512,
+      "pattern": "^https://"
+    },
+    "action_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "action_intent_digest": { "$ref": "#/$defs/PrefixedSha256" },
+    "checkpoint_blob": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 1048576
+    },
+    "checkpoint_sha256": { "$ref": "#/$defs/PrefixedSha256" },
+    "expires_at": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "PrefixedSha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

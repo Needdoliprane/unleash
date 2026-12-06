@@ -30,7 +30,7 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use crate::client::{AifmHttpClient, EndpointOutcome};
-use crate::config::{AifmBootstrapConfig, ValidatedAifmBootstrapConfig};
+use crate::config::{AifmBootstrapConfig, ValidatedAifmBootstrapConfig, WorkerBootstrapConfig};
 use crate::error::BootstrapError;
 use crate::journal::{
     BootstrapStage, JournalLock, PersistedBootstrapState, SCHEMA_BOOTSTRAP_STATE_V1,
@@ -39,7 +39,7 @@ use crate::journal::{
 use crate::wire::{
     AppliedWorkflowReport, SCHEMA_ACK_RECEIPT_V1, STATUS_WORKER_DECLARATION_RECORDED,
     VerifiedAssignment, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
-    WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest,
+    WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest, WorkerModelPolicy,
     parse_canonical_uuid,
 };
 
@@ -195,6 +195,23 @@ pub async fn run_worker_bootstrap_with_options(
     options: BootstrapOptions,
     clock_now_secs: impl Fn() -> i64,
 ) -> Result<BootstrapOutcome, BootstrapError> {
+    let unified = WorkerBootstrapConfig::V1(cfg.clone());
+    run_worker_bootstrap_v2_with_options(&unified, options, clock_now_secs).await
+}
+
+/// Exécute la séquence de bootstrap AIFM `v1`/`v2` -> `unleashd` avec options explicites, en
+/// appliquant la souveraineté `allow_external` / `model_policy` dès le manifeste `/fetch`.
+///
+/// Ne démarre jamais de run métier (`business_runs_started == 0`).
+///
+/// # Errors
+/// Retourne [`BootstrapError`] en cas d'échec de prévol, souveraineté, pull, application/relecture
+/// IPC, persistance, état postérieur déjà engagé (`UncertainStartState`) ou acquittement.
+pub async fn run_worker_bootstrap_v2_with_options(
+    cfg: &WorkerBootstrapConfig,
+    options: BootstrapOptions,
+    clock_now_secs: impl Fn() -> i64,
+) -> Result<BootstrapOutcome, BootstrapError> {
     let (validated, material) = cfg.validate_and_load()?;
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
@@ -229,7 +246,7 @@ pub async fn run_worker_bootstrap_with_options(
         });
     }
 
-    let (outcome, _state) = execute_bootstrap_to_ack_confirmed(
+    let (outcome, _state, _manifest) = execute_bootstrap_to_ack_confirmed_with_manifest(
         &validated,
         &http_client,
         &mut ipc,
@@ -277,7 +294,7 @@ pub(crate) async fn connect_and_preflight_daemon(
     clippy::too_many_lines,
     reason = "Chaîne séquentielle bootstrap -> fetch -> relectures IPC -> ack sans règle cachée"
 )]
-pub(crate) async fn execute_bootstrap_to_ack_confirmed(
+pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
     validated: &ValidatedAifmBootstrapConfig,
     http_client: &AifmHttpClient,
     ipc: &mut UnleashClient,
@@ -285,7 +302,14 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
     existing_state: Option<&PersistedBootstrapState>,
     options: &BootstrapOptions,
     clock_now_secs: &impl Fn() -> i64,
-) -> Result<(BootstrapOutcome, PersistedBootstrapState), BootstrapError> {
+) -> Result<
+    (
+        BootstrapOutcome,
+        PersistedBootstrapState,
+        Option<WorkerMissionManifest>,
+    ),
+    BootstrapError,
+> {
     tracing::info!(
         mission_id = %validated.mission.mission_id,
         attempt_id = %validated.mission.attempt_id,
@@ -297,7 +321,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
     // localement le daemon courant (y compris après redémarrage sur le même data_root) puis
     // sonder `POST /acknowledgement` en priorité avant tout `/fetch` ou nouvel `/acknowledge`.
     if let Some(existing) = existing_state
-        && let Some(recovered) = try_recover_persisted_acknowledgement(
+        && let Some((outcome, state)) = try_recover_persisted_acknowledgement(
             validated,
             http_client,
             ipc,
@@ -308,7 +332,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
         )
         .await?
     {
-        return Ok(recovered);
+        return Ok((outcome, state, None));
     }
 
     // Étape 2 : fetch borné et vérifié auprès d'AIFM C12.
@@ -411,6 +435,10 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
         claim_id: None,
         pinned_workflow: Some(applied.clone()),
         local_run_started: false,
+        mission_kind: Some(manifest.effective_mission_kind()),
+        manifest_allow_external: manifest.allow_external,
+        manifest_model_policy: manifest.model_policy,
+        manifest_egress_profile: manifest.egress_profile.clone(),
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &dispatched_state)?;
@@ -469,7 +497,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
             receipt,
         },
     };
-    Ok((outcome, confirmed_state))
+    Ok((outcome, confirmed_state, Some(manifest)))
 }
 
 /// Relit directement `GetDaemonStatus`, `GetWorkflowValidation` et `GetWorkflowVersion` sur
@@ -750,6 +778,10 @@ fn persist_recovered_acknowledgement_outcome(
         claim_id: None,
         pinned_workflow: Some(reread_pinned.clone()),
         local_run_started: false,
+        mission_kind: existing.mission_kind,
+        manifest_allow_external: existing.manifest_allow_external,
+        manifest_model_policy: existing.manifest_model_policy,
+        manifest_egress_profile: existing.manifest_egress_profile.clone(),
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &confirmed_state)?;
@@ -1145,6 +1177,37 @@ fn verify_manifest_against_config(
             code: String::from("MISSION_EXPIRED"),
             retryable: false,
             retry_after_secs: None,
+        });
+    }
+    if !cfg.trust.allow_external {
+        if manifest.allow_external == Some(true) {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "manifeste mission exige allow_external=true alors que la configuration locale impose allow_external=false",
+                ),
+            });
+        }
+        if matches!(
+            manifest.egress_profile.as_deref(),
+            Some("external_cloud" | "cloud" | "aifm_c14_relay")
+        ) {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "profil egress externe du manifeste refusé lorsque allow_external=false",
+                ),
+            });
+        }
+    }
+    if cfg.trust.model_policy == Some(WorkerModelPolicy::Forbidden)
+        && matches!(
+            manifest.model_policy,
+            Some(WorkerModelPolicy::LocalOnly | WorkerModelPolicy::AllowedBounded)
+        )
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from(
+                "manifeste mission autorise des modèles alors que model_policy=forbidden local l'interdit",
+            ),
         });
     }
     Ok(())
@@ -1909,6 +1972,10 @@ mod tests {
             claim_id: None,
             pinned_workflow: None,
             local_run_started: false,
+            mission_kind: None,
+            manifest_allow_external: None,
+            manifest_model_policy: None,
+            manifest_egress_profile: None,
         };
         let state_path = dir.path().join("state.json");
         save_bootstrap_state(&state_path, &state).unwrap();

@@ -426,8 +426,14 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
         "--aifm-config",
         "--review-journal",
         "--review-report-file",
+        "--artifact-file",
+        "--artifact-content-type",
+        "--artifact-step-id",
+        "--step-action-file",
+        "--checkpoint-journal",
         "--examined-commit",
         "--resume-review",
+        "--requires-external-llm",
     ] {
         assert!(
             run_help_str.contains(flag),
@@ -454,4 +460,95 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
         .output()
         .expect("`unleash worker claim-start` doit rejeter .claude/");
     assert_eq!(claude_report.status.code(), Some(2));
+}
+
+#[test]
+fn cli_binary_exposes_worker_v2_resume_and_pair_and_rejects_bad_targets() {
+    let bin = env!("CARGO_BIN_EXE_unleash");
+
+    let resume_help = Command::new(bin)
+        .args(["worker", "resume", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker resume --help`");
+    assert!(resume_help.status.success());
+    let resume_help_str = String::from_utf8_lossy(&resume_help.stdout);
+    for flag in [
+        "--aifm-config",
+        "--tool-proxy-endpoint",
+        "--resume-journal",
+        "--checkpoint-journal",
+    ] {
+        assert!(
+            resume_help_str.contains(flag),
+            "missing worker resume flag {flag}"
+        );
+    }
+
+    let pair_help = Command::new(bin)
+        .args(["worker", "pair", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker pair --help`");
+    assert!(pair_help.status.success());
+    let pair_help_str = String::from_utf8_lossy(&pair_help.stdout);
+    for flag in ["--hector-intent", "--endpoint", "--state-dir", "--ca-pem"] {
+        assert!(
+            pair_help_str.contains(flag),
+            "missing worker pair flag {flag}"
+        );
+    }
+
+    let pair_claude = Command::new(bin)
+        .args([
+            "--json",
+            "worker",
+            "pair",
+            "--hector-intent",
+            "pair-tok-test",
+            "--endpoint",
+            "https://127.0.0.1:8443",
+            "--state-dir",
+            "/tmp/test/.claude/pair",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("`unleash worker pair` doit rejeter .claude/");
+    assert_eq!(pair_claude.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&pair_claude.stderr).contains("pair-tok-test"));
+
+    let pair_http = Command::new(bin)
+        .args([
+            "--json",
+            "worker",
+            "pair",
+            "--hector-intent",
+            "pair-tok-http",
+            "--endpoint",
+            "http://127.0.0.1:8080",
+            "--state-dir",
+            "/tmp/pair-http-test",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("`unleash worker pair` doit rejeter HTTP non chiffré");
+    assert_eq!(pair_http.status.code(), Some(2));
+
+    let pair_with_socket = Command::new(bin)
+        .args([
+            "--socket",
+            "/tmp/unused.sock",
+            "worker",
+            "pair",
+            "--hector-intent",
+            "pair-tok-sock",
+            "--endpoint",
+            "https://127.0.0.1:8443",
+            "--state-dir",
+            "/tmp/pair-sock-test",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("`unleash worker pair` doit rejeter --socket");
+    assert_eq!(pair_with_socket.status.code(), Some(2));
 }
