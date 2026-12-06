@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useContext, useId, useState } from "react";
+import { Suspense, useContext, useId, useState } from "react";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
+import { Skeleton } from "../components/Skeleton";
+import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
 import type { TransportAdapter } from "../ipc/types";
-import { ConnectorsSpace } from "./ConnectorsSpace";
+import { ConnectorsSpace } from "./lazySpaces";
 import { BackupsPanel } from "./terminals/BackupsPanel";
 import { BudgetSettings } from "./settings/BudgetSettings";
 import { DisplaySettings } from "./settings/DisplaySettings";
@@ -106,7 +108,13 @@ export function SettingsSpace({
           />
           {security === "guard_isolation" ? <GuardSettings transport={transport} /> : null}
           {security === "secrets" ? <NativeSecretsSettings transport={transport} /> : null}
-          {security === "connectors" ? <ConnectorsSpace transport={transport} /> : null}
+          {security === "connectors" ? (
+            <SpaceErrorBoundary spaceLabel="les connecteurs">
+              <Suspense fallback={<Skeleton variant="space" label="Chargement des connecteurs…" />}>
+                <ConnectorsSpace transport={transport} />
+              </Suspense>
+            </SpaceErrorBoundary>
+          ) : null}
         </TabPanel>
 
         <TabPanel id="capacity" className="settings-tabpanel">

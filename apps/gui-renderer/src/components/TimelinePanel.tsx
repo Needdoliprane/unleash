@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { Skeleton } from "./Skeleton";
 import { Button, Input, Label, SearchField } from "react-aria-components";
 import { buildEventPage } from "../data/m0Fixtures";
 import {
@@ -177,7 +178,7 @@ function DemoTimelinePanel({
               ? "Journal du projet"
               : `Timeline des événements (${totalEvents.toLocaleString("fr-FR")} total, page de ${String(page.items.length)})`}
           </h2>
-          <div className="header-meta" style={{ marginTop: "6px" }}>
+          <div className="header-meta panel-meta-offset">
             {compact ? (
               <details className="workflow-timeline-details">
                 <summary>État du journal</summary>
@@ -215,9 +216,7 @@ function DemoTimelinePanel({
             }
           }}
         >
-          <Label className="mono" style={{ marginRight: "8px" }}>
-            Filtrer
-          </Label>
+          <Label className="mono filter-label">Filtrer</Label>
           <Input
             className="control-input"
             placeholder="Type, lot, séquence..."
@@ -260,11 +259,8 @@ function DemoTimelinePanel({
                 ref={virtualizer.measureElement}
                 data-index={virtualRow.index}
                 role="listitem"
+                className="virtual-row-slot"
                 style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: "100%",
                   transform: `translateY(${String(virtualRow.start)}px)`,
                 }}
               >
@@ -638,7 +634,7 @@ function ConnectedTimelinePanel({
           <h2 id="timeline-panel-title" className="panel-title">
             {compact ? "Journal du projet" : `Timeline des événements (${countLabel})`}
           </h2>
-          <div className="header-meta" style={{ marginTop: "6px" }}>
+          <div className="header-meta panel-meta-offset">
             {compact ? (
               <details className="workflow-timeline-details">
                 <summary>État du journal</summary>
@@ -684,9 +680,7 @@ function ConnectedTimelinePanel({
               }
             }}
           >
-            <Label className="mono" style={{ marginRight: "8px" }}>
-              Filtrer
-            </Label>
+            <Label className="mono filter-label">Filtrer</Label>
             <Input
               className="control-input"
               placeholder="Type, agrégat, texte..."
@@ -721,9 +715,7 @@ function ConnectedTimelinePanel({
             : "Daemon non prêt — lecture des événements en attente."}
         </p>
       ) : isLoading ? (
-        <p className="space-empty-note" role="status" data-testid="timeline-loading">
-          Chargement des événements IPC…
-        </p>
+        <Skeleton variant="list" label="Chargement des événements IPC…" testId="timeline-loading" />
       ) : hasError ? (
         <div className="space-error-box" role="alert" data-testid="timeline-error">
           <span>Timeline indisponible : impossible de lire les événements du daemon.</span>
@@ -764,11 +756,8 @@ function ConnectedTimelinePanel({
                   ref={virtualizer.measureElement}
                   data-index={virtualRow.index}
                   role="listitem"
+                  className="virtual-row-slot"
                   style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
                     transform: `translateY(${String(virtualRow.start)}px)`,
                   }}
                 >

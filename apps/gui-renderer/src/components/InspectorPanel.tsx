@@ -11,61 +11,44 @@ export function InspectorPanel({ selectedAgent, selectedEvent }: InspectorPanelP
       <h2 id="inspector-title" className="panel-title">
         Inspecteur de détail
       </h2>
-      <p style={{ color: "var(--color-text-secondary)", fontSize: "13px" }}>
+      <p className="inspector-lead">
         Ouvre la provenance et l&apos;état exact sans quitter la mission.
       </p>
 
       {selectedAgent ? (
-        <div
-          style={{
-            padding: "12px",
-            borderRadius: "8px",
-            backgroundColor: "var(--color-surface-subtle)",
-            marginBottom: "12px",
-          }}
-          data-testid="inspector-agent"
-        >
-          <h3 style={{ margin: "0 0 6px 0", fontSize: "14px" }}>Agent sélectionné</h3>
-          <dl className="mono" style={{ margin: 0, display: "grid", gap: "4px" }}>
-            <div>ID : {selectedAgent.id}</div>
-            <div>Nom : {selectedAgent.name}</div>
-            <div>Niveau : {selectedAgent.level}</div>
-            <div>Rôle : {selectedAgent.role}</div>
-            <div>Modèle effectif : {selectedAgent.model}</div>
-            <div>État logique : {selectedAgent.logicalState}</div>
-            <div>Invocation : {selectedAgent.invocationState}</div>
+        <div className="inspector-block" data-testid="inspector-agent">
+          <h3 className="inspector-heading">Agent sélectionné</h3>
+          <ul className="inspector-list mono">
+            <li>ID : {selectedAgent.id}</li>
+            <li>Nom : {selectedAgent.name}</li>
+            <li>Niveau : {selectedAgent.level}</li>
+            <li>Rôle : {selectedAgent.role}</li>
+            <li>Modèle effectif : {selectedAgent.model}</li>
+            <li>État logique : {selectedAgent.logicalState}</li>
+            <li>Invocation : {selectedAgent.invocationState}</li>
             {selectedAgent.blockedReason ? (
-              <div className="badge badge-danger">Blocage : {selectedAgent.blockedReason}</div>
+              <li className="badge badge-danger">Blocage : {selectedAgent.blockedReason}</li>
             ) : null}
-          </dl>
+          </ul>
         </div>
       ) : null}
 
       {selectedEvent ? (
-        <div
-          style={{
-            padding: "12px",
-            borderRadius: "8px",
-            backgroundColor: "var(--color-surface-subtle)",
-          }}
-          data-testid="inspector-event"
-        >
-          <h3 style={{ margin: "0 0 6px 0", fontSize: "14px" }}>Événement sélectionné</h3>
-          <dl className="mono" style={{ margin: 0, display: "grid", gap: "4px" }}>
-            <div>Type : {selectedEvent.envelope.event_type}</div>
-            <div>Séquence : {selectedEvent.envelope.sequence}</div>
-            <div>Stream : {selectedEvent.envelope.stream_id}</div>
-            <div>
+        <div className="inspector-block" data-testid="inspector-event">
+          <h3 className="inspector-heading">Événement sélectionné</h3>
+          <ul className="inspector-list mono">
+            <li>Type : {selectedEvent.envelope.event_type}</li>
+            <li>Séquence : {selectedEvent.envelope.sequence}</li>
+            <li>Stream : {selectedEvent.envelope.stream_id}</li>
+            <li>
               Causalité : {selectedEvent.envelope.causation.kind} (
               {selectedEvent.envelope.causation.id})
-            </div>
-            <div>Command ID : {selectedEvent.envelope.command_id ?? "aucun"}</div>
-            <div>Sensibilité : {selectedEvent.envelope.sensitivity}</div>
-            <div style={{ wordBreak: "break-all" }}>
-              Hash : {selectedEvent.envelope.payload_hash}
-            </div>
-            <div>Détail : {selectedEvent.summary}</div>
-          </dl>
+            </li>
+            <li>Command ID : {selectedEvent.envelope.command_id ?? "aucun"}</li>
+            <li>Sensibilité : {selectedEvent.envelope.sensitivity}</li>
+            <li className="inspector-break-all">Hash : {selectedEvent.envelope.payload_hash}</li>
+            <li>Détail : {selectedEvent.summary}</li>
+          </ul>
         </div>
       ) : (
         <p className="mono">

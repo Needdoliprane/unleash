@@ -4,6 +4,9 @@ import { lazy } from "react";
 
 // Keep the conversational entry point in the shell. Secondary workspaces load
 // on first use and retain React's module cache across navigation and reconnects.
+export const AutomationsSpace = lazy(() =>
+  import("./AutomationsSpace").then((module) => ({ default: module.AutomationsSpace })),
+);
 export const ConnectorsSpace = lazy(() =>
   import("./ConnectorsSpace").then((module) => ({ default: module.ConnectorsSpace })),
 );

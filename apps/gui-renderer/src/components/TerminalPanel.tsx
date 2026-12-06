@@ -318,7 +318,7 @@ export function TerminalPanel({
       if (!instance || disposed) return;
       const hostWidth = host.clientWidth;
       const { style, fontSize, lineHeight } = terminalFontMetrics(host);
-      const fontFamily = style.fontFamily || '"Courier New", monospace';
+      const fontFamily = style.fontFamily || 'ui-monospace, "SF Mono", Menlo, monospace';
       if (
         instance.options.fontSize !== fontSize ||
         instance.options.fontFamily !== fontFamily ||
@@ -368,7 +368,7 @@ export function TerminalPanel({
         scrollback: 2000,
         allowProposedApi: false,
         documentOverride: createCspSafeXtermDocument(host.ownerDocument),
-        fontFamily: style.fontFamily || '"Courier New", monospace',
+        fontFamily: style.fontFamily || 'ui-monospace, "SF Mono", Menlo, monospace',
         fontSize,
         lineHeight,
         theme: {
@@ -581,7 +581,7 @@ export function TerminalPanel({
           </h2>
           <details className="local-disclosure">
             <summary>Détails techniques du terminal</summary>
-            <p className="mono" style={{ margin: "4px 0 0 0" }}>
+            <p className="mono terminal-details-meta">
               process_run_uuid={terminal.processRunUuid} · worktree={terminal.worktree} · bail=
               {terminal.leaseId ?? "non acquis"} (barrière {terminal.fence})
             </p>
@@ -711,7 +711,7 @@ export function TerminalPanel({
       ) : null}
 
       {lastReceipt ? (
-        <p className="mono" style={{ marginTop: "8px", marginBottom: 0 }}>
+        <p className="mono terminal-receipt-note">
           Dernier reçu : {lastReceipt.receipt_id} · état={lastReceipt.state} · rev=
           {lastReceipt.new_revision}
         </p>

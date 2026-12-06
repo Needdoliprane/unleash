@@ -8,6 +8,7 @@ import { CommandFeedbackBox, QueryStateView, formatEnumLabel } from "../spaces/s
 import { useOrchestrationCommand } from "../spaces/useOrchestrationCommand";
 import { HierarchyDiagram, type HierarchyTarget } from "./HierarchyDiagram";
 import { HierarchyInspector, type HierarchyMission } from "./HierarchyInspector";
+import { Icon } from "./Icons";
 import { SmartField } from "./SmartField";
 import {
   HIERARCHY_LEVELS,
@@ -528,7 +529,7 @@ function ScopedHierarchyPanel({
                           onOpenRelated(item);
                         }}
                       >
-                        Ouvrir <span aria-hidden="true">↗</span>
+                        Ouvrir <Icon name="arrow-up-right" />
                       </button>
                     ) : null}
                   </li>

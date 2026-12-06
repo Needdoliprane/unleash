@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { HierarchyPanel } from "../components/HierarchyPanel";
+import { Icon } from "../components/Icons";
 import { ShellIcon } from "../components/ShellIcon";
+import { Skeleton } from "../components/Skeleton";
+import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
+import type { GuidedResumeTarget } from "../components/workflows/guidedSetupViews";
 import { navigationTargetFromEvent, type NavigationTarget } from "../ipc/navigationTarget";
 import { decodeDaemonOverview } from "../ipc/connectedProjections";
+import { profilePage } from "../ipc/providerProfileViews";
 import type { AgentNode, GuiQueryInput, SpaceId, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
-import { AutomationsSpace, type GuidedResumeTarget } from "./AutomationsSpace";
+import { AutomationsSpace } from "./lazySpaces";
 import { OverviewProjectControls, type OverviewFocusRequest } from "./OverviewProjectControls";
 import { OverviewResume } from "./OverviewResume";
 import {
@@ -28,10 +33,15 @@ export type { DaemonStatusSummary } from "./OverviewSignals";
 
 const GLOBAL_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
 
+function decodeOverviewProfiles(value: unknown) {
+  return profilePage(value).profiles;
+}
+
 export function OverviewSpace({
   transport,
   daemonStatus,
   onNavigateSpace,
+  onConfigureModel,
   onOpenApprovals,
   autoLoad = true,
   focusRequest = null,
@@ -45,6 +55,7 @@ export function OverviewSpace({
   transport: TransportAdapter;
   daemonStatus?: Reading<DaemonStatusSummary>;
   onNavigateSpace: (spaceId: SpaceId | "chat") => void;
+  onConfigureModel?: () => void;
   onOpenApprovals?: () => void;
   autoLoad?: boolean;
   focusRequest?: OverviewFocusRequest | null;
@@ -60,6 +71,7 @@ export function OverviewSpace({
   const [loadedExplicitly, setLoadedExplicitly] = useState(false);
   const [showGuidedSetup, setShowGuidedSetup] = useState(false);
   const [resumeDraftTarget, setResumeDraftTarget] = useState<GuidedResumeTarget | null>(null);
+  const [internalFocusReq, setInternalFocusReq] = useState<OverviewFocusRequest | null>(null);
   const guidedHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const resumeNonce = useRef(0);
 
@@ -71,6 +83,11 @@ export function OverviewSpace({
   const global = isLoaded ? GLOBAL_REQUEST : null;
   const scopedRequest = useMemo<GuiQueryInput | null>(
     () => (isLoaded ? { project_id: projectId, payload: {} } : null),
+    [isLoaded, projectId],
+  );
+  const profilesRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      isLoaded ? { project_id: projectId, payload: { limit: 50, after_profile_id: null } } : null,
     [isLoaded, projectId],
   );
   const internalDaemonRead = useIpcRead(
@@ -85,6 +102,13 @@ export function OverviewSpace({
     "GetOverview",
     global,
     decodeDaemonOverview,
+    effectiveAttempt,
+  );
+  const profilesRead = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    profilesRequest,
+    decodeOverviewProfiles,
     effectiveAttempt,
   );
   const alertsRead = useIpcRead(
@@ -113,6 +137,23 @@ export function OverviewSpace({
   const countersStale =
     displayedOverview !== null &&
     (overviewRead.state !== "ready" || projectsDir.projectsRead.state === "error");
+  const hasProjects =
+    projectsDir.projects.length > 0 ||
+    (displayedOverview !== null && displayedOverview.projectsCount > 0);
+  const projectsKnownEmpty =
+    (projectsDir.projectsRead.state === "ready" && projectsDir.projects.length === 0) ||
+    (displayedOverview !== null && displayedOverview.projectsCount === 0);
+  const profilesData =
+    profilesRead.state === "ready" ? profilesRead.data : (profilesRead.previousData ?? null);
+  const hasQualifiedModel =
+    profilesData !== null &&
+    profilesData.some((p) => p.qualification === "qualified" || p.qualification === "ready");
+  const modelsKnownUnconfigured = profilesData !== null && !hasQualifiedModel;
+  const showQuickstart = isLoaded && (projectsKnownEmpty || modelsKnownUnconfigured);
+  const effectiveFocusRequest =
+    internalFocusReq && (!focusRequest || internalFocusReq.nonce >= focusRequest.nonce)
+      ? internalFocusReq
+      : focusRequest;
   const stats = displayedOverview
     ? [
         {
@@ -155,49 +196,149 @@ export function OverviewSpace({
           {isLoaded ? "Actualiser la vue" : "Charger la vue"}
         </Button>
       </div>
-      <div className="overview-start">
-        <div className="space-actions">
-          <Button
-            className="control-button control-button-primary"
-            onPress={() => {
-              onNavigateSpace("chat");
-            }}
-          >
-            Poser une question
-          </Button>
-          <Button
-            className="control-button"
-            aria-expanded={showGuidedSetup}
-            onPress={() => {
-              if (!showGuidedSetup) setResumeDraftTarget(null);
-              setShowGuidedSetup((open) => !open);
-            }}
-          >
-            {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
-          </Button>
+      {showQuickstart ? (
+        <section className="overview-quickstart" aria-label="Démarrer en 3 étapes">
+          <div className="overview-quickstart-header">
+            <h3>Démarrer en 3 étapes</h3>
+            <span className="space-muted">Mise en route guidée</span>
+          </div>
+          <ol className="overview-quickstart-steps">
+            <li className="overview-quickstart-step" data-done={hasQualifiedModel}>
+              <div>
+                <div className="overview-quickstart-step-head">
+                  <span className="overview-quickstart-index" aria-hidden="true">
+                    {hasQualifiedModel ? <Icon name="check" /> : "1"}
+                  </span>
+                  <strong>Modèle IA</strong>
+                </div>
+                <p>
+                  {hasQualifiedModel
+                    ? "Un modèle qualifié est prêt."
+                    : "Ajoutez et qualifiez un modèle local ou cloud."}
+                </p>
+              </div>
+              <Button
+                className="control-button"
+                onPress={() => {
+                  if (onConfigureModel) {
+                    onConfigureModel();
+                  } else {
+                    onNavigateSpace("settings");
+                  }
+                }}
+              >
+                Configurer un modèle IA
+              </Button>
+            </li>
+            <li className="overview-quickstart-step" data-done={hasProjects}>
+              <div>
+                <div className="overview-quickstart-step-head">
+                  <span className="overview-quickstart-index" aria-hidden="true">
+                    {hasProjects ? <Icon name="check" /> : "2"}
+                  </span>
+                  <strong>Projet</strong>
+                </div>
+                <p>
+                  {hasProjects
+                    ? "Un projet actif est disponible."
+                    : "Créez votre premier espace de travail."}
+                </p>
+              </div>
+              <Button
+                className="control-button"
+                onPress={() => {
+                  setInternalFocusReq({ target: "create_project", nonce: Date.now() });
+                }}
+              >
+                Créer un projet
+              </Button>
+            </li>
+            <li className="overview-quickstart-step" data-done={false}>
+              <div>
+                <div className="overview-quickstart-step-head">
+                  <span className="overview-quickstart-index" aria-hidden="true">
+                    3
+                  </span>
+                  <strong>Première action</strong>
+                </div>
+                <p>Interrogez un assistant ou lancez une procédure reproductible.</p>
+              </div>
+              <div className="space-actions">
+                <Button
+                  className="control-button control-button-primary"
+                  onPress={() => {
+                    onNavigateSpace("chat");
+                  }}
+                >
+                  Poser une question
+                </Button>
+                <Button
+                  className="control-button"
+                  aria-expanded={showGuidedSetup}
+                  onPress={() => {
+                    if (!showGuidedSetup) setResumeDraftTarget(null);
+                    setShowGuidedSetup((open) => !open);
+                  }}
+                >
+                  {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
+                </Button>
+              </div>
+            </li>
+          </ol>
+        </section>
+      ) : (
+        <div className="overview-start">
+          <div className="space-actions">
+            <Button
+              className="control-button control-button-primary"
+              onPress={() => {
+                onNavigateSpace("chat");
+              }}
+            >
+              Poser une question
+            </Button>
+            <Button
+              className="control-button"
+              aria-expanded={showGuidedSetup}
+              onPress={() => {
+                if (!showGuidedSetup) setResumeDraftTarget(null);
+                setShowGuidedSetup((open) => !open);
+              }}
+            >
+              {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
       {showGuidedSetup ? (
-        <AutomationsSpace
-          transport={transport}
-          projectId={projectId}
-          showParityDrawer={false}
-          embeddedInOverview
-          autoFocusHeading
-          headingRef={guidedHeadingRef}
-          resumeDraft={resumeDraftTarget}
-          onDraftChanged={() => {
-            setAttempt((previous) => previous + 1);
-          }}
-          onApplied={() => {
-            refresh();
-            onMutation?.();
-          }}
-          onNavigateWorkflows={() => {
-            onNavigateSpace("workflows");
-          }}
-        />
+        <SpaceErrorBoundary spaceLabel="l’assistant d’automatisation">
+          <Suspense
+            fallback={
+              <Skeleton variant="space" label="Chargement de l’assistant d’automatisation…" />
+            }
+          >
+            <AutomationsSpace
+              transport={transport}
+              projectId={projectId}
+              showParityDrawer={false}
+              embeddedInOverview
+              autoFocusHeading
+              headingRef={guidedHeadingRef}
+              resumeDraft={resumeDraftTarget}
+              onDraftChanged={() => {
+                setAttempt((previous) => previous + 1);
+              }}
+              onApplied={() => {
+                refresh();
+                onMutation?.();
+              }}
+              onNavigateWorkflows={() => {
+                onNavigateSpace("workflows");
+              }}
+            />
+          </Suspense>
+        </SpaceErrorBoundary>
       ) : null}
 
       {isLoaded ? (
@@ -247,9 +388,7 @@ export function OverviewSpace({
               ) : null}
             </section>
           ) : !counterError ? (
-            <p className="space-muted" role="status">
-              Chargement des indicateurs…
-            </p>
+            <Skeleton variant="inline" label="Chargement des indicateurs…" />
           ) : null}
           {counterError ? (
             <div className="space-error-box" role="alert">
@@ -335,7 +474,7 @@ export function OverviewSpace({
         projectsDir={projectsDir}
         effectiveAttempt={effectiveAttempt}
         isLoaded={isLoaded}
-        focusRequest={focusRequest}
+        focusRequest={effectiveFocusRequest}
         refresh={refresh}
         onMutation={onMutation}
       />

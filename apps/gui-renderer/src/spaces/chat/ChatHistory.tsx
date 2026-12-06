@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Button } from "react-aria-components";
+import { Icon } from "../../components/Icons";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { QueryStateView } from "../shared";
@@ -55,7 +56,7 @@ export function ChatHistory({
   return (
     <aside id={id} className="chat-history" aria-label="Conversations récentes">
       <Button className="chat-new-question" isDisabled={selectionLocked} onPress={onNew}>
-        <span aria-hidden="true">＋</span> Nouvelle question
+        <Icon name="plus" /> Nouvelle question
       </Button>
       <input
         aria-label="Rechercher une conversation"

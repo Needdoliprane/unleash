@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { Button } from "react-aria-components";
+import { Skeleton } from "../components/Skeleton";
 import { ProjectContext } from "../ipc/projectContext";
 import { PROJECTS_REQUEST } from "../ipc/projections";
 import type {
@@ -927,11 +928,7 @@ export function QueryStateView<T>({
   children: (data: T) => ReactNode;
 }) {
   if (reading.state === "loading") {
-    return (
-      <p role="status" className="badge">
-        {loadingLabel}
-      </p>
-    );
+    return <Skeleton variant="inline" label={loadingLabel} />;
   }
   if (reading.state === "error") {
     return (
@@ -940,7 +937,8 @@ export function QueryStateView<T>({
           {errorLabel ??
             (reading.code === "CapabilityDenied"
               ? "Accès refusé pour cette ressource."
-              : reading.code === "ServiceUnavailable"
+              : reading.code === "InternalFailure" &&
+                  /service indisponible/i.test(reading.message ?? "")
                 ? "Le service est indisponible."
                 : "Impossible de charger cette ressource.")}
           {reading.code && (

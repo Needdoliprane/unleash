@@ -8,6 +8,8 @@ import type { Reading } from "../ipc/useIpcRead";
 import type { ProjectSummaryItem } from "../spaces/shared";
 import type { AgentTreePanel } from "./AgentTreePanel";
 import type { ConnectionNoticeState } from "./HomeConnectionNotice";
+import { Skeleton } from "./Skeleton";
+import { SpaceErrorBoundary } from "./SpaceErrorBoundary";
 import type { TimelinePanel } from "./TimelinePanel";
 import "../styles/home-diagnostics.css";
 
@@ -48,12 +50,14 @@ export function HomeDiagnostics(props: DiagnosticsProps) {
     >
       <summary>État du système et activité détaillée</summary>
       {opened ? (
-        <Suspense fallback={<p role="status">Ouverture du diagnostic…</p>}>
-          <HomeDiagnosticsContents
-            key={`${props.projectId ?? "all"}/${props.workspace?.id ?? "project"}`}
-            {...props}
-          />
-        </Suspense>
+        <SpaceErrorBoundary spaceLabel="le diagnostic système">
+          <Suspense fallback={<Skeleton variant="space" label="Ouverture du diagnostic…" />}>
+            <HomeDiagnosticsContents
+              key={`${props.projectId ?? "all"}/${props.workspace?.id ?? "project"}`}
+              {...props}
+            />
+          </Suspense>
+        </SpaceErrorBoundary>
       ) : null}
     </details>
   );

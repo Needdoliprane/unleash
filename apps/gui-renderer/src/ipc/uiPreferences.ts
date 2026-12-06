@@ -1,11 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { ThemeMode } from "./types";
+
 export type SpaceShortcutMode = "single_key" | "alt_modifier" | "disabled";
 export type UiScalePercent = 100 | 125 | 150 | 200;
+export type ThemePreference = ThemeMode | "system";
 
 const SHORTCUT_MODE_KEY = "unleash.gui.shortcutMode";
 const UI_SCALE_KEY = "unleash.gui.uiScale";
+export const THEME_PREFERENCE_KEY = "unleash.gui.theme";
 export const UI_PREFERENCES_CHANGED_EVENT = "unleash:preferences-changed";
+
+export function readSystemDarkPreference(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  try {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+  } catch {
+    return false;
+  }
+}
+
+export function readThemePreference(): ThemePreference | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(THEME_PREFERENCE_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") {
+      return raw;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function writeThemePreference(theme: ThemePreference): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(THEME_PREFERENCE_KEY, theme);
+    window.dispatchEvent(new CustomEvent(UI_PREFERENCES_CHANGED_EVENT));
+  } catch {
+    // Stockage local indisponible
+  }
+}
+
+export function resolveThemePreference(
+  preference: ThemePreference | null,
+  systemDark = readSystemDarkPreference(),
+): ThemeMode {
+  if (preference === "light" || preference === "dark") {
+    return preference;
+  }
+  return systemDark ? "dark" : "light";
+}
 
 export function readShortcutModePreference(): SpaceShortcutMode {
   if (typeof window === "undefined") {

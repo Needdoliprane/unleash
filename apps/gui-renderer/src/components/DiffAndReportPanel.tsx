@@ -97,29 +97,13 @@ function renderBlockNodes(blocks: readonly MarkdownBlockNode[], keyPrefix: strin
       }
       case "blockquote":
         return (
-          <blockquote
-            key={key}
-            style={{
-              margin: "8px 0",
-              paddingLeft: "12px",
-              borderLeft: "3px solid var(--color-accent)",
-            }}
-          >
+          <blockquote key={key} className="markdown-blockquote">
             {renderBlockNodes(block.children, key)}
           </blockquote>
         );
       case "code_block":
         return (
-          <pre
-            key={key}
-            className="mono"
-            style={{
-              padding: "8px",
-              borderRadius: "8px",
-              backgroundColor: "var(--color-surface-subtle)",
-              overflowX: "auto",
-            }}
-          >
+          <pre key={key} className="mono markdown-pre">
             <code>{block.code}</code>
           </pre>
         );
@@ -127,14 +111,11 @@ function renderBlockNodes(blocks: readonly MarkdownBlockNode[], keyPrefix: strin
         return <hr key={key} />;
       case "table":
         return (
-          <table key={key} style={{ width: "100%", borderCollapse: "collapse" }}>
+          <table key={key} className="markdown-table">
             <thead>
               <tr>
                 {block.headers.map((cell, cIdx) => (
-                  <th
-                    key={`${key}-th-${String(cIdx)}`}
-                    style={{ textAlign: "left", borderBottom: "1px solid var(--color-border)" }}
-                  >
+                  <th key={`${key}-th-${String(cIdx)}`} className="markdown-th">
                     {renderInlineNodes(cell, `${key}-th-${String(cIdx)}`)}
                   </th>
                 ))}
@@ -144,10 +125,7 @@ function renderBlockNodes(blocks: readonly MarkdownBlockNode[], keyPrefix: strin
               {block.rows.map((row, rIdx) => (
                 <tr key={`${key}-tr-${String(rIdx)}`}>
                   {row.map((cell, cIdx) => (
-                    <td
-                      key={`${key}-td-${String(rIdx)}-${String(cIdx)}`}
-                      style={{ borderBottom: "1px solid var(--color-border)", padding: "4px 0" }}
-                    >
+                    <td key={`${key}-td-${String(rIdx)}-${String(cIdx)}`} className="markdown-td">
                       {renderInlineNodes(cell, `${key}-td-${String(rIdx)}-${String(cIdx)}`)}
                     </td>
                   ))}

@@ -45,15 +45,33 @@ function decodeRecovery(value: unknown) {
 type NoticeProps = {
   status: ConnectionNoticeState;
   mode: string | null;
+  disconnectReason?: string | null;
   transport: TransportAdapter;
   refreshSignal: number;
   onRefresh: () => void;
   onOpenActivity: () => void;
 };
 
+function describeDisconnectHint(reason: string | null | undefined): string {
+  if (!reason) {
+    return "Impossible de joindre le daemon local. Vérifiez qu’un processus unleashd est actif pour votre session.";
+  }
+  if (/no such file or directory|non démarré|client daemon non initialisé/i.test(reason)) {
+    return "Le socket local du daemon est absent : unleashd ne semble pas démarré sur cette session.";
+  }
+  if (/connection refused|econnrefused|epipe|broken pipe|socket[_ ]closed/i.test(reason)) {
+    return "La connexion au socket local a été refusée ou interrompue : redémarrez unleashd puis réessayez.";
+  }
+  if (/service indisponible/i.test(reason)) {
+    return "Le pont applicatif local ou le daemon est actuellement indisponible.";
+  }
+  return "Impossible de joindre le daemon local. Les données et les actions sont temporairement indisponibles.";
+}
+
 export function HomeConnectionNotice({
   status,
   mode,
+  disconnectReason = null,
   transport,
   refreshSignal,
   onRefresh,
@@ -87,19 +105,31 @@ export function HomeConnectionNotice({
           onRefresh={onRefresh}
         />
       ) : status === "disconnected" ? (
-        <>
+        <div className="space-stack">
           <div role="alert">
             <h2 id={headingId} className="mission-title">
               Daemon Unleash déconnecté
             </h2>
-            <p className="mission-objective">
-              Impossible de joindre le daemon local. Les données et les actions sont indisponibles.
-            </p>
+            <p className="mission-objective">{describeDisconnectHint(disconnectReason)}</p>
           </div>
-          <Button className="control-button" onPress={onRefresh}>
-            Réessayer la connexion
-          </Button>
-        </>
+          <div className="home-connection-guide">
+            <p>
+              Pour démarrer le daemon local dans un terminal, lancez{" "}
+              <code className="home-connection-cmd">unleashd</code> puis actualisez.
+            </p>
+            {disconnectReason ? (
+              <details className="space-muted">
+                <summary>Cause détaillée</summary>
+                <code className="mono">{disconnectReason}</code>
+              </details>
+            ) : null}
+          </div>
+          <div className="space-actions">
+            <Button className="control-button control-button-primary" onPress={onRefresh}>
+              Réessayer la connexion
+            </Button>
+          </div>
+        </div>
       ) : (
         <div role="status">
           <h2 id={headingId} className="mission-title">

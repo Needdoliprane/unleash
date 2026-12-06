@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { Skeleton } from "./Skeleton";
 import { Button, Input, Label, SearchField } from "react-aria-components";
 import type { AgentNode, PoolStatus } from "../ipc/types";
 import { formatEnumLabel } from "../spaces/shared";
@@ -149,7 +150,7 @@ export function AgentTreePanel({
           <h2 id="agents-panel-title" className="panel-title">
             Arbre hiérarchique des agents ({agents.length} logiques)
           </h2>
-          <div className="header-meta" style={{ marginTop: "6px" }}>
+          <div className="header-meta panel-meta-offset">
             <span className="badge badge-success">Actifs : {activeCount}</span>
             <span className="badge">Dormants : {dormantCount}</span>
             <span className="badge badge-danger">Bloqués : {blockedCount}</span>
@@ -175,9 +176,7 @@ export function AgentTreePanel({
             }
           }}
         >
-          <Label className="mono" style={{ marginRight: "8px" }}>
-            Filtre agents
-          </Label>
+          <Label className="mono filter-label">Filtre agents</Label>
           <Input
             className="control-input"
             placeholder="Nom, rôle, état, modèle..."
@@ -192,8 +191,7 @@ export function AgentTreePanel({
           />
           {filterInput.length > 0 ? (
             <Button
-              className="control-button"
-              style={{ marginLeft: "6px" }}
+              className="control-button filter-clear-button"
               onPress={() => {
                 setFilterInput("");
                 setCommittedFilter("");
@@ -206,9 +204,11 @@ export function AgentTreePanel({
       </div>
 
       {loading ? (
-        <p className="space-empty-note" role="status" data-testid="agents-loading-state">
-          Chargement des agents logiques…
-        </p>
+        <Skeleton
+          variant="list"
+          label="Chargement des agents logiques…"
+          testId="agents-loading-state"
+        />
       ) : errorMessage ? (
         <div className="space-error-box" role="alert" data-testid="agents-error-state">
           <span>{errorMessage}</span>
@@ -255,12 +255,8 @@ export function AgentTreePanel({
                   tabIndex={0}
                   data-selected={isSelected}
                   data-testid={`agent-row-${agent.id}`}
-                  className="virtual-row agent-tree-row"
+                  className="virtual-row agent-tree-row virtual-row-slot"
                   style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
                     transform: `translateY(${String(virtualRow.start)}px)`,
                     paddingLeft: `${String(indentPx)}px`,
                   }}
@@ -293,8 +289,7 @@ export function AgentTreePanel({
                     {agent.hasChildren ? (
                       <button
                         type="button"
-                        className="control-button"
-                        style={{ padding: "1px 6px", fontSize: "11px" }}
+                        className="control-button tree-toggle-button"
                         aria-label={isCollapsed ? `Déplier ${name}` : `Replier ${name}`}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -339,7 +334,7 @@ export function AgentTreePanel({
         </div>
       )}
 
-      <p className="mono" style={{ marginTop: "8px", marginBottom: 0 }}>
+      <p className="mono panel-footer-note">
         Résultats : {visibleAgents.length} / {agents.length} (virtualisés)
       </p>
     </section>

@@ -82,6 +82,9 @@ export function sanitizeHttpUrl(rawUrl: string): string | null {
   }
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username !== "" || parsed.password !== "") {
+      return null;
+    }
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
       return parsed.toString();
     }
@@ -220,7 +223,7 @@ export function isDemoQueryParamEnabled(): boolean {
 
 function createServiceUnavailableError(): Error {
   return Object.assign(new Error("Service indisponible"), {
-    code: "ServiceUnavailable",
+    code: "InternalFailure",
     retry_class: "after_backoff",
   });
 }
