@@ -14,18 +14,18 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "38ee37d292c0ad7555ec54dc367d80eeb476a6eb436b92b039ea07c90cc2085b",
+  "source_tree_digest": "40cdf60a0cccd22be99860360247c2cfff3e95a89ddc02362398cbba563a6222",
   "files": [
     {
       "path": "INDEX.md",
-      "sha256": "74da9f763b52a89bc4fb05569b24b6a5b0ce799bb1e256b4480c2b2b3b9a1db5",
-      "bytes": 54195,
+      "sha256": "6b8a29355db9795180f250c161f0b972b118442c77921e43a9c66f5ddf259bbd",
+      "bytes": 55938,
       "media_type": "text/markdown"
     },
     {
       "path": "README.md",
-      "sha256": "4e1b3f11fe7cfe44456a5ff7ad72d3fe03d819d4f8b8fbe6033d13936769d213",
-      "bytes": 12258,
+      "sha256": "78c4d09eccbfc0075c9ec274db836be8d201e6f00910aad047fd4d4137b131cf",
+      "bytes": 12421,
       "media_type": "text/markdown"
     },
     {
@@ -311,9 +311,15 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "architecture/adr/ADR-25-universal-aifm-hector-execution.md",
+      "sha256": "3a522389359cdeac791cb490a5db7de17b981ebed8f7aeaff257344b414422cd",
+      "bytes": 8159,
+      "media_type": "text/markdown"
+    },
+    {
       "path": "architecture/adr/README.md",
-      "sha256": "c22c2685725885e41d2c265fc5eca037133ce09d2734141ae3da323da8100344",
-      "bytes": 6715,
+      "sha256": "6f0fa1eb1151d9f7ba242f5ea067f4fedf0195c5e04579bbb169b5a75da22eff",
+      "bytes": 7851,
       "media_type": "text/markdown"
     },
     {
@@ -756,8 +762,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "feae51ee15a1e7a8cfaa6a6a470d87642b3d43602f19af5b6e1642029c23f43e",
-      "bytes": 265003,
+      "sha256": "fe865278ce2a171aa140f6917f74029adbbf5625e6eaa6b0c828b036171b3166",
+      "bytes": 265352,
       "media_type": "application/json"
     },
     {
@@ -2694,8 +2700,8 @@
     },
     {
       "path": "specs/aifm-worker-pull.md",
-      "sha256": "df1a986d9e084a9ac7eb4cd527b672ddf9c0773df2964133971db5fa36944746",
-      "bytes": 10923,
+      "sha256": "7746d477d3ad04cf47c40acb1d4bc73d4ab7f31a974616eec08abcec5e856cdf",
+      "bytes": 11252,
       "media_type": "text/markdown"
     },
     {
@@ -2804,6 +2810,12 @@
       "path": "specs/traceability.md",
       "sha256": "5ffa7a32b35c4ec7c56c69853d46ee12020f4f411cd0bfdd661f59de027c035b",
       "bytes": 10876,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "specs/worker-missions-v2.md",
+      "sha256": "0efd3ccccb7359e17ed83b5148f6c8e44d3a41cce9216c5f143bc8b3291ddaf4",
+      "bytes": 8399,
       "media_type": "text/markdown"
     },
     {

@@ -5033,6 +5033,16 @@
         "subject": "ADR-24"
       },
       "related_ids": []
+    },
+    {
+      "id": "ADR-25",
+      "status": "accepted",
+      "title": "ADR-25 — Socle d’exécution universel AIFM / Hector (`worker-missions.v2`) et compagnon `Hector Local Pro`",
+      "source": {
+        "path": "architecture/adr/ADR-25-universal-aifm-hector-execution.md",
+        "subject": "ADR-25"
+      },
+      "related_ids": []
     }
   ],
   "assumptions": [

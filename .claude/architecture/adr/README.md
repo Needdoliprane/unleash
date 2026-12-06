@@ -24,11 +24,12 @@ Les ADR ci-dessous documentent options, risques, coûts de complexité et critè
 | ADR-18 | [Itération bornée sur données et diagnostic bloqué](ADR-18-bounded-data-iteration.md) | Proposé en R6 ; accepté avec amendement (R7) |
 | ADR-19 | [Paquet de conception contrôlable par une application](ADR-19-design-package-ingestion.md) | Proposé en R6 ; accepté avec amendement (R7) |
 | ADR-20 | [Mention Signed-off-by facultative](ADR-20-contribution-signoff.md) | Accepté le 25 novembre 2026 pour les contributions (Q-06) |
+| ADR-25 | [Socle d’exécution universel AIFM / Hector (`worker-missions.v2`) et compagnon `Hector Local Pro`](ADR-25-universal-aifm-hector-execution.md) | Accepté le 6 décembre 2026 sur décision de Louis (opt-in, sans modification d’invariant) |
 
 ## Propositions ouvertes et numérotation
 
 - [ADR-21](ADR-21-mysql-persistence.md) (`proposé`) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage : SQLite reste le moteur par défaut (`INV-033`), les `23` tests `t_f002_mysql_*` attendent une infrastructure MySQL 8.4 TLS dédiée (`EXT-MYSQL`).
-- **Numéro d’ADR `22` réservé (non matérialisé)** : ce numéro a été cité historiquement dans le journal M3 lors de discussions précédant [ADR-23](ADR-23-current-database-schema.md) ; aucun fichier de décision numéroté `22` n’a été émis ni accepté, sans perte de décision (l’index compte vingt-trois fichiers `ADR-01`..`ADR-21`, `ADR-23` et `ADR-24`).
+- **Numéro d’ADR `22` réservé (non matérialisé)** : ce numéro a été cité historiquement dans le journal M3 lors de discussions précédant [ADR-23](ADR-23-current-database-schema.md) ; aucun fichier de décision numéroté `22` n’a été émis ni accepté, sans perte de décision (l’index compte vingt-quatre fichiers `ADR-01`..`ADR-21`, `ADR-23`, `ADR-24` et `ADR-25`).
 
 ## Procédure d’adoption
 
@@ -39,6 +40,10 @@ Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les q
 ## Décision du 28 novembre 2026
 
 [ADR-23](ADR-23-current-database-schema.md) fixe la création du schéma courant sur base vide et remplace les clauses de migration de base pré-V1.
+
+## Décision du 6 décembre 2026
+
+- [ADR-25](ADR-25-universal-aifm-hector-execution.md) (`accepté`) généralise le canal opt-in de [ADR-24](ADR-24-aifm-worker-pull.md) vers le contrat `worker-missions.v2` ([spécification](../../specs/worker-missions-v2.md)) pour faire d’Unleash + `AI-Guard` le socle universel d’exécution confinée d’AIFM, d’Hector (`edition-aifm-onprem` et `edition-cloud-b2c`) et du compagnon desktop `Hector Local Pro` (`allow_external=false`), avec modèle Worker Zero-Secret (relais LLM `C14`), dépôt d’artefacts `C07`, streaming `C12/C21`, et boucle `GuardPort v1.1 (approval_v1)` avec checkpoint et libération immédiate du Pod (étendant la clause `none_accepted` d’[ADR-10](ADR-10-ai-guard-boundary.md) sur capacité négociée et qualifiée), tout en préservant à 100 % l’autonomie open source par défaut d’Unleash.
 
 ## Proposition du 2 décembre 2026
 

@@ -1,7 +1,8 @@
 # Worker opt-in AIFM C12 — Spécification Tranche 1 & Tranche 2 (`ADR-24`)
 
 Référence : [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md) · Alignement contrat : `ovpt-aifm@a89cd6e1` (`infra/orchestration/{worker_http.py,missions.py,review_report.py,review_worker.py,unleash_bootstrap.py}`).  
-Statut : Tranches 1 et 2 implémentées côté Unleash (`crates/unleash-aifm-bootstrap` + `unleash worker {bootstrap,claim-start,run}`), qualification croisée sur infrastructure commune AIFM/AI-Guard ouverte.
+Statut : Tranches 1 et 2 implémentées côté Unleash (`crates/unleash-aifm-bootstrap` + `unleash worker {bootstrap,claim-start,run}`), qualification croisée sur infrastructure commune AIFM/AI-Guard ouverte.  
+Extension universelle (6 décembre 2026) : voir [ADR-25](../architecture/adr/ADR-25-universal-aifm-hector-execution.md) et [worker-missions-v2.md](worker-missions-v2.md) (généralisation `mission_kind`, relais LLM `C14` Zero-Secret, `GuardPort v1.1 / approval_v1` avec checkpoint/reprise et profil opt-in `Hector Local Pro`).
 
 ## 1. Garantie d'autonomie par défaut
 

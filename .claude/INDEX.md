@@ -70,6 +70,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [architecture/adr/ADR-21-mysql-persistence.md](architecture/adr/ADR-21-mysql-persistence.md) — ADR-21 — Stockage d’autorité sur un serveur MySQL
 - [architecture/adr/ADR-23-current-database-schema.md](architecture/adr/ADR-23-current-database-schema.md) — ADR-23 — Schéma de base courant avant la V1 publiable
 - [architecture/adr/ADR-24-aifm-worker-pull.md](architecture/adr/ADR-24-aifm-worker-pull.md) — ADR-24 — Pull opt-in de mission worker depuis AIFM C12 sans dépendance obligatoire
+- [architecture/adr/ADR-25-universal-aifm-hector-execution.md](architecture/adr/ADR-25-universal-aifm-hector-execution.md) — ADR-25 — Socle d’exécution universel AIFM / Hector (`worker-missions.v2`) et compagnon `Hector Local Pro`
 - [architecture/adr/README.md](architecture/adr/README.md) — Architecture Decision Records
 - [architecture/automation-artifact-model.md](architecture/automation-artifact-model.md) — Automatisations réutilisables — artefacts, données et exécutions
 - [architecture/automation-execution-profile.md](architecture/automation-execution-profile.md) — Profil d’exécution des automatismes — workflow v1.1
@@ -221,7 +222,11 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/feature-workflow.json](examples/feature-workflow.json)
 - [examples/integration-role.json](examples/integration-role.json)
 - [examples/integration-skill.json](examples/integration-skill.json)
+- [examples/ipc-automation-data-unvalidated-response.json](examples/ipc-automation-data-unvalidated-response.json)
+- [examples/ipc-automation-data-validated-response.json](examples/ipc-automation-data-validated-response.json)
+- [examples/ipc-bootstrap-project-leader.json](examples/ipc-bootstrap-project-leader.json)
 - [examples/ipc-command.json](examples/ipc-command.json)
+- [examples/ipc-conversation-assistant-response.json](examples/ipc-conversation-assistant-response.json)
 - [examples/ipc-create-workflow-text-draft.json](examples/ipc-create-workflow-text-draft.json)
 - [examples/ipc-create-workflow-version-draft.json](examples/ipc-create-workflow-version-draft.json)
 - [examples/ipc-declare-work-intent.json](examples/ipc-declare-work-intent.json)
@@ -233,6 +238,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/ipc-get-discovery-receipt-query.json](examples/ipc-get-discovery-receipt-query.json)
 - [examples/ipc-get-discovery-receipt-stale-response.json](examples/ipc-get-discovery-receipt-stale-response.json)
 - [examples/ipc-get-discovery-receipt-valid-response.json](examples/ipc-get-discovery-receipt-valid-response.json)
+- [examples/ipc-get-run-steps-response.json](examples/ipc-get-run-steps-response.json)
 - [examples/ipc-get-workflow-draft-query.json](examples/ipc-get-workflow-draft-query.json)
 - [examples/ipc-get-workflow-text-draft-response.json](examples/ipc-get-workflow-text-draft-response.json)
 - [examples/ipc-get-workflow-validation-invalid-response.json](examples/ipc-get-workflow-validation-invalid-response.json)
@@ -240,12 +246,17 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/ipc-get-workflow-validation-valid-response.json](examples/ipc-get-workflow-validation-valid-response.json)
 - [examples/ipc-get-workflow-version-draft-query.json](examples/ipc-get-workflow-version-draft-query.json)
 - [examples/ipc-get-workflow-version-draft-response.json](examples/ipc-get-workflow-version-draft-response.json)
+- [examples/ipc-leader-agent-delegation.json](examples/ipc-leader-agent-delegation.json)
+- [examples/ipc-list-agents-v2-response.json](examples/ipc-list-agents-v2-response.json)
 - [examples/ipc-list-runs-query.json](examples/ipc-list-runs-query.json)
 - [examples/ipc-list-runs-response.json](examples/ipc-list-runs-response.json)
 - [examples/ipc-list-worktrees-query.json](examples/ipc-list-worktrees-query.json)
 - [examples/ipc-list-worktrees-response.json](examples/ipc-list-worktrees-response.json)
+- [examples/ipc-operator-agent-delegation.json](examples/ipc-operator-agent-delegation.json)
+- [examples/ipc-provider-profile-detail-v2-response.json](examples/ipc-provider-profile-detail-v2-response.json)
 - [examples/ipc-provider-profile-list-response.json](examples/ipc-provider-profile-list-response.json)
 - [examples/ipc-publish-workflow-version.json](examples/ipc-publish-workflow-version.json)
+- [examples/ipc-read-chat-default-profile-response.json](examples/ipc-read-chat-default-profile-response.json)
 - [examples/ipc-read-discovery-receipt-artifact-query.json](examples/ipc-read-discovery-receipt-artifact-query.json)
 - [examples/ipc-read-discovery-receipt-artifact-response.json](examples/ipc-read-discovery-receipt-artifact-response.json)
 - [examples/ipc-read-settings-model-policies-response.json](examples/ipc-read-settings-model-policies-response.json)
@@ -254,10 +265,14 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/ipc-reconcile-terminal-release-attestation.json](examples/ipc-reconcile-terminal-release-attestation.json)
 - [examples/ipc-reconcile-terminal-release-disposition.json](examples/ipc-reconcile-terminal-release-disposition.json)
 - [examples/ipc-record-discovery-decision.json](examples/ipc-record-discovery-decision.json)
+- [examples/ipc-revise-project-adopt-workspace.json](examples/ipc-revise-project-adopt-workspace.json)
 - [examples/ipc-save-workflow-draft.json](examples/ipc-save-workflow-draft.json)
+- [examples/ipc-send-assistant-question.json](examples/ipc-send-assistant-question.json)
+- [examples/ipc-set-chat-default-profile.json](examples/ipc-set-chat-default-profile.json)
 - [examples/ipc-set-model-policy-version.json](examples/ipc-set-model-policy-version.json)
 - [examples/ipc-set-model-selection-binding.json](examples/ipc-set-model-selection-binding.json)
 - [examples/ipc-set-policy-probe-mandate.json](examples/ipc-set-policy-probe-mandate.json)
+- [examples/ipc-stop-process.json](examples/ipc-stop-process.json)
 - [examples/ipc-validate-workflow-draft.json](examples/ipc-validate-workflow-draft.json)
 - [examples/leader-role.json](examples/leader-role.json)
 - [examples/leader-skill.json](examples/leader-skill.json)
@@ -514,6 +529,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [specs/skills-and-roles.md](specs/skills-and-roles.md) — Skills et rôles dans le travail quotidien
 - [specs/terminal-management.md](specs/terminal-management.md) — Gestion du pool de terminaux et services
 - [specs/traceability.md](specs/traceability.md) — Spécification — traçabilité, preuves et rapports
+- [specs/worker-missions-v2.md](specs/worker-missions-v2.md) — Contrat worker universel `worker-missions.v2` et profil `Hector Local Pro` (`ADR-25`)
 - [specs/workflow-compiler.md](specs/workflow-compiler.md) — Compilateur de workflow depuis le langage naturel
 - [specs/workflow-engine.md](specs/workflow-engine.md) — Moteur de workflow déterministe
 
