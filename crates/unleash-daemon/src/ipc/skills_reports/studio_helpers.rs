@@ -594,7 +594,7 @@ pub(super) fn collect_studio_search_items_sql(
     let needle = term
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    let mut items = Vec::new();
+    let mut ranked_items = Vec::new();
 
     if matches!(status_filter, None | Some("draft" | "validated")) {
         collect_studio_draft_items_sql(
@@ -605,7 +605,7 @@ pub(super) fn collect_studio_search_items_sql(
             status_filter,
             explicit_project,
             allowed,
-            &mut items,
+            &mut ranked_items,
         )?;
     }
 
@@ -621,11 +621,17 @@ pub(super) fn collect_studio_search_items_sql(
             status_filter,
             explicit_project,
             allowed,
-            &mut items,
+            &mut ranked_items,
         )?;
     }
 
-    Ok(items)
+    ranked_items.sort_by(|(a, a_rank), (b, b_rank)| {
+        a.id.cmp(&b.id)
+            .then_with(|| a_rank.cmp(b_rank))
+            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+    });
+    Ok(ranked_items.into_iter().map(|(item, _)| item).collect())
 }
 
 #[expect(
@@ -640,7 +646,7 @@ fn collect_studio_draft_items_sql(
     status_filter: Option<&str>,
     explicit_project: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
-    items: &mut Vec<RegistrySearchItem>,
+    items: &mut Vec<(RegistrySearchItem, u8)>,
 ) -> Result<(), StoreError> {
     let mut d_stmt = conn.prepare(
         "SELECT draft_id, scope_kind, scope_owner_key, entry_id, validation_report_id, revision
@@ -683,15 +689,18 @@ fn collect_studio_draft_items_sql(
         let rev_u64 = u64::try_from(rev).map_err(|_| {
             StoreError::StorageCorrupt(String::from("registry_drafts.revision négative"))
         })?;
-        items.push(RegistrySearchItem {
-            id: entry_id,
-            draft_id: Some(draft_id),
-            version_id: None,
-            version: 0,
-            namespace: owner,
-            status: String::from(st),
-            revision: rev_u64,
-        });
+        items.push((
+            RegistrySearchItem {
+                id: entry_id,
+                draft_id: Some(draft_id),
+                version_id: None,
+                version: 0,
+                namespace: owner,
+                status: String::from(st),
+                revision: rev_u64,
+            },
+            scope_precedence_rank(sk),
+        ));
     }
     Ok(())
 }
@@ -708,7 +717,7 @@ fn collect_studio_version_items_sql(
     status_filter: Option<&str>,
     explicit_project: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
-    items: &mut Vec<RegistrySearchItem>,
+    items: &mut Vec<(RegistrySearchItem, u8)>,
 ) -> Result<(), StoreError> {
     let mut v_stmt = conn.prepare(
         "SELECT registry_version_id, scope_kind, scope_owner_key, entry_id, version, publication_state
@@ -744,15 +753,18 @@ fn collect_studio_version_items_sql(
         let ver_u32 = u32::try_from(ver_i64).map_err(|_| {
             StoreError::StorageCorrupt(String::from("registry_versions.version hors bornes"))
         })?;
-        items.push(RegistrySearchItem {
-            id: entry_id,
-            draft_id: None,
-            version_id: Some(deterministic_version_uuid(&ver_id).to_string()),
-            version: ver_u32,
-            namespace: owner,
-            status: pub_state,
-            revision: u64::from(ver_u32),
-        });
+        items.push((
+            RegistrySearchItem {
+                id: entry_id,
+                draft_id: None,
+                version_id: Some(deterministic_version_uuid(&ver_id).to_string()),
+                version: ver_u32,
+                namespace: owner,
+                status: pub_state,
+                revision: u64::from(ver_u32),
+            },
+            scope_precedence_rank(sk),
+        ));
     }
     Ok(())
 }
@@ -779,6 +791,39 @@ pub(super) fn read_draft_scope_conn(
     Ok((parse_registry_scope(&sk_raw)?, owner))
 }
 
+pub(super) const fn scope_precedence_rank(scope: RegistryScopeKind) -> u8 {
+    match scope {
+        RegistryScopeKind::Repository => 0,
+        RegistryScopeKind::Project => 1,
+        RegistryScopeKind::Global => 2,
+    }
+}
+
+fn pick_highest_precedence_scoped_id<T>(
+    candidates: Vec<(RegistryScopeKind, T)>,
+    ambiguous_message: &'static str,
+) -> Result<Option<T>, StoreError> {
+    let Some(best_rank) = candidates
+        .iter()
+        .map(|(sk, _)| scope_precedence_rank(*sk))
+        .min()
+    else {
+        return Ok(None);
+    };
+    let mut winners = candidates
+        .into_iter()
+        .filter(|(sk, _)| scope_precedence_rank(*sk) == best_rank)
+        .map(|(_, val)| val);
+    let first = winners.next();
+    if winners.next().is_some() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AmbiguousReference),
+            message: String::from(ambiguous_message),
+        });
+    }
+    Ok(first)
+}
+
 pub(super) fn resolve_draft_id_conn(
     conn: &Connection,
     kind: StudioEntryKind,
@@ -786,6 +831,7 @@ pub(super) fn resolve_draft_id_conn(
     aggregate_id: Uuid,
     artifact_id: Option<&str>,
     project_id: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<DraftId, StoreError> {
     if let Some(raw) = payload_draft_id {
         return raw
@@ -807,19 +853,31 @@ pub(super) fn resolve_draft_id_conn(
         }
     }
     if let Some(entry_id) = artifact_id {
-        let proj_str = project_id.map(|p| p.to_string());
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT draft_id FROM registry_drafts
-                  WHERE entry_kind = ?1 AND entry_id = ?2
-                    AND (?3 IS NULL OR scope_owner_key = ?3 OR scope_kind = 'global')
-                  ORDER BY CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC
-                  LIMIT 1",
-                params![kind.as_str(), entry_id, proj_str],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = found {
+        let mut stmt = conn.prepare(
+            "SELECT draft_id, scope_kind, scope_owner_key
+               FROM registry_drafts
+              WHERE entry_kind = ?1 AND entry_id = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![kind.as_str(), entry_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut visible = Vec::new();
+        for (draft_id, sk_str, owner) in rows {
+            let sk = parse_registry_scope(&sk_str)?;
+            if check_registry_read_visibility(conn, sk, &owner, project_id, allowed)? {
+                visible.push((sk, draft_id));
+            }
+        }
+        if let Some(id) = pick_highest_precedence_scoped_id(
+            visible,
+            "référence de brouillon ambiguë au même niveau de portée",
+        )? {
             return id.parse::<DraftId>().map_err(|_| {
                 StoreError::StorageCorrupt(String::from(
                     "registry_drafts.draft_id invalide en base",
@@ -840,6 +898,7 @@ pub(super) fn resolve_registry_version_string_conn(
     logical_id: Option<&str>,
     version_num: Option<u64>,
     project_id: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<String, StoreError> {
     if let Some(vid) = version_uuid {
         let rec = resolve_version_by_uuid_conn(conn, kind, vid)?;
@@ -857,23 +916,36 @@ pub(super) fn resolve_registry_version_string_conn(
             message: String::from("numéro de version exact requis"),
         });
     };
-    let proj_str = project_id.map(|p| p.to_string());
     let ver_i64 = i64::try_from(ver).map_err(|_| StoreError::InvalidArgument {
         reason: None,
         message: String::from("numéro de version hors bornes"),
     })?;
-    let found: Option<String> = conn
-        .query_row(
-            "SELECT registry_version_id FROM registry_versions
-              WHERE entry_kind = ?1 AND entry_id = ?2 AND version = ?3
-                AND (?4 IS NULL OR scope_owner_key = ?4 OR scope_kind = 'global')
-              ORDER BY CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC
-              LIMIT 1",
-            params![kind.as_str(), entry_id, ver_i64, proj_str],
-            |r| r.get(0),
-        )
-        .optional()?;
-    found.ok_or_else(|| StoreError::NotFound(String::from("version de registre introuvable")))
+    let mut stmt = conn.prepare(
+        "SELECT registry_version_id, scope_kind, scope_owner_key
+           FROM registry_versions
+          WHERE entry_kind = ?1 AND entry_id = ?2 AND version = ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![kind.as_str(), entry_id, ver_i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut visible = Vec::new();
+    for (ver_id, sk_str, owner) in rows {
+        let sk = parse_registry_scope(&sk_str)?;
+        if check_registry_read_visibility(conn, sk, &owner, project_id, allowed)? {
+            visible.push((sk, ver_id));
+        }
+    }
+    pick_highest_precedence_scoped_id(
+        visible,
+        "référence de version ambiguë au même niveau de portée : préciser registry_version_id",
+    )?
+    .ok_or_else(|| StoreError::NotFound(String::from("version de registre introuvable")))
 }
 
 pub(super) fn resolve_version_by_uuid_conn(

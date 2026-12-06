@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Configuration du daemon Unleash et points d'injection déterministes pour les tests.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,6 +73,73 @@ pub enum StorageBackend {
     MySql,
 }
 
+/// Versions locales disponibles pour le compilateur de workflow, l'évaluateur de contrat et le
+/// catalogue de validateurs (`REQ-ROLE-005`). Aucun repli implicite vers `latest` n'est permis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionVersionsAvailability {
+    /// Versions disponibles de `workflow-compiler`.
+    pub compiler_versions: BTreeSet<u64>,
+    /// Versions disponibles de `contract-evaluator`.
+    pub evaluator_versions: BTreeSet<u64>,
+    /// Versions disponibles de `validator-catalog`.
+    pub validator_catalog_versions: BTreeSet<u64>,
+}
+
+impl Default for ExecutionVersionsAvailability {
+    fn default() -> Self {
+        Self {
+            compiler_versions: BTreeSet::from([1, 2]),
+            evaluator_versions: BTreeSet::from([1, 2]),
+            validator_catalog_versions: BTreeSet::from([1, 2]),
+        }
+    }
+}
+
+impl ExecutionVersionsAvailability {
+    /// Vérifie sans repli vers une version plus récente que le triplet épinglé est disponible.
+    ///
+    /// # Errors
+    /// Retourne [`unleash_store::StoreError::EvidenceUnavailable`] lorsqu'une version épinglée
+    /// du compilateur, de l'évaluateur ou du catalogue de validateurs est indisponible.
+    pub fn validate_pinned(
+        &self,
+        versions: &unleash_harness::contract::ExecutionVersionsPin,
+    ) -> Result<unleash_harness::contract::ValidatorCatalogVersion, unleash_store::StoreError> {
+        if versions.compiler.id != "workflow-compiler"
+            || !self.compiler_versions.contains(&versions.compiler.version)
+        {
+            return Err(unleash_store::StoreError::EvidenceUnavailable(format!(
+                "compilateur épinglé {}@{} indisponible (aucun repli vers latest)",
+                versions.compiler.id, versions.compiler.version
+            )));
+        }
+        if versions.evaluator.id != "contract-evaluator"
+            || !self
+                .evaluator_versions
+                .contains(&versions.evaluator.version)
+        {
+            return Err(unleash_store::StoreError::EvidenceUnavailable(format!(
+                "évaluateur de contrat épinglé {}@{} indisponible (aucun repli vers latest)",
+                versions.evaluator.id, versions.evaluator.version
+            )));
+        }
+        if versions.validator_catalog.id != "validator-catalog"
+            || !self
+                .validator_catalog_versions
+                .contains(&versions.validator_catalog.version)
+        {
+            return Err(unleash_store::StoreError::EvidenceUnavailable(format!(
+                "catalogue de validateurs épinglé {}@{} indisponible (aucun repli vers latest)",
+                versions.validator_catalog.id, versions.validator_catalog.version
+            )));
+        }
+        unleash_harness::contract::ValidatorCatalogVersion::from_u64(
+            versions.validator_catalog.version,
+        )
+        .map_err(|err| unleash_store::StoreError::EvidenceUnavailable(err.to_string()))
+    }
+}
+
 /// Configuration complète d'une instance [`crate::UnleashDaemon`].
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -133,6 +201,8 @@ pub struct DaemonConfig {
     pub allow_loopback_http_guard: bool,
     /// Secrets canaris additionnels à expurger des journaux terminal et à transmettre via `canaries.secret` (`SEC-001`).
     pub terminal_canary_secrets: Vec<unleash_platform::keyring::SecretString>,
+    /// Versions locales disponibles de compilateur, d'évaluateur et de catalogue (`REQ-ROLE-005`).
+    pub supported_execution_versions: ExecutionVersionsAvailability,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -177,6 +247,7 @@ impl Default for DaemonConfig {
             connector_runtime: Arc::new(crate::connector_runtime::ConnectorRuntimeConfig::default()),
             allow_loopback_http_guard: false,
             terminal_canary_secrets: Vec::new(),
+            supported_execution_versions: ExecutionVersionsAvailability::default(),
         }
     }
 }

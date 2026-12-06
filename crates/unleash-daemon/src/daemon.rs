@@ -996,7 +996,11 @@ impl UnleashDaemon {
             in_flight_mutations: Arc::new(Semaphore::new(config.max_in_flight_mutations.max(1))),
             drain_started_tx,
             stop_tx: stop_tx.clone(),
+            supported_execution_versions: config.supported_execution_versions.clone(),
         });
+        state
+            .invocation_workers
+            .bind_supported_execution_versions(config.supported_execution_versions.clone());
         let weak_state = Arc::downgrade(&state);
         state
             .invocation_workers

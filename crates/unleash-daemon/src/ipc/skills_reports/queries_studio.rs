@@ -85,7 +85,7 @@ pub(super) async fn query_search_studio(
 
     let snapshot = tokio::task::spawn_blocking(move || {
         read_snapshot_projection(&store, move |conn| {
-            let mut items = collect_studio_search_items_sql(
+            let items = collect_studio_search_items_sql(
                 conn,
                 kind,
                 term.as_deref(),
@@ -94,11 +94,6 @@ pub(super) async fn query_search_studio(
                 explicit_project,
                 allowed.as_ref(),
             )?;
-            items.sort_by(|a, b| {
-                a.id.cmp(&b.id)
-                    .then_with(|| a.namespace.cmp(&b.namespace))
-                    .then_with(|| b.version.cmp(&a.version))
-            });
             let (page, next_cursor) = paginate_slice(items, limit, offset);
             Ok(RegistrySearchResponse {
                 items: page,
@@ -182,6 +177,7 @@ pub(super) async fn query_get_studio_version(
     let explicit_project = query.project_id;
     let store = Arc::clone(&state.store);
 
+    let allowed_resolve = allowed.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
         let resolved_id = store.read_snapshot(|conn, _| {
             resolve_registry_version_string_conn(
@@ -191,6 +187,7 @@ pub(super) async fn query_get_studio_version(
                 logical_id.as_deref(),
                 ver_num.map(u64::from),
                 explicit_project,
+                allowed_resolve.as_ref(),
             )
         })?;
         let (version, model_policy, cursor) = if kind == StudioEntryKind::Role {

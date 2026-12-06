@@ -319,6 +319,7 @@ pub(super) async fn cmd_validate_studio_draft(
     let cmd_clone = cmd.clone();
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
+        let allowed_draft = allowed.clone();
         let draft_id = store.read_snapshot(|conn, _| {
             let _ = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
             resolve_draft_id_conn(
@@ -328,6 +329,7 @@ pub(super) async fn cmd_validate_studio_draft(
                 cmd_clone.aggregate_id,
                 artifact_opt.as_deref(),
                 cmd_clone.project_id,
+                allowed_draft.as_ref(),
             )
         })?;
         let draft_detail = if kind == StudioEntryKind::Role {
@@ -596,6 +598,7 @@ pub(super) async fn cmd_publish_studio_version(
                 cmd_clone.aggregate_id,
                 artifact_opt.as_deref(),
                 cmd_clone.project_id,
+                allowed.as_ref(),
             )?;
             let draft = read_studio_draft_row_conn(conn, kind, draft_id)?;
             enforce_registry_write_scope(
@@ -1230,6 +1233,7 @@ fn change_studio_state_tx(
         artifact_id,
         version,
         cmd.project_id,
+        allowed,
     )?;
     let current = resolve_version_by_ref_conn(tx, Some(kind), &resolved_id)?;
     let _ = check_daemon_guard_conn(tx, cmd, &[&current.scope_owner_key])?;
