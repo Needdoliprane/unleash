@@ -47,7 +47,7 @@ use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 use update::UpdateCommand;
-use worker_bootstrap::{WorkerBootstrapArgs, WorkerRunArgs};
+use worker_bootstrap::{WorkerBootstrapArgs, WorkerPairArgs, WorkerResumeArgs, WorkerRunArgs};
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -255,9 +255,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateCommand,
     },
-    /// Opérations worker opt-in (AIFM C12 explicite uniquement, `ADR-24`).
+    /// Opérations worker opt-in (AIFM C12 / Hector Local Pro explicite uniquement, `ADR-24`, `ADR-25`).
     Worker {
-        /// Action worker (`bootstrap`, `claim-start` ou `run`).
+        /// Action worker (`bootstrap`, `claim-start`, `run`, `resume` ou `pair`).
         #[command(subcommand)]
         action: WorkerCommand,
     },
@@ -270,8 +270,12 @@ pub enum WorkerCommand {
     Bootstrap(WorkerBootstrapArgs),
     /// Consomme `/claim-start` (`emit_once`) et lance exactement un `CreateRun`/`StartRun` épinglé.
     ClaimStart(WorkerBootstrapArgs),
-    /// Exécute le parcours complet `claim-start` -> `CreateRun`/`StartRun` -> `review-report` (ou `--resume-review`).
+    /// Exécute le parcours complet (`commit_review` v1/v2 ou `worker-missions.v2`).
     Run(WorkerRunArgs),
+    /// Reprend un checkpoint `WAITING_HUMAN_APPROVAL` sur Pod 2 et déclenche au plus une fois le Tool Proxy `C15`.
+    Resume(WorkerResumeArgs),
+    /// Appaire en sortie HTTPS exclusive un worker personnel `Hector Local Pro` (`allow_external=false`, `0600`).
+    Pair(WorkerPairArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -500,6 +504,8 @@ async fn run_worker_command(
             worker_bootstrap::run_claim_start(args, socket, timeout).await
         }
         WorkerCommand::Run(args) => worker_bootstrap::run_pipeline(args, socket, timeout).await,
+        WorkerCommand::Resume(args) => worker_bootstrap::run_resume(args, socket, timeout).await,
+        WorkerCommand::Pair(args) => worker_bootstrap::run_pair(args, socket).await,
     }
 }
 

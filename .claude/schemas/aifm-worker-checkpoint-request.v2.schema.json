@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-checkpoint-request:2",
+  "title": "AIFM Worker Checkpoint Request v2",
+  "description": "Requête fermée de sauvegarde de checkpoint vérifié avant arrêt propre du Pod 1 sur WAITING_HUMAN_APPROVAL (ADR-25).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id",
+    "acknowledgement_id",
+    "claim_id",
+    "state",
+    "approval_request_id",
+    "action_id",
+    "action_intent_digest",
+    "step_id",
+    "checkpoint_blob",
+    "checkpoint_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-checkpoint-request.v2"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "acknowledgement_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "claim_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "state": {
+      "const": "WAITING_HUMAN_APPROVAL"
+    },
+    "approval_request_id": {
+      "type": "string",
+      "pattern": "^[!-~]{1,256}$"
+    },
+    "action_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "action_intent_digest": { "$ref": "#/$defs/PrefixedSha256" },
+    "step_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "checkpoint_blob": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 1048576
+    },
+    "checkpoint_sha256": { "$ref": "#/$defs/PrefixedSha256" }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "PrefixedSha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

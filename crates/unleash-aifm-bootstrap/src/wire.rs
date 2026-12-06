@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::de::{self, Deserializer};
+use serde::ser::{SerializeStruct as _, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,8 +20,11 @@ use crate::error::BootstrapError;
 /// Version de schéma de la requête `/internal/v1/worker-missions/fetch`.
 pub const SCHEMA_MISSION_REQUEST_V1: &str = "aifm.worker-mission-request.v1";
 
-/// Version de schéma de la réponse manifeste de `/fetch`.
+/// Version de schéma de la réponse manifeste v1 de `/fetch` (`commit_review` historique).
 pub const SCHEMA_MANIFEST_V1: &str = "aifm.worker-mission.v1";
+
+/// Version de schéma de la réponse manifeste v2 universelle de `/fetch` (`ADR-25`).
+pub const SCHEMA_MANIFEST_V2: &str = "aifm.worker-mission.v2";
 
 /// Version de schéma de la requête `/internal/v1/worker-missions/acknowledge`.
 pub const SCHEMA_ACK_REQUEST_V1: &str = "aifm.worker-acknowledgement-request.v1";
@@ -191,22 +195,216 @@ pub struct ManifestWorkflow {
     pub published_by: String,
 }
 
-/// Manifeste complet retourné par `POST /internal/v1/worker-missions/fetch`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Type de mission supporté par `worker-missions.v2` (`ADR-25`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionKind {
+    /// Exécution d'un workflow versionné `unleash.workflow.v1.2`.
+    WorkflowRun,
+    /// Exécution d'une procédure réutilisable ou d'un rapport récurrent (`F019`).
+    AutomationReplay,
+    /// Diagnostic, tests et patch sur snapshot isolé (`unleash-process-host`).
+    CodeDiagnosticJ05,
+    /// Recherche et extraction Web sourcées (`unleash-browser` sous proxy egress `AI-Guard`).
+    WebResearch,
+    /// Revue de commit historique `abc@7` (`ADR-24`).
+    CommitReview,
+}
+
+impl MissionKind {
+    /// Représentation canonique `snake_case`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkflowRun => "workflow_run",
+            Self::AutomationReplay => "automation_replay",
+            Self::CodeDiagnosticJ05 => "code_diagnostic_j05",
+            Self::WebResearch => "web_research",
+            Self::CommitReview => "commit_review",
+        }
+    }
+}
+
+impl std::fmt::Display for MissionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Politique d'exécution modèle déclarée par une mission ou configuration worker (`ADR-25`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerModelPolicy {
+    /// Aucun appel modèle transitif autorisé (`INV-018`).
+    Forbidden,
+    /// Inférence locale stricte (`Ollama`/`llama.cpp`/`LM Studio`), `allow_external=false`.
+    LocalOnly,
+    /// Appels modèles bornés autorisés (relais `aifm_c14_relay` en mode worker Zero-Secret).
+    AllowedBounded,
+}
+
+impl WorkerModelPolicy {
+    /// Représentation canonique `snake_case`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::LocalOnly => "local_only",
+            Self::AllowedBounded => "allowed_bounded",
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerModelPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Manifeste complet retourné par `POST /internal/v1/worker-missions/fetch` (`v1` ou `v2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerMissionManifest {
-    /// Identifiant de contrat (`aifm.worker-mission.v1`).
+    /// Identifiant de contrat (`aifm.worker-mission.v1` ou `aifm.worker-mission.v2`).
     pub schema_version: String,
     /// Attribution vérifiée côté AIFM.
     pub mission: ManifestMission,
     /// Publication de workflow figée.
     pub workflow: ManifestWorkflow,
     /// Identifiant UUID de l'admission Guard courante rapprochée par AIFM.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub admission_id: String,
+    /// Nature de mission (`commit_review` par défaut pour `v1`, obligatoire pour `v2`).
+    pub mission_kind: MissionKind,
+    /// Autorisation explicite d'appel externe (`None` en `v1`, optionnel en `v2`).
+    pub allow_external: Option<bool>,
+    /// Politique modèle optionnelle (`v2`).
+    pub model_policy: Option<WorkerModelPolicy>,
+    /// Profil egress optionnel (`v2`, ex. `none`, `c12_only`, `connect_permits`).
+    pub egress_profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerMissionManifestV1Raw {
+    schema_version: String,
+    mission: ManifestMission,
+    workflow: ManifestWorkflow,
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    admission_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerMissionManifestV2Raw {
+    schema_version: String,
+    mission: ManifestMission,
+    workflow: ManifestWorkflow,
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    admission_id: String,
+    mission_kind: MissionKind,
+    #[serde(default)]
+    allow_external: Option<bool>,
+    #[serde(default)]
+    model_policy: Option<WorkerModelPolicy>,
+    #[serde(default, deserialize_with = "deserialize_optional_egress_profile")]
+    egress_profile: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for WorkerMissionManifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(version) = value.get("schema_version").and_then(Value::as_str) else {
+            return Err(de::Error::custom(
+                "champ schema_version manquant ou non textuel dans le manifeste",
+            ));
+        };
+        match version {
+            SCHEMA_MANIFEST_V1 => {
+                let raw: WorkerMissionManifestV1Raw =
+                    serde_json::from_value(value).map_err(de::Error::custom)?;
+                Ok(Self {
+                    schema_version: raw.schema_version,
+                    mission: raw.mission,
+                    workflow: raw.workflow,
+                    admission_id: raw.admission_id,
+                    mission_kind: MissionKind::CommitReview,
+                    allow_external: None,
+                    model_policy: None,
+                    egress_profile: None,
+                })
+            }
+            SCHEMA_MANIFEST_V2 => {
+                let raw: WorkerMissionManifestV2Raw =
+                    serde_json::from_value(value).map_err(de::Error::custom)?;
+                Ok(Self {
+                    schema_version: raw.schema_version,
+                    mission: raw.mission,
+                    workflow: raw.workflow,
+                    admission_id: raw.admission_id,
+                    mission_kind: raw.mission_kind,
+                    allow_external: raw.allow_external,
+                    model_policy: raw.model_policy,
+                    egress_profile: raw.egress_profile,
+                })
+            }
+            other => Err(de::Error::custom(format!(
+                "schema_version manifeste inattendu '{other}' (attendu '{SCHEMA_MANIFEST_V1}' ou '{SCHEMA_MANIFEST_V2}')"
+            ))),
+        }
+    }
+}
+
+impl Serialize for WorkerMissionManifest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.schema_version == SCHEMA_MANIFEST_V1 {
+            let mut state = serializer.serialize_struct("WorkerMissionManifest", 4)?;
+            state.serialize_field("schema_version", &self.schema_version)?;
+            state.serialize_field("mission", &self.mission)?;
+            state.serialize_field("workflow", &self.workflow)?;
+            state.serialize_field("admission_id", &self.admission_id)?;
+            return state.end();
+        }
+        let field_count = 5
+            + usize::from(self.allow_external.is_some())
+            + usize::from(self.model_policy.is_some())
+            + usize::from(self.egress_profile.is_some());
+        let mut state = serializer.serialize_struct("WorkerMissionManifest", field_count)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("mission", &self.mission)?;
+        state.serialize_field("workflow", &self.workflow)?;
+        state.serialize_field("admission_id", &self.admission_id)?;
+        state.serialize_field("mission_kind", &self.mission_kind)?;
+        if let Some(allow_external) = self.allow_external {
+            state.serialize_field("allow_external", &allow_external)?;
+        }
+        if let Some(model_policy) = self.model_policy {
+            state.serialize_field("model_policy", &model_policy)?;
+        }
+        if let Some(ref egress_profile) = self.egress_profile {
+            state.serialize_field("egress_profile", egress_profile)?;
+        }
+        state.end()
+    }
 }
 
 impl WorkerMissionManifest {
+    /// Retourne le type effectif de mission (`commit_review` par défaut pour `v1`).
+    #[must_use]
+    pub const fn effective_mission_kind(&self) -> MissionKind {
+        self.mission_kind
+    }
+
+    /// Indique si le manifeste suit le contrat `aifm.worker-mission.v2`.
+    #[must_use]
+    pub fn is_v2(&self) -> bool {
+        self.schema_version == SCHEMA_MANIFEST_V2
+    }
+
     /// Décode les octets du workflow depuis `workflow.content_base64`, borne la taille à `1 MiB`
     /// et vérifie que le SHA-256 calculé coïncide exactement avec `workflow.digest`.
     ///
@@ -216,13 +414,28 @@ impl WorkerMissionManifest {
     pub fn decode_and_verify_workflow_utf8(
         &self,
     ) -> Result<(String, Sha256Digest), BootstrapError> {
-        if self.schema_version != SCHEMA_MANIFEST_V1 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "schema_version manifeste inattendu '{}' (attendu '{SCHEMA_MANIFEST_V1}')",
-                    self.schema_version
-                ),
-            });
+        match self.schema_version.as_str() {
+            SCHEMA_MANIFEST_V1 => {
+                if self.mission_kind != MissionKind::CommitReview
+                    || self.allow_external.is_some()
+                    || self.model_policy.is_some()
+                    || self.egress_profile.is_some()
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "manifeste v1 incompatible avec des attributs worker-missions.v2",
+                        ),
+                    });
+                }
+            }
+            SCHEMA_MANIFEST_V2 => {}
+            other => {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!(
+                        "schema_version manifeste inattendu '{other}' (attendu '{SCHEMA_MANIFEST_V1}' ou '{SCHEMA_MANIFEST_V2}')"
+                    ),
+                });
+            }
         }
         if self.workflow.content_base64.is_empty()
             || self.workflow.content_base64.len() > MAX_WORKFLOW_BASE64_BYTES
@@ -1483,8 +1696,17 @@ pub fn validate_ticket_ref(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-const fn is_python_whitespace(ch: char) -> bool {
+pub(crate) const fn is_python_whitespace(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}')
+}
+
+/// Valide un nom de profil egress fermé (`[a-z0-9][a-z0-9._-]{0,127}`).
+///
+/// # Errors
+/// Retourne une description statique si la valeur sort de la grammaire fermée.
+pub fn validate_egress_profile(raw: &str) -> Result<(), &'static str> {
+    validate_workflow_name(raw)
+        .map_err(|_| "egress_profile hors grammaire [a-z0-9][a-z0-9._-]{0,127}")
 }
 
 /// Valide `report_markdown` selon `review_report.py::validate_report` : non blanc et taille JSON
@@ -1511,7 +1733,7 @@ pub fn validate_report_markdown(raw: &str) -> Result<(), BootstrapError> {
     Ok(())
 }
 
-fn decode_strict_bounded<T>(
+pub(crate) fn decode_strict_bounded<T>(
     raw_bytes: &[u8],
     max_bytes: usize,
     label: &str,
@@ -1563,7 +1785,7 @@ where
     Ok(raw)
 }
 
-fn deserialize_positive_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+pub(crate) fn deserialize_positive_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1630,7 +1852,7 @@ where
     Ok(pair)
 }
 
-fn deserialize_non_blank_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+pub(crate) fn deserialize_non_blank_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1638,10 +1860,21 @@ where
     let char_len = raw.chars().count();
     if char_len == 0 || char_len > 256 || raw.chars().all(is_python_whitespace) {
         return Err(de::Error::custom(
-            "instance_id doit être une chaîne non vide d'au plus 256 caractères",
+            "identifiant non vide d'au plus 256 caractères attendu",
         ));
     }
     Ok(raw)
+}
+
+fn deserialize_optional_egress_profile<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref raw) = opt {
+        validate_egress_profile(raw).map_err(de::Error::custom)?;
+    }
+    Ok(opt)
 }
 
 fn deserialize_workload_identity_field<'de, D>(deserializer: D) -> Result<String, D::Error>
