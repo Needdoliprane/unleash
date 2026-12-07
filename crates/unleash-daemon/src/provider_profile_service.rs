@@ -3,16 +3,16 @@
 
 use crate::auth::{AuthenticatedSession, Capability};
 use std::sync::Arc;
-use unleash_domain::DataLocality;
+use unleash_domain::{DataLocality, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, ErrorCode, IpcError, ProviderAuthentication, ProviderPricing, RetryClass,
-    SetProviderProfilePayload, canonical_sha256, canonicalize_to_vec,
+    CommandEnvelope, ErrorCode, IpcError, PlacementClass, ProviderAuthentication, ProviderPricing,
+    RetryClass, SetProviderProfilePayload, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    CommitOutcome, PrepareObjectRequest, ProviderProfileConfiguration, ProviderProfilePreparation,
-    ProviderSecretBinding, PublishObjectReferenceRequest, SecretRefState, SecretReferenceInput,
-    StoreError, UnleashStore,
+    CommitOutcome, PrepareObjectRequest, ProviderCatalogBinding, ProviderCatalogSource,
+    ProviderProfileConfiguration, ProviderProfilePreparation, ProviderSecretBinding,
+    PublishObjectReferenceRequest, SecretRefState, SecretReferenceInput, StoreError, UnleashStore,
 };
 
 const OWNER: &str = "provider_profile_preparation";
@@ -143,7 +143,8 @@ fn secret_binding(
 ) -> Result<Option<ProviderSecretBinding>, StoreError> {
     let reference = match payload.auth() {
         ProviderAuthentication::None => return Ok(None),
-        ProviderAuthentication::SecretRef { secret_ref } => secret_ref,
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => secret_ref,
         _ => return Err(invalid()),
     };
     let mut matches = store
@@ -201,20 +202,72 @@ fn configuration(
         serde_json::from_value(serde_json::Value::Object(command.payload.clone()))
             .map_err(|_| invalid())?;
     let payload = raw.with_normalized_endpoint().map_err(|_| invalid())?;
-    match payload.pricing() {
-        ProviderPricing::Catalog { .. } => {
-            return Err(StoreError::NotFound(
-                "Catalogue tarifaire de confiance indisponible".to_owned(),
-            ));
+    let catalog_binding = match payload.pricing() {
+        ProviderPricing::Catalog {
+            catalog_id,
+            catalog_version,
+            catalog_digest,
+            entry_digest,
+            ..
+        } => {
+            let Some((snapshot, pointer)) =
+                unleash_model_router::catalog::lookup_embedded_catalog_entry(
+                    catalog_id,
+                    catalog_version,
+                    catalog_digest,
+                    entry_digest,
+                )
+            else {
+                return Err(StoreError::NotFound(
+                    "Catalogue tarifaire de confiance indisponible".to_owned(),
+                ));
+            };
+            let bytes = canonicalize_to_vec(&snapshot.document)?;
+            let hash = canonical_sha256(&snapshot.document)?;
+            let owner = store.config().id_generator.new_uuid().to_string();
+            let handle = store.prepare_object(PrepareObjectRequest {
+                object_hash: hash,
+                byte_length: u64::try_from(bytes.len()).map_err(|_| invalid())?,
+                media_type: "application/json".to_owned(),
+                owner_kind: OWNER.to_owned(),
+                owner_id: owner.clone(),
+            })?;
+            store.write_prepared_object_bytes(&handle, &bytes)?;
+            store.publish_owned_object_reference(PublishObjectReferenceRequest {
+                pin_id: handle.pin_id,
+                object_hash: hash,
+                object_generation: handle.object_generation,
+                owner_kind: OWNER.to_owned(),
+                owner_id: owner,
+                source_field: "model_catalog_snapshot".to_owned(),
+            })?;
+            let now_ms =
+                TimestampMs::new(i64::try_from(snapshot.published_at_ms).map_err(|_| invalid())?);
+            let valid_until_ms =
+                TimestampMs::new(i64::try_from(snapshot.valid_until_ms).map_err(|_| invalid())?);
+            Some(ProviderCatalogBinding {
+                catalog_id: snapshot.catalog_id,
+                catalog_version: snapshot.catalog_version,
+                catalog_digest: snapshot.catalog_digest,
+                content_object_hash: hash,
+                entry_json_pointer: pointer,
+                source: ProviderCatalogSource::OvptRelease,
+                published_at_ms: now_ms,
+                valid_until_ms,
+                imported_at_ms: now_ms,
+            })
         }
-        ProviderPricing::NoneLocal if payload.locality() != DataLocality::LocalOnly => {
+        ProviderPricing::NoneLocal
+            if payload.locality() != DataLocality::LocalOnly
+                && payload.effective_placement_class() != PlacementClass::SelfHostedPrivate =>
+        {
             return Err(invalid());
         }
         ProviderPricing::NoneLocal
         | ProviderPricing::UserImport { .. }
-        | ProviderPricing::UserDeclared { .. } => {}
+        | ProviderPricing::UserDeclared { .. } => None,
         _ => return Err(invalid()),
-    }
+    };
     let secret_binding = secret_binding(store, &payload, command)?;
     let version = command
         .expected_revision
@@ -229,7 +282,7 @@ fn configuration(
         project_id: command.project_id,
         payload,
         secret_binding,
-        catalog_binding: None,
+        catalog_binding,
     })
 }
 

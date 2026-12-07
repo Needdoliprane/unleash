@@ -385,9 +385,16 @@ async fn main() -> ExitCode {
         Ok(val) => {
             if !matches!(cli.command, Commands::Tui { .. } | Commands::Web { .. }) || emit_json {
                 let mut out = std::io::stdout().lock();
-                let rendered =
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
-                let _ = writeln!(out, "{rendered}");
+                if !emit_json
+                    && let Commands::Provider { action } = &cli.command
+                    && let Some(human) = unleash_cli::provider::render_provider_human(action, &val)
+                {
+                    let _ = writeln!(out, "{human}");
+                } else {
+                    let rendered =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
+                    let _ = writeln!(out, "{rendered}");
+                }
             }
             success_exit(&val).into()
         }

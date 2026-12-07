@@ -41,7 +41,7 @@ pub(super) fn read_projection(
     // Le choix du probe précède la vérification du succès. Un probe plus récent
     // sans fait natif ne révèle aucune réussite antérieure.
     // REQ-MODEL-015 : le dispatch porte l'adaptateur de son transport, managé ou distant.
-    let [responses, messages] = remote_adapters();
+    let [responses, messages, chat_completions, gemini] = remote_adapters();
     conn.query_row(
         "WITH latest_probe AS (
              SELECT p.probe_id,p.command_receipt_id FROM provider_probes p
@@ -62,13 +62,15 @@ pub(super) fn read_projection(
              AND e.aggregate_type='action' AND e.aggregate_id=b.action_id
              AND e.project_id IS c.project_id AND e.event_type='ActionObserved'
              AND e.payload_state='full'
-         WHERE d.adapter_id IN (?3,?4,?5) AND d.transport_state='observed_success'",
+         WHERE d.adapter_id IN (?3,?4,?5,?6,?7) AND d.transport_state='observed_success'",
         params![
             profile_ref,
             project.map(|id| id.to_string()),
             MANAGED_GENERATION_ADAPTER,
             responses,
-            messages
+            messages,
+            chat_completions,
+            gemini
         ],
         |row| {
             Ok(GenerationEvidence {

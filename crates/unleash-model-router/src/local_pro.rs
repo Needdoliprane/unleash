@@ -38,7 +38,7 @@ const MAX_ALLOWED_LOCAL_PRO_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_PRO_MESSAGES: usize = 256;
 const MAX_LOCAL_PRO_OUTPUT_TOKENS: u32 = 131_072;
 
-/// Local inference backend supported under `Hector Local Pro` (`ADR-17`, `ADR-25`).
+/// Local inference backend supported under `Hector Local Pro` (`ADR-17`, `ADR-25`, `ADR-28`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalProBackendKind {
@@ -48,6 +48,18 @@ pub enum LocalProBackendKind {
     LlamaCpp,
     /// LM Studio OpenAI-compatible local server (`POST /v1/chat/completions`).
     LmStudio,
+    /// Apple Silicon MLX (`mlx_lm.server` / `mlx-vlm`) loopback endpoint (`ADR-28`).
+    Mlx,
+    /// Local loopback vLLM server (`ADR-28`).
+    VllmLocal,
+    /// Local loopback `SGLang` server (`ADR-28`).
+    SglangLocal,
+    /// Local loopback `RamaLama` server (`ADR-28`).
+    Ramalama,
+    /// Local loopback `LocalAI` server (`ADR-28`).
+    Localai,
+    /// Local loopback Jan server (`ADR-28`).
+    Jan,
 }
 
 impl LocalProBackendKind {
@@ -58,6 +70,12 @@ impl LocalProBackendKind {
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama_cpp",
             Self::LmStudio => "lm_studio",
+            Self::Mlx => "mlx",
+            Self::VllmLocal => "vllm_local",
+            Self::SglangLocal => "sglang_local",
+            Self::Ramalama => "ramalama",
+            Self::Localai => "localai",
+            Self::Jan => "jan",
         }
     }
 }
@@ -536,7 +554,14 @@ fn build_backend_url(base: &Url, backend: LocalProBackendKind) -> Result<Url, Lo
     let mut url = base.clone();
     let trimmed_path = base.path().trim_end_matches('/');
     match backend {
-        LocalProBackendKind::LlamaCpp | LocalProBackendKind::LmStudio => {
+        LocalProBackendKind::LlamaCpp
+        | LocalProBackendKind::LmStudio
+        | LocalProBackendKind::Mlx
+        | LocalProBackendKind::VllmLocal
+        | LocalProBackendKind::SglangLocal
+        | LocalProBackendKind::Ramalama
+        | LocalProBackendKind::Localai
+        | LocalProBackendKind::Jan => {
             if trimmed_path.ends_with("/v1/chat/completions") {
                 return Ok(url);
             }
@@ -605,14 +630,19 @@ struct OllamaChatRequest<'a> {
 
 fn build_backend_request_json(request: &LocalProInferenceRequest) -> Result<String, LocalProError> {
     let serialized = match request.backend {
-        LocalProBackendKind::LlamaCpp | LocalProBackendKind::LmStudio => {
-            serde_json::to_string(&OpenAiCompatChatRequest {
-                model: &request.model,
-                messages: &request.messages,
-                max_tokens: request.max_output_tokens,
-                stream: false,
-            })
-        }
+        LocalProBackendKind::LlamaCpp
+        | LocalProBackendKind::LmStudio
+        | LocalProBackendKind::Mlx
+        | LocalProBackendKind::VllmLocal
+        | LocalProBackendKind::SglangLocal
+        | LocalProBackendKind::Ramalama
+        | LocalProBackendKind::Localai
+        | LocalProBackendKind::Jan => serde_json::to_string(&OpenAiCompatChatRequest {
+            model: &request.model,
+            messages: &request.messages,
+            max_tokens: request.max_output_tokens,
+            stream: false,
+        }),
         LocalProBackendKind::Ollama => serde_json::to_string(&OllamaChatRequest {
             model: &request.model,
             messages: &request.messages,
@@ -758,7 +788,14 @@ fn parse_backend_response(
     raw_json: &str,
 ) -> Result<LocalProInferenceResponse, LocalProError> {
     match backend {
-        LocalProBackendKind::LlamaCpp | LocalProBackendKind::LmStudio => {
+        LocalProBackendKind::LlamaCpp
+        | LocalProBackendKind::LmStudio
+        | LocalProBackendKind::Mlx
+        | LocalProBackendKind::VllmLocal
+        | LocalProBackendKind::SglangLocal
+        | LocalProBackendKind::Ramalama
+        | LocalProBackendKind::Localai
+        | LocalProBackendKind::Jan => {
             let parsed: OpenAiCompatResponse =
                 from_json_str_strict(raw_json).map_err(|_| LocalProError::MalformedResponse {
                     backend,

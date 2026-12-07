@@ -1,111 +1,76 @@
 # HANDOFF — `/Volumes/personal_folder/Unleash`
 
-Document vivant maintenu selon la règle globale permanente [`.claude/rules/handoff-traceability.md`](.claude/rules/handoff-traceability.md) (et reflété dans [`.claude/state/current-state.md`](.claude/state/current-state.md)).
+Document vivant maintenu en continu à chaque étape selon la règle globale permanente [`.claude/rules/handoff-traceability.md`](.claude/rules/handoff-traceability.md) (et reflété dans [`.claude/state/current-state.md`](.claude/state/current-state.md)).
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-07T22:02:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-08T00:31:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche cible d'intégration** : `dev` (développée dans le worktree retiré `.claude/worktrees/g0021-stack-e2e-ovtp-ops`, branche `goal/g0021-stack-e2e-ovtp-ops`)
-- **SHA Git de départ** : `ea71f5531bbbba56dbd8bbb09aad6e123d1c8625` (`dev@ea71f553`)
-- **Commits intégrés par `g0021`** :
-  - `16edb7ad` — `docs(governance): persist permanent handoff-traceability rule and initialize HANDOFF.md [g0021]`
-  - `814150f1` — `chore(deps): update serde_json 1.0.154 -> 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 [REQ-SEC-001]`
-  - `23e488da` — `fix(platform,web): accept cross-namespace Linux SO_PEERCRED pid=0 and trailing-slash OIDC logout URI`
-  - `e214ac43` — `feat(deploy,e2e): add reproducible ovtp-ops Keycloak stack and full live E2E suites`
-  - Commit final de clôture `g0021` (`HANDOFF.md`, `goal.md`, `journal.md`, `current-state.md`, manifest/checksums) + merge `--no-ff` sur `dev`
-- **État `git status` visé à la clôture** : arbre de travail propre sur `dev`, synchronisé avec `origin/dev` (zéro modification sur `main`, zéro secret committé, zéro modification effectuée dans `/Volumes/personal_folder/ovtp-ops`).
+- **Branche active** : `dev` (après intégration `--no-ff` de `goal/g0022-adr28-providers`, worktree retiré)
+- **SHA Git de départ** : `5b3bd767` (`dev@5b3bd767`, post-`g0021`)
+- **SHA Git courant** : intégration complète `g0022-adr28-providers` (Axes A `3a534f1f`, C `6903d4cd`, B `03e00f44` + `6294b987`, D `9857e31d` + clôture) sur `dev` et push `origin/dev`
+- **État `git status`** : propre (0 fichier non suivi ou modifié hors `.gitignore`)
 
 ## 2. Journal chronologique des actions
 
-1. **`2026-12-07T21:03:13+01:00` — Prévol `ovtp-ops` et poste hôte** :
-   - `python3 /Volumes/personal_folder/ovtp-ops/scripts/verify.py` → **10/10 PASS**.
-   - Lecture lecture-seule du contrat realm `unleash` (`https://sso.ovpt.test:18440/realms/unleash`, client `unleash-web` PKCE S256, origine `https://unleash.ovpt.localhost:17432`, rôle `unleash-operator`, comptes `unleash-operator` et `unleash-viewer`). **Zéro écriture nécessaire dans `ovtp-ops`** (le realm `unleash` pré-provisionné correspond à 100 % à `unleash-web`).
-   - Inventaire hôte : `rustc 1.94.1`, `cargo`, `pnpm`, `node`, `python3`, `openssl 4.0.3`, `curl`, `ollama` présents ; `nginx`, `haproxy`, `chromedriver` absents sur l'hôte (`nginx:stable-alpine@sha256:caf4e1e0…` utilisé en conteneur).
-2. **`2026-12-07T21:08:40+01:00` — Ancrage de la règle globale permanente Handoff & Traçabilité (`16edb7ad`)** :
-   - Création de [`.claude/rules/handoff-traceability.md`](.claude/rules/handoff-traceability.md), référencement dans `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, initialisation de `HANDOFF.md` et `.claude/state/goals/g0021-stack-e2e-ovtp-ops/{goal.md,journal.md}`.
-3. **`2026-12-07T21:14:00+01:00` — Correctif sécurité dépendances (`814150f1`)** :
-   - `cargo deny check` a détecté `RUSTSEC-2026-0649` et `RUSTSEC-2026-0650` sur `serde_json 1.0.154` ; mise à jour vers `serde_json 1.0.157`, mise à jour SBOM (`qualification/packaging/sbom.cdx.json` + `THIRD-PARTY-LICENSES`), synchronisation du crate et de son index dans le cache hors-ligne `/cargo-home/registry` du banc Docker `unleash-bench-m4b-20261125`.
-4. **`2026-12-07T21:18:00+01:00` — Baseline builds complets** :
-   - Frontend `apps/gui-renderer` (`format:check`, `typecheck`, `lint`, `test`, `build`) dans `$UNLEASH_HOST_GUI_WORK_DIR` → **PASS**.
-   - Binaires hôte macOS (`unleashd`, `unleash`, `unleash-process-host`, `unleash-agent-worker`, `unleash-gui`) → **PASS**.
-   - Binaires Linux ARM64 (`unleashd`, `unleash`, `unleash-process-host`, `unleash-agent-worker`) dans `unleash-bench-m4b-20261125` (`/cargo-target/shared`) → **PASS**.
-5. **`2026-12-07T21:20:00+01:00` — Montage stack reproductible `ovtp-ops` & diagnostic de 2 défauts réels** :
-   - Création de `deploy/web/unleash-web.ovtp-ops.example.toml`, `deploy/web/nginx-ovtp-ops.conf` (validé via `nginx -t` natif), `deploy/web/compose.ovtp-ops.yaml` (validé via `docker compose config --quiet`), `tools/e2e/stage_ovtp_ops_stack.py` et `tools/e2e/run_ovtp_ops_e2e.py`.
-   - **Défaut #1 trouvé en E2E réel** : en déploiement multi-conteneurs Linux (PID namespaces distincts, `shareProcessNamespace: false`), `rustix::net::sockopt::socket_peercred` renvoyait `os error -1000` lorsque le noyau retourne `ucred.pid == 0`, bloquant la connexion Unix `0600` entre `unleash-web` et `unleashd` (`HTTP 503`).
-   - **Défaut #2 trouvé en audit/E2E** : `post_logout_redirect_uri` dans `crates/unleash-web/src/server.rs:1273` omettait le `/` final exigé par `post.logout.redirect.uris` (`https://unleash.ovpt.localhost:17432/`) dans Keycloak 26.8.2 (`ovtp-ops`).
-6. **`2026-12-07T21:30:00+01:00` — Correctifs ciblés + tests de non-régression (`23e488da`)** :
-   - `crates/unleash-platform/src/peer_cred.rs` : lecture `SO_PEERCRED` via `libc::getsockopt` (`#[allow(unsafe_code)]`, aligné avec macOS) retournant `pid: None` quand `ucred.pid == 0` tout en vérifiant strictement `uid`/`gid` authentifiés par le noyau + test unitaire `linux_so_peercred_accepts_zero_pid_across_pid_namespaces_while_preserving_uid`.
-   - `crates/unleash-web/src/server.rs` & `tests/oidc_pkce_jwks.rs` : ajout du `/` canonique sur `post_logout_redirect_uri` + assertion exacte.
-   - `crates/unleash-gui-core/src/inputs.rs` : alias `PreparedCommandPayload` pour `clippy::type_complexity`.
-7. **`2026-12-07T21:31:00+01:00` – `2026-12-07T22:00:00+01:00` — Campagnes E2E complètes (`e214ac43`) & gates complets** :
-   - Restaging `ovpt/unleash-runtime:local`, redémarrage `unleash-ovtp-ops` (`unleashd` + `unleash-web` + `unleash-proxy` tous `healthy`).
-   - Exécution `E2E-01`..`E2E-09` (`run_ovtp_ops_e2e.py`) → **9/9 PASS**.
-   - Exécution `E2E-10`..`E2E-13` (`run_business_and_modes_e2e.py`) → **4/4 PASS**.
-   - Vérification complète workspace Linux dans Docker (`fmt`, `clippy --workspace -D warnings`, `cargo test --workspace --all-features`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), `cargo deny check`, `generate_sbom.py --check`, `unittest discover -s tools`, et `ovtp-ops/scripts/verify.py` → **100 % PASS**.
-   - Nettoyage `/work/g0021` dans `unleash-bench-m4b-20261125`.
+1. **`2026-12-07T22:45:57+01:00` — Cadrage mandat `g0022-adr28-providers`** :
+   - Réception du mandat Agent Neon **ADR-28** + arbitrage de Louis : **1) tests live LLM**, **2) qualification Unleash dans `ai-guard` (Docker Compose uniquement, zéro Kubernetes)**, **3) 4 axes ADR-28**.
+2. **`2026-12-07T22:51:48+01:00` — Phase 0 (`DONE`)** :
+   - Création `.claude/worktrees/g0022-adr28-providers` (`goal/g0022-adr28-providers`), reconnaissance complète ADR-28 & `ai-guard` Docker Compose, renforcement cadence continue de `.claude/rules/handoff-traceability.md`.
+3. **`2026-12-07T22:54:07+01:00` — Phase 1 — Tests live LLM (`DONE`)** :
+   - `UNLEASH_LIVE_TESTS=1` (clés `.env` via `dotenvy`, zéro secret exposé, strictement `claude-haiku-5-5` & `gpt-6-luna`) : **5/5 PASS** (`live_cloud_plumbing` 3/3 en 2.47s + `live_cloud_chat_e2e` 2/2 en 2.42s).
+4. **`2026-12-07T23:16:41+01:00` — Phase 2 — Qualification Unleash dans `ai-guard` sur Docker Compose (`DONE`)** :
+   - Build image `agentsandbox-unleash-worker:ea71f553` depuis `/Volumes/personal_folder/ai-guard` (zéro écriture dans `ai-guard`, zéro Kubernetes) et exécution des suites E2E sans mocks :
+     - `neon_full_stack_e2e` : **2/2 PASS** (`e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport_v1_1` + `e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout`).
+     - `persistent_session_unleash_e2e` : **3/3 PASS** (`e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch` + `persistent_session_hardening_and_zero_secret_invariants` + `persistent_session_live_kill_switch_watcher_wired_to_guard_v1_revocations`).
+5. **`2026-12-07T23:23:19+01:00` — Phase 3 / Axe A — ADR-28 + Protocole + Catalogue + Store + Daemon (`DONE`, `3a534f1f`)** :
+   - Rédaction et validation `.claude/architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md`, mise à jour `.claude/specs/{model-routing.md,local-models.md}`.
+   - Extension `crates/unleash-protocol/src/{provider_profile.rs,provider_probe.rs,provider_inventory.rs,lib.rs}` : 20 `ProviderKind`, 5 `ProviderDialectKind` (`WireDialect`), `PlacementClass` (`allows_fallback_to`), `ProviderTlsConfig`, `ProviderAuthentication::CustomHeader`, `extra_headers` anti-secret, routes généralisées (`/v1/models`, `/v1beta/models`, `:streamGenerateContent?alt=sse`, préfixes personnalisés), `RemoteProbeDialect::{OpenaiChatCompletions,GoogleGeminiNative}`.
+   - Création `crates/unleash-model-router/src/catalog.rs` (catalogue embarqué signé RFC 8785 avec Google Gemini Neon/Carbon/Pro/Flash/Flash-Lite, OpenAI, Anthropic, Mistral, OpenRouter, MLX, Ollama, vLLM + 20 presets avec `allows_custom_model_id=true`) et raccordement dans `unleash-daemon/src/provider_profile_service.rs` + `unleash-store` + `probe_transport`.
+6. **`2026-12-07T23:46:30+01:00` — Phase 3 / Axe C — Locaux élargis, Auto-hébergés TLS/mTLS & Souveraineté (`DONE`, `6903d4cd`)** :
+   - Création `crates/unleash-model-router/src/tls.rs` (CA privée PEM + mTLS `rustls` avec contrôle permissions clé privée `0600`/`0400`, HTTPS obligatoire hors loopback, DNS resolver anti-faux-local par `PlacementClass`, découverte passive `/v1/models` et `/v1beta/models` via `x-goog-api-key` ou Bearer, zéro `?key=`, `validate_fallback_sovereignty`).
+   - Extension `crates/unleash-model-router/src/local_pro.rs` (`Mlx`, `VllmLocal`, `SglangLocal`, `Ramalama`, `Localai`, `Jan`), `conversation_transport/decoder.rs` et `crates/unleash-store/src/role_model_policy.rs` (`effective_placement_class().allows_fallback_to(...)`).
+   - Suite d’intégration réelle `crates/unleash-model-router/tests/adr28_selfhosted_tls_mtls_and_sovereignty.rs` (serveur HTTPS/mTLS `tokio-rustls` éphémère, CA privée/mauvaise/absente, mTLS valide/absent, `0644` rejeté, `/v1beta/models`, anti-`?key=`, souveraineté, `model_policy=forbidden`, `extra_headers` anti-secret, 6 backends `LocalProBackendKind`).
+7. **`2026-12-08T00:01:30+01:00` — Phase 3 / Axe B — Port natif Google Gemini & Vertex AI (`DONE`, `03e00f44` + `6294b987`)** :
+   - Livraison `crates/unleash-model-router/src/{gemini.rs,gemini_transport.rs,gemini_tests.rs,gemini_transport_tests.rs}` : streaming SSE borné `:streamGenerateContent?alt=sse`, non-streaming `:generateContent`, `x-goog-api-key` & `Authorization: Bearer` Vertex AI, garde `INV-052` anti-`?key=` pré-réseau, préservation `thoughtSignature` multi-tools, `thinkingConfig`, outils natifs + validation `jsonschema`, multimodal `inlineData`, structured output, `usageMetadata` (`thoughtsTokenCount`, `cachedContentTokenCount`), inventaire passif `/v1beta/models`, zéro liste figée de modèles (18 tests).
+   - Raccordement direct de `GeminiStream` dans `probe_transport/exchange.rs` (`6294b987`) et retrait du worktree `g0022-axe-b`.
+8. **`2026-12-08T00:08:30+01:00` — Phase 3 / Axe D — Parité complète CLI, TUI, GUI & Web (`DONE`, `9857e31d`)** :
+   - CLI : `unleash provider presets [--json]` (20 presets ADR-28), `provider list/show` avec `placement_class`, indicateurs TLS (`ca_cert`/`mtls` sans fuite de chemin/secret), `max_inflight` et diagnostics de sonde explicites (**79/79 PASS**).
+   - TUI : 20 presets dans `SetProviderProfile` / `TestProviderProfile` (4 phases), badges `[local]`/`[self-hosted]`/`[cloud]`, champs TLS CA/mTLS, `max_inflight` (**152/152 PASS**).
+   - GUI & Web (`apps/gui-renderer`) : 13 presets Cloud/Auto-hébergés + 9 moteurs locaux, section repliable TLS privé (CA PEM / mTLS / `extra_headers`), `ChatModelPicker`, `ProviderProfilesPanel`, `adr28ProviderUi.test.tsx` (**63/63 fichiers, 508/508 tests PASS**). Retrait du worktree `g0022-axe-d-ui`.
+9. **`2026-12-08T00:31:30+01:00` — Validation finale multi-plateforme & clôture `g0022-adr28-providers` (`DONE`)** :
+   - Validation complète Frontend + Host macOS + Banc Docker Linux (workspace complet 2 338 tests PASS, 0 warning clippy/rustdoc) + `ovtp-ops/scripts/verify.py` (10/10 PASS) + dossier `.claude/` (`0 errors`), puis intégration sur `dev`, retrait du worktree `g0022-adr28-providers` et push `origin/dev`.
 
 ## 3. Preuves vérifiées
 
-Toutes les commandes ci-dessous ont été exécutées réellement (`UNLEASH_LIVE_TESTS=0`, zéro appel LLM payant) et leurs sorties vérifiées :
-
-| Vérification | Commande / périmètre | Résultat exact |
-| --- | --- | --- |
-| Socle mutualisé `ovtp-ops` (prévol + post-tests) | `python3 /Volumes/personal_folder/ovtp-ops/scripts/verify.py` | **PASS (10/10)** — 4 realms (`ai-guard`, `unleash`, `aifm`, `hector`) isolés, zéro impact |
-| Nginx config syntaxe | `nginx -t -c /etc/nginx/unleash/unleash-ovtp-ops.conf` (`nginx:stable-alpine`) | **PASS** (`syntax is ok`, `test is successful`) |
-| Docker Compose validation | `docker compose -f deploy/web/compose.ovtp-ops.yaml config --quiet` | **PASS** |
-| **E2E-01..09** (live `ovtp-ops` Keycloak 26.8.2) | `python3 -B tools/e2e/run_ovtp_ops_e2e.py` | **PASS (9/9)** — SPA/CSP/HSTS, OIDC PKCE S256 (`unleash-operator`, `__Host-unleash_session`), RBAC `unleash-viewer` `403`, cross-realm `aifm` `401`, CA invalide fail-closed, Host `421`/Origin/SFS/CSRF/4-ops `403`/unknown `404`/`actor_ref` `400`/replay `401`, `CreateProject`+SQLite+SSE+9e SSE `429`, logout réel Keycloak `HTTP 200` (zéro `id_token_hint`, session révoquée `401`), zéro fuite logs |
-| **E2E-10..13** (live métier, multi-realm & modes auth) | `python3 -B tools/e2e/run_business_and_modes_e2e.py` | **PASS (4/4)** — CLI (`status`/`health`/`project list`) sur UDS `0600` (`network_mode=none`) + `unleash dev seed`, Workflow v1.1 (`draft`→`validate`→`publish`) + `ListWorkflows`/`ListRuns`/`SearchAutomations`/`ReadGuardHealth` + SSE `Last-Event-ID` resume, isolation JWKS RS256 (`unleash` vs `aifm`, 0 `kid` partagé), modes `unleash web serve` (`none` distant refusé fail-closed, `one_time_code` usage unique `200`/`401`, `password` Argon2id valide `200` / faux `401` / lockout `429`) |
-| Formatage Rust | `cargo fmt --all -- --check` (macOS + Linux) | **PASS** |
-| Clippy workspace complet | `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` (Linux) | **PASS (0 warning, 0 error)** |
-| Tests workspace complet (Linux ARM64) | `UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --offline` | **PASS : 314 suites, 2 311 passed, 0 failed, 103 ignored** (couvre `unleash-action-broker`, `unleash-guard-adapter`, `unleash-process-host`, `unleash-model-router`, `unleash-aifm-bootstrap`, `unleash-browser`, `unleash-daemon`, `unleash-harness`, `unleash-scheduler`, `unleash-platform`, `unleash-web`, `unleash-gui-core`, `unleash-gui`, `unleash-tui`, `unleash-cli`, etc.) |
-| Tests ciblés macOS natif | `cargo test -p unleash-platform -p unleash-web --all-features --locked` | **PASS (0 failed)** |
-| Documentation Rust | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --offline` | **PASS (25 crates, 0 warning)** |
-| Audit dépendances & licences | `cargo deny check` | **PASS** (`advisories ok, bans ok, licenses ok, sources ok`) |
-| SBOM & licences tierces | `python3 tools/generate_sbom.py --check` | **PASS** (`sbom.cdx.json` 1 141 composants + `THIRD-PARTY-LICENSES` à jour) |
-| Outillage Python dépôt | `python3 -m unittest discover -s tools` | **PASS (37 tests, 1 skipped, 0 failed)** |
-| Frontend `apps/gui-renderer` | `pnpm run format:check && typecheck && lint && test && build` | **PASS** |
-| Validation dossier `.claude/` | `current_state.py`, `regen.py`, `validate.py`, `current_state.py --check` | **PASS (`0 errors`)** (vérifié au commit final) |
-
-### Périmètres honnêtement `not_run` / prérequis opérateur hôte
-
-- **Navigation WebDriver live Chrome (`chromedriver`)** : `not_run` sur ce poste car `chromedriver` n'est pas installé sur l'hôte (les suites unitaires et d'intégration de `unleash-browser` ont toutes passé dans `cargo test --workspace`).
-- **Tests LLM cloud payants (`#[ignore]`, `UNLEASH_LIVE_TESTS=1`)** : `not_run` volontairement (interdit par le mandat, `UNLEASH_LIVE_TESTS=0`).
-- **Connexion navigateur interactif sur l'hôte macOS** : `unleash.ovpt.localhost` se résout nativement vers `127.0.0.1`, mais `sso.ovpt.test` n'est pas encore dans `/etc/hosts` (modification système non autorisée sans `sudo`). Pour ouvrir `https://unleash.ovpt.localhost:17432` dans un navigateur hôte, ajouter `127.0.0.1 sso.ovpt.test` dans `/etc/hosts` et faire confiance à `/Volumes/personal_folder/ovtp-ops/.state/public/ca.crt` + `/tmp/unleash-e2e-certs/proxy.crt`.
+| Phase | Commande exacte | Statut | Résultat |
+| --- | --- | --- | --- |
+| Phase 1 — Live Cloud Plumbing | `UNLEASH_LIVE_TESTS=1 cargo test -p unleash-model-router --test live_cloud_plumbing -- --ignored` | **PASS** | 3/3 en 2.47s (`claude-haiku-5-5`, `gpt-6-luna`) |
+| Phase 1 — Live Daemon Chat E2E | `UNLEASH_LIVE_TESTS=1 cargo test -p unleash-daemon --test live_cloud_chat_e2e -- --ignored` | **PASS** | 2/2 en 2.42s (`gpt-6-luna`, `claude-haiku-5-5`) |
+| Phase 2 — `ai-guard` + Unleash Full Stack (Docker Compose) | `CARGO_INCREMENTAL=0 cargo test --test neon_full_stack_e2e -- --ignored --test-threads=1` (sous `/Volumes/personal_folder/ai-guard`) | **PASS** | 2/2 (GuardPort v1.1 mTLS + `approval_v1` + kill-switch + Docker Compose SSO `ovtp-ops`) |
+| Phase 2 — `ai-guard` Persistent Sessions (Docker Compose) | `CARGO_INCREMENTAL=0 cargo test --test persistent_session_unleash_e2e` (normaux + `--ignored`) | **PASS** | 3/3 (cycle de vie persistant, Zero-Secret, kill-switch) |
+| Frontend (`apps/gui-renderer`) | `pnpm run format:check && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run build` | **PASS** | 0 warning, **63/63 fichiers / 508/508 tests PASS**, build prod `1.95s` |
+| Host macOS | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo deny check && python3 tools/generate_sbom.py --check && TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test -p unleash-protocol -p unleash-model-router -p unleash-cli -p unleash-tui -p unleash-web --all-features --locked` | **PASS** | 0 warning clippy (23 crates), `cargo deny` OK, SBOM OK, **578 passed / 0 failed / 7 ignored** |
+| Banc Docker Linux (`unleash-bench-m4b-20261125`) | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings && cargo test --workspace --all-features --locked --offline && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --offline` | **PASS** | 0 warning clippy, **2 338 passed / 0 failed / 103 ignored**, `rustdoc` 0 warning (25 cibles) |
+| Keycloak mutualisé `ovtp-ops` | `python3 /Volumes/personal_folder/ovtp-ops/scripts/verify.py` | **PASS** | **10/10 PASS** (4 realms isolés RS256, mTLS PostgreSQL, proxies durcis) |
+| Dossier `.claude/` | `python3 tools/design-package/sync.py . && current_state.py . && regen.py . && validate.py . && current_state.py --check .` | **PASS** | `0 errors` (`ADR=27`, manifest & checksums synchronisés) |
 
 ## 4. État des tâches
 
-- **Terminées et prouvées (`[DONE]`)** :
-  - Règle globale permanente Handoff & Traçabilité (`.claude/rules/handoff-traceability.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `HANDOFF.md`, `current-state.md`).
-  - Correctif sécurité `serde_json 1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`) + SBOM + sync cache Docker.
-  - Build reproductible des binaires Rust (macOS + Linux ARM64) et du bundle `apps/gui-renderer/dist`.
-  - Stack locale reproductible `deploy/web/compose.ovtp-ops.yaml` raccordée au Keycloak mutualisé `ovtp-ops` (realm `unleash`, `ovtp-identity`, `ovtp_ops_public_ca:ro`, `unleashd` en `network_mode=none` UDS `0600`).
-  - Correctifs ciblés + tests de non-régression pour `SO_PEERCRED` cross-PID-namespace (`unleash-platform`) et `post_logout_redirect_uri` `/` final (`unleash-web`).
-  - Campagnes E2E complètes `E2E-01`..`E2E-13` (13/13 PASS) + suite complète workspace Linux (2 311 tests PASS, 0 échec) + re-validation `ovtp-ops` (10/10 PASS).
-- **En cours (`[IN PROGRESS]`)** : aucune.
-- **Restantes / Bloquées (`[TODO]` / `[BLOCKED]`)** :
-  - `[TODO]` (opérateur humain uniquement, `sudo` requis) : si accès navigateur interactif souhaité sur l'hôte macOS, ajouter `127.0.0.1 sso.ovpt.test` dans `/etc/hosts`.
-  - `[TODO]` (hors périmètre immédiat / sans `chromedriver` sur l'hôte) : qualification WebDriver live Chrome for Testing lorsque `chromedriver` sera disponible.
+- **`[DONE]`** :
+  - Renforcement continu `.claude/rules/handoff-traceability.md`.
+  - **Phase 1** : Tests live LLM (`UNLEASH_LIVE_TESTS=1`, 5/5 PASS sur `claude-haiku-5-5` & `gpt-6-luna`).
+  - **Phase 2** : Qualification Unleash dans `ai-guard` strictement sur Docker Compose (5/5 PASS, zéro Kubernetes, zéro écriture dans `ai-guard`).
+  - **Phase 3 (`g0022-adr28-providers`)** : Axes A (`ADR-28` + protocole/catalogue/store/daemon), B (Google Gemini & Vertex AI natif + `thoughtSignature`), C (locaux élargis + TLS CA PEM / mTLS `rustls` + souveraineté fallback), D (parité complète CLI/TUI/GUI/Web) et validation multi-plateforme intégrale.
+- **`[EN COURS]`** : Aucune tâche active ; prêt pour la suite des travaux ou un prochain goal.
+- **`[TODO / Hors périmètre de ce goal]`** :
+  - Live tests Google Gemini réels (`UNLEASH_DEV_GEMINI_API_KEY`) : `not_run` (non configurés dans `.env` / hors liste payante `claude-haiku-5-5` + `gpt-6-luna` d'`AGENTS.md` §8-9 ; toute la pile Gemini/Vertex/CA/mTLS est qualifiée sans mocks contre un serveur HTTPS/mTLS `tokio-rustls` réel).
+  - Rédaction éventuelle de futurs mandats d'écriture `ai-guard` ou déploiement K8s : non requis (Docker Compose seul retenu par Louis).
 
 ## 5. Ressources actives
 
-### Stack locale Unleash (`unleash-ovtp-ops` — démarrée et saine)
-
-- **Conteneurs actifs** :
-  - `unleash-ovtp-ops-unleashd-1` (`Up (healthy)`, image `ovpt/unleash-runtime:local`, `network_mode=none`, zéro port TCP, UDS `/run/unleash/rdv/daemon.sock` en `0600`).
-  - `unleash-ovtp-ops-unleash-web-1` (`Up (healthy)`, image `ovpt/unleash-runtime:local`, réseaux `unleash-ovtp-ops_unleash_internal` + `ovtp-identity`, volume `ovtp_ops_public_ca:ro`).
-  - `unleash-ovtp-ops-unleash-proxy-1` (`Up (healthy)`, image `nginx:stable-alpine@sha256:caf4e1e0…`, port publié **`127.0.0.1:17432->17432/tcp`** → `https://unleash.ovpt.localhost:17432`).
-- **Volumes Docker créés par la stack** : `unleash-ovtp-ops_unleash_data`, `unleash-ovtp-ops_unleash_rdv`, `unleash-ovtp-ops_unleash_web_config`, `unleash-ovtp-ops_unleash_web_secrets` (`0400`), `unleash-ovtp-ops_unleash_proxy_config`, `unleash-ovtp-ops_unleash_proxy_tls`.
-- **Réseaux Docker créés par la stack** : `unleash-ovtp-ops_unleash_internal` (`10.240.20.0/28`), `unleash-ovtp-ops_unleash_ingress` (`10.240.20.16/28`).
-- **Certificat feuille public exporté (non secret)** : `/tmp/unleash-e2e-certs/proxy.crt`.
-- **Arrêt propre de la stack** (sans toucher `ovtp-ops`) :
-  ```sh
-  docker compose -f deploy/web/compose.ovtp-ops.yaml down
-  ```
-
-### Services préexistants préservés intacts
-
-- **Keycloak mutualisé `ovtp-ops`** : `ovtp-ops-postgres-1`, `ovtp-ops-keycloak-1`, `ovtp-ops-sso-proxy-1` (`127.0.0.1:18440`), `ovtp-ops-sso-admin-1` (`127.0.0.1:18441`), réseau `ovtp-identity`, volume `ovtp_ops_public_ca`.
-- **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (cache unique `/cargo-target/shared`, `/work/g0021` nettoyé).
-- **Autre conteneur préexistant non touché** : `unleash-preview` (`127.0.0.1:16080->6080/tcp`).
-- **Worktrees Unleash** : seul `/Volumes/personal_folder/Unleash` (`dev`) reste actif après retrait de `.claude/worktrees/g0021-stack-e2e-ovtp-ops`.
+- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` uniquement (branche `dev`, worktrees `g0022-*` tous retirés).
+- **Stack locale Unleash (`unleash-ovtp-ops`, saine)** : `unleash-ovtp-ops-{unleashd,unleash-web,unleash-proxy}-1` (`https://unleash.ovpt.localhost:17432`, UDS `0600`, `network_mode=none` sur `unleashd`).
+- **Keycloak mutualisé `ovtp-ops` (intact)** : `ovtp-ops-{postgres,keycloak,sso-proxy,sso-admin}-1` (`127.0.0.1:18440`, `127.0.0.1:18441`), réseau `ovtp-identity`, volume `ovtp_ops_public_ca`.
+- **Images Docker `ai-guard` construites** : `agentsandbox-control:neon`, `agentsandbox-unleash-worker:ea71f553`.
+- **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (`/cargo-target/shared`, répertoire temporaire `/work/g0022` supprimé).

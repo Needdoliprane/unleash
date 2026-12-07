@@ -464,6 +464,11 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Web { action } => {
             return web::run_web_command(action, cli.socket.as_deref(), timeout).await;
         }
+        Commands::Provider {
+            action: ProviderCommand::Presets,
+        } => {
+            return Ok(provider::presets_json());
+        }
         _ => {}
     }
 

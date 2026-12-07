@@ -513,7 +513,8 @@ fn prepare_remote_request(
     };
     let secret = match payload.auth() {
         ProviderAuthentication::None => None,
-        ProviderAuthentication::SecretRef { secret_ref } => Some(secret_ref.clone()),
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => Some(secret_ref.clone()),
         _ => return Err(invalid("conversation_auth_unsupported")),
     };
     let endpoint = match dialect {

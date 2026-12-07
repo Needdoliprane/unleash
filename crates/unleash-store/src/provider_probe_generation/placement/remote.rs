@@ -268,11 +268,13 @@ pub(crate) fn qualification(
         return None;
     }
     let dialect = RemoteProbeDialect::qualified(payload.dialect())?;
-    let ProviderAuthentication::SecretRef { secret_ref } = payload.auth() else {
+    let (ProviderAuthentication::SecretRef { secret_ref }
+    | ProviderAuthentication::CustomHeader { secret_ref, .. }) = payload.auth()
+    else {
         return None;
     };
     let destination = payload.endpoint_destination().ok()?;
-    let route = destination.remote_dialect_endpoint(dialect)?;
+    let route = destination.remote_dialect_endpoint_for_model(dialect, payload.model())?;
     Some(RemoteQualification {
         dialect,
         destination,

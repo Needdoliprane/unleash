@@ -173,6 +173,11 @@ pub enum RemoteProbeDialect {
     OpenaiResponses,
     /// Anthropic Messages, version 1.
     AnthropicMessages,
+    /// `OpenAI`-compatible Chat Completions, version 1 (vLLM, `SGLang`, TGI, `LiteLLM`, `OpenRouter`,
+    /// Mistral, etc. — ADR-28).
+    OpenaiChatCompletions,
+    /// Google Gemini natif (`:streamGenerateContent?alt=sse`, ADR-28).
+    GoogleGeminiNative,
 }
 
 impl RemoteProbeDialect {
@@ -182,6 +187,8 @@ impl RemoteProbeDialect {
         match (dialect.kind, dialect.version) {
             (ProviderDialectKind::OpenaiResponses, 1) => Some(Self::OpenaiResponses),
             (ProviderDialectKind::AnthropicMessages, 1) => Some(Self::AnthropicMessages),
+            (ProviderDialectKind::OpenaiChatCompletions, 1) => Some(Self::OpenaiChatCompletions),
+            (ProviderDialectKind::GoogleGeminiNative, 1) => Some(Self::GoogleGeminiNative),
             _ => None,
         }
     }
@@ -192,15 +199,19 @@ impl RemoteProbeDialect {
         match self {
             Self::OpenaiResponses => "openai_responses",
             Self::AnthropicMessages => "anthropic_messages",
+            Self::OpenaiChatCompletions => "openai_chat_completions",
+            Self::GoogleGeminiNative => "google_gemini_native",
         }
     }
 
-    /// Chemin natif de la route de génération, sous le préfixe `/v1`.
+    /// Chemin natif de la route de génération, sous le préfixe `/v1` ou `/v1beta`.
     #[must_use]
     pub const fn route(self) -> &'static str {
         match self {
             Self::OpenaiResponses => "/v1/responses",
             Self::AnthropicMessages => "/v1/messages",
+            Self::OpenaiChatCompletions => "/v1/chat/completions",
+            Self::GoogleGeminiNative => "/v1beta/models",
         }
     }
 
@@ -210,6 +221,8 @@ impl RemoteProbeDialect {
         match self {
             Self::OpenaiResponses => "unleash-openai-responses",
             Self::AnthropicMessages => "unleash-anthropic-messages",
+            Self::OpenaiChatCompletions => "unleash-openai-chat-completions",
+            Self::GoogleGeminiNative => "unleash-google-gemini-native",
         }
     }
 }
@@ -233,6 +246,15 @@ pub fn remote_probe_body(
         RemoteProbeDialect::AnthropicMessages => json!({
             "model":model,"messages":[{"role":"user","content":prompt}],
             "max_tokens":output_tokens,"stream":true
+        }),
+        RemoteProbeDialect::OpenaiChatCompletions => json!({
+            "model":model,"messages":[{"role":"user","content":prompt}],
+            "max_tokens":output_tokens,"stream":true,
+            "stream_options":{"include_usage":true}
+        }),
+        RemoteProbeDialect::GoogleGeminiNative => json!({
+            "contents":[{"role":"user","parts":[{"text":prompt}]}],
+            "generationConfig":{"maxOutputTokens":output_tokens}
         }),
     }
 }

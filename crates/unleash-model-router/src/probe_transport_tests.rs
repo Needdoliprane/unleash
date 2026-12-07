@@ -224,15 +224,24 @@ fn provider(dialect: RemoteProbeDialect) -> &'static str {
     match dialect {
         RemoteProbeDialect::OpenaiResponses => "openai",
         RemoteProbeDialect::AnthropicMessages => "anthropic",
+        RemoteProbeDialect::OpenaiChatCompletions => "openai_compatible",
+        RemoteProbeDialect::GoogleGeminiNative => "google_gemini",
     }
 }
 
 fn route(dialect: RemoteProbeDialect, port: u16) -> String {
-    let path = match dialect {
-        RemoteProbeDialect::OpenaiResponses => "responses",
-        RemoteProbeDialect::AnthropicMessages => "messages",
-    };
-    format!("https://localhost:{port}/v1/{path}")
+    match dialect {
+        RemoteProbeDialect::OpenaiResponses => format!("https://localhost:{port}/v1/responses"),
+        RemoteProbeDialect::AnthropicMessages => format!("https://localhost:{port}/v1/messages"),
+        RemoteProbeDialect::OpenaiChatCompletions => {
+            format!("https://localhost:{port}/v1/chat/completions")
+        }
+        RemoteProbeDialect::GoogleGeminiNative => {
+            format!(
+                "https://localhost:{port}/v1beta/models/fixture-model:streamGenerateContent?alt=sse"
+            )
+        }
+    }
 }
 
 fn request(dialect: RemoteProbeDialect, port: u16) -> TestResult<FrozenProbeRequest> {

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Espace `Settings` (`PAR-SETTINGS-01..05`, `PAR-LOCAL-01`) : profils fournisseurs locaux et
-//! distants (`LM Studio`, `Ollama`, `llama.cpp`, `OpenAI`, `Anthropic`), politiques de modèles,
-//! connecteurs (`Google Drive`, `OneDrive` via `OAuth PKCE`, `Notion` via jeton interne `SecretRef`),
-//! santé `AI-Guard` (`ReadGuardHealth`), politique d'isolation (`ReadPolicySummary`), réglages
-//! (`ReadSettings`) et flux masqué `BeginSecretImport` ne stockant ni n'affichant JAMAIS aucun
-//! octet de secret.
+//! Espace `Settings` (`PAR-SETTINGS-01..05`, `PAR-LOCAL-01`, `ADR-28`) : profils fournisseurs
+//! locaux, auto-hébergés CA/mTLS et cloud natifs (20 presets `ProviderKind` incluant Google
+//! Gemini, Vertex AI, MLX, vLLM, `SGLang`, TGI, `LiteLLM`, `OpenRouter`, Mistral, Ollama,
+//! LM Studio, llama.cpp, `RamaLama`, `LocalAI`, Jan, compatibles et relais AIFM), politiques de
+//! modèles, connecteurs (`Google Drive`, `OneDrive` via `OAuth PKCE`, `Notion` via jeton interne
+//! `SecretRef`), santé `AI-Guard` (`ReadGuardHealth`), politique d'isolation (`ReadPolicySummary`),
+//! réglages (`ReadSettings`) et flux masqué `BeginSecretImport` ne stockant ni n'affichant JAMAIS
+//! aucun octet de secret.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -204,9 +206,38 @@ fn probe_reason_label(reason: &str, ascii: bool) -> String {
         "authorization_denied" => "La sonde n’est pas autorisée.",
         "provider_probe_preparing" => "Préparation de la sonde.",
         "provider_probe_transport_unqualified" => "Transport non qualifié.",
+        "provider_authentication_refused" => "Authentification refusée par le fournisseur (401).",
+        "provider_access_refused" => "Accès refusé par le fournisseur (403).",
+        "provider_model_unavailable" => "Modèle introuvable ou indisponible sur le serveur (404).",
+        "provider_request_rejected" => "Requête rejetée par le fournisseur (400/422).",
+        "provider_rate_limited" | "provider_rate_limited_unmapped" => {
+            "Quota ou limite de débit fournisseur dépassé (429)."
+        }
+        "remote_probe_outcome_unknown" => "Issue distante inconnue : réconciliation requise.",
+        "tls_ca_untrusted" | "tls_handshake_failed" => {
+            "Échec TLS : vérifier le certificat CA privé ou mTLS."
+        }
+        "provider_oom" | "out_of_memory" => {
+            "Mémoire GPU/RAM saturée (OOM) : réduire la concurrence ou la taille du modèle."
+        }
         other => return other.to_owned(),
     };
     ascii_fold_opt(ascii, label)
+}
+
+/// Métadonnées complémentaires ADR-28 d'un profil fournisseur (jamais d'octet secret).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderProfileExtras {
+    /// Endpoint configuré si renvoyé par le daemon.
+    pub endpoint: Option<String>,
+    /// Concurrence maximale configurée (`limits.max_inflight`).
+    pub max_inflight: Option<u64>,
+    /// Présence d'un bundle CA PEM privé (`tls.ca_cert_file`).
+    pub tls_ca_configured: bool,
+    /// Présence d'une paire mTLS client (`tls.client_cert_file` + `tls.client_key_file`).
+    pub tls_mtls_configured: bool,
+    /// Capacités déclarées du profil (jamais confondues avec des preuves de probe).
+    pub declared_capabilities: Vec<String>,
 }
 
 /// Compte connecteur (`Google Drive`, `OneDrive`, `Notion`) (`PAR-SETTINGS-02`).
@@ -363,6 +394,8 @@ pub struct SettingsState {
     pub pane: SettingsPane,
     /// Profils fournisseurs.
     pub providers: Vec<ProviderProfileView>,
+    /// Métadonnées complémentaires ADR-28 (endpoint, TLS CA/mTLS, `max_inflight`, capacités) par `profile_id`.
+    pub provider_extras: BTreeMap<String, ProviderProfileExtras>,
     /// Portée explicitement choisie pour les profils (utilisateur par défaut).
     pub provider_scope: Option<ProjectId>,
     requested_profile_scopes: VecDeque<Option<ProjectId>>,
@@ -430,6 +463,7 @@ impl Default for SettingsState {
             load_state: SpaceLoadState::Empty,
             pane: SettingsPane::ProvidersAndModels,
             providers: Vec::new(),
+            provider_extras: BTreeMap::new(),
             provider_scope: None,
             requested_profile_scopes: VecDeque::new(),
             configuration_receipts: BTreeMap::new(),
@@ -1267,6 +1301,7 @@ impl SettingsState {
             .providers
             .get(self.selected_provider)
             .map(|p| p.profile_id.clone());
+        let mut extras_map = BTreeMap::new();
         self.providers = arr
             .iter()
             .enumerate()
@@ -1278,11 +1313,13 @@ impl SettingsState {
                             .or_else(|| q.get("status").and_then(Value::as_str))
                     })
                     .map_or_else(|| String::from("untested"), sanitize_single_line);
+                let profile_id = item
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("prof-{i}"), sanitize_single_line);
+                extras_map.insert(profile_id.clone(), parse_provider_extras(item));
                 ProviderProfileView {
-                    profile_id: item
-                        .get("profile_id")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| format!("prof-{i}"), sanitize_single_line),
+                    profile_id,
                     profile_version: item
                         .get("profile_version")
                         .and_then(Value::as_u64)
@@ -1313,7 +1350,8 @@ impl SettingsState {
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
                     placement: item
-                        .get("placement")
+                        .get("placement_class")
+                        .or_else(|| item.get("placement"))
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
                     health: item
@@ -1331,6 +1369,7 @@ impl SettingsState {
                 }
             })
             .collect();
+        self.provider_extras = extras_map;
         restore_selection_by_id(
             &self.providers,
             previous_id.as_deref(),
@@ -1377,7 +1416,11 @@ impl SettingsState {
                 .get("data_locality")
                 .and_then(Value::as_str)
                 .map(sanitize_single_line);
-            if let Some(pl) = result.get("placement").and_then(Value::as_str) {
+            if let Some(pl) = result
+                .get("placement_class")
+                .or_else(|| result.get("placement"))
+                .and_then(Value::as_str)
+            {
                 existing.placement = Some(sanitize_single_line(pl));
             }
             if let Some(h) = result.get("health").and_then(Value::as_str) {
@@ -1386,6 +1429,23 @@ impl SettingsState {
             existing.latest_probe_outcome = project_latest_probe_outcome(result);
             if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
                 existing.revision = Revision::new(rev);
+            }
+            let detail_extras = parse_provider_extras(result);
+            let entry = self.provider_extras.entry(pid.to_owned()).or_default();
+            if detail_extras.endpoint.is_some() {
+                entry.endpoint = detail_extras.endpoint;
+            }
+            if detail_extras.max_inflight.is_some() {
+                entry.max_inflight = detail_extras.max_inflight;
+            }
+            if detail_extras.tls_ca_configured {
+                entry.tls_ca_configured = true;
+            }
+            if detail_extras.tls_mtls_configured {
+                entry.tls_mtls_configured = true;
+            }
+            if !detail_extras.declared_capabilities.is_empty() {
+                entry.declared_capabilities = detail_extras.declared_capabilities;
             }
             self.load_state = SpaceLoadState::Ready;
         }
@@ -1582,6 +1642,49 @@ impl SettingsState {
             .filter(|v| !v.is_null())
             .map(|v| sanitize_single_line(&v.to_string()));
         self.load_state = SpaceLoadState::Ready;
+    }
+}
+
+fn parse_provider_extras(item: &Value) -> ProviderProfileExtras {
+    let endpoint = item
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(sanitize_single_line);
+    let max_inflight = item
+        .pointer("/limits/max_inflight")
+        .or_else(|| item.get("max_inflight"))
+        .and_then(Value::as_u64);
+    let tls_obj = item.get("tls").and_then(Value::as_object);
+    let tls_ca_configured = tls_obj
+        .and_then(|t| t.get("ca_cert_file"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let tls_mtls_configured = tls_obj
+        .and_then(|t| t.get("client_cert_file"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && tls_obj
+            .and_then(|t| t.get("client_key_file"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let declared_capabilities = item
+        .get("declared_capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(sanitize_single_line)
+                .collect()
+        })
+        .unwrap_or_default();
+    ProviderProfileExtras {
+        endpoint,
+        max_inflight,
+        tls_ca_configured,
+        tls_mtls_configured,
+        declared_capabilities,
     }
 }
 
@@ -2318,62 +2421,295 @@ fn queue_chat_default(state: &mut TuiState, clear: bool) {
     state.spaces.settings.pending_confirm = Some(confirm);
 }
 
+/// Liste canonique des 20 fournisseurs ADR-28 (cloud natif, locaux modernes et auto-hébergés).
+pub(crate) const ALL_PROVIDER_KINDS: [&str; 20] = [
+    "openai",
+    "anthropic",
+    "google_gemini",
+    "google_vertex",
+    "mistral",
+    "openrouter",
+    "ollama",
+    "lmstudio",
+    "llama_cpp",
+    "mlx",
+    "ramalama",
+    "localai",
+    "jan",
+    "vllm",
+    "sglang",
+    "tgi",
+    "litellm",
+    "openai_compatible",
+    "anthropic_compatible",
+    "aifm_relay",
+];
+
+#[derive(Clone, Copy)]
 pub(crate) struct ProviderProfilePreset {
     pub(crate) dialect: &'static str,
     pub(crate) endpoint: &'static str,
+    pub(crate) placement_class: &'static str,
+    pub(crate) default_max_inflight: u64,
     pub(crate) is_local: bool,
     pub(crate) requires_secret_ref: bool,
+    pub(crate) default_model: &'static str,
 }
 
-pub(crate) fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
-    match kind {
-        "openai" => ProviderProfilePreset {
-            dialect: "openai_responses",
-            endpoint: "https://api.openai.com/v1",
-            is_local: false,
-            requires_secret_ref: true,
-        },
-        "anthropic" => ProviderProfilePreset {
-            dialect: "anthropic_messages",
-            endpoint: "https://api.anthropic.com",
-            is_local: false,
-            requires_secret_ref: true,
-        },
-        "openai_compatible" => ProviderProfilePreset {
-            dialect: "openai_chat_completions",
-            endpoint: "https://api.openai.com/v1",
-            is_local: false,
-            requires_secret_ref: false,
-        },
-        "lmstudio" => ProviderProfilePreset {
-            dialect: "openai_chat_completions",
-            endpoint: "http://127.0.0.1:1234/v1",
-            is_local: true,
-            requires_secret_ref: false,
-        },
-        "llama_cpp" => ProviderProfilePreset {
-            dialect: "openai_chat_completions",
-            endpoint: "http://127.0.0.1:8080/v1",
-            is_local: true,
-            requires_secret_ref: false,
-        },
-        _ => ProviderProfilePreset {
-            dialect: "ollama_chat",
-            endpoint: "http://127.0.0.1:11434",
-            is_local: true,
-            requires_secret_ref: false,
-        },
+/// Options complémentaires facultatives de construction de `SetProviderProfile` (ADR-28).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProviderProfileBuildOptions {
+    pub(crate) endpoint_override: Option<String>,
+    pub(crate) placement_override: Option<String>,
+    pub(crate) max_inflight_override: Option<u64>,
+    pub(crate) ca_cert_file: Option<String>,
+    pub(crate) client_cert_file: Option<String>,
+    pub(crate) client_key_file: Option<String>,
+}
+
+const fn cloud_preset(
+    dialect: &'static str,
+    endpoint: &'static str,
+    default_model: &'static str,
+) -> ProviderProfilePreset {
+    ProviderProfilePreset {
+        dialect,
+        endpoint,
+        placement_class: "external_cloud",
+        default_max_inflight: 4,
+        is_local: false,
+        requires_secret_ref: true,
+        default_model,
     }
 }
 
-pub(crate) fn build_set_provider_profile_payload(
-    provider_kind: String,
-    model: String,
-    auth: Value,
-    locality: &str,
-    preset: &ProviderProfilePreset,
-) -> Map<String, Value> {
-    let pricing = if preset.is_local {
+const fn local_preset(
+    dialect: &'static str,
+    endpoint: &'static str,
+    default_model: &'static str,
+) -> ProviderProfilePreset {
+    ProviderProfilePreset {
+        dialect,
+        endpoint,
+        placement_class: "local_loopback",
+        default_max_inflight: 1,
+        is_local: true,
+        requires_secret_ref: false,
+        default_model,
+    }
+}
+
+const fn self_hosted_preset(
+    dialect: &'static str,
+    endpoint: &'static str,
+    default_max_inflight: u64,
+    default_model: &'static str,
+) -> ProviderProfilePreset {
+    ProviderProfilePreset {
+        dialect,
+        endpoint,
+        placement_class: "self_hosted_private",
+        default_max_inflight,
+        is_local: false,
+        requires_secret_ref: false,
+        default_model,
+    }
+}
+
+const PROVIDER_PRESET_TABLE: &[(&str, ProviderProfilePreset)] = &[
+    (
+        "openai",
+        cloud_preset(
+            "openai_responses",
+            "https://api.openai.com/v1",
+            "gpt-6-luna",
+        ),
+    ),
+    (
+        "anthropic",
+        cloud_preset(
+            "anthropic_messages",
+            "https://api.anthropic.com/v1",
+            "claude-haiku-5-5",
+        ),
+    ),
+    (
+        "google_gemini",
+        cloud_preset(
+            "google_gemini_native",
+            "https://generativelanguage.googleapis.com",
+            "gemini-2.5-flash",
+        ),
+    ),
+    (
+        "google_vertex",
+        cloud_preset(
+            "google_gemini_native",
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/PROJECT/locations/europe-west4/publishers/google",
+            "gemini-2.5-flash",
+        ),
+    ),
+    (
+        "mistral",
+        cloud_preset(
+            "openai_chat_completions",
+            "https://api.mistral.ai/v1",
+            "mistral-large-latest",
+        ),
+    ),
+    (
+        "openrouter",
+        cloud_preset(
+            "openai_chat_completions",
+            "https://openrouter.ai/api/v1",
+            "google/gemini-2.5-pro",
+        ),
+    ),
+    (
+        "ollama",
+        local_preset("ollama_chat", "http://127.0.0.1:11434", "qwen3:8b"),
+    ),
+    (
+        "lmstudio",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:1234/v1",
+            "qwen3-8b-instruct",
+        ),
+    ),
+    (
+        "llama_cpp",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:8080/v1",
+            "qwen3-8b-q4_k_m.gguf",
+        ),
+    ),
+    (
+        "mlx",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:8080/v1",
+            "mlx-community/Qwen3-8B-4bit",
+        ),
+    ),
+    (
+        "ramalama",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:8080/v1",
+            "qwen3:8b",
+        ),
+    ),
+    (
+        "localai",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:8080/v1",
+            "qwen3-8b",
+        ),
+    ),
+    (
+        "jan",
+        local_preset(
+            "openai_chat_completions",
+            "http://127.0.0.1:1337/v1",
+            "qwen3-8b",
+        ),
+    ),
+    (
+        "vllm",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://vllm.internal/v1",
+            4,
+            "Qwen/Qwen3-32B",
+        ),
+    ),
+    (
+        "sglang",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://sglang.internal/v1",
+            4,
+            "Qwen/Qwen3-32B",
+        ),
+    ),
+    (
+        "tgi",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://tgi.internal/v1",
+            4,
+            "tgi",
+        ),
+    ),
+    (
+        "litellm",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://litellm.internal/v1",
+            4,
+            "gemini-2.5-flash",
+        ),
+    ),
+    (
+        "openai_compatible",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://llm.internal/v1",
+            2,
+            "custom-model",
+        ),
+    ),
+    (
+        "anthropic_compatible",
+        self_hosted_preset(
+            "anthropic_messages",
+            "https://anthropic-proxy.internal/v1",
+            2,
+            "claude-sonnet-5-0",
+        ),
+    ),
+    (
+        "aifm_relay",
+        self_hosted_preset(
+            "openai_chat_completions",
+            "https://aifm-c14.internal/internal/v1/worker-missions/llm-relay",
+            2,
+            "aifm-managed",
+        ),
+    ),
+];
+
+pub(crate) fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
+    PROVIDER_PRESET_TABLE
+        .iter()
+        .find_map(|(k, preset)| (*k == kind).then_some(*preset))
+        .unwrap_or_else(|| local_preset("ollama_chat", "http://127.0.0.1:11434", "qwen3:8b"))
+}
+
+fn build_optional_tls_object(options: &ProviderProfileBuildOptions) -> Option<Value> {
+    let mut tls = Map::new();
+    for (key, value) in [
+        ("ca_cert_file", options.ca_cert_file.as_deref()),
+        ("client_cert_file", options.client_cert_file.as_deref()),
+        ("client_key_file", options.client_key_file.as_deref()),
+    ] {
+        if let Some(path) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            tls.insert(String::from(key), Value::String(path.to_owned()));
+        }
+    }
+    (!tls.is_empty()).then_some(Value::Object(tls))
+}
+
+fn default_provider_pricing(effective_placement: &str, requires_secret_ref: bool) -> Value {
+    let use_none_local = !requires_secret_ref
+        && matches!(
+            effective_placement,
+            "local_loopback" | "self_hosted_private"
+        );
+    if use_none_local {
         json!({ "kind": "none_local" })
     } else {
         json!({
@@ -2390,40 +2726,85 @@ pub(crate) fn build_set_provider_profile_payload(
             },
             "stale_policy": "warn"
         })
-    };
-    let mut payload = Map::new();
-    payload.insert(String::from("provider_kind"), Value::String(provider_kind));
-    payload.insert(
-        String::from("dialect"),
-        json!({ "kind": preset.dialect, "version": 1 }),
-    );
-    payload.insert(
-        String::from("endpoint"),
-        Value::String(String::from(preset.endpoint)),
-    );
-    payload.insert(String::from("model"), Value::String(model));
-    payload.insert(
-        String::from("locality"),
-        Value::String(String::from(locality)),
-    );
-    payload.insert(
-        String::from("server_management"),
-        Value::String(String::from("user_managed")),
-    );
-    payload.insert(String::from("auth"), auth);
-    payload.insert(
-        String::from("limits"),
-        json!({
-            "max_inflight": 2,
-            "connect_timeout_ms": 2000,
-            "queue_timeout_ms": 5000,
-            "load_timeout_ms": 15000,
-            "first_token_timeout_ms": 15000,
-            "generation_timeout_ms": 60000
-        }),
-    );
-    payload.insert(String::from("declared_capabilities"), json!(["chat"]));
-    payload.insert(String::from("pricing"), pricing);
+    }
+}
+
+pub(crate) fn build_set_provider_profile_payload_with_options(
+    provider_kind: String,
+    model: String,
+    auth: Value,
+    locality: &str,
+    preset: &ProviderProfilePreset,
+    options: &ProviderProfileBuildOptions,
+) -> Map<String, Value> {
+    let endpoint = options
+        .endpoint_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(preset.endpoint)
+        .to_owned();
+    let effective_placement = options
+        .placement_override
+        .as_deref()
+        .filter(|s| {
+            matches!(
+                *s,
+                "local_loopback" | "self_hosted_private" | "external_cloud"
+            )
+        })
+        .unwrap_or(preset.placement_class);
+    let effective_locality =
+        if effective_placement == "local_loopback" && locality != "approved_remote" {
+            "local_only"
+        } else {
+            "approved_remote"
+        };
+    let max_inflight = options
+        .max_inflight_override
+        .unwrap_or(preset.default_max_inflight)
+        .clamp(1, 50);
+    let mut payload = Map::from_iter([
+        (String::from("provider_kind"), Value::String(provider_kind)),
+        (
+            String::from("dialect"),
+            json!({ "kind": preset.dialect, "version": 1 }),
+        ),
+        (String::from("endpoint"), Value::String(endpoint)),
+        (String::from("model"), Value::String(model)),
+        (
+            String::from("locality"),
+            Value::String(String::from(effective_locality)),
+        ),
+        (
+            String::from("placement_class"),
+            Value::String(String::from(effective_placement)),
+        ),
+        (
+            String::from("server_management"),
+            Value::String(String::from("user_managed")),
+        ),
+        (String::from("auth"), auth),
+        (
+            String::from("limits"),
+            json!({
+                "max_inflight": max_inflight,
+                "connect_timeout_ms": 2000,
+                "queue_timeout_ms": 5000,
+                "load_timeout_ms": 15000,
+                "first_token_timeout_ms": 15000,
+                "generation_timeout_ms": 60000
+            }),
+        ),
+        (String::from("declared_capabilities"), json!(["chat"])),
+        (
+            String::from("pricing"),
+            default_provider_pricing(effective_placement, preset.requires_secret_ref),
+        ),
+    ]);
+    if let Some(tls) = build_optional_tls_object(options) {
+        payload.insert(String::from("tls"), tls);
+    }
     payload
 }
 
@@ -2434,31 +2815,34 @@ fn queue_set_provider_profile(state: &mut TuiState) {
         .providers
         .get(state.spaces.settings.selected_provider)
         .cloned();
-    let (profile_id, revision, provider_kind, model, secret_ref, explicit_local) = match selected {
-        Some(p) => {
-            let pk = match p.provider_kind.as_str() {
-                "openai" | "anthropic" | "lmstudio" | "ollama" | "llama_cpp"
-                | "openai_compatible" => p.provider_kind,
-                _ => String::from("ollama"),
-            };
-            (
-                p.profile_id,
-                p.revision,
-                pk,
-                p.model,
-                p.secret_ref,
-                p.data_locality,
-            )
-        }
-        None => (
-            crate::backend::fresh_uuid().to_string(),
-            Revision::INITIAL,
-            String::from("ollama"),
-            String::from("qwen3"),
-            None,
-            Some(String::from("local_only")),
-        ),
-    };
+    let (profile_id, revision, provider_kind, model, secret_ref, explicit_local, placement) =
+        match selected {
+            Some(p) => {
+                let pk = if ALL_PROVIDER_KINDS.contains(&p.provider_kind.as_str()) {
+                    p.provider_kind
+                } else {
+                    String::from("ollama")
+                };
+                (
+                    p.profile_id,
+                    p.revision,
+                    pk,
+                    p.model,
+                    p.secret_ref,
+                    p.data_locality,
+                    p.placement,
+                )
+            }
+            None => (
+                crate::backend::fresh_uuid().to_string(),
+                Revision::INITIAL,
+                String::from("ollama"),
+                String::from("qwen3:8b"),
+                None,
+                Some(String::from("local_only")),
+                Some(String::from("local_loopback")),
+            ),
+        };
     let preset = provider_profile_preset(&provider_kind);
     let auth = match secret_ref {
         Some(sr) => json!({ "kind": "secret_ref", "secret_ref": sr }),
@@ -2475,7 +2859,21 @@ fn queue_set_provider_profile(state: &mut TuiState) {
             String::from("Localité du profil non fournie : relire sa version avant de le modifier");
         return;
     };
-    let payload = build_set_provider_profile_payload(provider_kind, model, auth, locality, &preset);
+    let extras = state.spaces.settings.provider_extras.get(&profile_id);
+    let options = ProviderProfileBuildOptions {
+        endpoint_override: extras.and_then(|e| e.endpoint.clone()),
+        placement_override: placement,
+        max_inflight_override: extras.and_then(|e| e.max_inflight),
+        ..ProviderProfileBuildOptions::default()
+    };
+    let payload = build_set_provider_profile_payload_with_options(
+        provider_kind,
+        model,
+        auth,
+        locality,
+        &preset,
+        &options,
+    );
 
     let project_id: Option<ProjectId> = state.spaces.settings.provider_scope;
     let aggregate_id = resolve_aggregate_id(Some(&profile_id), project_id);
@@ -2663,6 +3061,16 @@ fn locality_label(value: Option<&str>, ascii: bool) -> String {
     )
 }
 
+fn placement_badge(placement: Option<&str>, locality: Option<&str>) -> Option<&'static str> {
+    match placement {
+        Some("local_loopback") => Some("local"),
+        Some("self_hosted_private") => Some("self-hosted"),
+        Some("external_cloud") => Some("cloud"),
+        _ if locality == Some("local_only") => Some("local"),
+        _ => None,
+    }
+}
+
 fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
     let sep = if ascii { "|" } else { "·" };
     cfg.providers
@@ -2670,6 +3078,17 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
         .map(|p| {
             let dialect = p.dialect.as_deref().unwrap_or("non lu");
             let local_tag = locality_label(p.data_locality.as_deref(), ascii);
+            let placement_tag = placement_badge(p.placement.as_deref(), p.data_locality.as_deref())
+                .map_or_else(String::new, |b| format!(" [{b}]"));
+            let tls_tag = cfg.provider_extras.get(&p.profile_id).map_or_else(
+                String::new,
+                |extras| match (extras.tls_ca_configured, extras.tls_mtls_configured) {
+                    (true, true) => String::from(" [CA+mTLS]"),
+                    (true, false) => String::from(" [CA]"),
+                    (false, true) => String::from(" [mTLS]"),
+                    (false, false) => String::new(),
+                },
+            );
             let health = p.latest_probe_outcome.as_ref().map_or_else(
                 || {
                     p.health
@@ -2680,7 +3099,7 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
             );
             let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
-                "{}:{} ({}) [{}] {short_id} {sep} {local_tag} {sep} {health} {sep} {dialect}",
+                "{}:{} ({}) [{}]{placement_tag}{tls_tag} {short_id} {sep} {local_tag} {sep} {health} {sep} {dialect}",
                 p.provider_kind, p.model, p.profile_version_ref, p.qualification
             )
         })
@@ -2726,6 +3145,35 @@ fn selected_provider_lines(cfg: &SettingsState, ascii: bool) -> Vec<Line<'static
         profile.data_locality.as_deref(),
         ascii,
     ))];
+    if let Some(badge) = placement_badge(
+        profile.placement.as_deref(),
+        profile.data_locality.as_deref(),
+    ) {
+        lines.push(Line::from(format!("Placement : {badge}")));
+    }
+    if let Some(extras) = cfg.provider_extras.get(&profile.profile_id) {
+        let mut meta = Vec::new();
+        if let Some(inflight) = extras.max_inflight {
+            meta.push(format!("max_inflight={inflight}"));
+        }
+        match (extras.tls_ca_configured, extras.tls_mtls_configured) {
+            (true, true) => meta.push(ascii_fold_opt(ascii, "TLS: CA privée + mTLS")),
+            (true, false) => meta.push(ascii_fold_opt(ascii, "TLS: CA privée")),
+            (false, true) => meta.push(String::from("TLS: mTLS")),
+            (false, false) => {}
+        }
+        if !meta.is_empty() {
+            let sep = if ascii { " | " } else { " · " };
+            lines.push(Line::from(meta.join(sep)));
+        }
+        if !extras.declared_capabilities.is_empty() {
+            lines.push(Line::from(format!(
+                "{} : {}",
+                ascii_fold_opt(ascii, "Capacités"),
+                extras.declared_capabilities.join(", ")
+            )));
+        }
+    }
     if let Some(probe) = &profile.latest_probe_outcome {
         lines.extend(probe.lines(ascii, false));
     } else {
@@ -3083,8 +3531,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         } else {
             "  "
         };
+        let badge = placement_badge(p.placement.as_deref(), p.data_locality.as_deref())
+            .map_or_else(String::new, |b| format!(" [{b}]"));
         lines.push(Line::from(format!(
-            "{mark}{} ({}) [{}|{}] {} qual={}",
+            "{mark}{} ({}) [{}|{}]{badge} {} qual={}",
             p.profile_id,
             p.profile_version_ref,
             p.provider_kind,
@@ -3707,5 +4157,139 @@ mod tests {
         assert!(!settings.chat_default_profile_read);
         assert!(settings.chat_user_default_profile.is_none());
         assert!(settings.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn t_adr28_tui_all_20_presets_resolve_validly_into_set_provider_profile_payload() {
+        assert_eq!(ALL_PROVIDER_KINDS.len(), 20);
+        for kind in ALL_PROVIDER_KINDS {
+            let preset = provider_profile_preset(kind);
+            let auth = if preset.requires_secret_ref {
+                json!({ "kind": "secret_ref", "secret_ref": format!("secretref:provider:{kind}") })
+            } else {
+                json!({ "kind": "none" })
+            };
+            let locality = if preset.is_local {
+                "local_only"
+            } else {
+                "approved_remote"
+            };
+            let payload = build_set_provider_profile_payload_with_options(
+                kind.to_owned(),
+                format!("custom-{kind}-model"),
+                auth,
+                locality,
+                &preset,
+                &ProviderProfileBuildOptions::default(),
+            );
+            let parsed = serde_json::from_value::<unleash_protocol::SetProviderProfilePayload>(
+                Value::Object(payload),
+            )
+            .unwrap_or_else(|err| panic!("preset {kind} invalide : {err}"));
+            assert_eq!(parsed.provider_kind().as_str(), kind);
+            assert_eq!(parsed.model(), format!("custom-{kind}-model"));
+            assert_eq!(
+                parsed.effective_placement_class().as_str(),
+                preset.placement_class
+            );
+            assert_eq!(parsed.limits().max_inflight, preset.default_max_inflight);
+        }
+    }
+
+    #[test]
+    fn t_adr28_tui_self_hosted_vllm_tls_mtls_and_settings_badges_render() {
+        let preset = provider_profile_preset("vllm");
+        let payload = build_set_provider_profile_payload_with_options(
+            String::from("vllm"),
+            String::from("Qwen/Qwen3-32B-LoRA"),
+            json!({ "kind": "none" }),
+            "approved_remote",
+            &preset,
+            &ProviderProfileBuildOptions {
+                endpoint_override: Some(String::from("https://vllm.ovpt.internal/v1")),
+                placement_override: Some(String::from("self_hosted_private")),
+                max_inflight_override: Some(8),
+                ca_cert_file: Some(String::from("/etc/ssl/certs/ovpt-ca.pem")),
+                client_cert_file: Some(String::from("/etc/ssl/certs/client.pem")),
+                client_key_file: Some(String::from("/etc/ssl/private/client.key")),
+            },
+        );
+        let parsed = serde_json::from_value::<unleash_protocol::SetProviderProfilePayload>(
+            Value::Object(payload),
+        )
+        .expect("vLLM self-hosted CA+mTLS payload must deserialize");
+        assert_eq!(
+            parsed.effective_placement_class(),
+            unleash_protocol::PlacementClass::SelfHostedPrivate
+        );
+        assert_eq!(parsed.limits().max_inflight, 8);
+        assert_eq!(
+            parsed.tls().and_then(|t| t.ca_cert_file.as_deref()),
+            Some("/etc/ssl/certs/ovpt-ca.pem")
+        );
+
+        let mut cfg = SettingsState::default();
+        cfg.project_provider_profiles(&json!({
+            "profiles": [
+                {
+                    "profile_id": "prof-vllm",
+                    "profile_version": 1,
+                    "profile_version_ref": "prof-vllm:1",
+                    "provider_kind": "vllm",
+                    "model": "Qwen/Qwen3-32B",
+                    "data_locality": "approved_remote",
+                    "placement_class": "self_hosted_private",
+                    "qualification": "required",
+                    "limits": { "max_inflight": 8 },
+                    "tls": {
+                        "ca_cert_file": "/etc/ssl/certs/ovpt-ca.pem",
+                        "client_cert_file": "/etc/ssl/certs/client.pem",
+                        "client_key_file": "/etc/ssl/private/client.key"
+                    },
+                    "declared_capabilities": ["text", "tools"],
+                    "latest_probe_outcome": {
+                        "phase": "connect",
+                        "state": "ended",
+                        "outcome": "failed",
+                        "reason": "tls_ca_untrusted"
+                    }
+                },
+                {
+                    "profile_id": "prof-gemini",
+                    "profile_version": 1,
+                    "profile_version_ref": "prof-gemini:1",
+                    "provider_kind": "google_gemini",
+                    "model": "gemini-neon",
+                    "data_locality": "approved_remote",
+                    "placement_class": "external_cloud",
+                    "qualification": "required"
+                },
+                {
+                    "profile_id": "prof-mlx",
+                    "profile_version": 1,
+                    "profile_version_ref": "prof-mlx:1",
+                    "provider_kind": "mlx",
+                    "model": "mlx-community/Qwen3-8B-4bit",
+                    "data_locality": "local_only",
+                    "placement_class": "local_loopback",
+                    "qualification": "required"
+                }
+            ]
+        }));
+        let rows = provider_rows(&cfg, false).join("\n");
+        assert!(rows.contains("[self-hosted]"), "{rows}");
+        assert!(rows.contains("[CA+mTLS]"), "{rows}");
+        assert!(rows.contains("[cloud]"), "{rows}");
+        assert!(rows.contains("[local]"), "{rows}");
+        let detail = selected_provider_lines(&cfg, false)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(detail.contains("Placement : self-hosted"), "{detail}");
+        assert!(detail.contains("max_inflight=8"), "{detail}");
+        assert!(detail.contains("TLS: CA privée + mTLS"), "{detail}");
+        assert!(detail.contains("Capacités : text, tools"), "{detail}");
+        assert!(detail.contains("Échec TLS"), "{detail}");
     }
 }

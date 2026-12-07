@@ -378,7 +378,11 @@ pub(crate) fn verify_secret(
 ) -> Result<(), StoreError> {
     match (config.payload.auth(), &config.secret_binding) {
         (ProviderAuthentication::None, None) => Ok(()),
-        (ProviderAuthentication::SecretRef { secret_ref }, Some(binding)) => {
+        (
+            ProviderAuthentication::SecretRef { secret_ref }
+            | ProviderAuthentication::CustomHeader { secret_ref, .. },
+            Some(binding),
+        ) => {
             let r = &binding.reference;
             let (kind, owner) = scope(config.project_id);
             if &r.secret_ref != secret_ref
@@ -713,7 +717,8 @@ pub(crate) fn validate_probe_use(
     let doc = &record.configuration;
     let secret_refs = match doc.payload.auth() {
         ProviderAuthentication::None => vec![],
-        ProviderAuthentication::SecretRef { secret_ref } => vec![secret_ref.clone()],
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => vec![secret_ref.clone()],
         _ => return Err(invalid("authentification inconnue")),
     };
     if record.profile_version_ref != preparation.profile_version_ref

@@ -21,6 +21,7 @@ use unleash_protocol::{
 use crate::StreamError;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
 use crate::anthropic_transport::ANTHROPIC_VERSION;
+use crate::gemini::{GeminiOutcome, GeminiStream};
 use crate::openai::{OpenAiOutcome, OpenAiStream};
 use crate::provider_answer::{ProviderAnswer, ProviderRefusal, classify_provider_answer};
 use crate::transport::{RetryAfter, https_client_builder, parse_retry_after};
@@ -101,12 +102,18 @@ pub(super) async fn exchange(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
     let request = match dialect {
-        RemoteProbeDialect::OpenaiResponses => {
+        RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
             request.header(reqwest::header::AUTHORIZATION, credential)
         }
         RemoteProbeDialect::AnthropicMessages => request
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("x-api-key", credential),
+        RemoteProbeDialect::GoogleGeminiNative => {
+            if url.query().is_some_and(|q| q.contains("key=")) {
+                return Err(ExchangeFailure::Unknown);
+            }
+            request.header("x-goog-api-key", credential)
+        }
     };
     // Une redirection n'est jamais suivie : le client la refuse et son issue reste inconnue.
     let mut response = request.send().await.map_err(|_| ExchangeFailure::Unknown)?;
@@ -223,10 +230,47 @@ fn messages_usage(outcome: &AnthropicOutcome) -> Option<ProbeUsage> {
     })
 }
 
+/// Compteurs d'un flux `Google Gemini Native` (`usageMetadata`) ; `cachedContentTokenCount`
+/// et `thoughtsTokenCount` sont préservés distinctement sans fabrication de zéro.
+fn gemini_usage(outcome: &GeminiOutcome) -> (Option<ProbeUsage>, bool) {
+    let usage = match outcome {
+        GeminiOutcome::Complete { usage, .. }
+        | GeminiOutcome::Truncated { usage, .. }
+        | GeminiOutcome::Refusal { usage, .. }
+        | GeminiOutcome::InvalidSchema { usage, .. } => usage,
+    };
+    if usage.prompt_tokens.is_none()
+        && usage.candidates_tokens.is_none()
+        && usage.cached_content_tokens.is_none()
+        && usage.thoughts_tokens.is_none()
+    {
+        return (None, false);
+    }
+    let uncached_input = match (usage.prompt_tokens, usage.cached_content_tokens) {
+        (Some(prompt), Some(cached)) => match prompt.checked_sub(cached) {
+            Some(uncached) => Some(uncached),
+            None => return (None, true),
+        },
+        (prompt, _) => prompt,
+    };
+    (
+        Some(ProbeUsage {
+            input: uncached_input,
+            cached_input: usage.cached_content_tokens,
+            cache_write: None,
+            output: usage.candidates_tokens,
+            reasoning: usage.thoughts_tokens,
+        }),
+        false,
+    )
+}
+
 /// Décodeur borné du dialecte de la sonde.
 enum Decoder {
     Responses(OpenAiStream),
     Messages(AnthropicStream),
+    ChatCompletions(crate::SseDecoder, Vec<serde_json::Value>),
+    GeminiNative(GeminiStream),
 }
 
 impl Decoder {
@@ -238,6 +282,12 @@ impl Decoder {
             RemoteProbeDialect::AnthropicMessages => {
                 Ok(Self::Messages(AnthropicStream::new(BTreeMap::new())?))
             }
+            RemoteProbeDialect::OpenaiChatCompletions => {
+                Ok(Self::ChatCompletions(crate::SseDecoder::new(), Vec::new()))
+            }
+            RemoteProbeDialect::GoogleGeminiNative => {
+                Ok(Self::GeminiNative(GeminiStream::new(BTreeMap::new())?))
+            }
         }
     }
 
@@ -245,6 +295,18 @@ impl Decoder {
         match self {
             Self::Responses(stream) => stream.push(bytes),
             Self::Messages(stream) => stream.push(bytes),
+            Self::ChatCompletions(sse, frames) => {
+                for ev in sse.push(bytes)? {
+                    if ev.data.trim() == "[DONE]" {
+                        continue;
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(&ev.data).map_err(|_| StreamError::InvalidEvent)?;
+                    frames.push(val);
+                }
+                Ok(())
+            }
+            Self::GeminiNative(stream) => stream.push(bytes).map(|_| ()),
         }
     }
 
@@ -299,6 +361,34 @@ impl Decoder {
                         )
                     })
             }
+            Self::ChatCompletions(sse, frames) => {
+                sse.finish().map_err(|_| ExchangeFailure::Unknown)?;
+                Some(decode_chat_completions_probe(frames)?)
+            }
+            Self::GeminiNative(stream) => {
+                let reported_model = stream.reported_model().map(str::to_owned);
+                stream
+                    .finish()
+                    .map_err(|_| ExchangeFailure::Unknown)?
+                    .map(|outcome| {
+                        let terminal_kind = match &outcome {
+                            GeminiOutcome::Complete { .. } => ProbeTerminalKind::Complete,
+                            GeminiOutcome::Refusal { .. } => ProbeTerminalKind::Refusal,
+                            GeminiOutcome::Truncated { .. } => ProbeTerminalKind::Truncated,
+                            GeminiOutcome::InvalidSchema { .. } => {
+                                ProbeTerminalKind::InvalidContract
+                            }
+                        };
+                        let (usage, usage_incoherent) = gemini_usage(&outcome);
+                        (
+                            crate::gemini_transport::output_value(&outcome),
+                            terminal_kind,
+                            reported_model,
+                            usage,
+                            usage_incoherent,
+                        )
+                    })
+            }
         };
         let (value, terminal_kind, reported_model, usage, usage_incoherent) =
             decoded.ok_or(ExchangeFailure::Unknown)?;
@@ -311,4 +401,80 @@ impl Decoder {
             usage_incoherent,
         })
     }
+}
+
+type DecodedProbeTuple = (
+    serde_json::Value,
+    ProbeTerminalKind,
+    Option<String>,
+    Option<ProbeUsage>,
+    bool,
+);
+
+fn decode_chat_completions_probe(
+    frames: &[serde_json::Value],
+) -> Result<DecodedProbeTuple, ExchangeFailure> {
+    let mut text = String::new();
+    let mut reported_model: Option<String> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<ProbeUsage> = None;
+    for frame in frames {
+        if reported_model.is_none() {
+            reported_model = frame
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
+        if let Some(choices) = frame.get("choices").and_then(serde_json::Value::as_array)
+            && let Some(first) = choices.first()
+        {
+            if let Some(delta_text) = first
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(serde_json::Value::as_str)
+            {
+                text.push_str(delta_text);
+            }
+            if let Some(fr) = first
+                .get("finish_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                finish_reason = Some(fr.to_owned());
+            }
+        }
+        if let Some(u) = frame.get("usage").and_then(serde_json::Value::as_object) {
+            let input = u.get("prompt_tokens").and_then(serde_json::Value::as_u64);
+            let output = u
+                .get("completion_tokens")
+                .and_then(serde_json::Value::as_u64);
+            if input.is_some() || output.is_some() {
+                usage = Some(ProbeUsage {
+                    input,
+                    cached_input: u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(serde_json::Value::as_u64),
+                    cache_write: None,
+                    output,
+                    reasoning: u
+                        .get("completion_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens"))
+                        .and_then(serde_json::Value::as_u64),
+                });
+            }
+        }
+    }
+    let terminal = match finish_reason.as_deref() {
+        Some("stop" | "tool_calls") => ProbeTerminalKind::Complete,
+        Some("length") => ProbeTerminalKind::Truncated,
+        Some("content_filter") => ProbeTerminalKind::Refusal,
+        _ => return Err(ExchangeFailure::Unknown),
+    };
+    Ok((
+        serde_json::json!({ "text": text, "finish_reason": finish_reason }),
+        terminal,
+        reported_model,
+        usage,
+        false,
+    ))
 }

@@ -18,12 +18,18 @@ pub mod aifm_relay;
 pub mod anthropic;
 /// One-attempt Anthropic Messages HTTPS executor using the existing broker port.
 pub mod anthropic_transport;
+/// Embedded versioned model catalog and ADR-28 provider presets (Q-14, ADR-28).
+pub mod catalog;
 /// One-attempt loopback TCP/TLS component; no HTTP or provider qualification.
 pub mod connect_transport;
 /// Context v2 validation, anti-continuation guard, lineage enforcement, and serialization.
 pub mod context_v2;
 /// Explicit text-only conversations through an authorized action broker.
 pub mod conversation_transport;
+/// Native Google Gemini request builder and bounded SSE stream decoder (`ADR-28` Axe B).
+pub mod gemini;
+/// Native Google Gemini `reqwest` + `rustls` streaming, non-streaming, and inventory transport (`ADR-28` Axe B).
+pub mod gemini_transport;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Strict `Hector Local Pro` (`allow_external=false`) local model guardrails (`ADR-25` Lot 3).
@@ -39,6 +45,8 @@ mod owned_loopback_socket;
 pub mod probe_transport;
 /// Classification of a provider's answer: status line and reported model.
 pub mod provider_answer;
+/// Hardened rustls TLS/mTLS transport, private CA PEM, passive inventory, and sovereignty checks (`ADR-28`).
+pub mod tls;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
 
@@ -54,6 +62,10 @@ mod anthropic_tests;
 mod anthropic_transport_tests;
 #[cfg(test)]
 mod connect_transport_tests;
+#[cfg(test)]
+mod gemini_tests;
+#[cfg(test)]
+mod gemini_transport_tests;
 #[cfg(test)]
 mod http_fixture_tests;
 #[cfg(test)]

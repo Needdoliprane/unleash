@@ -2,9 +2,13 @@
 
 **Obligation permanente applicable sans rappel à tous les agents et sous-agents** (Codex, Claude Code, Antigravity, agents de revue et d'intégration) intervenant sur OVPT Unleash.
 
-## 1. Principe
+## 1. Principe et cadence continue obligatoire
 
-Aucune session, aucun goal et aucune passation ne doit se conclure sans laisser un état de reprise complet, vérifiable et immédiatement exploitable dans [`HANDOFF.md`](../../HANDOFF.md) à la racine du dépôt, reflété dans [`.claude/state/current-state.md`](../state/current-state.md) via les fiches [`.claude/state/goals/`](../state/goals/) et le script `python3 tools/design-package/current_state.py .`.
+La mise à jour du handoff dans [`HANDOFF.md`](../../HANDOFF.md) (et son reflet dans [`.claude/state/current-state.md`](../state/current-state.md) via les fiches [`.claude/state/goals/`](../state/goals/) et `python3 tools/design-package/current_state.py .`) s'effectue **en continu à chaque étape** — **jamais uniquement en fin de session** — afin de garantir une reprise à chaud sans perte de contexte en cas d'interruption, de timeout ou de changement d'agent :
+
+- **Au début de chaque étape** (ex. ADR, protocole/store, port modèle, transport/sécurité, parité UI/CLI/TUI/Web, campagne E2E) : consigner immédiatement les travaux démarrés en statut **`EN COURS`** (étape, objectif, fichiers/crates ciblés, horodatage ISO-8601).
+- **À la fin de chaque étape / jalon / test (avant de passer à l'étape suivante)** : basculer l'étape en **`DONE`** (ou **`BLOQUÉ`**), consigner la preuve réellement exécutée et marquer la nouvelle étape **`EN COURS`**.
+- **En fin de session / passation** : consolider l'état final complet et vérifier que `git status` et l'inventaire des ressources actives reflètent la réalité exacte.
 
 En cas d'écriture autorisée dans `/Volumes/personal_folder/ovtp-ops` (identité partagée du realm `unleash`), la même traçabilité est reportée dans `/Volumes/personal_folder/ovtp-ops/HANDOFF.md` conformément à la gouvernance partagée d'`ovtp-ops`.
 

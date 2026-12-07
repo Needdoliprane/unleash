@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "ffb7fa829ef8ef53f89b163f63d3a96539a377884e0188af5eb974b175219ed2",
+  "source_tree_digest": "1fd3dacb2855b6b0b5493cd9ccd5bc4556b4865f850742cbd126a94adc164660",
   "files": [
     {
       "path": "INDEX.md",
@@ -326,6 +326,12 @@
       "path": "architecture/adr/ADR-27-remote-web-ui.md",
       "sha256": "381b92e774b586d84131586719924d9e31969d8980cc495194a3c222ef9e8f01",
       "bytes": 8111,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md",
+      "sha256": "f54602346a31025f8bb697f22b963450291e0b03f401c9a6258748e2eced5bab",
+      "bytes": 10503,
       "media_type": "text/markdown"
     },
     {
@@ -774,8 +780,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "c556bc578e6af82597052429758d5a6348631820655f83c9bf499a8a689eccb2",
-      "bytes": 266033,
+      "sha256": "cb0bfb00563d4d7f2509201c22fd5eb325b566ecd43a4b81c93a3caded080301",
+      "bytes": 266407,
       "media_type": "application/json"
     },
     {
@@ -2406,8 +2412,8 @@
     },
     {
       "path": "rules/handoff-traceability.md",
-      "sha256": "b892f160f299283550469cda5ec35ee9788b54a6eff877ce7733a2148d3d3b54",
-      "bytes": 3034,
+      "sha256": "de1b0f86d90319074f8f21345964a859c5e6c54f43bfea64c35f56de6cfc89d5",
+      "bytes": 3803,
       "media_type": "text/markdown"
     },
     {
@@ -2826,14 +2832,14 @@
     },
     {
       "path": "specs/local-models.md",
-      "sha256": "157480be8cad63d01acb564264e21ccbef0818c074add95aa8872def9f017d28",
-      "bytes": 15286,
+      "sha256": "0a903b00e2c9eb233fc9578b49f67fab7478f58f1b08e57122140638d8527fb4",
+      "bytes": 15523,
       "media_type": "text/markdown"
     },
     {
       "path": "specs/model-routing.md",
-      "sha256": "c1343889ff19b5d421cac358abd471b626f347a08eb1256059664931c6d88954",
-      "bytes": 21610,
+      "sha256": "97333fd8dabb2dc66602cce3249504939d162e0f069d8334c8e9b9eee33beda3",
+      "bytes": 21715,
       "media_type": "text/markdown"
     },
     {
