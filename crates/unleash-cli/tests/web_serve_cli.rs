@@ -7,12 +7,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::Parser as _;
 use unleash_cli::web::WebCommand;
 use unleash_cli::{Cli, CliError, Commands, run_cli};
+use unleash_testkit::{OwnedChild, local_test_dir};
 use unleash_web::{AuthMode, WebError};
 
 #[test]
@@ -98,5 +101,72 @@ fn t_adr27_cli_binary_exits_with_usage_code_2_on_fail_closed_refusal() {
         Some(2),
         "refus fail-closed doit sortir avec CliExit::Usage (2), jamais 1 ; stderr={}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn t_adr27_cli_otp_output_file_never_leaks_code_to_stderr() {
+    let dir = local_test_dir("web-cli-otp-file").expect("local temp dir");
+    let otp_file = dir.path().join("operator-otp.txt");
+    let cfg_path = dir.path().join("web.toml");
+    let toml_body = format!(
+        "[web]\nlisten_addr = \"127.0.0.1:0\"\nauth_mode = \"one_time_code\"\n\n[web.auth.one_time_code]\ncode_ttl_secs = 60\nsingle_use = true\noutput_file = {:?}\n",
+        otp_file.to_string_lossy()
+    );
+    std::fs::write(&cfg_path, toml_body).expect("write web.toml");
+
+    let bin = env!("CARGO_BIN_EXE_unleash");
+    let mut child = OwnedChild::new(
+        Command::new(bin)
+            .args([
+                "--socket",
+                dir.path().join("unused.sock").to_str().expect("sock"),
+                "web",
+                "serve",
+                "--config",
+                cfg_path.to_str().expect("cfg"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unleash web serve"),
+    );
+
+    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !otp_file.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        otp_file.is_file(),
+        "le fichier OTP 0600 doit être écrit au démarrage"
+    );
+    // Laisser la ligne d'avis opérateur sur stderr être émise avant l'arrêt.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let otp_code = std::fs::read_to_string(&otp_file)
+        .expect("read otp file")
+        .trim()
+        .to_owned();
+    assert!(otp_code.len() >= 32);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(child);
+
+    let stderr_str = reader_handle.join().expect("stderr reader thread");
+    assert!(
+        stderr_str.contains("0600") && stderr_str.contains("operator-otp.txt"),
+        "stderr doit confirmer l'écriture 0600 dans le fichier : {stderr_str}"
+    );
+    assert!(
+        !stderr_str.contains(&otp_code),
+        "le code OTP ne doit JAMAIS figurer sur stderr lorsque output_file est configuré : {stderr_str}"
     );
 }

@@ -88,11 +88,13 @@ struct CoreFixtureState {
     active_stream: StreamId,
     snapshot_seq: u64,
     snapshot_calls: usize,
+    stall_next_query_ms: u64,
     stall_next_command_ms: u64,
     command_count: u64,
     received_upload_segments: Vec<ClientUploadSegment>,
     received_commands: Vec<CommandEnvelope>,
     stream_connections: u64,
+    total_connections: u64,
 }
 
 struct CoreFixtureDaemon {
@@ -122,11 +124,13 @@ impl CoreFixtureDaemon {
             active_stream,
             snapshot_seq: 1,
             snapshot_calls: 0,
+            stall_next_query_ms: 0,
             stall_next_command_ms: 0,
             command_count: 0,
             received_upload_segments: Vec::new(),
             received_commands: Vec::new(),
             stream_connections: 0,
+            total_connections: 0,
         }));
         let bg = Arc::clone(&state);
         let accept_task = tokio::spawn(async move {
@@ -218,7 +222,11 @@ async fn handle_conn(
     let _hello: HelloRequest = from_json_str_strict(&hello_raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let active_stream = state.lock().expect("lock").active_stream;
+    let active_stream = {
+        let mut st = state.lock().expect("lock");
+        st.total_connections += 1;
+        st.active_stream
+    };
     let authority_generation = AuthorityGeneration::from_u128(0x2700_0001);
     let hello_resp = HelloResponse {
         protocol_version: ProtocolVersion,
@@ -235,13 +243,18 @@ async fn handle_conn(
 
     while let Some(raw) = read_frame(&mut stream).await? {
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
-            let (cur_stream, snap_seq) = {
+            let (cur_stream, snap_seq, stall_ms) = {
                 let mut st = state.lock().expect("lock");
                 if query.query_type == "GetStateSnapshot" {
                     st.snapshot_calls += 1;
                 }
-                (st.active_stream, st.snapshot_seq)
+                let stall = st.stall_next_query_ms;
+                st.stall_next_query_ms = 0;
+                (st.active_stream, st.snapshot_seq, stall)
             };
+            if stall_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+            }
             let resp = QueryResponse {
                 request_id: query.request_id,
                 watermark: Some(EventCursor::new(cur_stream, Sequence::new(snap_seq))),
@@ -432,6 +445,47 @@ fn t_req_ui_014_payload_validation_inline_upload_and_begin_secret_meta() {
     ));
     assert!(matches!(
         prepare_command_payload(OperationName::CreateProject, &forged),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
+    // Rejet récursif borné d'actor_ref dans les objets et tableaux imbriqués (m-2)
+    let mut nested_obj = Map::new();
+    nested_obj.insert(
+        String::from("meta"),
+        json!({ "inner": { "actor_ref": "root:nested" } }),
+    );
+    assert!(matches!(
+        validate_webview_payload(&nested_obj),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        prepare_command_payload(OperationName::CreateProject, &nested_obj),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
+    let mut nested_arr = Map::new();
+    nested_arr.insert(
+        String::from("items"),
+        json!([1, "ok", { "actor_ref": "root:in_array" }]),
+    );
+    assert!(matches!(
+        validate_webview_payload(&nested_arr),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        prepare_command_payload(OperationName::CreateProject, &nested_arr),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
+    // Profondeur excessive (> 32) rejetée fail-closed
+    let mut deep_val = json!("leaf");
+    for _ in 0..40 {
+        deep_val = json!({ "child": deep_val });
+    }
+    let mut too_deep = Map::new();
+    too_deep.insert(String::from("root"), deep_val);
+    assert!(matches!(
+        validate_webview_payload(&too_deep),
         Err(PresentationError::InvalidInput { .. })
     ));
 
@@ -970,4 +1024,99 @@ async fn t_req_core_010_adr27_resume_from_cursor_and_resync_required() {
         other => panic!("Attendu Events sur S2, obtenu {other:?}"),
     }
     drop(lease2);
+}
+
+// T-ADR-27-M5-m3 : annulation async en vol ne désynchronise pas l'UDS et resync_conn est paresseux
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_async_cancel_resets_uds_and_lazy_resync_avoids_extra_socket() {
+    let stream_id = StreamId::from_u128(0x2730);
+    let daemon = CoreFixtureDaemon::start(stream_id);
+    let core = PresentationCore::new(
+        Some(daemon.client_config(Duration::from_secs(3))),
+        CommandCorrelationQueue::in_memory(),
+        StreamLimits::default(),
+    );
+
+    // 1. Établir la connexion UDS partagée puis annuler une requête en vol (M-5).
+    let first = core
+        .execute_query(
+            OperationName::GetOverview,
+            GuiQueryInput {
+                project_id: None,
+                payload: Map::new(),
+            },
+        )
+        .await
+        .expect("première lecture");
+    assert_eq!(first.result["query_type"], "GetOverview");
+    let conns_after_first = daemon.state.lock().expect("lock").total_connections;
+    assert_eq!(conns_after_first, 1);
+
+    daemon.state.lock().expect("lock").stall_next_query_ms = 350;
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(50),
+        core.execute_query(
+            OperationName::GetOverview,
+            GuiQueryInput {
+                project_id: None,
+                payload: Map::new(),
+            },
+        ),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "la future en vol doit être annulée par le timeout externe"
+    );
+
+    // La requête suivante doit ouvrir une nouvelle socket UDS propre sans CorrelationMismatch.
+    let after_cancel = core
+        .execute_query(
+            OperationName::GetDaemonStatus,
+            GuiQueryInput {
+                project_id: None,
+                payload: Map::new(),
+            },
+        )
+        .await
+        .expect("requête après annulation en vol doit réussir sans désynchronisation");
+    assert_eq!(after_cancel.result["query_type"], "GetDaemonStatus");
+    assert_eq!(
+        daemon.state.lock().expect("lock").total_connections,
+        2,
+        "l'annulation en vol doit avoir fermé l'ancienne socket et ouvert une connexion fraîche"
+    );
+
+    // 2. Abonnement repris sur curseur valide : exactement 1 nouvelle socket UDS (aucune resync_conn anticipée, m-3).
+    let conns_before_sub = daemon.state.lock().expect("lock").total_connections;
+    let resume_cursor = EventCursor::new(stream_id, Sequence::new(5));
+    let (sink, mut rx) = ChannelSink::pair();
+    let (_cursor, lease) = core
+        .subscribe_events_with_sink(
+            "lazy-resync-session",
+            GuiSubscribeInput {
+                project_id: None,
+                aggregate_id: None,
+                batch_limit: Some(50),
+            },
+            Some(resume_cursor),
+            sink,
+        )
+        .await
+        .expect("abonnement repris");
+
+    // Consommer le premier lot d'événements pour garantir que la boucle de suivi a tourné.
+    let notif = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout batch")
+        .expect("lot Events");
+    assert!(matches!(notif, GuiStreamNotification::Events { .. }));
+
+    let conns_after_sub = daemon.state.lock().expect("lock").total_connections;
+    assert_eq!(
+        conns_after_sub - conns_before_sub,
+        1,
+        "un abonnement sain ne doit ouvrir qu'une seule socket UDS (pas de resync_conn avant ResyncRequired)"
+    );
+    drop(lease);
 }

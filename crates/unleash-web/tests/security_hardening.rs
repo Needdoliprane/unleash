@@ -1004,3 +1004,326 @@ async fn t_adr27_password_otp_bruteforce_write_only_secrets_and_zero_canary_leak
         );
     }
 }
+
+// T-ADR27-B2 : topologie loopback derrière reverse proxy (`127.0.0.1` + `public_origin` distant)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_b2_loopback_behind_reverse_proxy_remote_mode_guards() {
+    // 1. 127.0.0.1 + public_origin https://unleash.example.com + auth_mode=none sans opt-in -> REFUS
+    let cfg_no_optin = WebConfig {
+        listen_addr: "127.0.0.1:7432".parse().expect("addr"),
+        public_origin: Some(String::from("https://unleash.example.com")),
+        auth_mode: AuthMode::None,
+        allow_unauthenticated_remote: false,
+        ..WebConfig::default()
+    };
+    assert!(
+        matches!(cfg_no_optin.validate(), Err(WebError::Config(_))),
+        "127.0.0.1 + public_origin distant + none sans opt-in doit être refusé"
+    );
+
+    // 2. 127.0.0.1 + public_origin http://unleash.example.com sans allow_insecure_http_remote -> REFUS
+    let cfg_http_origin = WebConfig {
+        listen_addr: "127.0.0.1:7432".parse().expect("addr"),
+        public_origin: Some(String::from("http://unleash.example.com")),
+        auth_mode: AuthMode::OneTimeCode,
+        allow_insecure_http_remote: false,
+        ..WebConfig::default()
+    };
+    assert!(
+        matches!(cfg_http_origin.validate(), Err(WebError::Config(_))),
+        "127.0.0.1 + public_origin http:// distant sans allow_insecure_http_remote doit être refusé"
+    );
+
+    // 3. 127.0.0.1 + public_origin https://unleash.example.com sans TLS ni trusted_proxies -> REFUS
+    let cfg_no_transport = WebConfig {
+        listen_addr: "127.0.0.1:7432".parse().expect("addr"),
+        public_origin: Some(String::from("https://unleash.example.com")),
+        auth_mode: AuthMode::OneTimeCode,
+        trusted_proxies: Vec::new(),
+        tls: None,
+        allow_insecure_http_remote: false,
+        ..WebConfig::default()
+    };
+    assert!(
+        matches!(cfg_no_transport.validate(), Err(WebError::Config(_))),
+        "127.0.0.1 + public_origin distant sans TLS ni trusted_proxies doit être refusé"
+    );
+
+    // 4. 127.0.0.1 + public_origin https://unleash.example.com + none + allow_unauthenticated_remote=true
+    //    -> unauthenticated_remote_warning == true, remote_mode == true, actor_label == "remote:none"
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2010));
+    let cfg_optin = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        public_origin: Some(String::from("https://unleash.example.com")),
+        auth_mode: AuthMode::None,
+        allow_unauthenticated_remote: true,
+        trusted_proxies: vec!["127.0.0.1/32".parse::<IpNet>().expect("cidr")],
+        ..WebConfig::default()
+    };
+    let srv = RunningWebServer::start(
+        cfg_optin,
+        daemon.client_config(),
+        WebServerOptions::default(),
+    )
+    .await;
+    let client = plain_http_client();
+    let resp = client
+        .get(format!("http://{}/api/v1/auth/status", srv.addr))
+        .header("host", "unleash.example.com")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .expect("GET auth/status");
+    assert_eq!(resp.status(), 200);
+    assert!(extract_set_cookie_pair(&resp, SECURE_SESSION_COOKIE_NAME).is_some());
+    let status: WebAuthStatus = recv_json(resp).await;
+    assert!(status.authenticated);
+    assert!(status.unauthenticated_remote_warning);
+    assert!(status.remote_mode);
+    assert_eq!(status.actor_label.as_deref(), Some("remote:none"));
+    srv.shutdown().await;
+}
+
+// T-ADR27-B3 : Slow POST -> 408 Request Timeout + plafond de connexions TCP simultanées
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_b3_slow_post_timeout_and_concurrent_connection_cap() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2011));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::None,
+        ..WebConfig::default()
+    };
+    let srv = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            body_read_timeout: Duration::from_millis(250),
+            max_concurrent_connections: 2,
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let base = format!("http://{}", srv.addr);
+    let client = plain_http_client();
+
+    let status_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("status");
+    let (tok, _) =
+        extract_set_cookie_pair(&status_resp, LOCAL_SESSION_COOKIE_NAME).expect("cookie");
+    let status: WebAuthStatus = recv_json(status_resp).await;
+    let csrf = status.csrf_token.expect("csrf");
+    // Dropper le client reqwest afin qu'aucune connexion keep-alive du pool ne consomme un slot.
+    drop(client);
+
+    // 1. Slow POST : corps incomplet par rapport à Content-Length -> 408 Request Timeout
+    {
+        let mut slow = TcpStream::connect(srv.addr).await.expect("tcp slow");
+        let req = format!(
+            "POST /api/v1/query/GetDaemonStatus HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Origin: {base}\r\n\
+             Cookie: {LOCAL_SESSION_COOKIE_NAME}={tok}\r\n\
+             X-Unleash-CSRF: {csrf}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 1024\r\n\r\n\
+             {{\"project_id\":null,",
+            srv.addr
+        );
+        slow.write_all(req.as_bytes()).await.expect("write partial");
+        let mut resp_buf = String::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(3), slow.read_to_string(&mut resp_buf)).await;
+        assert!(read_res.is_ok(), "la réponse 408 doit arriver rapidement");
+        assert!(
+            resp_buf.starts_with("HTTP/1.1 408"),
+            "Slow POST doit renvoyer 408 Request Timeout, reçu : {resp_buf}"
+        );
+    }
+
+    // 2. Plafond de connexions TCP simultanées (= 2) : la 3e connexion est fermée immédiatement.
+    let mut c1 = TcpStream::connect(srv.addr).await.expect("c1");
+    let mut c2 = TcpStream::connect(srv.addr).await.expect("c2");
+    // Envoyer un octet d'en-tête pour forcer l'acceptation côté boucle serveur.
+    c1.write_all(b"G").await.expect("c1 write");
+    c2.write_all(b"G").await.expect("c2 write");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut c3 = TcpStream::connect(srv.addr).await.expect("c3");
+    let _ = c3
+        .write_all(
+            format!(
+                "GET /api/v1/auth/status HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                srv.addr
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut c3_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), c3.read_to_end(&mut c3_buf)).await;
+    assert!(
+        c3_buf.is_empty(),
+        "la 3e connexion au-delà de max_concurrent_connections=2 doit être fermée sans réponse HTTP, reçu : {}",
+        String::from_utf8_lossy(&c3_buf)
+    );
+
+    // Libérer les 2 connexions -> une nouvelle requête aboutit immédiatement en 200 OK.
+    drop(c1);
+    drop(c2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let fresh_client = plain_http_client();
+    let ok_resp = fresh_client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("post-release status");
+    assert_eq!(ok_resp.status(), 200);
+
+    srv.shutdown().await;
+}
+
+// T-ADR27-M8-m5 : éviction session annule SSE + anti-churn auto-sessions + validation preauth_csrf
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_m8_session_eviction_cancels_sse_auto_session_rate_limit_and_preauth_csrf_bound() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2012));
+
+    // Partie A : éviction LRU annule le flux SSE de la session évincée + anti-churn 429 en mode none
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::None,
+        ..WebConfig::default()
+    };
+    let srv = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            max_active_sessions: 2,
+            auto_session_max_per_min_per_ip: 4,
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let base = format!("http://{}", srv.addr);
+    let client = plain_http_client();
+
+    // Créer session 1 et ouvrir un flux SSE rattaché à session 1
+    let s1_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("s1");
+    let (tok1, _) = extract_set_cookie_pair(&s1_resp, LOCAL_SESSION_COOKIE_NAME).expect("tok1");
+    let s1_status: WebAuthStatus = recv_json(s1_resp).await;
+    let csrf1 = s1_status.csrf_token.expect("csrf1");
+
+    let mut sse1 = client
+        .get(format!("{base}/api/v1/events"))
+        .header("cookie", format!("{LOCAL_SESSION_COOKIE_NAME}={tok1}"))
+        .header("x-unleash-csrf", &csrf1)
+        .send()
+        .await
+        .expect("sse1");
+    assert_eq!(sse1.status(), 200);
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse1.chunk()).await;
+    assert_eq!(srv.control.presentation_core().active_stream_counts().0, 1);
+
+    // Créer session 2 (capacité 2 atteinte), toucher session 2, puis créer session 3 -> évince session 1 !
+    let s2_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("s2");
+    assert_eq!(s2_resp.status(), 200);
+    let (tok2, _) = extract_set_cookie_pair(&s2_resp, LOCAL_SESSION_COOKIE_NAME).expect("tok2");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let s2_touch = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .header("cookie", format!("{LOCAL_SESSION_COOKIE_NAME}={tok2}"))
+        .send()
+        .await
+        .expect("s2 touch");
+    assert_eq!(s2_touch.status(), 200);
+
+    let s3_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("s3");
+    assert_eq!(s3_resp.status(), 200);
+
+    // Le flux SSE de la session 1 évincée doit être immédiatement annulé.
+    let mut cancelled = false;
+    for _ in 0..20 {
+        if srv.control.presentation_core().active_stream_counts().0 == 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        cancelled,
+        "l'éviction LRU de la session 1 doit immédiatement annuler son flux SSE"
+    );
+    drop(sse1);
+
+    // 4e création sans cookie -> 200, 5e création sans cookie -> 429 anti-churn !
+    let s4_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("s4");
+    assert_eq!(s4_resp.status(), 200);
+    let (tok4, _) = extract_set_cookie_pair(&s4_resp, LOCAL_SESSION_COOKIE_NAME).expect("tok4");
+
+    let s5_limited = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("s5 limited");
+    assert_eq!(s5_limited.status(), 429);
+    assert!(s5_limited.headers().get("retry-after").is_some());
+
+    // Une session existante avec son cookie continue de fonctionner en 200 OK malgré la limite sans cookie.
+    let existing_ok = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .header("cookie", format!("{LOCAL_SESSION_COOKIE_NAME}={tok4}"))
+        .send()
+        .await
+        .expect("existing session ok");
+    assert_eq!(existing_ok.status(), 200);
+    srv.shutdown().await;
+
+    // Partie B (m-5) : cookie `preauth_csrf` malformé ou hors bornes jamais reflété dans /auth/status
+    let otp_cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::OneTimeCode,
+        ..WebConfig::default()
+    };
+    let otp_srv =
+        RunningWebServer::start(otp_cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let otp_base = format!("http://{}", otp_srv.addr);
+
+    for bad_cookie in [
+        "short",
+        "bad<script>value_0123456789012345678901234",
+        &"a".repeat(200),
+    ] {
+        let resp = client
+            .get(format!("{otp_base}/api/v1/auth/status"))
+            .header("cookie", format!("unleash_preauth_csrf={bad_cookie}"))
+            .send()
+            .await
+            .expect("preauth bad cookie");
+        assert_eq!(resp.status(), 200);
+        let (regen_tok, _) = extract_set_cookie_pair(&resp, "unleash_preauth_csrf")
+            .expect("un cookie preauth_csrf invalide doit déclencher une régénération Set-Cookie");
+        let st: WebAuthStatus = recv_json(resp).await;
+        assert_eq!(st.csrf_token.as_deref(), Some(regen_tok.as_str()));
+        assert_ne!(st.csrf_token.as_deref(), Some(bad_cookie));
+        assert!((32..=128).contains(&regen_tok.len()));
+    }
+    otp_srv.shutdown().await;
+}

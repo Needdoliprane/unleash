@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use unleash_domain::{CommandId, StreamId};
 use unleash_gui_core::{
     GuiCommandInput, GuiMarkdownInput, GuiQueryInput, MAX_GUI_PAYLOAD_BYTES, MarkdownDocumentAst,
@@ -308,6 +310,42 @@ async fn t_adr27_200_operations_58_parity_groups_forbidden_unknown_limits_and_ma
         .await
         .expect("oversized body");
     assert_eq!(too_big.status(), 413);
+
+    // 8b. Rejet corps > 1 MiB en Transfer-Encoding: chunked SANS Content-Length -> 413 (m-5)
+    {
+        let mut raw = TcpStream::connect(server.addr).await.expect("tcp connect");
+        let headers = format!(
+            "POST /api/v1/query/GetDaemonStatus HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Origin: {base}\r\n\
+             Cookie: {cookie_header}\r\n\
+             X-Unleash-CSRF: {csrf}\r\n\
+             Content-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            server.addr
+        );
+        raw.write_all(headers.as_bytes()).await.expect("write hdrs");
+        let chunk_size = 64 * 1024;
+        let chunk_payload = vec![b'a'; chunk_size];
+        let chunk_hdr = format!("{chunk_size:x}\r\n");
+        // Envoyer 17 chunks (17 * 64 KiB = 1088 KiB > 1 MiB) ; le serveur peut couper dès 413.
+        for _ in 0..17 {
+            if raw.write_all(chunk_hdr.as_bytes()).await.is_err()
+                || raw.write_all(&chunk_payload).await.is_err()
+                || raw.write_all(b"\r\n").await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = raw.write_all(b"0\r\n\r\n").await;
+        let mut resp_text = String::new();
+        let _ = raw.read_to_string(&mut resp_text).await;
+        assert!(
+            resp_text.starts_with("HTTP/1.1 413"),
+            "corps chunked > 1 MiB sans Content-Length doit renvoyer 413, reçu : {resp_text}"
+        );
+    }
 
     // 9. POST /api/v1/markdown neutralise XSS / HTML / SVG / javascript:
     let md_resp = with_json(

@@ -158,7 +158,7 @@ impl AuthRuntime {
         match validated.config.auth_mode {
             AuthMode::None => Ok((
                 Self::None {
-                    unauthenticated_remote: !validated.config.listen_addr.ip().is_loopback()
+                    unauthenticated_remote: validated.remote_mode
                         && validated.config.allow_unauthenticated_remote,
                 },
                 None,

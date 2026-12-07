@@ -6,7 +6,6 @@
 //! l'unique exposition du code OTP en mode `one_time_code` ou l'avertissement `none` distant)
 //! et s'arrête proprement sur `Ctrl-C`/`SIGTERM` sans jamais arrêter `unleashd` (`INV-032`).
 
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
@@ -102,6 +101,12 @@ async fn run_serve(
     // Valider la configuration en mode fail-closed avant de résoudre le socket ou d'ouvrir un port.
     let cfg = build_web_config(args)?;
     let validated = cfg.validate()?;
+    let otp_output_file = validated
+        .config
+        .auth
+        .one_time_code
+        .as_ref()
+        .and_then(|otp| otp.output_file.clone());
 
     let explicit_owned = explicit_socket.map(Path::to_path_buf);
     let socket_path =
@@ -126,23 +131,15 @@ async fn run_serve(
 
     {
         let mut err_out = std::io::stderr().lock();
-        let _ = writeln!(
-            err_out,
-            "unleash-web en écoute sur {scheme}://{bound_addr} (auth_mode={auth_mode})"
+        write_startup_operator_notices(
+            &mut err_out,
+            scheme,
+            bound_addr,
+            auth_mode,
+            server.unauthenticated_remote_warning(),
+            server.initial_one_time_code().map(|c| c.as_str()),
+            otp_output_file.as_deref(),
         );
-        if server.unauthenticated_remote_warning() {
-            let _ = writeln!(
-                err_out,
-                "AVERTISSEMENT : auth_mode=none actif hors loopback (allow_unauthenticated_remote=true). Protéger l'accès par VPN, Tailscale ou reverse proxy authentifiant."
-            );
-        }
-        if let Some(code) = server.initial_one_time_code() {
-            let _ = writeln!(
-                err_out,
-                "Code unique opérateur (affichage unique, non journalisé) : {}",
-                code.as_str()
-            );
-        }
     }
 
     server.serve_until(wait_shutdown_signal()).await?;
@@ -152,6 +149,41 @@ async fn run_serve(
         "listen_addr": bound_addr.to_string(),
         "auth_mode": auth_mode.as_str(),
     }))
+}
+
+fn write_startup_operator_notices(
+    out: &mut impl std::io::Write,
+    scheme: &str,
+    bound_addr: SocketAddr,
+    auth_mode: AuthMode,
+    unauthenticated_remote_warning: bool,
+    initial_otp: Option<&str>,
+    otp_output_file: Option<&Path>,
+) {
+    let _ = writeln!(
+        out,
+        "unleash-web en écoute sur {scheme}://{bound_addr} (auth_mode={auth_mode})"
+    );
+    if unauthenticated_remote_warning {
+        let _ = writeln!(
+            out,
+            "AVERTISSEMENT : auth_mode=none actif en mode distant (allow_unauthenticated_remote=true). Protéger l'accès par VPN, Tailscale ou reverse proxy authentifiant."
+        );
+    }
+    if let Some(code) = initial_otp {
+        if let Some(path) = otp_output_file {
+            let _ = writeln!(
+                out,
+                "Code unique opérateur écrit en mode 0600 dans {} (non affiché sur stderr).",
+                path.display()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Code unique opérateur (affichage unique, non journalisé) : {code}"
+            );
+        }
+    }
 }
 
 async fn wait_shutdown_signal() {
@@ -173,5 +205,53 @@ async fn wait_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_notices_never_print_otp_when_output_file_is_configured() {
+        let addr: SocketAddr = "127.0.0.1:7432".parse().expect("addr");
+        let otp_canary = "ABCD-1234-EF56-7890-ABCD-1234-EF56-7890";
+        let path = Path::new("/run/unleash/otp.txt");
+
+        let mut buf_with_file = Vec::new();
+        write_startup_operator_notices(
+            &mut buf_with_file,
+            "http",
+            addr,
+            AuthMode::OneTimeCode,
+            false,
+            Some(otp_canary),
+            Some(path),
+        );
+        let text_with_file = String::from_utf8(buf_with_file).expect("utf8");
+        assert!(
+            text_with_file.contains("/run/unleash/otp.txt") && text_with_file.contains("0600"),
+            "confirmation d'écriture 0600 attendue : {text_with_file}"
+        );
+        assert!(
+            !text_with_file.contains(otp_canary),
+            "le code OTP ne doit JAMAIS être affiché sur stderr quand output_file est configuré"
+        );
+
+        let mut buf_no_file = Vec::new();
+        write_startup_operator_notices(
+            &mut buf_no_file,
+            "http",
+            addr,
+            AuthMode::OneTimeCode,
+            false,
+            Some(otp_canary),
+            None,
+        );
+        let text_no_file = String::from_utf8(buf_no_file).expect("utf8");
+        assert!(
+            text_no_file.contains(otp_canary),
+            "le code OTP doit être affiché une fois sur stderr quand output_file est absent"
+        );
     }
 }

@@ -6,16 +6,18 @@
 //! - Transactions PKCE S256 bornées en mémoire (`state`, `nonce`, `code_verifier`, liaison cookie
 //!   `HttpOnly; SameSite=Lax`, TTL 5 min, consommation atomique à usage unique).
 //! - Vérification cryptographique complète de la signature JWT via `ring` (`RS256`/`RS384`/`RS512`,
-//!   `PS256`/`PS384`/`PS512`, `ES256`/`ES384`, `EdDSA`), rejet absolu de `alg: none` et `HS*`.
-//! - Validation stricte de `iss`, `aud`, `azp`, `exp`, `nbf`, `nonce`, `sub`, extraction des rôles
-//!   depuis `id_token` vérifié et `access_token` JWT vérifié (`realm_access.roles`,
+//!   `PS256`/`PS384`/`PS512`, `ES256`/`ES384`, `EdDSA`), rejet absolu de `alg: none`, `HS*` et
+//!   extensions critiques `crit`.
+//! - Validation stricte de `iss`, `aud`, `azp`, `exp`, `iat`, `nbf`, `nonce`, `sub`, extraction des
+//!   rôles depuis `id_token` vérifié et `access_token` JWT vérifié (`realm_access.roles`,
 //!   `resource_access.<client_id>.roles`, `roles`, `groups`), filtrage fail-closed `allowed_roles`
-//!   et `allowed_subjects`.
+//!   et `allowed_subjects` (`email_verified == Some(true)`).
 //! - Les jetons OIDC (`id_token`, `access_token`, `client_secret`) restent exclusivement côté
-//!   serveur dans `Zeroizing<String>`.
+//!   serveur dans `Zeroizing<String>` et ne sont jamais exposés au navigateur ni conservés en session.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +40,10 @@ use crate::error::{HttpApiError, WebError};
 use crate::session::{constant_time_eq_str, generate_random_token_256, sha256_digest};
 
 const MAX_PENDING_OIDC_TRANSACTIONS: usize = 512;
+const MAX_PENDING_OIDC_TX_PER_IP: usize = 16;
 const OIDC_TX_TTL: Duration = Duration::from_secs(300);
+const OIDC_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3_600);
+const OIDC_JWKS_CACHE_TTL: Duration = Duration::from_secs(3_600);
 const JWKS_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OIDC_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_JWKS_HTTP_BODY_BYTES: usize = 1024 * 1024;
@@ -85,6 +90,13 @@ struct JwtHeader {
     alg: String,
     #[serde(default)]
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<Vec<String>>,
+}
+
+struct CachedDiscovery {
+    doc: OidcDiscovery,
+    fetched_at: Instant,
 }
 
 struct CachedJwks {
@@ -93,6 +105,7 @@ struct CachedJwks {
 }
 
 struct OidcTransaction {
+    client_ip: IpAddr,
     binding_token_hash: [u8; 32],
     nonce: Zeroizing<String>,
     code_verifier: Zeroizing<String>,
@@ -131,8 +144,6 @@ impl fmt::Debug for OidcLoginRedirect {
 pub struct OidcAuthenticatedUser {
     /// Étiquette d'acteur auditée (`oidc:<sub>`).
     pub actor_label: String,
-    /// `id_token` conservé exclusivement côté serveur (`Zeroizing`) pour `end_session_url`.
-    pub id_token: Zeroizing<String>,
     /// Endpoint `end_session_endpoint` découvert (si présent et strictement HTTPS).
     pub end_session_endpoint: Option<String>,
 }
@@ -141,7 +152,6 @@ impl fmt::Debug for OidcAuthenticatedUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcAuthenticatedUser")
             .field("actor_label", &self.actor_label)
-            .field("id_token", &"[REDACTED]")
             .field("end_session_endpoint", &self.end_session_endpoint)
             .finish()
     }
@@ -152,7 +162,7 @@ pub struct OidcAuthenticator {
     config: OidcAuthConfig,
     client_secret: Option<Zeroizing<String>>,
     http: reqwest::Client,
-    discovery: RwLock<Option<OidcDiscovery>>,
+    discovery: RwLock<Option<CachedDiscovery>>,
     jwks: RwLock<Option<CachedJwks>>,
     transactions: Mutex<HashMap<String, OidcTransaction>>,
 }
@@ -215,11 +225,16 @@ impl OidcAuthenticator {
 
     /// Amorce le flux OIDC Authorization Code + PKCE S256 (`GET /api/v1/auth/oidc/login`).
     ///
+    /// Applique un plafond de transactions en attente par IP (`16`, avec éviction de la plus
+    /// ancienne de cette IP) et un plafond global (`512`, avec éviction de la plus ancienne)
+    /// afin qu'aucune IP ne puisse bloquer globalement les opérateurs légitimes.
+    ///
     /// # Errors
-    /// Retourne [`HttpApiError`] si la découverte OIDC échoue ou si la file de transactions est pleine.
+    /// Retourne [`HttpApiError`] si la découverte OIDC échoue.
     pub(crate) async fn begin_login(
         &self,
         callback_origin: &str,
+        client_ip: IpAddr,
     ) -> Result<OidcLoginRedirect, HttpApiError> {
         let discovery = self.get_discovery().await?;
 
@@ -254,28 +269,25 @@ impl OidcAuthenticator {
             pairs.append_pair("code_challenge_method", "S256");
         }
 
+        let canonical_ip = client_ip.to_canonical();
         let now = Instant::now();
         {
             let mut guard = self
                 .transactions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|_, tx| now.saturating_duration_since(tx.created_at) < OIDC_TX_TTL);
-            if guard.len() >= MAX_PENDING_OIDC_TRANSACTIONS {
-                return Err(HttpApiError::too_many_requests(
-                    "Trop de transactions OIDC simultanées en attente.",
-                    10,
-                ));
-            }
-            guard.insert(
+            insert_bounded_oidc_transaction(
+                &mut guard,
                 state.as_str().to_owned(),
                 OidcTransaction {
+                    client_ip: canonical_ip,
                     binding_token_hash,
                     nonce,
                     code_verifier,
                     redirect_uri,
                     created_at: now,
                 },
+                now,
             );
         }
 
@@ -297,7 +309,7 @@ impl OidcAuthenticator {
         query_str: Option<&str>,
         binding_cookie: Option<&str>,
     ) -> Result<OidcAuthenticatedUser, HttpApiError> {
-        let params = parse_query_params(query_str.unwrap_or(""));
+        let params = parse_query_params(query_str.unwrap_or(""))?;
         if let Some(idp_err) = params.get("error") {
             let safe_code: String = idp_err
                 .chars()
@@ -367,15 +379,17 @@ impl OidcAuthenticator {
         self.merge_verified_access_token_roles(
             access_token.as_deref().map(String::as_str),
             &discovery.issuer,
+            &sub,
             now_unix,
             &mut roles,
         )
         .await;
+        drop(id_token);
+        drop(access_token);
         self.enforce_allowlists(&sub, email_for_allowlist.as_deref(), &roles)?;
 
         Ok(OidcAuthenticatedUser {
             actor_label: format!("oidc:{sub}"),
-            id_token,
             end_session_endpoint: discovery.end_session_endpoint,
         })
     }
@@ -384,6 +398,7 @@ impl OidcAuthenticator {
         &self,
         access_token: Option<&str>,
         expected_issuer: &str,
+        expected_sub: &str,
         now_unix: i64,
         roles: &mut BTreeSet<String>,
     ) {
@@ -399,6 +414,7 @@ impl OidcAuthenticator {
                     &at_claims,
                     expected_issuer,
                     &self.config.client_id,
+                    expected_sub,
                     now_unix,
                 ) =>
             {
@@ -448,16 +464,16 @@ impl OidcAuthenticator {
         Ok(())
     }
 
-    /// Construit l'URL HTTPS de fin de session OIDC (`end_session_url`) lors de la déconnexion.
+    /// Construit l'URL HTTPS de fin de session OIDC (`end_session_url`) lors de la déconnexion
+    /// (standard `client_id` + `post_logout_redirect_uri`, sans jamais exposer `id_token_hint`).
     #[must_use]
     pub fn build_end_session_url(
         &self,
         end_session_endpoint: Option<&str>,
-        id_token_hint: Option<&str>,
         post_logout_redirect_uri: &str,
     ) -> Option<String> {
         let endpoint = end_session_endpoint?;
-        if validate_strict_https_url(endpoint).is_err() {
+        if validate_strict_https_url(endpoint, Some(&self.config.issuer_url)).is_err() {
             return None;
         }
         let mut url = Url::parse(endpoint).ok()?;
@@ -465,11 +481,6 @@ impl OidcAuthenticator {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("client_id", &self.config.client_id);
             pairs.append_pair("post_logout_redirect_uri", post_logout_redirect_uri);
-            if let Some(hint) = id_token_hint
-                && !hint.is_empty()
-            {
-                pairs.append_pair("id_token_hint", hint);
-            }
         }
         Some(url.into())
     }
@@ -477,8 +488,10 @@ impl OidcAuthenticator {
     async fn get_discovery(&self) -> Result<OidcDiscovery, HttpApiError> {
         {
             let cached = self.discovery.read().await;
-            if let Some(ref doc) = *cached {
-                return Ok(doc.clone());
+            if let Some(ref entry) = *cached
+                && entry.fetched_at.elapsed() < OIDC_DISCOVERY_CACHE_TTL
+            {
+                return Ok(entry.doc.clone());
             }
         }
 
@@ -502,19 +515,23 @@ impl OidcAuthenticator {
                 "Issuer découvert divergent de auth.oidc.issuer_url.",
             ));
         }
-        validate_strict_https_url(&doc.authorization_endpoint)
+        let issuer_opt = Some(self.config.issuer_url.as_str());
+        validate_strict_https_url(&doc.authorization_endpoint, issuer_opt)
             .map_err(|_| HttpApiError::internal("authorization_endpoint OIDC non HTTPS."))?;
-        validate_strict_https_url(&doc.token_endpoint)
+        validate_strict_https_url(&doc.token_endpoint, issuer_opt)
             .map_err(|_| HttpApiError::internal("token_endpoint OIDC non HTTPS."))?;
-        validate_strict_https_url(&doc.jwks_uri)
+        validate_strict_https_url(&doc.jwks_uri, issuer_opt)
             .map_err(|_| HttpApiError::internal("jwks_uri OIDC non HTTPS."))?;
         if let Some(ref end_ep) = doc.end_session_endpoint {
-            validate_strict_https_url(end_ep)
+            validate_strict_https_url(end_ep, issuer_opt)
                 .map_err(|_| HttpApiError::internal("end_session_endpoint OIDC non HTTPS."))?;
         }
 
         let mut guard = self.discovery.write().await;
-        *guard = Some(doc.clone());
+        *guard = Some(CachedDiscovery {
+            doc: doc.clone(),
+            fetched_at: Instant::now(),
+        });
         Ok(doc)
     }
 
@@ -558,9 +575,11 @@ impl OidcAuthenticator {
             ));
         }
 
-        let bytes = read_reqwest_bounded(&mut response, MAX_OIDC_HTTP_BODY_BYTES)
-            .await
-            .map_err(|_| HttpApiError::unauthorized("Réponse token_endpoint OIDC invalide."))?;
+        let bytes = Zeroizing::new(
+            read_reqwest_bounded(&mut response, MAX_OIDC_HTTP_BODY_BYTES)
+                .await
+                .map_err(|_| HttpApiError::unauthorized("Réponse token_endpoint OIDC invalide."))?,
+        );
         serde_json::from_slice::<TokenExchangeResponse>(&bytes)
             .map_err(|_| HttpApiError::unauthorized("Réponse JSON token_endpoint OIDC malformée."))
     }
@@ -575,7 +594,9 @@ impl OidcAuthenticator {
             }
         } else {
             let cached = self.jwks.read().await;
-            if let Some(ref entry) = *cached {
+            if let Some(ref entry) = *cached
+                && entry.fetched_at.elapsed() < OIDC_JWKS_CACHE_TTL
+            {
                 return Ok(entry.doc.clone());
             }
         }
@@ -620,6 +641,12 @@ impl OidcAuthenticator {
             .map_err(|_| HttpApiError::unauthorized("En-tête JWT base64url invalide."))?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_| HttpApiError::unauthorized("En-tête JWT JSON invalide."))?;
+
+        if header.crit.as_ref().is_some_and(|list| !list.is_empty()) {
+            return Err(HttpApiError::unauthorized(
+                "Extension critique JWT (crit) non supportée.",
+            ));
+        }
 
         let alg = SupportedJwsAlg::parse(&header.alg)?;
         let sig_bytes = URL_SAFE_NO_PAD
@@ -898,13 +925,16 @@ fn validate_id_token_claims(
             "Claim aud discordant dans id_token.",
         ));
     }
-    if multi_aud {
-        let azp = claims.get("azp").and_then(Value::as_str);
-        if azp != Some(expected_client_id) {
+    if let Some(azp_val) = claims.get("azp") {
+        if azp_val.as_str() != Some(expected_client_id) {
             return Err(HttpApiError::unauthorized(
-                "Claim azp requis et discordant pour un id_token multi-audience.",
+                "Claim azp discordant dans id_token.",
             ));
         }
+    } else if multi_aud {
+        return Err(HttpApiError::unauthorized(
+            "Claim azp requis pour un id_token multi-audience.",
+        ));
     }
 
     let exp = claims
@@ -913,6 +943,15 @@ fn validate_id_token_claims(
         .ok_or_else(|| HttpApiError::unauthorized("Claim exp manquant dans id_token."))?;
     if now_unix > exp.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return Err(HttpApiError::unauthorized("Jeton id_token expiré."));
+    }
+
+    let iat = claims.get("iat").and_then(Value::as_i64).ok_or_else(|| {
+        HttpApiError::unauthorized("Claim iat manquant ou invalide dans id_token.")
+    })?;
+    if iat > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+        return Err(HttpApiError::unauthorized(
+            "Claim iat dans le futur dans id_token.",
+        ));
     }
 
     if let Some(nbf_val) = claims.get("nbf") {
@@ -945,16 +984,15 @@ fn validate_id_token_claims(
             HttpApiError::unauthorized("Claim sub manquant ou invalide dans id_token.")
         })?;
 
-    let email_verified = claims.get("email_verified").and_then(Value::as_bool);
-    let email = if email_verified == Some(false) {
-        None
-    } else {
+    let email = if claims.get("email_verified").and_then(Value::as_bool) == Some(true) {
         claims
             .get("email")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|e| !e.is_empty() && e.len() <= 256 && !e.chars().any(char::is_control))
             .map(str::to_owned)
+    } else {
+        None
     };
 
     Ok((sub.to_owned(), email))
@@ -964,9 +1002,13 @@ fn validate_access_token_claims(
     claims: &Value,
     expected_issuer: &str,
     expected_client_id: &str,
+    expected_sub: &str,
     now_unix: i64,
 ) -> bool {
     if claims.get("iss").and_then(Value::as_str) != Some(expected_issuer) {
+        return false;
+    }
+    if claims.get("sub").and_then(Value::as_str) != Some(expected_sub) {
         return false;
     }
     let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
@@ -975,10 +1017,13 @@ fn validate_access_token_claims(
     if now_unix > exp.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return false;
     }
-    if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64)
-        && now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < nbf
-    {
-        return false;
+    if let Some(nbf_val) = claims.get("nbf") {
+        let Some(nbf) = nbf_val.as_i64() else {
+            return false;
+        };
+        if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < nbf {
+            return false;
+        }
     }
     let azp_match = claims.get("azp").and_then(Value::as_str) == Some(expected_client_id);
     let aud_match = match claims.get("aud") {
@@ -1017,19 +1062,88 @@ fn extract_roles_from_claims(claims: &Value, client_id: &str) -> BTreeSet<String
     roles
 }
 
-fn validate_strict_https_url(raw: &str) -> Result<(), WebError> {
+fn insert_bounded_oidc_transaction(
+    map: &mut HashMap<String, OidcTransaction>,
+    state: String,
+    tx: OidcTransaction,
+    now: Instant,
+) {
+    map.retain(|_, existing| now.saturating_duration_since(existing.created_at) < OIDC_TX_TTL);
+
+    let ip = tx.client_ip;
+    while map
+        .values()
+        .filter(|existing| existing.client_ip == ip)
+        .count()
+        >= MAX_PENDING_OIDC_TX_PER_IP
+    {
+        let Some(oldest_for_ip) = map
+            .iter()
+            .filter(|(_, existing)| existing.client_ip == ip)
+            .min_by_key(|(_, existing)| existing.created_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_for_ip);
+    }
+
+    while map.len() >= MAX_PENDING_OIDC_TRANSACTIONS {
+        let Some(oldest_global) = map
+            .iter()
+            .min_by_key(|(_, existing)| existing.created_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_global);
+    }
+
+    map.insert(state, tx);
+}
+
+fn validate_strict_https_url(raw: &str, issuer_url: Option<&str>) -> Result<(), WebError> {
     let parsed =
         Url::parse(raw).map_err(|err| WebError::Auth(format!("URL OIDC invalide : {err}")))?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none_or(str::is_empty)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.fragment().is_some()
     {
         return Err(WebError::Auth(String::from(
-            "endpoint OIDC non HTTPS ou porteur d'identifiants",
+            "endpoint OIDC non HTTPS, porteur d'identifiants ou contenant un fragment",
         )));
     }
+    if let Some(ip) = extract_url_ip(&parsed)
+        && is_link_local_ip(ip)
+    {
+        let issuer_same_ip = issuer_url
+            .and_then(|iss| Url::parse(iss).ok())
+            .and_then(|u| extract_url_ip(&u))
+            .is_some_and(|iss_ip| iss_ip.to_canonical() == ip.to_canonical());
+        if !issuer_same_ip {
+            return Err(WebError::Auth(String::from(
+                "endpoint OIDC vers adresse IP link-local refusé",
+            )));
+        }
+    }
     Ok(())
+}
+
+fn extract_url_ip(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+        url::Host::Domain(_) => None,
+    }
+}
+
+fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
 }
 
 async fn read_reqwest_bounded(
@@ -1060,10 +1174,19 @@ fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
-fn parse_query_params(query: &str) -> HashMap<String, String> {
-    url::form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+fn parse_query_params(query: &str) -> Result<HashMap<String, String>, HttpApiError> {
+    let mut map = HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        let key = k.into_owned();
+        let val = v.into_owned();
+        if matches!(key.as_str(), "code" | "state" | "error") && map.contains_key(&key) {
+            return Err(HttpApiError::unauthorized(
+                "Paramètre OIDC dupliqué dans la requête de callback.",
+            ));
+        }
+        map.insert(key, val);
+    }
+    Ok(map)
 }
 
 fn current_unix_secs() -> i64 {
@@ -1071,4 +1194,110 @@ fn current_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn validate_strict_https_url_rejects_fragments_and_link_local_ips() {
+        assert!(
+            validate_strict_https_url(
+                "https://idp.example.com/auth#frag",
+                Some("https://idp.example.com")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_strict_https_url(
+                "https://169.254.169.254/latest/meta-data",
+                Some("https://idp.example.com")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_strict_https_url("https://[fe80::1]/jwks", Some("https://idp.example.com"))
+                .is_err()
+        );
+        assert!(
+            validate_strict_https_url(
+                "https://[::ffff:169.254.169.254]/jwks",
+                Some("https://idp.example.com")
+            )
+            .is_err()
+        );
+        // Autorisé si l'issuer lui-même porte cette IP link-local explicite.
+        assert!(
+            validate_strict_https_url(
+                "https://169.254.10.20/jwks",
+                Some("https://169.254.10.20/realms/dev")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_strict_https_url(
+                "https://idp.example.com/protocol/openid-connect/certs",
+                Some("https://idp.example.com/realms/prod")
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn parse_query_params_rejects_duplicate_code_state_or_error() {
+        assert!(parse_query_params("code=a&code=b&state=s").is_err());
+        assert!(parse_query_params("code=a&state=s1&state=s2").is_err());
+        assert!(parse_query_params("error=denied&error=other").is_err());
+        let ok = parse_query_params("code=abc&state=xyz").expect("unique params");
+        assert_eq!(ok.get("code").map(String::as_str), Some("abc"));
+        assert_eq!(ok.get("state").map(String::as_str), Some("xyz"));
+    }
+
+    #[test]
+    fn bounded_oidc_transactions_evict_per_ip_and_globally_without_blocking_other_ips() {
+        let mut map = HashMap::new();
+        let base = Instant::now();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+
+        let mk_tx = |ip: IpAddr, offset_ms: u64| OidcTransaction {
+            client_ip: ip,
+            binding_token_hash: [0u8; 32],
+            nonce: Zeroizing::new(String::from("n")),
+            code_verifier: Zeroizing::new(String::from("v")),
+            redirect_uri: String::from("https://unleash.example.com/api/v1/auth/oidc/callback"),
+            created_at: base + Duration::from_millis(offset_ms),
+        };
+
+        // 25 transactions depuis ip_a -> plafonné à MAX_PENDING_OIDC_TX_PER_IP (16), les plus anciennes évincées.
+        for i in 0..25u64 {
+            let t = base + Duration::from_millis(i);
+            insert_bounded_oidc_transaction(&mut map, format!("a-{i}"), mk_tx(ip_a, i), t);
+        }
+        assert_eq!(map.len(), MAX_PENDING_OIDC_TX_PER_IP);
+        assert!(!map.contains_key("a-0"));
+        assert!(map.contains_key("a-24"));
+
+        // Saturation globale à 512 sur de multiples IP -> éviction globale de la plus ancienne, ip_b passe toujours.
+        for i in 0..600u64 {
+            let oct3 = u8::try_from((i / 200) + 10).unwrap_or(10);
+            let oct4 = u8::try_from((i % 200) + 1).unwrap_or(1);
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, oct3, oct4));
+            let t = base + Duration::from_millis(100 + i);
+            insert_bounded_oidc_transaction(&mut map, format!("g-{i}"), mk_tx(ip, 100 + i), t);
+        }
+        assert_eq!(map.len(), MAX_PENDING_OIDC_TRANSACTIONS);
+        let t_legit = base + Duration::from_millis(900);
+        insert_bounded_oidc_transaction(
+            &mut map,
+            String::from("legit-b"),
+            mk_tx(ip_b, 900),
+            t_legit,
+        );
+        assert_eq!(map.len(), MAX_PENDING_OIDC_TRANSACTIONS);
+        assert!(map.contains_key("legit-b"));
+    }
 }

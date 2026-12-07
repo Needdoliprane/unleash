@@ -13,6 +13,9 @@ use crate::errors::PresentationError;
 /// Taille maximale autorisée pour une charge utile JSON reçue de la `WebView` (1 MiB).
 pub const MAX_GUI_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// Profondeur JSON maximale inspectée pour le rejet récursif d'`actor_ref` dans les payloads.
+const MAX_PAYLOAD_INSPECTION_DEPTH: usize = 32;
+
 /// Requête typée envoyée par la `WebView` vers une opération de lecture (`OperationKind::Query`).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
@@ -80,17 +83,14 @@ pub struct BeginSecretImportMeta {
     pub purpose: Option<String>,
 }
 
-/// Valide les bornes de taille et l'absence de tentative d'usurpation `actor_ref` dans le payload.
+/// Valide les bornes de taille et l'absence de tentative d'usurpation `actor_ref` dans le payload
+/// (y compris dans les objets et tableaux imbriqués, jusqu'à une profondeur bornée).
 ///
 /// # Errors
-/// Retourne [`PresentationError::InvalidInput`] si le payload dépasse [`MAX_GUI_PAYLOAD_BYTES`]
-/// ou contient `actor_ref`.
+/// Retourne [`PresentationError::InvalidInput`] si le payload dépasse [`MAX_GUI_PAYLOAD_BYTES`],
+/// dépasse la profondeur d'inspection autorisée ou contient `actor_ref`.
 pub fn validate_webview_payload(payload: &Map<String, Value>) -> Result<(), PresentationError> {
-    if payload.contains_key("actor_ref") {
-        return Err(PresentationError::InvalidInput {
-            detail: String::from("Le champ actor_ref est interdit depuis la WebView"),
-        });
-    }
+    reject_nested_actor_ref_map(payload, 0)?;
     let serialized = serde_json::to_vec(payload).map_err(|e| PresentationError::InvalidInput {
         detail: format!("Payload JSON invalide : {e}"),
     })?;
@@ -106,6 +106,48 @@ pub fn validate_webview_payload(payload: &Map<String, Value>) -> Result<(), Pres
     Ok(())
 }
 
+fn reject_nested_actor_ref_map(
+    map: &Map<String, Value>,
+    depth: usize,
+) -> Result<(), PresentationError> {
+    if depth > MAX_PAYLOAD_INSPECTION_DEPTH {
+        return Err(PresentationError::InvalidInput {
+            detail: format!(
+                "Profondeur JSON du payload supérieure au plafond ({MAX_PAYLOAD_INSPECTION_DEPTH})"
+            ),
+        });
+    }
+    for (key, value) in map {
+        if key == "actor_ref" {
+            return Err(PresentationError::InvalidInput {
+                detail: String::from("Le champ actor_ref est interdit depuis la WebView"),
+            });
+        }
+        reject_nested_actor_ref_value(value, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn reject_nested_actor_ref_value(value: &Value, depth: usize) -> Result<(), PresentationError> {
+    if depth > MAX_PAYLOAD_INSPECTION_DEPTH {
+        return Err(PresentationError::InvalidInput {
+            detail: format!(
+                "Profondeur JSON du payload supérieure au plafond ({MAX_PAYLOAD_INSPECTION_DEPTH})"
+            ),
+        });
+    }
+    match value {
+        Value::Object(obj) => reject_nested_actor_ref_map(obj, depth),
+        Value::Array(items) => {
+            for item in items {
+                reject_nested_actor_ref_value(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Prépare et valide le payload d'une commande mutante, en traduisant notamment
 /// `source.kind = "client_upload_inline"` pour `ImportAutomationData` en source `client_upload`
 /// avec digest SHA-256 et octets bruts à téléverser via `ClientUploadSegment` (`UX-CSV-001`).
@@ -117,11 +159,7 @@ pub fn prepare_command_payload(
     verified: OperationName,
     payload: &Map<String, Value>,
 ) -> Result<(Map<String, Value>, Option<Vec<u8>>), PresentationError> {
-    if payload.contains_key("actor_ref") {
-        return Err(PresentationError::InvalidInput {
-            detail: String::from("Le champ actor_ref est interdit depuis la WebView"),
-        });
-    }
+    reject_nested_actor_ref_map(payload, 0)?;
 
     let mut effective_payload = payload.clone();
     let inline_bytes = if let Some(source_val) = payload.get("source")

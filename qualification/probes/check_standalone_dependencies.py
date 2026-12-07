@@ -42,6 +42,25 @@ class StandaloneDependencies(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, names)
 
+    def test_web_is_storage_and_tauri_agnostic(self):
+        graph = subprocess.check_output(
+            ["cargo", "tree", "--locked", "--offline", "--all-features", "-p", "unleash-web",
+             "--edges", "normal", "--prefix", "none", "--format", "{p}"],
+            cwd=ROOT, text=True, timeout=60,
+        )
+        names = {line.split()[0] for line in graph.splitlines() if line}
+        self.assertIn("unleash-web", names)
+        for forbidden in (
+            "rusqlite",
+            "sqlx",
+            "unleash-store",
+            "unleash-daemon",
+            "tauri",
+            "tauri-build",
+            "unleash-aifm-bootstrap",
+        ):
+            self.assertNotIn(forbidden, names)
+
 
 if __name__ == "__main__":
     unittest.main()

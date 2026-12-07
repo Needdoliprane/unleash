@@ -14,7 +14,7 @@ use serde_json::Map;
 use tokio::sync::{Mutex, RwLock, watch};
 use unleash_client::{
     ClientConfig, ClientError, CommandCorrelationQueue, EventFollowerConfig, EventStreamReader,
-    EventSyncUpdate, EventSynchronizer, IpcConnection, UnleashClient,
+    EventSyncUpdate, EventSynchronizer, UnleashClient,
 };
 use unleash_domain::{CommandId, RequestId, Revision};
 use unleash_protocol::{
@@ -167,27 +167,28 @@ impl PresentationCore {
         allocate_request_id(&self.next_seq)
     }
 
-    async fn ensure_connected_client<'a>(
-        &'a self,
-        client_guard: &'a mut Option<UnleashClient>,
-    ) -> Result<&'a mut UnleashClient, PresentationError> {
-        if client_guard.is_none() {
-            let cfg = {
-                let guard = self.client_config.read().await;
-                guard.clone().ok_or(PresentationError::ClientNotConnected)?
-            };
-            let connected = UnleashClient::connect(cfg).await?;
-            *client_guard = Some(connected);
+    async fn take_or_connect_client(
+        &self,
+        client_guard: &mut Option<UnleashClient>,
+    ) -> Result<UnleashClient, PresentationError> {
+        if let Some(existing) = client_guard.take() {
+            return Ok(existing);
         }
-        client_guard
-            .as_mut()
-            .ok_or(PresentationError::ClientNotConnected)
+        let cfg = {
+            let guard = self.client_config.read().await;
+            guard.clone().ok_or(PresentationError::ClientNotConnected)?
+        };
+        UnleashClient::connect(cfg)
+            .await
+            .map_err(PresentationError::from)
     }
 
     /// Exécute une opération de lecture exposée du catalogue via `unleash-client`.
     ///
     /// # Sûreté à l'annulation
-    /// Lecture pure sans effet durable côté daemon.
+    /// Lecture pure sans effet durable côté daemon. Si la future est annulée en vol, la connexion
+    /// UDS potentiellement désynchronisée est immédiatement fermée (`take()`) et la requête
+    /// suivante ouvre une connexion fraîche.
     ///
     /// # Errors
     /// Retourne [`PresentationError`] si l'opération est interdite, invalide ou si l'IPC échoue.
@@ -209,22 +210,23 @@ impl PresentationCore {
         };
 
         let mut client_guard = self.client.lock().await;
-        let client = self.ensure_connected_client(&mut client_guard).await?;
+        let mut client = self.take_or_connect_client(&mut client_guard).await?;
         let res = client.query(&envelope).await;
-        if let Err(err) = &res
-            && should_reset_client_connection(err)
-        {
-            tracing::warn!(
-                operation = verified.as_str(),
-                error = %err,
-                "Connexion IPC présentation réinitialisée après erreur lecture"
-            );
-            *client_guard = None;
-        } else {
-            tracing::debug!(
-                operation = verified.as_str(),
-                "Lecture présentation exécutée"
-            );
+        match &res {
+            Err(err) if should_reset_client_connection(err) => {
+                tracing::warn!(
+                    operation = verified.as_str(),
+                    error = %err,
+                    "Connexion IPC présentation réinitialisée après erreur lecture"
+                );
+            }
+            _ => {
+                *client_guard = Some(client);
+                tracing::debug!(
+                    operation = verified.as_str(),
+                    "Lecture présentation exécutée"
+                );
+            }
         }
         res.map_err(PresentationError::from)
     }
@@ -237,7 +239,8 @@ impl PresentationCore {
     ///
     /// # Sûreté à l'annulation
     /// En cas d'interruption après enregistrement dans `correlation_queue`, `command_id` et
-    /// `authority_generation` restent épinglés pour réconciliation.
+    /// `authority_generation` restent épinglés pour réconciliation, et la connexion UDS en vol
+    /// est fermée automatiquement (`take()`) pour éviter toute désynchronisation de trame.
     ///
     /// # Errors
     /// Retourne [`PresentationError`] en cas de rejet de frontière, de lignée obsolète ou
@@ -259,7 +262,7 @@ impl PresentationCore {
         let command_id = input.command_id;
 
         let mut client_guard = self.client.lock().await;
-        let client = self.ensure_connected_client(&mut client_guard).await?;
+        let mut client = self.take_or_connect_client(&mut client_guard).await?;
         let envelope = CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: fresh_request_id,
@@ -274,7 +277,10 @@ impl PresentationCore {
         };
 
         let mut queue_guard = self.correlation_queue.lock().await;
-        queue_guard.enqueue(envelope, now_ms)?;
+        if let Err(err) = queue_guard.enqueue(envelope, now_ms) {
+            *client_guard = Some(client);
+            return Err(PresentationError::from(err));
+        }
         let res = if let Some(upload_bytes) = inline_upload_bytes {
             client
                 .upload_and_submit(
@@ -293,7 +299,8 @@ impl PresentationCore {
         };
         drop(queue_guard);
 
-        let receipt = map_command_submit_result(verified, command_id, &mut client_guard, res)?;
+        let receipt =
+            map_command_submit_result(verified, command_id, &mut client_guard, client, res)?;
         drop(client_guard);
 
         Ok((receipt, begin_import_meta))
@@ -347,7 +354,7 @@ impl PresentationCore {
             batch_limit: input.batch_limit.unwrap_or(128).clamp(1, 200),
             snapshot_query_payload: Map::new(),
         };
-        let mut sync = EventSynchronizer::new(cfg.clone(), follower);
+        let mut sync = EventSynchronizer::new(cfg, follower);
 
         let (reader, cursor) = if let Some(resume) = resume_cursor {
             let reader = sync.resume_from_cursor(resume).await?;
@@ -362,17 +369,18 @@ impl PresentationCore {
             let req_id = self.next_request_id();
             let (initial, reader, cursor) = {
                 let mut client_guard = self.client.lock().await;
-                let client = self.ensure_connected_client(&mut client_guard).await?;
+                let mut client = self.take_or_connect_client(&mut client_guard).await?;
                 match sync.sync_initial(client.connection_mut(), req_id).await {
                     Ok((initial, reader)) => {
+                        *client_guard = Some(client);
                         let cursor = sync
                             .current_cursor()
                             .ok_or(PresentationError::ClientNotConnected)?;
                         (initial, reader, cursor)
                     }
                     Err(err) => {
-                        if should_reset_client_connection(&err) {
-                            *client_guard = None;
+                        if !should_reset_client_connection(&err) {
+                            *client_guard = Some(client);
                         }
                         return Err(PresentationError::from(err));
                     }
@@ -392,7 +400,7 @@ impl PresentationCore {
         let lease = self
             .streams
             .commit_and_spawn(pending, |cancel_rx, cleanup| {
-                spawn_event_stream_task(cfg, sync, reader, seq_counter, sink, cancel_rx, cleanup)
+                spawn_event_stream_task(sync, reader, seq_counter, sink, cancel_rx, cleanup)
             })?;
         Ok((cursor, lease))
     }
@@ -420,10 +428,12 @@ fn map_command_submit_result(
     verified: OperationName,
     command_id: CommandId,
     client_guard: &mut Option<UnleashClient>,
+    client: UnleashClient,
     res: Result<CommandReceipt, ClientError>,
 ) -> Result<CommandReceipt, PresentationError> {
     match res {
         Ok(receipt) => {
+            *client_guard = Some(client);
             tracing::debug!(
                 operation = verified.as_str(),
                 command_id = %command_id,
@@ -439,7 +449,8 @@ fn map_command_submit_result(
                     error = %err,
                     "Connexion IPC présentation réinitialisée après interruption soumission"
                 );
-                *client_guard = None;
+            } else {
+                *client_guard = Some(client);
             }
             if is_post_dispatch_unknown_error(&err) {
                 return Err(PresentationError::CommandOutcomeUnknown {
@@ -464,7 +475,6 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 fn spawn_event_stream_task(
-    cfg: ClientConfig,
     mut sync: EventSynchronizer,
     mut reader: EventStreamReader,
     seq_counter: Arc<AtomicU64>,
@@ -474,35 +484,14 @@ fn spawn_event_stream_task(
 ) -> tokio::task::AbortHandle {
     let handle = tokio::spawn(async move {
         let _cleanup = cleanup;
-        let mut resync_conn: Option<IpcConnection> = None;
         loop {
             if *cancel_rx.borrow() || sink.is_closed() {
                 break;
             }
-            if resync_conn.is_none() {
-                let connect_res = tokio::select! {
-                    biased;
-                    () = wait_cancelled(&mut cancel_rx) => break,
-                    res = IpcConnection::connect(&cfg) => res,
-                };
-                match connect_res {
-                    Ok(conn) => resync_conn = Some(conn),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Échec reconnexion canal resync présentation");
-                        let _ = sink.send(GuiStreamNotification::Disconnected {
-                            reason: err.to_string(),
-                        });
-                        break;
-                    }
-                }
-            }
-            let Some(q_conn) = resync_conn.as_mut() else {
-                break;
-            };
             let poll_res = tokio::select! {
                 biased;
                 () = wait_cancelled(&mut cancel_rx) => break,
-                res = sync.poll_next(&mut reader, q_conn, || allocate_request_id(&seq_counter)) => res,
+                res = sync.poll_next_lazy_resync(&mut reader, || allocate_request_id(&seq_counter)) => res,
             };
             match poll_res {
                 Ok((update, maybe_new_reader)) => {
@@ -529,9 +518,8 @@ fn spawn_event_stream_task(
                 }
                 Err(ClientError::Remote(ipc)) if ipc.code == ErrorCode::ResyncRequired => {
                     tracing::info!(
-                        "ResyncRequired reçu sur le flux présentation, réouverture canal"
+                        "ResyncRequired reçu sur le flux présentation, nouvelle tentative"
                     );
-                    resync_conn = None;
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Flux SubscribeEvents présentation interrompu");

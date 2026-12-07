@@ -51,6 +51,10 @@ pub enum WebError {
     #[error("Erreur d'authentification unleash-web : {0}")]
     Auth(String),
 
+    /// Capacité concurrente de vérification dépassée (`429 Too Many Requests`).
+    #[error("Capacité de traitement temporairement saturée : {0}")]
+    RateLimited(String),
+
     /// Erreur provenant du cœur de présentation partagé `unleash-gui-core`.
     #[error("Erreur de présentation unleash-web : {0}")]
     Presentation(#[from] PresentationError),
@@ -149,6 +153,16 @@ impl HttpApiError {
             None,
             RetryClass::Never,
             format!("Corps de requête trop volumineux (plafond {max_bytes} octets)."),
+        )
+    }
+
+    pub(crate) fn request_timeout(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            ErrorCode::InvalidArgument,
+            None,
+            RetryClass::AfterBackoff,
+            message,
         )
     }
 

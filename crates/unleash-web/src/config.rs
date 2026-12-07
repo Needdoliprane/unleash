@@ -524,20 +524,20 @@ impl WebConfig {
 
         let is_loopback_bind = self.listen_addr.ip().is_loopback();
 
-        // 1. Politique `auth_mode == None` hors loopback.
-        if !is_loopback_bind
-            && self.auth_mode == AuthMode::None
-            && !self.allow_unauthenticated_remote
-        {
-            return Err(WebError::Config(String::from(
-                "auth_mode = \"none\" est refusé sur une adresse non-loopback sans allow_unauthenticated_remote = true",
-            )));
-        }
-
-        // 2. Validation de `public_origin` (obligatoire hors loopback).
-        let allow_http_origin = is_loopback_bind || self.allow_insecure_http_remote;
+        // 1. Validation de `public_origin` (obligatoire hors loopback ; HTTPS requis dès que
+        //    l'écoute ou l'origine est distante, sauf opt-in explicite `allow_insecure_http_remote`).
         let public_origin = if let Some(raw) = &self.public_origin {
-            Some(NormalizedOrigin::parse(raw, allow_http_origin)?)
+            let parsed = NormalizedOrigin::parse(raw, true)?;
+            if !parsed.is_https()
+                && (!is_loopback_bind || !is_loopback_host(&parsed.host))
+                && !self.allow_insecure_http_remote
+            {
+                return Err(WebError::Config(format!(
+                    "public_origin `{}` doit utiliser https:// pour une exposition distante (sauf allow_insecure_http_remote = true)",
+                    parsed.serialized
+                )));
+            }
+            Some(parsed)
         } else {
             if !is_loopback_bind {
                 return Err(WebError::Config(String::from(
@@ -547,23 +547,31 @@ impl WebConfig {
             None
         };
 
-        // 3. Transport HTTPS requis hors loopback sauf opt-in explicite.
-        let has_https_transport = self.tls.is_some() || !self.trusted_proxies.is_empty();
-        if !is_loopback_bind && !has_https_transport && !self.allow_insecure_http_remote {
-            return Err(WebError::Config(String::from(
-                "exposition hors loopback refusée sans [web.tls] ni trusted_proxies configurés (HTTPS obligatoire)",
-            )));
-        }
-
-        let https_required = (!is_loopback_bind && !self.allow_insecure_http_remote)
-            || self.tls.is_some()
-            || public_origin
-                .as_ref()
-                .is_some_and(|o| o.is_https() && !self.allow_insecure_http_remote);
         let remote_mode = !is_loopback_bind
             || public_origin
                 .as_ref()
                 .is_some_and(|o| !is_loopback_host(&o.host));
+
+        // 2. Politique `auth_mode == None` en mode distant (écoute non loopback ou `public_origin` distant).
+        if remote_mode && self.auth_mode == AuthMode::None && !self.allow_unauthenticated_remote {
+            return Err(WebError::Config(String::from(
+                "auth_mode = \"none\" est refusé en mode distant sans allow_unauthenticated_remote = true",
+            )));
+        }
+
+        // 3. Transport HTTPS requis en mode distant sauf opt-in explicite.
+        let has_https_transport = self.tls.is_some() || !self.trusted_proxies.is_empty();
+        if remote_mode && !has_https_transport && !self.allow_insecure_http_remote {
+            return Err(WebError::Config(String::from(
+                "exposition distante refusée sans [web.tls] ni trusted_proxies configurés (HTTPS obligatoire)",
+            )));
+        }
+
+        let https_required = (remote_mode && !self.allow_insecure_http_remote)
+            || self.tls.is_some()
+            || public_origin
+                .as_ref()
+                .is_some_and(|o| o.is_https() && !self.allow_insecure_http_remote);
 
         // 4. Politique `allow_web_secret_write_only` (HTTPS + auth forte OIDC ou Password uniquement).
         if self.allow_web_secret_write_only {

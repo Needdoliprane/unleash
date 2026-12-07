@@ -100,7 +100,7 @@ pub struct WebSecretImportOutcome {
 #[derive(Debug, Clone)]
 struct BoundImportSession {
     target_ref: String,
-    expected_purpose: Option<String>,
+    expected_purpose: String,
     expires_at_ms: u64,
     in_flight: bool,
 }
@@ -119,6 +119,19 @@ impl WebSecretImportRegistry {
     }
 
     pub(crate) fn register(&mut self, meta: &BeginSecretImportMeta) -> Result<(), HttpApiError> {
+        let expected_purpose = meta
+            .purpose
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| {
+                !p.is_empty() && p.len() <= MAX_PURPOSE_BYTES && !p.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                HttpApiError::bad_request(
+                    "BeginSecretImport : champ purpose obligatoire et non vide.",
+                )
+            })?
+            .to_owned();
         let now_ms = current_unix_ms_nonneg();
         if self.completed.contains(&meta.session_id) {
             return Err(HttpApiError::bad_request(
@@ -139,7 +152,7 @@ impl WebSecretImportRegistry {
             meta.session_id.clone(),
             BoundImportSession {
                 target_ref: meta.target_ref.clone(),
-                expected_purpose: meta.purpose.clone(),
+                expected_purpose,
                 expires_at_ms: now_ms.saturating_add(SESSION_TTL_MS),
                 in_flight: false,
             },
@@ -182,9 +195,7 @@ impl WebSecretImportRegistry {
                 "secret_ref_id divergent de la session BeginSecretImport enregistrée.",
             ));
         }
-        if let Some(expected_purpose) = &entry.expected_purpose
-            && expected_purpose != &req.purpose
-        {
+        if entry.expected_purpose.trim().is_empty() || entry.expected_purpose != req.purpose {
             return Err(HttpApiError::bad_request(
                 "purpose divergent de la session BeginSecretImport enregistrée.",
             ));
@@ -199,6 +210,45 @@ impl WebSecretImportRegistry {
             self.completed.insert(session_id.to_owned());
         } else if let Some(entry) = self.sessions.get_mut(session_id) {
             entry.in_flight = false;
+        }
+    }
+}
+
+/// Garde RAII garantissant la remise à `false` de `in_flight` même en cas d'annulation async ou
+/// de `JoinError`.
+struct InFlightGuard {
+    registry: Arc<Mutex<WebSecretImportRegistry>>,
+    session_id: String,
+    finalized: bool,
+}
+
+impl InFlightGuard {
+    fn new(registry: Arc<Mutex<WebSecretImportRegistry>>, session_id: String) -> Self {
+        Self {
+            registry,
+            session_id,
+            finalized: false,
+        }
+    }
+
+    fn finish(mut self, completed: bool) {
+        let mut guard = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finish(&self.session_id, completed);
+        self.finalized = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let mut guard = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.finish(&self.session_id, false);
         }
     }
 }
@@ -229,6 +279,7 @@ pub(crate) async fn execute_write_only_secret_import(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.claim(&req)?
     };
+    let in_flight_guard = InFlightGuard::new(Arc::clone(registry), req.import_session_id.clone());
 
     let import_session_id = req.import_session_id.clone();
     let secret_ref_id = req.secret_ref_id.clone();
@@ -267,26 +318,14 @@ pub(crate) async fn execute_write_only_secret_import(
                 byte_length_accepted: secret_len,
             },
             Err(err) => {
-                let mut guard = registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.finish(&import_session_id, false);
+                in_flight_guard.finish(false);
                 return Err(map_keyring_error(&err));
             }
         }
     };
 
     drop(req);
-
-    {
-        let mut guard = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.finish(
-            &import_session_id,
-            outcome.state == WebSecretImportState::Completed,
-        );
-    }
+    in_flight_guard.finish(outcome.state == WebSecretImportState::Completed);
 
     tracing::info!(
         actor = %actor_label,
@@ -309,5 +348,73 @@ fn map_keyring_error(err: &KeyringError) -> HttpApiError {
             HttpApiError::forbidden("Coffre de secrets verrouillé ou accès refusé.")
         }
         _ => HttpApiError::internal("Coffre de secrets indisponible."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_rejects_missing_or_blank_purpose_fail_closed() {
+        let mut reg = WebSecretImportRegistry::default();
+        let no_purpose = BeginSecretImportMeta {
+            session_id: String::from("sess-1"),
+            target_ref: String::from("provider-openai"),
+            purpose: None,
+        };
+        assert!(reg.register(&no_purpose).is_err());
+
+        let blank_purpose = BeginSecretImportMeta {
+            session_id: String::from("sess-2"),
+            target_ref: String::from("provider-openai"),
+            purpose: Some(String::from("   ")),
+        };
+        assert!(reg.register(&blank_purpose).is_err());
+
+        let valid = BeginSecretImportMeta {
+            session_id: String::from("sess-3"),
+            target_ref: String::from("provider-openai"),
+            purpose: Some(String::from("api_key")),
+        };
+        assert!(reg.register(&valid).is_ok());
+    }
+
+    #[test]
+    fn in_flight_guard_resets_flag_on_drop_without_finish() {
+        let registry = Arc::new(Mutex::new(WebSecretImportRegistry::default()));
+        {
+            let mut reg = registry.lock().expect("lock");
+            reg.register(&BeginSecretImportMeta {
+                session_id: String::from("sess-drop"),
+                target_ref: String::from("provider-key"),
+                purpose: Some(String::from("api_key")),
+            })
+            .expect("register");
+        }
+
+        let make_req = || WebSecretImportRequest {
+            import_session_id: String::from("sess-drop"),
+            secret_ref_id: String::from("provider-key"),
+            purpose: String::from("api_key"),
+            secret_value: RedactedSecretInput::new(String::from("secret-value")),
+        };
+
+        {
+            let mut reg = registry.lock().expect("lock");
+            assert!(reg.claim(&make_req()).is_ok());
+            // Une réclamation concurrente est rejetée tant que in_flight == true.
+            assert!(reg.claim(&make_req()).is_err());
+        }
+
+        // L'abandon du garde sans finish() (ex. annulation async / JoinError) remet in_flight à false.
+        let guard = InFlightGuard::new(Arc::clone(&registry), String::from("sess-drop"));
+        drop(guard);
+
+        let mut reg = registry.lock().expect("lock");
+        assert!(
+            reg.claim(&make_req()).is_ok(),
+            "la session doit redevenir réclamable après drop du garde in_flight"
+        );
     }
 }

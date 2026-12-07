@@ -20,6 +20,7 @@ use ipnet::IpNet;
 
 use crate::config::{NormalizedOrigin, TrustedProxyConfig, is_loopback_host};
 use crate::error::HttpApiError;
+use crate::session::sha256_digest;
 
 /// Politique Content-Security-Policy stricte appliquée à chaque réponse d'`unleash-web`.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'";
@@ -78,14 +79,13 @@ pub fn resolve_peer_context(
     trusted_proxies: &[IpNet],
     trusted_proxy_cfg: Option<&TrustedProxyConfig>,
 ) -> PeerContext {
-    let from_trusted_proxy = trusted_proxies
-        .iter()
-        .any(|net| net.contains(&peer_addr.ip()));
+    let canonical_peer_ip = peer_addr.ip().to_canonical();
+    let from_trusted_proxy = is_trusted_proxy_ip(canonical_peer_ip, trusted_proxies);
     if !from_trusted_proxy {
         return PeerContext {
             peer_addr,
             from_trusted_proxy: false,
-            client_ip: peer_addr.ip(),
+            client_ip: canonical_peer_ip,
             is_secure: is_native_tls,
             trusted_proxy_user: None,
             trusted_proxy_groups: Vec::new(),
@@ -95,7 +95,7 @@ pub fn resolve_peer_context(
     let forwarded_proto_https = extract_rightmost_header_token(headers, "x-forwarded-proto")
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
     let is_secure = is_native_tls || forwarded_proto_https;
-    let client_ip = resolve_client_ip_from_xff(headers, peer_addr.ip(), trusted_proxies);
+    let client_ip = resolve_client_ip_from_xff(headers, canonical_peer_ip, trusted_proxies);
 
     let (trusted_proxy_user, trusted_proxy_groups) = match trusted_proxy_cfg {
         Some(cfg) => extract_trusted_proxy_identity(headers, cfg),
@@ -110,6 +110,13 @@ pub fn resolve_peer_context(
         trusted_proxy_user,
         trusted_proxy_groups,
     }
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
+    let canonical = ip.to_canonical();
+    trusted_proxies
+        .iter()
+        .any(|net| net.contains(&canonical) || net.contains(&ip))
 }
 
 fn extract_rightmost_header_token(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -145,10 +152,11 @@ fn resolve_client_ip_from_xff(
         }
     }
     for token in tokens.into_iter().rev() {
-        let Ok(ip) = token.parse::<IpAddr>() else {
+        let Ok(raw_ip) = token.parse::<IpAddr>() else {
             return peer_ip;
         };
-        if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
+        let ip = raw_ip.to_canonical();
+        if !is_trusted_proxy_ip(ip, trusted_proxies) {
             return ip;
         }
     }
@@ -229,10 +237,15 @@ pub(crate) fn validate_host_header(
         return Err(HttpApiError::misdirected_request("En-tête Host malformé."));
     }
 
-    if let Some(origin) = public_origin
-        && origin.matches_host_header(trimmed)
-    {
-        return Ok(());
+    if let Some(origin) = public_origin {
+        if origin.matches_host_header(trimmed)
+            || matches_exact_bound_addr_header(trimmed, bound_addr)
+        {
+            return Ok(());
+        }
+        return Err(HttpApiError::misdirected_request(
+            "En-tête Host non autorisé (protection anti DNS-rebinding).",
+        ));
     }
 
     if matches_loopback_host_header(trimmed, bound_addr.port()) {
@@ -242,6 +255,11 @@ pub(crate) fn validate_host_header(
     Err(HttpApiError::misdirected_request(
         "En-tête Host non autorisé (protection anti DNS-rebinding).",
     ))
+}
+
+fn matches_exact_bound_addr_header(host_header: &str, bound_addr: SocketAddr) -> bool {
+    let expected = bound_addr.to_string();
+    host_header.eq_ignore_ascii_case(&expected)
 }
 
 fn matches_loopback_host_header(host_header: &str, bound_port: u16) -> bool {
@@ -261,8 +279,9 @@ fn matches_loopback_host_header(host_header: &str, bound_port: u16) -> bool {
 fn split_host_and_port(host_header: &str) -> Option<(&str, Option<u16>)> {
     if let Some(rest) = host_header.strip_prefix('[') {
         let end_bracket = rest.find(']')?;
-        let host = &host_header[..=end_bracket + 1];
-        let after = &rest[end_bracket + 1..];
+        let end_pos = end_bracket.checked_add(1)?;
+        let host = host_header.get(..=end_pos)?;
+        let after = rest.get(end_pos..)?;
         if after.is_empty() {
             return Some((host, None));
         }
@@ -536,13 +555,14 @@ struct RateLimitBucket {
     locked_until: Option<Instant>,
 }
 
-/// Limiteur borné anti brute-force par IP client et par clé de compte sur `/api/v1/auth/login`.
+/// Limiteur borné anti brute-force par IP client et par condensat de clé de compte sur
+/// `/api/v1/auth/login`.
 #[derive(Debug)]
 pub struct AuthRateLimiter {
     max_failures: u32,
     base_lockout_secs: u64,
     ip_buckets: Mutex<HashMap<IpAddr, RateLimitBucket>>,
-    account_buckets: Mutex<HashMap<String, RateLimitBucket>>,
+    account_buckets: Mutex<HashMap<[u8; 32], RateLimitBucket>>,
 }
 
 impl Default for AuthRateLimiter {
@@ -569,8 +589,10 @@ impl AuthRateLimiter {
     /// Retourne le nombre de secondes restantes avant déblocage (`Retry-After`).
     pub fn check(&self, client_ip: IpAddr, account_key: &str) -> Result<(), u64> {
         let now = Instant::now();
-        let ip_wait = check_bucket_map(&self.ip_buckets, &client_ip, now);
-        let acct_wait = check_bucket_map(&self.account_buckets, account_key, now);
+        let canonical_ip = client_ip.to_canonical();
+        let account_hash = sha256_digest(account_key.as_bytes());
+        let ip_wait = check_bucket_map(&self.ip_buckets, &canonical_ip, now);
+        let acct_wait = check_bucket_map(&self.account_buckets, &account_hash, now);
         let wait = ip_wait.max(acct_wait);
         if wait > 0 {
             return Err(wait);
@@ -581,16 +603,18 @@ impl AuthRateLimiter {
     /// Enregistre un échec d'authentification et applique le backoff progressif en cas de dépassement.
     pub fn record_failure(&self, client_ip: IpAddr, account_key: &str) -> Option<u64> {
         let now = Instant::now();
+        let canonical_ip = client_ip.to_canonical();
+        let account_hash = sha256_digest(account_key.as_bytes());
         let w1 = record_failure_in_map(
             &self.ip_buckets,
-            client_ip,
+            canonical_ip,
             now,
             self.max_failures,
             self.base_lockout_secs,
         );
         let w2 = record_failure_in_map(
             &self.account_buckets,
-            account_key.to_owned(),
+            account_hash,
             now,
             self.max_failures,
             self.base_lockout_secs,
@@ -604,12 +628,79 @@ impl AuthRateLimiter {
 
     /// Réinitialise le compteur d'échecs après authentification réussie.
     pub fn record_success(&self, client_ip: IpAddr, account_key: &str) {
+        let canonical_ip = client_ip.to_canonical();
+        let account_hash = sha256_digest(account_key.as_bytes());
         if let Ok(mut guard) = self.ip_buckets.lock() {
-            guard.remove(&client_ip);
+            guard.remove(&canonical_ip);
         }
         if let Ok(mut guard) = self.account_buckets.lock() {
-            guard.remove(account_key);
+            guard.remove(&account_hash);
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IpWindowCounter {
+    count: u32,
+    window_start: Instant,
+}
+
+/// Limiteur borné par IP client à fenêtre fixe (anti-DoS `/oidc/login` et anti-churn auto-sessions).
+#[derive(Debug)]
+pub(crate) struct IpWindowRateLimiter {
+    max_requests: u32,
+    window: Duration,
+    buckets: Mutex<HashMap<IpAddr, IpWindowCounter>>,
+}
+
+impl IpWindowRateLimiter {
+    #[must_use]
+    pub(crate) fn new(max_requests: u32, window: Duration) -> Self {
+        Self {
+            max_requests: max_requests.max(1),
+            window: window.max(Duration::from_secs(1)),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn check_and_record(&self, client_ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let canonical_ip = client_ip.to_canonical();
+        let mut guard = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if guard.len() >= MAX_RATE_LIMIT_ENTRIES && !guard.contains_key(&canonical_ip) {
+            guard.retain(|_, c| now.saturating_duration_since(c.window_start) < self.window);
+            if guard.len() >= MAX_RATE_LIMIT_ENTRIES {
+                let victim = guard
+                    .iter()
+                    .filter(|(_, c)| c.count < self.max_requests)
+                    .min_by_key(|(_, c)| c.window_start)
+                    .or_else(|| guard.iter().min_by_key(|(_, c)| c.window_start))
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    guard.remove(&k);
+                }
+            }
+        }
+
+        let entry = guard.entry(canonical_ip).or_insert(IpWindowCounter {
+            count: 0,
+            window_start: now,
+        });
+        if now.saturating_duration_since(entry.window_start) >= self.window {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        if entry.count >= self.max_requests {
+            let elapsed = now.saturating_duration_since(entry.window_start);
+            let remaining = self.window.saturating_sub(elapsed).as_secs().max(1);
+            return Err(remaining);
+        }
+        entry.count = entry.count.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -650,13 +741,18 @@ where
             now.saturating_duration_since(b.window_start) < RATE_LIMIT_WINDOW
                 || b.locked_until.is_some_and(|u| u > now)
         });
-        if guard.len() >= MAX_RATE_LIMIT_ENTRIES
-            && let Some(oldest) = guard
+        if guard.len() >= MAX_RATE_LIMIT_ENTRIES {
+            // Évincer d'abord l'entrée non verrouillée la plus ancienne, et seulement en dernier
+            // recours une entrée verrouillée la plus proche d'expirer.
+            let victim = guard
                 .iter()
+                .filter(|(_, b)| b.locked_until.is_none_or(|u| u <= now))
                 .min_by_key(|(_, b)| b.window_start)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest);
+                .or_else(|| guard.iter().min_by_key(|(_, b)| b.locked_until))
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = victim {
+                guard.remove(&oldest);
+            }
         }
     }
 
@@ -687,7 +783,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
 
@@ -739,5 +835,94 @@ mod tests {
         assert_eq!(ctx.client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
         assert_eq!(ctx.trusted_proxy_user.as_deref(), Some("alice"));
         assert_eq!(ctx.trusted_proxy_groups, vec!["ops", "unleash-operator"]);
+    }
+
+    #[test]
+    fn peer_context_normalizes_dual_stack_ipv4_mapped_ipv6() {
+        let mapped_proxy = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 4321);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:198.51.100.77, ::ffff:127.0.0.1"),
+        );
+
+        let trusted = vec!["127.0.0.1/32".parse::<IpNet>().expect("cidr")];
+        let ctx = resolve_peer_context(mapped_proxy, &headers, false, &trusted, None);
+        assert!(ctx.from_trusted_proxy);
+        assert!(ctx.is_secure);
+        assert_eq!(ctx.client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
+        let _ = Ipv6Addr::LOCALHOST;
+    }
+
+    #[test]
+    fn validate_host_header_rejects_bare_localhost_when_public_origin_configured() {
+        let origin = NormalizedOrigin::parse("https://unleash.example.com", false).expect("origin");
+        let bound: SocketAddr = "127.0.0.1:7432".parse().expect("bound");
+
+        let check = |host_val: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(HOST, HeaderValue::from_static(host_val));
+            validate_host_header(&h, Some(&origin), bound)
+        };
+
+        assert!(check("unleash.example.com").is_ok());
+        assert!(check("unleash.example.com:443").is_ok());
+        assert!(check("127.0.0.1:7432").is_ok());
+        assert!(check("localhost").is_err());
+        assert!(check("localhost:7432").is_err());
+        assert!(check("127.0.0.1").is_err());
+        assert!(check("[::1]:7432").is_err());
+    }
+
+    #[test]
+    fn auth_rate_limiter_preserves_active_lockout_under_random_account_flood() {
+        let limiter = AuthRateLimiter::new(3, 60);
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+
+        // Verrouiller le compte cible `password:admin`.
+        assert!(
+            limiter
+                .record_failure(attacker_ip, "password:admin")
+                .is_none()
+        );
+        assert!(
+            limiter
+                .record_failure(attacker_ip, "password:admin")
+                .is_none()
+        );
+        assert!(
+            limiter
+                .record_failure(attacker_ip, "password:admin")
+                .is_some()
+        );
+        assert!(limiter.check(other_ip, "password:admin").is_err());
+
+        // Inonder plus de MAX_RATE_LIMIT_ENTRIES comptes aléatoires (1 échec chacun, non verrouillés).
+        for idx in 0..(MAX_RATE_LIMIT_ENTRIES + 512) {
+            let fake_acct = format!("password:random-flood-{idx}");
+            let _ = limiter.record_failure(other_ip, &fake_acct);
+        }
+
+        // Le verrouillage actif de `password:admin` ne doit PAS avoir été évincé.
+        assert!(
+            limiter.check(other_ip, "password:admin").is_err(),
+            "le verrouillage actif ne doit jamais être évincé par un flood de noms aléatoires"
+        );
+    }
+
+    #[test]
+    fn ip_window_rate_limiter_isolates_per_ip_flood() {
+        let limiter = IpWindowRateLimiter::new(3, Duration::from_secs(60));
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_a_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 10).to_ipv6_mapped());
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+
+        assert!(limiter.check_and_record(ip_a).is_ok());
+        assert!(limiter.check_and_record(ip_a).is_ok());
+        assert!(limiter.check_and_record(ip_a_mapped).is_ok());
+        assert!(limiter.check_and_record(ip_a).is_err());
+        assert!(limiter.check_and_record(ip_b).is_ok());
     }
 }

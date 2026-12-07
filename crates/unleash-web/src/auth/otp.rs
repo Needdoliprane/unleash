@@ -170,7 +170,7 @@ impl OtpAuthenticator {
 }
 
 fn format_otp_groups(hex_lower: &str) -> Zeroizing<String> {
-    let upper = hex_lower.to_ascii_uppercase();
+    let upper = Zeroizing::new(hex_lower.to_ascii_uppercase());
     let mut out = Zeroizing::new(String::with_capacity(upper.len() + 7));
     for (idx, ch) in upper.chars().enumerate() {
         if idx > 0 && idx % 4 == 0 {

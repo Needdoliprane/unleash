@@ -75,15 +75,28 @@ enum SigningAlg {
 }
 
 #[derive(Clone)]
+enum ClaimOverride {
+    Default,
+    Omit,
+    Set(Value),
+}
+
+#[derive(Clone)]
 struct TokenBehavior {
     alg: SigningAlg,
+    id_crit: Option<Vec<String>>,
     override_iss: Option<String>,
     override_aud: Option<Value>,
+    override_azp: ClaimOverride,
     override_nonce: Option<String>,
     override_exp: Option<i64>,
+    override_iat: ClaimOverride,
     sub: String,
     email: Option<String>,
+    email_verified: Option<Value>,
     id_roles: Vec<String>,
+    access_sub: Option<String>,
+    access_nbf: Option<Value>,
     access_realm_roles: Vec<String>,
     access_client_roles: Vec<String>,
 }
@@ -92,13 +105,19 @@ impl Default for TokenBehavior {
     fn default() -> Self {
         Self {
             alg: SigningAlg::EdDsa,
+            id_crit: None,
             override_iss: None,
             override_aud: None,
+            override_azp: ClaimOverride::Default,
             override_nonce: None,
             override_exp: None,
+            override_iat: ClaimOverride::Default,
             sub: String::from("user-42"),
             email: Some(String::from("operator@example.com")),
+            email_verified: Some(json!(true)),
             id_roles: Vec::new(),
+            access_sub: None,
+            access_nbf: None,
             access_realm_roles: vec![String::from("unleash-operator")],
             access_client_roles: Vec::new(),
         }
@@ -344,17 +363,25 @@ fn generate_rsa_2048_keypair() -> rsa::KeyPair {
     rsa::KeyPair::from_pkcs8(&der).expect("ring rsa keypair from pkcs8")
 }
 
-fn sign_jwt(state: &OidcIdpState, alg: SigningAlg, claims: &Value) -> String {
+fn sign_jwt(
+    state: &OidcIdpState,
+    alg: SigningAlg,
+    claims: &Value,
+    crit: Option<&[String]>,
+) -> String {
     let (alg_str, kid) = match alg {
         SigningAlg::EdDsa | SigningAlg::RogueEdDsa => ("EdDSA", Some("kid-ed25519")),
         SigningAlg::Es256 => ("ES256", Some("kid-es256")),
         SigningAlg::Rs256 => ("RS256", Some("kid-rs256")),
         SigningAlg::AlgNone => ("none", None),
     };
-    let header = match kid {
+    let mut header = match kid {
         Some(k) => json!({ "typ": "JWT", "alg": alg_str, "kid": k }),
         None => json!({ "typ": "JWT", "alg": alg_str }),
     };
+    if let Some(crit_list) = crit {
+        header["crit"] = json!(crit_list);
+    }
     let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("hdr"));
     let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims"));
     let signing_input = format!("{h_b64}.{p_b64}");
@@ -502,20 +529,42 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
                 "iss": iss,
                 "sub": behavior.sub,
                 "aud": aud,
-                "azp": state.expected_client_id,
                 "exp": exp,
-                "iat": now,
                 "nonce": nonce,
                 "roles": behavior.id_roles,
             });
+            match &behavior.override_azp {
+                ClaimOverride::Default => {
+                    id_claims["azp"] = json!(state.expected_client_id);
+                }
+                ClaimOverride::Set(val) => {
+                    id_claims["azp"] = val.clone();
+                }
+                ClaimOverride::Omit => {}
+            }
+            match &behavior.override_iat {
+                ClaimOverride::Default => {
+                    id_claims["iat"] = json!(now);
+                }
+                ClaimOverride::Set(val) => {
+                    id_claims["iat"] = val.clone();
+                }
+                ClaimOverride::Omit => {}
+            }
             if let Some(ref em) = behavior.email {
                 id_claims["email"] = json!(em);
-                id_claims["email_verified"] = json!(true);
+                if let Some(ref verified_val) = behavior.email_verified {
+                    id_claims["email_verified"] = verified_val.clone();
+                }
             }
 
-            let access_claims = json!({
+            let access_sub = behavior
+                .access_sub
+                .clone()
+                .unwrap_or_else(|| behavior.sub.clone());
+            let mut access_claims = json!({
                 "iss": state.issuer,
-                "sub": behavior.sub,
+                "sub": access_sub,
                 "aud": "account",
                 "azp": state.expected_client_id,
                 "exp": now + 300,
@@ -524,13 +573,21 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
                     &state.expected_client_id: { "roles": behavior.access_client_roles }
                 }
             });
+            if let Some(ref nbf_val) = behavior.access_nbf {
+                access_claims["nbf"] = nbf_val.clone();
+            }
 
-            let id_token = sign_jwt(&state, behavior.alg, &id_claims);
+            let id_token = sign_jwt(
+                &state,
+                behavior.alg,
+                &id_claims,
+                behavior.id_crit.as_deref(),
+            );
             let access_alg = match behavior.alg {
                 SigningAlg::AlgNone | SigningAlg::RogueEdDsa => SigningAlg::EdDsa,
                 other => other,
             };
-            let access_token = sign_jwt(&state, access_alg, &access_claims);
+            let access_token = sign_jwt(&state, access_alg, &access_claims, None);
             *state.last_id_token.lock().expect("lock") = Some(id_token.clone());
             *state.last_access_token.lock().expect("lock") = Some(access_token.clone());
 
@@ -772,7 +829,14 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
         assert!(end_url.starts_with(&format!("{}/protocol/openid-connect/logout", idp.issuer)));
         assert!(end_url.contains("client_id=unleash-web-test"));
         assert!(end_url.contains("post_logout_redirect_uri="));
-        assert!(end_url.contains("id_token_hint="));
+        assert!(
+            !end_url.contains("id_token_hint"),
+            "end_session_url ne doit jamais contenir id_token_hint : {end_url}"
+        );
+        assert!(
+            !end_url.contains(&last_id_token),
+            "end_session_url ne doit jamais exposer la valeur du JWT id_token"
+        );
 
         // Session révoquée -> 401
         let post_logout = client
@@ -854,6 +918,72 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
             },
             403,
         ),
+        (
+            "non_empty_jwt_crit_rejected",
+            TokenBehavior {
+                id_crit: Some(vec![String::from("exp")]),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "azp_mismatch_on_single_audience",
+            TokenBehavior {
+                override_azp: ClaimOverride::Set(json!("other-client")),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "azp_missing_on_multi_audience",
+            TokenBehavior {
+                override_aud: Some(json!(["unleash-web-test", "second-audience"])),
+                override_azp: ClaimOverride::Omit,
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "missing_iat_claim",
+            TokenBehavior {
+                override_iat: ClaimOverride::Omit,
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "future_iat_claim",
+            TokenBehavior {
+                override_iat: ClaimOverride::Set(json!(
+                    i64::try_from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .expect("time")
+                            .as_secs()
+                    )
+                    .expect("i64")
+                        + 3_600
+                )),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "access_token_sub_mismatch_blocks_role_merge",
+            TokenBehavior {
+                access_sub: Some(String::from("different-sub-999")),
+                ..TokenBehavior::default()
+            },
+            403,
+        ),
+        (
+            "access_token_non_integer_nbf_blocks_role_merge",
+            TokenBehavior {
+                access_nbf: Some(json!("not-an-integer")),
+                ..TokenBehavior::default()
+            },
+            403,
+        ),
     ];
 
     for (case_name, behavior, expected_status) in negative_cases {
@@ -867,6 +997,25 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
         assert!(
             extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME).is_none(),
             "cas négatif OIDC `{case_name}` ne doit émettre aucun cookie de session"
+        );
+    }
+
+    // Paramètres OIDC dupliqués dans le callback (RFC 6749 §3.1, m-5) -> 401
+    for dup_query in [
+        "code=c1&code=c2&state=s1",
+        "code=c1&state=s1&state=s2",
+        "error=denied&error=other",
+    ] {
+        let dup_resp = client
+            .get(format!("{web_base}/api/v1/auth/oidc/callback?{dup_query}"))
+            .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}=fake"))
+            .send()
+            .await
+            .expect("dup query");
+        assert_eq!(
+            dup_resp.status(),
+            401,
+            "query dupliquée `{dup_query}` -> 401"
         );
     }
 
@@ -907,6 +1056,203 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
             "FUITE DE SECRET OIDC CANARI dans les logs tracing !"
         );
     }
+
+    let _ = idp.addr;
+    server.shutdown().await;
+}
+
+// T-ADR27-B1 : allowed_subjects par email strictement fail-closed sur email_verified == true
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_b1_oidc_allowed_subjects_email_verified_fail_closed() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4002));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-b1";
+    let client_secret = "secret-b1-test";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+
+    let secret_dir = local_test_dir("oidc-b1-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![String::from("openid"), String::from("email")],
+                allowed_roles: Vec::new(),
+                allowed_subjects: vec![String::from("operator@example.com")],
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // sub hors allowlist + email = operator@example.com ; seul email_verified == true est accepté
+    for (label, verified_val) in [
+        ("email_verified_absent", None),
+        ("email_verified_string_true", Some(json!("true"))),
+        ("email_verified_false", Some(json!(false))),
+    ] {
+        idp.set_behavior(TokenBehavior {
+            sub: String::from("unlisted-sub-777"),
+            email: Some(String::from("operator@example.com")),
+            email_verified: verified_val,
+            ..TokenBehavior::default()
+        });
+        let (cb_resp, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+        assert_eq!(
+            cb_resp.status(),
+            403,
+            "cas `{label}` doit être refusé en 403 Forbidden"
+        );
+        assert!(extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME).is_none());
+    }
+
+    // email_verified == true -> succès (302 + session active 200)
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("unlisted-sub-777"),
+        email: Some(String::from("operator@example.com")),
+        email_verified: Some(json!(true)),
+        ..TokenBehavior::default()
+    });
+    let (ok_cb, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(ok_cb.status(), 302);
+    let (session_tok, _) = extract_set_cookie_pair(&ok_cb, SECURE_SESSION_COOKIE_NAME)
+        .expect("cookie session émis quand email_verified: true");
+
+    let status_resp = client
+        .get(format!("{web_base}/api/v1/auth/status"))
+        .header(
+            "cookie",
+            format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+        )
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status(), 200);
+    let status: WebAuthStatus = recv_json(status_resp).await;
+    assert!(status.authenticated);
+    assert_eq!(status.actor_label.as_deref(), Some("oidc:unlisted-sub-777"));
+
+    let _ = idp.addr;
+    server.shutdown().await;
+}
+
+// T-ADR27-M3 : un flood `/api/v1/auth/oidc/login` d'une IP est limité (429) sans bloquer une 2e IP légitime
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_m3_oidc_login_flood_rate_limited_per_ip_without_blocking_other_ip() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4003));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-m3";
+    let client_secret = "secret-m3-test";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+
+    let secret_dir = local_test_dir("oidc-m3-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        trusted_proxies: vec!["127.0.0.1/32".parse().expect("cidr")],
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![String::from("openid")],
+                allowed_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            oidc_login_max_per_min_per_ip: 5,
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // L'IP attaquante 198.51.100.10 atteint son plafond (5) puis reçoit 429 Too Many Requests.
+    for _ in 0..5 {
+        let resp = client
+            .get(format!("{web_base}/api/v1/auth/oidc/login"))
+            .header("x-forwarded-for", "198.51.100.10")
+            .send()
+            .await
+            .expect("flood login");
+        assert_eq!(resp.status(), 302);
+    }
+    let throttled = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .header("x-forwarded-for", "198.51.100.10")
+        .send()
+        .await
+        .expect("throttled login");
+    assert_eq!(throttled.status(), 429);
+    assert!(throttled.headers().get("retry-after").is_some());
+
+    // L'IP opérateur légitime 198.51.100.20 n'est PAS bloquée et termine le flux OIDC complet.
+    let legit_login = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .send()
+        .await
+        .expect("legit login");
+    assert_eq!(legit_login.status(), 302);
+    let (tx_cookie_val, _) =
+        extract_set_cookie_pair(&legit_login, SECURE_OIDC_TX_COOKIE_NAME).expect("tx cookie");
+    let location = legit_login
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let (code, state) = idp.mint_authorization_code(&location);
+
+    let legit_cb = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code}&state={state}"
+        ))
+        .header("x-forwarded-for", "198.51.100.20")
+        .header(
+            "cookie",
+            format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx_cookie_val}"),
+        )
+        .send()
+        .await
+        .expect("legit callback");
+    assert_eq!(legit_cb.status(), 302);
+    assert!(extract_set_cookie_pair(&legit_cb, SECURE_SESSION_COOKIE_NAME).is_some());
 
     let _ = idp.addr;
     server.shutdown().await;

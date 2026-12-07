@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
-    SET_COOKIE,
+    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION,
+    RETRY_AFTER, SET_COOKIE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -29,7 +29,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use unleash_client::{ClientConfig, CommandCorrelationQueue};
@@ -51,14 +51,15 @@ use crate::secrets::{
     WebSecretImportRegistry, WebSecretImportRequest, execute_write_only_secret_import,
 };
 use crate::security::{
-    AuthRateLimiter, PeerContext, apply_security_headers, extract_cookie, extract_csrf_header,
-    format_clear_oidc_tx_cookie, format_clear_preauth_csrf_cookie, format_clear_session_cookie,
-    format_oidc_tx_cookie, format_preauth_csrf_cookie, format_session_set_cookie,
-    oidc_tx_cookie_name, preauth_csrf_cookie_name, resolve_peer_context, session_cookie_name,
-    validate_host_header, validate_origin_and_fetch_site,
+    AuthRateLimiter, IpWindowRateLimiter, PeerContext, apply_security_headers, extract_cookie,
+    extract_csrf_header, format_clear_oidc_tx_cookie, format_clear_preauth_csrf_cookie,
+    format_clear_session_cookie, format_oidc_tx_cookie, format_preauth_csrf_cookie,
+    format_session_set_cookie, oidc_tx_cookie_name, preauth_csrf_cookie_name, resolve_peer_context,
+    session_cookie_name, validate_host_header, validate_origin_and_fetch_site,
 };
 use crate::session::{
-    SessionSnapshot, SessionStore, constant_time_eq_str, generate_random_token_256,
+    MAX_ACTIVE_SESSIONS, SessionSnapshot, SessionStore, constant_time_eq_str,
+    generate_random_token_256,
 };
 use crate::sse::{DEFAULT_SSE_HEARTBEAT_INTERVAL, SseBody, SseEventSink, parse_sse_request};
 
@@ -74,6 +75,18 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Délai maximal pour la lecture des en-têtes HTTP d'une requête.
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Délai maximal par défaut pour la lecture du corps HTTP d'une requête (anti Slow POST).
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Plafond par défaut de connexions TCP simultanées acceptées par `unleash-web`.
+const MAX_CONCURRENT_CONNECTIONS: usize = 512;
+
+/// Plafond par défaut de démarrages OIDC (`GET /api/v1/auth/oidc/login`) par minute et par IP.
+const DEFAULT_OIDC_LOGIN_PER_MIN_PER_IP: u32 = 30;
+
+/// Plafond par défaut de créations d'auto-sessions sans cookie (mode `none`) par minute et par IP.
+const DEFAULT_AUTO_SESSION_PER_MIN_PER_IP: u32 = 60;
+
 /// Options d'exécution injectables de [`WebServer`] (notamment pour les tests déterministes).
 #[derive(Clone)]
 pub struct WebServerOptions {
@@ -83,6 +96,16 @@ pub struct WebServerOptions {
     pub rate_limit_max_failures: u32,
     /// Durée de base du verrouillage anti brute-force en secondes (défaut : `10 s`).
     pub rate_limit_base_lockout_secs: u64,
+    /// Délai maximal de lecture du corps HTTP avant `408 Request Timeout` (défaut : `15 s`).
+    pub body_read_timeout: Duration,
+    /// Plafond maximal de connexions TCP simultanées acceptées (défaut : `512`).
+    pub max_concurrent_connections: usize,
+    /// Plafond maximal de sessions simultanées conservées en mémoire (défaut : [`MAX_ACTIVE_SESSIONS`]).
+    pub max_active_sessions: usize,
+    /// Plafond de requêtes `GET /api/v1/auth/oidc/login` par minute et par IP (défaut : `30`).
+    pub oidc_login_max_per_min_per_ip: u32,
+    /// Plafond de créations d'auto-sessions sans cookie par minute et par IP (défaut : `60`).
+    pub auto_session_max_per_min_per_ip: u32,
     /// Backend de coffre de secrets optionnel (par défaut : `OsNativeKeyring::detect_default()`).
     pub keyring: Option<Arc<dyn KeyringPort>>,
 }
@@ -93,6 +116,11 @@ impl Default for WebServerOptions {
             heartbeat_interval: DEFAULT_SSE_HEARTBEAT_INTERVAL,
             rate_limit_max_failures: 5,
             rate_limit_base_lockout_secs: 10,
+            body_read_timeout: HTTP_BODY_READ_TIMEOUT,
+            max_concurrent_connections: MAX_CONCURRENT_CONNECTIONS,
+            max_active_sessions: MAX_ACTIVE_SESSIONS,
+            oidc_login_max_per_min_per_ip: DEFAULT_OIDC_LOGIN_PER_MIN_PER_IP,
+            auto_session_max_per_min_per_ip: DEFAULT_AUTO_SESSION_PER_MIN_PER_IP,
             keyring: None,
         }
     }
@@ -106,6 +134,20 @@ impl fmt::Debug for WebServerOptions {
             .field(
                 "rate_limit_base_lockout_secs",
                 &self.rate_limit_base_lockout_secs,
+            )
+            .field("body_read_timeout", &self.body_read_timeout)
+            .field(
+                "max_concurrent_connections",
+                &self.max_concurrent_connections,
+            )
+            .field("max_active_sessions", &self.max_active_sessions)
+            .field(
+                "oidc_login_max_per_min_per_ip",
+                &self.oidc_login_max_per_min_per_ip,
+            )
+            .field(
+                "auto_session_max_per_min_per_ip",
+                &self.auto_session_max_per_min_per_ip,
             )
             .field("custom_keyring", &self.keyring.is_some())
             .finish()
@@ -122,11 +164,15 @@ struct WebAppState {
     auth: AuthRuntime,
     sessions: SessionStore,
     rate_limiter: AuthRateLimiter,
+    oidc_login_limiter: IpWindowRateLimiter,
+    auto_session_limiter: IpWindowRateLimiter,
     assets: StaticAssets,
     core: Arc<PresentationCore>,
     secret_registry: Arc<Mutex<WebSecretImportRegistry>>,
     keyring: Arc<dyn KeyringPort>,
     heartbeat_interval: Duration,
+    body_read_timeout: Duration,
+    max_concurrent_connections: usize,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -237,13 +283,22 @@ impl WebServer {
             CommandCorrelationQueue::in_memory(),
             stream_limits,
         ));
-        let sessions = SessionStore::new(
+        let sessions = SessionStore::with_capacity(
             Duration::from_secs(validated.config.session_ttl_secs),
             Duration::from_secs(validated.config.session_idle_timeout_secs),
+            options.max_active_sessions,
         );
         let rate_limiter = AuthRateLimiter::new(
             options.rate_limit_max_failures,
             options.rate_limit_base_lockout_secs,
+        );
+        let oidc_login_limiter = IpWindowRateLimiter::new(
+            options.oidc_login_max_per_min_per_ip,
+            Duration::from_secs(60),
+        );
+        let auto_session_limiter = IpWindowRateLimiter::new(
+            options.auto_session_max_per_min_per_ip,
+            Duration::from_secs(60),
         );
         let assets = StaticAssets::new(validated.dist_dir.as_deref());
         let keyring = options
@@ -261,11 +316,15 @@ impl WebServer {
             auth,
             sessions,
             rate_limiter,
+            oidc_login_limiter,
+            auto_session_limiter,
             assets,
             core,
             secret_registry: Arc::new(Mutex::new(WebSecretImportRegistry::default())),
             keyring,
             heartbeat_interval: options.heartbeat_interval,
+            body_read_timeout: options.body_read_timeout.max(Duration::from_millis(50)),
+            max_concurrent_connections: options.max_concurrent_connections.max(1),
             shutdown_rx,
         });
 
@@ -340,6 +399,7 @@ impl WebServer {
     {
         // Zéroïse le code initial dès l'entrée dans la boucle serveur (il a déjà été remis à l'opérateur).
         self.initial_one_time_code = None;
+        let conn_semaphore = Arc::new(Semaphore::new(self.state.max_concurrent_connections));
         let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -348,6 +408,7 @@ impl WebServer {
             auth_mode = %self.state.auth.mode(),
             tls = self.state.is_native_tls,
             remote_mode = self.state.remote_mode,
+            max_concurrent_connections = self.state.max_concurrent_connections,
             "Hôte Web unleash-web démarré"
         );
 
@@ -364,11 +425,21 @@ impl WebServer {
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, peer_addr)) => {
-                            let state = Arc::clone(&self.state);
-                            let tls = self.tls_acceptor.clone();
-                            connections.spawn(async move {
-                                serve_single_connection(stream, peer_addr, tls, state).await;
-                            });
+                            if let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() {
+                                let state = Arc::clone(&self.state);
+                                let tls = self.tls_acceptor.clone();
+                                connections.spawn(async move {
+                                    let _permit = permit;
+                                    serve_single_connection(stream, peer_addr, tls, state).await;
+                                });
+                            } else {
+                                tracing::warn!(
+                                    peer_addr = %peer_addr,
+                                    max_concurrent_connections = self.state.max_concurrent_connections,
+                                    "Plafond de connexions TCP simultanées atteint : socket fermée"
+                                );
+                                drop(stream);
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "Échec accept TCP sur unleash-web");
@@ -556,11 +627,11 @@ async fn route_request(
             handle_secret_import_write_only(req, peer, state).await
         }
         (Method::POST, p) if p.starts_with("/api/v1/query/") => {
-            let op = p.trim_start_matches("/api/v1/query/").to_owned();
+            let op = p.strip_prefix("/api/v1/query/").unwrap_or("").to_owned();
             handle_query_operation(op, req, peer, state).await
         }
         (Method::POST, p) if p.starts_with("/api/v1/command/") => {
-            let op = p.trim_start_matches("/api/v1/command/").to_owned();
+            let op = p.strip_prefix("/api/v1/command/").unwrap_or("").to_owned();
             handle_command_operation(op, req, peer, state).await
         }
         (_, p) if p.starts_with("/api/") => {
@@ -571,7 +642,7 @@ async fn route_request(
             };
             build_error_response(&err, peer.is_secure)
         }
-        (Method::GET, p) => handle_static_asset(p, peer.is_secure, state),
+        (Method::GET, p) => handle_static_asset(p.to_owned(), peer.is_secure, state).await,
         _ => build_error_response(&HttpApiError::method_not_allowed(), peer.is_secure),
     }
 }
@@ -733,11 +804,29 @@ fn issue_auto_session_status(
     peer: &PeerContext,
     actor: &str,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
+    if matches!(state.auth, AuthRuntime::None { .. })
+        && let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip)
+    {
+        tracing::warn!(
+            client_ip = %peer.client_ip,
+            retry_after_secs = retry_after,
+            "Création d'auto-sessions sans cookie limitée par IP (anti-churn)"
+        );
+        return build_error_response(
+            &HttpApiError::too_many_requests(
+                "Trop de créations de sessions anonymes depuis cette adresse IP.",
+                retry_after,
+            ),
+            peer.is_secure,
+        );
+    }
     match state
         .sessions
-        .create_or_rotate(None, actor.to_owned(), None, None)
+        .create_or_rotate(None, actor.to_owned(), None)
     {
-        Ok((created, _)) => {
+        Ok(outcome) => {
+            cancel_session_outcome_streams(state, &outcome);
+            let created = outcome.created;
             let cookie = format_session_set_cookie(
                 created.cookie_token.as_str(),
                 peer.is_secure,
@@ -758,13 +847,34 @@ fn issue_auto_session_status(
     }
 }
 
+fn cancel_session_outcome_streams(
+    state: &WebAppState,
+    outcome: &crate::session::SessionCreateOutcome,
+) {
+    if let Some(ref old_sid) = outcome.replaced_session_id {
+        state.core.cancel_session_streams(old_sid);
+    }
+    if let Some(ref evicted_sid) = outcome.evicted_session_id {
+        state.core.cancel_session_streams(evicted_sid);
+    }
+}
+
+fn is_valid_preauth_csrf_token(token: &str) -> bool {
+    (32..=128).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn issue_preauth_csrf_status(
     headers: &HeaderMap,
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     let preauth_name = preauth_csrf_cookie_name(peer.is_secure);
-    if let Some(existing) = extract_cookie(headers, preauth_name) {
+    if let Some(existing) = extract_cookie(headers, preauth_name)
+        && is_valid_preauth_csrf_token(&existing)
+    {
         let status = build_auth_status(state, false, None, Some(existing));
         return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
     }
@@ -789,10 +899,11 @@ async fn handle_auth_login(
     let previous_session_cookie =
         extract_cookie(req.headers(), session_cookie_name(peer.is_secure));
 
-    let body_bytes = match read_bounded_body(req, MAX_AUTH_BODY_BYTES).await {
-        Ok(b) => Zeroizing::new(b),
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let body_bytes =
+        match read_bounded_body(req, MAX_AUTH_BODY_BYTES, state.body_read_timeout).await {
+            Ok(b) => Zeroizing::new(b),
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     let payload: WebLoginPayload = match serde_json::from_slice(&body_bytes) {
         Ok(p) => p,
         Err(_) => {
@@ -921,6 +1032,13 @@ async fn handle_password_login(
             };
             build_error_response(&err, peer.is_secure)
         }
+        Err(WebError::RateLimited(_)) => build_error_response(
+            &HttpApiError::too_many_requests(
+                "Trop de vérifications d'authentification simultanées. Réessayez ultérieurement.",
+                2,
+            ),
+            peer.is_secure,
+        ),
         Err(_) => build_error_response(
             &HttpApiError::internal("Erreur interne de vérification d'authentification."),
             peer.is_secure,
@@ -994,12 +1112,11 @@ fn finish_interactive_login(
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     match state
         .sessions
-        .create_or_rotate(previous_cookie, actor_label.to_owned(), None, None)
+        .create_or_rotate(previous_cookie, actor_label.to_owned(), None)
     {
-        Ok((created, replaced_session_id)) => {
-            if let Some(old_sid) = replaced_session_id {
-                state.core.cancel_session_streams(&old_sid);
-            }
+        Ok(outcome) => {
+            cancel_session_outcome_streams(state, &outcome);
+            let created = outcome.created;
             tracing::info!(
                 actor = %actor_label,
                 auth_mode = %state.auth.mode(),
@@ -1039,8 +1156,22 @@ async fn handle_oidc_login(
             peer.is_secure,
         );
     };
+    if let Err(retry_after) = state.oidc_login_limiter.check_and_record(peer.client_ip) {
+        tracing::warn!(
+            client_ip = %peer.client_ip,
+            retry_after_secs = retry_after,
+            "Démarrage OIDC limité par IP (anti-DoS)"
+        );
+        return build_error_response(
+            &HttpApiError::too_many_requests(
+                "Trop de démarrages OIDC depuis cette adresse IP. Réessayez ultérieurement.",
+                retry_after,
+            ),
+            peer.is_secure,
+        );
+    }
     let callback_origin = effective_origin_for_request(state, peer.is_secure);
-    match oidc.begin_login(&callback_origin).await {
+    match oidc.begin_login(&callback_origin, peer.client_ip).await {
         Ok(redirect) => {
             let tx_cookie = format_oidc_tx_cookie(
                 redirect.binding_cookie_value.as_str(),
@@ -1078,13 +1209,11 @@ async fn handle_oidc_callback(
             match state.sessions.create_or_rotate(
                 previous_session_cookie.as_deref(),
                 user.actor_label.clone(),
-                Some(user.id_token),
                 user.end_session_endpoint,
             ) {
-                Ok((created, replaced_session_id)) => {
-                    if let Some(old_sid) = replaced_session_id {
-                        state.core.cancel_session_streams(&old_sid);
-                    }
+                Ok(outcome) => {
+                    cancel_session_outcome_streams(state, &outcome);
+                    let created = outcome.created;
                     tracing::info!(
                         actor = %user.actor_label,
                         auth_mode = "oidc",
@@ -1145,7 +1274,6 @@ fn handle_auth_logout(
     let end_session_url = match &state.auth {
         AuthRuntime::Oidc(oidc) => oidc.build_end_session_url(
             revoked.oidc_end_session_endpoint.as_deref(),
-            revoked.oidc_id_token.as_deref().map(String::as_str),
             &post_logout_uri,
         ),
         _ => None,
@@ -1193,7 +1321,7 @@ async fn handle_query_operation(
         Ok(op) => op,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
-    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES).await {
+    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES, state.body_read_timeout).await {
         Ok(b) => b,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -1226,7 +1354,7 @@ async fn handle_command_operation(
         Ok(op) => op,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
-    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES).await {
+    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES, state.body_read_timeout).await {
         Ok(b) => b,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -1278,7 +1406,7 @@ async fn handle_markdown(
     if let Err(err) = require_authenticated_session(req.headers(), peer, state, true) {
         return build_error_response(&err, peer.is_secure);
     }
-    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES).await {
+    let body = match read_bounded_body(req, MAX_GUI_PAYLOAD_BYTES, state.body_read_timeout).await {
         Ok(b) => b,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
@@ -1376,10 +1504,11 @@ async fn handle_secret_import_write_only(
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
-    let body = match read_bounded_body(req, MAX_SECRET_IMPORT_BODY_BYTES).await {
-        Ok(b) => Zeroizing::new(b),
-        Err(err) => return build_error_response(&err, peer.is_secure),
-    };
+    let body =
+        match read_bounded_body(req, MAX_SECRET_IMPORT_BODY_BYTES, state.body_read_timeout).await {
+            Ok(b) => Zeroizing::new(b),
+            Err(err) => return build_error_response(&err, peer.is_secure),
+        };
     let payload: WebSecretImportRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
@@ -1404,12 +1533,19 @@ async fn handle_secret_import_write_only(
     }
 }
 
-fn handle_static_asset(
-    path: &str,
+async fn handle_static_asset(
+    path: String,
     is_secure: bool,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    match state.assets.resolve(path) {
+    let assets = state.assets.clone();
+    let resolved = match tokio::task::spawn_blocking(move || assets.resolve(&path)).await {
+        Ok(res) => res,
+        Err(_) => Err(HttpApiError::internal(
+            "Tâche de lecture d'asset statique interrompue.",
+        )),
+    };
+    match resolved {
         Ok(asset) => {
             let mut resp = Response::new(full_body(Bytes::from(asset.bytes)));
             *resp.status_mut() = StatusCode::OK;
@@ -1446,6 +1582,7 @@ fn resolve_web_operation(
 async fn read_bounded_body(
     req: Request<Incoming>,
     max_bytes: usize,
+    read_timeout: Duration,
 ) -> Result<Vec<u8>, HttpApiError> {
     if let Some(len_hdr) = req.headers().get(CONTENT_LENGTH)
         && let Ok(len_str) = len_hdr.to_str()
@@ -1456,18 +1593,28 @@ async fn read_bounded_body(
     }
 
     let mut body = req.into_body();
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res
-            .map_err(|_| HttpApiError::bad_request("Lecture du corps de requête interrompue."))?;
-        if let Some(data) = frame.data_ref() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err(HttpApiError::payload_too_large(max_bytes));
+    let read_fut = async {
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|_| {
+                HttpApiError::bad_request("Lecture du corps de requête interrompue.")
+            })?;
+            if let Some(data) = frame.data_ref() {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return Err(HttpApiError::payload_too_large(max_bytes));
+                }
+                out.extend_from_slice(data);
             }
-            out.extend_from_slice(data);
         }
-    }
-    Ok(out)
+        Ok(out)
+    };
+    tokio::time::timeout(read_timeout, read_fut)
+        .await
+        .map_err(|_| {
+            HttpApiError::request_timeout(
+                "Délai maximal de lecture du corps de requête HTTP dépassé.",
+            )
+        })?
 }
 
 fn full_body(bytes: Bytes) -> BoxBody<Bytes, std::io::Error> {
@@ -1530,6 +1677,10 @@ fn build_error_response_with_cookies(
         && let Ok(val) = HeaderValue::from_str(&secs.to_string())
     {
         resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    if err.status == StatusCode::REQUEST_TIMEOUT {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     resp
 }

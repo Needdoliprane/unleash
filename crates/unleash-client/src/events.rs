@@ -250,6 +250,59 @@ impl EventSynchronizer {
         }
     }
 
+    /// Consomme le prochain lot du flux d'abonnement `stream` sans maintenir de seconde socket UDS
+    /// ouverte tant qu'aucun `ResyncRequired` ne survient (`ADR-27`).
+    ///
+    /// Lorsqu'un `ResyncRequired` survient, une connexion IPC éphémère est ouverte à la demande
+    /// pour exécuter `GetStateSnapshot` + réabonnement atomique puis refermée immédiatement.
+    ///
+    /// # Sûreté à l'annulation
+    /// Le curseur local n'est mis à jour qu'une fois les données valides décodées ou la
+    /// resynchronisation atomique achevée.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::poll_next`], y compris toute erreur de connexion
+    /// IPC survenue lors d'une resynchronisation paresseuse.
+    pub async fn poll_next_lazy_resync<F>(
+        &mut self,
+        stream: &mut EventStreamReader,
+        mut fresh_request_id: F,
+    ) -> Result<(EventSyncUpdate, Option<EventStreamReader>), ClientError>
+    where
+        F: FnMut() -> RequestId,
+    {
+        match stream.next_frame().await {
+            Ok(Some(SubscribeEventsFrame::Events { events, cursor })) => {
+                let filtered = self.filter_and_advance(events, cursor)?;
+                Ok((
+                    EventSyncUpdate::Events {
+                        events: filtered,
+                        cursor,
+                    },
+                    None,
+                ))
+            }
+            Ok(Some(SubscribeEventsFrame::ResyncRequired { reason, .. })) => {
+                let mut resync_conn = IpcConnection::connect(&self.config).await?;
+                self.perform_atomic_resync(&mut resync_conn, fresh_request_id(), reason)
+                    .await
+            }
+            Ok(Some(_)) => Err(ClientError::UnexpectedResponse {
+                expected: "SubscribeEventsFrame",
+                detail: String::from("Variante de trame SubscribeEventsFrame inconnue"),
+            }),
+            Ok(None) => Err(ClientError::Disconnected {
+                operation: "SubscribeEvents",
+            }),
+            Err(ClientError::Remote(ipc_err)) if ipc_err.code == ErrorCode::ResyncRequired => {
+                let mut resync_conn = IpcConnection::connect(&self.config).await?;
+                self.perform_atomic_resync(&mut resync_conn, fresh_request_id(), ipc_err.message)
+                    .await
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     async fn perform_atomic_resync(
         &mut self,
         query_conn: &mut IpcConnection,
