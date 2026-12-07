@@ -9,7 +9,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FileType, Mode, OFlags, RawMode, fstat, open, openat};
+use rustix::fs::{FileType, Mode, OFlags, RawMode, fchmod, fstat, open, openat};
 use rustix::io::Errno;
 
 use crate::errors::PlatformError;
@@ -214,7 +214,33 @@ pub fn ensure_private_rendezvous_dir(dir: &Path) -> Result<(), PlatformError> {
                 fs::create_dir_all(parent)?;
             }
             match DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Sous Linux (notamment un `emptyDir` Kubernetes monté avec `fsGroup`),
+                    // un répertoire parent porteur de `S_ISGID` transmet automatiquement `0o2000`
+                    // au sous-répertoire créé (`0o2700`). On retire explicitement tout bit spécial
+                    // hérité sur le descripteur ouvert sans suivre les liens symboliques.
+                    let dir_fd = open(
+                        dir,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| PlatformError::OsCall {
+                        op: "open(created rendezvous dir)",
+                        source: std::io::Error::from(e),
+                    })?;
+                    let st = fstat(&dir_fd).map_err(|e| PlatformError::OsCall {
+                        op: "fstat(created rendezvous dir)",
+                        source: std::io::Error::from(e),
+                    })?;
+                    if st.st_uid == effective_uid() {
+                        fchmod(&dir_fd, Mode::from_raw_mode(0o700)).map_err(|e| {
+                            PlatformError::OsCall {
+                                op: "fchmod(created rendezvous dir)",
+                                source: std::io::Error::from(e),
+                            }
+                        })?;
+                    }
+                }
                 Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(create_err) => return Err(PlatformError::Io(create_err)),
             }
@@ -696,5 +722,33 @@ mod bind_cleanup_tests {
             .is_err()
         );
         assert_eq!(fs::read(&socket).unwrap(), b"foreign-fixture");
+    }
+
+    #[test]
+    fn ensure_private_rendezvous_dir_strips_inherited_setgid_on_creation_and_rejects_preexisting() {
+        let parent = local_test_dir("g0020-setgid-parent").unwrap();
+        // Simule un emptyDir Kubernetes monté avec fsGroup (bit S_ISGID 0o2000).
+        fs::set_permissions(parent.path(), PermissionsExt::from_mode(0o2700)).unwrap();
+
+        let created = parent.path().join("rdv");
+        ensure_private_rendezvous_dir(&created).unwrap();
+        let created_mode = fs::symlink_metadata(&created).unwrap().mode() & 0o7777;
+        assert_eq!(created_mode, 0o700);
+
+        // Un répertoire déjà existant avec bit S_ISGID reste refusé fail-closed.
+        let preexisting = parent.path().join("preexisting");
+        fs::create_dir(&preexisting).unwrap();
+        fs::set_permissions(&preexisting, PermissionsExt::from_mode(0o2700)).unwrap();
+        let preexisting_mode = fs::symlink_metadata(&preexisting).unwrap().mode() & 0o7777;
+        if preexisting_mode == 0o2700 {
+            assert!(matches!(
+                ensure_private_rendezvous_dir(&preexisting),
+                Err(PlatformError::InsecurePermissions {
+                    expected_mode: 0o700,
+                    actual_mode: 0o2700,
+                    ..
+                })
+            ));
+        }
     }
 }

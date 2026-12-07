@@ -4,100 +4,24 @@
 //! `Hello`, `RecordClaim`, `RecordObservation` et `RecordJudgment` ne disposent d'aucun handler.
 //! Aucune commande proxy générique n'existe.
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use tauri::ipc::Channel;
-use ts_rs::TS;
-use unleash_domain::{CommandId, ProjectId};
+pub use unleash_gui_core::inputs::{
+    GuiCommandInput, GuiMarkdownInput, GuiQueryInput, GuiSubscribeInput, MAX_GUI_PAYLOAD_BYTES,
+};
 use unleash_protocol::{CommandReceipt, EventCursor, OperationKind, OperationName, QueryResponse};
-use uuid::Uuid;
 
 use crate::errors::GuiError;
 use crate::markdown::{MarkdownDocumentAst, parse_markdown_ast};
 use crate::registry::{ensure_operation_kind, exposed_gui_operations};
 use crate::state::{GuiAppState, GuiStreamNotification};
 
-/// Taille maximale autorisée pour une charge utile JSON reçue de la `WebView` (1 MiB).
-pub const MAX_GUI_PAYLOAD_BYTES: usize = 1024 * 1024;
-
-/// Requête typée envoyée par la `WebView` vers une opération de lecture (`OperationKind::Query`).
-#[derive(Debug, Clone, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct GuiQueryInput {
-    /// Identifiant optionnel du projet ciblé.
-    #[ts(type = "string | null")]
-    pub project_id: Option<ProjectId>,
-    /// Paramètres JSON stricts (taille bornée, `actor_ref` interdit).
-    #[ts(type = "Record<string, unknown>")]
-    pub payload: Map<String, Value>,
-}
-
-/// Commande typée envoyée par la `WebView` vers une opération mutante (`OperationKind::Command`).
-#[derive(Debug, Clone, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct GuiCommandInput {
-    /// Identifiant optionnel du projet ciblé.
-    #[ts(type = "string | null")]
-    pub project_id: Option<ProjectId>,
-    /// Identifiant UUID de l'agrégat ciblé.
-    #[ts(type = "string")]
-    pub aggregate_id: Uuid,
-    /// Révision attendue par contrôle de concurrence optimiste.
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    /// Clé d'idempotence durable conservée sur retry/reconnexion.
-    #[ts(type = "string")]
-    pub command_id: CommandId,
-    /// Charge utile métier JSON (`actor_ref` interdit).
-    #[ts(type = "Record<string, unknown>")]
-    pub payload: Map<String, Value>,
-}
-
-/// Paramètres d'abonnement au flux d'événements via un `tauri::ipc::Channel` borné.
-#[derive(Debug, Clone, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct GuiSubscribeInput {
-    /// Projet optionnel à filtrer.
-    #[ts(type = "string | null")]
-    pub project_id: Option<ProjectId>,
-    /// Agrégat optionnel à filtrer.
-    #[ts(type = "string | null")]
-    pub aggregate_id: Option<Uuid>,
-    /// Nombre maximal d'événements par lot (`1..=200`).
-    pub batch_limit: Option<u32>,
-}
-
-/// Paramètres de rendu Markdown vers AST sûr côté Rust.
-#[derive(Debug, Clone, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct GuiMarkdownInput {
-    /// Contenu Markdown brut non fiable à convertir en AST borné.
-    pub markdown: String,
-}
-
 /// Valide les bornes de taille et l'absence de tentative d'usurpation `actor_ref` dans le payload.
 ///
 /// # Errors
 /// Retourne [`GuiError::InvalidInput`] si le payload dépasse [`MAX_GUI_PAYLOAD_BYTES`] ou contient `actor_ref`.
 pub fn validate_webview_payload(payload: &Map<String, Value>) -> Result<(), GuiError> {
-    if payload.contains_key("actor_ref") {
-        return Err(GuiError::InvalidInput {
-            detail: String::from("Le champ actor_ref est interdit depuis la WebView"),
-        });
-    }
-    let serialized = serde_json::to_vec(payload).map_err(|e| GuiError::InvalidInput {
-        detail: format!("Payload JSON invalide : {e}"),
-    })?;
-    if serialized.len() > MAX_GUI_PAYLOAD_BYTES {
-        return Err(GuiError::InvalidInput {
-            detail: format!(
-                "Payload WebView trop volumineux ({} octets > plafond {})",
-                serialized.len(),
-                MAX_GUI_PAYLOAD_BYTES
-            ),
-        });
-    }
-    Ok(())
+    unleash_gui_core::inputs::validate_webview_payload(payload).map_err(GuiError::from)
 }
 
 /// Retourne la liste exacte des 200 opérations exposées au renderer GUI.

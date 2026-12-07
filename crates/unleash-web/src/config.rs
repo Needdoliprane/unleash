@@ -1,0 +1,1201 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Configuration fermée `[web]` et validation fail-closed au démarrage (`ADR-27`).
+//!
+//! Tous les schémas TOML imposent `#[serde(deny_unknown_fields)]`, rejettent tout chemin sous
+//! `.claude/` (`INV-046`), refusent l'exposition distante non authentifiée ou en HTTP clair sans
+//! opt-in explicite, et chargent les fichiers secrets par lecture confinée (`mode & 0o037 == 0`,
+//! prise en charge des liens symboliques confinés `..data/` Kubernetes, tampon `Zeroizing`).
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+
+use argon2::{Algorithm, PasswordHash};
+use http::header::HeaderName;
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use unleash_platform::assert_not_under_claude;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::error::WebError;
+
+/// Adresse d'écoute par défaut (loopback strict `127.0.0.1:7432`).
+pub const DEFAULT_LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7432);
+
+/// Durée de vie maximale absolue d'une session par défaut (8 heures).
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 28_800;
+
+/// Borne minimale autorisée pour `session_ttl_secs` (60 secondes).
+pub const MIN_SESSION_TTL_SECS: u64 = 60;
+
+/// Borne maximale autorisée pour `session_ttl_secs` (7 jours).
+pub const MAX_SESSION_TTL_SECS: u64 = 604_800;
+
+/// Délai maximal d'inactivité par défaut (1 heure).
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_SECS: u64 = 3_600;
+
+/// Borne minimale autorisée pour `session_idle_timeout_secs` (60 secondes).
+pub const MIN_SESSION_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Plafond par défaut de flux SSE simultanés par session authentifiée.
+pub const DEFAULT_MAX_CONCURRENT_SSE_PER_SESSION: usize = 8;
+
+/// Borne maximale autorisée pour `max_concurrent_sse_per_session`.
+pub const MAX_CONCURRENT_SSE_PER_SESSION_LIMIT: usize = 64;
+
+/// Plafond global par défaut de flux SSE simultanés sur l'instance.
+pub const DEFAULT_MAX_CONCURRENT_SSE_GLOBAL: usize = 64;
+
+/// Borne maximale autorisée pour `max_concurrent_sse_global`.
+pub const MAX_CONCURRENT_SSE_GLOBAL_LIMIT: usize = 1_024;
+
+/// Durée de validité par défaut d'un code unique `one_time_code` (5 minutes).
+pub const DEFAULT_ONE_TIME_CODE_TTL_SECS: u64 = 300;
+
+/// Plafond de lecture d'un fichier de configuration TOML (`256 KiB`).
+pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
+
+/// Plafond de lecture d'un fichier secret (`64 KiB`).
+pub const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+
+/// Plafond de lecture d'un certificat ou bundle PEM public (`1 MiB`).
+pub const MAX_PUBLIC_PEM_FILE_BYTES: usize = 1024 * 1024;
+
+/// Profil d'authentification configuré sur `unleash-web` (`ADR-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// Aucune authentification applicative (loopback local par défaut, ou distant opt-in explicite).
+    #[default]
+    None,
+    /// Code unique à haute entropie (`>= 128 bits`) généré au démarrage.
+    OneTimeCode,
+    /// Identifiant et mot de passe vérifié par hash Argon2id en temps constant.
+    Password,
+    /// SSO OIDC Authorization Code + PKCE S256 (ex. Keycloak, mode BFF).
+    Oidc,
+    /// Identité déléguée par un reverse proxy appartenant à `trusted_proxies`.
+    TrustedProxy,
+}
+
+impl AuthMode {
+    /// Retourne la représentation canonique `snake_case` échangée sur `/api/v1/auth/status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OneTimeCode => "one_time_code",
+            Self::Password => "password",
+            Self::Oidc => "oidc",
+            Self::TrustedProxy => "trusted_proxy",
+        }
+    }
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthMode {
+    type Err = WebError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "none" => Ok(Self::None),
+            "one_time_code" => Ok(Self::OneTimeCode),
+            "password" => Ok(Self::Password),
+            "oidc" => Ok(Self::Oidc),
+            "trusted_proxy" => Ok(Self::TrustedProxy),
+            other => Err(WebError::Config(format!(
+                "auth_mode inconnu `{other}` (attendu : none, one_time_code, password, oidc, trusted_proxy)"
+            ))),
+        }
+    }
+}
+
+/// Enveloppe racine du fichier TOML (`[web]`), alignée sur `deploy/web/unleash-web.example.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfigFile {
+    /// Section `[web]` unique.
+    pub web: WebConfig,
+}
+
+/// Configuration principale de l'hôte Web distant `unleash-web`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Adresse d'écoute TCP (défaut : `127.0.0.1:7432`).
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: SocketAddr,
+    /// Origine publique canonique (`https://hote[:port]`, obligatoire hors loopback).
+    #[serde(default)]
+    pub public_origin: Option<String>,
+    /// Répertoire des assets compilés `apps/gui-renderer/dist`.
+    #[serde(default)]
+    pub dist_dir: Option<PathBuf>,
+    /// Profil d'authentification actif (défaut : `none`).
+    #[serde(default)]
+    pub auth_mode: AuthMode,
+    /// Opt-in explicite requis si `auth_mode = "none"` hors loopback.
+    #[serde(default)]
+    pub allow_unauthenticated_remote: bool,
+    /// Opt-in explicite autorisant HTTP clair hors loopback (désactivé par défaut).
+    #[serde(default)]
+    pub allow_insecure_http_remote: bool,
+    /// Opt-in explicite activant `/api/v1/secrets/import-write-only` (HTTPS + `oidc`/`password` uniquement).
+    #[serde(default)]
+    pub allow_web_secret_write_only: bool,
+    /// Plages CIDR des reverse proxies approuvés (`X-Forwarded-*`).
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<IpNet>,
+    /// Durée de vie maximale absolue d'une session authentifiée (`60..=604800`, défaut `28800`).
+    #[serde(default = "default_session_ttl_secs")]
+    pub session_ttl_secs: u64,
+    /// Délai maximal d'inactivité d'une session (`60..=session_ttl_secs`, défaut `3600`).
+    #[serde(default = "default_session_idle_timeout_secs")]
+    pub session_idle_timeout_secs: u64,
+    /// Plafond de flux SSE simultanés par session (`1..=64`, défaut `8`).
+    #[serde(default = "default_max_concurrent_sse_per_session")]
+    pub max_concurrent_sse_per_session: usize,
+    /// Plafond global de flux SSE simultanés (`1..=1024`, défaut `64`).
+    #[serde(default = "default_max_concurrent_sse_global")]
+    pub max_concurrent_sse_global: usize,
+    /// Configuration TLS native optionnelle (`rustls`).
+    #[serde(default)]
+    pub tls: Option<WebTlsConfig>,
+    /// Sous-sections d'authentification (`[web.auth.*]`).
+    #[serde(default)]
+    pub auth: WebAuthConfig,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            public_origin: None,
+            dist_dir: None,
+            auth_mode: AuthMode::None,
+            allow_unauthenticated_remote: false,
+            allow_insecure_http_remote: false,
+            allow_web_secret_write_only: false,
+            trusted_proxies: default_trusted_proxies(),
+            session_ttl_secs: default_session_ttl_secs(),
+            session_idle_timeout_secs: default_session_idle_timeout_secs(),
+            max_concurrent_sse_per_session: default_max_concurrent_sse_per_session(),
+            max_concurrent_sse_global: default_max_concurrent_sse_global(),
+            tls: None,
+            auth: WebAuthConfig::default(),
+        }
+    }
+}
+
+/// Configuration TLS native (`[web.tls]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTlsConfig {
+    /// Chemin du certificat feuille + chaîne PEM.
+    pub cert_file: PathBuf,
+    /// Chemin de la clé privée PEM (permissions restrictives `0600`/`0400`/`0440`).
+    pub key_file: PathBuf,
+}
+
+impl fmt::Debug for WebTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebTlsConfig")
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &"<REDACTED_PATH>")
+            .finish()
+    }
+}
+
+/// Sous-sections d'authentification (`[web.auth]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthConfig {
+    /// Profil OIDC / SSO Keycloak (`[web.auth.oidc]`).
+    #[serde(default)]
+    pub oidc: Option<OidcAuthConfig>,
+    /// Profil mot de passe Argon2id (`[web.auth.password]`).
+    #[serde(default)]
+    pub password: Option<PasswordAuthConfig>,
+    /// Profil code unique (`[web.auth.one_time_code]`).
+    #[serde(default)]
+    pub one_time_code: Option<OneTimeCodeConfig>,
+    /// Profil reverse proxy authentifiant (`[web.auth.trusted_proxy]`).
+    #[serde(default)]
+    pub trusted_proxy: Option<TrustedProxyConfig>,
+}
+
+/// Configuration du profil OIDC (`[web.auth.oidc]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcAuthConfig {
+    /// URL exacte de l'issuer OIDC (`https://...`).
+    pub issuer_url: String,
+    /// Identifiant du client OIDC (`client_id`).
+    pub client_id: String,
+    /// Chemin optionnel vers le secret client (permissions restrictives ; omis si client public PKCE).
+    #[serde(default)]
+    pub client_secret_file: Option<PathBuf>,
+    /// Bundle PEM optionnel d'AC publique pour PKI interne.
+    #[serde(default)]
+    pub ca_cert_file: Option<PathBuf>,
+    /// Scopes OIDC demandés (défaut : `["openid", "profile", "email"]`).
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// Liste blanche optionnelle de rôles/groupes autorisés (fail-closed si non vide).
+    #[serde(default)]
+    pub allowed_roles: Vec<String>,
+    /// Liste blanche optionnelle de sujets (`sub` ou `email` vérifié, fail-closed si non vide).
+    #[serde(default)]
+    pub allowed_subjects: Vec<String>,
+}
+
+impl fmt::Debug for OidcAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcAuthConfig")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret_file",
+                &self.client_secret_file.as_ref().map(|_| "<REDACTED_PATH>"),
+            )
+            .field("ca_cert_file", &self.ca_cert_file)
+            .field("scopes", &self.scopes)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("allowed_subjects", &self.allowed_subjects)
+            .finish()
+    }
+}
+
+/// Configuration du profil mot de passe Argon2id (`[web.auth.password]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordAuthConfig {
+    /// Nom d'utilisateur attendu (jamais de mot de passe en clair dans la configuration).
+    pub username: String,
+    /// Fichier confiné contenant exclusivement la chaîne PHC Argon2id (`$argon2id$...`).
+    pub password_hash_file: PathBuf,
+}
+
+impl fmt::Debug for PasswordAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordAuthConfig")
+            .field("username", &self.username)
+            .field("password_hash_file", &"<REDACTED_PATH>")
+            .finish()
+    }
+}
+
+/// Configuration du profil code unique (`[web.auth.one_time_code]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneTimeCodeConfig {
+    /// Durée de validité du code unique en secondes (défaut : `300`).
+    #[serde(default = "default_one_time_code_ttl_secs")]
+    pub code_ttl_secs: u64,
+    /// Invalide immédiatement le code après un premier échange réussi (défaut : `true`).
+    #[serde(default = "default_true")]
+    pub single_use: bool,
+    /// Fichier optionnel écrit en mode `0600` pour transmettre le code unique hors logs.
+    #[serde(default)]
+    pub output_file: Option<PathBuf>,
+}
+
+impl Default for OneTimeCodeConfig {
+    fn default() -> Self {
+        Self {
+            code_ttl_secs: default_one_time_code_ttl_secs(),
+            single_use: true,
+            output_file: None,
+        }
+    }
+}
+
+/// Configuration du profil reverse proxy authentifiant (`[web.auth.trusted_proxy]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedProxyConfig {
+    /// En-tête HTTP portant l'utilisateur authentifié par le frontal (défaut : `X-Forwarded-User`).
+    #[serde(default = "default_user_header")]
+    pub user_header: String,
+    /// En-tête HTTP optionnel portant la liste des groupes (défaut : `X-Forwarded-Groups`).
+    #[serde(default = "default_groups_header")]
+    pub groups_header: Option<String>,
+    /// Groupe obligatoire si configuré (fail-closed).
+    #[serde(default)]
+    pub required_group: Option<String>,
+}
+
+impl Default for TrustedProxyConfig {
+    fn default() -> Self {
+        Self {
+            user_header: default_user_header(),
+            groups_header: default_groups_header(),
+            required_group: None,
+        }
+    }
+}
+
+/// Origine HTTP/HTTPS normalisée et validée (sans userinfo, chemin, query ni fragment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedOrigin {
+    /// Schéma (`"https"` ou `"http"`).
+    pub scheme: String,
+    /// Hôte en minuscules (IPv6 entre crochets tels que retournés par `url::Url::host_str`).
+    pub host: String,
+    /// Port effectif (`443` pour `https`, `80` pour `http`, ou port explicite).
+    pub port: u16,
+    /// Représentation canonique `<scheme>://<host>[:<port_non_defaut>]`.
+    pub serialized: String,
+}
+
+impl NormalizedOrigin {
+    /// Parse et valide une origine stricte (`scheme://host[:port]` sans chemin/query/fragment/userinfo).
+    ///
+    /// # Errors
+    /// Retourne [`WebError::Config`] si l'origine est malformée ou enfreint la politique schéma.
+    pub fn parse(raw: &str, allow_http: bool) -> Result<Self, WebError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.ends_with('/')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.contains(['?', '#'])
+        {
+            return Err(WebError::Config(format!(
+                "public_origin invalide `{trimmed}` (attendu scheme://hote[:port] sans slash final, chemin, query ni fragment)"
+            )));
+        }
+        let parsed = Url::parse(trimmed).map_err(|err| {
+            WebError::Config(format!("public_origin invalide `{trimmed}` : {err}"))
+        })?;
+        let scheme = parsed.scheme();
+        if scheme != "https" && !(allow_http && scheme == "http") {
+            return Err(WebError::Config(format!(
+                "public_origin `{trimmed}` doit utiliser https://"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(WebError::Config(String::from(
+                "public_origin ne doit jamais contenir d'identifiants (userinfo)",
+            )));
+        }
+        if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(WebError::Config(format!(
+                "public_origin `{trimmed}` ne doit contenir ni chemin, ni query, ni fragment"
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| WebError::Config(format!("public_origin `{trimmed}` sans hôte valide")))?
+            .to_ascii_lowercase();
+        let port = parsed.port_or_known_default().ok_or_else(|| {
+            WebError::Config(format!("public_origin `{trimmed}` sans port résoluble"))
+        })?;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let serialized = if port == default_port {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        Ok(Self {
+            scheme: scheme.to_owned(),
+            host,
+            port,
+            serialized,
+        })
+    }
+
+    /// Indique si l'origine utilise le schéma `https`.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.scheme == "https"
+    }
+
+    /// Vérifie si une valeur d'en-tête HTTP `Host` correspond exactement à cette origine.
+    #[must_use]
+    pub fn matches_host_header(&self, host_header: &str) -> bool {
+        let trimmed = host_header.trim();
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        let with_port = format!("{}:{}", self.host, self.port);
+        if trimmed.eq_ignore_ascii_case(&with_port) {
+            return true;
+        }
+        self.port == default_port && trimmed.eq_ignore_ascii_case(&self.host)
+    }
+}
+
+/// Secrets et matériels validés et chargés en mémoire protégée au démarrage.
+pub struct ValidatedConfig {
+    /// Configuration validée.
+    pub config: WebConfig,
+    /// Origine publique normalisée lorsqu'elle est fournie.
+    pub public_origin: Option<NormalizedOrigin>,
+    /// Répertoire d'assets statiques résolu (si existant ou configuré explicitement).
+    pub dist_dir: Option<PathBuf>,
+    /// Indique si le serveur est exposé hors loopback ou configuré avec une origine publique distante.
+    pub remote_mode: bool,
+    /// Indique si HTTPS est obligatoire pour les requêtes API et cookies de session.
+    pub https_required: bool,
+    /// Matériel TLS chargé si `[web.tls]` est configuré.
+    pub tls_material: Option<LoadedTlsMaterial>,
+    /// Hash Argon2id chargé et validé si `auth_mode == AuthMode::Password`.
+    pub password_hash: Option<Zeroizing<String>>,
+    /// Secret client OIDC chargé si `auth_mode == AuthMode::Oidc` et `client_secret_file` renseigné.
+    pub oidc_client_secret: Option<Zeroizing<String>>,
+    /// Bundle CA PEM OIDC chargé si `auth_mode == AuthMode::Oidc` et `ca_cert_file` renseigné.
+    pub oidc_ca_pem: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for ValidatedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedConfig")
+            .field("config", &self.config)
+            .field("public_origin", &self.public_origin)
+            .field("dist_dir", &self.dist_dir)
+            .field("remote_mode", &self.remote_mode)
+            .field("https_required", &self.https_required)
+            .field("tls_configured", &self.tls_material.is_some())
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "oidc_client_secret",
+                &self.oidc_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oidc_ca_configured", &self.oidc_ca_pem.is_some())
+            .finish()
+    }
+}
+
+/// Certificat et clé privée TLS chargés en mémoire protégée.
+pub struct LoadedTlsMaterial {
+    /// Chaîne de certificats PEM.
+    pub cert_pem: Vec<u8>,
+    /// Clé privée PEM dans un tampon zéroïsé.
+    pub key_pem: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for LoadedTlsMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedTlsMaterial")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl WebConfig {
+    /// Charge et désérialise strictement un fichier TOML `[web]` (refuse `.claude/` et tout champ inconnu).
+    ///
+    /// # Errors
+    /// Retourne [`WebError::Platform`] ou [`WebError::Config`] si le fichier est interdit, trop
+    /// volumineux, illisible ou non conforme au schéma fermé `[web]`.
+    pub fn load_from_file(path: &Path) -> Result<Self, WebError> {
+        assert_not_under_claude(path)?;
+        let raw = read_bounded_public_bytes(path, MAX_CONFIG_FILE_BYTES, "config")?;
+        let text = String::from_utf8(raw).map_err(|_| {
+            WebError::Config(String::from(
+                "le fichier de configuration TOML n'est pas en UTF-8 valide",
+            ))
+        })?;
+        let parsed: WebConfigFile = toml::from_str(&text)
+            .map_err(|err| WebError::Config(format!("TOML [web] invalide : {err}")))?;
+        Ok(parsed.web)
+    }
+
+    /// Valide la configuration en mode fail-closed et charge en mémoire protégée les matériels requis.
+    ///
+    /// # Errors
+    /// Retourne [`WebError`] dès qu'une règle de sécurité, borne ou permission échoue.
+    pub fn validate(self) -> Result<ValidatedConfig, WebError> {
+        self.validate_no_claude_paths()?;
+        self.validate_numeric_bounds()?;
+
+        let is_loopback_bind = self.listen_addr.ip().is_loopback();
+
+        // 1. Validation de `public_origin` (obligatoire hors loopback ; HTTPS requis dès que
+        //    l'écoute ou l'origine est distante, sauf opt-in explicite `allow_insecure_http_remote`).
+        let public_origin = if let Some(raw) = &self.public_origin {
+            let parsed = NormalizedOrigin::parse(raw, true)?;
+            if !parsed.is_https()
+                && (!is_loopback_bind || !is_loopback_host(&parsed.host))
+                && !self.allow_insecure_http_remote
+            {
+                return Err(WebError::Config(format!(
+                    "public_origin `{}` doit utiliser https:// pour une exposition distante (sauf allow_insecure_http_remote = true)",
+                    parsed.serialized
+                )));
+            }
+            Some(parsed)
+        } else {
+            if !is_loopback_bind {
+                return Err(WebError::Config(String::from(
+                    "public_origin (https://...) est obligatoire lors d'une exposition hors loopback",
+                )));
+            }
+            None
+        };
+
+        let remote_mode = !is_loopback_bind
+            || public_origin
+                .as_ref()
+                .is_some_and(|o| !is_loopback_host(&o.host));
+
+        // 2. Politique `auth_mode == None` en mode distant (écoute non loopback ou `public_origin` distant).
+        if remote_mode && self.auth_mode == AuthMode::None && !self.allow_unauthenticated_remote {
+            return Err(WebError::Config(String::from(
+                "auth_mode = \"none\" est refusé en mode distant sans allow_unauthenticated_remote = true",
+            )));
+        }
+
+        // 3. Transport HTTPS requis en mode distant sauf opt-in explicite.
+        let has_https_transport = self.tls.is_some() || !self.trusted_proxies.is_empty();
+        if remote_mode && !has_https_transport && !self.allow_insecure_http_remote {
+            return Err(WebError::Config(String::from(
+                "exposition distante refusée sans [web.tls] ni trusted_proxies configurés (HTTPS obligatoire)",
+            )));
+        }
+
+        let https_required = (remote_mode && !self.allow_insecure_http_remote)
+            || self.tls.is_some()
+            || public_origin
+                .as_ref()
+                .is_some_and(|o| o.is_https() && !self.allow_insecure_http_remote);
+
+        // 4. Politique `allow_web_secret_write_only` (HTTPS + auth forte OIDC ou Password uniquement).
+        if self.allow_web_secret_write_only {
+            if !matches!(self.auth_mode, AuthMode::Oidc | AuthMode::Password) {
+                return Err(WebError::Config(String::from(
+                    "allow_web_secret_write_only = true exige une authentification forte (oidc ou password)",
+                )));
+            }
+            let https_guaranteed = !self.allow_insecure_http_remote
+                && (self.tls.is_some()
+                    || (!self.trusted_proxies.is_empty()
+                        && public_origin
+                            .as_ref()
+                            .is_some_and(NormalizedOrigin::is_https)));
+            if !https_guaranteed {
+                return Err(WebError::Config(String::from(
+                    "allow_web_secret_write_only = true exige HTTPS obligatoire ([web.tls] ou public_origin https:// derrière trusted_proxies, sans allow_insecure_http_remote)",
+                )));
+            }
+        }
+
+        // 5. Validation et chargement du matériel TLS natif si configuré.
+        let tls_material = if let Some(ref tls) = self.tls {
+            let cert_pem = read_bounded_public_bytes(
+                &tls.cert_file,
+                MAX_PUBLIC_PEM_FILE_BYTES,
+                "tls.cert_file",
+            )?;
+            let key_pem =
+                read_confined_secret_bytes(&tls.key_file, "tls.key_file", MAX_SECRET_FILE_BYTES)?;
+            Some(LoadedTlsMaterial { cert_pem, key_pem })
+        } else {
+            None
+        };
+
+        // 6. Validation du mode d'authentification actif et lecture des secrets requis.
+        let auth_secrets = self.validate_active_auth()?;
+
+        // 7. Résolution de `dist_dir` (défaut `./apps/gui-renderer/dist` si présent).
+        let dist_dir = if let Some(path) = &self.dist_dir {
+            Some(path.clone())
+        } else {
+            let candidate = PathBuf::from("apps/gui-renderer/dist");
+            candidate.is_dir().then_some(candidate)
+        };
+
+        Ok(ValidatedConfig {
+            config: self,
+            public_origin,
+            dist_dir,
+            remote_mode,
+            https_required,
+            tls_material,
+            password_hash: auth_secrets.password_hash,
+            oidc_client_secret: auth_secrets.oidc_client_secret,
+            oidc_ca_pem: auth_secrets.oidc_ca_pem,
+        })
+    }
+
+    fn validate_no_claude_paths(&self) -> Result<(), WebError> {
+        if let Some(ref p) = self.dist_dir {
+            assert_not_under_claude(p)?;
+        }
+        if let Some(ref tls) = self.tls {
+            assert_not_under_claude(&tls.cert_file)?;
+            assert_not_under_claude(&tls.key_file)?;
+        }
+        if let Some(ref pw) = self.auth.password {
+            assert_not_under_claude(&pw.password_hash_file)?;
+        }
+        if let Some(ref oidc) = self.auth.oidc {
+            if let Some(ref secret) = oidc.client_secret_file {
+                assert_not_under_claude(secret)?;
+            }
+            if let Some(ref ca) = oidc.ca_cert_file {
+                assert_not_under_claude(ca)?;
+            }
+        }
+        if let Some(ref otp) = self.auth.one_time_code
+            && let Some(ref out) = otp.output_file
+        {
+            assert_not_under_claude(out)?;
+        }
+        Ok(())
+    }
+
+    fn validate_numeric_bounds(&self) -> Result<(), WebError> {
+        if !(MIN_SESSION_TTL_SECS..=MAX_SESSION_TTL_SECS).contains(&self.session_ttl_secs) {
+            return Err(WebError::Config(format!(
+                "session_ttl_secs={} hors bornes ({MIN_SESSION_TTL_SECS}..={MAX_SESSION_TTL_SECS})",
+                self.session_ttl_secs
+            )));
+        }
+        if !(MIN_SESSION_IDLE_TIMEOUT_SECS..=self.session_ttl_secs)
+            .contains(&self.session_idle_timeout_secs)
+        {
+            return Err(WebError::Config(format!(
+                "session_idle_timeout_secs={} hors bornes ({MIN_SESSION_IDLE_TIMEOUT_SECS}..={})",
+                self.session_idle_timeout_secs, self.session_ttl_secs
+            )));
+        }
+        if !(1..=MAX_CONCURRENT_SSE_PER_SESSION_LIMIT)
+            .contains(&self.max_concurrent_sse_per_session)
+        {
+            return Err(WebError::Config(format!(
+                "max_concurrent_sse_per_session={} hors bornes (1..={MAX_CONCURRENT_SSE_PER_SESSION_LIMIT})",
+                self.max_concurrent_sse_per_session
+            )));
+        }
+        if !(1..=MAX_CONCURRENT_SSE_GLOBAL_LIMIT).contains(&self.max_concurrent_sse_global) {
+            return Err(WebError::Config(format!(
+                "max_concurrent_sse_global={} hors bornes (1..={MAX_CONCURRENT_SSE_GLOBAL_LIMIT})",
+                self.max_concurrent_sse_global
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_active_auth(&self) -> Result<LoadedAuthSecrets, WebError> {
+        match self.auth_mode {
+            AuthMode::None => Ok(LoadedAuthSecrets::default()),
+            AuthMode::OneTimeCode => {
+                if let Some(ref otp) = self.auth.one_time_code
+                    && !(1..=86_400).contains(&otp.code_ttl_secs)
+                {
+                    return Err(WebError::Config(format!(
+                        "one_time_code.code_ttl_secs={} hors bornes (1..=86400)",
+                        otp.code_ttl_secs
+                    )));
+                }
+                Ok(LoadedAuthSecrets::default())
+            }
+            AuthMode::Password => {
+                let pw = self.auth.password.as_ref().ok_or_else(|| {
+                    WebError::Config(String::from(
+                        "auth_mode = \"password\" requiert la section [web.auth.password]",
+                    ))
+                })?;
+                if pw.username.trim().is_empty()
+                    || pw.username.trim() != pw.username
+                    || pw.username.len() > 128
+                    || pw
+                        .username
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(WebError::Config(String::from(
+                        "auth.password.username invalide (non vide, <= 128 octets, sans contrôle ni espace)",
+                    )));
+                }
+                let hash = read_confined_secret_string(
+                    &pw.password_hash_file,
+                    "auth.password.password_hash_file",
+                )?;
+                validate_argon2id_phc(&hash)?;
+                Ok(LoadedAuthSecrets {
+                    password_hash: Some(hash),
+                    ..LoadedAuthSecrets::default()
+                })
+            }
+            AuthMode::Oidc => self.validate_oidc_auth(),
+            AuthMode::TrustedProxy => self.validate_trusted_proxy_auth(),
+        }
+    }
+
+    fn validate_oidc_auth(&self) -> Result<LoadedAuthSecrets, WebError> {
+        let oidc = self.auth.oidc.as_ref().ok_or_else(|| {
+            WebError::Config(String::from(
+                "auth_mode = \"oidc\" requiert la section [web.auth.oidc]",
+            ))
+        })?;
+        validate_oidc_issuer_url(&oidc.issuer_url)?;
+        if oidc.client_id.trim().is_empty()
+            || oidc.client_id.len() > 256
+            || oidc.client_id.chars().any(char::is_control)
+        {
+            return Err(WebError::Config(String::from(
+                "auth.oidc.client_id invalide",
+            )));
+        }
+        if !oidc.scopes.iter().any(|s| s == "openid") {
+            return Err(WebError::Config(String::from(
+                "auth.oidc.scopes doit contenir \"openid\"",
+            )));
+        }
+        let secret = match &oidc.client_secret_file {
+            Some(path) => Some(read_confined_secret_string(
+                path,
+                "auth.oidc.client_secret_file",
+            )?),
+            None => None,
+        };
+        let ca_pem = match &oidc.ca_cert_file {
+            Some(path) => Some(read_bounded_public_bytes(
+                path,
+                MAX_PUBLIC_PEM_FILE_BYTES,
+                "auth.oidc.ca_cert_file",
+            )?),
+            None => None,
+        };
+        Ok(LoadedAuthSecrets {
+            oidc_client_secret: secret,
+            oidc_ca_pem: ca_pem,
+            ..LoadedAuthSecrets::default()
+        })
+    }
+
+    fn validate_trusted_proxy_auth(&self) -> Result<LoadedAuthSecrets, WebError> {
+        if self.trusted_proxies.is_empty() {
+            return Err(WebError::Config(String::from(
+                "auth_mode = \"trusted_proxy\" requiert au moins un CIDR dans trusted_proxies",
+            )));
+        }
+        let tp = self.auth.trusted_proxy.clone().unwrap_or_default();
+        HeaderName::from_bytes(tp.user_header.as_bytes()).map_err(|_| {
+            WebError::Config(format!(
+                "auth.trusted_proxy.user_header invalide `{}`",
+                tp.user_header
+            ))
+        })?;
+        if let Some(ref groups_hdr) = tp.groups_header {
+            HeaderName::from_bytes(groups_hdr.as_bytes()).map_err(|_| {
+                WebError::Config(format!(
+                    "auth.trusted_proxy.groups_header invalide `{groups_hdr}`"
+                ))
+            })?;
+        }
+        Ok(LoadedAuthSecrets::default())
+    }
+}
+
+#[derive(Default)]
+struct LoadedAuthSecrets {
+    password_hash: Option<Zeroizing<String>>,
+    oidc_client_secret: Option<Zeroizing<String>>,
+    oidc_ca_pem: Option<Vec<u8>>,
+}
+
+fn default_listen_addr() -> SocketAddr {
+    DEFAULT_LISTEN_ADDR
+}
+
+fn default_trusted_proxies() -> Vec<IpNet> {
+    vec![
+        IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ]
+}
+
+const fn default_session_ttl_secs() -> u64 {
+    DEFAULT_SESSION_TTL_SECS
+}
+
+const fn default_session_idle_timeout_secs() -> u64 {
+    DEFAULT_SESSION_IDLE_TIMEOUT_SECS
+}
+
+const fn default_max_concurrent_sse_per_session() -> usize {
+    DEFAULT_MAX_CONCURRENT_SSE_PER_SESSION
+}
+
+const fn default_max_concurrent_sse_global() -> usize {
+    DEFAULT_MAX_CONCURRENT_SSE_GLOBAL
+}
+
+const fn default_one_time_code_ttl_secs() -> u64 {
+    DEFAULT_ONE_TIME_CODE_TTL_SECS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec![
+        String::from("openid"),
+        String::from("profile"),
+        String::from("email"),
+    ]
+}
+
+fn default_user_header() -> String {
+    String::from("X-Forwarded-User")
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Signature imposée par #[serde(default = ...)] sur Option<String>"
+)]
+fn default_groups_header() -> Option<String> {
+    Some(String::from("X-Forwarded-Groups"))
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1"
+}
+
+fn validate_argon2id_phc(phc: &str) -> Result<(), WebError> {
+    let parsed = PasswordHash::new(phc).map_err(|_| WebError::SecretFile {
+        field: "auth.password.password_hash_file",
+        reason: String::from(
+            "chaîne PHC invalide (attendu un hash Argon2id au format $argon2id$...)",
+        ),
+    })?;
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
+        return Err(WebError::SecretFile {
+            field: "auth.password.password_hash_file",
+            reason: String::from("algorithme refusé : seul Argon2id ($argon2id$) est accepté"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_oidc_issuer_url(raw: &str) -> Result<(), WebError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(WebError::Config(String::from(
+            "auth.oidc.issuer_url vide ou contenant des caractères de contrôle",
+        )));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| WebError::Config(format!("auth.oidc.issuer_url invalide : {err}")))?;
+    if parsed.scheme() != "https" {
+        return Err(WebError::Config(String::from(
+            "auth.oidc.issuer_url doit utiliser strictement https://",
+        )));
+    }
+    if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(WebError::Config(String::from(
+            "auth.oidc.issuer_url ne doit pas contenir d'identifiants, query ou fragment",
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_public_bytes(
+    path: &Path,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<Vec<u8>, WebError> {
+    assert_not_under_claude(path)?;
+    let file = File::open(path)
+        .map_err(|err| WebError::Config(format!("impossible d'ouvrir `{field}` : {err}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| WebError::Config(format!("impossible d'inspecter `{field}` : {err}")))?;
+    if !meta.is_file() {
+        return Err(WebError::Config(format!(
+            "`{field}` doit désigner un fichier régulier"
+        )));
+    }
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| WebError::Config(format!("lecture de `{field}` impossible : {err}")))?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return Err(WebError::Config(format!(
+            "`{field}` vide ou supérieur à {max_bytes} octets"
+        )));
+    }
+    Ok(buf)
+}
+
+/// Lit un fichier secret confiné en UTF-8 dans un tampon [`Zeroizing<String>`].
+///
+/// Refuse tout chemin sous `.claude/` (`INV-046`), toute traversée `..`, tout lien symbolique
+/// sortant du répertoire de montage (tout en supportant les montages Kubernetes `..data/`),
+/// tout bit de permission `group-write` ou `other` (`mode & 0o037 != 0`), et toute taille > 64 KiB.
+///
+/// # Errors
+/// Retourne [`WebError::Platform`] ou [`WebError::SecretFile`] si le fichier ne satisfait pas
+/// les exigences de confinement ou d'encodage.
+pub fn read_confined_secret_string(
+    path: &Path,
+    field: &'static str,
+) -> Result<Zeroizing<String>, WebError> {
+    let raw = read_confined_secret_bytes(path, field, MAX_SECRET_FILE_BYTES)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| WebError::SecretFile {
+        field,
+        reason: String::from("encodage UTF-8 invalide"),
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("fichier secret vide"),
+        });
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+/// Lit un fichier secret confiné en octets dans un tampon [`Zeroizing<Vec<u8>>`].
+///
+/// # Errors
+/// Retourne [`WebError::Platform`] ou [`WebError::SecretFile`] en cas de violation de confinement
+/// ou de permissions.
+pub fn read_confined_secret_bytes(
+    path: &Path,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, WebError> {
+    assert_not_under_claude(path)?;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("traversée de chemin `..` interdite"),
+        });
+    }
+    let file_name = path.file_name().ok_or_else(|| WebError::SecretFile {
+        field,
+        reason: String::from("nom de fichier secret absent"),
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    {
+        read_confined_secret_bytes_unix(parent, file_name, path, field, max_bytes)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, file_name);
+        let bytes = read_bounded_public_bytes(path, max_bytes, field)?;
+        Ok(Zeroizing::new(bytes))
+    }
+}
+
+#[cfg(unix)]
+fn read_confined_secret_bytes_unix(
+    parent: &Path,
+    file_name: &OsStr,
+    full_path: &Path,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, WebError> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!(
+            "répertoire parent inaccessible ou lien symbolique interdit : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let dir_stat = fstat(&dir_fd).map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!(
+            "fstat du répertoire parent impossible : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let expected_uid = unleash_platform::effective_uid();
+    if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+        || (dir_stat.st_uid != expected_uid && dir_stat.st_uid != 0)
+    {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("répertoire parent invalide ou propriétaire non autorisé"),
+        });
+    }
+
+    let fd = open_confined_secret_fd(&dir_fd, parent, file_name, full_path, field)?;
+    let st = fstat(&fd).map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!("fstat impossible : {}", std::io::Error::from(err)),
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("doit désigner un fichier régulier"),
+        });
+    }
+    if st.st_nlink != 1 {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("liens matériels multiples refusés (nlink != 1)"),
+        });
+    }
+    if st.st_uid != expected_uid && st.st_uid != 0 {
+        return Err(WebError::SecretFile {
+            field,
+            reason: format!(
+                "propriétaire invalide (UID {} != {expected_uid}/0)",
+                st.st_uid
+            ),
+        });
+    }
+    let mode = raw_mode_to_u32(st.st_mode) & 0o7777;
+    if (mode & 0o7000) != 0 || (mode & 0o037) != 0 || (mode & 0o400) == 0 {
+        return Err(WebError::SecretFile {
+            field,
+            reason: format!(
+                "permissions trop permissives ({mode:04o}) : attendu mode restrictif (0600, 0400 ou 0440 ; mode & 0o037 == 0)"
+            ),
+        });
+    }
+    let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+    if st.st_size <= 0 || st.st_size > max_i64 {
+        return Err(WebError::SecretFile {
+            field,
+            reason: format!("taille invalide (attendu 1..={max_bytes} octets)"),
+        });
+    }
+
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    File::from(fd)
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| WebError::SecretFile {
+            field,
+            reason: format!("lecture impossible : {err}"),
+        })?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return Err(WebError::SecretFile {
+            field,
+            reason: format!("contenu vide ou supérieur à {max_bytes} octets"),
+        });
+    }
+    Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn raw_mode_to_u32(raw_mode: rustix::fs::RawMode) -> u32 {
+    raw_mode
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn raw_mode_to_u32(raw_mode: rustix::fs::RawMode) -> u32 {
+    u32::from(raw_mode)
+}
+
+#[cfg(target_os = "linux")]
+fn open_confined_secret_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    _parent: &Path,
+    file_name: &OsStr,
+    _full_path: &Path,
+    field: &'static str,
+) -> Result<rustix::fd::OwnedFd, WebError> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+
+    openat2(
+        dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!(
+            "ouverture confinée openat2 refusée : {}",
+            std::io::Error::from(err)
+        ),
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_confined_secret_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    parent: &Path,
+    file_name: &OsStr,
+    full_path: &Path,
+    field: &'static str,
+) -> Result<rustix::fd::OwnedFd, WebError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let canon_parent = std::fs::canonicalize(parent).map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!("répertoire parent non résoluble : {err}"),
+    })?;
+    let canon_target = std::fs::canonicalize(full_path).map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!("chemin secret non résoluble : {err}"),
+    })?;
+    if !canon_target.starts_with(&canon_parent) {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("lien symbolique sortant du répertoire de montage refusé"),
+        });
+    }
+    let expected_meta =
+        std::fs::symlink_metadata(&canon_target).map_err(|err| WebError::SecretFile {
+            field,
+            reason: format!("stat impossible : {err}"),
+        })?;
+    let fd = openat(
+        dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!("ouverture openat refusée : {}", std::io::Error::from(err)),
+    })?;
+    let file = File::from(fd);
+    let actual_meta = file.metadata().map_err(|err| WebError::SecretFile {
+        field,
+        reason: format!("fstat après ouverture impossible : {err}"),
+    })?;
+    if actual_meta.dev() != expected_meta.dev() || actual_meta.ino() != expected_meta.ino() {
+        return Err(WebError::SecretFile {
+            field,
+            reason: String::from("changement concurrent du fichier secret détecté"),
+        });
+    }
+    Ok(rustix::fd::OwnedFd::from(file))
+}

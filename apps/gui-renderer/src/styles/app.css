@@ -55,8 +55,13 @@ body,
   color: var(--color-text-primary);
 }
 
-.app-shell:has(> .demo-mode-banner) {
+.app-shell:has(> .demo-mode-banner),
+.app-shell:has(> .remote-unauthenticated-banner) {
   grid-template-rows: auto auto 1fr auto;
+}
+
+.app-shell:has(> .demo-mode-banner):has(> .remote-unauthenticated-banner) {
+  grid-template-rows: auto auto auto 1fr auto;
 }
 
 [data-theme="dark"] {
@@ -1555,6 +1560,303 @@ body,
   background-color: var(--color-surface-subtle);
   color: var(--color-text-primary);
   font-size: 0.8125rem;
+}
+
+.remote-unauthenticated-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-danger);
+  background-color: color-mix(in srgb, var(--color-danger) 12%, var(--color-surface));
+  color: var(--color-text-primary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.remote-unauthenticated-banner svg {
+  color: var(--color-danger);
+  flex: none;
+}
+
+.remote-session-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+
+.remote-actor-badge {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: min(14rem, 40vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-logout-button {
+  min-height: 32px;
+  padding: 4px var(--space-2);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.remote-proxy-session-note {
+  font-size: 0.75rem;
+  line-height: 1.25;
+  color: var(--color-text-secondary);
+  white-space: normal;
+  min-width: 0;
+  max-width: min(12rem, 45vw);
+}
+
+.connection-remote-limits {
+  display: grid;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+}
+
+.connection-limits-list {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+  color: var(--color-text-secondary);
+}
+
+.connection-detail:has(.connection-remote-limits) {
+  width: min(21rem, calc(100vw - 24px));
+}
+
+/* Maîtrise de la largeur sur desktop intermédiaire (<= 1400 px, dont 1280 px) avec session distante */
+@media (max-width: 1400px) {
+  .app-shell:not([data-compact-nav="true"])
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls) {
+    grid-template-columns: var(--rail-width) minmax(13rem, 1fr) minmax(0, auto);
+    gap: var(--space-3);
+    padding-block: 6px;
+  }
+
+  .app-shell:not([data-compact-nav="true"])
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-context-v2 {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px 12px;
+    min-width: 0;
+  }
+
+  .app-shell:not([data-compact-nav="true"])
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-git-status {
+    grid-column: 1 / -1;
+    padding-bottom: 0;
+    min-width: 0;
+  }
+
+  .app-shell:not([data-compact-nav="true"])
+    > header.top-header.project-topbar:has(.remote-session-controls)
+    .shell-tools {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 4px;
+    max-width: 100%;
+  }
+
+  .app-shell:not([data-compact-nav="true"]) > header.top-header.project-topbar .remote-actor-badge {
+    max-width: 9rem;
+  }
+
+  .app-shell:not([data-compact-nav="true"])
+    > header.top-header.project-topbar
+    .remote-proxy-session-note {
+    white-space: normal;
+  }
+}
+
+/* Mode compact (<= 800 px : 768, 390, 320 px et zoom élevé) : zéro débordement horizontal */
+.app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls) {
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 6px;
+  row-gap: 6px;
+}
+
+.app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-identity {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-tools {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px 6px;
+}
+
+.app-shell[data-compact-nav="true"] .remote-session-controls {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.app-shell[data-compact-nav="true"] .remote-actor-badge {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: min(100%, 7.5rem);
+}
+
+.app-shell[data-compact-nav="true"] .remote-proxy-session-note {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 560px) {
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-identity {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-tools {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: stretch;
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-tools
+    > :last-child {
+    margin-inline-start: auto;
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+    .shell-context-v2 {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.remote-session-controls)
+    .connection-popover {
+    position: static;
+  }
+
+  .app-shell[data-compact-nav="true"]
+    > header.top-header.project-topbar:has(.remote-session-controls)
+    .connection-detail {
+    left: var(--space-2);
+    right: var(--space-2);
+    top: calc(100% + 4px);
+    width: auto;
+    min-width: 0;
+    max-width: calc(100vw - 16px);
+  }
+
+  .app-shell[data-compact-nav="true"] .remote-session-controls {
+    flex: 1 1 auto;
+  }
+
+  .app-shell[data-compact-nav="true"] .remote-logout-button {
+    max-width: 100%;
+    white-space: normal;
+  }
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-identity {
+  grid-column: 1 / -1;
+  grid-row: 1;
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-tools {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: stretch;
+  justify-content: flex-start;
+  width: 100%;
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-context-v2 {
+  grid-column: 1 / -1;
+  grid-row: 3;
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls)
+  .shell-tools
+  > :last-child {
+  margin-inline-start: auto;
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.remote-session-controls)
+  .connection-popover {
+  position: static;
+}
+
+html[data-ui-scale="200"]
+  .app-shell[data-compact-nav="true"]
+  > header.top-header.project-topbar:has(.remote-session-controls)
+  .connection-detail {
+  left: var(--space-2);
+  right: var(--space-2);
+  top: calc(100% + 4px);
+  width: auto;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+}
+
+html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] .remote-session-controls {
+  flex: 1 1 auto;
+}
+
+html[data-ui-scale="200"] .app-shell[data-compact-nav="true"] .remote-logout-button {
+  max-width: 100%;
+  white-space: normal;
 }
 
 /* Tabular numbers for counters, metrics, latencies, budgets and timestamps */

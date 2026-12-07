@@ -1,0 +1,625 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Modèle Kubernetes / AI-Guard Ingress pour une instance persistante H24
+# `unleashd` + `unleash-web` (ADR-27, aligné sur les conventions du dépôt
+# partenaire AI-Guard).
+#
+# Alignements clés avec AI-Guard :
+# 1. Séparation stricte des namespaces :
+#    - Ne JAMAIS déployer `unleash-web` dans `ai-guard-control` (quota `pods: "0"`,
+#      réservé aux ServiceAccounts des brokers).
+#    - Ne JAMAIS modifier un namespace worker `ai-guard-tenant-*` : AI-Guard exige
+#      qu'il ne contienne QUE `ai-guard-default-deny` (Ingress + Egress fermés) ;
+#      l'egress des workers reste strictement inchangé et jamais ouvert.
+#    - Déployer chaque sandbox persistante H24 Unleash (`INV-032` : 1 autorité =
+#      1 ledger) dans un namespace dédié (ici `ai-guard-unleash-web`, à instancier
+#      par tenant si besoin) avec Pod Security `restricted` épinglé à `v1.36`.
+# 2. Relais HTTP vs Ingress dédié :
+#    - Le relais `agentsandbox ingress` d'AI-Guard borne les corps à 256 Kio et les
+#      lectures à 5 s / 2 s (docs/operations.md) : il ne convient pas aux payloads
+#      1 MiB ni au flux SSE longue durée d'`unleash-web`. Utiliser cet Ingress
+#      frontal dédié (TLS + `proxy-body-size: 1m` + SSE sans buffering).
+# 3. Secrets hors dépôt et hors image :
+#    - Créer le Secret `unleash-web-auth-secrets` hors bande avant déploiement
+#      (cf. `deploy/web/README.md`). Il est monté uniquement dans `unleash-web`
+#      en lecture seule (`defaultMode: 256` en décimal, sans ambiguïté YAML 1.1/1.2).
+#    - Projection Kubernetes `Secret` avec `fsGroup: 1000` : Kubernetes expose les
+#      clés via un lien symbolique atomique `..data/<clé>` dont la cible reçoit le
+#      mode effectif `0440` (lisible par le groupe GID 1000, jamais world-readable).
+#      `unleash-web` prend en charge cette projection (comme `unleash-aifm-bootstrap`)
+#      tout en vérifiant la containment du lien dans le répertoire monté et en
+#      refusant toute permission world (`0o007`).
+#    - Mode strict alternatif `0400` sans symlink : si votre politique impose des
+#      fichiers réguliers strictement `0400`, ajouter un `initContainer` (même
+#      `securityContext` non-root) qui copie les fichiers du Secret vers un
+#      `emptyDir` (`medium: Memory`, `sizeLimit: 1Mi`) puis applique `chmod 0400`,
+#      et ne monter cet `emptyDir` en lecture seule que dans `unleash-web`.
+#    - `unleashd` n'a jamais accès à ces secrets d'auth Web, et `unleash-web`
+#      n'a jamais accès au volume SQLite d'`unleashd`.
+# 4. Vérification CNI :
+#    - Conformément à AI-Guard (`networkpolicy.yaml`), créer une `NetworkPolicy`
+#      ne prouve pas son application effective : observer l'enforcement du plugin
+#      CNI séparément avant exposition en production.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.36
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: v1.36
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: v1.36
+---
+# Aligne le ServiceAccount `default` du namespace sur la convention AI-Guard :
+# aucun montage automatique de jeton API Kubernetes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: unleash-web
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+automountServiceAccountToken: false
+---
+# Fermeture réseau par défaut (miroir de `ai-guard-default-deny` dans AI-Guard).
+# Bloque tout trafic Ingress et Egress non explicitement autorisé dans ce namespace.
+# L'egress des workers dans `ai-guard-tenant-*` reste totalement distinct et fermé.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-default-deny
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# NetworkPolicy STRICTEMENT INGRESS-ONLY vers `unleash-web` sur le port privé 7432,
+# depuis le seul pod contrôleur du namespace ingress frontal.
+# Aucune règle Egress n'est ouverte ici ; l'egress des workers reste inchangé / fermé.
+#
+# Note OIDC : `ai-guard-default-deny` ci-dessus coupe TOUT trafic Egress par défaut.
+# Lorsque `auth_mode = "oidc"`, `unleash-web` doit joindre l'IdP OIDC Keycloak
+# (discovery `.well-known/openid-configuration`, JWKS, échange de code) et le DNS
+# interne : décommenter et adapter la NetworkPolicy Egress bornée ci-dessous
+# (strictement limitée au seul pod/CIDR IdP sur TCP 443 + DNS interne UDP/TCP 53,
+# jamais d'accès Internet général et jamais appliquée aux namespaces `ai-guard-tenant-*`).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: unleash-web-ingress-only
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-web
+      app.kubernetes.io/component: remote-web-ui
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              # Adapter au nom exact du namespace de l'ingress frontal approuvé
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+              app.kubernetes.io/component: controller
+      ports:
+        - protocol: TCP
+          port: 7432
+# ---
+# # NetworkPolicy Egress OPTIONNELLE — à décommenter UNIQUEMENT lorsque
+# # `auth_mode = "oidc"` (sinon `ai-guard-default-deny` bloque l'accès à Keycloak
+# # et la résolution DNS). Adapter le CIDR ou le sélecteur de l'IdP Keycloak.
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+#   name: unleash-web-oidc-egress
+#   namespace: ai-guard-unleash-web
+#   labels:
+#     app.kubernetes.io/part-of: ai-guard
+#     app.kubernetes.io/name: unleash-web
+#     app.kubernetes.io/component: remote-web-ui
+# spec:
+#   podSelector:
+#     matchLabels:
+#       app.kubernetes.io/name: unleash-web
+#       app.kubernetes.io/component: remote-web-ui
+#   policyTypes:
+#     - Egress
+#   egress:
+#     # Résolution DNS interne strictement vers kube-dns / CoreDNS
+#     - to:
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: kube-system
+#           podSelector:
+#             matchLabels:
+#               k8s-app: kube-dns
+#       ports:
+#         - protocol: UDP
+#           port: 53
+#         - protocol: TCP
+#           port: 53
+#     # Trafic HTTPS strictement borné vers l'IdP OIDC Keycloak (remplacer par le
+#     # CIDR exact de l'IdP ou par un namespaceSelector/podSelector interne)
+#     - to:
+#         - ipBlock:
+#             cidr: 198.51.100.10/32
+#       ports:
+#         - protocol: TCP
+#           port: 443
+---
+# Configuration non secrète de `unleash-web` (les secrets restent exclusivement
+# dans le Secret `unleash-web-auth-secrets` monté en lecture seule 0400).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: unleash-web-config
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+data:
+  unleash-web.toml: |
+    [web]
+    listen_addr = "0.0.0.0:7432"
+    public_origin = "https://unleash.example.com"
+    dist_dir = "/usr/share/unleash-web/dist"
+    auth_mode = "oidc"
+    allow_unauthenticated_remote = false
+    allow_insecure_http_remote = false
+    allow_web_secret_write_only = false
+    # Adapter au CIDR réel des pods du contrôleur ingress frontal
+    trusted_proxies = ["10.244.0.0/16"]
+    session_ttl_secs = 28800
+    session_idle_timeout_secs = 3600
+    max_concurrent_sse_per_session = 8
+    max_concurrent_sse_global = 64
+
+    [web.auth.oidc]
+    issuer_url = "https://sso.example.com/realms/ovpt"
+    client_id = "unleash-web"
+    client_secret_file = "/run/secrets/unleash-web/unleash_oidc_client_secret"
+    # Décommenter si l'IdP utilise une PKI interne (monter l'AC publique seule) :
+    # ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"
+    scopes = ["openid", "profile", "email"]
+    allowed_roles = ["unleash-operator"]
+    allowed_subjects = []
+
+    [web.auth.password]
+    username = "admin"
+    password_hash_file = "/run/secrets/unleash-web/unleash_web_argon2.hash"
+
+    [web.auth.one_time_code]
+    code_ttl_secs = 300
+    single_use = true
+
+    [web.auth.trusted_proxy]
+    user_header = "X-Forwarded-User"
+    groups_header = "X-Forwarded-Groups"
+    required_group = "unleash-operator"
+---
+# Stockage durable exclusif du ledger SQLite de `unleashd` (INV-032).
+# Utiliser une StorageClass dédiée en mode `ReadWriteOncePod` (ex. `ai-guard-rwop`
+# ou classe équivalente de production) afin d'interdire tout écrivain concurrent.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unleashd-ledger-data
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  accessModes:
+    - ReadWriteOncePod
+  storageClassName: ai-guard-rwop
+  resources:
+    requests:
+      storage: 10Gi
+---
+# Déploiement mono-instance (`replicas: 1`, `strategy: Recreate`) d'une sandbox
+# persistante H24 :
+# - `unleashd` n'ouvre AUCUN port TCP ; il crée le sous-répertoire privé `0700`
+#   `/run/unleash/rdv` (`ensure_private_rendezvous_dir`, jamais la racine `0777`/
+#   `2775` de l'`emptyDir` `/run/unleash`), y expose son socket Unix `0600`
+#   `/run/unleash/rdv/daemon.sock` et détient seul le ledger SQLite.
+# - `unleash-web` écoute uniquement sur TCP 7432 interne, se connecte à `unleashd`
+#   via `UNLEASH_SOCKET_PATH=/run/unleash/rdv/daemon.sock` (et `--socket`), monte
+#   `unleash-web-auth-secrets` en lecture seule (projection K8s `..data/` `0440`
+#   ou `0400` strict via `initContainer`) et n'accède jamais au volume SQLite.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash-web
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-web
+      app.kubernetes.io/component: remote-web-ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: ai-guard
+        app.kubernetes.io/name: unleash-web
+        app.kubernetes.io/component: remote-web-ui
+    spec:
+      serviceAccountName: unleash-web
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Sous Kubernetes Linux, `fsGroup: 1000` applique le bit setgid (`S_ISGID`, `02775`)
+        # sur l'`emptyDir` `/run/unleash`. Un `mkdir` hérite alors de `S_ISGID` (`02700`),
+        # refusé fail-closed par `validate_rendezvous_dir` (`mode != 0700`). Cet initContainer
+        # crée `/run/unleash/rdv` et retire explicitement tout bit spécial (`u-s,g-s,o-t`)
+        # avant le démarrage d'`unleashd` (défense en profondeur en plus du `fchmod(0700)`
+        # d'`ensure_private_rendezvous_dir`).
+        - name: prepare-rendezvous-dir
+          # REMPLACER par une image POSIX minimale signée et son digest SHA-256 vérifié.
+          # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
+          image: registry.example.com/ovpt/busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - mkdir -p /run/unleash/rdv && chmod u=rwx,go=,u-s,g-s,o-t /run/unleash/rdv
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+              ephemeral-storage: 4Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+          volumeMounts:
+            - name: unleash-uds
+              mountPath: /run/unleash
+      containers:
+        - name: unleashd
+          # REMPLACER par l'image signée et son digest SHA-256 vérifié.
+          # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
+          image: registry.example.com/ovpt/unleashd@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          # Utilise un sous-répertoire dédié `/run/unleash/rdv` créé en mode `0700`
+          # par `ensure_private_rendezvous_dir` (jamais la racine `0777`/`2775` de
+          # l'`emptyDir` `/run/unleash`, qui serait refusée fail-closed au démarrage).
+          args:
+            - --data-root
+            - /var/lib/unleash/data
+            - --rendezvous-dir
+            - /run/unleash/rdv
+            - --foreground
+          # Répertoires utilisateur et XDG explicites compatibles avec
+          # `readOnlyRootFilesystem: true` (aucune écriture sur `/`).
+          env:
+            - name: HOME
+              value: /var/lib/unleash/home
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/unleash/config
+            - name: XDG_DATA_HOME
+              value: /var/lib/unleash/data
+            - name: XDG_STATE_HOME
+              value: /var/lib/unleash/state
+            - name: XDG_CACHE_HOME
+              value: /tmp/unleash-cache
+          # Aucun `ports:` déclaré : `unleashd` n'écoute jamais en TCP.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: unleashd-data
+              mountPath: /var/lib/unleash
+            - name: unleash-uds
+              mountPath: /run/unleash
+            - name: tmp-unleashd
+              mountPath: /tmp
+        - name: unleash-web
+          # REMPLACER par l'image signée et son digest SHA-256 vérifié.
+          # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
+          image: registry.example.com/ovpt/unleash-web@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          args:
+            - web
+            - serve
+            - --socket
+            - /run/unleash/rdv/daemon.sock
+            - --config
+            - /etc/unleash-web/unleash-web.toml
+          env:
+            - name: UNLEASH_SOCKET_PATH
+              value: /run/unleash/rdv/daemon.sock
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: http-web
+              containerPort: 7432
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+              ephemeral-storage: 64Mi
+          # Sondes sur `GET /api/v1/auth/status` avec en-tête `Host` canonique :
+          # endpoint de statut sans cookie (n'émet ni n'exige de cookie de session)
+          # qui répond `200` aux sondes locales kubelet avec en-tête `Host` valide,
+          # compatible avec la garde anti-DNS-rebinding et la politique HTTPS-only
+          # des cookies de session d'`unleash-web`.
+          readinessProbe:
+            httpGet:
+              path: /api/v1/auth/status
+              port: http-web
+              scheme: HTTP
+              httpHeaders:
+                - name: Host
+                  value: unleash.example.com
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/auth/status
+              port: http-web
+              scheme: HTTP
+              httpHeaders:
+                - name: Host
+                  value: unleash.example.com
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: web-config
+              mountPath: /etc/unleash-web
+              readOnly: true
+            - name: web-secrets
+              mountPath: /run/secrets/unleash-web
+              readOnly: true
+            - name: unleash-uds
+              mountPath: /run/unleash
+            - name: tmp-web
+              mountPath: /tmp
+      volumes:
+        - name: unleashd-data
+          persistentVolumeClaim:
+            claimName: unleashd-ledger-data
+        - name: web-config
+          configMap:
+            name: unleash-web-config
+            defaultMode: 292 # 0444 (lecture seule)
+        - name: web-secrets
+          secret:
+            # Secret provisionné hors bande (jamais dans le dépôt ni dans l'image) :
+            # contient `unleash_oidc_client_secret` et/ou `unleash_web_argon2.hash`.
+            # Note K8s : `defaultMode: 256` (0400) combiné à `fsGroup: 1000` produit
+            # des cibles `0440` derrière le lien symbolique `..data/` (pris en charge
+            # par `unleash-web` comme `unleash-aifm-bootstrap`, zéro bit world).
+            # Pour imposer un fichier régulier strict `0400` sans symlink, copier les
+            # secrets via un `initContainer` dans un `emptyDir` (`medium: Memory`)
+            # en `chmod 0400`.
+            secretName: unleash-web-auth-secrets
+            defaultMode: 256 # 0400 demandé (sans ambiguïté octale YAML 1.1/1.2 ; 0440 effectif avec fsGroup)
+            optional: false
+        - name: unleash-uds
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp-unleashd
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+        - name: tmp-web
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+# Service interne ClusterIP uniquement (jamais NodePort ni LoadBalancer).
+apiVersion: v1
+kind: Service
+metadata:
+  name: unleash-web
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+  ports:
+    - name: http-web
+      port: 7432
+      targetPort: http-web
+      protocol: TCP
+---
+# Ingress frontal standard (assets statiques, auth, 200 opérations PAR-*, markdown).
+#
+# Configuration requise au niveau du `ConfigMap` global `ingress-nginx-controller`
+# (ces clés NE sont PAS des annotations par objet `Ingress` dans ingress-nginx) :
+#   hsts: "true"
+#   hsts-max-age: "31536000"
+#   hsts-include-subdomains: "true"
+#   use-gzip: "true"
+#   # Exclure impérativement `text/event-stream` de `gzip-types` afin de ne jamais
+#   # compresser ni tamponner le flux SSE `/api/v1/events` :
+#   gzip-types: "application/javascript application/json text/css text/plain image/svg+xml"
+#
+# Note anti-spoofing : sur les clusters durcis où `allow-snippet-annotations` est
+# désactivé, configurer le ConfigMap `proxy-set-headers` du contrôleur ingress
+# pour écraser `X-Forwarded-User` et `X-Forwarded-Groups` à `""` (ou à la valeur
+# vérifiée d'un module d'authentification frontal).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: unleash-web
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - unleash.example.com
+      secretName: unleash-web-tls
+  rules:
+    - host: unleash.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: unleash-web
+                port:
+                  name: http-web
+---
+# Ingress dédié au flux temps réel SSE `/api/v1/events` :
+# désactive explicitement le buffering (`proxy-buffering: "off"`), le buffering
+# requête (`proxy-request-buffering: "off"`) et étend les timeouts à 3600 s (1 h).
+# L'absence de compression sur `text/event-stream` et les paramètres HSTS sont
+# appliqués via le `ConfigMap` global `ingress-nginx-controller` documenté ci-dessus.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: unleash-web-sse
+  namespace: ai-guard-unleash-web
+  labels:
+    app.kubernetes.io/part-of: ai-guard
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - unleash.example.com
+      secretName: unleash-web-tls
+  rules:
+    - host: unleash.example.com
+      http:
+        paths:
+          - path: /api/v1/events
+            pathType: Exact
+            backend:
+              service:
+                name: unleash-web
+                port:
+                  name: http-web

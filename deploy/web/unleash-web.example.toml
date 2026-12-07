@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Modèle de configuration de référence pour l'hôte Web distant opt-in `unleash-web`
+# (ADR-27, .claude/specs/remote-web-ui.md).
+#
+# Usage :
+#   unleash web serve --config /etc/unleash-web/unleash-web.toml
+#
+# Règles de sécurité (fail-closed) :
+# - Copier ce modèle hors du dépôt, adapter les valeurs et protéger les fichiers
+#   de secrets en mode 0600 (hôte) ou 0400 (montage conteneur lecture seule ;
+#   en Kubernetes avec `defaultMode: 256` et `fsGroup`, la projection `..data/`
+#   `0440` sans bit world est également prise en charge).
+# - Ne jamais placer de secret en clair dans ce fichier, dans l'image conteneur,
+#   dans les variables d'environnement non protégées ou dans les journaux.
+# - Une instance `unleash-web` sert un unique `unleashd` via son socket Unix 0600
+#   (INV-032 : 1 sandbox = 1 autorité = 1 ledger ; aucun port TCP ouvert dans unleashd).
+
+[web]
+# Adresse d'écoute locale ou privée de `unleash-web`.
+# Défaut strict : loopback uniquement (`127.0.0.1:7432`).
+# Pour une exposition distante, conserver le bind loopback/réseau privé derrière
+# un reverse proxy TLS (Nginx, HAProxy ou ingress AI-Guard).
+listen_addr = "127.0.0.1:7432"
+
+# Origine publique canonique (schéma + hôte + port éventuel, sans slash final).
+# Obligatoire hors loopback : sert à valider `Host`, `Origin`, `Sec-Fetch-Site`
+# (protection CSRF / DNS rebinding) et à construire les URI de callback OIDC.
+public_origin = "https://unleash.example.com"
+
+# Répertoire contenant le bundle statique compilé du renderer (`apps/gui-renderer/dist`).
+# En développement local depuis la racine du dépôt : "apps/gui-renderer/dist".
+dist_dir = "/usr/share/unleash-web/dist"
+
+# Profil d'authentification actif :
+# - "none"          : local loopback sans login, ou distant UNIQUEMENT si
+#                     `allow_unauthenticated_remote = true` (VPN/Tailscale/SSH)
+# - "one_time_code" : code unique à haute entropie (>= 128 bits), TTL court
+# - "password"      : login + hash Argon2id (fichier 0600/0400)
+# - "oidc"          : SSO OIDC Authorization Code + PKCE S256 (ex. Keycloak)
+# - "trusted_proxy" : identité déléguée par reverse proxy dans `trusted_proxies`
+auth_mode = "oidc"
+
+# Garde-fou fail-closed : si `auth_mode = "none"` hors loopback, le démarrage est
+# refusé tant que cette option n'est pas activée explicitement.
+# Lorsque activée, l'interface affiche un bandeau d'avertissement permanent.
+allow_unauthenticated_remote = false
+
+# Garde-fou fail-closed : refuse d'émettre des cookies de session en HTTP clair
+# hors loopback. Exige TLS natif (`[web.tls]`) ou `X-Forwarded-Proto: https`
+# reçu d'une adresse figurant dans `trusted_proxies`.
+allow_insecure_http_remote = false
+
+# Garde-fou secrets (INV-052) : désactive par défaut `BeginSecretImport` depuis
+# le navigateur (`completeNativeSecretImport = undefined`).
+# Si activé explicitement (mode write-only, zéro lecture retour), exige HTTPS +
+# authentification forte (`oidc` ou `password`).
+allow_web_secret_write_only = false
+
+# Plages CIDR des reverse proxies autorisés à fournir `X-Forwarded-For`,
+# `X-Forwarded-Proto` et (en mode `trusted_proxy`) les en-têtes d'identité.
+# Tout en-tête `X-Forwarded-*` provenant d'une IP hors de cette liste est ignoré/rejeté.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# Durée de vie maximale absolue d'une session authentifiée (en secondes ; défaut : 8 h).
+session_ttl_secs = 28800
+
+# Délai maximal d'inactivité avant expiration de la session (en secondes ; défaut : 1 h).
+session_idle_timeout_secs = 3600
+
+# Plafond de flux SSE (`/api/v1/events`) simultanés par session authentifiée.
+max_concurrent_sse_per_session = 8
+
+# Plafond global de flux SSE simultanés sur l'instance `unleash-web`.
+max_concurrent_sse_global = 64
+
+# ---------------------------------------------------------------------------
+# TLS natif optionnel (`rustls`)
+# ---------------------------------------------------------------------------
+# Laisser commenté lorsque TLS est terminé par Nginx, HAProxy ou l'ingress
+# AI-Guard. Décommenter uniquement si `unleash-web` termine lui-même HTTPS.
+#
+# [web.tls]
+# cert_file = "/run/secrets/unleash-web/tls_fullchain.pem"  # Certificat feuille + chaîne (0644/0444)
+# key_file = "/run/secrets/unleash-web/tls_privkey.pem"     # Clé privée PEM (0600/0400)
+
+# ---------------------------------------------------------------------------
+# Profil OIDC / SSO Keycloak (Authorization Code + PKCE S256, mode BFF)
+# ---------------------------------------------------------------------------
+# Les jetons OIDC (access/id/refresh) restent côté serveur `unleash-web` et ne
+# sont jamais exposés au JavaScript du navigateur.
+[web.auth.oidc]
+# URL exacte de l'issuer OIDC (doit correspondre à la découverte
+# `/.well-known/openid-configuration` côté navigateur et côté serveur).
+issuer_url = "https://sso.example.com/realms/ovpt"
+
+# Identifiant du client OIDC configuré dans Keycloak (PKCE S256 obligatoire).
+client_id = "unleash-web"
+
+# Chemin vers le secret client (permissions 0600 sur hôte ou 0400 en conteneur).
+# Optionnel : omettre/commenter pour un client public PKCE S256 pur (convention
+# par défaut des clients Web d'AI-Guard).
+client_secret_file = "/run/secrets/unleash-web/unleash_oidc_client_secret"
+
+# Optionnel : bundle PEM d'autorité de certification publique pour une PKI
+# interne (ne jamais fournir de clé privée d'AC ni désactiver la vérification TLS).
+# ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"
+
+# Scopes OIDC demandés (dans Keycloak 26.8+, conserver le scope par défaut
+# `basic` côté fournisseur afin de garantir la présence du claim `sub`).
+scopes = ["openid", "profile", "email"]
+
+# Liste de rôles/groupes autorisés (fail-closed : si non vide, un jeton sans au
+# moins un rôle correspondant est refusé).
+allowed_roles = ["unleash-operator"]
+
+# Liste blanche optionnelle de sujets (`sub`) ou adresses e-mail autorisés.
+# Laisser vide pour filtrer uniquement sur `allowed_roles`.
+allowed_subjects = []
+
+# ---------------------------------------------------------------------------
+# Profil mot de passe local (Argon2id + anti brute-force)
+# ---------------------------------------------------------------------------
+[web.auth.password]
+username = "admin"
+# Fichier contenant exclusivement la chaîne PHC Argon2id (`$argon2id$...`),
+# protégé en mode 0600 (hôte) ou 0400 (conteneur). Jamais de mot de passe en clair.
+password_hash_file = "/run/secrets/unleash-web/unleash_web_argon2.hash"
+
+# ---------------------------------------------------------------------------
+# Profil code unique (`one_time_code`)
+# ---------------------------------------------------------------------------
+[web.auth.one_time_code]
+# Durée de validité du code généré au démarrage ou via la CLI (en secondes ; défaut : 5 min).
+code_ttl_secs = 300
+# Invalide immédiatement le code après son premier échange contre un cookie de session.
+single_use = true
+
+# ---------------------------------------------------------------------------
+# Profil reverse proxy authentifiant (`trusted_proxy`)
+# ---------------------------------------------------------------------------
+# Utilisé UNIQUEMENT lorsque le reverse proxy frontal authentifie lui-même
+# l'opérateur (mTLS, oauth2-proxy, SSO frontal) et que son IP source figure dans
+# `trusted_proxies`. Le frontal doit impérativement supprimer ces en-têtes sur
+# les requêtes entrantes avant de les réinjecter.
+[web.auth.trusted_proxy]
+user_header = "X-Forwarded-User"
+groups_header = "X-Forwarded-Groups"
+required_group = "unleash-operator"

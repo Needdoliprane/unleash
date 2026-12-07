@@ -1,12 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { ThemeMode } from "../ipc/types";
+import type { WebAuthMode, WebAuthStatus } from "../ipc/webBridge";
 import type { WorkspaceChoice } from "../ipc/projectContext";
 import type { ProjectSummaryItem } from "../spaces/shared";
 import { SmartField } from "./SmartField";
 import { ShellIcon } from "./ShellIcon";
 import { Icon } from "./Icons";
 import "./dashboard.css";
+
+function formatWebAuthModeLabel(mode: WebAuthMode): string {
+  switch (mode) {
+    case "none":
+      return "Sans authentification";
+    case "one_time_code":
+      return "Code unique";
+    case "password":
+      return "Mot de passe";
+    case "oidc":
+      return "SSO OIDC";
+    case "trusted_proxy":
+      return "Proxy de confiance";
+  }
+}
+
+function listRemoteModeLimits(session: WebAuthStatus): string[] {
+  const limits: string[] = [];
+  if (!session.capabilities.secret_write_only) {
+    limits.push(
+      "Secrets fournisseur désactivés dans le navigateur par défaut (provisionnement côté hôte ou sandbox).",
+    );
+  }
+  if (!session.capabilities.remote_oauth) {
+    limits.push(
+      "OAuth connecteurs Google Drive / OneDrive en loopback 127.0.0.1 réservé à un accès local.",
+    );
+  }
+  const insecureContext = typeof window !== "undefined" && !window.isSecureContext;
+  if (session.secure_context_required_for_clipboard && insecureContext) {
+    limits.push("Presse-papiers (navigator.clipboard.writeText) requiert HTTPS ou localhost.");
+  }
+  return limits;
+}
 
 function isApplePlatform(): boolean {
   if (typeof navigator === "undefined") {
@@ -40,6 +75,9 @@ type Props = {
   projectsError: boolean;
   workspacesError: boolean;
   liveStatus: string;
+  remoteSession?: WebAuthStatus | null;
+  onLogout?: () => void;
+  loggingOut?: boolean;
 };
 
 export function TopBar(props: Props) {
@@ -110,6 +148,20 @@ export function TopBar(props: Props) {
     ],
     [projectId, workspaces],
   );
+
+  const remoteSession = props.remoteSession ?? null;
+  const connectionPrefix = remoteSession?.remote_mode ? "Connexion distante" : "Connexion locale";
+  const connectionTitle = remoteSession
+    ? remoteSession.remote_mode
+      ? "Instance Web distante"
+      : "Instance Web locale"
+    : "Daemon local";
+  const remoteLimits = remoteSession ? listRemoteModeLimits(remoteSession) : [];
+  const showRemoteActorControls =
+    remoteSession !== null && remoteSession.authenticated && remoteSession.auth_mode !== "none";
+  const actorBadgeText = showRemoteActorControls
+    ? (remoteSession.actor_label ?? formatWebAuthModeLabel(remoteSession.auth_mode))
+    : null;
 
   return (
     <header ref={bar} className="top-header project-topbar">
@@ -214,32 +266,81 @@ export function TopBar(props: Props) {
         </button>
         <details ref={connection} className="connection-popover">
           <summary
-            aria-label={"État du daemon · " + props.status}
-            title={"Connexion locale · " + props.status}
+            aria-label={`${connectionPrefix} · ${props.status}`}
+            title={`${connectionPrefix} · ${props.status}`}
           >
             <span
               className={props.statusClass}
               aria-live="polite"
               data-testid="connection-status-badge"
             >
-              Connexion locale · {props.status}
+              {connectionPrefix} · {props.status}
             </span>
           </summary>
           <section className="connection-detail" aria-label="Détails de connexion">
-            <strong>Daemon local</strong>
+            <strong>{connectionTitle}</strong>
             <span>État · {props.status}</span>
+            {remoteSession ? (
+              <span>Authentification · {formatWebAuthModeLabel(remoteSession.auth_mode)}</span>
+            ) : null}
+            {remoteSession?.actor_label ? <span>Acteur · {remoteSession.actor_label}</span> : null}
+            {remoteSession?.auth_mode === "trusted_proxy" ? (
+              <span>Session gérée par le proxy frontal</span>
+            ) : null}
             {props.diagnostics}
             {props.workspacesError && (
               <span>
                 Catalogue des espaces indisponible ou incomplet. Le dernier choix est conservé.
               </span>
             )}
+            {remoteSession && remoteLimits.length > 0 ? (
+              <div className="connection-remote-limits" data-testid="remote-mode-limits">
+                <strong>
+                  {remoteSession.remote_mode
+                    ? "Limites du mode distant"
+                    : "Limites de l'interface Web"}
+                </strong>
+                <ul className="connection-limits-list">
+                  {remoteLimits.map((limit) => (
+                    <li key={limit}>{limit}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             <details className="space-muted">
               <summary>Protocole</summary>
               <code className="mono">unleash.ipc.v2</code>
             </details>
           </section>
         </details>
+        {showRemoteActorControls ? (
+          <div className="remote-session-controls" data-testid="remote-session-controls">
+            {actorBadgeText !== null ? (
+              <span
+                className="badge remote-actor-badge"
+                data-testid="remote-actor-badge"
+                title={`Acteur authentifié · ${actorBadgeText}`}
+              >
+                {actorBadgeText}
+              </span>
+            ) : null}
+            {remoteSession.auth_mode === "trusted_proxy" ? (
+              <span className="remote-proxy-session-note" data-testid="remote-proxy-session-note">
+                Session gérée par le proxy frontal
+              </span>
+            ) : props.onLogout ? (
+              <button
+                type="button"
+                className="control-button remote-logout-button"
+                data-testid="remote-logout-button"
+                disabled={props.loggingOut === true}
+                onClick={props.onLogout}
+              >
+                {props.loggingOut === true ? "Déconnexion…" : "Se déconnecter"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <button
           type="button"
           className="shell-icon-button"

@@ -1,0 +1,312 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Écran d'authentification distante OVPT Unleash 2026 (WCAG 2.2 AA, CSP stricte) */
+
+.remote-auth-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  background-color: var(--ovpt-bg);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+}
+
+.remote-auth-shell {
+  width: min(100%, 27.5rem);
+  max-width: 100%;
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.remote-auth-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.remote-auth-brand {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  color: var(--color-text-primary);
+}
+
+.remote-auth-brand-prefix {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-xs);
+  background-color: var(--ovpt-nav);
+  color: var(--ovpt-accent);
+}
+
+.remote-auth-card {
+  display: grid;
+  gap: var(--space-4);
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+
+.remote-auth-header {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.remote-auth-title {
+  margin: 0;
+  font-size: clamp(1.375rem, 3vw, 1.75rem);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  color: var(--color-text-primary);
+}
+
+.remote-auth-subtitle {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.remote-auth-form {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.remote-auth-field {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.remote-auth-label {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.remote-auth-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+  line-height: 1.45;
+}
+
+.remote-auth-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-control-border);
+  background-color: var(--ovpt-bg);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.45;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.remote-auth-input:focus-visible {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
+.remote-auth-input[aria-invalid="true"] {
+  border-color: var(--color-danger);
+  background-color: color-mix(in srgb, var(--color-danger) 6%, var(--ovpt-bg));
+}
+
+.remote-auth-otp-input {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+}
+
+.remote-auth-password-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.remote-auth-password-row .remote-auth-input {
+  flex: 1 1 10rem;
+}
+
+.remote-auth-toggle {
+  flex: none;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-control-border);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.remote-auth-toggle:hover {
+  background-color: var(--color-surface);
+}
+
+.remote-auth-toggle:focus-visible {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
+.remote-auth-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-danger);
+  background-color: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.remote-auth-alert svg {
+  color: var(--color-danger);
+  flex: none;
+  margin-top: 2px;
+}
+
+.remote-auth-notice {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-attention);
+  background-color: color-mix(in srgb, var(--color-attention) 10%, var(--color-surface));
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.remote-auth-notice p {
+  margin: 0;
+}
+
+.remote-auth-submit {
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-accent-border);
+  background-color: var(--ovpt-accent);
+  color: var(--ovpt-accent-text);
+  font-family: var(--font-sans);
+  font-size: 0.9375rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.remote-auth-submit:hover:not(:disabled) {
+  background-color: var(--ovpt-accent-hover);
+}
+
+.remote-auth-submit:focus-visible {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
+.remote-auth-submit:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.remote-auth-secondary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-control-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.remote-auth-secondary-action:hover {
+  background-color: var(--color-surface-subtle);
+}
+
+.remote-auth-secondary-action:focus-visible {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
+.remote-auth-footer {
+  display: grid;
+  gap: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.remote-auth-footer p {
+  margin: 0;
+}
+
+.remote-auth-motto {
+  text-align: center;
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+  font-style: italic;
+}
+
+@media (max-width: 390px) {
+  .remote-auth-gate {
+    padding: var(--space-3);
+  }
+
+  .remote-auth-card {
+    padding: var(--space-4);
+  }
+
+  .remote-auth-password-row {
+    flex-wrap: wrap;
+  }
+
+  .remote-auth-toggle {
+    width: 100%;
+  }
+}

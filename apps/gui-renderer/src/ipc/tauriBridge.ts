@@ -75,6 +75,10 @@ function getTauriInternals(): TauriInternals | null {
   return null;
 }
 
+export function hasTauriInternals(): boolean {
+  return getTauriInternals() !== null;
+}
+
 export function sanitizeHttpUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) {

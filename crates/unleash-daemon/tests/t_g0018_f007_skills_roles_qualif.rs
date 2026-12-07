@@ -1202,8 +1202,18 @@ async fn t_f007_007_concurrent_publish_bind_and_node_activation_preserve_manifes
     let r_pub2 = res_pub.expect("PublishSkillVersion v2 concurrent doit réussir");
     assert_eq!(r_pub2.state, ReceiptState::Completed);
 
-    let dev_err = expect_ipc_error(res_dev, ErrorCode::ContractViolation);
-    assert_eq!(dev_err.reason_code, Some(ReasonCode::BindingAlreadyEngaged));
+    // `res_dev` court sur le même agrégat `RUN` à `expected_revision = 2` que `b1`/`b2` :
+    // s'il arrive avant le vainqueur, il échoue sur `BindingAlreadyEngaged` ; s'il arrive après,
+    // le contrôle optimiste rejette légitimement `RevisionConflict` (jamais accepté !).
+    match res_dev {
+        Err(ClientError::Remote(ipc))
+            if (ipc.code == ErrorCode::ContractViolation
+                && ipc.reason_code == Some(ReasonCode::BindingAlreadyEngaged))
+                || ipc.code == ErrorCode::RevisionConflict => {}
+        other => panic!(
+            "BindRole concurrent sur slot déjà engagé doit échouer (BindingAlreadyEngaged ou RevisionConflict), reçu {other:?}"
+        ),
+    }
 
     // Exactement 1 des deux BindRole concurrents gagne ; l'autre échoue proprement (conflit révision / déjà engagé)
     let winners = [res_b1.is_ok(), res_b2.is_ok()]
@@ -1220,6 +1230,26 @@ async fn t_f007_007_concurrent_publish_bind_and_node_activation_preserve_manifes
         .unwrap()
         .new_revision
         .as_u64();
+
+    // À la révision courante `winner_rev`, tenter de re-binder `developer` prouve de façon
+    // déterministe le refus `ContractViolation / BindingAlreadyEngaged`.
+    let dev_err = expect_ipc_error(
+        cli.send_command(&bench.cmd(
+            "BindRole",
+            Some(proj_a),
+            RUN.as_uuid(),
+            winner_rev,
+            json!({
+                "run_id": RUN.to_string(),
+                "slot_id": "developer",
+                "role_ref": {"id": "role.fixture", "version": 2, "scope": {"kind": "project", "owner_id": proj_a}},
+                "discovery_receipt_id": disc_id
+            }),
+        ))
+        .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(dev_err.reason_code, Some(ReasonCode::BindingAlreadyEngaged));
 
     // Manifeste append-only : v1 inchangée et v2 distincte coexistent
     let v1_after: RegistryVersionProjection = serde_json::from_value(
