@@ -4,11 +4,12 @@
 //! reprise après crash Pod et décodage strict des reçus `v2`.
 
 use serde_json::json;
+use unleash_aifm_bootstrap::v2::ResumeApprovalDecision;
 use unleash_aifm_bootstrap::{
     BatchShardItem, BatchShardSpec, BootstrapError, DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
     DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, EventTriggerMetadata, ExecutionProfile, ItemDisposition,
-    MAX_BATCH_SHARD_ITEMS, MissionKind, ResumeApprovalDecision, SCHEMA_BATCH_REPORT_RECEIPT_V2,
-    SCHEMA_BATCH_SHARD_V2, SCHEMA_WORKER_ARTIFACT_RECEIPT_V2, SCHEMA_WORKER_CHECKPOINT_RECEIPT_V2,
+    MAX_BATCH_SHARD_ITEMS, MissionKind, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2,
+    SCHEMA_WORKER_ARTIFACT_RECEIPT_V2, SCHEMA_WORKER_CHECKPOINT_RECEIPT_V2,
     SCHEMA_WORKER_EVENTS_RECEIPT_V2, SCHEMA_WORKER_RESUME_CONTEXT_V2, WorkerBatchReportRequest,
     canonical_ascii_json_bytes, decode_batch_report_receipt_strict,
     decode_worker_artifact_receipt_strict, decode_worker_checkpoint_receipt_strict,

@@ -24,10 +24,9 @@ use unleash_harness::contract::{
     ParsedTestReport, PredicateRef, ProcessState, RuleParameters, RulePhase, RuleResult,
     RuleSeverity, SchemaCheck, SchemaRuleError, SchemaVerdict, SealedCursor,
     SealedExecutionBinding, SubjectRef, TestExecutionObservation, ValidatedContractRule,
-    ValidatorCatalogVersion, VerdictStatus, VersionedId, evaluate_claim_evidence_links,
-    evaluate_claim_predicate, evaluate_completion, evaluate_schema_rule,
-    evaluate_test_execution_matches, parse_claim_value, parse_test_report,
-    validate_contract_definition_value,
+    VerdictStatus, VersionedId, evaluate_claim_evidence_links, evaluate_claim_predicate,
+    evaluate_completion, evaluate_schema_rule, evaluate_test_execution_matches, parse_claim_value,
+    parse_test_report, validate_contract_definition_value, validate_contract_profile_value,
 };
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
@@ -41,7 +40,10 @@ use unleash_store::{
     WorkflowOutputVerdict, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
 };
 
-use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
+use crate::config::ExecutionVersionsAvailability;
+use crate::workflow_validation_catalogue::{
+    local_contract_rules_with_catalog, matches_local_contract_profile_with_availability,
+};
 
 mod sequence;
 
@@ -173,8 +175,24 @@ impl PendingInvocationWorker {
     /// # Errors
     /// Returns the exact durable start cursor if the continuation was not established.
     pub async fn activate_until_shutdown(
+        self,
+        store: Arc<UnleashStore>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<RunningInvocationWorker, WorkerLaunchError> {
+        self.activate_until_shutdown_with_versions(
+            store,
+            ExecutionVersionsAvailability::default(),
+            shutdown,
+        )
+        .await
+    }
+
+    /// Commit the start and pre-dispatch seals while enforcing the exact pinned compiler,
+    /// contract evaluator, and validator catalog availability (`REQ-ROLE-005`).
+    pub(crate) async fn activate_until_shutdown_with_versions(
         mut self,
         store: Arc<UnleashStore>,
+        supported_execution_versions: ExecutionVersionsAvailability,
         shutdown: impl Future<Output = ()>,
     ) -> Result<RunningInvocationWorker, WorkerLaunchError> {
         let identity = self.identity.clone();
@@ -184,6 +202,7 @@ impl PendingInvocationWorker {
         let observation = self.process_observation();
         let start_observation = observation.clone();
         let start_store = Arc::clone(&store);
+        let versions_for_start = supported_execution_versions.clone();
         let start = tokio::task::spawn_blocking(move || {
             let (permit, expected) = encode_worker_permit(&preparation, &binding, wire_version)?;
             if !matches!(
@@ -192,8 +211,12 @@ impl PendingInvocationWorker {
             ) {
                 return Err(WorkerLaunchError::Identity);
             }
-            let prepared_seals = prepare_pre_dispatch_expectations(&start_store, &preparation)
-                .map_err(WorkerLaunchError::OutputContractEvidence)?;
+            let prepared_seals = prepare_pre_dispatch_expectations_with_versions(
+                &start_store,
+                &preparation,
+                &versions_for_start,
+            )
+            .map_err(WorkerLaunchError::OutputContractEvidence)?;
             let cursor = start_store.commit_invocation_worker_running_and_seal(
                 preparation,
                 start_observation,
@@ -248,6 +271,7 @@ impl PendingInvocationWorker {
             start_cursor,
             store: Arc::downgrade(&store),
             event_sink: None,
+            supported_execution_versions,
         })
     }
 
@@ -426,6 +450,7 @@ pub struct RunningInvocationWorker {
     start_cursor: EventCursor,
     store: Weak<UnleashStore>,
     event_sink: Option<WorkerEventSink>,
+    supported_execution_versions: ExecutionVersionsAvailability,
 }
 
 impl RunningInvocationWorker {
@@ -497,13 +522,14 @@ impl RunningInvocationWorker {
             OutputFrameOutcome::Shutdown => return Ok(OutputCollection::Shutdown),
             OutputFrameOutcome::ChannelClosed => return Ok(OutputCollection::ChannelClosed),
         };
-        let completed = record_output_contract_verdict(
+        let completed = record_output_contract_verdict_with_versions(
             &store,
             &self.pending.preparation,
             (self.start_cursor, identity),
             self.acknowledgement.wire_version,
             digest,
             self.event_sink.as_ref(),
+            &self.supported_execution_versions,
         )
         .await?;
         if let Some(seq) = completed {
@@ -816,13 +842,35 @@ async fn finalize_reaped_reconciliation(
     }
 }
 
+#[cfg(test)]
 async fn record_output_contract_verdict(
+    store: &Arc<UnleashStore>,
+    preparation: &WorkerLaunchPreparation,
+    start_identity: (EventCursor, WorkerProcessObservation),
+    wire_version: WorkerWireVersion,
+    digest: Sha256Digest,
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<Option<(EventCursor, Sha256Digest)>, WorkerLaunchError> {
+    record_output_contract_verdict_with_versions(
+        store,
+        preparation,
+        start_identity,
+        wire_version,
+        digest,
+        event_sink,
+        &ExecutionVersionsAvailability::default(),
+    )
+    .await
+}
+
+async fn record_output_contract_verdict_with_versions(
     store: &Arc<UnleashStore>,
     preparation: &WorkerLaunchPreparation,
     (start, identity): (EventCursor, WorkerProcessObservation),
     wire_version: WorkerWireVersion,
     digest: Sha256Digest,
     event_sink: Option<&WorkerEventSink>,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<Option<(EventCursor, Sha256Digest)>, WorkerLaunchError> {
     if !matches!(wire_version, WorkerWireVersion::V3 | WorkerWireVersion::V4) {
         return Ok(None);
@@ -835,6 +883,7 @@ async fn record_output_contract_verdict(
             .is_some_and(|task| task.native_sequence_definition().is_some());
     let verdict_store = Arc::clone(store);
     let eval_store = Arc::clone(store);
+    let availability = availability.clone();
     let recorded = tokio::task::spawn_blocking(move || {
         let prep_for_closure = preparation.clone();
         verdict_store.record_invocation_completion_evaluation(
@@ -842,13 +891,14 @@ async fn record_output_contract_verdict(
             (start, identity),
             digest,
             |candidate, skill, pin, profile| {
-                let evaluated = evaluate_worker_output_with_store(
+                let evaluated = evaluate_worker_output_with_store_and_versions(
                     Some(&eval_store),
                     &prep_for_closure,
                     candidate,
                     skill,
                     pin,
                     profile,
+                    &availability,
                 )?;
                 match evaluated.shape {
                     Ok(v) => tracing::info!(%attempt_id, ?v, "Worker output shape evaluated"),
@@ -1243,11 +1293,17 @@ async fn collect_owned_invocation_output_outcome(
     .map_err(WorkerLaunchError::OutputStore)
 }
 
-#[cfg(test)]
-fn evaluate_owned_invocation_output(
+/// Évalue un candidat de sortie d'invocation avec vérification stricte des versions épinglées
+/// de compilateur, d'évaluateur de contrats et de catalogue de validateurs (`REQ-ROLE-005`).
+///
+/// # Errors
+/// Retourne [`StoreError::EvidenceUnavailable`] sans repli vers `latest` si une version épinglée
+/// est absente de `availability`, ou une erreur de validation/persistance.
+pub fn evaluate_pinned_invocation_output(
     store: &UnleashStore,
     preparation: &WorkerLaunchPreparation,
     digest: Sha256Digest,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<SchemaVerdict, WorkerLaunchError> {
     let (candidate, pin, profile) = store
         .read_invocation_output_contract_evidence(preparation, digest)
@@ -1258,10 +1314,32 @@ fn evaluate_owned_invocation_output(
         .ok_or_else(|| WorkerLaunchError::OutputContractEvidence(output_contract_unavailable()))?;
     let skill = parse_worker_output_document(skill.bytes())
         .map_err(WorkerLaunchError::OutputContractEvidence)?;
-    evaluate_worker_output_with_store(Some(store), preparation, &candidate, &skill, &pin, &profile)
-        .map_err(WorkerLaunchError::OutputContractEvidence)?
-        .shape
-        .map_err(WorkerLaunchError::OutputSchema)
+    evaluate_worker_output_with_store_and_versions(
+        Some(store),
+        preparation,
+        &candidate,
+        &skill,
+        &pin,
+        &profile,
+        availability,
+    )
+    .map_err(WorkerLaunchError::OutputContractEvidence)?
+    .shape
+    .map_err(WorkerLaunchError::OutputSchema)
+}
+
+#[cfg(test)]
+fn evaluate_owned_invocation_output(
+    store: &UnleashStore,
+    preparation: &WorkerLaunchPreparation,
+    digest: Sha256Digest,
+) -> Result<SchemaVerdict, WorkerLaunchError> {
+    evaluate_pinned_invocation_output(
+        store,
+        preparation,
+        digest,
+        &ExecutionVersionsAvailability::default(),
+    )
 }
 
 struct WorkerOutputEvaluation {
@@ -1281,23 +1359,47 @@ fn evaluate_worker_output(
     pin: &WorkflowValidationRegistryEntry,
     profile: &Value,
 ) -> Result<WorkerOutputEvaluation, StoreError> {
-    evaluate_worker_output_with_store(None, preparation, candidate, skill, pin, profile)
+    evaluate_worker_output_with_store_and_versions(
+        None,
+        preparation,
+        candidate,
+        skill,
+        pin,
+        profile,
+        &ExecutionVersionsAvailability::default(),
+    )
 }
 
-fn evaluate_worker_output_with_store(
+fn evaluate_worker_output_with_store_and_versions(
     store: Option<&UnleashStore>,
     preparation: &WorkerLaunchPreparation,
     candidate: &[u8],
     skill: &Value,
     pin: &WorkflowValidationRegistryEntry,
     profile: &Value,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<WorkerOutputEvaluation, StoreError> {
     let task = preparation
         .workflow_task()
         .ok_or_else(output_contract_unavailable)?;
-    let rules = local_contract_rules(skill, pin.entry_id.as_str(), pin.version)
-        .ok_or_else(output_contract_unavailable)?;
-    if !matches_local_contract_profile(profile, pin.entry_id.as_str(), pin.version, skill, rules)? {
+    let validated_profile =
+        validate_contract_profile_value(profile).map_err(|_| output_contract_unavailable())?;
+    let pinned_catalog = availability.validate_pinned(&validated_profile.execution_versions)?;
+    let rules = local_contract_rules_with_catalog(
+        skill,
+        pin.entry_id.as_str(),
+        pin.version,
+        pinned_catalog,
+    )
+    .ok_or_else(output_contract_unavailable)?;
+    if !matches_local_contract_profile_with_availability(
+        profile,
+        pin.entry_id.as_str(),
+        pin.version,
+        skill,
+        rules,
+        availability,
+    )? {
         return Err(output_contract_unavailable());
     }
     let input_schema = skill
@@ -1328,7 +1430,7 @@ fn evaluate_worker_output_with_store(
     let contract_val = skill
         .get("contract")
         .ok_or_else(output_contract_unavailable)?;
-    let validated = validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
+    let validated = validate_contract_definition_value(contract_val, pinned_catalog)
         .map_err(|_| output_contract_unavailable())?;
     let completion_rules: Vec<&ValidatedContractRule> = validated
         .rules
@@ -1567,9 +1669,22 @@ struct SealAuthorityContext<'a> {
     scope_revision: u64,
 }
 
+#[cfg(test)]
 fn prepare_pre_dispatch_expectations(
     store: &UnleashStore,
     preparation: &WorkerLaunchPreparation,
+) -> Result<Vec<Value>, StoreError> {
+    prepare_pre_dispatch_expectations_with_versions(
+        store,
+        preparation,
+        &ExecutionVersionsAvailability::default(),
+    )
+}
+
+fn prepare_pre_dispatch_expectations_with_versions(
+    store: &UnleashStore,
+    preparation: &WorkerLaunchPreparation,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<Vec<Value>, StoreError> {
     let Some(task) = preparation.workflow_task() else {
         return Ok(Vec::new());
@@ -1581,19 +1696,6 @@ fn prepare_pre_dispatch_expectations(
     let Some(contract_val) = skill_val.get("contract") else {
         return Ok(Vec::new());
     };
-    let validated = validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
-        .map_err(|err| StoreError::ContractViolation {
-        reason: Some(ReasonCode::ContractRejected),
-        message: format!("contrat d'entrée invalide avant dispatch : {err}"),
-    })?;
-    if validated.required_expectation_slots.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rules = local_contract_rules(&skill_val, &validated.contract_id, validated.version)
-        .ok_or_else(|| StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from("règles contractuelles locales invalides avant dispatch"),
-        })?;
     let context_val = read_optional_json_object(store, Some(preparation.context_manifest_digest));
     let inputs = task.inputs().clone();
     let scope_id = preparation.scope_id.clone();
@@ -1602,6 +1704,33 @@ fn prepare_pre_dispatch_expectations(
     store.prepare_worker_pre_dispatch_seal(
         preparation,
         |profile_val, bundle_val, db_raw_expectations, seal_meta| {
+            let validated_profile =
+                validate_contract_profile_value(profile_val).map_err(|err| {
+                    StoreError::ContractViolation {
+                        reason: Some(ReasonCode::ContractRejected),
+                        message: format!("profil contractuel invalide avant dispatch : {err}"),
+                    }
+                })?;
+            let pinned_catalog =
+                availability.validate_pinned(&validated_profile.execution_versions)?;
+            let validated = validate_contract_definition_value(contract_val, pinned_catalog)
+                .map_err(|err| StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!("contrat d'entrée invalide avant dispatch : {err}"),
+                })?;
+            if validated.required_expectation_slots.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rules = local_contract_rules_with_catalog(
+                &skill_val,
+                &validated.contract_id,
+                validated.version,
+                pinned_catalog,
+            )
+            .ok_or_else(|| StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: String::from("règles contractuelles locales invalides avant dispatch"),
+            })?;
             resolve_pre_dispatch_seals_in_snapshot(
                 &validated,
                 &skill_val,
@@ -1611,6 +1740,7 @@ fn prepare_pre_dispatch_expectations(
                 bundle_val,
                 db_raw_expectations,
                 seal_meta,
+                availability,
             )
         },
     )
@@ -1629,13 +1759,15 @@ fn resolve_pre_dispatch_seals_in_snapshot(
     bundle_val: Option<&Value>,
     db_raw_expectations: &[Value],
     seal_meta: &Value,
+    availability: &ExecutionVersionsAvailability,
 ) -> Result<Vec<Value>, StoreError> {
-    if !matches_local_contract_profile(
+    if !matches_local_contract_profile_with_availability(
         profile_val,
         &validated.contract_id,
         validated.version,
         skill_val,
         rules,
+        availability,
     )? {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
@@ -2801,6 +2933,7 @@ pub(crate) fn running_worker_from_pending(
         start_cursor,
         store: Arc::downgrade(store),
         event_sink,
+        supported_execution_versions: ExecutionVersionsAvailability::default(),
     }
 }
 

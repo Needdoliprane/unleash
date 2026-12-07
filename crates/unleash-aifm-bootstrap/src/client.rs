@@ -17,8 +17,10 @@ use crate::v2::{
     MAX_BATCH_REPORT_REQUEST_BYTES, MAX_WORKER_ARTIFACT_REQUEST_BYTES, MAX_WORKER_CHECKPOINT_BYTES,
     MAX_WORKER_EVENTS_PER_BATCH, MAX_WORKER_EVENTS_REQUEST_BYTES, WorkerArtifactUploadReceipt,
     WorkerArtifactUploadRequest, WorkerBatchReportReceipt, WorkerBatchReportRequest,
-    WorkerCheckpointReceipt, WorkerCheckpointRequest, WorkerEventBatchReceipt,
-    WorkerEventBatchRequest, WorkerResumeContext, WorkerResumeContextRequest,
+    WorkerCheckpointReceipt as BatchWorkerCheckpointReceipt,
+    WorkerCheckpointRequest as BatchWorkerCheckpointRequest, WorkerEventBatchReceipt,
+    WorkerEventBatchRequest, WorkerResumeContext as BatchWorkerResumeContext,
+    WorkerResumeContextRequest as BatchWorkerResumeContextRequest,
     decode_batch_report_receipt_strict, decode_worker_artifact_receipt_strict,
     decode_worker_checkpoint_receipt_strict, decode_worker_events_receipt_strict,
     decode_worker_resume_context_strict,
@@ -33,6 +35,19 @@ use crate::wire::{
     decode_receipt_strict, decode_review_context_strict, decode_review_report_strict,
     decode_start_claim_strict, encode_bounded_request_with_limit, verify_sha256_header,
 };
+use crate::wire_v2::{
+    ERR_ARTIFACT_CONFLICT, ERR_ARTIFACT_NOT_RECORDED, MAX_ARTIFACT_RECEIPT_BYTES,
+    MAX_ARTIFACT_REQUEST_BYTES, MAX_CHECKPOINT_REQUEST_BYTES, MAX_EVENT_REQUEST_BYTES,
+    MAX_LLM_RELAY_REQUEST_BYTES, MAX_LLM_RELAY_RESPONSE_BYTES, MAX_RESUME_CONTEXT_BYTES,
+    MAX_TOOL_PROXY_BYTES, ToolProxyExecuteRequest, ToolProxyExecuteResponse,
+    WorkerArtifactReadRequest, WorkerArtifactReceipt, WorkerArtifactRequest,
+    WorkerCheckpointReceipt, WorkerCheckpointRequest, WorkerEventReceipt, WorkerEventRequest,
+    WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext, WorkerResumeContextRequest,
+    decode_artifact_receipt_strict, decode_checkpoint_receipt_strict, decode_event_receipt_strict,
+    decode_llm_relay_response_strict, decode_resume_context_strict,
+    decode_tool_proxy_response_strict, extract_v2_conflict_code, validate_sanitized_action_payload,
+    validate_strict_https_endpoint_url,
+};
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
 const ACKNOWLEDGE_PATH: &str = "/internal/v1/worker-missions/acknowledge";
@@ -41,10 +56,12 @@ const CLAIM_START_PATH: &str = "/internal/v1/worker-missions/claim-start";
 const REVIEW_CONTEXT_PATH: &str = "/internal/v1/worker-missions/review-context";
 const REVIEW_REPORT_PATH: &str = "/internal/v1/worker-missions/review-report";
 const REVIEW_REPORT_READ_PATH: &str = "/internal/v1/worker-missions/review-report/read";
-const WORKER_EVENTS_PATH: &str = "/internal/v1/worker-missions/events";
-const WORKER_ARTIFACTS_PATH: &str = "/internal/v1/worker-missions/artifacts";
-const WORKER_CHECKPOINT_PATH: &str = "/internal/v1/worker-missions/checkpoint";
-const WORKER_RESUME_CONTEXT_PATH: &str = "/internal/v1/worker-missions/resume-context";
+const LLM_RELAY_PATH: &str = "/internal/v1/worker-missions/llm-relay";
+const ARTIFACTS_PATH: &str = "/internal/v1/worker-missions/artifacts";
+const ARTIFACTS_READ_PATH: &str = "/internal/v1/worker-missions/artifacts/read";
+const EVENTS_PATH: &str = "/internal/v1/worker-missions/events";
+const CHECKPOINT_PATH: &str = "/internal/v1/worker-missions/checkpoint";
+const RESUME_CONTEXT_PATH: &str = "/internal/v1/worker-missions/resume-context";
 const WORKER_BATCH_REPORT_PATH: &str = "/internal/v1/worker-missions/batch-report";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -68,12 +85,14 @@ pub struct AifmHttpClient {
     base_origin: String,
     bearer_token_path: Option<PathBuf>,
     fallback_bearer_token: Option<Zeroizing<String>>,
+    allow_external: bool,
 }
 
 impl std::fmt::Debug for AifmHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AifmHttpClient")
             .field("base_origin", &redact_url_for_audit(&self.base_origin))
+            .field("allow_external", &self.allow_external)
             .field(
                 "bearer_token_path",
                 &self.bearer_token_path.as_ref().map(|_| "<REDACTED_PATH>"),
@@ -139,7 +158,21 @@ impl AifmHttpClient {
             } else {
                 material.bearer_token.clone()
             },
+            allow_external: trust.allow_external,
         })
+    }
+
+    /// Force explicitement le drapeau de souveraineté `allow_external` pour ce client.
+    #[must_use]
+    pub const fn with_allow_external(mut self, allow_external: bool) -> Self {
+        self.allow_external = allow_external;
+        self
+    }
+
+    /// Indique si les appels relais LLM externes (`aifm_c14_relay`) sont autorisés.
+    #[must_use]
+    pub const fn allow_external(&self) -> bool {
+        self.allow_external
     }
 
     /// Exécute `POST /internal/v1/worker-missions/fetch` avec vérification du digest HTTP exact.
@@ -311,7 +344,7 @@ impl AifmHttpClient {
         }
     }
 
-    /// Publie un lot borné d'événements d'exécution vers `POST /internal/v1/worker-missions/events` (`ADR-25`).
+    /// Publie un lot borné d'événements d'exécution vers `POST /internal/v1/worker-missions/events` (`ADR-26`).
     ///
     /// # Errors
     /// Retourne [`BootstrapError`] si le lot dépasse [`MAX_WORKER_EVENTS_PER_BATCH`], si le serveur
@@ -331,7 +364,7 @@ impl AifmHttpClient {
         match self
             .post_json(
                 "events",
-                WORKER_EVENTS_PATH,
+                EVENTS_PATH,
                 req,
                 MAX_WORKER_EVENTS_REQUEST_BYTES,
                 HEADER_RECEIPT_SHA256,
@@ -344,16 +377,11 @@ impl AifmHttpClient {
                 status,
                 code,
                 retry_after_secs: _,
-            } => Err(BootstrapError::AifmUnavailable {
-                attempts: 1,
-                last_status: Some(status),
-                code: Some(code),
-                reason: String::from("réponse 503 reçue sur /events"),
-            }),
+            } => Err(endpoint_unavailable_error("/events", status, code)),
         }
     }
 
-    /// Dépose de façon idempotente un artefact structuré vers `POST /internal/v1/worker-missions/artifacts` (`C07`, `ADR-25`).
+    /// Dépose de façon idempotente un artefact structuré vers `POST /internal/v1/worker-missions/artifacts` (`C07`, `ADR-26`).
     ///
     /// # Errors
     /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP, conflit ou défaut d'intégrité.
@@ -364,7 +392,7 @@ impl AifmHttpClient {
         match self
             .post_json(
                 "artifacts",
-                WORKER_ARTIFACTS_PATH,
+                ARTIFACTS_PATH,
                 req,
                 MAX_WORKER_ARTIFACT_REQUEST_BYTES,
                 HEADER_RECEIPT_SHA256,
@@ -377,27 +405,22 @@ impl AifmHttpClient {
                 status,
                 code,
                 retry_after_secs: _,
-            } => Err(BootstrapError::AifmUnavailable {
-                attempts: 1,
-                last_status: Some(status),
-                code: Some(code),
-                reason: String::from("réponse 503 reçue sur /artifacts"),
-            }),
+            } => Err(endpoint_unavailable_error("/artifacts", status, code)),
         }
     }
 
-    /// Persiste un checkpoint vérifié avant libération immédiate du Pod 1 (`POST /internal/v1/worker-missions/checkpoint`, `ADR-25`).
+    /// Persiste un checkpoint vérifié (enveloppe `v2` batch) avant libération du Pod (`POST /internal/v1/worker-missions/checkpoint`).
     ///
     /// # Errors
     /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP ou défaut d'intégrité.
     pub async fn save_worker_checkpoint(
         &self,
-        req: &WorkerCheckpointRequest,
-    ) -> Result<WorkerCheckpointReceipt, BootstrapError> {
+        req: &BatchWorkerCheckpointRequest,
+    ) -> Result<BatchWorkerCheckpointReceipt, BootstrapError> {
         match self
             .post_json(
                 "checkpoint",
-                WORKER_CHECKPOINT_PATH,
+                CHECKPOINT_PATH,
                 req,
                 MAX_WORKER_CHECKPOINT_BYTES,
                 HEADER_RECEIPT_SHA256,
@@ -410,27 +433,22 @@ impl AifmHttpClient {
                 status,
                 code,
                 retry_after_secs: _,
-            } => Err(BootstrapError::AifmUnavailable {
-                attempts: 1,
-                last_status: Some(status),
-                code: Some(code),
-                reason: String::from("réponse 503 reçue sur /checkpoint"),
-            }),
+            } => Err(endpoint_unavailable_error("/checkpoint", status, code)),
         }
     }
 
-    /// Recharge le checkpoint vérifié et la décision d'approbation `C15`/`GuardPort v1.1` sur Pod 2 (`POST /internal/v1/worker-missions/resume-context`, `ADR-25`).
+    /// Recharge le checkpoint vérifié (enveloppe `v2` batch) sur Pod 2 (`POST /internal/v1/worker-missions/resume-context`).
     ///
     /// # Errors
     /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP ou défaut d'intégrité.
-    pub async fn fetch_resume_context(
+    pub async fn fetch_worker_resume_context(
         &self,
-        req: &WorkerResumeContextRequest,
-    ) -> Result<WorkerResumeContext, BootstrapError> {
+        req: &BatchWorkerResumeContextRequest,
+    ) -> Result<BatchWorkerResumeContext, BootstrapError> {
         match self
             .post_json(
                 "resume-context",
-                WORKER_RESUME_CONTEXT_PATH,
+                RESUME_CONTEXT_PATH,
                 req,
                 MAX_REQUEST_BYTES,
                 HEADER_RECEIPT_SHA256,
@@ -443,12 +461,7 @@ impl AifmHttpClient {
                 status,
                 code,
                 retry_after_secs: _,
-            } => Err(BootstrapError::AifmUnavailable {
-                attempts: 1,
-                last_status: Some(status),
-                code: Some(code),
-                reason: String::from("réponse 503 reçue sur /resume-context"),
-            }),
+            } => Err(endpoint_unavailable_error("/resume-context", status, code)),
         }
     }
 
@@ -476,11 +489,484 @@ impl AifmHttpClient {
                 status,
                 code,
                 retry_after_secs: _,
-            } => Err(BootstrapError::AifmUnavailable {
-                attempts: 1,
-                last_status: Some(status),
-                code: Some(code),
-                reason: String::from("réponse 503 reçue sur /batch-report"),
+            } => Err(endpoint_unavailable_error("/batch-report", status, code)),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/llm-relay` (relais LLM Zero-Secret `C14`).
+    ///
+    /// Refuse immédiatement **avant tout appel réseau** si `allow_external == false` (`LocalPro`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::ConfigValidation`] si `allow_external == false`, ou
+    /// [`BootstrapError`] en cas d'erreur de transport, rejet ou divergence d'identifiants.
+    pub async fn relay_llm(
+        &self,
+        req: &WorkerLlmRelayRequest,
+    ) -> Result<WorkerLlmRelayResponse, BootstrapError> {
+        match self.relay_llm_attempt(req).await? {
+            EndpointOutcome::Ok(resp) => Ok(resp),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/llm-relay", status, code)),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/artifacts` (`<= 16 MiB` utiles) avec vérification
+    /// SHA-256 stricte sur requête et reçu.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas de dépassement de taille, défaut SHA-256, conflit `409` ou
+    /// indisponibilité `503`.
+    pub async fn deposit_artifact(
+        &self,
+        req: &WorkerArtifactRequest,
+    ) -> Result<WorkerArtifactReceipt, BootstrapError> {
+        match self.deposit_artifact_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/artifacts", status, code)),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/artifacts/read` pour réconcilier un dépôt `C07`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si l'artefact n'est pas enregistré (`409 ARTIFACT_NOT_RECORDED`
+    /// ou `404`), en cas de conflit ou de défaut d'intégrité.
+    pub async fn read_artifact(
+        &self,
+        req: &WorkerArtifactReadRequest,
+    ) -> Result<WorkerArtifactReceipt, BootstrapError> {
+        match self.read_artifact_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/artifacts/read", status, code)),
+        }
+    }
+
+    /// Dépose un artefact sur `/artifacts` et réconcilie automatiquement sur `/artifacts/read` en
+    /// cas de perte de réponse ou de `503`, sans jamais changer `(artifact_id, idempotency_key)`.
+    ///
+    /// Retourne `(receipt, recovered_via_read)`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas de conflit durable `ARTIFACT_CONFLICT`, de défaut
+    /// d'intégrité ou d'échec persistant après réconciliation.
+    pub async fn deposit_artifact_with_recovery(
+        &self,
+        req: &WorkerArtifactRequest,
+    ) -> Result<(WorkerArtifactReceipt, bool), BootstrapError> {
+        let _decoded = req.validate_and_decode_bytes()?;
+        match self.deposit_artifact_attempt(req).await {
+            Ok(EndpointOutcome::Ok(receipt)) => return Ok((receipt, false)),
+            Err(BootstrapError::AifmConflict {
+                status,
+                code,
+                reason,
+            }) if code == ERR_ARTIFACT_CONFLICT => {
+                return Err(BootstrapError::AifmConflict {
+                    status,
+                    code,
+                    reason,
+                });
+            }
+            Err(
+                err @ (BootstrapError::ConfigValidation { .. }
+                | BootstrapError::IntegrityViolation { .. }),
+            ) => return Err(err),
+            Ok(EndpointOutcome::Unavailable { .. }) | Err(_) => {}
+        }
+
+        let mission_uuid = crate::wire_v2::require_canonical_uuid(&req.mission_id, "mission_id")?;
+        let attempt_uuid = crate::wire_v2::require_canonical_uuid(&req.attempt_id, "attempt_id")?;
+        let artifact_uuid =
+            crate::wire_v2::require_canonical_uuid(&req.artifact_id, "artifact_id")?;
+        let read_req = WorkerArtifactReadRequest::new(
+            mission_uuid,
+            attempt_uuid,
+            artifact_uuid,
+            req.idempotency_key.clone(),
+        );
+        match self.read_artifact_attempt(&read_req).await {
+            Ok(EndpointOutcome::Ok(receipt)) => {
+                verify_artifact_receipt_matches(&receipt, req)?;
+                Ok((receipt, true))
+            }
+            Err(BootstrapError::AifmConflict { ref code, .. })
+                if code == ERR_ARTIFACT_NOT_RECORDED =>
+            {
+                let receipt = self.deposit_artifact(req).await?;
+                Ok((receipt, false))
+            }
+            Err(BootstrapError::AifmRejected { status: 404, .. }) => {
+                let receipt = self.deposit_artifact(req).await?;
+                Ok((receipt, false))
+            }
+            Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            }) => Err(endpoint_unavailable_error("/artifacts/read", status, code)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Publie un jalon d'exécution expurgé sur `POST /internal/v1/worker-missions/events` (`<= 8 KiB`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si le texte contient un secret/payload brut, dépasse `8 KiB`
+    /// ou est rejeté par AIFM.
+    pub async fn publish_event(
+        &self,
+        req: &WorkerEventRequest,
+    ) -> Result<WorkerEventReceipt, BootstrapError> {
+        match self.publish_event_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/events", status, code)),
+        }
+    }
+
+    /// Persiste un checkpoint suspendu (`WAITING_HUMAN_APPROVAL`) avant arrêt propre du Pod 1.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas de digest invalide, rejet HTTP, `503` ou reçu divergent.
+    pub async fn save_checkpoint(
+        &self,
+        req: &WorkerCheckpointRequest,
+    ) -> Result<WorkerCheckpointReceipt, BootstrapError> {
+        match self.save_checkpoint_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/checkpoint", status, code)),
+        }
+    }
+
+    /// Récupère et vérifie le checkpoint et le reçu `C15`/`GuardPort v1.1` pour Pod 2.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP, `503` ou falsification du
+    /// digest/évaluation/mission.
+    pub async fn fetch_resume_context(
+        &self,
+        req: &WorkerResumeContextRequest,
+    ) -> Result<WorkerResumeContext, BootstrapError> {
+        match self.fetch_resume_context_attempt(req).await? {
+            EndpointOutcome::Ok(ctx) => Ok(ctx),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/resume-context", status, code)),
+        }
+    }
+
+    /// Émet **au plus une fois** (zéro retry automatique) la requête d'exécution approuvée vers le
+    /// Tool Proxy `C15` (`POST <tool_proxy_url>`).
+    ///
+    /// Toute coupure réseau, expiration ou `503` est remontée telle quelle pour bascule en issue
+    /// inconnue (`OutcomeUnknown` / `UncertainStartState`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'URL non HTTPS, payload sensible, transport incertain,
+    /// rejet HTTP ou divergence du reçu d'exécution.
+    pub async fn execute_tool_proxy_once(
+        &self,
+        tool_proxy_url: &str,
+        req: &ToolProxyExecuteRequest,
+    ) -> Result<ToolProxyExecuteResponse, BootstrapError> {
+        let normalized_url = validate_strict_https_endpoint_url(tool_proxy_url, "tool_proxy_url")?;
+        validate_sanitized_action_payload(&req.payload)?;
+        let audit_origin = reqwest::Url::parse(&normalized_url).map_or_else(
+            |_| normalized_url.clone(),
+            |u| match (u.host_str(), u.port()) {
+                (Some(h), Some(p)) => format!("https://{h}:{p}"),
+                (Some(h), None) => format!("https://{h}"),
+                _ => normalized_url.clone(),
+            },
+        );
+        match self
+            .post_json_to_url(
+                "tool-proxy/execute",
+                (&normalized_url, &audit_origin),
+                req,
+                MAX_TOOL_PROXY_BYTES,
+                (HEADER_RECEIPT_SHA256, false),
+                MAX_TOOL_PROXY_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                let resp = decode_tool_proxy_response_strict(&bytes)?;
+                if resp.mission_id != req.mission_id
+                    || resp.action_id != req.action_id
+                    || resp.action_intent_digest != req.action_intent_digest
+                    || resp.approval_id != req.approval_id
+                    || resp.dispatch_id != req.dispatch_id
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "réponse Tool Proxy C15 divergente des identifiants/digest approuvés",
+                        ),
+                    });
+                }
+                Ok(resp)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::UncertainStartState {
+                stage: String::from("dispatching"),
+                reason: format!(
+                    "réponse HTTP {status} ({code}) après émission unique vers Tool Proxy C15 ; aucun retry automatique"
+                ),
+            }),
+        }
+    }
+
+    pub(crate) async fn relay_llm_attempt(
+        &self,
+        req: &WorkerLlmRelayRequest,
+    ) -> Result<EndpointOutcome<WorkerLlmRelayResponse>, BootstrapError> {
+        if !self.allow_external || !req.allow_external {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "relais LLM externe /llm-relay refusé (allow_external=false, profil Hector Local Pro)",
+                ),
+            });
+        }
+        req.validate()?;
+        match self
+            .post_decoded(
+                "llm-relay",
+                LLM_RELAY_PATH,
+                req,
+                MAX_LLM_RELAY_REQUEST_BYTES,
+                MAX_LLM_RELAY_RESPONSE_BYTES,
+                decode_llm_relay_response_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(resp) => {
+                if resp.mission_id != req.mission_id
+                    || resp.attempt_id != req.attempt_id
+                    || resp.step_id != req.step_id
+                    || resp.idempotency_key != req.idempotency_key
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "réponse /llm-relay divergente de (mission_id, attempt_id, step_id, idempotency_key)",
+                        ),
+                    });
+                }
+                Ok(EndpointOutcome::Ok(resp))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    pub(crate) async fn deposit_artifact_attempt(
+        &self,
+        req: &WorkerArtifactRequest,
+    ) -> Result<EndpointOutcome<WorkerArtifactReceipt>, BootstrapError> {
+        let _ = req.validate_and_decode_bytes()?;
+        match self
+            .post_decoded(
+                "artifacts",
+                ARTIFACTS_PATH,
+                req,
+                MAX_ARTIFACT_REQUEST_BYTES,
+                MAX_ARTIFACT_RECEIPT_BYTES,
+                decode_artifact_receipt_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(receipt) => {
+                verify_artifact_receipt_matches(&receipt, req)?;
+                Ok(EndpointOutcome::Ok(receipt))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    pub(crate) async fn read_artifact_attempt(
+        &self,
+        req: &WorkerArtifactReadRequest,
+    ) -> Result<EndpointOutcome<WorkerArtifactReceipt>, BootstrapError> {
+        match self
+            .post_decoded(
+                "artifacts/read",
+                ARTIFACTS_READ_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                MAX_ARTIFACT_RECEIPT_BYTES,
+                decode_artifact_receipt_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(receipt) => {
+                if receipt.mission_id != req.mission_id
+                    || receipt.attempt_id != req.attempt_id
+                    || receipt.artifact_id != req.artifact_id
+                    || receipt.idempotency_key != req.idempotency_key
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "reçu /artifacts/read divergent de l'artefact ou de l'idempotency_key demandée",
+                        ),
+                    });
+                }
+                Ok(EndpointOutcome::Ok(receipt))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    pub(crate) async fn publish_event_attempt(
+        &self,
+        req: &WorkerEventRequest,
+    ) -> Result<EndpointOutcome<WorkerEventReceipt>, BootstrapError> {
+        req.validate()?;
+        match self
+            .post_decoded(
+                "events",
+                EVENTS_PATH,
+                req,
+                MAX_EVENT_REQUEST_BYTES,
+                MAX_EVENT_REQUEST_BYTES,
+                decode_event_receipt_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(receipt) => {
+                if receipt.mission_id != req.mission_id
+                    || receipt.attempt_id != req.attempt_id
+                    || receipt.event_seq != req.event_seq
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "reçu /events divergent de (mission_id, attempt_id, event_seq)",
+                        ),
+                    });
+                }
+                Ok(EndpointOutcome::Ok(receipt))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    pub(crate) async fn save_checkpoint_attempt(
+        &self,
+        req: &WorkerCheckpointRequest,
+    ) -> Result<EndpointOutcome<WorkerCheckpointReceipt>, BootstrapError> {
+        req.validate()?;
+        match self
+            .post_decoded(
+                "checkpoint",
+                CHECKPOINT_PATH,
+                req,
+                MAX_CHECKPOINT_REQUEST_BYTES,
+                MAX_ARTIFACT_RECEIPT_BYTES,
+                decode_checkpoint_receipt_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(receipt) => {
+                if receipt.mission_id != req.mission_id
+                    || receipt.attempt_id != req.attempt_id
+                    || receipt.state != req.state
+                    || receipt.approval_request_id != req.approval_request_id
+                    || receipt.action_id != req.action_id
+                    || receipt.action_intent_digest != req.action_intent_digest
+                    || receipt.step_id != req.step_id
+                    || receipt.checkpoint_sha256 != req.checkpoint_sha256
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "reçu /checkpoint divergent de l'état, digest ou approbation émise",
+                        ),
+                    });
+                }
+                Ok(EndpointOutcome::Ok(receipt))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    pub(crate) async fn fetch_resume_context_attempt(
+        &self,
+        req: &WorkerResumeContextRequest,
+    ) -> Result<EndpointOutcome<WorkerResumeContext>, BootstrapError> {
+        match self
+            .post_decoded(
+                "resume-context",
+                RESUME_CONTEXT_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                MAX_RESUME_CONTEXT_BYTES,
+                decode_resume_context_strict,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(ctx) => {
+                if ctx.mission_id != req.mission_id || ctx.attempt_id != req.attempt_id {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "réponse /resume-context divergente de (mission_id, attempt_id)",
+                        ),
+                    });
+                }
+                Ok(EndpointOutcome::Ok(ctx))
+            }
+            unavailable @ EndpointOutcome::Unavailable { .. } => Ok(unavailable),
+        }
+    }
+
+    async fn post_decoded<Req: serde::Serialize, Resp>(
+        &self,
+        operation: &'static str,
+        path: &str,
+        req: &Req,
+        max_request_bytes: usize,
+        max_success_bytes: usize,
+        decode: fn(&[u8]) -> Result<Resp, BootstrapError>,
+    ) -> Result<EndpointOutcome<Resp>, BootstrapError> {
+        match self
+            .post_json(
+                operation,
+                path,
+                req,
+                max_request_bytes,
+                HEADER_RECEIPT_SHA256,
+                max_success_bytes,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode(&bytes).map(EndpointOutcome::Ok),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            } => Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
             }),
         }
     }
@@ -699,9 +1185,31 @@ impl AifmHttpClient {
         sha_header_name: &str,
         max_success_bytes: usize,
     ) -> Result<EndpointOutcome<Vec<u8>>, BootstrapError> {
+        let url = format!("{}{}", self.base_origin, path);
+        self.post_json_to_url(
+            operation,
+            (&url, &self.base_origin),
+            payload,
+            max_request_bytes,
+            (sha_header_name, true),
+            max_success_bytes,
+        )
+        .await
+    }
+
+    async fn post_json_to_url<T: serde::Serialize>(
+        &self,
+        operation: &'static str,
+        target: (&str, &str),
+        payload: &T,
+        max_request_bytes: usize,
+        sha_header: (&str, bool),
+        max_success_bytes: usize,
+    ) -> Result<EndpointOutcome<Vec<u8>>, BootstrapError> {
+        let (url, audit_origin) = target;
         let body_bytes = encode_bounded_request_with_limit(payload, max_request_bytes)?;
         let content_len = body_bytes.len();
-        let url = format!("{}{}", self.base_origin, path);
+        let (sha_header_name, mandatory_sha_header) = sha_header;
 
         // Relire dynamiquement le jeton porteur projeté à chaque requête POST (`ADR-24`).
         let dynamic_token = if let Some(ref token_path) = self.bearer_token_path {
@@ -718,7 +1226,7 @@ impl AifmHttpClient {
 
         let mut builder = self
             .http
-            .post(&url)
+            .post(url)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, content_len);
         if let Some(ref token) = dynamic_token {
@@ -732,7 +1240,7 @@ impl AifmHttpClient {
                 .map_err(|err| BootstrapError::HttpTransport {
                     operation,
                     timed_out: !err.is_connect(),
-                    reason: sanitize_reqwest_error(&err, &self.base_origin),
+                    reason: sanitize_reqwest_error(&err, audit_origin),
                 })?;
 
         let status = response.status();
@@ -744,11 +1252,13 @@ impl AifmHttpClient {
                 max_success_bytes,
                 operation,
                 false,
-                &self.base_origin,
+                audit_origin,
             )
             .await?;
             let header_strs = collect_header_values(&headers, sha_header_name)?;
-            verify_sha256_header(sha_header_name, &header_strs, &raw)?;
+            if mandatory_sha_header || !header_strs.is_empty() {
+                verify_sha256_header(sha_header_name, &header_strs, &raw)?;
+            }
             return Ok(EndpointOutcome::Ok(raw));
         }
 
@@ -757,10 +1267,41 @@ impl AifmHttpClient {
             MAX_REQUEST_BYTES,
             operation,
             true,
-            &self.base_origin,
+            audit_origin,
         )
         .await?;
         classify_error_response(operation, status, &headers, &err_bytes)
+    }
+}
+
+fn verify_artifact_receipt_matches(
+    receipt: &WorkerArtifactReceipt,
+    req: &WorkerArtifactRequest,
+) -> Result<(), BootstrapError> {
+    if receipt.mission_id != req.mission_id
+        || receipt.attempt_id != req.attempt_id
+        || receipt.artifact_id != req.artifact_id
+        || receipt.idempotency_key != req.idempotency_key
+        || receipt.content_type != req.content_type
+        || receipt.sha256 != req.sha256
+        || receipt.byte_len != req.byte_len
+        || receipt.metadata != req.metadata
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "reçu /artifacts divergent de l'artefact, sha256 ou métadonnées émises",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn endpoint_unavailable_error(operation: &str, status: u16, code: String) -> BootstrapError {
+    BootstrapError::AifmUnavailable {
+        attempts: 1,
+        last_status: Some(status),
+        code: Some(code),
+        reason: format!("réponse 503 reçue sur {operation}"),
     }
 }
 
@@ -787,19 +1328,28 @@ fn classify_error_response<T>(
         match decode_error_strict(err_bytes) {
             Ok(err) => Some(err),
             Err(err) => {
-                tracing::warn!(
-                    operation,
-                    status = status.as_u16(),
-                    reason = %err,
-                    "Réponse d'erreur AIFM malformée ou hors contrat : repli HTTP générique"
-                );
+                if status != StatusCode::CONFLICT || extract_v2_conflict_code(err_bytes).is_none() {
+                    tracing::warn!(
+                        operation,
+                        status = status.as_u16(),
+                        reason = %err,
+                        "Réponse d'erreur AIFM malformée ou hors contrat : repli HTTP générique"
+                    );
+                }
                 None
             }
         }
     };
     let retry_after_secs = parse_retry_after(headers);
     let code = parsed_err.as_ref().map_or_else(
-        || format!("HTTP_{}", status.as_u16()),
+        || {
+            if status == StatusCode::CONFLICT
+                && let Some(v2_code) = extract_v2_conflict_code(err_bytes)
+            {
+                return v2_code;
+            }
+            format!("HTTP_{}", status.as_u16())
+        },
         |e| e.code.as_str().to_owned(),
     );
     let retryable = parsed_err.as_ref().is_some_and(|e| e.retryable);

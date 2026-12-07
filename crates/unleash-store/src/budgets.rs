@@ -468,6 +468,13 @@ pub(crate) fn tx_reserve_capacity(
     };
 
     if frozen != 0 {
+        if crate::accounting_reconciliation::has_active_accounting_mismatch_alert_for_pool(
+            tx, &pool_str,
+        )? {
+            return Err(StoreError::AccountingMismatch(format!(
+                "admissions gelées sur le pool {pool_str} suite à une divergence comptable"
+            )));
+        }
         return Err(StoreError::CapacityBlocked(
             "admissions gelées (draining_to_limit)".to_owned(),
         ));
@@ -639,13 +646,29 @@ pub(crate) fn tx_release_capacity_reservation_verified(
             )
             .map_err(StoreError::from_rusqlite)?;
         if occ <= req_lim {
-            tx.execute(
-                "UPDATE capacity_pools
-                 SET effective_limit = ?1, admissions_frozen = 0, revision = ?2
-                 WHERE pool_id = ?3",
-                rusqlite::params![req_lim, rev.saturating_add(1), pool_str],
-            )
-            .map_err(StoreError::from_rusqlite)?;
+            let accounting_frozen =
+                crate::accounting_reconciliation::has_active_accounting_mismatch_alert_for_pool(
+                    tx, &pool_str,
+                )?;
+            if accounting_frozen {
+                if req_lim < eff_lim {
+                    tx.execute(
+                        "UPDATE capacity_pools
+                         SET effective_limit = ?1, revision = ?2
+                         WHERE pool_id = ?3",
+                        rusqlite::params![req_lim, rev.saturating_add(1), pool_str],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                }
+            } else {
+                tx.execute(
+                    "UPDATE capacity_pools
+                     SET effective_limit = ?1, admissions_frozen = 0, revision = ?2
+                     WHERE pool_id = ?3",
+                    rusqlite::params![req_lim, rev.saturating_add(1), pool_str],
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            }
         }
     }
 
@@ -791,6 +814,13 @@ pub(crate) fn tx_reserve_budgets(
                 "compte budget introuvable : {acc_str}"
             )));
         };
+        if crate::accounting_reconciliation::has_active_accounting_mismatch_alert_for_account(
+            tx, &acc_str,
+        )? {
+            return Err(StoreError::AccountingMismatch(format!(
+                "compte budget {acc_str} bloqué pour divergence comptable"
+            )));
+        }
         let req_i64 = i64::try_from(charge.max_micros.as_u64()).unwrap_or(i64::MAX);
         let projected = spent.saturating_add(reserved).saturating_add(req_i64);
         if projected > limit {

@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-mission:2",
+  "title": "AIFM Worker Mission Manifest v2",
+  "description": "Manifeste fermé v2 retourné par POST /internal/v1/worker-missions/fetch, vérifié par X-AIFM-Manifest-SHA256 (ADR-25).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission",
+    "workflow",
+    "admission_id",
+    "mission_kind"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-mission.v2"
+    },
+    "mission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mission_id",
+        "tenant_id",
+        "project_id",
+        "run_id",
+        "attempt_id",
+        "generation",
+        "workflow",
+        "revision",
+        "installation_id",
+        "policy_digest",
+        "image_digest",
+        "expires_at"
+      ],
+      "properties": {
+        "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "tenant_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "project_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "run_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "generation": { "$ref": "#/$defs/PositiveInt64" },
+        "workflow": { "$ref": "#/$defs/WorkflowName" },
+        "revision": { "$ref": "#/$defs/PositiveInt64" },
+        "installation_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "policy_digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "image_digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "expires_at": { "$ref": "#/$defs/PositiveInt64" }
+      }
+    },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "revision",
+        "digest",
+        "content_base64",
+        "published_by"
+      ],
+      "properties": {
+        "name": { "$ref": "#/$defs/WorkflowName" },
+        "revision": { "$ref": "#/$defs/PositiveInt64" },
+        "digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "content_base64": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 1398104
+        },
+        "published_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "admission_id": {
+      "$ref": "#/$defs/CanonicalUuid"
+    },
+    "mission_kind": {
+      "type": "string",
+      "enum": [
+        "workflow_run",
+        "automation_replay",
+        "code_diagnostic_j05",
+        "web_research",
+        "commit_review"
+      ]
+    },
+    "allow_external": {
+      "type": "boolean"
+    },
+    "model_policy": {
+      "type": "string",
+      "enum": [
+        "forbidden",
+        "local_only",
+        "allowed_bounded"
+      ]
+    },
+    "egress_profile": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "PrefixedSha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "WorkflowName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "PositiveInt64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    }
+  }
+}

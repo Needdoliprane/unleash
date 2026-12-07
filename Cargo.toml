@@ -26,7 +26,7 @@ members = [
 exclude = ["spikes"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.94.1"
 license = "Apache-2.0"
@@ -60,26 +60,26 @@ lto = "thin"
 codegen-units = 1
 
 [workspace.dependencies]
-unleash-domain = { version = "0.1.0", path = "crates/unleash-domain" }
-unleash-protocol = { version = "0.1.0", path = "crates/unleash-protocol" }
-unleash-platform = { version = "0.1.0", path = "crates/unleash-platform" }
-unleash-client = { version = "0.1.0", path = "crates/unleash-client" }
-unleash-store = { version = "0.1.0", path = "crates/unleash-store" }
-unleash-harness = { version = "0.1.0", path = "crates/unleash-harness" }
-unleash-action-broker = { version = "0.1.0", path = "crates/unleash-action-broker" }
-unleash-guard-adapter = { version = "0.1.0", path = "crates/unleash-guard-adapter" }
-unleash-scheduler = { version = "0.1.0", path = "crates/unleash-scheduler" }
-unleash-agent-worker = { version = "0.1.0", path = "crates/unleash-agent-worker" }
-unleash-testkit = { version = "0.1.0", path = "crates/unleash-testkit" }
-unleash-browser = { version = "0.1.0", path = "crates/unleash-browser" }
-unleash-connectors = { version = "0.1.0", path = "crates/unleash-connectors" }
-unleash-process-host = { version = "0.1.0", path = "crates/unleash-process-host" }
+unleash-domain = { version = "1.0.0", path = "crates/unleash-domain" }
+unleash-protocol = { version = "1.0.0", path = "crates/unleash-protocol" }
+unleash-platform = { version = "1.0.0", path = "crates/unleash-platform" }
+unleash-client = { version = "1.0.0", path = "crates/unleash-client" }
+unleash-store = { version = "1.0.0", path = "crates/unleash-store" }
+unleash-harness = { version = "1.0.0", path = "crates/unleash-harness" }
+unleash-action-broker = { version = "1.0.0", path = "crates/unleash-action-broker" }
+unleash-guard-adapter = { version = "1.0.0", path = "crates/unleash-guard-adapter" }
+unleash-scheduler = { version = "1.0.0", path = "crates/unleash-scheduler" }
+unleash-agent-worker = { version = "1.0.0", path = "crates/unleash-agent-worker" }
+unleash-testkit = { version = "1.0.0", path = "crates/unleash-testkit" }
+unleash-browser = { version = "1.0.0", path = "crates/unleash-browser" }
+unleash-connectors = { version = "1.0.0", path = "crates/unleash-connectors" }
+unleash-process-host = { version = "1.0.0", path = "crates/unleash-process-host" }
 portable-pty = "0.9.0"
-unleash-daemon = { version = "0.1.0", path = "crates/unleash-daemon" }
-unleash-aifm-bootstrap = { version = "0.1.0", path = "crates/unleash-aifm-bootstrap" }
-unleash-gui = { version = "0.1.0", path = "crates/unleash-gui" }
-unleash-tui = { version = "0.1.0", path = "crates/unleash-tui" }
-unleash-update = { version = "0.1.0", path = "crates/unleash-update" }
+unleash-daemon = { version = "1.0.0", path = "crates/unleash-daemon" }
+unleash-aifm-bootstrap = { version = "1.0.0", path = "crates/unleash-aifm-bootstrap" }
+unleash-gui = { version = "1.0.0", path = "crates/unleash-gui" }
+unleash-tui = { version = "1.0.0", path = "crates/unleash-tui" }
+unleash-update = { version = "1.0.0", path = "crates/unleash-update" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 tauri = { version = "2.12.6" }
 tauri-build = { version = "2.7.5" }

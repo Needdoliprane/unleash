@@ -69,7 +69,10 @@ mod workflow_validation_service;
 pub mod worktree_inventory;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
-pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StorageBackend, StoreOverrides};
+pub use config::{
+    DaemonConfig, ExecutionVersionsAvailability, PostCommitAction, PostCommitHook, StorageBackend,
+    StoreOverrides,
+};
 pub use connector_runtime::{
     AccountVerificationVerdict, ConnectorOAuthClientConfig, ConnectorRuntimeConfig,
     ConnectorVerificationPort, DefaultConnectorVerificationPort, NotionConnectorEndpointConfig,

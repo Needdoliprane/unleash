@@ -85,22 +85,8 @@ pub const MAX_WORKER_CHECKPOINT_BYTES: usize = 512 * 1024;
 /// Nombre maximal d'événements de progression dans un lot `/events`.
 pub const MAX_WORKER_EVENTS_PER_BATCH: usize = 100;
 
-/// Nature typée d'une mission `worker-missions.v2` (`ADR-25`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum MissionKind {
-    /// Exécution d'un workflow versionné `unleash.workflow.v1.2`.
-    WorkflowRun,
-    /// Procédure réutilisable (`F019`) en mode replay sans modèle ou supervisé.
-    AutomationReplay,
-    /// Diagnostic de code, tests et patch isolé (`J05`).
-    CodeDiagnosticJ05,
-    /// Recherche et extraction Web sous contrôle egress `AI-Guard`.
-    WebResearch,
-    /// Revue de commit historique (`abc@7`, `ADR-24`).
-    CommitReview,
-}
+/// Nature typée d'une mission `worker-missions.v2` (`ADR-25`), réexportée depuis [`crate::wire`].
+pub use crate::wire::MissionKind;
 
 /// Profil d'exécution événementielle d'un shard `worker-missions.v2` (`ADR-26`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

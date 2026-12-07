@@ -2,29 +2,33 @@
   "evidence_id": "EV-F010-009",
   "test_id": "T-F010-009",
   "requirement_id": "REQ-GIT-009",
-  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
-  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
+  "commit": "4f7c4039992c37495230778643a777b0eb7f0322",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=4f7c4039992c37495230778643a777b0eb7f0322 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0018-v1-qualif all",
   "environment": {
-    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
-    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
-    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
+    "docker_linux_4f7c4039": "unleash-bench-m4b-20261125 (Linux, rustc 1.94.1, SQLite 3.54.1; fmt/clippy/rustdoc -D warnings OK, TS_RS_DRIFT=0; cargo test --workspace --all-features --locked --offline: 2 254 passed / 0 failed / 103 ignored; fixture --ignored: 54 passed / 0 failed)",
+    "macos_apple_silicon_4f7c4039": "macOS arm64 host (rustc 1.94.1, shared SSD cache; cargo-deny OK; cargo test --workspace --all-features --locked --offline: 2 279 passed / 0 failed / 112 ignored; fixture --ignored incl. macOS Seatbelt & rendezvous: 58 passed / 0 failed)",
+    "live_cloud_4f7c4039": "UNLEASH_LIVE_TESTS=1 bounded allowlist (claude-haiku-5-5, gpt-6-luna): live_cloud_plumbing 3 passed / 0 failed + live_cloud_chat_e2e 2 passed / 0 failed",
+    "gui_renderer_4f7c4039": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (index 306.41 kB, lazy AutomationsSpace/ConnectorsSpace) && vitest run (61 files, 487 tests passed); Playwright Chromium light/dark 320/390/768/1440 px 0 errors / 0 overflow",
+    "tools_and_standalone_4f7c4039": "tools/test_*.py 37 OK (1 skipped dpkg on macOS), generate_sbom.py --check OK, check_standalone_dependencies.py OK, validate.py 0 errors"
   },
   "result": "partial",
-  "observed_at": "2026-12-04T03:41:00Z",
+  "observed_at": "2026-12-06T22:38:00Z",
   "artifacts": [
     "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs",
     "crates/unleash-daemon/src/git_ref_adoption/tests.rs",
-    "crates/unleash-daemon/src/ipc/skills_reports.rs",
+    "crates/unleash-daemon/src/ipc/skills_reports/integration_publish.rs",
+    "crates/unleash-daemon/src/ipc/skills_reports/reports_exports.rs",
+    "crates/unleash-daemon/src/ipc/skills_reports/tests.rs",
     "crates/unleash-daemon/tests/e2e_v1_acceptance.rs",
     "crates/unleash-daemon/tests/t_v1_ipc_3b_d.rs"
   ],
   "verified_tests": [
     "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs::broker_journal::sqlite_tests::t_f010_009_persists_git_observation_unknown_after_reopen",
     "crates/unleash-daemon/src/git_ref_adoption/tests.rs::git_ref_adoption::tests::t_git02_post_cas_divergence_or_checkout_yields_outcome_unknown",
-    "crates/unleash-daemon/src/ipc/skills_reports.rs::ipc::skills_reports::delta_tests::t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease",
+    "crates/unleash-daemon/src/ipc/skills_reports/tests.rs::ipc::skills_reports::tests::t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease",
     "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore",
     "crates/unleash-daemon/tests/t_v1_ipc_3b_d.rs::t_a01_203_reconcile_outcome_unknown_integration_releases_lease_and_unblocks_next_publish",
-    "crates/unleash-daemon/src/ipc/skills_reports.rs::ipc::skills_reports::delta_tests::t_a01_203_cas_pre_update_race_returns_target_moved_and_r4_desired_state_present"
+    "crates/unleash-daemon/src/ipc/skills_reports/tests.rs::ipc::skills_reports::tests::t_a01_203_cas_pre_update_race_returns_target_moved_and_r4_desired_state_present"
   ],
   "clauses_verified": [
     "GIT-02 post-CAS divergence/checkout -> OutcomeUnknown & persistent lease; crash recovery before observation"

@@ -2,15 +2,17 @@
   "evidence_id": "EV-F003-005",
   "test_id": "T-F003-005",
   "requirement_id": "REQ-AGENT-005",
-  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
-  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
+  "commit": "4f7c4039992c37495230778643a777b0eb7f0322",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=4f7c4039992c37495230778643a777b0eb7f0322 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0018-v1-qualif all",
   "environment": {
-    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
-    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
-    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
+    "docker_linux_4f7c4039": "unleash-bench-m4b-20261125 (Linux, rustc 1.94.1, SQLite 3.54.1; fmt/clippy/rustdoc -D warnings OK, TS_RS_DRIFT=0; cargo test --workspace --all-features --locked --offline: 2 254 passed / 0 failed / 103 ignored; fixture --ignored: 54 passed / 0 failed)",
+    "macos_apple_silicon_4f7c4039": "macOS arm64 host (rustc 1.94.1, shared SSD cache; cargo-deny OK; cargo test --workspace --all-features --locked --offline: 2 279 passed / 0 failed / 112 ignored; fixture --ignored incl. macOS Seatbelt & rendezvous: 58 passed / 0 failed)",
+    "live_cloud_4f7c4039": "UNLEASH_LIVE_TESTS=1 bounded allowlist (claude-haiku-5-5, gpt-6-luna): live_cloud_plumbing 3 passed / 0 failed + live_cloud_chat_e2e 2 passed / 0 failed",
+    "gui_renderer_4f7c4039": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (index 306.41 kB, lazy AutomationsSpace/ConnectorsSpace) && vitest run (61 files, 487 tests passed); Playwright Chromium light/dark 320/390/768/1440 px 0 errors / 0 overflow",
+    "tools_and_standalone_4f7c4039": "tools/test_*.py 37 OK (1 skipped dpkg on macOS), generate_sbom.py --check OK, check_standalone_dependencies.py OK, validate.py 0 errors"
   },
   "result": "passed",
-  "observed_at": "2026-12-04T03:41:00Z",
+  "observed_at": "2026-12-06T22:38:00Z",
   "artifacts": [
     "crates/unleash-scheduler/tests/t_f003_005.rs",
     "crates/unleash-store/tests/t_f003_admission.rs",

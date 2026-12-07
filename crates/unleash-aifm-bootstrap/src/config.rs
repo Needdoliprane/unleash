@@ -25,19 +25,26 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::BootstrapError;
-use crate::wire::{parse_canonical_uuid, parse_prefixed_sha256, validate_git_revision_40};
+use crate::wire::{
+    WorkerModelPolicy, parse_canonical_uuid, parse_prefixed_sha256, validate_egress_profile,
+    validate_git_revision_40,
+};
+use crate::wire_v2::validate_strict_https_endpoint_url;
 
 /// Seuil minimal par défaut d'espace disque libre exigé sur `data_root` (`1 GiB`).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1_073_741_824;
 
-/// Version de schéma optionnelle de la configuration JSON locale de bootstrap.
+/// Version de schéma optionnelle de la configuration JSON locale de bootstrap (`v1`).
 pub const SCHEMA_BOOTSTRAP_CONFIG_V1: &str = "unleash.aifm-bootstrap-config.v1";
+
+/// Version de schéma de la configuration JSON locale de bootstrap `worker-missions.v2`.
+pub const SCHEMA_BOOTSTRAP_CONFIG_V2: &str = "unleash.aifm-bootstrap-config.v2";
 
 /// Plafond de lecture pour le fichier JSON de configuration (`64 KiB`).
 const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 
 /// Plafond de lecture pour les fichiers PEM (`1 MiB`).
-const MAX_PEM_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PEM_FILE_BYTES: usize = 1024 * 1024;
 
 /// Plafond exact côté AIFM pour le jeton Bearer (`worker_http.py` : `1..=8192`).
 const MAX_BEARER_TOKEN_BYTES: usize = 8_192;
@@ -149,6 +156,14 @@ pub struct InstallationTrustConfig {
     pub expected_image_digest: Sha256Digest,
     /// SHA Git complet (40 hex minuscules) de cette build Unleash.
     pub unleash_revision: String,
+    /// Autorisation explicite d'appel LLM externe (`false` en profil `Hector Local Pro`).
+    pub allow_external: bool,
+    /// Politique modèle locale optionnelle issue de la configuration v2.
+    pub model_policy: Option<WorkerModelPolicy>,
+    /// Profil egress optionnel issu de la configuration v2.
+    pub egress_profile: Option<String>,
+    /// Endpoint HTTPS optionnel du Tool Proxy `C15` pour la reprise Pod 2.
+    pub tool_proxy_url: Option<String>,
 }
 
 impl fmt::Debug for InstallationTrustConfig {
@@ -167,7 +182,376 @@ impl fmt::Debug for InstallationTrustConfig {
             .field("expected_policy_digest", &self.expected_policy_digest)
             .field("expected_image_digest", &self.expected_image_digest)
             .field("unleash_revision", &self.unleash_revision)
+            .field("allow_external", &self.allow_external)
+            .field("model_policy", &self.model_policy)
+            .field("egress_profile", &self.egress_profile)
+            .field(
+                "tool_proxy_url",
+                &self.tool_proxy_url.as_deref().map(redact_url_for_audit),
+            )
             .finish()
+    }
+}
+
+/// Configuration JSON v2 (`unleash.aifm-bootstrap-config.v2`) portant les contraintes de
+/// souveraineté `worker-missions.v2` (`allow_external`, `model_policy`, `egress_profile`, `tool_proxy_url`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerBootstrapConfigV2 {
+    /// Identifiant de contrat (`"unleash.aifm-bootstrap-config.v2"`).
+    pub schema_version: String,
+    /// Origine HTTPS exacte du service AIFM C12 (`https://hote[:port]`).
+    pub base_url: String,
+    /// Chemin du certificat CA racine du serveur AIFM.
+    pub server_ca_pem_path: PathBuf,
+    /// Chemin du certificat client mTLS.
+    pub client_cert_pem_path: PathBuf,
+    /// Chemin de la clé privée client mTLS.
+    pub client_key_pem_path: PathBuf,
+    /// Chemin optionnel du jeton court d'audience AIFM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_path: Option<PathBuf>,
+    /// Liste blanche explicite d'origines HTTPS autorisées.
+    pub allowed_bootstrap_origins: Vec<String>,
+    /// Identifiant UUID de l'installation AI-Guard attendue.
+    #[serde(
+        deserialize_with = "deserialize_uuid_strict",
+        serialize_with = "serialize_uuid_canonical"
+    )]
+    pub expected_installation_id: Uuid,
+    /// Empreinte SHA-256 attendue de la politique AI-Guard.
+    pub expected_policy_digest: String,
+    /// Empreinte SHA-256 attendue de l'image distribuable.
+    pub expected_image_digest: String,
+    /// SHA Git complet (40 hex minuscules).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unleash_revision: Option<String>,
+    /// Identifiant UUID de la mission attribuée.
+    #[serde(
+        deserialize_with = "deserialize_uuid_strict",
+        serialize_with = "serialize_uuid_canonical"
+    )]
+    pub mission_id: Uuid,
+    /// Identifiant UUID de la tentative attribuée.
+    #[serde(
+        deserialize_with = "deserialize_uuid_strict",
+        serialize_with = "serialize_uuid_canonical"
+    )]
+    pub attempt_id: Uuid,
+    /// Répertoire de rendez-vous privé (`0700`).
+    pub rendezvous_dir: PathBuf,
+    /// Racine de données locale et inscriptible de `unleashd`.
+    pub data_root: PathBuf,
+    /// Chemin optionnel du fichier d'état `0600`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_file_path: Option<PathBuf>,
+    /// Plancher optionnel d'espace libre en octets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_bytes: Option<u64>,
+    /// Autorisation explicite d'appel LLM externe (`false` pour `Hector Local Pro`).
+    pub allow_external: bool,
+    /// Politique modèle locale (`local_only`, `forbidden` ou `allowed_bounded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_policy: Option<WorkerModelPolicy>,
+    /// Profil egress optionnel (`none`, `c12_only`, `connect_permits`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_profile: Option<String>,
+    /// URL HTTPS optionnelle du Tool Proxy `C15` pour Pod 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_proxy_url: Option<String>,
+    /// Référence de compte associée (profil appairé `Hector Local Pro`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
+    /// Identifiant UUID du tenant associé.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_uuid_strict",
+        serialize_with = "serialize_optional_uuid_canonical"
+    )]
+    pub tenant_id: Option<Uuid>,
+    /// Génération de worker personnel associée (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+}
+
+impl fmt::Debug for WorkerBootstrapConfigV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerBootstrapConfigV2")
+            .field("schema_version", &self.schema_version)
+            .field("base_url", &redact_url_for_audit(&self.base_url))
+            .field("server_ca_pem_path", &self.server_ca_pem_path)
+            .field("client_cert_pem_path", &self.client_cert_pem_path)
+            .field("client_key_pem_path", &"<REDACTED_PATH>")
+            .field(
+                "bearer_token_path",
+                &self.bearer_token_path.as_ref().map(|_| "<REDACTED_PATH>"),
+            )
+            .field("allowed_bootstrap_origins", &self.allowed_bootstrap_origins)
+            .field("expected_installation_id", &self.expected_installation_id)
+            .field("expected_policy_digest", &self.expected_policy_digest)
+            .field("expected_image_digest", &self.expected_image_digest)
+            .field("unleash_revision", &self.unleash_revision)
+            .field("mission_id", &self.mission_id)
+            .field("attempt_id", &self.attempt_id)
+            .field("rendezvous_dir", &self.rendezvous_dir)
+            .field("data_root", &self.data_root)
+            .field("state_file_path", &self.state_file_path)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("allow_external", &self.allow_external)
+            .field("model_policy", &self.model_policy)
+            .field("egress_profile", &self.egress_profile)
+            .field(
+                "tool_proxy_url",
+                &self.tool_proxy_url.as_deref().map(redact_url_for_audit),
+            )
+            .field("account_ref", &self.account_ref)
+            .field("tenant_id", &self.tenant_id)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl WorkerBootstrapConfigV2 {
+    /// Convertit la partie socle vers [`AifmBootstrapConfig`] en conservant les chemins et identifiants.
+    #[must_use]
+    pub fn as_v1_projection(&self) -> AifmBootstrapConfig {
+        AifmBootstrapConfig {
+            schema_version: Some(String::from(SCHEMA_BOOTSTRAP_CONFIG_V1)),
+            base_url: self.base_url.clone(),
+            server_ca_pem_path: self.server_ca_pem_path.clone(),
+            client_cert_pem_path: self.client_cert_pem_path.clone(),
+            client_key_pem_path: self.client_key_pem_path.clone(),
+            bearer_token_path: self.bearer_token_path.clone(),
+            allowed_bootstrap_origins: self.allowed_bootstrap_origins.clone(),
+            expected_installation_id: self.expected_installation_id,
+            expected_policy_digest: self.expected_policy_digest.clone(),
+            expected_image_digest: self.expected_image_digest.clone(),
+            unleash_revision: self.unleash_revision.clone(),
+            mission_id: self.mission_id,
+            attempt_id: self.attempt_id,
+            rendezvous_dir: self.rendezvous_dir.clone(),
+            data_root: self.data_root.clone(),
+            state_file_path: self.state_file_path.clone(),
+            min_free_bytes: self.min_free_bytes,
+        }
+    }
+
+    /// Valide et charge la configuration v2 en appliquant la souveraineté `allow_external`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si la configuration viole les règles `v1` ou la politique
+    /// `allow_external=false` / `local_only`.
+    pub fn validate_and_load(
+        &self,
+    ) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
+        if self.schema_version != SCHEMA_BOOTSTRAP_CONFIG_V2 {
+            return Err(BootstrapError::ConfigValidation {
+                reason: format!(
+                    "schema_version '{}' inattendu (attendu '{SCHEMA_BOOTSTRAP_CONFIG_V2}')",
+                    self.schema_version
+                ),
+            });
+        }
+        if self.model_policy == Some(WorkerModelPolicy::LocalOnly) && self.allow_external {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "incohérence de souveraineté : model_policy=local_only exige allow_external=false",
+                ),
+            });
+        }
+        if let Some(ref profile) = self.egress_profile {
+            validate_egress_profile(profile).map_err(|reason| {
+                BootstrapError::ConfigValidation {
+                    reason: format!("egress_profile invalide : {reason}"),
+                }
+            })?;
+            if !self.allow_external
+                && matches!(
+                    profile.as_str(),
+                    "external_cloud" | "cloud" | "aifm_c14_relay"
+                )
+            {
+                return Err(BootstrapError::ConfigValidation {
+                    reason: format!(
+                        "profil egress '{profile}' interdit lorsque allow_external=false"
+                    ),
+                });
+            }
+        }
+        if let Some(gen_val) = self.generation
+            && gen_val < 1
+        {
+            return Err(BootstrapError::ConfigValidation {
+                reason: String::from("generation doit être >= 1"),
+            });
+        }
+        let normalized_proxy = match self.tool_proxy_url {
+            Some(ref url) => Some(validate_strict_https_endpoint_url(url, "tool_proxy_url")?),
+            None => None,
+        };
+
+        let v1 = self.as_v1_projection();
+        let (mut validated, material) = v1.validate_and_load()?;
+        validated.trust.allow_external = self.allow_external;
+        validated.trust.model_policy = self.model_policy;
+        validated
+            .trust
+            .egress_profile
+            .clone_from(&self.egress_profile);
+        validated.trust.tool_proxy_url = normalized_proxy;
+        Ok((validated, material))
+    }
+}
+
+/// Configuration bootstrap unifiée `v1` (`ADR-24`) ou `v2` (`ADR-25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerBootstrapConfig {
+    /// Configuration historique `unleash.aifm-bootstrap-config.v1`.
+    V1(AifmBootstrapConfig),
+    /// Configuration étendue `unleash.aifm-bootstrap-config.v2` (`allow_external`, `model_policy`).
+    V2(WorkerBootstrapConfigV2),
+}
+
+impl From<AifmBootstrapConfig> for WorkerBootstrapConfig {
+    fn from(value: AifmBootstrapConfig) -> Self {
+        Self::V1(value)
+    }
+}
+
+impl From<WorkerBootstrapConfigV2> for WorkerBootstrapConfig {
+    fn from(value: WorkerBootstrapConfigV2) -> Self {
+        Self::V2(value)
+    }
+}
+
+impl WorkerBootstrapConfig {
+    /// Charge strictement une configuration JSON `v1` ou `v2` depuis `path`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si le chemin est sous `.claude/`, le JSON contient une clé
+    /// dupliquée/inconnue ou un profil appairé sans mission est passé directement.
+    pub fn load_from_path(path: &Path) -> Result<Self, BootstrapError> {
+        check_not_claude_path(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_CONFIG_FILE_BYTES, "read_bootstrap_config")?;
+        let probe: serde_json::Value =
+            from_json_str_strict(&raw).map_err(|err| BootstrapError::ConfigValidation {
+                reason: format!("configuration JSON bootstrap invalide : {err}"),
+            })?;
+        match probe
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            None | Some(SCHEMA_BOOTSTRAP_CONFIG_V1) => {
+                let cfg: AifmBootstrapConfig =
+                    from_json_str_strict(&raw).map_err(|err| BootstrapError::ConfigValidation {
+                        reason: format!("configuration JSON bootstrap v1 invalide : {err}"),
+                    })?;
+                Ok(Self::V1(cfg))
+            }
+            Some(SCHEMA_BOOTSTRAP_CONFIG_V2) => {
+                let cfg: WorkerBootstrapConfigV2 =
+                    from_json_str_strict(&raw).map_err(|err| BootstrapError::ConfigValidation {
+                        reason: format!("configuration JSON bootstrap v2 invalide : {err}"),
+                    })?;
+                Ok(Self::V2(cfg))
+            }
+            Some("unleash.hector-local-pro-config.v1") => Err(BootstrapError::ConfigValidation {
+                reason: String::from(
+                    "profil appairé Hector Local Pro sans mission_id/attempt_id : lier une mission v2 avant exécution",
+                ),
+            }),
+            Some(other) => Err(BootstrapError::ConfigValidation {
+                reason: format!(
+                    "schema_version bootstrap inattendu '{other}' (attendu '{SCHEMA_BOOTSTRAP_CONFIG_V1}' ou '{SCHEMA_BOOTSTRAP_CONFIG_V2}')"
+                ),
+            }),
+        }
+    }
+
+    /// Valide la configuration et charge le matériel mTLS protégé.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas de violation de confiance, stockage ou souveraineté.
+    pub fn validate_and_load(
+        &self,
+    ) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
+        match self {
+            Self::V1(cfg) => cfg.validate_and_load(),
+            Self::V2(cfg) => cfg.validate_and_load(),
+        }
+    }
+
+    /// Identifiant de mission configuré.
+    #[must_use]
+    pub const fn mission_id(&self) -> Uuid {
+        match self {
+            Self::V1(cfg) => cfg.mission_id,
+            Self::V2(cfg) => cfg.mission_id,
+        }
+    }
+
+    /// Identifiant de tentative configuré.
+    #[must_use]
+    pub const fn attempt_id(&self) -> Uuid {
+        match self {
+            Self::V1(cfg) => cfg.attempt_id,
+            Self::V2(cfg) => cfg.attempt_id,
+        }
+    }
+
+    /// Répertoire de rendez-vous configuré.
+    #[must_use]
+    pub fn rendezvous_dir(&self) -> &Path {
+        match self {
+            Self::V1(cfg) => &cfg.rendezvous_dir,
+            Self::V2(cfg) => &cfg.rendezvous_dir,
+        }
+    }
+
+    /// Chemin optionnel du fichier d'état `0600`.
+    #[must_use]
+    pub fn state_file_path(&self) -> Option<&Path> {
+        match self {
+            Self::V1(cfg) => cfg.state_file_path.as_deref(),
+            Self::V2(cfg) => cfg.state_file_path.as_deref(),
+        }
+    }
+
+    /// Indique si les appels externes vers `aifm_c14_relay` sont autorisés.
+    #[must_use]
+    pub const fn allow_external(&self) -> bool {
+        match self {
+            Self::V1(_) => true,
+            Self::V2(cfg) => cfg.allow_external,
+        }
+    }
+
+    /// Politique modèle explicite configurée, le cas échéant.
+    #[must_use]
+    pub const fn model_policy(&self) -> Option<WorkerModelPolicy> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(cfg) => cfg.model_policy,
+        }
+    }
+
+    /// URL HTTPS optionnelle du Tool Proxy `C15`.
+    #[must_use]
+    pub fn tool_proxy_url(&self) -> Option<&str> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(cfg) => cfg.tool_proxy_url.as_deref(),
+        }
+    }
+
+    /// Projection `AifmBootstrapConfig` compatible avec les routines `bootstrap` existantes.
+    #[must_use]
+    pub fn as_v1_projection(&self) -> AifmBootstrapConfig {
+        match self {
+            Self::V1(cfg) => cfg.clone(),
+            Self::V2(cfg) => cfg.as_v1_projection(),
+        }
     }
 }
 
@@ -334,6 +718,10 @@ impl AifmBootstrapConfig {
             expected_policy_digest,
             expected_image_digest,
             unleash_revision,
+            allow_external: true,
+            model_policy: None,
+            egress_profile: None,
+            tool_proxy_url: None,
         })
     }
 
@@ -468,7 +856,7 @@ fn resolve_and_validate_unleash_revision(explicit: Option<&str>) -> Result<Strin
     Ok(candidate.to_owned())
 }
 
-fn check_not_claude_path(path: &Path) -> Result<(), BootstrapError> {
+pub(crate) fn check_not_claude_path(path: &Path) -> Result<(), BootstrapError> {
     if path.as_os_str().is_empty() {
         return Err(BootstrapError::ConfigValidation {
             reason: String::from("chemin de configuration vide interdit"),
@@ -579,7 +967,7 @@ fn open_bounded_regular_file(path: &Path, op: &'static str) -> Result<File, Boot
     }
 }
 
-fn read_bounded_bytes_checked(
+pub(crate) fn read_bounded_bytes_checked(
     path: &Path,
     max_bytes: usize,
     op: &'static str,
@@ -626,7 +1014,7 @@ fn read_bounded_bytes_checked(
     Ok(buf)
 }
 
-fn read_bounded_utf8_file(
+pub(crate) fn read_bounded_utf8_file(
     path: &Path,
     max_bytes: usize,
     op: &'static str,
@@ -637,7 +1025,7 @@ fn read_bounded_utf8_file(
     })
 }
 
-fn validate_confined_file_path<'a>(
+pub(crate) fn validate_confined_file_path<'a>(
     path: &'a Path,
     field_name: &'static str,
     require_absolute: bool,
@@ -988,7 +1376,7 @@ fn open_confined_secret_fd(
     Ok(rustix::fd::OwnedFd::from(file))
 }
 
-fn deserialize_uuid_strict<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
+pub(crate) fn deserialize_uuid_strict<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -996,11 +1384,39 @@ where
     parse_canonical_uuid(&raw).map_err(serde::de::Error::custom)
 }
 
-fn serialize_uuid_canonical<S>(uuid: &Uuid, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_uuid_canonical<S>(uuid: &Uuid, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
     serializer.serialize_str(&uuid.hyphenated().to_string())
+}
+
+pub(crate) fn deserialize_optional_uuid_strict<'de, D>(
+    deserializer: D,
+) -> Result<Option<Uuid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    raw.map(|text| parse_canonical_uuid(&text).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "Signature imposée par serde(serialize_with) sur Option<Uuid>"
+)]
+pub(crate) fn serialize_optional_uuid_canonical<S>(
+    uuid: &Option<Uuid>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match uuid {
+        Some(value) => serializer.serialize_some(&value.hyphenated().to_string()),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[cfg(test)]
@@ -1379,6 +1795,79 @@ mod tests {
         escape_cfg.client_key_pem_path = escape_link;
         assert!(matches!(
             escape_cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+    }
+
+    #[test]
+    fn worker_config_v2_enforces_local_pro_sovereignty_and_strict_tool_proxy_url() {
+        let dir = local_test_dir("aifm-cfg-v2").unwrap();
+        let (ca, cert, key, tok, rdv, data) = write_min_files(dir.path());
+        let cfg_path = dir.path().join("worker-v2.json");
+
+        let mut cfg = WorkerBootstrapConfigV2 {
+            schema_version: String::from(SCHEMA_BOOTSTRAP_CONFIG_V2),
+            base_url: String::from("https://127.0.0.1:8443"),
+            server_ca_pem_path: ca,
+            client_cert_pem_path: cert,
+            client_key_pem_path: key,
+            bearer_token_path: Some(tok),
+            allowed_bootstrap_origins: vec![String::from("https://127.0.0.1:8443")],
+            expected_installation_id: Uuid::from_u128(0x10),
+            expected_policy_digest: format!("sha256:{}", "a".repeat(64)),
+            expected_image_digest: format!("sha256:{}", "b".repeat(64)),
+            unleash_revision: Some("c".repeat(40)),
+            mission_id: Uuid::from_u128(0x20),
+            attempt_id: Uuid::from_u128(0x30),
+            rendezvous_dir: rdv,
+            data_root: data,
+            state_file_path: Some(dir.path().join("state.json")),
+            min_free_bytes: Some(1_024),
+            allow_external: false,
+            model_policy: Some(WorkerModelPolicy::LocalOnly),
+            egress_profile: Some(String::from("c12_only")),
+            tool_proxy_url: Some(String::from(
+                "https://127.0.0.1:9443/internal/v1/tool-proxy/execute",
+            )),
+            account_ref: Some(String::from("acct-local-1")),
+            tenant_id: Some(Uuid::from_u128(0x40)),
+            generation: Some(1),
+        };
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let loaded = WorkerBootstrapConfig::load_from_path(&cfg_path).unwrap();
+        assert!(!loaded.allow_external());
+        assert_eq!(loaded.model_policy(), Some(WorkerModelPolicy::LocalOnly));
+        let (validated, _mat) = loaded.validate_and_load().unwrap();
+        assert!(!validated.trust.allow_external);
+        assert_eq!(
+            validated.trust.model_policy,
+            Some(WorkerModelPolicy::LocalOnly)
+        );
+        assert_eq!(
+            validated.trust.tool_proxy_url.as_deref(),
+            Some("https://127.0.0.1:9443/internal/v1/tool-proxy/execute")
+        );
+
+        // model_policy=local_only + allow_external=true -> incohérence refusée.
+        cfg.allow_external = true;
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+        cfg.allow_external = false;
+
+        // egress_profile=external_cloud avec allow_external=false -> refusé.
+        cfg.egress_profile = Some(String::from("external_cloud"));
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+        cfg.egress_profile = Some(String::from("c12_only"));
+
+        // tool_proxy_url non HTTPS -> refusé.
+        cfg.tool_proxy_url = Some(String::from("http://127.0.0.1:9443/execute"));
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
             BootstrapError::ConfigValidation { .. }
         ));
     }

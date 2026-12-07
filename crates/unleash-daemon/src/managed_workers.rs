@@ -16,6 +16,7 @@ use unleash_store::{
     UnleashStore,
 };
 
+use crate::config::ExecutionVersionsAvailability;
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
 use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{
@@ -36,6 +37,7 @@ struct WorkerSet {
     tasks: Mutex<WorkerTasks>,
     wakeup: SchedulerWakeup,
     event_sink: OnceLock<WorkerEventSink>,
+    supported_execution_versions: OnceLock<ExecutionVersionsAvailability>,
 }
 
 #[derive(Default)]
@@ -95,6 +97,21 @@ impl ManagedWorkers {
         self.0.event_sink.get().cloned()
     }
 
+    pub(crate) fn bind_supported_execution_versions(
+        &self,
+        availability: ExecutionVersionsAvailability,
+    ) {
+        let _ = self.0.supported_execution_versions.set(availability);
+    }
+
+    pub(crate) fn supported_execution_versions(&self) -> ExecutionVersionsAvailability {
+        self.0
+            .supported_execution_versions
+            .get()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn start(
         &self,
         store: Arc<UnleashStore>,
@@ -106,6 +123,7 @@ impl ManagedWorkers {
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         let event_sink = self.event_sink();
+        let versions = self.supported_execution_versions();
         self.track(&gate, move |reply| {
             run_worker(
                 store,
@@ -113,6 +131,7 @@ impl ManagedWorkers {
                 executable,
                 draining,
                 event_sink,
+                versions,
                 move |start| {
                     let _ = reply.send(start);
                 },
@@ -163,6 +182,7 @@ impl ManagedWorkers {
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         let event_sink = self.event_sink();
+        let versions = self.supported_execution_versions();
         self.track(&gate, move |reply| async move {
             if *draining.borrow() {
                 let _ = reply.send(Err(WorkerLaunchError::Draining));
@@ -187,16 +207,17 @@ impl ManagedWorkers {
                     return Ok(());
                 }
             };
-            run_worker(
+            Box::pin(run_worker(
                 store,
                 (*admission).clone(),
                 executable,
                 draining,
                 event_sink,
+                versions,
                 move |start| {
                     let _ = reply.send(Ok(InvocationWorkerStep::Admitted { admission, start }));
                 },
-            )
+            ))
             .await
         })
         .await?
@@ -244,6 +265,7 @@ async fn run_worker(
     executable: PathBuf,
     mut draining: watch::Receiver<bool>,
     event_sink: Option<WorkerEventSink>,
+    supported_execution_versions: ExecutionVersionsAvailability,
     report: impl FnOnce(Result<Started, WorkerLaunchError>),
 ) -> Result<(), WorkerLaunchError> {
     if *draining.borrow() {
@@ -277,7 +299,11 @@ async fn run_worker(
     }
     let identity = pending.identity().clone();
     let mut worker = match pending
-        .activate_until_shutdown(Arc::clone(&store), wait_for_drain(&mut draining))
+        .activate_until_shutdown_with_versions(
+            Arc::clone(&store),
+            supported_execution_versions,
+            wait_for_drain(&mut draining),
+        )
         .await
     {
         Ok(worker) => worker,
@@ -311,9 +337,26 @@ async fn run_worker(
     }
     worker.attach_event_sink(event_sink);
     report(Ok((start_cursor, identity)));
+    collect_and_close_worker(
+        store,
+        worker,
+        &mut draining,
+        invocation_id,
+        sink_for_settlement,
+    )
+    .await
+}
+
+async fn collect_and_close_worker(
+    store: Arc<UnleashStore>,
+    mut worker: crate::worker_launch::RunningInvocationWorker,
+    draining: &mut watch::Receiver<bool>,
+    invocation_id: Option<InvocationId>,
+    sink_for_settlement: Option<WorkerEventSink>,
+) -> Result<(), WorkerLaunchError> {
     let mut output_failed = false;
     let outcome = match worker
-        .collect_output_outcome_until_shutdown(wait_for_drain(&mut draining))
+        .collect_output_outcome_until_shutdown(wait_for_drain(draining))
         .await
     {
         Ok(outcome) => outcome,
@@ -329,7 +372,7 @@ async fn run_worker(
             handle_worker_close_outcome(
                 &store,
                 outcome,
-                &draining,
+                draining,
                 invocation_id,
                 output_failed,
                 exit_signal,

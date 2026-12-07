@@ -1619,6 +1619,7 @@ fn build_test_runtime_state(
         in_flight_mutations: Arc::new(Semaphore::new(1)),
         drain_started_tx,
         stop_tx,
+        supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
     });
     let weak_state = Arc::downgrade(&state);
     state

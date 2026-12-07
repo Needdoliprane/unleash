@@ -23,6 +23,8 @@ use unleash_store::{
     StoreError, UnleashStore, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
 };
 
+use crate::config::ExecutionVersionsAvailability;
+
 pub(super) struct ResolvedCatalogue<'a> {
     versions: BTreeMap<&'a str, &'a WorkflowValidationRegistryEntry>,
     pub(super) documents: Vec<(Value, Value)>,
@@ -419,22 +421,31 @@ pub(super) fn local_contract_rules<'a>(
     profile_id: &str,
     profile_version: u64,
 ) -> Option<&'a [Value]> {
+    local_contract_rules_with_catalog(
+        skill,
+        profile_id,
+        profile_version,
+        ValidatorCatalogVersion::V2,
+    )
+}
+
+pub(super) fn local_contract_rules_with_catalog<'a>(
+    skill: &'a Value,
+    profile_id: &str,
+    profile_version: u64,
+    catalog: ValidatorCatalogVersion,
+) -> Option<&'a [Value]> {
     if skill.get("contract_profile").is_some() {
         return None;
     }
     let contract = skill.get("contract")?;
-    let validated =
-        validate_contract_definition_value(contract, ValidatorCatalogVersion::V2).ok()?;
+    let validated = validate_contract_definition_value(contract, catalog).ok()?;
     if validated.contract_id != profile_id || validated.version != profile_version {
         return None;
     }
     contract.get("rules")?.as_array().map(Vec::as_slice)
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "Signature Result<bool, StoreError> conservée pour compatibilité avec workflows_auto et les tests existants"
-)]
 pub(super) fn matches_local_contract_profile(
     profile: &Value,
     profile_id: &str,
@@ -442,22 +453,38 @@ pub(super) fn matches_local_contract_profile(
     skill: &Value,
     rules: &[Value],
 ) -> Result<bool, StoreError> {
+    matches_local_contract_profile_with_availability(
+        profile,
+        profile_id,
+        profile_version,
+        skill,
+        rules,
+        &ExecutionVersionsAvailability::default(),
+    )
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Signature Result<bool, StoreError> homogène pour vérifications locales de profils épinglés"
+)]
+pub(super) fn matches_local_contract_profile_with_availability(
+    profile: &Value,
+    profile_id: &str,
+    profile_version: u64,
+    skill: &Value,
+    rules: &[Value],
+    availability: &ExecutionVersionsAvailability,
+) -> Result<bool, StoreError> {
     let Ok(validated_profile) = validate_contract_profile_value(profile) else {
         return Ok(false);
     };
     if validated_profile.profile_id != profile_id || validated_profile.version != profile_version {
         return Ok(false);
     }
-    let versions = &validated_profile.execution_versions;
-    if versions.compiler.id != "workflow-compiler"
-        || !matches!(versions.compiler.version, 1 | 2)
-        || versions.evaluator.id != "contract-evaluator"
-        || !matches!(versions.evaluator.version, 1 | 2)
-        || versions.validator_catalog.id != "validator-catalog"
-        || !matches!(versions.validator_catalog.version, 1 | 2)
-    {
+    let Ok(pinned_catalog) = availability.validate_pinned(&validated_profile.execution_versions)
+    else {
         return Ok(false);
-    }
+    };
     let Some(contract_value) = skill.get("contract") else {
         return Ok(false);
     };
@@ -469,8 +496,7 @@ pub(super) fn matches_local_contract_profile(
     {
         return Ok(false);
     }
-    let Ok(validated_contract) =
-        validate_contract_definition_value(contract_value, ValidatorCatalogVersion::V2)
+    let Ok(validated_contract) = validate_contract_definition_value(contract_value, pinned_catalog)
     else {
         return Ok(false);
     };

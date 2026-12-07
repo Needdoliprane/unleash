@@ -2378,6 +2378,29 @@ fn read_prior_delegated_mission_owner_tx(
         .map_err(Into::into)
 }
 
+pub(crate) fn project_owns_repository_tx(
+    conn: &Connection,
+    project_id: ProjectId,
+    repo_id: &str,
+) -> Result<bool, StoreError> {
+    let repos_raw: Option<String> = conn
+        .query_row(
+            "SELECT repositories_json FROM projects WHERE project_id = ?1",
+            [project_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = repos_raw
+        && let Ok(repos) = unleash_protocol::from_json_str_strict::<Vec<Value>>(&raw)
+        && repos
+            .iter()
+            .any(|item| item.get("repo_id").and_then(Value::as_str) == Some(repo_id))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn resolve_delegation_role_binding_tx(
     conn: &Connection,
     project_id: ProjectId,
@@ -2386,7 +2409,7 @@ fn resolve_delegation_role_binding_tx(
     let reference = role_binding_ref.trim();
     let public_id = Uuid::parse_str(reference).ok();
     let mut statement = conn.prepare(
-        "SELECT DISTINCT v.registry_version_id
+        "SELECT DISTINCT v.registry_version_id, v.scope_kind, v.scope_owner_key
            FROM registry_versions v
            JOIN object_records o ON o.object_hash=v.content_hash AND o.state='live'
            JOIN object_references r ON r.object_hash=o.object_hash AND r.state='live'
@@ -2394,17 +2417,33 @@ fn resolve_delegation_role_binding_tx(
              AND r.source_field='content_hash'
           WHERE v.entry_kind='role' AND v.publication_state='published'
             AND ((v.scope_kind='global' AND v.scope_owner_key='global')
-                 OR (v.scope_kind='project' AND v.scope_owner_key=?1))",
+                 OR (v.scope_kind='project' AND v.scope_owner_key=?1)
+                 OR v.scope_kind='repository')",
     )?;
-    let ids = statement.query_map([project_id.to_string()], |row| row.get::<_, String>(0))?;
+    let rows = statement
+        .query_map([project_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut resolved = None;
-    for id in ids {
-        let id = id?;
+    for (id, scope_kind, scope_owner_key) in rows {
         let matches = id == reference
             || public_id.is_some_and(|uuid| {
                 crate::registry_studio::deterministic_version_uuid(&id) == uuid
             });
-        if matches && resolved.replace(id).is_some() {
+        if !matches {
+            continue;
+        }
+        if scope_kind == "repository"
+            && !project_owns_repository_tx(conn, project_id, &scope_owner_key)?
+        {
+            continue;
+        }
+        if resolved.replace(id).is_some() {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::ContractRejected),
                 message: "Référence de rôle publiée ambiguë".into(),

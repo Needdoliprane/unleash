@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-hector-pairing-claim:1",
+  "title": "AIFM Hector Personal Worker Pairing Claim Response v1",
+  "description": "Identité mTLS locale et profil Hector Local Pro retournés par /v1/account/personal-workers/pairings/claim avec allow_external=false garanti (ADR-25, HCT-098).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "account_ref",
+    "tenant_id",
+    "generation",
+    "base_url",
+    "installation_id",
+    "client_cert_pem",
+    "client_key_pem",
+    "server_ca_pem",
+    "expires_at",
+    "allow_external"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.hector-pairing-claim.v1"
+    },
+    "account_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": ".*\\S.*"
+    },
+    "tenant_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "base_url": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 512,
+      "pattern": "^https://"
+    },
+    "installation_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "client_cert_pem": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 1048576
+    },
+    "client_key_pem": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 1048576
+    },
+    "server_ca_pem": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 1048576
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "allow_external": {
+      "const": false
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

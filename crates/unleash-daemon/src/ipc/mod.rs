@@ -656,6 +656,7 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) in_flight_mutations: Arc<Semaphore>,
     pub(crate) drain_started_tx: watch::Sender<bool>,
     pub(crate) stop_tx: mpsc::Sender<StopRequest>,
+    pub(crate) supported_execution_versions: crate::config::ExecutionVersionsAvailability,
 }
 
 impl DaemonRuntimeState {

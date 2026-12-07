@@ -91,12 +91,13 @@ fn read_live_role(
            AND (?2 IS NULL OR v.content_hash=?2)
            AND v.entry_kind='role' AND v.publication_state IN ('published','deprecated')
            AND ((v.scope_kind='global' AND v.scope_owner_key='global')
-             OR (v.scope_kind='project' AND v.scope_owner_key=?3))
+             OR (v.scope_kind='project' AND v.scope_owner_key=?3)
+             OR (?3 IS NOT NULL AND v.scope_kind='repository'))
            AND (SELECT COUNT(*) FROM object_references r
              WHERE r.owner_kind='registry_version' AND r.owner_id=v.registry_version_id
                AND r.source_field='content_hash' AND r.object_hash=v.content_hash AND r.state='live')=1",
     )?;
-    let rows = statement
+    let raw_rows = statement
         .query_map(
             params![version, hash, project.map(|id| id.to_string())],
             |row| {
@@ -110,6 +111,18 @@ fn read_live_role(
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        if row.1 == "repository" {
+            let Some(pid) = project else {
+                continue;
+            };
+            if !crate::decisions::project_owns_repository_tx(conn, pid, &row.2)? {
+                continue;
+            }
+        }
+        rows.push(row);
+    }
     let [row] = rows.as_slice() else {
         return Ok(None);
     };

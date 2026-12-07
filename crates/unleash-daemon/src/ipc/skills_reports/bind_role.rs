@@ -49,8 +49,9 @@ use super::primitives::{
     stage_cas_handle, tx_publish_cas_handle,
 };
 use super::studio_helpers::{
-    deterministic_version_uuid, enforce_registry_read_scope, enforce_target_project_visibility,
-    parse_registry_scope, resolve_version_by_uuid_conn,
+    check_registry_read_visibility, deterministic_version_uuid, enforce_registry_read_scope,
+    enforce_target_project_visibility, parse_registry_scope, resolve_version_by_uuid_conn,
+    scope_precedence_rank,
 };
 
 // ============================================================================
@@ -85,6 +86,7 @@ pub(super) async fn cmd_bind_role(
 
     let wire_digest = compute_wire_digest(cmd)?;
     let store = Arc::clone(&state.store);
+    let availability = state.supported_execution_versions.clone();
     let actor_id = session.actor_id.clone();
     let actor_ref = session.actor_ref.clone();
     let client_kind = session.client_kind;
@@ -118,6 +120,7 @@ pub(super) async fn cmd_bind_role(
                 &payload,
                 run_id,
                 allowed.as_ref(),
+                &availability,
             )?;
             Ok(BindPrepOutcome::Stage(Box::new(plan)))
         })?;
@@ -766,6 +769,7 @@ fn prepare_late_binding_conn(
     payload: &BindRolePayload,
     run_id: RunId,
     allowed: Option<&HashSet<ProjectId>>,
+    availability: &crate::config::ExecutionVersionsAvailability,
 ) -> Result<PreparedBindPlan, StoreError> {
     let header = load_bind_run_header_conn(conn, run_id, cmd.project_id, allowed)?;
     let proj_str = header.project_id.to_string();
@@ -927,6 +931,7 @@ fn prepare_late_binding_conn(
         header.project_id,
         (slot_level, ceiling, contract_profile),
         (&role_doc, &entry_skill, &skills, &contracts),
+        availability,
     )?;
 
     let binding = BindRunBinding::Bound {
@@ -1053,21 +1058,11 @@ fn resolve_bind_registry_version_conn(
              AND rr.owner_kind = 'registry_version' AND rr.owner_id = v.registry_version_id
              AND rr.source_field = 'content_hash' AND rr.state = 'live'
           WHERE v.entry_kind = ?1 AND v.entry_id = ?2 AND v.version = ?3
-            AND ((v.scope_kind = 'global' AND v.scope_owner_key = 'global')
-                 OR (v.scope_kind = 'project' AND v.scope_owner_key = ?4))
-            AND (?5 IS NULL OR (v.scope_kind = ?5 AND v.scope_owner_key = ?6))
-          LIMIT 2",
+            AND (?4 IS NULL OR (v.scope_kind = ?4 AND v.scope_owner_key = ?5))",
     )?;
     let rows = stmt
         .query_map(
-            params![
-                kind,
-                reference.id,
-                version_i64,
-                project.to_string(),
-                req_kind,
-                req_owner
-            ],
+            params![kind, reference.id, version_i64, req_kind, req_owner],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1079,7 +1074,24 @@ fn resolve_bind_registry_version_conn(
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    let [(id, hash_str, scope_kind, scope_owner, pub_state)] = rows.as_slice() else {
+    let mut visible = Vec::new();
+    for row in rows {
+        let sk = parse_registry_scope(&row.2)?;
+        if check_registry_read_visibility(conn, sk, &row.3, Some(project), None)? {
+            visible.push((scope_precedence_rank(sk), row));
+        }
+    }
+    let Some(best_rank) = visible.iter().map(|(rank, _)| *rank).min() else {
+        return Err(StoreError::EvidenceUnavailable(String::from(
+            "version publiée requise absente ou ambiguë",
+        )));
+    };
+    let best: Vec<_> = visible
+        .into_iter()
+        .filter(|(rank, _)| *rank == best_rank)
+        .map(|(_, row)| row)
+        .collect();
+    let [(id, hash_str, scope_kind, scope_owner, pub_state)] = best.as_slice() else {
         return Err(StoreError::EvidenceUnavailable(String::from(
             "version publiée requise absente ou ambiguë",
         )));
@@ -1120,6 +1132,7 @@ fn verify_late_slot_compatibility_conn(
         &[BindRegistryVersion],
         &[BindRegistryVersion],
     ),
+    availability: &crate::config::ExecutionVersionsAvailability,
 ) -> Result<BindExecutionVersionsPin, StoreError> {
     if role_doc.level.as_ref() != Some(slot_level) {
         return Err(StoreError::ContractViolation {
@@ -1184,6 +1197,21 @@ fn verify_late_slot_compatibility_conn(
             message: String::from("profil contractuel late slot non pris en charge"),
         });
     }
+    let pinned_exec = unleash_harness::contract::ExecutionVersionsPin {
+        compiler: unleash_harness::contract::VersionedComponentRef {
+            id: profile.execution_versions.compiler.id.clone(),
+            version: profile.execution_versions.compiler.version,
+        },
+        evaluator: unleash_harness::contract::VersionedComponentRef {
+            id: profile.execution_versions.evaluator.id.clone(),
+            version: profile.execution_versions.evaluator.version,
+        },
+        validator_catalog: unleash_harness::contract::VersionedComponentRef {
+            id: profile.execution_versions.validator_catalog.id.clone(),
+            version: profile.execution_versions.validator_catalog.version,
+        },
+    };
+    let _ = availability.validate_pinned(&pinned_exec)?;
     let entry_doc = load_verified_bind_skill_doc(conn, artifacts_dir, entry_skill)?;
     if canonical_sha256(&entry_doc.input_schema)?.hex() != profile.input_schema_sha256
         || canonical_sha256(&entry_doc.output_schema)?.hex() != profile.output_schema_sha256
