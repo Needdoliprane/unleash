@@ -1109,7 +1109,12 @@ fn read_confined_secret_bytes_unix(
     Ok(buf)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn raw_mode_to_u32(raw_mode: rustix::fs::RawMode) -> u32 {
+    raw_mode
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn raw_mode_to_u32(raw_mode: rustix::fs::RawMode) -> u32 {
     u32::from(raw_mode)
 }
