@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Configuration de référence pour raccorder `unleash-web` au Keycloak 26.8.2
+# mutualisé `/Volumes/personal_folder/ovtp-ops` (realm `unleash`, PKCE S256).
+#
+# Prérequis (zéro secret dans Git) :
+# - Réseau Docker externe `ovtp-identity` (résolution DNS native `sso.ovpt.test:18440`).
+# - Volume Docker externe `ovtp_ops_public_ca` monté en `:ro` sur `/run/ovtp-ops`
+#   (fournit `/run/ovtp-ops/ca.crt`, jamais la clé privée de la CA).
+# - Secret client confidentiel copié en mode `0400`/`0600` (uid 1000) dans
+#   `/run/secrets/unleash-web/unleash_oidc_client_secret` depuis
+#   `/Volumes/personal_folder/ovtp-ops/.state/clients/unleash/unleash_oidc_client_secret`.
+
+[web]
+listen_addr = "0.0.0.0:7432"
+public_origin = "https://unleash.ovpt.localhost:17432"
+dist_dir = "/usr/share/unleash-web/dist"
+auth_mode = "oidc"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+# Uniquement le sous-réseau interne privé du reverse proxy Nginx (`unleash_internal`) et loopback.
+trusted_proxies = ["10.240.20.0/28", "127.0.0.1/32", "::1/128"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64
+
+[web.auth.oidc]
+# Parité stricte d'issuer : identique entre navigateur hôte et conteneur `unleash-web`.
+issuer_url = "https://sso.ovpt.test:18440/realms/unleash"
+client_id = "unleash-web"
+client_secret_file = "/run/secrets/unleash-web/unleash_oidc_client_secret"
+ca_cert_file = "/run/ovtp-ops/ca.crt"
+scopes = ["openid", "profile", "email"]
+# Fail-closed : seuls les comptes porteurs du rôle client `unleash-operator` sont admis.
+allowed_roles = ["unleash-operator"]
+allowed_subjects = []
