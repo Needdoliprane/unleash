@@ -31,7 +31,7 @@
 //!
 //! ## Politique `unsafe`
 //! Le workspace impose `unsafe_code = "deny"`. Seuls les appels FFI OS strictement ciblés
-//! (`confstr`, `getsockopt(LOCAL_PEERCRED/LOCAL_PEERPID)`, `sysctl(KERN_BOOTTIME)`,
+//! (`confstr`, `getsockopt(LOCAL_PEERCRED/LOCAL_PEERPID/SO_PEERCRED)`, `sysctl(KERN_BOOTTIME)`,
 //! `proc_listpids`, `proc_pidpath`, `proc_pidinfo(PROC_PIDTBSDINFO/PROC_PIDLISTFDS)` et
 //! `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`) utilisent `#[allow(unsafe_code)]` local avec
 //! justification `// SAFETY:`. Sous Linux, l'inspection `/proc` n'utilise aucun code `unsafe`.

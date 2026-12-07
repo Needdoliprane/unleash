@@ -1270,7 +1270,12 @@ fn handle_auth_logout(
         "Déconnexion web effectuée"
     );
 
-    let post_logout_uri = effective_origin_for_request(state, peer.is_secure);
+    // URI racine canonique avec `/` final conforme à Keycloak 26.8+ (`post.logout.redirect.uris`
+    // exact sans joker, cf. `deploy/web/README.md`).
+    let post_logout_uri = format!(
+        "{}/",
+        effective_origin_for_request(state, peer.is_secure).trim_end_matches('/')
+    );
     let end_session_url = match &state.auth {
         AuthRuntime::Oidc(oidc) => oidc.build_end_session_url(
             revoked.oidc_end_session_endpoint.as_deref(),

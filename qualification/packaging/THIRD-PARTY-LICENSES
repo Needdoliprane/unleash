@@ -565,7 +565,7 @@ SOFTWARE.
   - serde_derive 1.0.229 | pkg:cargo/serde_derive@1.0.229 | sha256:e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348
   - serde_derive_internals 0.29.1 | pkg:cargo/serde_derive_internals@0.29.1 | sha256:18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711
   - serde_jcs 0.2.0 | pkg:cargo/serde_jcs@0.2.0 | sha256:d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa
-  - serde_json 1.0.154 | pkg:cargo/serde_json@1.0.154 | sha256:e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6
+  - serde_json 1.0.157 | pkg:cargo/serde_json@1.0.157 | sha256:debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc
   - serde_repr 0.1.21 | pkg:cargo/serde_repr@0.1.21 | sha256:8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906
   - serde_spanned 0.6.9 | pkg:cargo/serde_spanned@0.6.9 | sha256:bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3
   - serde_spanned 1.1.3 | pkg:cargo/serde_spanned@1.1.3 | sha256:9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782

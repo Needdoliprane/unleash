@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Prepare the reproducible local Unleash Docker stack connected to ovtp-ops.
+
+- Builds `ovpt/unleash-runtime:local` from Linux ARM64 binaries built in the
+  shared Docker bench (`/cargo-target/shared/debug`) and the compiled
+  `apps/gui-renderer/dist` bundle (non-root uid/gid 1000, zero secrets baked in).
+- Stages strict POSIX Docker volumes (`0400` secrets, `0700` rendezvous/data,
+  zero SMB bind-mounts in runtime containers).
+- Validates `docker compose config --quiet` and native `nginx -t`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+PROJECT_NAME = "unleash-ovtp-ops"
+BENCH_CONTAINER = os.environ.get("UNLEASH_DOCKER_BENCH", "unleash-bench-m4b-20261125")
+RUNTIME_BASE_IMAGE = "unleash-qualif-v1-nativegui:1.94.1"
+RUNTIME_IMAGE = "ovpt/unleash-runtime:local"
+NGINX_IMAGE = (
+    "nginx:stable-alpine@sha256:"
+    "caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
+)
+ALPINE_IMAGE = "alpine:latest"
+DEFAULT_OVTP_OPS_ROOT = Path("/Volumes/personal_folder/ovtp-ops")
+DEFAULT_DIST_DIR = Path(
+    "/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer/dist"
+)
+
+
+def run(cmd: list[str], *, input_bytes: bytes | None = None, capture: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        input=input_bytes,
+        check=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def ensure_volume(name: str) -> None:
+    run(["docker", "volume", "create", name], capture=True)
+
+
+def stage_volume_files(
+    volume: str,
+    files: dict[str, tuple[bytes, int]],
+    *,
+    uid: int,
+    gid: int,
+    dir_mode: int = 0o755,
+    subdirs: list[tuple[str, int]] | None = None,
+) -> None:
+    ensure_volume(volume)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel, (data, mode) in files.items():
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = mode
+            info.uid = uid
+            info.gid = gid
+            info.mtime = 0
+            tf.addfile(info, io.BytesIO(data))
+    script_lines = [
+        "set -eu",
+        "rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true",
+        "tar -xf - -C /target",
+        f"chown -R {uid}:{gid} /target",
+        f"chmod {dir_mode:04o} /target",
+    ]
+    for rel, mode in subdirs or []:
+        script_lines.append(f"mkdir -p /target/{rel}")
+        script_lines.append(f"chown {uid}:{gid} /target/{rel}")
+        script_lines.append(f"chmod u=rwx,go=,u-s,g-s,o-t /target/{rel}" if mode == 0o700 else f"chmod {mode:04o} /target/{rel}")
+    for rel, (_, mode) in files.items():
+        script_lines.append(f"chmod {mode:04o} /target/{rel}")
+    run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "-v",
+            f"{volume}:/target",
+            ALPINE_IMAGE,
+            "sh",
+            "-c",
+            "\n".join(script_lines),
+        ],
+        input_bytes=buf.getvalue(),
+    )
+
+
+def build_runtime_image(dist_dir: Path) -> None:
+    if not (dist_dir / "index.html").is_file():
+        raise SystemExit(f"dist_dir introuvable ou incomplet : {dist_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="unleash-runtime-ctx.") as tmp:
+        ctx = Path(tmp)
+        bins_dir = ctx / "bin"
+        bins_dir.mkdir(parents=True)
+        for binary in ("unleashd", "unleash", "unleash-process-host", "unleash-agent-worker"):
+            run(["docker", "cp", f"{BENCH_CONTAINER}:/cargo-target/shared/debug/{binary}", str(bins_dir / binary)])
+            (bins_dir / binary).chmod(0o755)
+
+        shutil.copytree(dist_dir, ctx / "dist")
+        (ctx / "Dockerfile").write_text(
+            f"""FROM {RUNTIME_BASE_IMAGE}
+RUN groupadd -g 1000 unleash 2>/dev/null || true \\
+ && id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin unleash \\
+ && install -d -m 0755 /usr/local/bin /usr/share/unleash-web
+COPY bin/unleashd /usr/local/bin/unleashd
+COPY bin/unleash /usr/local/bin/unleash
+COPY bin/unleash-process-host /usr/local/bin/unleash-process-host
+COPY bin/unleash-agent-worker /usr/local/bin/unleash-agent-worker
+COPY dist /usr/share/unleash-web/dist
+RUN chmod 0755 /usr/local/bin/unleashd /usr/local/bin/unleash /usr/local/bin/unleash-process-host /usr/local/bin/unleash-agent-worker \\
+ && chmod -R a+rX /usr/share/unleash-web/dist
+USER 1000:1000
+""",
+            encoding="utf-8",
+        )
+        run(["docker", "build", "--pull=false", "-t", RUNTIME_IMAGE, str(ctx)])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--ovtp-ops", type=Path, default=DEFAULT_OVTP_OPS_ROOT)
+    parser.add_argument("--dist-dir", type=Path, default=DEFAULT_DIST_DIR)
+    parser.add_argument("--export-proxy-cert", type=Path, default=None)
+    parser.add_argument("--skip-image-build", action="store_true")
+    args = parser.parse_args()
+
+    repo = args.repo_root.resolve()
+    secret_src = args.ovtp_ops / ".state" / "clients" / "unleash" / "unleash_oidc_client_secret"
+    if not secret_src.is_file():
+        raise SystemExit(f"Secret client OIDC introuvable : {secret_src}")
+
+    if not args.skip_image_build:
+        print(f"[stage] Building {RUNTIME_IMAGE} from {BENCH_CONTAINER}:/cargo-target/shared/debug ...")
+        build_runtime_image(args.dist_dir)
+
+    # 1. Stage empty data & private rendezvous volumes (0700, uid 1000, zero S_ISGID)
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_data",
+        {},
+        uid=1000,
+        gid=1000,
+        dir_mode=0o700,
+        subdirs=[("data", 0o700), ("home", 0o700), ("config", 0o700), ("state", 0o700)],
+    )
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_rdv",
+        {},
+        uid=1000,
+        gid=1000,
+        dir_mode=0o700,
+        subdirs=[("rdv", 0o700)],
+    )
+
+    # 2. Stage unleash-web TOML config & 0400 OIDC client secret (never printed)
+    toml_bytes = (repo / "deploy" / "web" / "unleash-web.ovtp-ops.example.toml").read_bytes()
+    secret_bytes = secret_src.read_bytes().strip()
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_web_config",
+        {"unleash-web.toml": (toml_bytes, 0o444)},
+        uid=1000,
+        gid=1000,
+        dir_mode=0o755,
+    )
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_web_secrets",
+        {"unleash_oidc_client_secret": (secret_bytes, 0o400)},
+        uid=1000,
+        gid=1000,
+        dir_mode=0o700,
+    )
+
+    # 3. Generate local TLS leaf cert for https://unleash.ovpt.localhost:17432 and stage Nginx config
+    nginx_bytes = (repo / "deploy" / "web" / "nginx-ovtp-ops.conf").read_bytes()
+    with tempfile.TemporaryDirectory(prefix="unleash-proxy-tls.") as tmp:
+        key_path = Path(tmp) / "tls.key"
+        crt_path = Path(tmp) / "tls.crt"
+        run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "7",
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(crt_path),
+                "-subj",
+                "/CN=unleash.ovpt.localhost",
+                "-addext",
+                "subjectAltName=DNS:unleash.ovpt.localhost,DNS:localhost,IP:127.0.0.1",
+            ],
+            capture=True,
+        )
+        crt_bytes = crt_path.read_bytes()
+        key_bytes = key_path.read_bytes()
+        if args.export_proxy_cert is not None:
+            args.export_proxy_cert.parent.mkdir(parents=True, exist_ok=True)
+            args.export_proxy_cert.write_bytes(crt_bytes)
+            args.export_proxy_cert.chmod(0o644)
+        fp = hashlib.sha256(crt_bytes).hexdigest()[:16]
+        print(f"[stage] Staged proxy TLS leaf cert for unleash.ovpt.localhost (sha256={fp}...)")
+
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_proxy_config",
+        {"unleash-ovtp-ops.conf": (nginx_bytes, 0o444)},
+        uid=101,
+        gid=101,
+        dir_mode=0o755,
+    )
+    stage_volume_files(
+        f"{PROJECT_NAME}_unleash_proxy_tls",
+        {"tls.crt": (crt_bytes, 0o444), "tls.key": (key_bytes, 0o400)},
+        uid=101,
+        gid=101,
+        dir_mode=0o700,
+    )
+
+    # 4. Validate compose YAML & native `nginx -t` inside nginx:stable-alpine
+    compose_file = repo / "deploy" / "web" / "compose.ovtp-ops.yaml"
+    run(["docker", "compose", "-f", str(compose_file), "config", "--quiet"])
+    print("[stage] docker compose config --quiet: OK")
+
+    # Validate nginx syntax offline by stubbing upstream host via --add-host
+    run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--add-host",
+            "unleash-web:127.0.0.1",
+            "--user",
+            "101:101",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=16m,mode=1777",
+            "-v",
+            f"{PROJECT_NAME}_unleash_proxy_config:/etc/nginx/unleash:ro",
+            "-v",
+            f"{PROJECT_NAME}_unleash_proxy_tls:/etc/nginx/tls:ro",
+            NGINX_IMAGE,
+            "nginx",
+            "-t",
+            "-c",
+            "/etc/nginx/unleash/unleash-ovtp-ops.conf",
+        ]
+    )
+    print("[stage] native nginx -t inside nginx:stable-alpine: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

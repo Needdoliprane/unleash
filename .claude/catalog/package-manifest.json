@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "0c02711e8c15b2ee840160362eed26e1a3964d653434ee1c25b3434cf19753f7",
+  "source_tree_digest": "ffb7fa829ef8ef53f89b163f63d3a96539a377884e0188af5eb974b175219ed2",
   "files": [
     {
       "path": "INDEX.md",
@@ -2402,6 +2402,12 @@
       "path": "rules/gui-renderer.md",
       "sha256": "01c5a794e2dc059110b5f654056d147ab28641f619efbcc407105a38018ec55a",
       "bytes": 2922,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "rules/handoff-traceability.md",
+      "sha256": "b892f160f299283550469cda5ec35ee9788b54a6eff877ce7733a2148d3d3b54",
+      "bytes": 3034,
       "media_type": "text/markdown"
     },
     {

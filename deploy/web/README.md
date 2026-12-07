@@ -263,3 +263,40 @@ Exécuter ces contrôles après chaque mise en service ou modification du fronta
    - Permissions vérifiées (`0600` sur hôte, `0400` en conteneur ou `0440` projection Kubernetes `..data/` sans bit world), aucun secret dans les journaux `unleash-web` / frontal.
    - `allow_web_secret_write_only = false` par défaut (les secrets fournisseurs restent provisionnés côté sandbox/CLI/AI-Guard).
    - `navigator.clipboard.writeText` requiert un contexte sécurisé (HTTPS ou `localhost`) ; les flux OAuth loopback `127.0.0.1` des connecteurs Drive/OneDrive demeurent réservés à l'usage local.
+
+---
+
+## 4. Intégration Keycloak 26.8.2 mutualisé (`ovtp-ops`) et stack locale E2E
+
+Pour raccorder localement `unleash-web` au Keycloak 26.8.2 mutualisé (`/Volumes/personal_folder/ovtp-ops`, realm dédié `unleash`, issuer strict `https://sso.ovpt.test:18440/realms/unleash`), le dépôt fournit une stack Docker Compose reproductible sans aucun montage bind SMB et sans aucun secret dans Git :
+
+| Fichier | Rôle |
+|---|---|
+| `deploy/web/unleash-web.ovtp-ops.example.toml` | Configuration `unleash-web` OIDC PKCE S256 pointant sur `https://sso.ovpt.test:18440/realms/unleash`, CA publique `/etc/ovtp-identity/ca.crt`, secret confiné `0400`, `allowed_roles = ["unleash-operator"]` |
+| `deploy/web/nginx-ovtp-ops.conf` | Frontal Nginx TLS durci (`https://unleash.ovpt.localhost:17432`), anti-spoofing `X-Forwarded-User/Groups`, SSE `/api/v1/events` non bufferisé, HSTS unique |
+| `deploy/web/compose.ovtp-ops.yaml` | Stack 3 services : `unleashd` (`network_mode: none`, socket Unix `0600`, zéro TCP `INV-032`), `unleash-web` (`unleash_internal` + réseau externe `ovtp-identity` + volume `ovtp_ops_public_ca:ro`), `unleash-proxy` (`127.0.0.1:17432`) |
+| `tools/e2e/stage_ovtp_ops_stack.py` | Construit `ovpt/unleash-runtime:local` depuis le banc Docker, peuple les volumes POSIX (`0400`/`0700`) depuis `ovtp-ops/.state/clients/unleash/unleash_oidc_client_secret` (jamais copié dans le dépôt), valide `nginx -t` |
+| `tools/e2e/run_ovtp_ops_e2e.py` | Campagne E2E live `E2E-01`..`E2E-09` (OIDC PKCE S256, RBAC négatif `unleash-viewer`, isolation inter-realm `aifm`, CA invalide fail-closed, durcissement HTTP, `CreateProject`/SSE/quota 429, logout réel Keycloak, zéro fuite logs) |
+| `tools/e2e/run_business_and_modes_e2e.py` | Campagne E2E live `E2E-10`..`E2E-13` (CLI UDS `0600`, `unleash dev seed`, workflow v1.1 draft/validate/publish, `Last-Event-ID`, isolation JWKS multi-realm, modes `none` distant fail-closed / `one_time_code` / `password` Argon2id) |
+
+### Mise en service et exécution
+
+```sh
+# 0. Vérifier le socle mutualisé ovtp-ops (attendu : 10/10 PASS)
+python3 /Volumes/personal_folder/ovtp-ops/scripts/verify.py
+
+# 1. Préparer l'image locale et les volumes POSIX (hors Git, permissions 0400/0700)
+python3 -B tools/e2e/stage_ovtp_ops_stack.py --export-proxy-cert /tmp/unleash-e2e-certs/proxy.crt
+
+# 2. Démarrer la stack complète (unleashd + unleash-web + unleash-proxy)
+docker compose -f deploy/web/compose.ovtp-ops.yaml up -d --force-recreate --wait
+
+# 3. Exécuter les campagnes E2E complètes (zéro mock, UNLEASH_LIVE_TESTS=0)
+python3 -B tools/e2e/run_ovtp_ops_e2e.py
+python3 -B tools/e2e/run_business_and_modes_e2e.py
+
+# 4. Arrêt propre (optionnel ; ne touche jamais ovtp-ops)
+docker compose -f deploy/web/compose.ovtp-ops.yaml down
+```
+
+> **Accès depuis un navigateur interactif sur l'hôte macOS :** `unleash.ovpt.localhost` se résout nativement vers `127.0.0.1`, tandis que `sso.ovpt.test` nécessite une entrée opérateur `/etc/hosts` (`127.0.0.1 sso.ovpt.test`) et la confiance envers la CA publique `/Volumes/personal_folder/ovtp-ops/.state/public/ca.crt` (ainsi que le certificat local de `unleash-proxy` exporté dans `/tmp/unleash-e2e-certs/proxy.crt`). Les scripts E2E Python n'exigent aucune modification de `/etc/hosts` ni du magasin de certificats système.

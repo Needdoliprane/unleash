@@ -148,6 +148,9 @@ fn reject_nested_actor_ref_value(value: &Value, depth: usize) -> Result<(), Pres
     }
 }
 
+/// Payload JSON préparé et éventuels octets bruts d'un téléversement en ligne (`UX-CSV-001`).
+pub type PreparedCommandPayload = (Map<String, Value>, Option<Vec<u8>>);
+
 /// Prépare et valide le payload d'une commande mutante, en traduisant notamment
 /// `source.kind = "client_upload_inline"` pour `ImportAutomationData` en source `client_upload`
 /// avec digest SHA-256 et octets bruts à téléverser via `ClientUploadSegment` (`UX-CSV-001`).
@@ -158,7 +161,7 @@ fn reject_nested_actor_ref_value(value: &Value, depth: usize) -> Result<(), Pres
 pub fn prepare_command_payload(
     verified: OperationName,
     payload: &Map<String, Value>,
-) -> Result<(Map<String, Value>, Option<Vec<u8>>), PresentationError> {
+) -> Result<PreparedCommandPayload, PresentationError> {
     reject_nested_actor_ref_map(payload, 0)?;
 
     let mut effective_payload = payload.clone();
