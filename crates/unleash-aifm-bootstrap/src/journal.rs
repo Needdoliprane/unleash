@@ -243,7 +243,17 @@ pub(crate) struct PersistedResumeDispatchState {
 
 /// Verrou exclusif `flock` porté par un fichier compagnon `0600` (`<state>.lock`).
 pub(crate) struct JournalLock {
-    _file: File,
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        // Libère explicitement le verrou `flock` sur la description de fichier ouverte avant
+        // `close(2)`, afin qu'un descripteur dupliqué transitoirement par un `fork()` concurrent
+        // (avant `execve()`/`O_CLOEXEC`) ne retienne jamais le verrou après le drop.
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 impl JournalLock {
@@ -312,7 +322,7 @@ impl JournalLock {
         })?;
 
         Ok(Self {
-            _file: File::from(lock_fd),
+            file: File::from(lock_fd),
         })
     }
 
@@ -1106,5 +1116,21 @@ mod tests {
             .unwrap()
             .expect("reloaded review state");
         assert_eq!(reloaded.stage, ReviewStage::Ready);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_lock_drop_unlocks_even_with_cloned_fd() {
+        let dir = unleash_testkit::local_test_dir("journal-lock-drop-unlock").unwrap();
+        let state_path = dir.path().join("state.json");
+        let lock = JournalLock::acquire(&state_path).expect("initial lock");
+        // Simule un descripteur dupliqué transitoirement par un fork() concurrent avant execve().
+        let dup_fd = lock.file.try_clone().expect("try_clone lock fd");
+        drop(lock);
+        // Sans LOCK_UN explicite dans Drop, `dup_fd` retiendrait le flock et ferait échouer
+        // l'acquisition suivante en EWOULDBLOCK.
+        let _reacquired =
+            JournalLock::acquire(&state_path).expect("reacquire after explicit LOCK_UN on drop");
+        drop(dup_fd);
     }
 }
