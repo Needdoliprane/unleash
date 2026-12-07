@@ -41,6 +41,7 @@ pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
 pub mod update;
+pub mod web;
 pub mod worker_bootstrap;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
@@ -137,6 +138,10 @@ pub enum CliError {
     /// Erreur du bootstrap worker opt-in AIFM (`unleash worker bootstrap`, `ADR-24`).
     #[error("Erreur de bootstrap worker AIFM : {0}")]
     Bootstrap(#[from] unleash_aifm_bootstrap::BootstrapError),
+
+    /// Erreur de l'hôte Web distant opt-in (`unleash web serve`, `ADR-27`).
+    #[error("Erreur hôte Web : {0}")]
+    Web(#[from] unleash_web::WebError),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
@@ -260,6 +265,12 @@ pub enum Commands {
         /// Action worker (`bootstrap`, `claim-start`, `run`, `resume` ou `pair`).
         #[command(subcommand)]
         action: WorkerCommand,
+    },
+    /// Hôte Web distant opt-in (`unleash web serve`, `ADR-27`).
+    Web {
+        /// Action hôte Web (`serve`).
+        #[command(subcommand)]
+        action: web::WebCommand,
     },
 }
 
@@ -450,6 +461,9 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Worker { action } => {
             return run_worker_command(action, cli.socket.as_deref(), timeout).await;
         }
+        Commands::Web { action } => {
+            return web::run_web_command(action, cli.socket.as_deref(), timeout).await;
+        }
         _ => {}
     }
 
@@ -584,10 +598,13 @@ async fn dispatch_connected_command(
         Commands::Mission { action } => run_mission_command(client, action).await,
         Commands::Daemon { action } => run_daemon_command(client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
-        // L'amorçage, les mises à jour et le bootstrap worker sont dispatchés avant connexion.
-        Commands::Dev { .. } | Commands::Update { .. } | Commands::Worker { .. } => Err(
-            CliError::InvalidArgument(String::from("sous-commande hors ligne inattendue")),
-        ),
+        // L'amorçage, les mises à jour, le bootstrap worker et l'hôte Web sont dispatchés avant connexion.
+        Commands::Dev { .. }
+        | Commands::Update { .. }
+        | Commands::Worker { .. }
+        | Commands::Web { .. } => Err(CliError::InvalidArgument(String::from(
+            "sous-commande hors ligne inattendue",
+        ))),
     }
 }
 

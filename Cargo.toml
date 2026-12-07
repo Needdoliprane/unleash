@@ -21,6 +21,7 @@ members = [
     "crates/unleash-aifm-bootstrap",
     "crates/unleash-gui-core",
     "crates/unleash-gui",
+    "crates/unleash-web",
     "crates/unleash-tui",
     "crates/unleash-update",
 ]
@@ -80,6 +81,7 @@ unleash-daemon = { version = "1.0.0", path = "crates/unleash-daemon" }
 unleash-aifm-bootstrap = { version = "1.0.0", path = "crates/unleash-aifm-bootstrap" }
 unleash-gui-core = { version = "1.0.0", path = "crates/unleash-gui-core" }
 unleash-gui = { version = "1.0.0", path = "crates/unleash-gui" }
+unleash-web = { version = "1.0.0", path = "crates/unleash-web" }
 unleash-tui = { version = "1.0.0", path = "crates/unleash-tui" }
 unleash-update = { version = "1.0.0", path = "crates/unleash-update" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
@@ -118,6 +120,7 @@ thiserror = "2.0"
 uuid = { version = "1.10", features = ["serde"] }
 sha2 = "0.10"
 ring = "0.17.14"
+argon2 = "0.5"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 proptest = "1.5"
