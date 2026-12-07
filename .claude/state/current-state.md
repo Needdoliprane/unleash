@@ -132,14 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0022-adr28-providers — Tests live LLM, qualification Unleash dans `ai-guard` (Docker Compose) & ADR-28 (Google/Gemini, Locaux & Auto-hébergés) — En cours
-
-[Fiche](goals/g0022-adr28-providers/goal.md) · [Journal](goals/g0022-adr28-providers/journal.md)
-
-| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
-| --- | --- | --- |
-| Phase 1 — Tests live LLM | Exécution réelle `UNLEASH_LIVE_TESTS=1` (`claude-haiku-5-5` / `gpt-6-luna`) | En cours (ROOT) |
-| Phase 2 — Unleash dans `ai-guard` (Docker Compose) | Preuve réelle `Unleash` ↔ `ai-guard` GuardPort v1.1 + persistent session Docker Compose | Après Phase 1 (ROOT) |
-| Phase 3 — ADR-28 (Axes A, B, C, D) | ADR-28 + Protocol/Store/Catalog + Gemini natif + Locaux/Self-hosted CA/mTLS + Parité CLI/TUI/GUI/Web + suite tests + intégration `dev` | Après Phase 2 (ROOT + sous-agents parallèles) |
-
 ## Travaux à venir
