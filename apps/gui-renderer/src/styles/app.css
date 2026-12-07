@@ -55,8 +55,13 @@ body,
   color: var(--color-text-primary);
 }
 
-.app-shell:has(> .demo-mode-banner) {
+.app-shell:has(> .demo-mode-banner),
+.app-shell:has(> .remote-unauthenticated-banner) {
   grid-template-rows: auto auto 1fr auto;
+}
+
+.app-shell:has(> .demo-mode-banner):has(> .remote-unauthenticated-banner) {
+  grid-template-rows: auto auto auto 1fr auto;
 }
 
 [data-theme="dark"] {
@@ -1555,6 +1560,62 @@ body,
   background-color: var(--color-surface-subtle);
   color: var(--color-text-primary);
   font-size: 0.8125rem;
+}
+
+.remote-unauthenticated-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-danger);
+  background-color: color-mix(in srgb, var(--color-danger) 12%, var(--color-surface));
+  color: var(--color-text-primary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.remote-unauthenticated-banner svg {
+  color: var(--color-danger);
+  flex: none;
+}
+
+.remote-actor-badge {
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-logout-button {
+  min-height: 32px;
+  padding: 4px var(--space-2);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.connection-remote-limits {
+  display: grid;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+}
+
+.connection-limits-list {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+  color: var(--color-text-secondary);
+}
+
+.connection-detail:has(.connection-remote-limits) {
+  width: min(21rem, calc(100vw - 24px));
+}
+
+.app-shell[data-compact-nav="true"] .remote-actor-badge {
+  max-width: 7.5rem;
 }
 
 /* Tabular numbers for counters, metrics, latencies, budgets and timestamps */
