@@ -14,6 +14,8 @@ import { ChatSpace } from "./spaces/ChatSpace";
 import { operatorUidFromDaemonStatus } from "./spaces/chat/chatViews";
 import { NavigationTargetContext, type NavigationTarget } from "./ipc/navigationTarget";
 import { CommandPalette } from "./components/CommandPalette";
+import { Icon } from "./components/Icons";
+import { RemoteAuthGate } from "./components/RemoteAuthGate";
 import { Skeleton } from "./components/Skeleton";
 import { SpaceErrorBoundary } from "./components/SpaceErrorBoundary";
 import { TopBar } from "./components/TopBar";
@@ -41,7 +43,17 @@ import {
   M0_SAMPLE_MARKDOWN_REPORT,
 } from "./data/m0Fixtures";
 import { decodeAgentTreeNodes, decodeDaemonOverview } from "./ipc/connectedProjections";
-import { createTauriTransportAdapter, isDemoQueryParamEnabled } from "./ipc/tauriBridge";
+import {
+  createTauriTransportAdapter,
+  hasTauriInternals,
+  isDemoQueryParamEnabled,
+} from "./ipc/tauriBridge";
+import {
+  createWebTransportAdapter,
+  sanitizeHttpsUrl,
+  type WebAuthStatus,
+  type WebTransportAdapter,
+} from "./ipc/webBridge";
 import type {
   AgentNode,
   GuiQueryInput,
@@ -195,10 +207,31 @@ export function App({
   initialReportAst,
 }: AppProps) {
   const effectiveDemoMode = demoMode ?? isDemoQueryParamEnabled();
-  const baseTransport = useMemo(
-    () => providedTransport ?? createTauriTransportAdapter({ demoMode: effectiveDemoMode }),
-    [effectiveDemoMode, providedTransport],
+  const isAutoWebMode = !providedTransport && !effectiveDemoMode && !hasTauriInternals();
+  const authRequiredHandlerRef = useRef<() => void>(() => {});
+  const webTransport = useMemo<WebTransportAdapter | null>(() => {
+    if (!isAutoWebMode) {
+      return null;
+    }
+    return createWebTransportAdapter({
+      onAuthRequired: () => {
+        authRequiredHandlerRef.current();
+      },
+    });
+  }, [isAutoWebMode]);
+  const baseTransport = useMemo<TransportAdapter>(
+    () =>
+      providedTransport ??
+      webTransport ??
+      createTauriTransportAdapter({ demoMode: effectiveDemoMode }),
+    [effectiveDemoMode, providedTransport, webTransport],
   );
+  const [webAuthStatus, setWebAuthStatus] = useState<WebAuthStatus | null>(null);
+  const [authProbeNonce, setAuthProbeNonce] = useState(0);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [postLogoutEndSessionUrl, setPostLogoutEndSessionUrl] = useState<string | null>(null);
+  const prevWebAuthenticatedRef = useRef(false);
+  const isWebAuthBlocked = isAutoWebMode && webAuthStatus !== null && !webAuthStatus.authenticated;
   const [themePreference, setThemePreference] = useState<ThemePreference>(
     () => initialTheme ?? readThemePreference() ?? "system",
   );
@@ -419,10 +452,52 @@ export function App({
     activeSpace === "conversations" ||
     activeSpace === "activity";
 
+  useEffect(() => {
+    authRequiredHandlerRef.current = () => {
+      webTransport?.setCsrfToken(null);
+      setWebAuthStatus((prev) =>
+        prev ? { ...prev, authenticated: false, csrf_token: null } : prev,
+      );
+      setAuthProbeNonce((n) => n + 1);
+    };
+  }, [webTransport]);
+
+  useEffect(() => {
+    if (!isAutoWebMode || !webTransport) {
+      return;
+    }
+    let cancelled = false;
+    void webTransport.fetchAuthStatus().then((status) => {
+      if (cancelled || status === null) {
+        return;
+      }
+      webTransport.setCsrfToken(status.csrf_token);
+      setWebAuthStatus(status);
+      if (status.authenticated) {
+        setPostLogoutEndSessionUrl(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authProbeNonce, isAutoWebMode, webTransport]);
+
+  useEffect(() => {
+    const isNowAuthenticated = Boolean(isAutoWebMode && webAuthStatus?.authenticated);
+    const wasAuthenticated = prevWebAuthenticatedRef.current;
+    prevWebAuthenticatedRef.current = isNowAuthenticated;
+    if (isNowAuthenticated && !wasAuthenticated) {
+      setTransportDisconnectDetected(false);
+      setTransportDisconnectMessage(null);
+      setConnectedAttempt((n) => n + 1);
+      setHealthProbeAttempt((n) => n + 1);
+    }
+  }, [isAutoWebMode, webAuthStatus?.authenticated]);
+
   const daemonStatus = useIpcRead(
     transport,
     "GetDaemonStatus",
-    DAEMON_STATUS_REQUEST,
+    isWebAuthBlocked ? null : DAEMON_STATUS_REQUEST,
     decodeAppDaemonStatus,
     connectedAttempt + healthProbeAttempt,
   );
@@ -468,9 +543,9 @@ export function App({
     [demoReportAstOverride, effectiveDemoMode, initialReportAst],
   );
 
-  // Projections réelles du daemon en mode connecté (désactivées si demoMode=true ou avant mode ready)
-  const shouldFetchConnectedHome = !effectiveDemoMode && daemonReady;
-  const contextCatalogueEnabled = effectiveDemoMode || daemonReady;
+  // Projections réelles du daemon en mode connecté (désactivées si demoMode=true, auth bloquée ou avant mode ready)
+  const shouldFetchConnectedHome = !effectiveDemoMode && !isWebAuthBlocked && daemonReady;
+  const contextCatalogueEnabled = effectiveDemoMode || (!isWebAuthBlocked && daemonReady);
   const connectedProjectsDir = useProjectDirectory(
     transport,
     null,
@@ -629,7 +704,7 @@ export function App({
   }, [connectionState, effectiveDemoMode, refreshConnectedHome]);
 
   useEffect(() => {
-    if (effectiveDemoMode || daemonStatus.state === "loading") {
+    if (effectiveDemoMode || isWebAuthBlocked || daemonStatus.state === "loading") {
       return;
     }
     const isHealthy = connectionState === "connected";
@@ -657,6 +732,7 @@ export function App({
     connectionState,
     daemonStatus.state,
     effectiveDemoMode,
+    isWebAuthBlocked,
     healthProbeAttempt,
     connectedAttempt,
   ]);
@@ -701,6 +777,9 @@ export function App({
 
   useEffect(() => {
     const onGlobalKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (isWebAuthBlocked) {
+        return;
+      }
       const keyLower = event.key.toLowerCase();
       if ((event.ctrlKey || event.metaKey) && (keyLower === "k" || keyLower === "p")) {
         event.preventDefault();
@@ -736,7 +815,7 @@ export function App({
     return () => {
       window.removeEventListener("keydown", onGlobalKeyDown);
     };
-  }, [closePalette, openPalette, paletteOpen, selectSpace, shortcutMode]);
+  }, [closePalette, isWebAuthBlocked, openPalette, paletteOpen, selectSpace, shortcutMode]);
 
   useLayoutEffect(() => {
     if (paletteOpen) {
@@ -747,6 +826,33 @@ export function App({
     }
   }, [paletteOpen]);
 
+  const handleWebLogout = useCallback(() => {
+    if (!webTransport || loggingOut) {
+      return;
+    }
+    setLoggingOut(true);
+    void webTransport
+      .logout()
+      .then((result) => {
+        webTransport.setCsrfToken(null);
+        const safeEndSession =
+          result.end_session_url !== null ? sanitizeHttpsUrl(result.end_session_url) : null;
+        setPostLogoutEndSessionUrl(safeEndSession);
+        setWebAuthStatus((prev) =>
+          prev ? { ...prev, authenticated: false, actor_label: null, csrf_token: null } : prev,
+        );
+        setLiveStatus("Session distante fermée");
+        setAuthProbeNonce((n) => n + 1);
+      })
+      .catch((error: unknown) => {
+        const details = extractErrorDetails(error);
+        setLiveStatus(`Échec de déconnexion : ${details.message}`);
+      })
+      .finally(() => {
+        setLoggingOut(false);
+      });
+  }, [loggingOut, webTransport]);
+
   const handleRefreshAstFromHost = async (): Promise<void> => {
     const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
     setDemoReportAstOverride(parsed);
@@ -754,6 +860,31 @@ export function App({
   };
 
   const projectsError = connectedProjectsDir.projectsRead.state === "error";
+
+  if (isWebAuthBlocked && webTransport !== null) {
+    return (
+      <RemoteAuthGate
+        authStatus={webAuthStatus}
+        theme={theme}
+        onToggleTheme={() => {
+          const next: ThemeMode = theme === "light" ? "dark" : "light";
+          setThemePreference(next);
+          writeThemePreference(next);
+        }}
+        onSubmitLogin={(payload) => webTransport.login(payload)}
+        onAuthenticated={(nextStatus) => {
+          webTransport.setCsrfToken(nextStatus.csrf_token);
+          setPostLogoutEndSessionUrl(null);
+          setWebAuthStatus(nextStatus);
+          setLiveStatus("Session distante authentifiée");
+        }}
+        onRetryStatus={() => {
+          setAuthProbeNonce((n) => n + 1);
+        }}
+        postLogoutEndSessionUrl={postLogoutEndSessionUrl}
+      />
+    );
+  }
 
   return (
     <ProjectContext.Provider value={globalContext}>
@@ -795,6 +926,8 @@ export function App({
             projectsError={projectsError}
             workspacesError={catalog.error || Boolean(choice && !listedWorkspace)}
             liveStatus={liveStatus}
+            remoteSession={webAuthStatus}
+            {...(webTransport ? { onLogout: handleWebLogout, loggingOut } : {})}
             diagnostics={
               <>
                 {effectiveDemoMode ? (
@@ -824,6 +957,20 @@ export function App({
           {effectiveDemoMode && (
             <div className="demo-mode-banner" role="note" data-testid="demo-mode-banner">
               Mode démo — données synthétiques
+            </div>
+          )}
+          {webAuthStatus?.unauthenticated_remote_warning && (
+            <div
+              className="remote-unauthenticated-banner"
+              role="alert"
+              data-testid="remote-unauthenticated-banner"
+            >
+              <Icon name="alert" />
+              <span>
+                Accès Web distant sans authentification applicative (mode <code>none</code>) —
+                assurez-vous que cette instance est strictement isolée derrière un tunnel privé ou
+                un proxy authentifiant.
+              </span>
             </div>
           )}
 

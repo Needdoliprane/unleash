@@ -1,0 +1,871 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { assertExposedGuiOperation, sanitizeHttpUrl } from "./tauriBridge";
+import type {
+  CommandReceipt,
+  EventCursor,
+  GuiCommandInput,
+  GuiErrorPayload,
+  GuiQueryInput,
+  GuiStreamNotification,
+  GuiSubscribeInput,
+  MarkdownDocumentAst,
+  OperationName,
+  QueryResponse,
+  StreamSubscription,
+  TransportAdapter,
+} from "./types";
+
+export type WebAuthMode = "none" | "one_time_code" | "password" | "oidc" | "trusted_proxy";
+
+export type WebCapabilities = {
+  readonly secret_write_only: boolean;
+  readonly remote_oauth: boolean;
+};
+
+export type WebAuthStatus = {
+  readonly auth_mode: WebAuthMode;
+  readonly authenticated: boolean;
+  readonly actor_label: string | null;
+  readonly csrf_token: string | null;
+  readonly unauthenticated_remote_warning: boolean;
+  readonly remote_mode: boolean;
+  readonly secure_context_required_for_clipboard: boolean;
+  readonly capabilities: WebCapabilities;
+};
+
+export type WebLogoutResult = {
+  readonly logged_out: boolean;
+  readonly end_session_url: string | null;
+};
+
+export type WebLoginPayload =
+  { readonly username: string; readonly password: string } | { readonly code: string };
+
+export type WebTransportError = Error & {
+  readonly code?: string;
+  readonly reason_code?: string | null;
+  readonly retry_class?: string;
+  readonly status?: number;
+};
+
+export type SseFrame = {
+  readonly id: string | null;
+  readonly event: string | null;
+  readonly data: string;
+};
+
+export type SseParser = {
+  feed(chunk: Uint8Array | string): void;
+  flush(): void;
+};
+
+export type ReconnectTimerHandle = ReturnType<typeof setTimeout>;
+
+export type WebTransportOptions = {
+  readonly baseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly getCsrfToken?: () => string | null;
+  readonly onAuthRequired?: () => void;
+  readonly reconnectDelaysMs?: readonly number[];
+  readonly scheduleReconnect?: (fn: () => void, delayMs: number) => ReconnectTimerHandle;
+  readonly cancelReconnect?: (handle: ReconnectTimerHandle) => void;
+};
+
+export interface WebTransportAdapter extends TransportAdapter {
+  setCsrfToken(token: string | null): void;
+  getCsrfToken(): string | null;
+  fetchAuthStatus(): Promise<WebAuthStatus | null>;
+  login(payload: WebLoginPayload): Promise<WebAuthStatus>;
+  logout(): Promise<WebLogoutResult>;
+}
+
+export const DEFAULT_SSE_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
+
+const VALID_AUTH_MODES: ReadonlySet<string> = new Set<WebAuthMode>([
+  "none",
+  "one_time_code",
+  "password",
+  "oidc",
+  "trusted_proxy",
+]);
+
+const ZERO_CURSOR: EventCursor = {
+  stream_id: "",
+  sequence: 0,
+};
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+export function sanitizeHttpsUrl(rawUrl: string): string | null {
+  const safe = sanitizeHttpUrl(rawUrl);
+  if (safe === null || !safe.startsWith("https://")) {
+    return null;
+  }
+  return safe;
+}
+
+export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
+  const rec = asPlainObject(value);
+  if (!rec) {
+    return null;
+  }
+  const authMode = rec.auth_mode;
+  if (typeof authMode !== "string" || !VALID_AUTH_MODES.has(authMode)) {
+    return null;
+  }
+  if (typeof rec.authenticated !== "boolean") {
+    return null;
+  }
+  if (rec.actor_label !== null && typeof rec.actor_label !== "string") {
+    return null;
+  }
+  if (rec.csrf_token !== null && typeof rec.csrf_token !== "string") {
+    return null;
+  }
+  if (
+    typeof rec.unauthenticated_remote_warning !== "boolean" ||
+    typeof rec.remote_mode !== "boolean" ||
+    typeof rec.secure_context_required_for_clipboard !== "boolean"
+  ) {
+    return null;
+  }
+  const capabilities = asPlainObject(rec.capabilities);
+  if (
+    !capabilities ||
+    typeof capabilities.secret_write_only !== "boolean" ||
+    typeof capabilities.remote_oauth !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    auth_mode: authMode as WebAuthMode,
+    authenticated: rec.authenticated,
+    actor_label: rec.actor_label,
+    csrf_token: rec.csrf_token,
+    unauthenticated_remote_warning: rec.unauthenticated_remote_warning,
+    remote_mode: rec.remote_mode,
+    secure_context_required_for_clipboard: rec.secure_context_required_for_clipboard,
+    capabilities: {
+      secret_write_only: capabilities.secret_write_only,
+      remote_oauth: capabilities.remote_oauth,
+    },
+  };
+}
+
+function parseWebLogoutResult(value: unknown): WebLogoutResult {
+  const rec = asPlainObject(value);
+  if (!rec) {
+    return { logged_out: true, end_session_url: null };
+  }
+  return {
+    logged_out: rec.logged_out !== false,
+    end_session_url: typeof rec.end_session_url === "string" ? rec.end_session_url : null,
+  };
+}
+
+function parseGuiErrorPayload(value: unknown): GuiErrorPayload | null {
+  const rec = asPlainObject(value);
+  if (!rec) {
+    return null;
+  }
+  if (
+    typeof rec.code !== "string" ||
+    typeof rec.retry_class !== "string" ||
+    typeof rec.message !== "string"
+  ) {
+    return null;
+  }
+  if (
+    rec.reason_code !== undefined &&
+    rec.reason_code !== null &&
+    typeof rec.reason_code !== "string"
+  ) {
+    return null;
+  }
+  return {
+    code: rec.code as GuiErrorPayload["code"],
+    reason_code: (rec.reason_code ?? null) as GuiErrorPayload["reason_code"],
+    retry_class: rec.retry_class as GuiErrorPayload["retry_class"],
+    message: rec.message,
+  };
+}
+
+function createServiceUnavailableError(): WebTransportError {
+  return Object.assign(new Error("Service indisponible"), {
+    code: "InternalFailure",
+    retry_class: "after_backoff",
+  });
+}
+
+function createHttpError(
+  status: number,
+  payload: GuiErrorPayload | null,
+  fallbackMessage: string,
+): WebTransportError {
+  const message =
+    payload && payload.message.trim().length > 0 ? payload.message.trim() : fallbackMessage;
+  return Object.assign(new Error(message), {
+    code:
+      payload?.code ?? (status === 401 || status === 403 ? "CapabilityDenied" : "InternalFailure"),
+    reason_code: payload?.reason_code ?? null,
+    retry_class:
+      payload?.retry_class ?? (status === 429 || status >= 500 ? "after_backoff" : "never"),
+    status,
+  });
+}
+
+function defaultHttpErrorMessage(status: number): string {
+  if (status === 401) {
+    return "Authentification requise.";
+  }
+  if (status === 403) {
+    return "Accès refusé par l'hôte Web.";
+  }
+  if (status === 429) {
+    return "Trop de tentatives. Patientez quelques instants avant de réessayer.";
+  }
+  if (status >= 500) {
+    return "Service indisponible";
+  }
+  return `Requête rejetée (HTTP ${String(status)}).`;
+}
+
+export function parseSseEventId(rawId: string): EventCursor | null {
+  const trimmed = rawId.trim();
+  const separator = trimmed.lastIndexOf(":");
+  if (separator <= 0 || separator === trimmed.length - 1) {
+    return null;
+  }
+  const streamId = trimmed.slice(0, separator);
+  const seqRaw = trimmed.slice(separator + 1);
+  if (!/^\d+$/.test(seqRaw)) {
+    return null;
+  }
+  const sequence = Number.parseInt(seqRaw, 10);
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    return null;
+  }
+  return { stream_id: streamId, sequence };
+}
+
+export function formatEventCursorId(cursor: EventCursor): string {
+  return `${cursor.stream_id}:${String(cursor.sequence)}`;
+}
+
+function parseEventCursor(value: unknown): EventCursor | null {
+  const rec = asPlainObject(value);
+  if (!rec) {
+    return null;
+  }
+  if (
+    typeof rec.stream_id !== "string" ||
+    typeof rec.sequence !== "number" ||
+    !Number.isSafeInteger(rec.sequence) ||
+    rec.sequence < 0
+  ) {
+    return null;
+  }
+  return { stream_id: rec.stream_id, sequence: rec.sequence };
+}
+
+function parseGuiStreamNotification(value: unknown): GuiStreamNotification | null {
+  const rec = asPlainObject(value);
+  if (!rec || typeof rec.kind !== "string") {
+    return null;
+  }
+  if (rec.kind === "snapshot_loaded") {
+    const watermark = parseEventCursor(rec.watermark);
+    if (!watermark) {
+      return null;
+    }
+    const resyncReason = typeof rec.resync_reason === "string" ? rec.resync_reason : null;
+    return {
+      kind: "snapshot_loaded",
+      watermark,
+      snapshot: rec.snapshot ?? null,
+      resync_reason: resyncReason,
+    };
+  }
+  if (rec.kind === "events") {
+    const cursor = parseEventCursor(rec.cursor);
+    if (!cursor || !Array.isArray(rec.events)) {
+      return null;
+    }
+    return {
+      kind: "events",
+      events: rec.events as Extract<GuiStreamNotification, { kind: "events" }>["events"],
+      cursor,
+    };
+  }
+  if (rec.kind === "disconnected") {
+    return {
+      kind: "disconnected",
+      reason:
+        typeof rec.reason === "string" && rec.reason.trim().length > 0
+          ? rec.reason
+          : "Flux d'événements interrompu par l'hôte.",
+    };
+  }
+  return null;
+}
+
+/**
+ * Parseur SSE incrémental conforme WHATWG :
+ * - décodage UTF-8 en flux (`TextDecoder` avec `{ stream: true }`) pour caractères multi-octets coupés ;
+ * - gestion des fins de ligne `\n`, `\r\n`, `\r` y compris `\r|\n` coupé entre deux chunks ;
+ * - prise en charge des commentaires (`: keepalive`), champs `id:`, `event:`, `data:` multi-lignes.
+ */
+export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let dataLines: string[] = [];
+  let eventName: string | null = null;
+  let eventId: string | null = null;
+  let sawAnyChunk = false;
+
+  const dispatchIfReady = (): void => {
+    if (dataLines.length === 0) {
+      eventName = null;
+      return;
+    }
+    const frame: SseFrame = {
+      id: eventId,
+      event: eventName,
+      data: dataLines.join("\n"),
+    };
+    dataLines = [];
+    eventName = null;
+    onFrame(frame);
+  };
+
+  const processLine = (line: string): void => {
+    if (line === "") {
+      dispatchIfReady();
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colonIdx = line.indexOf(":");
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "data") {
+      dataLines.push(value);
+    } else if (field === "id") {
+      if (!value.includes("\0")) {
+        eventId = value;
+      }
+    } else if (field === "event") {
+      eventName = value;
+    }
+  };
+
+  const consumeText = (text: string): void => {
+    let incoming = text;
+    if (!sawAnyChunk) {
+      sawAnyChunk = true;
+      if (incoming.startsWith("\uFEFF")) {
+        incoming = incoming.slice(1);
+      }
+    }
+    if (incoming.length === 0) {
+      return;
+    }
+    buffer += incoming;
+
+    let lineStart = 0;
+    for (let i = 0; i < buffer.length; i += 1) {
+      const ch = buffer[i];
+      if (ch === "\n") {
+        processLine(buffer.slice(lineStart, i));
+        lineStart = i + 1;
+      } else if (ch === "\r") {
+        if (i + 1 < buffer.length) {
+          processLine(buffer.slice(lineStart, i));
+          if (buffer[i + 1] === "\n") {
+            i += 1;
+          }
+          lineStart = i + 1;
+        } else {
+          // Conserve un '\r' final jusqu'au prochain chunk pour ne pas casser '\r\n'.
+          break;
+        }
+      }
+    }
+    buffer = buffer.slice(lineStart);
+  };
+
+  return {
+    feed(chunk: Uint8Array | string): void {
+      if (typeof chunk === "string") {
+        consumeText(chunk);
+        return;
+      }
+      consumeText(decoder.decode(chunk, { stream: true }));
+    },
+    flush(): void {
+      const tail = decoder.decode();
+      if (tail.length > 0) {
+        consumeText(tail);
+      }
+      if (buffer.endsWith("\r")) {
+        processLine(buffer.slice(0, -1));
+        buffer = "";
+      }
+    },
+  };
+}
+
+function buildEventsUrl(
+  baseUrl: string,
+  request: GuiSubscribeInput,
+  resumeCursor: EventCursor | null,
+): string {
+  const params = new URLSearchParams();
+  if (request.project_id !== null && request.project_id.length > 0) {
+    params.set("project_id", request.project_id);
+  }
+  if (request.aggregate_id !== null && request.aggregate_id.length > 0) {
+    params.set("aggregate_id", request.aggregate_id);
+  }
+  if (request.batch_limit !== null) {
+    params.set("batch_limit", String(request.batch_limit));
+  }
+  if (resumeCursor !== null && resumeCursor.stream_id.length > 0) {
+    params.set("stream_id", resumeCursor.stream_id);
+    params.set("after_sequence", String(resumeCursor.sequence));
+  }
+  const query = params.toString();
+  return query.length > 0 ? `${baseUrl}/api/v1/events?${query}` : `${baseUrl}/api/v1/events`;
+}
+
+async function readErrorPayload(response: Response): Promise<GuiErrorPayload | null> {
+  try {
+    const raw: unknown = await response.json();
+    return parseGuiErrorPayload(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function createWebTransportAdapter(options?: WebTransportOptions): WebTransportAdapter {
+  const baseUrl = (options?.baseUrl ?? "").replace(/\/+$/, "");
+  const getFetch = (): typeof fetch | null => {
+    if (options?.fetchImpl) {
+      return options.fetchImpl;
+    }
+    return typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
+  };
+  const reconnectDelays =
+    options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+      ? options.reconnectDelaysMs
+      : DEFAULT_SSE_RECONNECT_DELAYS_MS;
+  const scheduleTimer =
+    options?.scheduleReconnect ??
+    ((fn: () => void, delayMs: number): ReconnectTimerHandle => globalThis.setTimeout(fn, delayMs));
+  const cancelTimer =
+    options?.cancelReconnect ??
+    ((handle: ReconnectTimerHandle): void => {
+      globalThis.clearTimeout(handle);
+    });
+
+  let storedCsrfToken: string | null = null;
+  const resolveCsrfToken = (): string | null =>
+    options?.getCsrfToken ? options.getCsrfToken() : storedCsrfToken;
+
+  const buildHeaders = (extra?: Record<string, string>, includeCsrf = false): Headers => {
+    const headers = new Headers(extra);
+    if (includeCsrf) {
+      const token = resolveCsrfToken();
+      if (token !== null && token.length > 0) {
+        headers.set("X-Unleash-CSRF", token);
+      }
+    }
+    return headers;
+  };
+
+  const requestJson = async <T>(
+    path: string,
+    init: {
+      readonly method: "GET" | "POST";
+      readonly body?: unknown;
+      readonly includeCsrf?: boolean;
+      readonly notifyOn401?: boolean;
+    },
+  ): Promise<T> => {
+    const fetchFn = getFetch();
+    if (!fetchFn) {
+      throw createServiceUnavailableError();
+    }
+    const extraHeaders: Record<string, string> = {
+      Accept: "application/json",
+    };
+    let serializedBody: string | undefined;
+    if (init.body !== undefined) {
+      extraHeaders["Content-Type"] = "application/json";
+      serializedBody = JSON.stringify(init.body);
+    }
+
+    let response: Response;
+    try {
+      response = await fetchFn(`${baseUrl}${path}`, {
+        method: init.method,
+        credentials: "same-origin",
+        headers: buildHeaders(extraHeaders, init.includeCsrf ?? false),
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+      });
+    } catch {
+      throw createServiceUnavailableError();
+    }
+
+    if (!response.ok) {
+      const payload = await readErrorPayload(response);
+      if (response.status === 401 && init.notifyOn401 !== false) {
+        options?.onAuthRequired?.();
+      }
+      throw createHttpError(response.status, payload, defaultHttpErrorMessage(response.status));
+    }
+
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw createServiceUnavailableError();
+    }
+  };
+
+  const adapter: WebTransportAdapter = {
+    setCsrfToken(token: string | null): void {
+      storedCsrfToken = token;
+    },
+
+    getCsrfToken(): string | null {
+      return resolveCsrfToken();
+    },
+
+    async fetchAuthStatus(): Promise<WebAuthStatus | null> {
+      const fetchFn = getFetch();
+      if (!fetchFn) {
+        return null;
+      }
+      let response: Response;
+      try {
+        response = await fetchFn(`${baseUrl}/api/v1/auth/status`, {
+          method: "GET",
+          credentials: "same-origin",
+          headers: buildHeaders({ Accept: "application/json" }, false),
+        });
+      } catch {
+        return null;
+      }
+      if (response.status !== 200) {
+        return null;
+      }
+      try {
+        const raw: unknown = await response.json();
+        const parsed = parseWebAuthStatus(raw);
+        if (parsed !== null) {
+          storedCsrfToken = parsed.csrf_token;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+
+    async login(payload: WebLoginPayload): Promise<WebAuthStatus> {
+      const raw = await requestJson<unknown>("/api/v1/auth/login", {
+        method: "POST",
+        body: payload,
+        includeCsrf: true,
+        notifyOn401: false,
+      });
+      const parsed = parseWebAuthStatus(raw);
+      if (parsed === null) {
+        throw createServiceUnavailableError();
+      }
+      storedCsrfToken = parsed.csrf_token;
+      return parsed;
+    },
+
+    async logout(): Promise<WebLogoutResult> {
+      const raw = await requestJson<unknown>("/api/v1/auth/logout", {
+        method: "POST",
+        includeCsrf: true,
+        notifyOn401: false,
+      });
+      storedCsrfToken = null;
+      return parseWebLogoutResult(raw);
+    },
+
+    async executeQuery(operation: OperationName, request: GuiQueryInput): Promise<QueryResponse> {
+      assertExposedGuiOperation(operation);
+      return requestJson<QueryResponse>(`/api/v1/query/${encodeURIComponent(operation)}`, {
+        method: "POST",
+        body: request,
+        includeCsrf: true,
+        notifyOn401: true,
+      });
+    },
+
+    async submitCommand(
+      operation: OperationName,
+      request: GuiCommandInput,
+    ): Promise<CommandReceipt> {
+      assertExposedGuiOperation(operation);
+      return requestJson<CommandReceipt>(`/api/v1/command/${encodeURIComponent(operation)}`, {
+        method: "POST",
+        body: request,
+        includeCsrf: true,
+        notifyOn401: true,
+      });
+    },
+
+    async renderMarkdownAst(markdown: string): Promise<MarkdownDocumentAst> {
+      return requestJson<MarkdownDocumentAst>("/api/v1/markdown", {
+        method: "POST",
+        body: { markdown },
+        includeCsrf: true,
+        notifyOn401: true,
+      });
+    },
+
+    async listExposedOperations(): Promise<OperationName[]> {
+      const result = await requestJson<unknown>("/api/v1/operations", {
+        method: "GET",
+        includeCsrf: false,
+        notifyOn401: true,
+      });
+      if (!Array.isArray(result)) {
+        throw createServiceUnavailableError();
+      }
+      return result.filter((entry): entry is OperationName => typeof entry === "string");
+    },
+
+    async subscribeEvents(
+      request: GuiSubscribeInput,
+      onNotification: (notification: GuiStreamNotification) => void,
+    ): Promise<StreamSubscription> {
+      assertExposedGuiOperation("SubscribeEvents");
+      const fetchFn = getFetch();
+      if (!fetchFn) {
+        throw createServiceUnavailableError();
+      }
+
+      let closed = false;
+      const isClosed = (): boolean => closed;
+      let activeController: AbortController | null = null;
+      let reconnectTimer: ReconnectTimerHandle | null = null;
+      let reconnectAttempt = 0;
+      let lastCursor: EventCursor | null = null;
+      let lastEventId: string | null = null;
+
+      const openSseResponse = async (isReconnect: boolean): Promise<Response> => {
+        const controller = new AbortController();
+        activeController = controller;
+
+        const extraHeaders: Record<string, string> = {
+          Accept: "text/event-stream",
+          "Cache-Control": "no-cache",
+        };
+        if (isReconnect && lastEventId !== null && lastEventId.length > 0) {
+          extraHeaders["Last-Event-ID"] = lastEventId;
+        }
+        const url = buildEventsUrl(baseUrl, request, isReconnect ? lastCursor : null);
+
+        let response: Response;
+        try {
+          response = await fetchFn(url, {
+            method: "GET",
+            credentials: "same-origin",
+            headers: buildHeaders(extraHeaders, true),
+            signal: controller.signal,
+          });
+        } catch {
+          throw createServiceUnavailableError();
+        }
+
+        if (!response.ok) {
+          const payload = await readErrorPayload(response);
+          if (response.status === 401) {
+            options?.onAuthRequired?.();
+          }
+          throw createHttpError(response.status, payload, defaultHttpErrorMessage(response.status));
+        }
+        return response;
+      };
+
+      const scheduleNextReconnect = (): void => {
+        if (isClosed() || reconnectTimer !== null) {
+          return;
+        }
+        const idx = Math.min(reconnectAttempt, reconnectDelays.length - 1);
+        const delayMs = reconnectDelays[idx] ?? 15000;
+        reconnectAttempt += 1;
+        reconnectTimer = scheduleTimer(() => {
+          reconnectTimer = null;
+          if (isClosed()) {
+            return;
+          }
+          void reconnectLoop();
+        }, delayMs);
+      };
+
+      const consumeSseResponse = async (response: Response): Promise<void> => {
+        let serverSentDisconnect = false;
+        const didServerDisconnect = (): boolean => serverSentDisconnect;
+
+        const parser = createSseParser((frame) => {
+          if (isClosed()) {
+            return;
+          }
+          if (frame.id !== null && frame.id.length > 0) {
+            lastEventId = frame.id;
+            const parsedIdCursor = parseSseEventId(frame.id);
+            if (parsedIdCursor !== null) {
+              lastCursor = parsedIdCursor;
+            }
+          }
+          let rawPayload: unknown;
+          try {
+            rawPayload = JSON.parse(frame.data);
+          } catch {
+            return;
+          }
+          const notification = parseGuiStreamNotification(rawPayload);
+          if (notification === null) {
+            return;
+          }
+          if (notification.kind === "snapshot_loaded") {
+            reconnectAttempt = 0;
+            lastCursor = notification.watermark;
+            if (notification.watermark.stream_id.length > 0) {
+              lastEventId = formatEventCursorId(notification.watermark);
+            }
+            onNotification(notification);
+          } else if (notification.kind === "events") {
+            reconnectAttempt = 0;
+            lastCursor = notification.cursor;
+            if (notification.cursor.stream_id.length > 0) {
+              lastEventId = formatEventCursorId(notification.cursor);
+            }
+            onNotification(notification);
+          } else {
+            serverSentDisconnect = true;
+            onNotification(notification);
+          }
+        });
+
+        let disconnectReason = "Flux d'événements SSE interrompu.";
+        try {
+          if (response.body && typeof response.body.getReader === "function") {
+            const reader = response.body.getReader();
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (isClosed()) {
+                  await reader.cancel().catch(() => {});
+                  return;
+                }
+                if (done) {
+                  break;
+                }
+                parser.feed(value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          } else if (typeof response.text === "function") {
+            const fullText = await response.text();
+            if (isClosed()) {
+              return;
+            }
+            parser.feed(fullText);
+          }
+          parser.flush();
+        } catch (err) {
+          if (isClosed()) {
+            return;
+          }
+          if (err instanceof Error && err.message.trim().length > 0) {
+            disconnectReason = `Flux SSE interrompu (${err.message}).`;
+          }
+        }
+
+        if (isClosed()) {
+          return;
+        }
+        if (!didServerDisconnect()) {
+          onNotification({
+            kind: "disconnected",
+            reason: disconnectReason,
+          });
+        }
+        scheduleNextReconnect();
+      };
+
+      const reconnectLoop = async (): Promise<void> => {
+        if (isClosed()) {
+          return;
+        }
+        try {
+          const nextResponse = await openSseResponse(true);
+          if (isClosed()) {
+            activeController?.abort();
+            return;
+          }
+          await consumeSseResponse(nextResponse);
+        } catch (err) {
+          if (isClosed()) {
+            return;
+          }
+          const status =
+            err instanceof Error && "status" in err && typeof err.status === "number"
+              ? err.status
+              : null;
+          if (status === 401) {
+            onNotification({
+              kind: "disconnected",
+              reason: "Session expirée — authentification requise.",
+            });
+            return;
+          }
+          scheduleNextReconnect();
+        }
+      };
+
+      const initialResponse = await openSseResponse(false);
+      void consumeSseResponse(initialResponse);
+
+      return {
+        get cursor(): EventCursor {
+          return lastCursor ?? ZERO_CURSOR;
+        },
+        close(): void {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          if (reconnectTimer !== null) {
+            cancelTimer(reconnectTimer);
+            reconnectTimer = null;
+          }
+          if (activeController !== null) {
+            activeController.abort();
+            activeController = null;
+          }
+        },
+      };
+    },
+  };
+
+  return adapter;
+}
