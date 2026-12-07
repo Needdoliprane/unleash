@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Erreurs typées de la frontière `WebView` <-> hôte Tauri `unleash-gui`.
 
-use serde::Serialize;
 use thiserror::Error;
-use ts_rs::TS;
 use unleash_client::ClientError;
+pub use unleash_gui_core::GuiErrorPayload;
+use unleash_gui_core::PresentationError;
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
 use unleash_update::UpdateError;
 
@@ -65,18 +65,26 @@ pub enum GuiError {
     },
 }
 
-/// Projection JSON sûre d'une [`GuiError`] retournée à la `WebView` par les commandes Tauri.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct GuiErrorPayload {
-    /// Classe d'erreur canonique alignée sur le protocole Unleash.
-    pub code: ErrorCode,
-    /// Raison typée si disponible.
-    pub reason_code: Option<ReasonCode>,
-    /// Stratégie de reprise client.
-    pub retry_class: RetryClass,
-    /// Message borné sans secret ni chemin système sensible.
-    pub message: String,
+impl From<PresentationError> for GuiError {
+    fn from(err: PresentationError) -> Self {
+        match err {
+            PresentationError::ForbiddenOperation { operation } => {
+                Self::ForbiddenOperation { operation }
+            }
+            PresentationError::InvalidInput { detail } => Self::InvalidInput { detail },
+            PresentationError::Client(client_err) => Self::Client(client_err),
+            PresentationError::ClientNotConnected => Self::ClientNotConnected,
+            PresentationError::Host(msg) => Self::Tauri(msg),
+            PresentationError::StreamCapacityExceeded { scope, limit } => Self::InvalidInput {
+                detail: format!(
+                    "Nombre maximal d'abonnements SubscribeEvents simultanés atteint ({scope}, plafond {limit})"
+                ),
+            },
+            PresentationError::CommandOutcomeUnknown { command_id, detail } => {
+                Self::CommandOutcomeUnknown { command_id, detail }
+            }
+        }
+    }
 }
 
 fn map_update_error(update_err: &UpdateError) -> (ErrorCode, RetryClass) {
@@ -294,6 +302,14 @@ mod tests {
                 },
                 ErrorCode::OutcomeUnknown,
                 RetryClass::AfterReconciliation,
+            ),
+            (
+                GuiError::from(PresentationError::StreamCapacityExceeded {
+                    scope: "session",
+                    limit: 16,
+                }),
+                ErrorCode::InvalidArgument,
+                RetryClass::Never,
             ),
         ];
 

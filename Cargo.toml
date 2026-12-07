@@ -19,6 +19,7 @@ members = [
     "crates/unleash-daemon",
     "crates/unleash-cli",
     "crates/unleash-aifm-bootstrap",
+    "crates/unleash-gui-core",
     "crates/unleash-gui",
     "crates/unleash-tui",
     "crates/unleash-update",
@@ -77,6 +78,7 @@ unleash-process-host = { version = "1.0.0", path = "crates/unleash-process-host"
 portable-pty = "0.9.0"
 unleash-daemon = { version = "1.0.0", path = "crates/unleash-daemon" }
 unleash-aifm-bootstrap = { version = "1.0.0", path = "crates/unleash-aifm-bootstrap" }
+unleash-gui-core = { version = "1.0.0", path = "crates/unleash-gui-core" }
 unleash-gui = { version = "1.0.0", path = "crates/unleash-gui" }
 unleash-tui = { version = "1.0.0", path = "crates/unleash-tui" }
 unleash-update = { version = "1.0.0", path = "crates/unleash-update" }

@@ -19,6 +19,28 @@ class StandaloneDependencies(unittest.TestCase):
                 names = {line.split()[0] for line in graph.splitlines() if line}
                 self.assertIn(package, names)
                 self.assertNotIn("unleash-aifm-bootstrap", names)
+                self.assertNotIn("unleash-web", names)
+
+    def test_gui_core_is_tauri_and_storage_agnostic(self):
+        graph = subprocess.check_output(
+            ["cargo", "tree", "--locked", "--offline", "--all-features", "-p", "unleash-gui-core",
+             "--edges", "normal", "--prefix", "none", "--format", "{p}"],
+            cwd=ROOT, text=True, timeout=60,
+        )
+        names = {line.split()[0] for line in graph.splitlines() if line}
+        self.assertIn("unleash-gui-core", names)
+        for forbidden in (
+            "tauri",
+            "tauri-build",
+            "rusqlite",
+            "sqlx",
+            "unleash-store",
+            "unleash-daemon",
+            "unleash-web",
+            "unleash-aifm-bootstrap",
+            "unleash-update",
+        ):
+            self.assertNotIn(forbidden, names)
 
 
 if __name__ == "__main__":

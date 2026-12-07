@@ -18,6 +18,7 @@
 
 pub mod commands;
 pub mod errors;
+pub use unleash_gui_core::inputs;
 pub mod markdown;
 pub mod registry;
 pub mod secret_bridge;
@@ -45,7 +46,9 @@ pub use secret_bridge::{
     PlatformSecretPromptReader, SECRET_IMPORT_SESSION_TTL_MS, complete_native_secret_import,
     complete_native_secret_import_with_sink, gui_complete_native_secret_import,
 };
-pub use state::{GuiAppState, GuiStreamNotification};
+pub use state::{
+    EventStreamSink, GuiAppState, GuiStreamNotification, PresentationCore, StreamLimits,
+};
 pub use update_bridge::{
     DEFAULT_GUI_MAX_ARTIFACT_BYTES, DEFAULT_GUI_UPDATE_TIMEOUT_MS, DEFAULT_RELEASE_KEY_ID,
     GuiUpdateApplyRequest, GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest,

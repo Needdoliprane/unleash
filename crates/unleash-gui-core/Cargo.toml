@@ -1,0 +1,32 @@
+[package]
+name = "unleash-gui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "OVPT Unleash — Cœur de présentation agnostique de Tauri partagé entre unleash-gui et unleash-web (registre 200 PAR-*, Markdown AST, validation, état client IPC et flux d'événements multi-sessions)"
+
+[lints]
+workspace = true
+
+[dependencies]
+unleash-domain.workspace = true
+unleash-protocol.workspace = true
+unleash-client.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true
+unleash-platform.workspace = true
+unleash-testkit.workspace = true
