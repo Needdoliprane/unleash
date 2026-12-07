@@ -149,19 +149,65 @@ fn query_macos_peer_pid(raw_fd: std::os::fd::RawFd) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn extract_peer_credentials_os(
     fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<PeerCredentials, PlatformError> {
-    let ucred = rustix::net::sockopt::socket_peercred(fd).map_err(|e| PlatformError::OsCall {
-        op: "getsockopt(SO_PEERCRED)",
-        source: std::io::Error::from(e),
-    })?;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::fd::AsRawFd;
 
-    Ok(PeerCredentials {
-        uid: ucred.uid.as_raw(),
-        gid: ucred.gid.as_raw(),
-        pid: u32::try_from(ucred.pid.as_raw_nonzero().get()).ok(),
-    })
+    let raw_fd = fd.as_raw_fd();
+    let mut ucred = MaybeUninit::<libc::ucred>::zeroed();
+    let expected_len =
+        libc::socklen_t::try_from(size_of::<libc::ucred>()).map_err(|_| PlatformError::OsCall {
+            op: "getsockopt(SO_PEERCRED)",
+            source: std::io::Error::from_raw_os_error(libc::EINVAL),
+        })?;
+    let mut len: libc::socklen_t = expected_len;
+
+    // SAFETY: `raw_fd` est un descripteur emprunté valide (`BorrowedFd`), `ucred` est aligné et
+    // dimensionné à `size_of::<libc::ucred>()`, et `len` est initialisé avec cette exacte taille.
+    // Contrairement à `rustix::net::sockopt::socket_peercred` (qui rejette `pid == 0` par erreur
+    // synthétique `-1000`), `libc::getsockopt(SO_PEERCRED)` accepte les pairs authentifiés par le
+    // noyau dans un espace de noms PID Linux distinct (conteneurs sidecar Docker / Pod Kubernetes
+    // avec `shareProcessNamespace: false`), où `uid`/`gid` restent authentifiés et `pid == 0`
+    // devient `None`.
+    let rc = unsafe {
+        libc::getsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            ucred.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(PlatformError::OsCall {
+            op: "getsockopt(SO_PEERCRED)",
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    if len != expected_len {
+        return Err(PlatformError::OsCall {
+            op: "getsockopt(SO_PEERCRED, size_mismatch)",
+            source: std::io::Error::from_raw_os_error(libc::EINVAL),
+        });
+    }
+
+    // SAFETY: `getsockopt(SO_PEERCRED)` a retourné `0` et rempli exactement `size_of::<libc::ucred>()` octets.
+    let ucred = unsafe { ucred.assume_init() };
+    Ok(peer_credentials_from_linux_fields(
+        ucred.uid, ucred.gid, ucred.pid,
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn peer_credentials_from_linux_fields(uid: u32, gid: u32, pid: i32) -> PeerCredentials {
+    PeerCredentials {
+        uid,
+        gid,
+        pid: u32::try_from(pid).ok().filter(|&p| p > 0),
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -172,4 +218,28 @@ fn extract_peer_credentials_os(
         op: "peer_credentials_unsupported_os",
         source: std::io::Error::from(std::io::ErrorKind::Unsupported),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_so_peercred_accepts_zero_pid_across_pid_namespaces_while_preserving_uid() {
+        let cross_ns = peer_credentials_from_linux_fields(1000, 1000, 0);
+        assert_eq!(cross_ns.uid, 1000);
+        assert_eq!(cross_ns.gid, 1000);
+        assert_eq!(cross_ns.pid, None);
+        assert!(verify_peer_uid(cross_ns, 1000).is_ok());
+        assert!(matches!(
+            verify_peer_uid(cross_ns, 1001),
+            Err(PlatformError::PeerUidMismatch {
+                expected_uid: 1001,
+                actual_uid: 1000
+            })
+        ));
+
+        let same_ns = peer_credentials_from_linux_fields(1000, 1000, 4242);
+        assert_eq!(same_ns.pid, Some(4242));
+    }
 }

@@ -828,7 +828,17 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
         let end_url = logout_res.end_session_url.expect("end_session_url présent");
         assert!(end_url.starts_with(&format!("{}/protocol/openid-connect/logout", idp.issuer)));
         assert!(end_url.contains("client_id=unleash-web-test"));
-        assert!(end_url.contains("post_logout_redirect_uri="));
+        let parsed_end = url::Url::parse(&end_url).expect("parse end_session_url");
+        let post_logout = parsed_end
+            .query_pairs()
+            .find(|(k, _)| k == "post_logout_redirect_uri")
+            .map(|(_, v)| v.into_owned())
+            .expect("post_logout_redirect_uri présent");
+        assert_eq!(
+            post_logout,
+            format!("{web_base}/"),
+            "post_logout_redirect_uri doit porter le slash racine canonique pour Keycloak 26.8+"
+        );
         assert!(
             !end_url.contains("id_token_hint"),
             "end_session_url ne doit jamais contenir id_token_hint : {end_url}"
