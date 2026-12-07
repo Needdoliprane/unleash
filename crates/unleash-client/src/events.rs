@@ -172,6 +172,31 @@ impl EventSynchronizer {
         ))
     }
 
+    /// Ouvre directement un flux `SubscribeEvents` à partir d'un [`EventCursor`] déjà connu
+    /// sans exécuter de requête `GetStateSnapshot` préalable (`REQ-CORE-010`, `ADR-27`).
+    ///
+    /// Si le curseur est obsolète ou rattaché à un ancien `stream_id`, un appel ultérieur à
+    /// [`Self::poll_next`] intercepte `SubscribeEventsFrame::ResyncRequired` ou
+    /// `ErrorCode::ResyncRequired`, exécute automatiquement `GetStateSnapshot` + réabonnement
+    /// et émet [`EventSyncUpdate::SnapshotLoaded`] avec `resync_reason: Some(...)`.
+    ///
+    /// # Sûreté à l'annulation
+    /// N'avance et ne réinitialise le curseur interne (`self.cursor` et la fenêtre bornée de
+    /// déduplication) qu'après ouverture réussie du flux par `open_stream_at`. Une annulation
+    /// ou une erreur avant retour laisse l'état interne strictement inchangé.
+    ///
+    /// # Errors
+    /// Retourne [`ClientError`] si la connexion, le handshake `Hello` ou l'envoi de
+    /// `SubscribeEventsRequest` échoue.
+    pub async fn resume_from_cursor(
+        &mut self,
+        cursor: EventCursor,
+    ) -> Result<EventStreamReader, ClientError> {
+        let reader = self.open_stream_at(cursor).await?;
+        self.reset_cursor_atomically(cursor);
+        Ok(reader)
+    }
+
     /// Consomme le prochain lot du flux d'abonnement `stream` ou exécute une resynchronisation
     /// atomique `GetStateSnapshot` + réabonnement dès qu'un `ResyncRequired` survient.
     ///
@@ -431,6 +456,427 @@ mod tests {
         assert_eq!(
             sync.current_cursor(),
             Some(EventCursor::new(s1, Sequence::new(8)))
+        );
+    }
+
+    mod resume_fixture {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{UnixListener, UnixStream};
+        use tokio::task::JoinHandle;
+        use unleash_domain::{
+            AuthorityGeneration, DaemonEpoch, DaemonInstanceId, Sequence, StreamId,
+        };
+        use unleash_platform::{bind_private_unix_listener, verify_same_uid_peer};
+        use unleash_protocol::{
+            ClientKind, ErrorCode, EventCursor, EventEnvelope, HelloRequest, HelloResponse,
+            IpcError, MAX_FRAME_BYTES, ProtocolVersion, QueryEnvelope, QueryResponse, RetryClass,
+            SubscribeEventsFrame, SubscribeEventsRequest, from_json_str_strict,
+        };
+        use unleash_testkit::local_test_dir;
+
+        use super::sample_event;
+        use crate::transport::ClientConfig;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum SubscribeBehavior {
+            StreamWithDuplicates,
+            ResyncFrameToS2,
+            ResyncIpcErrorToS2,
+            RefuseHandshake,
+        }
+
+        pub(super) struct ResumeServerState {
+            pub(super) active_stream: StreamId,
+            pub(super) snapshot_seq: u64,
+            pub(super) snapshot_calls: usize,
+            pub(super) subscribe_requests: Vec<SubscribeEventsRequest>,
+            pub(super) next_behavior: SubscribeBehavior,
+        }
+
+        pub(super) struct ResumeFixtureDaemon {
+            pub(super) socket_path: PathBuf,
+            pub(super) state: Arc<Mutex<ResumeServerState>>,
+            accept_task: JoinHandle<()>,
+            _sandbox: tempfile::TempDir,
+        }
+
+        impl Drop for ResumeFixtureDaemon {
+            fn drop(&mut self) {
+                self.accept_task.abort();
+            }
+        }
+
+        impl ResumeFixtureDaemon {
+            pub(super) fn start(active_stream: StreamId, next_behavior: SubscribeBehavior) -> Self {
+                let sandbox = local_test_dir("client-resume").expect("local temp dir");
+                let rdv = sandbox.path().join("rdv");
+                unleash_platform::ensure_private_rendezvous_dir(&rdv).expect("rdv dir");
+                let socket_path = rdv.join("daemon.sock");
+                let std_listener = bind_private_unix_listener(&socket_path).expect("unix bind");
+                std_listener.set_nonblocking(true).expect("nonblocking");
+                let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+
+                let state = Arc::new(Mutex::new(ResumeServerState {
+                    active_stream,
+                    snapshot_seq: 10,
+                    snapshot_calls: 0,
+                    subscribe_requests: Vec::new(),
+                    next_behavior,
+                }));
+                let bg = Arc::clone(&state);
+                let accept_task = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let st = Arc::clone(&bg);
+                        tokio::spawn(async move {
+                            let _ = handle_conn(stream, st).await;
+                        });
+                    }
+                });
+                Self {
+                    socket_path,
+                    state,
+                    accept_task,
+                    _sandbox: sandbox,
+                }
+            }
+
+            pub(super) fn client_config(&self) -> ClientConfig {
+                ClientConfig::new(self.socket_path.clone(), ClientKind::Gui, "1.0.0")
+                    .with_timeouts(Duration::from_secs(3), Duration::from_secs(3))
+            }
+        }
+
+        async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<String>> {
+            let mut header = [0u8; 4];
+            match stream.read_exact(&mut header).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            let len = u32::from_be_bytes(header) as usize;
+            assert!(len <= MAX_FRAME_BYTES);
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await?;
+            Ok(Some(String::from_utf8(body).expect("utf8")))
+        }
+
+        async fn write_json<T: serde::Serialize>(
+            stream: &mut UnixStream,
+            value: &T,
+        ) -> std::io::Result<()> {
+            let bytes = serde_json::to_vec(value).expect("serialize");
+            let len = u32::try_from(bytes.len()).expect("u32 len");
+            stream.write_all(&len.to_be_bytes()).await?;
+            stream.write_all(&bytes).await?;
+            stream.flush().await
+        }
+
+        async fn handle_conn(
+            mut stream: UnixStream,
+            state: Arc<Mutex<ResumeServerState>>,
+        ) -> std::io::Result<()> {
+            verify_same_uid_peer(&stream)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let Some(hello_raw) = read_frame(&mut stream).await? else {
+                return Ok(());
+            };
+            let _hello: HelloRequest = from_json_str_strict(&hello_raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+            let (active_stream, refuse) = {
+                let st = state.lock().expect("lock");
+                (
+                    st.active_stream,
+                    st.next_behavior == SubscribeBehavior::RefuseHandshake,
+                )
+            };
+            if refuse {
+                let err = IpcError::new(
+                    ErrorCode::ProtocolIncompatible,
+                    None,
+                    "Handshake refusé pour test d'atomicité",
+                    RetryClass::Never,
+                );
+                return write_json(&mut stream, &err).await;
+            }
+
+            let hello_resp = HelloResponse {
+                protocol_version: ProtocolVersion,
+                authority_generation: AuthorityGeneration::from_u128(0xAA01),
+                daemon_epoch: DaemonEpoch::new(1),
+                daemon_instance_id: DaemonInstanceId::from_u128(0xDD01),
+                stream_id: active_stream,
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).expect("u32"),
+                suggested_segment_bytes: 32 * 1024,
+                idempotency_retention_seconds: 604_800,
+                capabilities: vec![String::from("core_v2"), String::from("events")],
+            };
+            write_json(&mut stream, &hello_resp).await?;
+
+            while let Some(raw) = read_frame(&mut stream).await? {
+                if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
+                    let (wm_stream, wm_seq) = {
+                        let mut st = state.lock().expect("lock");
+                        st.snapshot_calls += 1;
+                        (st.active_stream, st.snapshot_seq)
+                    };
+                    let resp = QueryResponse {
+                        request_id: query.request_id,
+                        watermark: Some(EventCursor::new(wm_stream, Sequence::new(wm_seq))),
+                        result: json!({ "resynced": true, "seq": wm_seq }),
+                    };
+                    write_json(&mut stream, &resp).await?;
+                } else if let Ok(sub_req) = from_json_str_strict::<SubscribeEventsRequest>(&raw) {
+                    let (behavior, cur_stream, cur_snap_seq) = {
+                        let mut st = state.lock().expect("lock");
+                        st.subscribe_requests.push(sub_req.clone());
+                        (st.next_behavior, st.active_stream, st.snapshot_seq)
+                    };
+                    handle_subscribe(
+                        &mut stream,
+                        &sub_req,
+                        behavior,
+                        cur_stream,
+                        cur_snap_seq,
+                        &state,
+                    )
+                    .await?;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        async fn handle_subscribe(
+            stream: &mut UnixStream,
+            sub_req: &SubscribeEventsRequest,
+            behavior: SubscribeBehavior,
+            cur_stream: StreamId,
+            cur_snap_seq: u64,
+            state: &Arc<Mutex<ResumeServerState>>,
+        ) -> std::io::Result<()> {
+            if sub_req.stream_id != cur_stream {
+                if behavior == SubscribeBehavior::ResyncIpcErrorToS2 {
+                    let err = IpcError::new(
+                        ErrorCode::ResyncRequired,
+                        None,
+                        "cursor_stream_mismatch_ipc",
+                        RetryClass::AfterRefresh,
+                    );
+                    return write_json(stream, &err).await;
+                }
+                let frame = SubscribeEventsFrame::ResyncRequired {
+                    stream_id: cur_stream,
+                    current_watermark: EventCursor::new(cur_stream, Sequence::new(cur_snap_seq)),
+                    reason: String::from("cursor_stream_mismatch_frame"),
+                };
+                return write_json(stream, &frame).await;
+            }
+
+            let base = sub_req.after_sequence.as_u64();
+            let batch: Vec<EventEnvelope> = match behavior {
+                SubscribeBehavior::StreamWithDuplicates => vec![
+                    sample_event(cur_stream, base, 0xE000 + u128::from(base)),
+                    sample_event(cur_stream, base + 1, 0xE000 + u128::from(base + 1)),
+                    // Doublon at-least-once sur même event_id
+                    sample_event(cur_stream, base + 2, 0xE000 + u128::from(base + 1)),
+                    sample_event(cur_stream, base + 3, 0xE000 + u128::from(base + 3)),
+                ],
+                _ => vec![sample_event(
+                    cur_stream,
+                    base + 1,
+                    0xF000 + u128::from(base + 1),
+                )],
+            };
+            let last_seq = batch.last().map_or(base, |e| e.sequence.as_u64());
+            let frame = SubscribeEventsFrame::Events {
+                events: batch,
+                cursor: EventCursor::new(cur_stream, Sequence::new(last_seq)),
+            };
+            write_json(stream, &frame).await?;
+
+            // Si demandé, basculer sur un nouveau flux et émettre ResyncRequired sur la trame suivante
+            let next_b = state.lock().expect("lock").next_behavior;
+            if matches!(next_b, SubscribeBehavior::ResyncFrameToS2)
+                && sub_req.stream_id == cur_stream
+            {
+                let resync = SubscribeEventsFrame::ResyncRequired {
+                    stream_id: cur_stream,
+                    current_watermark: EventCursor::new(cur_stream, Sequence::new(cur_snap_seq)),
+                    reason: String::from("stream_rotated"),
+                };
+                let _ = write_json(stream, &resync).await;
+            }
+            let _: Option<Value> = read_frame(stream)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            Ok(())
+        }
+    }
+
+    // T-REQ-CORE-010 / ADR-27 : reprise directe sur EventCursor, déduplication et ResyncRequired
+    #[tokio::test]
+    async fn t_req_core_010_resume_from_cursor_deduplicates_and_resyncs() {
+        use crate::events::EventSyncUpdate;
+        use crate::transport::IpcConnection;
+        use resume_fixture::{ResumeFixtureDaemon, SubscribeBehavior};
+        use unleash_domain::RequestId;
+
+        let s1 = StreamId::from_u128(0x5101);
+        let s2 = StreamId::from_u128(0x5202);
+        let daemon = ResumeFixtureDaemon::start(s1, SubscribeBehavior::StreamWithDuplicates);
+
+        let mut query_conn = IpcConnection::connect(&daemon.client_config())
+            .await
+            .expect("query conn");
+        let mut sync =
+            EventSynchronizer::new(daemon.client_config(), EventFollowerConfig::default());
+
+        // 1. Reprise directe sans GetStateSnapshot redondant
+        let resume_cursor = EventCursor::new(s1, Sequence::new(5));
+        let mut reader = sync
+            .resume_from_cursor(resume_cursor)
+            .await
+            .expect("resume_from_cursor réussit");
+        assert_eq!(sync.current_cursor(), Some(resume_cursor));
+        assert_eq!(
+            daemon.state.lock().expect("lock").snapshot_calls,
+            0,
+            "resume_from_cursor ne doit pas exécuter de GetStateSnapshot initial"
+        );
+
+        let (update, maybe_new) = sync
+            .poll_next(&mut reader, &mut query_conn, || RequestId::from_u128(1))
+            .await
+            .expect("poll_next après reprise");
+        assert!(maybe_new.is_none());
+        match update {
+            EventSyncUpdate::Events { events, cursor } => {
+                let seqs: Vec<u64> = events.iter().map(|e| e.sequence.as_u64()).collect();
+                assert_eq!(
+                    seqs,
+                    vec![6, 8],
+                    "seq<=5 et doublon event_id doivent être dédupliqués"
+                );
+                assert_eq!(cursor, EventCursor::new(s1, Sequence::new(8)));
+            }
+            other => panic!("Attendu Events, obtenu {other:?}"),
+        }
+
+        // 2. Reprise avec curseur d'un ancien stream -> SubscribeEventsFrame::ResyncRequired
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.active_stream = s2;
+            st.snapshot_seq = 20;
+            st.next_behavior = SubscribeBehavior::ResyncFrameToS2;
+        }
+        let stale_cursor = EventCursor::new(s1, Sequence::new(8));
+        let mut stale_reader = sync
+            .resume_from_cursor(stale_cursor)
+            .await
+            .expect("ouverture flux avant ResyncRequired");
+        let (resync_update, maybe_resynced) = sync
+            .poll_next(&mut stale_reader, &mut query_conn, || {
+                RequestId::from_u128(2)
+            })
+            .await
+            .expect("ResyncRequired trame déclenche GetStateSnapshot + réabonnement");
+        let mut s2_reader = maybe_resynced.expect("nouveau lecteur sur S2");
+        match resync_update {
+            EventSyncUpdate::SnapshotLoaded {
+                watermark,
+                resync_reason,
+                ..
+            } => {
+                assert_eq!(watermark, EventCursor::new(s2, Sequence::new(20)));
+                assert_eq!(
+                    resync_reason.as_deref(),
+                    Some("cursor_stream_mismatch_frame")
+                );
+            }
+            other => panic!("Attendu SnapshotLoaded, obtenu {other:?}"),
+        }
+        assert_eq!(daemon.state.lock().expect("lock").snapshot_calls, 1);
+
+        // Vérifier que les événements sur S2 arrivent juste après le resync
+        let (after_resync, _) = sync
+            .poll_next(&mut s2_reader, &mut query_conn, || RequestId::from_u128(3))
+            .await
+            .expect("événement post-resync");
+        match after_resync {
+            EventSyncUpdate::Events { events, cursor } => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(cursor, EventCursor::new(s2, Sequence::new(21)));
+            }
+            other => panic!("Attendu Events post-resync, obtenu {other:?}"),
+        }
+    }
+
+    // T-REQ-CORE-010 / ADR-27 : ErrorCode::ResyncRequired et préservation du curseur sur erreur d'ouverture
+    #[tokio::test]
+    async fn t_req_core_010_resume_from_cursor_ipc_resync_and_open_failure_atomicity() {
+        use crate::events::EventSyncUpdate;
+        use crate::transport::IpcConnection;
+        use resume_fixture::{ResumeFixtureDaemon, SubscribeBehavior};
+        use unleash_domain::RequestId;
+
+        let s1 = StreamId::from_u128(0x5301);
+        let s2 = StreamId::from_u128(0x5402);
+        let daemon = ResumeFixtureDaemon::start(s2, SubscribeBehavior::ResyncIpcErrorToS2);
+        daemon.state.lock().expect("lock").snapshot_seq = 30;
+
+        let mut query_conn = IpcConnection::connect(&daemon.client_config())
+            .await
+            .expect("query conn");
+        let mut sync =
+            EventSynchronizer::new(daemon.client_config(), EventFollowerConfig::default());
+
+        // 1. Reprise déclenchant ErrorCode::ResyncRequired (IpcError) -> resync atomique
+        let stale_cursor = EventCursor::new(s1, Sequence::new(8));
+        let mut ipc_err_reader = sync
+            .resume_from_cursor(stale_cursor)
+            .await
+            .expect("ouverture flux avant IpcError ResyncRequired");
+        let (ipc_resync, maybe_reader) = sync
+            .poll_next(&mut ipc_err_reader, &mut query_conn, || {
+                RequestId::from_u128(4)
+            })
+            .await
+            .expect("ErrorCode::ResyncRequired déclenche resync atomique");
+        assert!(maybe_reader.is_some());
+        match ipc_resync {
+            EventSyncUpdate::SnapshotLoaded {
+                watermark,
+                resync_reason,
+                ..
+            } => {
+                assert_eq!(watermark, EventCursor::new(s2, Sequence::new(30)));
+                assert_eq!(resync_reason.as_deref(), Some("cursor_stream_mismatch_ipc"));
+            }
+            other => panic!("Attendu SnapshotLoaded après IpcError, obtenu {other:?}"),
+        }
+
+        // 2. Sûreté à l'annulation / atomicité : si open_stream_at échoue, le curseur précédent est préservé
+        let cursor_before_failure = sync.current_cursor();
+        daemon.state.lock().expect("lock").next_behavior = SubscribeBehavior::RefuseHandshake;
+        let failed = sync
+            .resume_from_cursor(EventCursor::new(s1, Sequence::new(999)))
+            .await
+            .expect_err("handshake refusé doit échouer");
+        assert!(matches!(failed, ClientError::Remote(_)));
+        assert_eq!(
+            sync.current_cursor(),
+            cursor_before_failure,
+            "le curseur interne ne doit pas changer si open_stream_at échoue"
         );
     }
 }

@@ -6306,7 +6306,6 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "hex",
- "pulldown-cmark",
  "reqwest",
  "ring",
  "secrecy",
@@ -6324,12 +6323,35 @@ dependencies = [
  "ts-rs",
  "unleash-client",
  "unleash-domain",
+ "unleash-gui-core",
  "unleash-platform",
  "unleash-protocol",
  "unleash-testkit",
  "unleash-update",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "unleash-gui-core"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ts-rs",
+ "unleash-client",
+ "unleash-domain",
+ "unleash-platform",
+ "unleash-protocol",
+ "unleash-testkit",
+ "url",
+ "uuid",
 ]
 
 [[package]]
