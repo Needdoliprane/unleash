@@ -21,6 +21,7 @@ use unleash_protocol::{
 use crate::StreamError;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
 use crate::anthropic_transport::ANTHROPIC_VERSION;
+use crate::gemini::{GeminiOutcome, GeminiStream};
 use crate::openai::{OpenAiOutcome, OpenAiStream};
 use crate::provider_answer::{ProviderAnswer, ProviderRefusal, classify_provider_answer};
 use crate::transport::{RetryAfter, https_client_builder, parse_retry_after};
@@ -229,12 +230,47 @@ fn messages_usage(outcome: &AnthropicOutcome) -> Option<ProbeUsage> {
     })
 }
 
+/// Compteurs d'un flux `Google Gemini Native` (`usageMetadata`) ; `cachedContentTokenCount`
+/// et `thoughtsTokenCount` sont préservés distinctement sans fabrication de zéro.
+fn gemini_usage(outcome: &GeminiOutcome) -> (Option<ProbeUsage>, bool) {
+    let usage = match outcome {
+        GeminiOutcome::Complete { usage, .. }
+        | GeminiOutcome::Truncated { usage, .. }
+        | GeminiOutcome::Refusal { usage, .. }
+        | GeminiOutcome::InvalidSchema { usage, .. } => usage,
+    };
+    if usage.prompt_tokens.is_none()
+        && usage.candidates_tokens.is_none()
+        && usage.cached_content_tokens.is_none()
+        && usage.thoughts_tokens.is_none()
+    {
+        return (None, false);
+    }
+    let uncached_input = match (usage.prompt_tokens, usage.cached_content_tokens) {
+        (Some(prompt), Some(cached)) => match prompt.checked_sub(cached) {
+            Some(uncached) => Some(uncached),
+            None => return (None, true),
+        },
+        (prompt, _) => prompt,
+    };
+    (
+        Some(ProbeUsage {
+            input: uncached_input,
+            cached_input: usage.cached_content_tokens,
+            cache_write: None,
+            output: usage.candidates_tokens,
+            reasoning: usage.thoughts_tokens,
+        }),
+        false,
+    )
+}
+
 /// Décodeur borné du dialecte de la sonde.
 enum Decoder {
     Responses(OpenAiStream),
     Messages(AnthropicStream),
     ChatCompletions(crate::SseDecoder, Vec<serde_json::Value>),
-    GeminiNative(crate::SseDecoder, Vec<serde_json::Value>),
+    GeminiNative(GeminiStream),
 }
 
 impl Decoder {
@@ -250,7 +286,7 @@ impl Decoder {
                 Ok(Self::ChatCompletions(crate::SseDecoder::new(), Vec::new()))
             }
             RemoteProbeDialect::GoogleGeminiNative => {
-                Ok(Self::GeminiNative(crate::SseDecoder::new(), Vec::new()))
+                Ok(Self::GeminiNative(GeminiStream::new(BTreeMap::new())?))
             }
         }
     }
@@ -270,17 +306,7 @@ impl Decoder {
                 }
                 Ok(())
             }
-            Self::GeminiNative(sse, frames) => {
-                for ev in sse.push(bytes)? {
-                    if ev.data.trim().is_empty() {
-                        continue;
-                    }
-                    let val: serde_json::Value =
-                        serde_json::from_str(&ev.data).map_err(|_| StreamError::InvalidEvent)?;
-                    frames.push(val);
-                }
-                Ok(())
-            }
+            Self::GeminiNative(stream) => stream.push(bytes).map(|_| ()),
         }
     }
 
@@ -339,9 +365,29 @@ impl Decoder {
                 sse.finish().map_err(|_| ExchangeFailure::Unknown)?;
                 Some(decode_chat_completions_probe(frames)?)
             }
-            Self::GeminiNative(sse, frames) => {
-                sse.finish().map_err(|_| ExchangeFailure::Unknown)?;
-                Some(decode_gemini_native_probe(frames)?)
+            Self::GeminiNative(stream) => {
+                let reported_model = stream.reported_model().map(str::to_owned);
+                stream
+                    .finish()
+                    .map_err(|_| ExchangeFailure::Unknown)?
+                    .map(|outcome| {
+                        let terminal_kind = match &outcome {
+                            GeminiOutcome::Complete { .. } => ProbeTerminalKind::Complete,
+                            GeminiOutcome::Refusal { .. } => ProbeTerminalKind::Refusal,
+                            GeminiOutcome::Truncated { .. } => ProbeTerminalKind::Truncated,
+                            GeminiOutcome::InvalidSchema { .. } => {
+                                ProbeTerminalKind::InvalidContract
+                            }
+                        };
+                        let (usage, usage_incoherent) = gemini_usage(&outcome);
+                        (
+                            crate::gemini_transport::output_value(&outcome),
+                            terminal_kind,
+                            reported_model,
+                            usage,
+                            usage_incoherent,
+                        )
+                    })
             }
         };
         let (value, terminal_kind, reported_model, usage, usage_incoherent) =
@@ -422,89 +468,6 @@ fn decode_chat_completions_probe(
         Some("stop" | "tool_calls") => ProbeTerminalKind::Complete,
         Some("length") => ProbeTerminalKind::Truncated,
         Some("content_filter") => ProbeTerminalKind::Refusal,
-        _ => return Err(ExchangeFailure::Unknown),
-    };
-    Ok((
-        serde_json::json!({ "text": text, "finish_reason": finish_reason }),
-        terminal,
-        reported_model,
-        usage,
-        false,
-    ))
-}
-
-fn decode_gemini_native_probe(
-    frames: &[serde_json::Value],
-) -> Result<DecodedProbeTuple, ExchangeFailure> {
-    let mut text = String::new();
-    let mut reported_model: Option<String> = None;
-    let mut finish_reason: Option<String> = None;
-    let mut usage: Option<ProbeUsage> = None;
-    for frame in frames {
-        if reported_model.is_none() {
-            reported_model = frame
-                .get("modelVersion")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-        }
-        if let Some(candidates) = frame
-            .get("candidates")
-            .and_then(serde_json::Value::as_array)
-            && let Some(first) = candidates.first()
-        {
-            if let Some(parts) = first
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(serde_json::Value::as_array)
-            {
-                for part in parts {
-                    if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
-                        text.push_str(t);
-                    }
-                }
-            }
-            if let Some(fr) = first
-                .get("finishReason")
-                .and_then(serde_json::Value::as_str)
-            {
-                finish_reason = Some(fr.to_owned());
-            }
-        }
-        if let Some(u) = frame
-            .get("usageMetadata")
-            .and_then(serde_json::Value::as_object)
-        {
-            let input = u
-                .get("promptTokenCount")
-                .and_then(serde_json::Value::as_u64);
-            let output = u
-                .get("candidatesTokenCount")
-                .and_then(serde_json::Value::as_u64);
-            let cached_input = u
-                .get("cachedContentTokenCount")
-                .and_then(serde_json::Value::as_u64);
-            let reasoning = u
-                .get("thoughtsTokenCount")
-                .and_then(serde_json::Value::as_u64);
-            if input.is_some() || output.is_some() || cached_input.is_some() || reasoning.is_some()
-            {
-                usage = Some(ProbeUsage {
-                    input,
-                    cached_input,
-                    cache_write: None,
-                    output,
-                    reasoning,
-                });
-            }
-        }
-    }
-    let terminal = match finish_reason.as_deref() {
-        Some("STOP") => ProbeTerminalKind::Complete,
-        Some("MAX_TOKENS") => ProbeTerminalKind::Truncated,
-        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII") => {
-            ProbeTerminalKind::Refusal
-        }
-        Some("MALFORMED_FUNCTION_CALL") => ProbeTerminalKind::InvalidContract,
         _ => return Err(ExchangeFailure::Unknown),
     };
     Ok((
