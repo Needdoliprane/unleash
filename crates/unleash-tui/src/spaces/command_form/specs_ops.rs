@@ -7,7 +7,10 @@ use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
 use uuid::Uuid;
 
-use crate::spaces::settings::{canonical_connector_auth_mode, canonical_connector_client_profile};
+use crate::spaces::settings::{
+    ALL_PROVIDER_KINDS, canonical_connector_auth_mode, canonical_connector_client_profile,
+    provider_profile_preset,
+};
 use crate::state::TuiState;
 
 use super::CommandSpec;
@@ -1178,6 +1181,108 @@ pub(super) fn spec_providers(state: &TuiState, op: OperationName) -> Option<Comm
     }
 }
 
+fn provider_tls_and_secret_fields(secret_ref: &str) -> Vec<super::CommandFormField> {
+    vec![
+        txt(
+            "secret_ref",
+            "SecretRef",
+            secret_ref,
+            false,
+            "Référence opaque (requis si external_cloud)",
+        ),
+        txt(
+            "ca_cert_file",
+            "CA PEM (TLS)",
+            "",
+            false,
+            "Chemin bundle CA PEM privée (auto-hébergé)",
+        ),
+        txt(
+            "client_cert_file",
+            "Cert client mTLS",
+            "",
+            false,
+            "Chemin certificat client PEM (avec clé)",
+        ),
+        txt(
+            "client_key_file",
+            "Clé client mTLS",
+            "",
+            false,
+            "Chemin clé privée PEM 0600 (avec cert)",
+        ),
+    ]
+}
+
+fn provider_core_fields(
+    agg: Uuid,
+    default_kind: &str,
+    default_model: &str,
+    default_endpoint: &str,
+    default_placement: &str,
+    default_locality: &str,
+    default_inflight: i64,
+) -> Vec<super::CommandFormField> {
+    vec![
+        uuid_f(
+            "profile_id",
+            "ID profil",
+            &agg.to_string(),
+            false,
+            "UUID cible de profil",
+        ),
+        enum_f(
+            "provider_kind",
+            "Fournisseur",
+            default_kind,
+            &ALL_PROVIDER_KINDS,
+            "Preset ADR-28 (20 fournisseurs)",
+        ),
+        txt(
+            "model",
+            "Modèle",
+            default_model,
+            true,
+            "Identifiant modèle libre (catalogue, preview ou LoRA)",
+        ),
+        txt(
+            "endpoint",
+            "Endpoint",
+            default_endpoint,
+            false,
+            "Vide = défaut du preset (HTTPS hors loopback)",
+        ),
+        enum_f(
+            "placement_class",
+            "Placement",
+            default_placement,
+            &[
+                "auto",
+                "local_loopback",
+                "self_hosted_private",
+                "external_cloud",
+            ],
+            "auto | local_loopback | self_hosted_private | external_cloud",
+        ),
+        enum_f(
+            "locality",
+            "Localité",
+            default_locality,
+            &["local_only", "approved_remote"],
+            "local_only interdit tout repli distant",
+        ),
+        int_f(
+            "max_inflight",
+            "Concurrence max",
+            default_inflight,
+            1,
+            50,
+            false,
+            "1 (local) à 50 (self-hosted/cloud)",
+        ),
+    ]
+}
+
 fn spec_set_provider_profile(
     state: &TuiState,
     prof: Option<&crate::spaces::settings::ProviderProfileView>,
@@ -1185,56 +1290,55 @@ fn spec_set_provider_profile(
     let agg = prof
         .and_then(|p| p.profile_id.parse::<Uuid>().ok())
         .unwrap_or_else(crate::backend::fresh_uuid);
+    let default_kind = prof
+        .map(|p| p.provider_kind.as_str())
+        .filter(|k| ALL_PROVIDER_KINDS.contains(k))
+        .unwrap_or("ollama");
+    let preset = provider_profile_preset(default_kind);
+    let extras = prof.and_then(|p| state.spaces.settings.provider_extras.get(&p.profile_id));
+    let default_locality = prof
+        .and_then(|p| p.data_locality.as_deref())
+        .filter(|l| matches!(*l, "local_only" | "approved_remote"))
+        .unwrap_or(if preset.is_local {
+            "local_only"
+        } else {
+            "approved_remote"
+        });
+    let default_placement = prof
+        .and_then(|p| p.placement.as_deref())
+        .filter(|p| {
+            matches!(
+                *p,
+                "local_loopback" | "self_hosted_private" | "external_cloud"
+            )
+        })
+        .unwrap_or("auto");
+    let default_endpoint = extras.and_then(|e| e.endpoint.as_deref()).unwrap_or("");
+    let default_inflight = i64::try_from(
+        extras
+            .and_then(|e| e.max_inflight)
+            .unwrap_or(preset.default_max_inflight),
+    )
+    .unwrap_or(1);
+    let mut fields = provider_core_fields(
+        agg,
+        default_kind,
+        prof.map_or(preset.default_model, |p| p.model.as_str()),
+        default_endpoint,
+        default_placement,
+        default_locality,
+        default_inflight,
+    );
+    fields.extend(provider_tls_and_secret_fields(
+        prof.and_then(|p| p.secret_ref.as_deref()).unwrap_or(""),
+    ));
     CommandSpec {
-        summary: "Enregistrer ou mettre à jour un profil fournisseur (zéro clé secrète en clair)",
+        summary: "Enregistrer ou mettre à jour un profil fournisseur ADR-28 (20 presets, modèle libre, TLS CA/mTLS, zéro secret)",
         project_id: state.spaces.overview.selected_project,
         aggregate_id: agg,
         expected_revision: prof.map_or(Revision::INITIAL, |p| p.revision),
         requires_confirmation: true,
-        fields: vec![
-            uuid_f(
-                "profile_id",
-                "ID profil",
-                &agg.to_string(),
-                false,
-                "UUID cible de profil",
-            ),
-            enum_f(
-                "provider_kind",
-                "Fournisseur",
-                prof.map_or("ollama", |p| p.provider_kind.as_str()),
-                &[
-                    "ollama",
-                    "lmstudio",
-                    "llama_cpp",
-                    "openai_compatible",
-                    "openai",
-                    "anthropic",
-                ],
-                "Kind",
-            ),
-            txt(
-                "model",
-                "Modèle",
-                prof.map_or("qwen3", |p| p.model.as_str()),
-                true,
-                "Identifiant modèle",
-            ),
-            enum_f(
-                "locality",
-                "Localité",
-                "local_only",
-                &["local_only", "approved_remote"],
-                "local_only interdit repli cloud",
-            ),
-            txt(
-                "secret_ref",
-                "SecretRef",
-                prof.and_then(|p| p.secret_ref.as_deref()).unwrap_or(""),
-                false,
-                "Référence opaque",
-            ),
-        ],
+        fields,
     }
 }
 
@@ -1243,8 +1347,12 @@ fn spec_test_provider_profile(
     prof: Option<&crate::spaces::settings::ProviderProfileView>,
 ) -> CommandSpec {
     let pid_str = prof.map_or("", |p| p.profile_id.as_str());
+    let default_locality = prof
+        .and_then(|p| p.data_locality.as_deref())
+        .filter(|l| matches!(*l, "local_only" | "approved_remote"))
+        .unwrap_or("local_only");
     CommandSpec {
-        summary: "Valider passivement la configuration du profil fournisseur",
+        summary: "Exécuter une sonde bornée sur le profil fournisseur (validate_config / connect / inventory / generation_probe)",
         project_id: state.spaces.overview.selected_project,
         aggregate_id: pid_str.parse::<Uuid>().unwrap_or_else(|_| Uuid::nil()),
         expected_revision: prof.map_or(Revision::new(1), |p| p.revision),
@@ -1267,11 +1375,30 @@ fn spec_test_provider_profile(
                 "Version",
             ),
             enum_f(
+                "phase",
+                "Phase sonde",
+                "validate_config",
+                &[
+                    "validate_config",
+                    "connect",
+                    "inventory",
+                    "generation_probe",
+                ],
+                "validate_config | connect | inventory | generation_probe",
+            ),
+            enum_f(
                 "locality",
                 "Localité",
-                "local_only",
+                default_locality,
                 &["local_only", "approved_remote"],
                 "Localité",
+            ),
+            txt(
+                "mandate_ref",
+                "Mandat / reçu",
+                "",
+                false,
+                "Référence mandat ou reçu de configuration",
             ),
         ],
     }

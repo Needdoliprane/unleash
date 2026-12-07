@@ -15,9 +15,13 @@ import { LocalProviderProfileForm } from "../../components/LocalProviderProfileF
 import { ProviderProbeOutcome } from "../../components/ProviderProbeOutcome";
 import { SmartField } from "../../components/SmartField";
 import {
+  PROVIDER_DEFAULT_PLACEMENTS,
   currentProviderInventory,
+  placementBadgeLabel,
   profileDetail,
   profilePage,
+  providerLabel,
+  tlsBadgeLabel,
   transportProbeMandates,
   type ProviderDataLocality,
   type ProviderProfileRow,
@@ -30,14 +34,14 @@ import { CommandFeedbackBox, useSpaceCommand } from "../shared";
 import type { AssistantRequest, AssistantTurn, ChatReference } from "./chatViews";
 import { useChatProfilePreference } from "./useChatProfilePreference";
 
-const PROVIDERS = new Map([
-  ["openai", "OpenAI · API"],
-  ["anthropic", "Anthropic · API"],
-  ["ollama", "Ollama · serveur"],
-  ["lmstudio", "LM Studio · serveur"],
-  ["llama_cpp", "llama.cpp · serveur"],
-  ["openai_compatible", "Compatible OpenAI · serveur"],
-]);
+function chatProviderLabel(provider: string): string {
+  const placement = PROVIDER_DEFAULT_PLACEMENTS.get(provider);
+  if (placement === "external_cloud") return `${providerLabel(provider)} · API`;
+  if (placement === "local_loopback" || placement === "self_hosted_private") {
+    return `${providerLabel(provider)} · serveur`;
+  }
+  return providerLabel(provider);
+}
 
 function qualificationLabel(value: string) {
   return value === "qualified" || value === "ready" ? "Prêt" : "À qualifier";
@@ -149,6 +153,11 @@ export function ChatModelPicker({
             : conversationProfile.dataLocality === "approved_remote"
               ? "approved_remote"
               : null,
+        placementClass: null,
+        tls: null,
+        maxInflight: null,
+        extraHeaders: {},
+        declaredCapabilities: [],
         projectId: currentPinnedRow === undefined ? projectId : currentPinnedRow.projectId,
       })
     : null;
@@ -390,11 +399,20 @@ export function ChatModelPicker({
             {choices.length > 0 ? (
               <SmartField
                 label="Profil de modèle"
-                options={choices.map((profile) => ({
-                  value: profile.reference,
-                  label: profile.model,
-                  description: `${PROVIDERS.get(profile.provider) ?? profile.provider} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}`,
-                }))}
+                options={choices.map((profile) => {
+                  const placement = placementBadgeLabel(
+                    profile.placementClass,
+                    profile.dataLocality,
+                  );
+                  const tls = tlsBadgeLabel(profile.tls);
+                  const extras = [placement, tls].filter((item): item is string => item !== null);
+                  const extraSuffix = extras.length > 0 ? ` · ${extras.join(" · ")}` : "";
+                  return {
+                    value: profile.reference,
+                    label: profile.model,
+                    description: `${chatProviderLabel(profile.provider)} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}${extraSuffix}`,
+                  };
+                })}
                 value={selected?.reference ?? ""}
                 onValueChange={(reference) => {
                   const profile = choices.find((item) => item.reference === reference);
@@ -419,9 +437,30 @@ export function ChatModelPicker({
               <>
                 <p className="chat-model-full-name">{selected.model}</p>
                 <p className="chat-muted">
-                  {PROVIDERS.get(selected.provider) ?? selected.provider} ·{" "}
-                  {localityLabel(exact.dataLocality)} · {qualificationLabel(exact.qualification)}
+                  {chatProviderLabel(selected.provider)} · {localityLabel(exact.dataLocality)} ·{" "}
+                  {qualificationLabel(exact.qualification)}
                 </p>
+                {placementBadgeLabel(
+                  exact.placementClass ?? selected.placementClass,
+                  exact.dataLocality,
+                ) || tlsBadgeLabel(exact.tls ?? selected.tls) ? (
+                  <p className="provider-badges">
+                    {placementBadgeLabel(
+                      exact.placementClass ?? selected.placementClass,
+                      exact.dataLocality,
+                    ) ? (
+                      <span className="badge">
+                        {placementBadgeLabel(
+                          exact.placementClass ?? selected.placementClass,
+                          exact.dataLocality,
+                        )}
+                      </span>
+                    ) : null}
+                    {tlsBadgeLabel(exact.tls ?? selected.tls) ? (
+                      <span className="badge">{tlsBadgeLabel(exact.tls ?? selected.tls)}</span>
+                    ) : null}
+                  </p>
+                ) : null}
                 {available.length > 1 ? (
                   <label className="chat-probe-mandate">
                     Autorisation de test

@@ -3,8 +3,11 @@ import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import {
   currentProviderInventory,
+  placementBadgeLabel,
   profileDetail,
   profilePage,
+  providerLabel,
+  tlsBadgeLabel,
   transportProbeMandates,
   type InventoryModel,
   type ProviderDataLocality,
@@ -30,14 +33,6 @@ import { SmartField } from "./SmartField";
 import { ProviderProbeOutcome } from "./ProviderProbeOutcome";
 import "./providerProfilesV2.css";
 
-const PROVIDER_LABELS = new Map([
-  ["openai", "OpenAI"],
-  ["anthropic", "Anthropic"],
-  ["lmstudio", "LM Studio"],
-  ["ollama", "Ollama"],
-  ["llama_cpp", "llama.cpp"],
-  ["openai_compatible", "Compatible OpenAI"],
-]);
 const PHASE_LABELS = new Map([
   ["validate_config", "Configuration"],
   ["connect", "Connexion"],
@@ -50,10 +45,6 @@ function qualificationLabel(value: string) {
   if (value === "required") return "Qualification requise";
   if (value === "qualified" || value === "ready") return "Prêt";
   return "Qualification non renseignée";
-}
-
-function providerLabel(provider: string) {
-  return PROVIDER_LABELS.get(provider) ?? provider;
 }
 
 function providerCaption(provider: string, locality: ProviderDataLocality | null) {
@@ -147,6 +138,7 @@ const OBSERVED_STATUS: Record<ProbePhase, string> = {
   validate_config: "validated",
   connect: "connected",
   inventory: "inventory_observed",
+  generation_probe: "generation_observed",
 };
 type ProbeState =
   | { state: "submitting" | "refused" }
@@ -232,8 +224,12 @@ function profileProbeCommand(
     mandateRef: string;
     timeoutMs: number;
     locality: "local_only" | "approved_remote";
+    maxCalls?: number;
+    maxOutputTokens?: number;
+    maxCostUsdMicros?: number;
   },
 ): GuiCommandInput {
+  const isGeneration = options.phase === "generation_probe";
   return {
     project_id: scope,
     aggregate_id: newUuid(),
@@ -246,9 +242,13 @@ function profileProbeCommand(
       capability_set: [],
       limits: {
         timeout_ms: options.timeoutMs,
-        max_calls: 0,
-        max_output_tokens: 0,
-        max_cost_usd_micros: 0,
+        max_calls: isGeneration ? Math.min(Math.max(options.maxCalls ?? 1, 1), 3) : 0,
+        max_output_tokens: isGeneration
+          ? Math.min(Math.max(options.maxOutputTokens ?? 64, 1), 512)
+          : 0,
+        max_cost_usd_micros: isGeneration
+          ? Math.min(Math.max(options.maxCostUsdMicros ?? 0, 0), 100_000)
+          : 0,
       },
       locality: options.locality,
       mandate_ref: options.mandateRef,
@@ -256,7 +256,20 @@ function profileProbeCommand(
   };
 }
 
-const TRANSPORT_PROBE_LABELS = {
+const TRANSPORT_PROBE_LABELS: Record<
+  TransportProbePhase,
+  {
+    mandate: string;
+    start: string;
+    resume: string;
+    readResult: string;
+    pending: string;
+    unconfirmed: string;
+    refused: string;
+    missing: string;
+    observed: string;
+  }
+> = {
   connect: {
     mandate: "de connexion",
     start: "Tester la connexion",
@@ -278,6 +291,17 @@ const TRANSPORT_PROBE_LABELS = {
     refused: "Inventaire refusé.",
     missing: "Résultat de cet inventaire indisponible.",
     observed: "Inventaire enregistré.",
+  },
+  generation_probe: {
+    mandate: "de génération",
+    start: "Lancer la sonde de génération",
+    resume: "Reprendre la sonde de génération",
+    readResult: "Relire le résultat de la sonde de génération",
+    pending: "Sonde de génération en cours…",
+    unconfirmed: "Demande de sonde de génération non confirmée.",
+    refused: "Sonde de génération refusée.",
+    missing: "Résultat de cette sonde de génération indisponible.",
+    observed: "Génération observée et enregistrée.",
   },
 };
 
@@ -383,6 +407,9 @@ function TransportProbeControls({
                     mandateRef: selected.reference,
                     timeoutMs: Math.min(selected.timeoutMs, 60_000),
                     locality: selected.locality,
+                    maxCalls: selected.maxCalls,
+                    maxOutputTokens: selected.maxOutputTokens,
+                    maxCostUsdMicros: selected.maxCostUsdMicros,
                   }),
             );
           }}
@@ -446,8 +473,24 @@ function SelectedProfile({
       {read.state === "ready" ? (
         <div className="provider-readiness">
           <span>{providerCaption(profile.provider, read.data.dataLocality)}</span>
-          <span className="provider-qualification">
-            {qualificationLabel(read.data.qualification)}
+          <span className="provider-badges">
+            {placementBadgeLabel(
+              read.data.placementClass ?? profile.placementClass,
+              read.data.dataLocality,
+            ) ? (
+              <span className="badge">
+                {placementBadgeLabel(
+                  read.data.placementClass ?? profile.placementClass,
+                  read.data.dataLocality,
+                )}
+              </span>
+            ) : null}
+            {tlsBadgeLabel(read.data.tls ?? profile.tls) ? (
+              <span className="badge">{tlsBadgeLabel(read.data.tls ?? profile.tls)}</span>
+            ) : null}
+            <span className="provider-qualification">
+              {qualificationLabel(read.data.qualification)}
+            </span>
           </span>
         </div>
       ) : null}
@@ -486,15 +529,20 @@ function SelectedProfile({
         read={read}
         refresh={refresh}
       />
-      {profile.provider === "ollama" ? (
-        <TransportProbeControls
-          phase="inventory"
-          scope={scope}
-          transport={transport}
-          read={read}
-          refresh={refresh}
-        />
-      ) : null}
+      <TransportProbeControls
+        phase="inventory"
+        scope={scope}
+        transport={transport}
+        read={read}
+        refresh={refresh}
+      />
+      <TransportProbeControls
+        phase="generation_probe"
+        scope={scope}
+        transport={transport}
+        read={read}
+        refresh={refresh}
+      />
       {read.state === "ready" ? <ProfileObservations profile={read.data} /> : null}
     </section>
   );
@@ -542,6 +590,36 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
           <dd>{profile.version}</dd>
           <dt>Référence de version</dt>
           <dd className="mono">{profile.reference}</dd>
+          {profile.placementClass ? (
+            <>
+              <dt>Classe de placement</dt>
+              <dd className="mono">{profile.placementClass}</dd>
+            </>
+          ) : null}
+          {tlsBadgeLabel(profile.tls) ? (
+            <>
+              <dt>Sécurité TLS / mTLS</dt>
+              <dd>{tlsBadgeLabel(profile.tls)}</dd>
+            </>
+          ) : null}
+          {profile.maxInflight !== null ? (
+            <>
+              <dt>Concurrence maximale (max_inflight)</dt>
+              <dd className="mono">{profile.maxInflight}</dd>
+            </>
+          ) : null}
+          {profile.declaredCapabilities.length > 0 ? (
+            <>
+              <dt>Capacités déclarées</dt>
+              <dd>{profile.declaredCapabilities.join(", ")}</dd>
+            </>
+          ) : null}
+          {Object.keys(profile.extraHeaders).length > 0 ? (
+            <>
+              <dt>En-têtes non-secrets</dt>
+              <dd className="mono">{Object.keys(profile.extraHeaders).join(", ")}</dd>
+            </>
+          ) : null}
           {profile.configurationDigest ? (
             <>
               <dt>Empreinte de configuration</dt>
@@ -646,6 +724,11 @@ function ProfileRow({
       setLoadingMandate(false);
     }
   }
+  const rowPlacement = placementBadgeLabel(
+    (read.state === "ready" ? read.data.placementClass : null) ?? profile.placementClass,
+    (read.state === "ready" ? read.data.dataLocality : null) ?? profile.dataLocality,
+  );
+  const rowTls = tlsBadgeLabel((read.state === "ready" ? read.data.tls : null) ?? profile.tls);
   return (
     <li className="provider-profile-item">
       <Button className="provider-row" aria-pressed={selected} onPress={onSelect}>
@@ -653,7 +736,13 @@ function ProfileRow({
           <strong>{profile.model}</strong>
           <span>{providerCaption(profile.provider, profile.dataLocality)}</span>
         </span>
-        <span className="provider-qualification">{qualificationLabel(profile.qualification)}</span>
+        <span className="provider-badges">
+          {rowPlacement ? <span className="badge">{rowPlacement}</span> : null}
+          {rowTls ? <span className="badge">{rowTls}</span> : null}
+          <span className="provider-qualification">
+            {qualificationLabel(profile.qualification)}
+          </span>
+        </span>
       </Button>
       {isDefault ? <span className="badge">Par défaut pour cette portée</span> : null}
       {read.state === "ready" ? (

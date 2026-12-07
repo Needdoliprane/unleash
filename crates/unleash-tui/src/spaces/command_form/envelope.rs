@@ -12,7 +12,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::Transport;
 use crate::spaces::overview_panel::GuidedSetupDraftState;
 use crate::spaces::settings::{
-    ExecutionPoolView, build_set_provider_profile_payload, canonical_connector_auth_mode,
+    ExecutionPoolView, ProviderProfileBuildOptions,
+    build_set_provider_profile_payload_with_options, canonical_connector_auth_mode,
     canonical_connector_client_profile, provider_profile_preset,
 };
 use crate::spaces::theme::request_query;
@@ -1746,17 +1747,46 @@ fn payload_providers(
         OperationName::SetProviderProfile => {
             *aggregate_id = uuid_or(map, "profile_id", *aggregate_id);
             let kind = str_or(map, "provider_kind", "ollama");
-            let model = str_or(map, "model", "qwen3");
-            let locality = str_or(map, "locality", "local_only");
             let preset = provider_profile_preset(&kind);
+            let model = str_or(map, "model", preset.default_model);
+            let locality = str_or(
+                map,
+                "locality",
+                if preset.is_local {
+                    "local_only"
+                } else {
+                    "approved_remote"
+                },
+            );
             let auth = match opt_str(map, "secret_ref") {
                 Some(sr) => json!({ "kind": "secret_ref", "secret_ref": sr }),
                 None => json!({ "kind": "none" }),
             };
-            *payload = build_set_provider_profile_payload(kind, model, auth, &locality, &preset);
+            let placement_override = opt_str(map, "placement_class").filter(|p| p != "auto");
+            let max_inflight_override = map
+                .get("max_inflight")
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .filter(|v| (1..=50).contains(v));
+            let options = ProviderProfileBuildOptions {
+                endpoint_override: opt_str(map, "endpoint"),
+                placement_override,
+                max_inflight_override,
+                ca_cert_file: opt_str(map, "ca_cert_file"),
+                client_cert_file: opt_str(map, "client_cert_file"),
+                client_key_file: opt_str(map, "client_key_file"),
+            };
+            *payload = build_set_provider_profile_payload_with_options(
+                kind, model, auth, &locality, &preset, &options,
+            );
         }
         OperationName::TestProviderProfile => {
             *aggregate_id = uuid_or(map, "profile_id", *aggregate_id);
+            let phase = str_or(map, "phase", "validate_config");
+            let timeout_ms = if phase == "generation_probe" {
+                15_000
+            } else {
+                5_000
+            };
             payload.insert(
                 String::from("profile_id"),
                 Value::String(str_or(map, "profile_id", &aggregate_id.to_string())),
@@ -1765,15 +1795,12 @@ fn payload_providers(
                 String::from("profile_version"),
                 Value::from(u64_or(map, "profile_version", 1)),
             );
-            payload.insert(
-                String::from("phase"),
-                Value::String(String::from("validate_config")),
-            );
+            payload.insert(String::from("phase"), Value::String(phase));
             payload.insert(String::from("capability_set"), Value::Array(Vec::new()));
             payload.insert(
                 String::from("limits"),
                 json!({
-                    "timeout_ms": 5000,
+                    "timeout_ms": timeout_ms,
                     "max_calls": 1,
                     "max_output_tokens": 64,
                     "max_cost_usd_micros": 0
@@ -1785,7 +1812,10 @@ fn payload_providers(
             );
             payload.insert(
                 String::from("mandate_ref"),
-                Value::String(String::from("tui:manual_validation")),
+                Value::String(
+                    opt_str(map, "mandate_ref")
+                        .unwrap_or_else(|| String::from("tui:manual_validation")),
+                ),
             );
         }
         _ => return false,
