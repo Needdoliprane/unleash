@@ -294,26 +294,37 @@ async fn t_adr27_200_operations_58_parity_groups_forbidden_unknown_limits_and_ma
     .expect("forged actor_ref");
     assert_eq!(forged_actor.status(), 400);
 
-    // 8. Rejet corps > 1 MiB -> 413
-    let oversized_body = format!(
-        "{{\"project_id\":null,\"payload\":{{\"blob\":\"{}\"}}}}",
-        "a".repeat(MAX_GUI_PAYLOAD_BYTES + 128)
-    );
-    let too_big = client
-        .post(format!("{base}/api/v1/query/GetDaemonStatus"))
-        .header("cookie", &cookie_header)
-        .header("origin", &base)
-        .header("x-unleash-csrf", &csrf)
-        .header("content-type", "application/json")
-        .body(oversized_body)
-        .send()
-        .await
-        .expect("oversized body");
-    assert_eq!(too_big.status(), 413);
+    // 8. Rejet corps > 1 MiB avec Content-Length -> 413 dès la réception des en-têtes
+    // (sans envoyer 1 MiB dans une socket déjà fermée, ce qui déclencherait un TCP RST).
+    {
+        let declared_len = MAX_GUI_PAYLOAD_BYTES + 256;
+        let mut raw = TcpStream::connect(server.addr).await.expect("tcp connect");
+        let headers = format!(
+            "POST /api/v1/query/GetDaemonStatus HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Origin: {base}\r\n\
+             Cookie: {cookie_header}\r\n\
+             X-Unleash-CSRF: {csrf}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {declared_len}\r\n\
+             Connection: close\r\n\r\n",
+            server.addr,
+        );
+        raw.write_all(headers.as_bytes()).await.expect("write hdrs");
+        let mut resp_text = String::new();
+        raw.read_to_string(&mut resp_text)
+            .await
+            .expect("read 413 response");
+        assert!(
+            resp_text.starts_with("HTTP/1.1 413"),
+            "corps > 1 MiB avec Content-Length doit renvoyer 413, reçu : {resp_text}"
+        );
+    }
 
     // 8b. Rejet corps > 1 MiB en Transfer-Encoding: chunked SANS Content-Length -> 413 (m-5)
     {
-        let mut raw = TcpStream::connect(server.addr).await.expect("tcp connect");
+        let raw = TcpStream::connect(server.addr).await.expect("tcp connect");
+        let (mut rd, mut wr) = raw.into_split();
         let headers = format!(
             "POST /api/v1/query/GetDaemonStatus HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -325,22 +336,29 @@ async fn t_adr27_200_operations_58_parity_groups_forbidden_unknown_limits_and_ma
              Connection: close\r\n\r\n",
             server.addr
         );
-        raw.write_all(headers.as_bytes()).await.expect("write hdrs");
-        let chunk_size = 64 * 1024;
-        let chunk_payload = vec![b'a'; chunk_size];
-        let chunk_hdr = format!("{chunk_size:x}\r\n");
-        // Envoyer 17 chunks (17 * 64 KiB = 1088 KiB > 1 MiB) ; le serveur peut couper dès 413.
-        for _ in 0..17 {
-            if raw.write_all(chunk_hdr.as_bytes()).await.is_err()
-                || raw.write_all(&chunk_payload).await.is_err()
-                || raw.write_all(b"\r\n").await.is_err()
-            {
-                break;
+        let write_task = async move {
+            if wr.write_all(headers.as_bytes()).await.is_err() {
+                return;
             }
-        }
-        let _ = raw.write_all(b"0\r\n\r\n").await;
-        let mut resp_text = String::new();
-        let _ = raw.read_to_string(&mut resp_text).await;
+            let chunk_size = 64 * 1024;
+            let chunk_payload = vec![b'a'; chunk_size];
+            let chunk_hdr = format!("{chunk_size:x}\r\n");
+            // Envoyer exactement 17 chunks (1088 KiB > 1 MiB) ; le serveur répond 413 dès le 17e.
+            for _ in 0..17 {
+                if wr.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || wr.write_all(&chunk_payload).await.is_err()
+                    || wr.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+        };
+        let read_task = async move {
+            let mut resp_text = String::new();
+            let _ = rd.read_to_string(&mut resp_text).await;
+            resp_text
+        };
+        let ((), resp_text) = tokio::join!(write_task, read_task);
         assert!(
             resp_text.starts_with("HTTP/1.1 413"),
             "corps chunked > 1 MiB sans Content-Length doit renvoyer 413, reçu : {resp_text}"
