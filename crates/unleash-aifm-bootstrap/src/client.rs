@@ -13,6 +13,16 @@ use zeroize::Zeroizing;
 
 use crate::config::{InstallationTrustConfig, LoadedTrustMaterial, read_bearer_token_file};
 use crate::error::BootstrapError;
+use crate::v2::{
+    MAX_BATCH_REPORT_REQUEST_BYTES, MAX_WORKER_ARTIFACT_REQUEST_BYTES, MAX_WORKER_CHECKPOINT_BYTES,
+    MAX_WORKER_EVENTS_PER_BATCH, MAX_WORKER_EVENTS_REQUEST_BYTES, WorkerArtifactUploadReceipt,
+    WorkerArtifactUploadRequest, WorkerBatchReportReceipt, WorkerBatchReportRequest,
+    WorkerCheckpointReceipt, WorkerCheckpointRequest, WorkerEventBatchReceipt,
+    WorkerEventBatchRequest, WorkerResumeContext, WorkerResumeContextRequest,
+    decode_batch_report_receipt_strict, decode_worker_artifact_receipt_strict,
+    decode_worker_checkpoint_receipt_strict, decode_worker_events_receipt_strict,
+    decode_worker_resume_context_strict,
+};
 use crate::wire::{
     AifmErrorCode, HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES,
     MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES, MAX_REVIEW_BYTES, WorkerAcknowledgementReadRequest,
@@ -31,6 +41,11 @@ const CLAIM_START_PATH: &str = "/internal/v1/worker-missions/claim-start";
 const REVIEW_CONTEXT_PATH: &str = "/internal/v1/worker-missions/review-context";
 const REVIEW_REPORT_PATH: &str = "/internal/v1/worker-missions/review-report";
 const REVIEW_REPORT_READ_PATH: &str = "/internal/v1/worker-missions/review-report/read";
+const WORKER_EVENTS_PATH: &str = "/internal/v1/worker-missions/events";
+const WORKER_ARTIFACTS_PATH: &str = "/internal/v1/worker-missions/artifacts";
+const WORKER_CHECKPOINT_PATH: &str = "/internal/v1/worker-missions/checkpoint";
+const WORKER_RESUME_CONTEXT_PATH: &str = "/internal/v1/worker-missions/resume-context";
+const WORKER_BATCH_REPORT_PATH: &str = "/internal/v1/worker-missions/batch-report";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -292,6 +307,180 @@ impl AifmHttpClient {
                 last_status: Some(status),
                 code: Some(code),
                 reason: String::from("réponse 503 reçue sur /review-report/read"),
+            }),
+        }
+    }
+
+    /// Publie un lot borné d'événements d'exécution vers `POST /internal/v1/worker-missions/events` (`ADR-25`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si le lot dépasse [`MAX_WORKER_EVENTS_PER_BATCH`], si le serveur
+    /// répond `503`/rejet ou si le reçu viole le contrat d'intégrité.
+    pub async fn publish_worker_events(
+        &self,
+        req: &WorkerEventBatchRequest,
+    ) -> Result<WorkerEventBatchReceipt, BootstrapError> {
+        if req.events.is_empty() || req.events.len() > MAX_WORKER_EVENTS_PER_BATCH {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "lot /events hors bornes ({} événement(s), attendu 1..={MAX_WORKER_EVENTS_PER_BATCH})",
+                    req.events.len()
+                ),
+            });
+        }
+        match self
+            .post_json(
+                "events",
+                WORKER_EVENTS_PATH,
+                req,
+                MAX_WORKER_EVENTS_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_RECEIPT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode_worker_events_receipt_strict(&bytes),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /events"),
+            }),
+        }
+    }
+
+    /// Dépose de façon idempotente un artefact structuré vers `POST /internal/v1/worker-missions/artifacts` (`C07`, `ADR-25`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP, conflit ou défaut d'intégrité.
+    pub async fn upload_worker_artifact(
+        &self,
+        req: &WorkerArtifactUploadRequest,
+    ) -> Result<WorkerArtifactUploadReceipt, BootstrapError> {
+        match self
+            .post_json(
+                "artifacts",
+                WORKER_ARTIFACTS_PATH,
+                req,
+                MAX_WORKER_ARTIFACT_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_RECEIPT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode_worker_artifact_receipt_strict(&bytes),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /artifacts"),
+            }),
+        }
+    }
+
+    /// Persiste un checkpoint vérifié avant libération immédiate du Pod 1 (`POST /internal/v1/worker-missions/checkpoint`, `ADR-25`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP ou défaut d'intégrité.
+    pub async fn save_worker_checkpoint(
+        &self,
+        req: &WorkerCheckpointRequest,
+    ) -> Result<WorkerCheckpointReceipt, BootstrapError> {
+        match self
+            .post_json(
+                "checkpoint",
+                WORKER_CHECKPOINT_PATH,
+                req,
+                MAX_WORKER_CHECKPOINT_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_RECEIPT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode_worker_checkpoint_receipt_strict(&bytes),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /checkpoint"),
+            }),
+        }
+    }
+
+    /// Recharge le checkpoint vérifié et la décision d'approbation `C15`/`GuardPort v1.1` sur Pod 2 (`POST /internal/v1/worker-missions/resume-context`, `ADR-25`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP ou défaut d'intégrité.
+    pub async fn fetch_resume_context(
+        &self,
+        req: &WorkerResumeContextRequest,
+    ) -> Result<WorkerResumeContext, BootstrapError> {
+        match self
+            .post_json(
+                "resume-context",
+                WORKER_RESUME_CONTEXT_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_WORKER_CHECKPOINT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode_worker_resume_context_strict(&bytes),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /resume-context"),
+            }),
+        }
+    }
+
+    /// Soumet le rapport fermé par item d'un shard `per_event` ou `micro_batch` (`POST /internal/v1/worker-missions/batch-report`, `ADR-26`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP, conflit ou défaut d'intégrité.
+    pub async fn submit_batch_report(
+        &self,
+        req: &WorkerBatchReportRequest,
+    ) -> Result<WorkerBatchReportReceipt, BootstrapError> {
+        match self
+            .post_json(
+                "batch-report",
+                WORKER_BATCH_REPORT_PATH,
+                req,
+                MAX_BATCH_REPORT_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_RECEIPT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => decode_batch_report_receipt_strict(&bytes),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /batch-report"),
             }),
         }
     }

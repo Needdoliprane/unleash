@@ -30,6 +30,7 @@ pub mod config;
 pub mod error;
 pub mod journal;
 pub mod runner;
+pub mod v2;
 pub mod wire;
 
 pub use bootstrap::{
@@ -51,6 +52,24 @@ pub use runner::{
     format_worker_run_human_summary, resume_worker_review_with_options, run_worker_claim_start,
     run_worker_claim_start_with_options, run_worker_pipeline, run_worker_pipeline_with_options,
     run_worker_review_after_claim_with_options,
+};
+pub use v2::{
+    BatchItemOutcome, BatchShardItem, BatchShardReport, BatchShardSpec,
+    DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES, DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, EventTriggerMetadata,
+    ExecutionProfile, ItemDisposition, MAX_BATCH_REPORT_REQUEST_BYTES, MAX_BATCH_SHARD_ITEMS,
+    MAX_EVENT_KEY_BYTES, MAX_WORKER_ARTIFACT_REQUEST_BYTES, MAX_WORKER_CHECKPOINT_BYTES,
+    MAX_WORKER_EVENTS_PER_BATCH, MAX_WORKER_EVENTS_REQUEST_BYTES, MissionKind,
+    ResumeApprovalDecision, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_REPORT_REQUEST_V2,
+    SCHEMA_BATCH_SHARD_V2, SCHEMA_WORKER_ARTIFACT_RECEIPT_V2, SCHEMA_WORKER_ARTIFACT_REQUEST_V2,
+    SCHEMA_WORKER_CHECKPOINT_RECEIPT_V2, SCHEMA_WORKER_CHECKPOINT_REQUEST_V2,
+    SCHEMA_WORKER_EVENTS_RECEIPT_V2, SCHEMA_WORKER_EVENTS_REQUEST_V2,
+    SCHEMA_WORKER_RESUME_CONTEXT_REQUEST_V2, SCHEMA_WORKER_RESUME_CONTEXT_V2,
+    WorkerArtifactUploadReceipt, WorkerArtifactUploadRequest, WorkerBatchReportReceipt,
+    WorkerBatchReportRequest, WorkerCheckpointReceipt, WorkerCheckpointRequest,
+    WorkerEventBatchReceipt, WorkerEventBatchRequest, WorkerExecutionEvent, WorkerResumeContext,
+    WorkerResumeContextRequest, decode_batch_report_receipt_strict,
+    decode_worker_artifact_receipt_strict, decode_worker_checkpoint_receipt_strict,
+    decode_worker_events_receipt_strict, decode_worker_resume_context_strict, execute_batch_shard,
 };
 pub use wire::{
     AifmErrorCode, AppliedWorkflowReport, ERR_ACKNOWLEDGEMENT_CONFLICT, ERR_REVIEW_REPORT_CONFLICT,

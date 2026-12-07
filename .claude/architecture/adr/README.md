@@ -25,11 +25,13 @@ Les ADR ci-dessous documentent options, risques, coûts de complexité et critè
 | ADR-19 | [Paquet de conception contrôlable par une application](ADR-19-design-package-ingestion.md) | Proposé en R6 ; accepté avec amendement (R7) |
 | ADR-20 | [Mention Signed-off-by facultative](ADR-20-contribution-signoff.md) | Accepté le 25 novembre 2026 pour les contributions (Q-06) |
 | ADR-25 | [Socle d’exécution universel AIFM / Hector (`worker-missions.v2`) et compagnon `Hector Local Pro`](ADR-25-universal-aifm-hector-execution.md) | Accepté le 6 décembre 2026 sur décision de Louis (opt-in, sans modification d’invariant) |
+| ADR-26 | [Parallélisation événementielle haute volumétrie, redondance et bus NATS JetStream (`worker-missions.v2`)](ADR-26-event-scale-redundancy-nats.md) | Accepté le 6 décembre 2026 sur décision de Louis (opt-in, sans modification d’invariant) |
+| ADR-27 | [Interface Web distante opt-in (`unleash-web`), modes d’authentification et sécurité réseau](ADR-27-remote-web-ui.md) | Accepté le 7 décembre 2026 sur directive de Louis (opt-in, sans modification d’invariant) |
 
 ## Propositions ouvertes et numérotation
 
 - [ADR-21](ADR-21-mysql-persistence.md) (`proposé`) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage : SQLite reste le moteur par défaut (`INV-033`), les `23` tests `t_f002_mysql_*` attendent une infrastructure MySQL 8.4 TLS dédiée (`EXT-MYSQL`).
-- **Numéro d’ADR `22` réservé (non matérialisé)** : ce numéro a été cité historiquement dans le journal M3 lors de discussions précédant [ADR-23](ADR-23-current-database-schema.md) ; aucun fichier de décision numéroté `22` n’a été émis ni accepté, sans perte de décision (l’index compte vingt-quatre fichiers `ADR-01`..`ADR-21`, `ADR-23`, `ADR-24` et `ADR-25`).
+- **Numéro d’ADR `22` réservé (non matérialisé)** : ce numéro a été cité historiquement dans le journal M3 lors de discussions précédant [ADR-23](ADR-23-current-database-schema.md) ; aucun fichier de décision numéroté `22` n’a été émis ni accepté, sans perte de décision (l’index compte vingt-six fichiers `ADR-01`..`ADR-21`, `ADR-23`, `ADR-24`, `ADR-25`, `ADR-26` et `ADR-27`).
 
 ## Procédure d’adoption
 
@@ -44,6 +46,11 @@ Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les q
 ## Décision du 6 décembre 2026
 
 - [ADR-25](ADR-25-universal-aifm-hector-execution.md) (`accepté`) généralise le canal opt-in de [ADR-24](ADR-24-aifm-worker-pull.md) vers le contrat `worker-missions.v2` ([spécification](../../specs/worker-missions-v2.md)) pour faire d’Unleash + `AI-Guard` le socle universel d’exécution confinée d’AIFM, d’Hector (`edition-aifm-onprem` et `edition-cloud-b2c`) et du compagnon desktop `Hector Local Pro` (`allow_external=false`), avec modèle Worker Zero-Secret (relais LLM `C14`), dépôt d’artefacts `C07`, streaming `C12/C21`, et boucle `GuardPort v1.1 (approval_v1)` avec checkpoint et libération immédiate du Pod (étendant la clause `none_accepted` d’[ADR-10](ADR-10-ai-guard-boundary.md) sur capacité négociée et qualifiée), tout en préservant à 100 % l’autonomie open source par défaut d’Unleash.
+- [ADR-26](ADR-26-event-scale-redundancy-nats.md) (`accepté`) fixe l’architecture de parallélisation événementielle haute volumétrie (10 000+ événements) et de redondance au-dessus d’Unleash : intégration immédiate de **NATS JetStream** en bus d’ingestion/file répliquée partitionnée par entreprise en complément de **PostgreSQL HA** (autorité durable, déduplication `(tenant_id, workflow_id, event_id)`, verrous `ordering_key`, budget `C11`), propriété stricte `1 workflow = 1 entreprise`, deux profils (`per_event` et `micro_batch` `for_each` v1.2 borné à 1 000 items), isolation par item + DLQ + circuit-breaker + `INV-035`, résolution de version au dispatch et supervision UI agrégée — sans aucune dépendance NATS/PostgreSQL dans Unleash ni remise en cause de son autonomie locale.
+
+## Décision du 7 décembre 2026
+
+- [ADR-27](ADR-27-remote-web-ui.md) (`accepté`) crée le mode opt-in **Interface Web distante (`unleash-web`)** ([spécification](../../specs/remote-web-ui.md)) servant le même renderer `apps/gui-renderer` (`webBridge.ts` implémentant `TransportAdapter`) pour une instance `unleashd` persistante H24 (notamment en sandbox cloud `AI-Guard`), avec 5 profils d’authentification configurables (`local -> none`, `none` distant opt-in, `one_time_code`, `password` Argon2id, `oidc` Keycloak PKCE + `trusted_proxy` optionnel derrière HAProxy/Nginx/AI-Guard), durcissement fail-closed (HTTPS/TLS, anti-CSRF/Origin, CSP stricte, rate-limiting, liste blanche des 200 opérations, secrets hors navigateur par défaut) et zéro impact sur `unleashd`, `unleash-gui` ou `unleash-tui`.
 
 ## Proposition du 2 décembre 2026
 

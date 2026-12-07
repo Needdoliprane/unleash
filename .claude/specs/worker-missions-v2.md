@@ -1,6 +1,6 @@
 # Contrat worker universel `worker-missions.v2` et profil `Hector Local Pro` (`ADR-25`)
 
-Références canoniques : [ADR-25](../architecture/adr/ADR-25-universal-aifm-hector-execution.md) · [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md) · [ADR-10](../architecture/adr/ADR-10-ai-guard-boundary.md) · [aifm-worker-pull.md](aifm-worker-pull.md) · [ai-guard.md](ai-guard.md) · [local-models.md](local-models.md).  
+Références canoniques : [ADR-26](../architecture/adr/ADR-26-event-scale-redundancy-nats.md) · [ADR-25](../architecture/adr/ADR-25-universal-aifm-hector-execution.md) · [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md) · [ADR-10](../architecture/adr/ADR-10-ai-guard-boundary.md) · [aifm-worker-pull.md](aifm-worker-pull.md) · [ai-guard.md](ai-guard.md) · [local-models.md](local-models.md).  
 Miroirs de gouvernance externes (lecture seule) : `ovpt-aifm@0a2d7c5c2e3a27ddb61e09cd7e02cf1b5084f5b4` (`docs/adr/0011-socle-execution-ai-guard-unleash.md`, `docs/specs/worker-execution-v2.md`, `AIFM-031`, `AIFM-032`, `docs/agents/prompt-unleash-execution-v2.md`) · `ovpt-hector@b7c015d1a374c9384c84b14ff68029e38408a42e` (`docs/adr/0007-hector-front-b2c-sur-aifm.md`).  
 Statut : gouvernance et contrat cible pré-V1 arrêtés le 6 décembre 2026 ; aucune preuve runtime affirmée ici (`product_test_status: not_run`).
 
@@ -31,6 +31,24 @@ En complément des points de terminaison Tranches 1 & 2 (`/fetch`, `/acknowledge
 3. **`POST /internal/v1/worker-missions/events`** : publie des jalons d’exécution bornés et expurgés (statut, étape, pourcentage, compteurs) vers `C12/C21` sans jamais inclure de secret ni de contenu documentaire brut.
 4. **`POST /internal/v1/worker-missions/checkpoint`** : persiste l’état sérialisé vérifié d’un run suspendu (`waiting_human_approval`) lié à son `approval_request_id` et à l’empreinte canonique de l’action avant arrêt propre du Pod 1.
 5. **`POST /internal/v1/worker-missions/resume-context`** : fournit au Pod 2 (via `unleash worker resume --aifm-config <chemin>`) le checkpoint vérifié et le reçu d’approbation `C15`/`GuardPort v1.1` signés pour l’exécution unique de l’effet approuvé.
+6. **`POST /internal/v1/worker-missions/batch-report`** (`ADR-26`) : soumet de manière idempotente et vérifiée par SHA-256 le rapport fermé d’un shard `per_event` ou `micro_batch` (`aifm.worker-batch-report.v2`), incluant l’issue individuelle de chaque item (`succeeded`, `retryable_error`, `failed_dlq`, `outcome_unknown`, `skipped_circuit_open`), le dernier `item_index` commité et l’indicateur `circuit_breaker_tripped`.
+
+## 3bis. Parallélisation haute volumétrie, micro-batching et redondance NATS JetStream (`ADR-26`)
+
+- **Rôle de NATS JetStream et PostgreSQL HA (plan de contrôle `AIFM C12`)** :
+  - **NATS JetStream** est qualifié dès la phase de développement comme bus durable répliqué d’ingestion et de dispatch des événements déclencheurs, partitionné par `tenant_id`, avec acquittement explicite, backpressure (`HTTP 202` jusqu’au plafond par entreprise, défaut `50 000`, puis `HTTP 429 Retry-After`) et flux DLQ.
+  - **PostgreSQL HA** conserve l’autorité durable sur la déduplication `(tenant_id, workflow_id, event_id)`, les verrous d’`ordering_key` optionnelle, les quotas/budgets `C11`, les états de circuit-breaker, les reçus et l’audit.
+  - Le worker Unleash ne se connecte jamais directement à NATS ni à PostgreSQL : `nats_stream_seq` ne circule qu’en métadonnée de corrélation d’audit dans les payloads `C12`.
+- **Étanchéité entreprise** : **1 workflow appartient à une seule entreprise** (aucun partage inter-entreprises) ; **1 Pod / 1 shard appartient à une seule entreprise** (`tenant_id` unique contrôlé côté worker).
+- **Profils d’exécution** :
+  - `execution_profile = "per_event"` : exactement `1` item par shard/Pod (`workflow_run`, `code_diagnostic_j05`, `web_research`, `commit_review`, workflows agentiques ou à approbation humaine).
+  - `execution_profile = "micro_batch"` : `1..=1000` items homogènes (recommandé `50..=500`) de la même entreprise pour `automation_replay`, exécutés séquentiellement dans le Pod avec curseur par item et reprise après `last_committed_index` en cas de crash Pod.
+- **Isolation par item, DLQ, `INV-035` et circuit-breaker** :
+  - Un item corrompu passe en `failed_dlq` sans bloquer les autres items du shard.
+  - Un effet externe d’issue incertaine passe cet item en `outcome_unknown` (`INV-035`, jamais réessayé aveuglément).
+  - Si `(failed_dlq + outcome_unknown)` atteint le ratio de circuit-breaker configuré (défaut `20 %` après échantillon minimal), le worker cesse immédiatement d’exécuter les items restants (`skipped_circuit_open`) et remonte `circuit_breaker_tripped = true` à `C12`, qui met la file `(tenant_id, workflow)` en pause.
+  - La version du workflow est résolue **au dispatch** : un hotfix `v2` publié pendant la pause s’applique aux événements encore en file, tandis que les runs/shards déjà engagés restent immuables (`INV-018`).
+  - La supervision UI expose des **compteurs agrégés** par file/déclencheur (`queued`, `running`, `succeeded`, `failed_dlq`, `outcome_unknown`, état circuit-breaker & budget `C11`) avec drill-down paginé sur les anomalies.
 
 ## 4. Boucle `GuardPort v1.1 (approval_v1)` et reprise par Checkpoint
 

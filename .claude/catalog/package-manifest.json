@@ -14,18 +14,18 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "40cdf60a0cccd22be99860360247c2cfff3e95a89ddc02362398cbba563a6222",
+  "source_tree_digest": "82d0dc585179d9c2bb4547d4c2aa55c33a4c1de07a0bdc26629391f9c160fca5",
   "files": [
     {
       "path": "INDEX.md",
-      "sha256": "6b8a29355db9795180f250c161f0b972b118442c77921e43a9c66f5ddf259bbd",
-      "bytes": 55938,
+      "sha256": "493c71da49d275339fe16f61936277578eb392558e44eceeff5ef7c771dd3b78",
+      "bytes": 56505,
       "media_type": "text/markdown"
     },
     {
       "path": "README.md",
-      "sha256": "78c4d09eccbfc0075c9ec274db836be8d201e6f00910aad047fd4d4137b131cf",
-      "bytes": 12421,
+      "sha256": "fcda38c3423892610cd08fafc312026a587e6271cd331c03b1935fce47622afb",
+      "bytes": 12689,
       "media_type": "text/markdown"
     },
     {
@@ -317,9 +317,21 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "architecture/adr/ADR-26-event-scale-redundancy-nats.md",
+      "sha256": "6b7dd92c6421c8307e65e78cbf2811ffc0faa157ecf5f7d981141ce232a2d411",
+      "bytes": 7827,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "architecture/adr/ADR-27-remote-web-ui.md",
+      "sha256": "381b92e774b586d84131586719924d9e31969d8980cc495194a3c222ef9e8f01",
+      "bytes": 8111,
+      "media_type": "text/markdown"
+    },
+    {
       "path": "architecture/adr/README.md",
-      "sha256": "6f0fa1eb1151d9f7ba242f5ea067f4fedf0195c5e04579bbb169b5a75da22eff",
-      "bytes": 7851,
+      "sha256": "e5bd3c25f977677f69f1d380aa7cc5331bb102856f3fbdc79bade85510f5180e",
+      "bytes": 9987,
       "media_type": "text/markdown"
     },
     {
@@ -402,8 +414,8 @@
     },
     {
       "path": "architecture/rust-workspace.md",
-      "sha256": "81783b24e2b141060a4e52a0d56213187aeefdb162409bdfe5cd8023a20e774d",
-      "bytes": 13655,
+      "sha256": "a9b7219fefdef0e321d7b7d0f213292d34fccb6e2a296fa64a09b9d471140287",
+      "bytes": 13908,
       "media_type": "text/markdown"
     },
     {
@@ -762,8 +774,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "fe865278ce2a171aa140f6917f74029adbbf5625e6eaa6b0c828b036171b3166",
-      "bytes": 265352,
+      "sha256": "c556bc578e6af82597052429758d5a6348631820655f83c9bf499a8a689eccb2",
+      "bytes": 266033,
       "media_type": "application/json"
     },
     {
@@ -2765,6 +2777,12 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "specs/remote-web-ui.md",
+      "sha256": "2a3258b3ceb23f1c5eb9abba5ef1a786a56ce5c365a3fcb76d7a27b253f324a9",
+      "bytes": 11887,
+      "media_type": "text/markdown"
+    },
+    {
       "path": "specs/reusable-automations.md",
       "sha256": "9d1ca27a68a5a62db3e8cde2798ec83e252e27ab883b33097a11cc71e90aa62a",
       "bytes": 23394,
@@ -2814,8 +2832,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "0efd3ccccb7359e17ed83b5148f6c8e44d3a41cce9216c5f143bc8b3291ddaf4",
-      "bytes": 8399,
+      "sha256": "4ffea5889cc3f0274d0a6b3586289f30d1cf35b7a00d1fe7da6513b45612ad11",
+      "bytes": 11605,
       "media_type": "text/markdown"
     },
     {

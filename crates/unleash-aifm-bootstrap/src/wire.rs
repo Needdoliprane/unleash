@@ -1511,7 +1511,7 @@ pub fn validate_report_markdown(raw: &str) -> Result<(), BootstrapError> {
     Ok(())
 }
 
-fn decode_strict_bounded<T>(
+pub(crate) fn decode_strict_bounded<T>(
     raw_bytes: &[u8],
     max_bytes: usize,
     label: &str,
@@ -1563,7 +1563,7 @@ where
     Ok(raw)
 }
 
-fn deserialize_positive_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+pub(crate) fn deserialize_positive_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1585,7 +1585,7 @@ where
     Ok(val)
 }
 
-fn deserialize_workflow_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+pub(crate) fn deserialize_workflow_name<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {

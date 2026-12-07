@@ -5043,6 +5043,26 @@
         "subject": "ADR-25"
       },
       "related_ids": []
+    },
+    {
+      "id": "ADR-26",
+      "status": "accepted",
+      "title": "ADR-26 — Parallélisation événementielle haute volumétrie, redondance et bus NATS JetStream (`worker-missions.v2`)",
+      "source": {
+        "path": "architecture/adr/ADR-26-event-scale-redundancy-nats.md",
+        "subject": "ADR-26"
+      },
+      "related_ids": []
+    },
+    {
+      "id": "ADR-27",
+      "status": "accepted",
+      "title": "ADR-27 — Interface Web distante opt-in (`unleash-web`), modes d’authentification et sécurité réseau",
+      "source": {
+        "path": "architecture/adr/ADR-27-remote-web-ui.md",
+        "subject": "ADR-27"
+      },
+      "related_ids": []
     }
   ],
   "assumptions": [

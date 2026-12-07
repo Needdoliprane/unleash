@@ -71,6 +71,8 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [architecture/adr/ADR-23-current-database-schema.md](architecture/adr/ADR-23-current-database-schema.md) — ADR-23 — Schéma de base courant avant la V1 publiable
 - [architecture/adr/ADR-24-aifm-worker-pull.md](architecture/adr/ADR-24-aifm-worker-pull.md) — ADR-24 — Pull opt-in de mission worker depuis AIFM C12 sans dépendance obligatoire
 - [architecture/adr/ADR-25-universal-aifm-hector-execution.md](architecture/adr/ADR-25-universal-aifm-hector-execution.md) — ADR-25 — Socle d’exécution universel AIFM / Hector (`worker-missions.v2`) et compagnon `Hector Local Pro`
+- [architecture/adr/ADR-26-event-scale-redundancy-nats.md](architecture/adr/ADR-26-event-scale-redundancy-nats.md) — ADR-26 — Parallélisation événementielle haute volumétrie, redondance et bus NATS JetStream (`worker-missions.v2`)
+- [architecture/adr/ADR-27-remote-web-ui.md](architecture/adr/ADR-27-remote-web-ui.md) — ADR-27 — Interface Web distante opt-in (`unleash-web`), modes d’authentification et sécurité réseau
 - [architecture/adr/README.md](architecture/adr/README.md) — Architecture Decision Records
 - [architecture/automation-artifact-model.md](architecture/automation-artifact-model.md) — Automatisations réutilisables — artefacts, données et exécutions
 - [architecture/automation-execution-profile.md](architecture/automation-execution-profile.md) — Profil d’exécution des automatismes — workflow v1.1
@@ -521,6 +523,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [specs/local-models.md](specs/local-models.md) — Modèles locaux — contrat proposé pour la V1
 - [specs/model-routing.md](specs/model-routing.md) — Model Router et contexte effectivement transmis
 - [specs/product-requirements.md](specs/product-requirements.md) — Exigences produit et convention normative
+- [specs/remote-web-ui.md](specs/remote-web-ui.md) — Spécification — Interface Web distante opt-in (`unleash-web`, `ADR-27`)
 - [specs/reusable-automations.md](specs/reusable-automations.md) — Automatisations réutilisables — contrat produit proposé R3
 - [specs/role-registry.md](specs/role-registry.md) — Role Registry — capacité de premier ordre V1
 - [specs/scheduling.md](specs/scheduling.md) — Ordonnancement global des exécutions
