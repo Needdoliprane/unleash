@@ -13,6 +13,7 @@
 
 .remote-auth-shell {
   width: min(100%, 27.5rem);
+  max-width: 100%;
   display: grid;
   gap: var(--space-4);
   min-width: 0;
@@ -24,12 +25,16 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  min-width: 0;
 }
 
 .remote-auth-brand {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
   font-size: 1.125rem;
   font-weight: 700;
   letter-spacing: -0.04em;
@@ -201,6 +206,7 @@
   color: var(--color-text-primary);
   font-size: 0.875rem;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .remote-auth-notice p {

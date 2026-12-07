@@ -13,6 +13,7 @@ import {
   createWebTransportAdapter,
   parseSseEventId,
   parseWebAuthStatus,
+  parseWebLogoutResult,
   sanitizeHttpsUrl,
   type ReconnectTimerHandle,
   type WebAuthStatus,
@@ -254,18 +255,76 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
     );
     expect(onAuthRequired).toHaveBeenCalledOnce();
 
-    // Validation stricte URL HTTPS de fin de session OIDC
+    // Validation stricte URL HTTPS de fin de session OIDC + assainissement dès parseWebLogoutResult
     expect(sanitizeHttpsUrl("https://sso.example.com/logout")).toBe(
       "https://sso.example.com/logout",
     );
     expect(sanitizeHttpsUrl("http://sso.example.com/logout")).toBeNull();
     expect(sanitizeHttpsUrl("javascript:alert(1)")).toBeNull();
     expect(sanitizeHttpsUrl("https://user:secret@sso.example.com/logout")).toBeNull();
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: "https://sso.example.com/logout",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: "https://sso.example.com/logout",
+    });
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: "javascript:alert(1)",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: null,
+    });
+    expect(
+      parseWebLogoutResult({
+        logged_out: true,
+        end_session_url: "http://sso.example.com/logout",
+      }),
+    ).toEqual({
+      logged_out: true,
+      end_session_url: null,
+    });
     expect(parseWebAuthStatus({ invalid: true })).toBeNull();
+
+    // Tolérance aux champs optionnels de /api/v1/auth/status (défauts sûrs) + rejet si type invalide
+    expect(
+      parseWebAuthStatus({
+        auth_mode: "password",
+        authenticated: false,
+        actor_label: null,
+        csrf_token: null,
+        capabilities: { secret_write_only: false, remote_oauth: false },
+      }),
+    ).toEqual({
+      auth_mode: "password",
+      authenticated: false,
+      actor_label: null,
+      csrf_token: null,
+      unauthenticated_remote_warning: false,
+      remote_mode: false,
+      secure_context_required_for_clipboard: true,
+      capabilities: { secret_write_only: false, remote_oauth: false },
+    });
+    expect(
+      parseWebAuthStatus({
+        auth_mode: "password",
+        authenticated: true,
+        actor_label: "password:admin",
+        csrf_token: "csrf-1",
+        remote_mode: "yes",
+        capabilities: { secret_write_only: false, remote_oauth: false },
+      }),
+    ).toBeNull();
   });
 
-  it("parse un flux SSE incrémental avec chunks UTF-8 coupés, \\r\\n\\r\\n coupé, : keepalive et id:", () => {
-    const frames: Array<{ id: string | null; event: string | null; data: string }> = [];
+  it("parse un flux SSE incrémental avec chunks UTF-8 coupés, \\r\\n\\r\\n coupé, : keepalive et id: (avec hasId)", () => {
+    const frames: Array<{ id: string | null; hasId: boolean; event: string | null; data: string }> =
+      [];
     const parser = createSseParser((frame) => {
       frames.push(frame);
     });
@@ -277,18 +336,20 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
     parser.feed(encoder.encode(": keepalive\n\n"));
     parser.feed(payloadBytes.slice(0, splitPoint));
     parser.feed(payloadBytes.slice(splitPoint));
-    // Termine \r\n\r\n coupé entre chunks + deuxième événement multi-lignes
+    // Termine \r\n\r\n coupé entre chunks + deuxième événement multi-lignes SANS id:
     parser.feed(encoder.encode('\n\r\n: keepalive\r\n\r\ndata: {"a":1,\ndata: "b":2}\n\n'));
     parser.flush();
 
     expect(frames).toHaveLength(2);
     expect(frames[0]).toEqual({
       id: `${STREAM_ID}:42`,
+      hasId: true,
       event: null,
       data: '{"label":"Événement 🚀"}',
     });
     expect(frames[1]).toEqual({
       id: `${STREAM_ID}:42`,
+      hasId: false,
       event: null,
       data: '{"a":1,\n"b":2}',
     });
@@ -377,17 +438,18 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
     });
     expect(sub.cursor).toEqual(cursor2);
 
-    // Coupure EOF inattendue -> émet disconnected et planifie backoff 1000ms
+    // Coupure EOF transitoire -> planifie backoff 1000ms sans émettre disconnected avant échec de reprise
     firstStream.close();
     await waitFor(() => {
-      expect(received[2]?.kind).toBe("disconnected");
       expect(scheduled).toHaveLength(1);
     });
+    expect(received).toHaveLength(2);
     expect(scheduled[0]?.delayMs).toBe(1000);
 
-    // 1re reconnexion échoue réseau -> backoff passe à 2000ms
+    // 1re reconnexion échoue réseau -> émet disconnected et backoff passe à 2000ms
     scheduled[0]?.fn();
     await waitFor(() => {
+      expect(received[2]?.kind).toBe("disconnected");
       expect(scheduled).toHaveLength(2);
     });
     expect(scheduled[1]?.delayMs).toBe(2000);
@@ -516,6 +578,118 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
     });
     expect(delays).toEqual([1000, 2000, 4000, 8000, 15000, 15000]);
     sub.close();
+  });
+
+  it("reprend sur EOF transitoire sans émettre disconnected, ne régresse pas lastCursor sur trame disconnected/sans id: et n'appelle pas onAuthRequired après close()", async () => {
+    const scheduled: Array<{ fn: () => void; delayMs: number }> = [];
+    const onAuthRequired = vi.fn();
+    const firstStream = createControlledSseResponse();
+    const secondStream = createControlledSseResponse();
+    const delayed401: { resolve: ((res: Response) => void) | null } = { resolve: null };
+
+    const fetchMock = vi.fn<typeof fetch>(() => {
+      const idx = fetchMock.mock.calls.length;
+      if (idx === 1) return Promise.resolve(firstStream.response);
+      if (idx === 2) return Promise.resolve(secondStream.response);
+      return new Promise<Response>((resolve) => {
+        delayed401.resolve = resolve;
+      });
+    });
+
+    const adapter = createWebTransportAdapter({
+      fetchImpl: fetchMock,
+      onAuthRequired,
+      scheduleReconnect: (fn, delayMs) => {
+        scheduled.push({ fn, delayMs });
+        return scheduled.length;
+      },
+      cancelReconnect: () => {},
+    });
+    adapter.setCsrfToken("csrf-sse-resume");
+
+    const received: GuiStreamNotification[] = [];
+    const sub = await adapter.subscribeEvents(
+      { project_id: PROJECT_ID, aggregate_id: null, batch_limit: 20 },
+      (n) => received.push(n),
+    );
+
+    // 1. Snapshot à seq 10 avec id:, puis events à seq 15 SANS ligne id:
+    firstStream.push(
+      `id: ${STREAM_ID}:10\ndata: ${JSON.stringify({
+        kind: "snapshot_loaded",
+        watermark: { stream_id: STREAM_ID, sequence: 10 },
+        snapshot: {},
+        resync_reason: null,
+      })}\n\n`,
+    );
+    firstStream.push(
+      `data: ${JSON.stringify({
+        kind: "events",
+        events: [],
+        cursor: { stream_id: STREAM_ID, sequence: 15 },
+      })}\n\n`,
+    );
+    await waitFor(() => {
+      expect(received).toHaveLength(2);
+    });
+    expect(sub.cursor).toEqual({ stream_id: STREAM_ID, sequence: 15 });
+
+    // 2. Coupure EOF transitoire suivie d'une reprise réussie : aucun événement `disconnected` émis !
+    firstStream.close();
+    await waitFor(() => {
+      expect(scheduled).toHaveLength(1);
+    });
+    expect(received.some((item) => item.kind === "disconnected")).toBe(false);
+
+    scheduled[0]?.fn();
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    const resumeCall = fetchMock.mock.calls[1];
+    expect(resumeCall?.[0]).toBe(
+      `/api/v1/events?project_id=${PROJECT_ID}&batch_limit=20&stream_id=${STREAM_ID}&after_sequence=15`,
+    );
+    expect(getRequestHeaders(resumeCall).get("Last-Event-ID")).toBe(`${STREAM_ID}:15`);
+
+    // 3. Réception d'un event à seq 18 puis d'une trame `disconnected` sans id: (ne doit pas régresser le curseur)
+    secondStream.push(
+      `data: ${JSON.stringify({
+        kind: "events",
+        events: [],
+        cursor: { stream_id: STREAM_ID, sequence: 18 },
+      })}\n\n`,
+    );
+    secondStream.push(
+      `data: ${JSON.stringify({
+        kind: "disconnected",
+        reason: "Rotation backend",
+      })}\n\n`,
+    );
+    await waitFor(() => {
+      expect(received).toHaveLength(4);
+    });
+    expect(received[2]?.kind).toBe("events");
+    expect(received[3]?.kind).toBe("disconnected");
+    expect(sub.cursor).toEqual({ stream_id: STREAM_ID, sequence: 18 });
+
+    // 4. Reconnexion qui répond 401 APRÈS sub.close() -> onAuthRequired NE doit PAS être appelé
+    secondStream.close();
+    await waitFor(() => {
+      expect(scheduled).toHaveLength(2);
+    });
+    scheduled[1]?.fn();
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    const thirdCall = fetchMock.mock.calls[2];
+    expect(thirdCall?.[0]).toContain("after_sequence=18");
+    expect(getRequestHeaders(thirdCall).get("Last-Event-ID")).toBe(`${STREAM_ID}:18`);
+
+    sub.close();
+    delayed401.resolve?.(jsonResponse({ message: "Expiré" }, 401));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onAuthRequired).not.toHaveBeenCalled();
   });
 });
 
@@ -921,5 +1095,225 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     expect(
       within(screen.getByRole("banner")).getByTestId("connection-status-badge"),
     ).toHaveTextContent(/Connexion distante/i);
+  });
+
+  it("n'émet jamais POST /api/v1/query/GetDaemonStatus avant le retour de GET /api/v1/auth/status et transmet systématiquement X-Unleash-CSRF", async () => {
+    const authStatusDeferred: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const callLog: Array<{ url: string; method: string; csrf: string | null }> = [];
+
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? "GET";
+      const csrf = new Headers(init?.headers).get("X-Unleash-CSRF");
+      callLog.push({ url, method, csrf });
+
+      if (url === "/api/v1/auth/status") {
+        return new Promise<Response>((resolve) => {
+          authStatusDeferred.resolve = resolve;
+        });
+      }
+      if (url === "/api/v1/query/GetDaemonStatus") {
+        return Promise.resolve(
+          jsonResponse({
+            request_id: "r-status",
+            watermark: { stream_id: STREAM_ID, sequence: 1 },
+            result: { mode: "ready" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          request_id: "r-empty",
+          watermark: { stream_id: STREAM_ID, sequence: 1 },
+          result: [],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // Tant que /api/v1/auth/status est en attente, AUCUN POST métier n'est émis
+    await waitFor(() => {
+      expect(callLog).toHaveLength(1);
+    });
+    expect(callLog[0]).toEqual({ url: "/api/v1/auth/status", method: "GET", csrf: null });
+    await Promise.resolve();
+    expect(callLog.filter((entry) => entry.url.startsWith("/api/v1/query/"))).toHaveLength(0);
+
+    // Résolution de /api/v1/auth/status -> GetDaemonStatus part ensuite avec X-Unleash-CSRF
+    authStatusDeferred.resolve?.(
+      jsonResponse(
+        makeAuthStatus({
+          auth_mode: "password",
+          authenticated: true,
+          actor_label: "password:louis",
+          csrf_token: "csrf-ordered-token-42",
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      expect(callLog.some((entry) => entry.url === "/api/v1/query/GetDaemonStatus")).toBe(true);
+    });
+    const daemonStatusCalls = callLog.filter(
+      (entry) => entry.url === "/api/v1/query/GetDaemonStatus",
+    );
+    expect(daemonStatusCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of daemonStatusCalls) {
+      expect(call.method).toBe("POST");
+      expect(call.csrf).toBe("csrf-ordered-token-42");
+    }
+  });
+
+  it("récupère automatiquement après échec transitoire de /api/v1/auth/status (sur 403 coalescé et sur Réessayer la connexion)", async () => {
+    let authStatusCalls = 0;
+    let authAvailable = false;
+    let return403OnMissingCsrf = true;
+
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const csrf = new Headers(init?.headers).get("X-Unleash-CSRF");
+
+      if (url === "/api/v1/auth/status") {
+        authStatusCalls += 1;
+        if (!authAvailable) {
+          return Promise.reject(new TypeError("ECONNREFUSED"));
+        }
+        return Promise.resolve(
+          jsonResponse(
+            makeAuthStatus({
+              auth_mode: "password",
+              authenticated: true,
+              actor_label: "password:louis",
+              csrf_token: "csrf-recovered-99",
+            }),
+          ),
+        );
+      }
+      if (url === "/api/v1/query/GetDaemonStatus") {
+        if (csrf !== "csrf-recovered-99") {
+          if (return403OnMissingCsrf) {
+            authAvailable = true;
+            return Promise.resolve(
+              jsonResponse(
+                {
+                  code: "CapabilityDenied",
+                  reason_code: null,
+                  retry_class: "never",
+                  message: "Jeton CSRF manquant",
+                },
+                403,
+              ),
+            );
+          }
+          return Promise.reject(new TypeError("Service down"));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            request_id: "r-status",
+            watermark: { stream_id: STREAM_ID, sequence: 1 },
+            result: { mode: "ready" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          request_id: "r-empty",
+          watermark: { stream_id: STREAM_ID, sequence: 1 },
+          result: [],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { unmount } = render(<App />);
+
+    // 1er cas : /api/v1/auth/status échoue au montage -> GetDaemonStatus reçoit 403 -> relance coalescée de /api/v1/auth/status -> connexion réussie
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("password:louis");
+    await waitFor(() => {
+      expect(
+        within(screen.getByRole("banner")).getByTestId("connection-status-badge"),
+      ).toHaveTextContent("Connexion distante · connecté");
+    });
+    expect(authStatusCalls).toBe(2);
+    unmount();
+
+    // 2e cas : /api/v1/auth/status et GetDaemonStatus échouent réseau -> clic "Réessayer la connexion" relance /api/v1/auth/status
+    authStatusCalls = 0;
+    authAvailable = false;
+    return403OnMissingCsrf = false;
+
+    const user = userEvent.setup();
+    render(<App />);
+    const retryButton = await screen.findByRole("button", { name: /Réessayer la connexion/i });
+    expect(authStatusCalls).toBe(1);
+
+    authAvailable = true;
+    await user.click(retryButton);
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("password:louis");
+    expect(authStatusCalls).toBe(2);
+  });
+
+  it("remplace Déconnexion en mode trusted_proxy, adapte le titre des limites locales et aligne aria-label du summary (WCAG 2.5.3)", async () => {
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/v1/auth/status") {
+        return Promise.resolve(
+          jsonResponse(
+            makeAuthStatus({
+              auth_mode: "trusted_proxy",
+              authenticated: true,
+              actor_label: "proxy:alice",
+              csrf_token: "csrf-proxy-mode",
+              remote_mode: false,
+            }),
+          ),
+        );
+      }
+      if (url === "/api/v1/query/GetDaemonStatus") {
+        return Promise.resolve(
+          jsonResponse({
+            request_id: "r-status",
+            watermark: { stream_id: STREAM_ID, sequence: 1 },
+            result: { mode: "ready" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          request_id: "r-empty",
+          watermark: { stream_id: STREAM_ID, sequence: 1 },
+          result: [],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("proxy:alice");
+    expect(screen.queryByTestId("remote-logout-button")).not.toBeInTheDocument();
+    expect(screen.getByTestId("remote-proxy-session-note")).toHaveTextContent(
+      /Session gérée par le proxy frontal/i,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("connection-status-badge")).toHaveTextContent(
+        "Connexion locale · connecté",
+      );
+    });
+
+    const summary = screen.getByTestId("connection-status-badge").closest("summary");
+    expect(summary).not.toBeNull();
+    expect(summary).toHaveAttribute("aria-label", "Connexion locale · connecté");
+
+    if (summary) {
+      await user.click(summary);
+    }
+    const limitsBox = screen.getByTestId("remote-mode-limits");
+    expect(limitsBox).toHaveTextContent("Limites de l'interface Web");
+    expect(limitsBox).not.toHaveTextContent("Limites du mode distant");
   });
 });

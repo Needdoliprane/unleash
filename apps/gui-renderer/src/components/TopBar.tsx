@@ -266,7 +266,7 @@ export function TopBar(props: Props) {
         </button>
         <details ref={connection} className="connection-popover">
           <summary
-            aria-label={"État du daemon · " + props.status}
+            aria-label={`${connectionPrefix} · ${props.status}`}
             title={`${connectionPrefix} · ${props.status}`}
           >
             <span
@@ -284,6 +284,9 @@ export function TopBar(props: Props) {
               <span>Authentification · {formatWebAuthModeLabel(remoteSession.auth_mode)}</span>
             ) : null}
             {remoteSession?.actor_label ? <span>Acteur · {remoteSession.actor_label}</span> : null}
+            {remoteSession?.auth_mode === "trusted_proxy" ? (
+              <span>Session gérée par le proxy frontal</span>
+            ) : null}
             {props.diagnostics}
             {props.workspacesError && (
               <span>
@@ -292,7 +295,11 @@ export function TopBar(props: Props) {
             )}
             {remoteSession && remoteLimits.length > 0 ? (
               <div className="connection-remote-limits" data-testid="remote-mode-limits">
-                <strong>Limites du mode distant</strong>
+                <strong>
+                  {remoteSession.remote_mode
+                    ? "Limites du mode distant"
+                    : "Limites de l'interface Web"}
+                </strong>
                 <ul className="connection-limits-list">
                   {remoteLimits.map((limit) => (
                     <li key={limit}>{limit}</li>
@@ -306,25 +313,33 @@ export function TopBar(props: Props) {
             </details>
           </section>
         </details>
-        {showRemoteActorControls && actorBadgeText !== null ? (
-          <span
-            className="badge remote-actor-badge"
-            data-testid="remote-actor-badge"
-            title={`Acteur authentifié · ${actorBadgeText}`}
-          >
-            {actorBadgeText}
-          </span>
-        ) : null}
-        {showRemoteActorControls && props.onLogout ? (
-          <button
-            type="button"
-            className="control-button remote-logout-button"
-            data-testid="remote-logout-button"
-            disabled={props.loggingOut === true}
-            onClick={props.onLogout}
-          >
-            {props.loggingOut === true ? "Déconnexion…" : "Se déconnecter"}
-          </button>
+        {showRemoteActorControls ? (
+          <div className="remote-session-controls" data-testid="remote-session-controls">
+            {actorBadgeText !== null ? (
+              <span
+                className="badge remote-actor-badge"
+                data-testid="remote-actor-badge"
+                title={`Acteur authentifié · ${actorBadgeText}`}
+              >
+                {actorBadgeText}
+              </span>
+            ) : null}
+            {remoteSession.auth_mode === "trusted_proxy" ? (
+              <span className="remote-proxy-session-note" data-testid="remote-proxy-session-note">
+                Session gérée par le proxy frontal
+              </span>
+            ) : props.onLogout ? (
+              <button
+                type="button"
+                className="control-button remote-logout-button"
+                data-testid="remote-logout-button"
+                disabled={props.loggingOut === true}
+                onClick={props.onLogout}
+              >
+                {props.loggingOut === true ? "Déconnexion…" : "Se déconnecter"}
+              </button>
+            ) : null}
+          </div>
         ) : null}
         <button
           type="button"

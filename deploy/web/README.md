@@ -7,7 +7,7 @@ Ce répertoire regroupe les modèles opérationnels pour exposer l'interface Web
 | [`unleash-web.example.toml`](unleash-web.example.toml) | Configuration TOML complète (`[web]`, `[web.tls]` optionnel, profils `oidc`, `password`, `one_time_code`, `trusted_proxy`). |
 | [`nginx-unleash-web.conf`](nginx-unleash-web.conf) | Reverse proxy Nginx durci (TLS 1.3/1.2, HSTS, anti-spoofing, limite `1m`, location SSE `/api/v1/events` sans buffering). |
 | [`haproxy-unleash-web.cfg`](haproxy-unleash-web.cfg) | Reverse proxy HAProxy durci (TLS 1.3/1.2, HSTS, anti-spoofing, backend standard + backend SSE dédié `be_unleash_web_sse`). |
-| [`ai-guard-ingress-unleash-web.yaml`](ai-guard-ingress-unleash-web.yaml) | Manifeste Kubernetes aligné sur les conventions réelles d'`AI-Guard` (Pod Security `restricted` `v1.36`, `NetworkPolicy` ingress-only sur `7432`, secrets montés en `0400`, sondes `/api/v1/auth/status`, Ingress SSE sans buffering). |
+| [`ai-guard-ingress-unleash-web.yaml`](ai-guard-ingress-unleash-web.yaml) | Manifeste Kubernetes aligné sur les conventions réelles d'`AI-Guard` (Pod Security `restricted` `v1.36`, `NetworkPolicy` ingress-only sur `7432`, secrets montés en lecture seule `defaultMode: 256` / projection K8s `0440`, sondes `/api/v1/auth/status`, Ingress SSE sans buffering). |
 
 > **Principe fail-closed :** aucun secret ne doit être committé dans Git, intégré dans une image conteneur ou transmis en argument de ligne de commande. Hors loopback, `unleash-web` impose HTTPS (TLS natif ou `X-Forwarded-Proto: https` depuis `trusted_proxies`) et refuse les cookies de session en clair.
 
@@ -62,6 +62,7 @@ Générer le hash **Argon2id** au format PHC (`$argon2id$...`) directement dans 
 (
   umask 077
   set -C
+  trap 'stty echo' EXIT INT TERM
   stty -echo
   printf 'Mot de passe opérateur unleash-web : ' >&2
   IFS= read -r pw
@@ -180,26 +181,40 @@ Points d'alignement avec le confinement `AI-Guard` :
 - Le relais HTTP interne `agentsandbox ingress` d'AI-Guard limite les corps à `256 Kio` et les lectures à `5 s` ; `unleash-web` passe donc par son propre objet `Ingress` (`1m` + SSE non bufferisé).
 - Les images doivent être épinglées par digest `@sha256:...` avant déploiement.
 
-Provisionnement du Secret d'authentification hors bande (jamais dans le dépôt) et application :
+Provisionnement du namespace, des Secrets hors bande (jamais dans le dépôt) et application :
 
 ```sh
-# 1. Créer le namespace puis le Secret d'auth hors dépôt (monté en 0400 / defaultMode: 256)
+# 1. Créer d'abord le namespace `ai-guard-unleash-web` avec Pod Security `restricted` v1.36
+kubectl create namespace ai-guard-unleash-web
+kubectl label namespace ai-guard-unleash-web \
+  app.kubernetes.io/part-of=ai-guard \
+  app.kubernetes.io/name=unleash-web \
+  app.kubernetes.io/component=remote-web-ui \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=v1.36 \
+  pod-security.kubernetes.io/audit=restricted \
+  pod-security.kubernetes.io/audit-version=v1.36 \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/warn-version=v1.36
+
+# 2. Créer le Secret d'auth hors dépôt (`defaultMode: 256` ; 0440 sur projection `..data/` avec `fsGroup: 1000`)
 kubectl create secret generic unleash-web-auth-secrets \
   --namespace ai-guard-unleash-web \
   --from-file=unleash_oidc_client_secret=/chemin/prive/unleash_oidc_client_secret \
   --from-file=unleash_web_argon2.hash=/chemin/prive/unleash_web_argon2.hash
 
-# 2. Créer le Secret TLS du frontal (`unleash-web-tls`)
+# 3. Créer le Secret TLS du frontal (`unleash-web-tls`)
 kubectl create secret tls unleash-web-tls \
   --namespace ai-guard-unleash-web \
   --cert=/chemin/prive/fullchain.pem \
   --key=/chemin/prive/privkey.pem
 
-# 3. Adapter les digests d'images, le domaine et `trusted_proxies`, puis appliquer
+# 4. Adapter les digests d'images, le domaine, `trusted_proxies` (et décommenter la
+#    NetworkPolicy Egress OIDC si `auth_mode = "oidc"`), puis appliquer
 kubectl apply -f deploy/web/ai-guard-ingress-unleash-web.yaml
 ```
 
-> **Important :** la présence des objets `NetworkPolicy` ne prouve pas leur application effective par le plugin CNI du cluster ; valider l'enforcement CNI séparément avant mise en production. Sur les clusters où `allow-snippet-annotations` est désactivé (recommandé), configurer le ConfigMap `proxy-set-headers` du contrôleur Ingress pour vider `X-Forwarded-User` et `X-Forwarded-Groups` en amont.
+> **Important :** la présence des objets `NetworkPolicy` ne prouve pas leur application effective par le plugin CNI du cluster ; valider l'enforcement CNI séparément avant mise en production. Pour `ingress-nginx`, activer HSTS (`hsts`, `hsts-max-age`, `hsts-include-subdomains`) et exclure `text/event-stream` de `gzip-types` dans le `ConfigMap` global `ingress-nginx-controller` (ces paramètres ne sont pas des annotations par objet `Ingress`). Sur les clusters où `allow-snippet-annotations` est désactivé (recommandé), configurer le ConfigMap `proxy-set-headers` du contrôleur Ingress pour vider `X-Forwarded-User` et `X-Forwarded-Groups` en amont.
 
 ---
 
@@ -225,8 +240,11 @@ Exécuter ces contrôles après chaque mise en service ou modification du fronta
    - Absence d'en-tête `X-Powered-By` ou de numéro de version dans `Server`.
 3. **Flux SSE non bufferisé (`/api/v1/events`)** :
    ```sh
-   # Avec un cookie de session authentifié valide (jamais de token en query string)
+   # Avec un cookie de session authentifié valide et le jeton CSRF issu de /api/v1/auth/status
+   # (jamais de token en query string)
    curl -sS -N -D - -b /chemin/prive/cookie.jar \
+     -H 'Origin: https://unleash.example.com' \
+     -H 'X-Unleash-CSRF: <csrf_token>' \
      'https://unleash.example.com/api/v1/events?batch_limit=10'
    ```
    Vérifier :
@@ -242,6 +260,6 @@ Exécuter ces contrôles après chaque mise en service ou modification du fronta
    - Un `POST` > 1 MiB est refusé en `413 Payload Too Large`.
    - Les opérations `Hello`, `RecordClaim`, `RecordObservation` et `RecordJudgment` renvoient `403` / `404`.
 6. **Secrets et limites connues** :
-   - Permissions vérifiées (`0600` sur hôte, `0400` en conteneur), aucun secret dans les journaux `unleash-web` / frontal.
+   - Permissions vérifiées (`0600` sur hôte, `0400` en conteneur ou `0440` projection Kubernetes `..data/` sans bit world), aucun secret dans les journaux `unleash-web` / frontal.
    - `allow_web_secret_write_only = false` par défaut (les secrets fournisseurs restent provisionnés côté sandbox/CLI/AI-Guard).
    - `navigator.clipboard.writeText` requiert un contexte sécurisé (HTTPS ou `localhost`) ; les flux OAuth loopback `127.0.0.1` des connecteurs Drive/OneDrive demeurent réservés à l'usage local.

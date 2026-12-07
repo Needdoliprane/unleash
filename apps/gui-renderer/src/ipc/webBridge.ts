@@ -51,6 +51,7 @@ export type WebTransportError = Error & {
 
 export type SseFrame = {
   readonly id: string | null;
+  readonly hasId: boolean;
   readonly event: string | null;
   readonly data: string;
 };
@@ -129,8 +130,16 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     return null;
   }
   if (
-    typeof rec.unauthenticated_remote_warning !== "boolean" ||
-    typeof rec.remote_mode !== "boolean" ||
+    rec.unauthenticated_remote_warning !== undefined &&
+    typeof rec.unauthenticated_remote_warning !== "boolean"
+  ) {
+    return null;
+  }
+  if (rec.remote_mode !== undefined && typeof rec.remote_mode !== "boolean") {
+    return null;
+  }
+  if (
+    rec.secure_context_required_for_clipboard !== undefined &&
     typeof rec.secure_context_required_for_clipboard !== "boolean"
   ) {
     return null;
@@ -148,9 +157,9 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     authenticated: rec.authenticated,
     actor_label: rec.actor_label,
     csrf_token: rec.csrf_token,
-    unauthenticated_remote_warning: rec.unauthenticated_remote_warning,
-    remote_mode: rec.remote_mode,
-    secure_context_required_for_clipboard: rec.secure_context_required_for_clipboard,
+    unauthenticated_remote_warning: rec.unauthenticated_remote_warning ?? false,
+    remote_mode: rec.remote_mode ?? false,
+    secure_context_required_for_clipboard: rec.secure_context_required_for_clipboard ?? true,
     capabilities: {
       secret_write_only: capabilities.secret_write_only,
       remote_oauth: capabilities.remote_oauth,
@@ -158,14 +167,15 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   };
 }
 
-function parseWebLogoutResult(value: unknown): WebLogoutResult {
+export function parseWebLogoutResult(value: unknown): WebLogoutResult {
   const rec = asPlainObject(value);
   if (!rec) {
     return { logged_out: true, end_session_url: null };
   }
   return {
     logged_out: rec.logged_out !== false,
-    end_session_url: typeof rec.end_session_url === "string" ? rec.end_session_url : null,
+    end_session_url:
+      typeof rec.end_session_url === "string" ? sanitizeHttpsUrl(rec.end_session_url) : null,
   };
 }
 
@@ -327,20 +337,24 @@ export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
   let dataLines: string[] = [];
   let eventName: string | null = null;
   let eventId: string | null = null;
+  let frameHasId = false;
   let sawAnyChunk = false;
 
   const dispatchIfReady = (): void => {
     if (dataLines.length === 0) {
       eventName = null;
+      frameHasId = false;
       return;
     }
     const frame: SseFrame = {
       id: eventId,
+      hasId: frameHasId,
       event: eventName,
       data: dataLines.join("\n"),
     };
     dataLines = [];
     eventName = null;
+    frameHasId = false;
     onFrame(frame);
   };
 
@@ -363,6 +377,7 @@ export function createSseParser(onFrame: (frame: SseFrame) => void): SseParser {
     } else if (field === "id") {
       if (!value.includes("\0")) {
         eventId = value;
+        frameHasId = true;
       }
     } else if (field === "event") {
       eventName = value;
@@ -667,6 +682,9 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       let reconnectAttempt = 0;
       let lastCursor: EventCursor | null = null;
       let lastEventId: string | null = null;
+      let awaitingReconnectRecovery = false;
+      let disconnectedNotified = false;
+      let pendingDisconnectReason: string | null = null;
 
       const openSseResponse = async (isReconnect: boolean): Promise<Response> => {
         const controller = new AbortController();
@@ -695,7 +713,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
 
         if (!response.ok) {
           const payload = await readErrorPayload(response);
-          if (response.status === 401) {
+          if (response.status === 401 && !isClosed()) {
             options?.onAuthRequired?.();
           }
           throw createHttpError(response.status, payload, defaultHttpErrorMessage(response.status));
@@ -727,13 +745,6 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
           if (isClosed()) {
             return;
           }
-          if (frame.id !== null && frame.id.length > 0) {
-            lastEventId = frame.id;
-            const parsedIdCursor = parseSseEventId(frame.id);
-            if (parsedIdCursor !== null) {
-              lastCursor = parsedIdCursor;
-            }
-          }
           let rawPayload: unknown;
           try {
             rawPayload = JSON.parse(frame.data);
@@ -744,22 +755,46 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
           if (notification === null) {
             return;
           }
+          if (notification.kind === "disconnected") {
+            serverSentDisconnect = true;
+            disconnectedNotified = true;
+            onNotification(notification);
+            return;
+          }
+          if (frame.hasId && frame.id !== null && frame.id.length > 0) {
+            const parsedIdCursor = parseSseEventId(frame.id);
+            if (parsedIdCursor !== null) {
+              if (
+                lastCursor === null ||
+                parsedIdCursor.stream_id !== lastCursor.stream_id ||
+                parsedIdCursor.sequence >= lastCursor.sequence
+              ) {
+                lastCursor = parsedIdCursor;
+                lastEventId = frame.id;
+              }
+            } else {
+              lastEventId = frame.id;
+            }
+          }
           if (notification.kind === "snapshot_loaded") {
             reconnectAttempt = 0;
+            awaitingReconnectRecovery = false;
+            disconnectedNotified = false;
+            pendingDisconnectReason = null;
             lastCursor = notification.watermark;
             if (notification.watermark.stream_id.length > 0) {
               lastEventId = formatEventCursorId(notification.watermark);
             }
             onNotification(notification);
-          } else if (notification.kind === "events") {
+          } else {
             reconnectAttempt = 0;
+            awaitingReconnectRecovery = false;
+            disconnectedNotified = false;
+            pendingDisconnectReason = null;
             lastCursor = notification.cursor;
             if (notification.cursor.stream_id.length > 0) {
               lastEventId = formatEventCursorId(notification.cursor);
             }
-            onNotification(notification);
-          } else {
-            serverSentDisconnect = true;
             onNotification(notification);
           }
         });
@@ -804,10 +839,20 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
           return;
         }
         if (!didServerDisconnect()) {
-          onNotification({
-            kind: "disconnected",
-            reason: disconnectReason,
-          });
+          if (awaitingReconnectRecovery) {
+            if (!disconnectedNotified) {
+              disconnectedNotified = true;
+              onNotification({
+                kind: "disconnected",
+                reason: disconnectReason,
+              });
+            }
+          } else {
+            // Diffère la notification `disconnected` jusqu'à l'échec de la première tentative
+            // de reconnexion afin de permettre une reprise transparente sur `EventCursor`.
+            awaitingReconnectRecovery = true;
+            pendingDisconnectReason = disconnectReason;
+          }
         }
         scheduleNextReconnect();
       };
@@ -832,11 +877,21 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
               ? err.status
               : null;
           if (status === 401) {
+            if (!disconnectedNotified) {
+              disconnectedNotified = true;
+              onNotification({
+                kind: "disconnected",
+                reason: "Session expirée — authentification requise.",
+              });
+            }
+            return;
+          }
+          if (!disconnectedNotified) {
+            disconnectedNotified = true;
             onNotification({
               kind: "disconnected",
-              reason: "Session expirée — authentification requise.",
+              reason: pendingDisconnectReason ?? "Flux d'événements SSE interrompu.",
             });
-            return;
           }
           scheduleNextReconnect();
         }

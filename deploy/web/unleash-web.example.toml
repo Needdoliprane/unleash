@@ -8,7 +8,9 @@
 #
 # Règles de sécurité (fail-closed) :
 # - Copier ce modèle hors du dépôt, adapter les valeurs et protéger les fichiers
-#   de secrets en mode 0600 (hôte) ou 0400 (montage conteneur lecture seule).
+#   de secrets en mode 0600 (hôte) ou 0400 (montage conteneur lecture seule ;
+#   en Kubernetes avec `defaultMode: 256` et `fsGroup`, la projection `..data/`
+#   `0440` sans bit world est également prise en charge).
 # - Ne jamais placer de secret en clair dans ce fichier, dans l'image conteneur,
 #   dans les variables d'environnement non protégées ou dans les journaux.
 # - Une instance `unleash-web` sert un unique `unleashd` via son socket Unix 0600

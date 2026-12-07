@@ -133,6 +133,20 @@ function formatHeaderConnectionLabel(state: ConnectionNoticeState): string {
   }
 }
 
+function getHttpErrorStatus(error: unknown): number | null {
+  if (
+    error !== null &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status?: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return null;
+}
+
+type WebAuthProbeState = "pending" | "ready" | "unreachable";
+
 export function isTransportDisconnectError(error: unknown): boolean {
   const details = extractErrorDetails(error);
   if (details.code === "OutcomeUnknown") {
@@ -227,11 +241,20 @@ export function App({
     [effectiveDemoMode, providedTransport, webTransport],
   );
   const [webAuthStatus, setWebAuthStatus] = useState<WebAuthStatus | null>(null);
+  const [webAuthProbeState, setWebAuthProbeState] = useState<WebAuthProbeState>(() =>
+    isAutoWebMode ? "pending" : "ready",
+  );
   const [authProbeNonce, setAuthProbeNonce] = useState(0);
   const [loggingOut, setLoggingOut] = useState(false);
   const [postLogoutEndSessionUrl, setPostLogoutEndSessionUrl] = useState<string | null>(null);
-  const prevWebAuthenticatedRef = useRef(false);
+  const webAuthStatusRef = useRef<WebAuthStatus | null>(null);
+  const webAuthProbeStateRef = useRef<WebAuthProbeState>(isAutoWebMode ? "pending" : "ready");
+  const authProbeInFlightRef = useRef(false);
+  const unreachableAutoRecoveryDoneRef = useRef(false);
+  const retryDaemonAfterUnreachableProbeRef = useRef(false);
   const isWebAuthBlocked = isAutoWebMode && webAuthStatus !== null && !webAuthStatus.authenticated;
+  const isWebAuthPending = isAutoWebMode && webAuthProbeState === "pending";
+  const blockAutoDaemonReads = isWebAuthPending || isWebAuthBlocked;
   const [themePreference, setThemePreference] = useState<ThemePreference>(
     () => initialTheme ?? readThemePreference() ?? "system",
   );
@@ -300,6 +323,23 @@ export function App({
     [],
   );
 
+  const triggerUnreachableAuthRecovery = useCallback(() => {
+    if (
+      !isAutoWebMode ||
+      webAuthStatusRef.current !== null ||
+      webAuthProbeStateRef.current !== "unreachable" ||
+      authProbeInFlightRef.current ||
+      unreachableAutoRecoveryDoneRef.current
+    ) {
+      return;
+    }
+    unreachableAutoRecoveryDoneRef.current = true;
+    authProbeInFlightRef.current = true;
+    webAuthProbeStateRef.current = "pending";
+    setWebAuthProbeState("pending");
+    setAuthProbeNonce((n) => n + 1);
+  }, [isAutoWebMode]);
+
   const transport = useMemo<TransportAdapter>(() => {
     const flagTransportDrop = (probeDelayMs: number, message?: string): void => {
       transportFailureSeqRef.current += 1;
@@ -309,6 +349,12 @@ export function App({
       }
       if (!effectiveDemoMode) {
         scheduleHealthProbe(probeDelayMs);
+      }
+    };
+    const maybeRecoverUnreachableAuth = (error: unknown): void => {
+      const status = getHttpErrorStatus(error);
+      if (status === 401 || status === 403) {
+        triggerUnreachableAuthRecovery();
       }
     };
     return {
@@ -323,6 +369,7 @@ export function App({
             }
             return res;
           } catch (error) {
+            maybeRecoverUnreachableAuth(error);
             setTransportDisconnectDetected(true);
             setTransportDisconnectMessage(extractErrorDetails(error).message);
             throw error;
@@ -331,6 +378,7 @@ export function App({
         try {
           return await baseTransport.executeQuery(operation, request);
         } catch (error) {
+          maybeRecoverUnreachableAuth(error);
           if (isTransportDisconnectError(error)) {
             flagTransportDrop(80, extractErrorDetails(error).message);
           }
@@ -341,6 +389,7 @@ export function App({
         try {
           return await baseTransport.submitCommand(operation, request);
         } catch (error) {
+          maybeRecoverUnreachableAuth(error);
           if (isTransportDisconnectError(error)) {
             flagTransportDrop(80, extractErrorDetails(error).message);
           }
@@ -356,6 +405,7 @@ export function App({
             }
           });
         } catch (error) {
+          maybeRecoverUnreachableAuth(error);
           if (isTransportDisconnectError(error)) {
             flagTransportDrop(80, extractErrorDetails(error).message);
           }
@@ -379,7 +429,7 @@ export function App({
           }
         : {}),
     };
-  }, [baseTransport, effectiveDemoMode, scheduleHealthProbe]);
+  }, [baseTransport, effectiveDemoMode, scheduleHealthProbe, triggerUnreachableAuthRecovery]);
 
   useLayoutEffect(() => {
     const viewport = document.scrollingElement;
@@ -455,49 +505,71 @@ export function App({
   useEffect(() => {
     authRequiredHandlerRef.current = () => {
       webTransport?.setCsrfToken(null);
-      setWebAuthStatus((prev) =>
-        prev ? { ...prev, authenticated: false, csrf_token: null } : prev,
-      );
+      if (webAuthStatusRef.current === null) {
+        triggerUnreachableAuthRecovery();
+        return;
+      }
+      setWebAuthStatus((prev) => {
+        const next = prev ? { ...prev, authenticated: false, csrf_token: null } : prev;
+        webAuthStatusRef.current = next;
+        return next;
+      });
       setAuthProbeNonce((n) => n + 1);
     };
-  }, [webTransport]);
+  }, [triggerUnreachableAuthRecovery, webTransport]);
 
   useEffect(() => {
     if (!isAutoWebMode || !webTransport) {
+      webAuthProbeStateRef.current = "ready";
+      setWebAuthProbeState("ready");
       return;
     }
     let cancelled = false;
-    void webTransport.fetchAuthStatus().then((status) => {
-      if (cancelled || status === null) {
-        return;
-      }
-      webTransport.setCsrfToken(status.csrf_token);
-      setWebAuthStatus(status);
-      if (status.authenticated) {
-        setPostLogoutEndSessionUrl(null);
-      }
-    });
+    authProbeInFlightRef.current = true;
+    void webTransport
+      .fetchAuthStatus()
+      .then((status) => {
+        if (cancelled) {
+          return;
+        }
+        if (status === null) {
+          webAuthProbeStateRef.current = "unreachable";
+          setWebAuthProbeState("unreachable");
+          if (retryDaemonAfterUnreachableProbeRef.current) {
+            retryDaemonAfterUnreachableProbeRef.current = false;
+            setConnectedAttempt((n) => n + 1);
+          }
+          return;
+        }
+        retryDaemonAfterUnreachableProbeRef.current = false;
+        unreachableAutoRecoveryDoneRef.current = false;
+        webTransport.setCsrfToken(status.csrf_token);
+        webAuthStatusRef.current = status;
+        webAuthProbeStateRef.current = "ready";
+        setWebAuthStatus(status);
+        setWebAuthProbeState("ready");
+        if (status.authenticated) {
+          setPostLogoutEndSessionUrl(null);
+          setTransportDisconnectDetected(false);
+          setTransportDisconnectMessage(null);
+          setConnectedAttempt((n) => n + 1);
+          setHealthProbeAttempt((n) => n + 1);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          authProbeInFlightRef.current = false;
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [authProbeNonce, isAutoWebMode, webTransport]);
 
-  useEffect(() => {
-    const isNowAuthenticated = Boolean(isAutoWebMode && webAuthStatus?.authenticated);
-    const wasAuthenticated = prevWebAuthenticatedRef.current;
-    prevWebAuthenticatedRef.current = isNowAuthenticated;
-    if (isNowAuthenticated && !wasAuthenticated) {
-      setTransportDisconnectDetected(false);
-      setTransportDisconnectMessage(null);
-      setConnectedAttempt((n) => n + 1);
-      setHealthProbeAttempt((n) => n + 1);
-    }
-  }, [isAutoWebMode, webAuthStatus?.authenticated]);
-
   const daemonStatus = useIpcRead(
     transport,
     "GetDaemonStatus",
-    isWebAuthBlocked ? null : DAEMON_STATUS_REQUEST,
+    blockAutoDaemonReads ? null : DAEMON_STATUS_REQUEST,
     decodeAppDaemonStatus,
     connectedAttempt + healthProbeAttempt,
   );
@@ -543,9 +615,9 @@ export function App({
     [demoReportAstOverride, effectiveDemoMode, initialReportAst],
   );
 
-  // Projections réelles du daemon en mode connecté (désactivées si demoMode=true, auth bloquée ou avant mode ready)
-  const shouldFetchConnectedHome = !effectiveDemoMode && !isWebAuthBlocked && daemonReady;
-  const contextCatalogueEnabled = effectiveDemoMode || (!isWebAuthBlocked && daemonReady);
+  // Projections réelles du daemon en mode connecté (désactivées si demoMode=true, sonde/auth bloquée ou avant mode ready)
+  const shouldFetchConnectedHome = !effectiveDemoMode && !blockAutoDaemonReads && daemonReady;
+  const contextCatalogueEnabled = effectiveDemoMode || (!blockAutoDaemonReads && daemonReady);
   const connectedProjectsDir = useProjectDirectory(
     transport,
     null,
@@ -687,8 +759,16 @@ export function App({
   }, [effectiveAgents, effectiveDemoMode, userSelectedAgent]);
 
   const refreshConnectedHome = useCallback(() => {
+    if (isAutoWebMode && webAuthProbeStateRef.current === "unreachable") {
+      unreachableAutoRecoveryDoneRef.current = false;
+      retryDaemonAfterUnreachableProbeRef.current = true;
+      webAuthProbeStateRef.current = "pending";
+      setWebAuthProbeState("pending");
+      setAuthProbeNonce((n) => n + 1);
+      return;
+    }
     setConnectedAttempt((n) => n + 1);
-  }, []);
+  }, [isAutoWebMode]);
 
   const prevConnectionStateRef = useRef<ConnectionNoticeState>(connectionState);
   useEffect(() => {
@@ -704,7 +784,7 @@ export function App({
   }, [connectionState, effectiveDemoMode, refreshConnectedHome]);
 
   useEffect(() => {
-    if (effectiveDemoMode || isWebAuthBlocked || daemonStatus.state === "loading") {
+    if (effectiveDemoMode || blockAutoDaemonReads || daemonStatus.state === "loading") {
       return;
     }
     const isHealthy = connectionState === "connected";
@@ -729,10 +809,10 @@ export function App({
       window.clearTimeout(timer);
     };
   }, [
+    blockAutoDaemonReads,
     connectionState,
     daemonStatus.state,
     effectiveDemoMode,
-    isWebAuthBlocked,
     healthProbeAttempt,
     connectedAttempt,
   ]);
@@ -838,9 +918,13 @@ export function App({
         const safeEndSession =
           result.end_session_url !== null ? sanitizeHttpsUrl(result.end_session_url) : null;
         setPostLogoutEndSessionUrl(safeEndSession);
-        setWebAuthStatus((prev) =>
-          prev ? { ...prev, authenticated: false, actor_label: null, csrf_token: null } : prev,
-        );
+        setWebAuthStatus((prev) => {
+          const next = prev
+            ? { ...prev, authenticated: false, actor_label: null, csrf_token: null }
+            : prev;
+          webAuthStatusRef.current = next;
+          return next;
+        });
         setLiveStatus("Session distante fermée");
         setAuthProbeNonce((n) => n + 1);
       })
@@ -874,8 +958,16 @@ export function App({
         onSubmitLogin={(payload) => webTransport.login(payload)}
         onAuthenticated={(nextStatus) => {
           webTransport.setCsrfToken(nextStatus.csrf_token);
+          unreachableAutoRecoveryDoneRef.current = false;
+          webAuthStatusRef.current = nextStatus;
+          webAuthProbeStateRef.current = "ready";
           setPostLogoutEndSessionUrl(null);
           setWebAuthStatus(nextStatus);
+          setWebAuthProbeState("ready");
+          setTransportDisconnectDetected(false);
+          setTransportDisconnectMessage(null);
+          setConnectedAttempt((n) => n + 1);
+          setHealthProbeAttempt((n) => n + 1);
           setLiveStatus("Session distante authentifiée");
         }}
         onRetryStatus={() => {

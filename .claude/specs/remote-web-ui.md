@@ -32,6 +32,7 @@ Exemple de configuration opt-in (`[web]` ou fichier dédié passé à `unleash w
 [web]
 listen_addr = "127.0.0.1:7432"          # Défaut : loopback strict
 public_origin = "https://unleash.example.com"  # Requis hors loopback (vérification Origin/OIDC)
+dist_dir = "/usr/share/unleash-web/dist"       # Bundle statique compilé (`apps/gui-renderer/dist`)
 auth_mode = "oidc"                      # "none" | "one_time_code" | "password" | "oidc" | "trusted_proxy"
 allow_unauthenticated_remote = false    # Opt-in explicite requis si auth_mode="none" hors loopback
 allow_insecure_http_remote = false      # Fail-closed : refuse sessions hors HTTPS sur non-loopback
@@ -42,10 +43,17 @@ session_idle_timeout_secs = 3600        # 1 heure d'inactivité
 max_concurrent_sse_per_session = 8
 max_concurrent_sse_global = 64
 
+# Section TLS natif optionnelle (`rustls`) lorsque `unleash-web` termine lui-même HTTPS
+# (laisser absente/commentée derrière Nginx, HAProxy ou un ingress TLS) :
+# [web.tls]
+# cert_file = "/run/secrets/unleash-web/tls_fullchain.pem"
+# key_file = "/run/secrets/unleash-web/tls_privkey.pem"
+
 [web.auth.oidc]
 issuer_url = "https://sso.example.com/realms/ovpt"
 client_id = "unleash-web"
-client_secret_file = "/run/secrets/unleash_oidc_client_secret"  # Mode 0600/0400, optionnel si client public PKCE
+client_secret_file = "/run/secrets/unleash_oidc_client_secret"  # Mode 0600/0400 (ou 0440 K8s `..data/`), optionnel si client public PKCE
+ca_cert_file = "/etc/unleash-web/pki/idp-ca.pem"                # Optionnel : chaîne publique d'AC pour PKI interne (rustls)
 scopes = ["openid", "profile", "email"]
 allowed_roles = ["unleash-operator"]    # Filtrage optionnel sur claim roles/groups
 allowed_subjects = []                   # Liste blanche optionnelle de sub/email
@@ -80,7 +88,7 @@ required_group = "unleash-operator"
 ### Routes HTTP fermées (aucun proxy générique)
 - **Statique** : `GET /` et `GET /assets/*` servent le bundle embarqué ou vérifié `apps/gui-renderer/dist` avec CSP stricte et `X-Content-Type-Options: nosniff`.
 - **Auth & session** :
-  - `GET /api/v1/auth/status` : retourne `{ auth_mode, authenticated, actor_label, csrf_token, capabilities: { secret_write_only, remote_oauth } }` (sans jamais exposer de secret).
+  - `GET /api/v1/auth/status` : retourne `{ auth_mode, authenticated, actor_label, csrf_token, unauthenticated_remote_warning, remote_mode, secure_context_required_for_clipboard, capabilities: { secret_write_only, remote_oauth } }` (sans jamais exposer de secret). Endpoint de statut et de sonde sans cookie : répond `200` aux sondes de santé locales munies d’un en-tête `Host` valide sans jamais émettre de cookie de session hors contexte sécurisé (HTTPS ou loopback).
   - `POST /api/v1/auth/login` (modes `password` / `one_time_code`), `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback`, `POST /api/v1/auth/logout`.
 - **Opérations métier (les 200 opérations `PAR-*` uniquement)** :
   - `POST /api/v1/query/{operation}` : exécute une `OperationKind::Query` de la liste blanche (`GuiQueryInput` → `QueryResponse`).
