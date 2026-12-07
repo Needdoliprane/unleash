@@ -41,6 +41,8 @@ mod owned_loopback_socket;
 pub mod probe_transport;
 /// Classification of a provider's answer: status line and reported model.
 pub mod provider_answer;
+/// Hardened rustls TLS/mTLS transport, private CA PEM, passive inventory, and sovereignty checks (`ADR-28`).
+pub mod tls;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
 

@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-07T23:24:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-07T23:46:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
 - **Branche active** : `goal/g0022-adr28-providers` (worktree `.claude/worktrees/g0022-adr28-providers`)
 - **SHA Git de départ** : `5b3bd767` (`dev@5b3bd767`, post-`g0021`)
-- **SHA Git courant** : commit Axe A (`ADR-28` + protocole/catalogue/store/daemon) en cours de création
-- **État `git status`** : Axe A prêt à être committé avant découpage parallèle Axes B, C et D
+- **SHA Git courant** : `3a534f1f` (Axe A) + commit Axe C en cours
+- **État `git status`** : Axe C vérifié et committé ; en attente de fin Axes B et D pour intégration
 
 ## 2. Journal chronologique des actions
 
@@ -28,8 +28,13 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
    - Extension `crates/unleash-protocol/src/{provider_profile.rs,provider_probe.rs,provider_inventory.rs,lib.rs}` : 20 `ProviderKind`, 5 `ProviderDialectKind` (`WireDialect`), `PlacementClass` (`allows_fallback_to`), `ProviderTlsConfig`, `ProviderAuthentication::CustomHeader`, `extra_headers` anti-secret, routes généralisées (`/v1/models`, `/v1beta/models`, `:streamGenerateContent?alt=sse`, préfixes personnalisés), `RemoteProbeDialect::{OpenaiChatCompletions,GoogleGeminiNative}`.
    - Création `crates/unleash-model-router/src/catalog.rs` (catalogue embarqué signé RFC 8785 avec Google Gemini Neon/Carbon/Pro/Flash/Flash-Lite, OpenAI, Anthropic, Mistral, OpenRouter, MLX, Ollama, vLLM + 20 presets avec `allows_custom_model_id=true`) et raccordement dans `unleash-daemon/src/provider_profile_service.rs` + `unleash-store` + `probe_transport`.
    - `cargo clippy -p unleash-protocol -p unleash-store -p unleash-model-router -p unleash-daemon --all-targets --all-features --locked -- -D warnings` → **PASS** ; `cargo test -p unleash-protocol -p unleash-model-router` + `unleash-store -- provider` → **PASS (0 failed)**.
-6. **`2026-12-07T23:24:00+01:00` — Démarrage parallèle Axes B, C et D (`EN COURS`)** :
+6. **`2026-12-07T23:24:00+01:00` — Démarrage parallèle Axes B, C et D** :
    - Lancement en parallèle de **Axe B** (`.claude/worktrees/g0022-axe-b`, port natif Google Gemini + Vertex + `thoughtSignature`), **Axe C** (`.claude/worktrees/g0022-adr28-providers`, TLS CA PEM / mTLS `rustls`, locaux élargis, souveraineté/fallback & contre-tests) et **Axe D** (`.claude/worktrees/g0022-axe-d-ui`, parité complète CLI/TUI/GUI/Web).
+7. **`2026-12-07T23:46:30+01:00` — Phase 3 / Axe C — Locaux élargis, Auto-hébergés TLS/mTLS & Souveraineté (`DONE`)** :
+   - Création `crates/unleash-model-router/src/tls.rs` (CA privée PEM + mTLS `rustls` avec contrôle permissions clé privée `0600`/`0400`, HTTPS obligatoire hors loopback, DNS resolver anti-faux-local par `PlacementClass`, découverte passive `/v1/models` et `/v1beta/models` via `x-goog-api-key` ou Bearer, zéro `?key=`, `validate_fallback_sovereignty`).
+   - Extension `crates/unleash-model-router/src/local_pro.rs` (`Mlx`, `VllmLocal`, `SglangLocal`, `Ramalama`, `Localai`, `Jan`), `conversation_transport/decoder.rs` (tolérance champs fournisseurs `reasoning_content`, `reasoning`, `provider`) et `crates/unleash-store/src/role_model_policy.rs` (`effective_placement_class().allows_fallback_to(...)`).
+   - Suite d’intégration réelle `crates/unleash-model-router/tests/adr28_selfhosted_tls_mtls_and_sovereignty.rs` (serveur HTTPS/mTLS `tokio-rustls` éphémère, CA privée, mauvaise CA, CA absente, mTLS valide/absent, permissions `0644`, `/v1beta/models`, anti-`?key=`, souveraineté, `model_policy=forbidden`, `extra_headers` anti-secret, 6 backends `LocalProBackendKind`).
+   - Vérification : `cargo clippy -p unleash-model-router -p unleash-store --all-targets --all-features --locked -- -D warnings` → **PASS (0 warning)** ; `cargo test -p unleash-model-router --all-features --locked` → **190 passed, 0 failed** (7 live/local ignorés) ; `unleash-store` (`role_model_policy` 1/1 + `t_f012_model_policy_versions` 5/5) → **PASS**.
 
 ## 3. Preuves vérifiées
 
@@ -41,13 +46,13 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 | Phase 2 — `ai-guard` Persistent Sessions | `CARGO_INCREMENTAL=0 cargo test --test persistent_session_unleash_e2e` (normaux + `--ignored`) | **PASS** | 3/3 (cycle de vie persistant, Zero-Secret, kill-switch) |
 | Phase 3 / Axe A — Dossier `.claude/` | `sync.py . && current_state.py . && regen.py . && validate.py .` | **PASS** | `0 errors, 1 warnings` (`ADR=27`, 499 files, 599 checksums) |
 | Phase 3 / Axe A — Clippy & Tests | `cargo clippy -p unleash-protocol -p unleash-store -p unleash-model-router -p unleash-daemon --all-targets --all-features --locked -- -D warnings` + `cargo test -p unleash-protocol -p unleash-model-router` + `unleash-store -- provider` | **PASS** | 0 warning, 0 failed (`166` unit + `22` int `unleash-model-router`, tous `unleash-protocol` & `unleash-store` provider tests OK) |
+| Phase 3 / Axe C — TLS/mTLS, Locaux & Souveraineté | `cargo clippy -p unleash-model-router -p unleash-store --all-targets --all-features --locked -- -D warnings && cargo test -p unleash-model-router --all-features --locked && cargo test -p unleash-store --lib role_model_policy --locked && cargo test -p unleash-store --test t_f012_model_policy_versions --locked` | **PASS** | 0 warning, `190 passed / 0 failed` (`unleash-model-router` dont `adr28_selfhosted_tls_mtls_and_sovereignty` 2/2), `unleash-store` `6/6` |
 
 ## 4. État des tâches
 
-- **`[DONE]`** : Phase 0 (worktree + règle handoff continu), **Phase 1** (tests live LLM 5/5), **Phase 2** (`Unleash` dans `ai-guard` Docker Compose 5/5), **Phase 3 / Axe A** (`ADR-28` + protocole/catalogue/store/daemon).
+- **`[DONE]`** : Phase 0 (worktree + règle handoff continu), **Phase 1** (tests live LLM 5/5), **Phase 2** (`Unleash` dans `ai-guard` Docker Compose 5/5), **Phase 3 / Axe A** (`ADR-28` + protocole/catalogue/store/daemon, `3a534f1f`), **Phase 3 / Axe C** (TLS CA PEM/mTLS `rustls`, locaux élargis `local_pro`, souveraineté/fallback & suite `adr28_selfhosted_tls_mtls_and_sovereignty.rs`).
 - **`[EN COURS]`** :
   - **Phase 3 / Axe B** (worktree `.claude/worktrees/g0022-axe-b`) : port natif Google Gemini + Vertex (`gemini.rs`, `gemini_transport.rs`, `gemini_tests.rs`, `gemini_transport_tests.rs`).
-  - **Phase 3 / Axe C** (worktree `.claude/worktrees/g0022-adr28-providers`) : transport `rustls` CA PEM / mTLS (`tls.rs`), locaux élargis (`mlx`, `vllm`, `sglang`, `ramalama`, `localai`, `jan`), `local_pro.rs`, inventaire `/v1/models` & `/v1beta/models`, souveraineté/fallback & suite `adr28_selfhosted_tls_mtls_and_sovereignty.rs`.
   - **Phase 3 / Axe D** (worktree `.claude/worktrees/g0022-axe-d-ui`) : parité complète CLI (`provider.rs`), TUI (`settings.rs`/`specs_ops.rs`), GUI/Web (`apps/gui-renderer`).
 - **`[TODO]`** : Intégration des branches `task/g0022-axe-b` et `task/g0022-axe-d-ui`, vérification workspace complet Linux + macOS + frontend + `.claude/`, consolidation `HANDOFF.md`, merge `dev` et push `origin/dev`.
 

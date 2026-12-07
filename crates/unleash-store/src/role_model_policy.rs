@@ -321,10 +321,15 @@ impl PinnedRolePolicy {
         )?;
         let mut fallbacks = Vec::new();
         if self.rule.fallback_allowed {
+            let primary_placement = profile.configuration.payload.effective_placement_class();
             for reference in self.published.fallback_profiles() {
                 let profile_scope = (self.scope == SettingsScopeKind::Project).then_some(project);
                 let fallback = require_profile(conn, authority, profile_scope, reference)?;
-                if self.allows_profile(&fallback) {
+                if self.allows_profile(&fallback)
+                    && primary_placement.allows_fallback_to(
+                        fallback.configuration.payload.effective_placement_class(),
+                    )
+                {
                     fallbacks.push(reference.clone());
                 }
             }

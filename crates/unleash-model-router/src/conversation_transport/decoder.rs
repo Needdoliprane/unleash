@@ -121,8 +121,11 @@ struct Chunk {
     usage: Option<WireUsage>,
     system_fingerprint: Option<String>,
     service_tier: Option<String>,
-    #[serde(rename = "obfuscation")]
+    #[serde(default, rename = "obfuscation")]
     _obfuscation: Option<String>,
+    /// Identifiant de fournisseur amont exposé par certaines passerelles (`OpenRouter`, `LiteLLM`).
+    #[serde(default, rename = "provider")]
+    _provider: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +134,8 @@ struct Choice {
     delta: Delta,
     finish_reason: Option<String>,
     logprobs: Option<serde_json::Value>,
+    #[serde(default, rename = "native_finish_reason")]
+    _native_finish_reason: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +143,11 @@ struct Delta {
     role: Option<String>,
     content: Option<String>,
     refusal: Option<String>,
+    /// Raisonnement exposé par certains moteurs compatibles (vLLM, `SGLang`, MLX, `DeepSeek`, `OpenRouter`).
+    #[serde(default, rename = "reasoning_content")]
+    _reasoning_content: Option<String>,
+    #[serde(default, rename = "reasoning")]
+    _reasoning: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
