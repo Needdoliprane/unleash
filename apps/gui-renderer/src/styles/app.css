@@ -1639,7 +1639,7 @@ body,
 @media (max-width: 1400px) {
   .app-shell:not([data-compact-nav="true"])
     > header.top-header.project-topbar:has(.shell-context-v2):has(.remote-session-controls) {
-    grid-template-columns: var(--rail-width) minmax(0, 1fr) minmax(0, auto);
+    grid-template-columns: var(--rail-width) minmax(13rem, 1fr) minmax(0, auto);
     gap: var(--space-3);
     padding-block: 6px;
   }
