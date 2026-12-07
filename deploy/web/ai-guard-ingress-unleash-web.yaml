@@ -297,6 +297,47 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # Sous Kubernetes Linux, `fsGroup: 1000` applique le bit setgid (`S_ISGID`, `02775`)
+        # sur l'`emptyDir` `/run/unleash`. Un `mkdir` hérite alors de `S_ISGID` (`02700`),
+        # refusé fail-closed par `validate_rendezvous_dir` (`mode != 0700`). Cet initContainer
+        # crée `/run/unleash/rdv` et retire explicitement tout bit spécial (`u-s,g-s,o-t`)
+        # avant le démarrage d'`unleashd` (défense en profondeur en plus du `fchmod(0700)`
+        # d'`ensure_private_rendezvous_dir`).
+        - name: prepare-rendezvous-dir
+          # REMPLACER par une image POSIX minimale signée et son digest SHA-256 vérifié.
+          # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
+          image: registry.example.com/ovpt/busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - mkdir -p /run/unleash/rdv && chmod u=rwx,go=,u-s,g-s,o-t /run/unleash/rdv
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+              ephemeral-storage: 4Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+          volumeMounts:
+            - name: unleash-uds
+              mountPath: /run/unleash
       containers:
         - name: unleashd
           # REMPLACER par l'image signée et son digest SHA-256 vérifié.
