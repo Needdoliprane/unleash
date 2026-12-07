@@ -57,3 +57,27 @@
     clip-path: inset(50%);
   }
 }
+
+.provider-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.provider-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  grid-column: 1 / -1;
+}
+
+.provider-chip {
+  padding: var(--space-1) var(--space-2);
+  font-size: 0.8125rem;
+  font-family: var(--font-mono);
+}
+
+.provider-tls-section {
+  margin-block: var(--space-3);
+}

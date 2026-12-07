@@ -203,6 +203,69 @@ fn cli_binary_exposes_terminal_release() {
 }
 
 #[test]
+fn cli_binary_exposes_provider_presets_json_and_human_table() {
+    let bin = env!("CARGO_BIN_EXE_unleash");
+
+    let json_out = Command::new(bin)
+        .args(["--json", "provider", "presets"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "provider presets --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc.get("count"), Some(&json!(20)));
+    assert_eq!(doc.get("allows_custom_model_id"), Some(&json!(true)));
+    let presets = doc.get("presets").and_then(Value::as_array).unwrap();
+    assert_eq!(presets.len(), 20);
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.get("provider_kind") == Some(&json!("google_gemini"))
+                && p.get("default_dialect") == Some(&json!("google_gemini_native")))
+    );
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.get("provider_kind") == Some(&json!("mlx"))
+                && p.get("default_placement") == Some(&json!("local_loopback")))
+    );
+    assert!(
+        presets
+            .iter()
+            .any(|p| p.get("provider_kind") == Some(&json!("vllm"))
+                && p.get("default_placement") == Some(&json!("self_hosted_private")))
+    );
+
+    let table_out = Command::new(bin)
+        .args(["provider", "presets"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        table_out.status.success(),
+        "provider presets table failed: {}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    let table = String::from_utf8(table_out.stdout).unwrap();
+    for expected in [
+        "google_gemini",
+        "google_vertex",
+        "mlx",
+        "vllm",
+        "sglang",
+        "local_loopback",
+        "self_hosted_private",
+        "external_cloud",
+    ] {
+        assert!(table.contains(expected), "missing {expected} in:\n{table}");
+    }
+}
+
+#[test]
 fn cli_binary_exposes_provider_show() {
     let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
         .args(["provider", "show", "--help"])

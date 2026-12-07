@@ -29,6 +29,17 @@ const REASONS: Readonly<Record<string, string>> = {
   provider_probe_cancelled: "La sonde a été arrêtée.",
   model_calls_forbidden: "La politique interdit les appels de modèle.",
   provider_probe_mandate_expired: "L’autorisation de cette sonde a expiré.",
+  provider_authentication_refused: "Authentification refusée par le fournisseur (401).",
+  provider_access_refused: "Accès refusé par le fournisseur (403).",
+  provider_model_unavailable: "Modèle introuvable ou indisponible sur le serveur (404).",
+  provider_request_rejected: "Requête rejetée par le fournisseur (400/422).",
+  provider_rate_limited: "Quota ou limite de débit fournisseur dépassé (429).",
+  provider_rate_limited_unmapped: "Limite de débit fournisseur (429) — réconciliation requise.",
+  remote_probe_outcome_unknown: "Issue distante inconnue : réconciliation requise.",
+  tls_ca_untrusted: "Échec TLS : vérifiez le certificat CA privé ou mTLS du serveur.",
+  tls_handshake_failed: "Échec de négociation TLS/mTLS avec le serveur.",
+  provider_oom: "Mémoire GPU/RAM saturée (OOM) : réduisez la concurrence ou le modèle.",
+  out_of_memory: "Mémoire GPU/RAM saturée (OOM) : réduisez la concurrence ou le modèle.",
 };
 export function probePhaseLabel(phase: string): string {
   return PHASES[phase] ?? "Sonde";
