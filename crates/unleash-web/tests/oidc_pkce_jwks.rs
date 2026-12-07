@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tests d'intégration OIDC complet (Authorization Code + PKCE S256 + JWKS cryptographique réel,
+//! `ADR-27`, `REQ-SEC-001`, `REQ-SEC-002`, `INV-052`).
+//!
+//! Déploie un vrai fournisseur OIDC HTTPS local (`tokio-rustls` + CA éphémère) servant :
+//! - `/.well-known/openid-configuration`
+//! - `/jwks.json` (clés réelles `EdDSA` Ed25519, `ES256` P-256 et `RS256` RSA-2048)
+//! - `/token` (vérification réelle PKCE S256 + `client_secret`, signature réelle `id_token` + `access_token`)
+//!
+//! Valide le flux nominal complet (`/oidc/login` -> 302 -> `/oidc/callback` -> cookie
+//! `__Host-unleash_session` -> API avec `X-Unleash-CSRF` -> `/auth/logout` avec `end_session_url`)
+//! ainsi que tous les cas négatifs (signature invalide, `alg: none`, `nonce`/`state`/rejeu/`iss`/
+//! `aud`/`exp`, `allowed_roles`, `allowed_subjects` et canaris secrets absents).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use ring::rand::SystemRandom;
+use ring::rsa;
+use ring::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, RSA_PKCS1_SHA256,
+};
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use unleash_domain::StreamId;
+use unleash_testkit::local_test_dir;
+use unleash_web::{
+    AuthMode, OidcAuthConfig, SECURE_OIDC_TX_COOKIE_NAME, SECURE_SESSION_COOKIE_NAME,
+    WebAuthConfig, WebAuthStatus, WebConfig, WebLogoutResult, WebServerOptions, WebTlsConfig,
+};
+use url::Url;
+
+use common::{
+    FixtureDaemon, RunningWebServer, TestPki, TracingCapture, extract_set_cookie_pair, recv_json,
+    with_json,
+};
+
+#[derive(Clone, Copy)]
+enum SigningAlg {
+    EdDsa,
+    Es256,
+    Rs256,
+    AlgNone,
+    RogueEdDsa,
+}
+
+#[derive(Clone)]
+struct TokenBehavior {
+    alg: SigningAlg,
+    override_iss: Option<String>,
+    override_aud: Option<Value>,
+    override_nonce: Option<String>,
+    override_exp: Option<i64>,
+    sub: String,
+    email: Option<String>,
+    id_roles: Vec<String>,
+    access_realm_roles: Vec<String>,
+    access_client_roles: Vec<String>,
+}
+
+impl Default for TokenBehavior {
+    fn default() -> Self {
+        Self {
+            alg: SigningAlg::EdDsa,
+            override_iss: None,
+            override_aud: None,
+            override_nonce: None,
+            override_exp: None,
+            sub: String::from("user-42"),
+            email: Some(String::from("operator@example.com")),
+            id_roles: Vec::new(),
+            access_realm_roles: vec![String::from("unleash-operator")],
+            access_client_roles: Vec::new(),
+        }
+    }
+}
+
+struct IssuedAuthCode {
+    nonce: String,
+    code_challenge: String,
+    redirect_uri: String,
+}
+
+struct OidcIdpState {
+    issuer: String,
+    expected_client_id: String,
+    expected_client_secret: String,
+    rng: SystemRandom,
+    ed_key: Ed25519KeyPair,
+    rogue_ed_key: Ed25519KeyPair,
+    ec_key: EcdsaKeyPair,
+    rsa_key: rsa::KeyPair,
+    jwks_json: Value,
+    codes: Mutex<HashMap<String, IssuedAuthCode>>,
+    behavior: Mutex<TokenBehavior>,
+    last_id_token: Mutex<Option<String>>,
+    last_access_token: Mutex<Option<String>>,
+}
+
+struct LocalHttpsIdp {
+    addr: SocketAddr,
+    issuer: String,
+    state: Arc<OidcIdpState>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for LocalHttpsIdp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LocalHttpsIdp {
+    async fn start(pki: &TestPki, client_id: &str, client_secret: &str) -> Self {
+        let rng = SystemRandom::new();
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ed25519 keygen");
+        let ed_key = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).expect("ed25519 parse");
+        let rogue_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("rogue ed25519");
+        let rogue_ed_key =
+            Ed25519KeyPair::from_pkcs8(rogue_pkcs8.as_ref()).expect("rogue ed25519 parse");
+
+        let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("ec keygen");
+        let ec_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng)
+                .expect("ec parse");
+
+        let rsa_key = generate_rsa_2048_keypair();
+
+        // Construire le JWKS public exposant les 3 clés légitimes (jamais rogue_ed_key !)
+        let ed_x = URL_SAFE_NO_PAD.encode(ed_key.public_key().as_ref());
+        let ec_pub = ec_key.public_key().as_ref();
+        assert_eq!(ec_pub.len(), 65);
+        assert_eq!(ec_pub[0], 0x04);
+        let ec_x = URL_SAFE_NO_PAD.encode(&ec_pub[1..33]);
+        let ec_y = URL_SAFE_NO_PAD.encode(&ec_pub[33..65]);
+        let rsa_pub = rsa::PublicKeyComponents::<Vec<u8>>::from(rsa_key.public());
+        let rsa_n = URL_SAFE_NO_PAD.encode(&rsa_pub.n);
+        let rsa_e = URL_SAFE_NO_PAD.encode(&rsa_pub.e);
+
+        let jwks_json = json!({
+            "keys": [
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": "kid-ed25519",
+                    "x": ed_x
+                },
+                {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "use": "sig",
+                    "alg": "ES256",
+                    "kid": "kid-es256",
+                    "x": ec_x,
+                    "y": ec_y
+                },
+                {
+                    "kty": "RSA",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "kid": "kid-rs256",
+                    "n": rsa_n,
+                    "e": rsa_e
+                }
+            ]
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind idp");
+        let addr = listener.local_addr().expect("idp addr");
+        let issuer = format!("https://{addr}/realms/test");
+
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&pki.server_cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("idp cert");
+        let key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem).expect("idp key");
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let tls_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("tls cert");
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let state = Arc::new(OidcIdpState {
+            issuer: issuer.clone(),
+            expected_client_id: client_id.to_owned(),
+            expected_client_secret: client_secret.to_owned(),
+            rng,
+            ed_key,
+            rogue_ed_key,
+            ec_key,
+            rsa_key,
+            jwks_json,
+            codes: Mutex::new(HashMap::new()),
+            behavior: Mutex::new(TokenBehavior::default()),
+            last_id_token: Mutex::new(None),
+            last_access_token: Mutex::new(None),
+        });
+
+        let bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acc = acceptor.clone();
+                let st = Arc::clone(&bg);
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let s = Arc::clone(&st);
+                        async move { Ok::<_, std::convert::Infallible>(handle_idp(req, s).await) }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            issuer,
+            state,
+            task,
+        }
+    }
+
+    fn set_behavior(&self, b: TokenBehavior) {
+        *self.state.behavior.lock().expect("lock") = b;
+    }
+
+    fn mint_authorization_code(&self, authorize_url: &str) -> (String, String) {
+        let parsed = Url::parse(authorize_url).expect("parse authorize url");
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        let state = params.get("state").expect("state").clone();
+        let nonce = params.get("nonce").expect("nonce").clone();
+        let code_challenge = params
+            .get("code_challenge")
+            .expect("code_challenge")
+            .clone();
+        let redirect_uri = params.get("redirect_uri").expect("redirect_uri").clone();
+
+        let code = format!("auth-code-{}", uuid::Uuid::new_v4());
+        self.state.codes.lock().expect("lock").insert(
+            code.clone(),
+            IssuedAuthCode {
+                nonce,
+                code_challenge,
+                redirect_uri,
+            },
+        );
+        (code, state)
+    }
+}
+
+fn generate_rsa_2048_keypair() -> rsa::KeyPair {
+    let dir = local_test_dir("oidc-rsa-key").expect("temp dir");
+    let pem_path = dir.path().join("rsa2048.pem");
+    let der_path = dir.path().join("rsa2048.pk8.der");
+    let openssl = if Path::new("/usr/bin/openssl").is_file() {
+        "/usr/bin/openssl"
+    } else {
+        "openssl"
+    };
+    let out1 = Command::new(openssl)
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+            pem_path.to_str().expect("pem path"),
+        ])
+        .output()
+        .expect("openssl genpkey rsa");
+    assert!(
+        out1.status.success(),
+        "openssl genpkey rsa failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let out2 = Command::new(openssl)
+        .args([
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            pem_path.to_str().expect("pem path"),
+            "-outform",
+            "DER",
+            "-out",
+            der_path.to_str().expect("der path"),
+        ])
+        .output()
+        .expect("openssl pkcs8 rsa");
+    assert!(
+        out2.status.success(),
+        "openssl pkcs8 rsa failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let der = std::fs::read(&der_path).expect("read rsa pkcs8 der");
+    rsa::KeyPair::from_pkcs8(&der).expect("ring rsa keypair from pkcs8")
+}
+
+fn sign_jwt(state: &OidcIdpState, alg: SigningAlg, claims: &Value) -> String {
+    let (alg_str, kid) = match alg {
+        SigningAlg::EdDsa | SigningAlg::RogueEdDsa => ("EdDSA", Some("kid-ed25519")),
+        SigningAlg::Es256 => ("ES256", Some("kid-es256")),
+        SigningAlg::Rs256 => ("RS256", Some("kid-rs256")),
+        SigningAlg::AlgNone => ("none", None),
+    };
+    let header = match kid {
+        Some(k) => json!({ "typ": "JWT", "alg": alg_str, "kid": k }),
+        None => json!({ "typ": "JWT", "alg": alg_str }),
+    };
+    let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("hdr"));
+    let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims"));
+    let signing_input = format!("{h_b64}.{p_b64}");
+
+    let sig_bytes: Vec<u8> = match alg {
+        SigningAlg::EdDsa => state
+            .ed_key
+            .sign(signing_input.as_bytes())
+            .as_ref()
+            .to_vec(),
+        SigningAlg::RogueEdDsa => state
+            .rogue_ed_key
+            .sign(signing_input.as_bytes())
+            .as_ref()
+            .to_vec(),
+        SigningAlg::Es256 => state
+            .ec_key
+            .sign(&state.rng, signing_input.as_bytes())
+            .expect("es256 sign")
+            .as_ref()
+            .to_vec(),
+        SigningAlg::Rs256 => {
+            let mut sig = vec![0u8; state.rsa_key.public().modulus_len()];
+            state
+                .rsa_key
+                .sign(
+                    &RSA_PKCS1_SHA256,
+                    &state.rng,
+                    signing_input.as_bytes(),
+                    &mut sig,
+                )
+                .expect("rs256 sign");
+            sig
+        }
+        SigningAlg::AlgNone => b"unsigned".to_vec(),
+    };
+    let s_b64 = URL_SAFE_NO_PAD.encode(sig_bytes);
+    format!("{signing_input}.{s_b64}")
+}
+
+fn idp_json(status: StatusCode, val: &Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(val).expect("json"),
+        )))
+        .expect("resp")
+}
+
+async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+
+    match (method, path.as_str()) {
+        (Method::GET, "/realms/test/.well-known/openid-configuration") => {
+            let base = &state.issuer;
+            idp_json(
+                StatusCode::OK,
+                &json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/protocol/openid-connect/auth"),
+                    "token_endpoint": format!("{base}/protocol/openid-connect/token"),
+                    "jwks_uri": format!("{base}/protocol/openid-connect/certs"),
+                    "end_session_endpoint": format!("{base}/protocol/openid-connect/logout")
+                }),
+            )
+        }
+        (Method::GET, "/realms/test/protocol/openid-connect/certs") => {
+            idp_json(StatusCode::OK, &state.jwks_json)
+        }
+        (Method::POST, "/realms/test/protocol/openid-connect/token") => {
+            let bytes = req
+                .into_body()
+                .collect()
+                .await
+                .expect("read body")
+                .to_bytes();
+            let form: HashMap<String, String> =
+                url::form_urlencoded::parse(&bytes).into_owned().collect();
+
+            if form.get("grant_type").map(String::as_str) != Some("authorization_code")
+                || form.get("client_id").map(String::as_str)
+                    != Some(state.expected_client_id.as_str())
+                || form.get("client_secret").map(String::as_str)
+                    != Some(state.expected_client_secret.as_str())
+            {
+                return idp_json(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({ "error": "invalid_client" }),
+                );
+            }
+
+            let Some(code) = form.get("code") else {
+                return idp_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid_grant" }),
+                );
+            };
+            let Some(issued) = state.codes.lock().expect("lock").remove(code) else {
+                return idp_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid_grant" }),
+                );
+            };
+
+            // Vérification réelle PKCE S256
+            let Some(verifier) = form.get("code_verifier") else {
+                return idp_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid_grant" }),
+                );
+            };
+            let mut h = Sha256::new();
+            h.update(verifier.as_bytes());
+            let computed_challenge = URL_SAFE_NO_PAD.encode(h.finalize());
+            if computed_challenge != issued.code_challenge
+                || form.get("redirect_uri").map(String::as_str)
+                    != Some(issued.redirect_uri.as_str())
+            {
+                return idp_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid_pkce_verifier" }),
+                );
+            }
+
+            let behavior = state.behavior.lock().expect("lock").clone();
+            let now = i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("time")
+                    .as_secs(),
+            )
+            .expect("i64");
+            let exp = behavior.override_exp.unwrap_or(now + 300);
+            let iss = behavior
+                .override_iss
+                .unwrap_or_else(|| state.issuer.clone());
+            let aud = behavior
+                .override_aud
+                .unwrap_or_else(|| json!(state.expected_client_id));
+            let nonce = behavior.override_nonce.unwrap_or(issued.nonce);
+
+            let mut id_claims = json!({
+                "iss": iss,
+                "sub": behavior.sub,
+                "aud": aud,
+                "azp": state.expected_client_id,
+                "exp": exp,
+                "iat": now,
+                "nonce": nonce,
+                "roles": behavior.id_roles,
+            });
+            if let Some(ref em) = behavior.email {
+                id_claims["email"] = json!(em);
+                id_claims["email_verified"] = json!(true);
+            }
+
+            let access_claims = json!({
+                "iss": state.issuer,
+                "sub": behavior.sub,
+                "aud": "account",
+                "azp": state.expected_client_id,
+                "exp": now + 300,
+                "realm_access": { "roles": behavior.access_realm_roles },
+                "resource_access": {
+                    &state.expected_client_id: { "roles": behavior.access_client_roles }
+                }
+            });
+
+            let id_token = sign_jwt(&state, behavior.alg, &id_claims);
+            let access_alg = match behavior.alg {
+                SigningAlg::AlgNone | SigningAlg::RogueEdDsa => SigningAlg::EdDsa,
+                other => other,
+            };
+            let access_token = sign_jwt(&state, access_alg, &access_claims);
+            *state.last_id_token.lock().expect("lock") = Some(id_token.clone());
+            *state.last_access_token.lock().expect("lock") = Some(access_token.clone());
+
+            idp_json(
+                StatusCode::OK,
+                &json!({
+                    "access_token": access_token,
+                    "id_token": id_token,
+                    "token_type": "Bearer",
+                    "expires_in": 300
+                }),
+            )
+        }
+        _ => idp_json(StatusCode::NOT_FOUND, &json!({ "error": "not_found" })),
+    }
+}
+
+async fn run_oidc_login_and_callback(
+    client: &reqwest::Client,
+    web_base: &str,
+    idp: &LocalHttpsIdp,
+) -> (reqwest::Response, String, String, String) {
+    let login_resp = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("GET oidc/login");
+    assert_eq!(login_resp.status(), 302);
+    let (tx_cookie_val, raw_tx_cookie) =
+        extract_set_cookie_pair(&login_resp, SECURE_OIDC_TX_COOKIE_NAME)
+            .expect("cookie liaison OIDC présent");
+    assert!(raw_tx_cookie.contains("HttpOnly"));
+    assert!(raw_tx_cookie.contains("Secure"));
+    assert!(raw_tx_cookie.contains("SameSite=Lax"));
+    assert!(raw_tx_cookie.contains("Path=/api/v1/auth/oidc/callback"));
+
+    let location = login_resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("Location redirect")
+        .to_owned();
+    let (code, state) = idp.mint_authorization_code(&location);
+
+    let cb_resp = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code}&state={state}"
+        ))
+        .header(
+            "cookie",
+            format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx_cookie_val}"),
+        )
+        .send()
+        .await
+        .expect("GET oidc/callback");
+
+    (cb_resp, code, state, tx_cookie_val)
+}
+
+// T-ADR27-OIDC-001 : Flux complet Authorization Code + PKCE S256 + JWKS (EdDSA, ES256, RS256),
+// rôles access_token Keycloak, logout end_session_url, tous les cas négatifs et canaris secrets
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_isolation() {
+    let capture = TracingCapture::global();
+
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4001));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-test";
+    let client_secret_canary = "CANARY_OIDC_CLIENT_SECRET_774411";
+
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret_canary).await;
+    let secret_dir = local_test_dir("oidc-client-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret_canary}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                allowed_subjects: vec![
+                    String::from("user-42"),
+                    String::from("allowed@example.com"),
+                ],
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // 1. Parcours nominal complet pour les 3 familles cryptographiques : EdDSA, ES256, RS256
+    for (alg_name, alg, use_client_role) in [
+        ("EdDSA", SigningAlg::EdDsa, false),
+        ("ES256", SigningAlg::Es256, true),
+        ("RS256", SigningAlg::Rs256, false),
+    ] {
+        idp.set_behavior(TokenBehavior {
+            alg,
+            access_realm_roles: if use_client_role {
+                Vec::new()
+            } else {
+                vec![String::from("unleash-operator")]
+            },
+            access_client_roles: if use_client_role {
+                vec![String::from("unleash-operator")]
+            } else {
+                Vec::new()
+            },
+            ..TokenBehavior::default()
+        });
+
+        let (cb_resp, code, state, tx_cookie) =
+            run_oidc_login_and_callback(&client, &web_base, &idp).await;
+        assert_eq!(
+            cb_resp.status(),
+            302,
+            "callback OIDC {alg_name} doit réussir"
+        );
+        assert_eq!(
+            cb_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        let (session_tok, raw_session_cookie) =
+            extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME)
+                .expect("cookie session OIDC émis");
+        assert!(raw_session_cookie.contains("HttpOnly"));
+        assert!(raw_session_cookie.contains("Secure"));
+        assert!(raw_session_cookie.contains("SameSite=Strict"));
+        assert!(raw_session_cookie.contains("Path=/"));
+
+        let last_id_token = idp
+            .state
+            .last_id_token
+            .lock()
+            .expect("lock")
+            .clone()
+            .unwrap();
+        let last_access_token = idp
+            .state
+            .last_access_token
+            .lock()
+            .expect("lock")
+            .clone()
+            .unwrap();
+        assert!(!session_tok.contains(&last_id_token));
+        assert!(!session_tok.contains(&last_access_token));
+
+        // Rejeu immédiat du même state/code -> 401
+        let replay = client
+            .get(format!(
+                "{web_base}/api/v1/auth/oidc/callback?code={code}&state={state}"
+            ))
+            .header(
+                "cookie",
+                format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx_cookie}"),
+            )
+            .send()
+            .await
+            .expect("replay callback");
+        assert_eq!(replay.status(), 401, "rejeu state OIDC doit échouer");
+
+        // GET /api/v1/auth/status -> authenticated=true, actor_label="oidc:user-42", AUCUN jeton OIDC exposé
+        let status_resp = client
+            .get(format!("{web_base}/api/v1/auth/status"))
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .send()
+            .await
+            .expect("status");
+        assert_eq!(status_resp.status(), 200);
+        let status_raw = status_resp.text().await.expect("status text");
+        assert!(!status_raw.contains(&last_id_token));
+        assert!(!status_raw.contains(&last_access_token));
+        assert!(!status_raw.contains(client_secret_canary));
+        let status: WebAuthStatus = serde_json::from_str(&status_raw).expect("status json");
+        assert!(status.authenticated);
+        assert_eq!(status.actor_label.as_deref(), Some("oidc:user-42"));
+        let csrf = status.csrf_token.expect("csrf");
+
+        // Appel API authentifié avec X-Unleash-CSRF
+        let q_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/query/GetDaemonStatus"))
+                .header("origin", &web_base)
+                .header(
+                    "cookie",
+                    format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+                )
+                .header("x-unleash-csrf", &csrf),
+            &json!({ "project_id": null, "payload": {} }),
+        )
+        .send()
+        .await
+        .expect("query");
+        assert_eq!(q_resp.status(), 200);
+
+        // Logout révoquant la session et retournant end_session_url + Clear-Site-Data
+        let logout_resp = client
+            .post(format!("{web_base}/api/v1/auth/logout"))
+            .header("origin", &web_base)
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .header("x-unleash-csrf", &csrf)
+            .send()
+            .await
+            .expect("logout");
+        assert_eq!(logout_resp.status(), 200);
+        assert!(logout_resp.headers().get("clear-site-data").is_some());
+        let logout_res: WebLogoutResult = recv_json(logout_resp).await;
+        assert!(logout_res.logged_out);
+        let end_url = logout_res.end_session_url.expect("end_session_url présent");
+        assert!(end_url.starts_with(&format!("{}/protocol/openid-connect/logout", idp.issuer)));
+        assert!(end_url.contains("client_id=unleash-web-test"));
+        assert!(end_url.contains("post_logout_redirect_uri="));
+        assert!(end_url.contains("id_token_hint="));
+
+        // Session révoquée -> 401
+        let post_logout = client
+            .get(format!("{web_base}/api/v1/operations"))
+            .header(
+                "cookie",
+                format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}"),
+            )
+            .send()
+            .await
+            .expect("post logout");
+        assert_eq!(post_logout.status(), 401);
+    }
+
+    // 2. Cas négatifs OIDC (tous doivent échouer sans émettre de cookie de session !)
+    let negative_cases: Vec<(&str, TokenBehavior, u16)> = vec![
+        (
+            "invalid_jwks_signature",
+            TokenBehavior {
+                alg: SigningAlg::RogueEdDsa,
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "alg_none_rejected",
+            TokenBehavior {
+                alg: SigningAlg::AlgNone,
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "wrong_nonce",
+            TokenBehavior {
+                override_nonce: Some(String::from("tampered-nonce")),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "wrong_issuer",
+            TokenBehavior {
+                override_iss: Some(String::from("https://evil-idp.example/realms/fake")),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "wrong_audience",
+            TokenBehavior {
+                override_aud: Some(json!("other-client")),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "expired_token",
+            TokenBehavior {
+                override_exp: Some(1_000_000),
+                ..TokenBehavior::default()
+            },
+            401,
+        ),
+        (
+            "missing_allowed_roles",
+            TokenBehavior {
+                access_realm_roles: vec![String::from("viewer-only")],
+                ..TokenBehavior::default()
+            },
+            403,
+        ),
+        (
+            "missing_allowed_subjects",
+            TokenBehavior {
+                sub: String::from("intruder-99"),
+                email: Some(String::from("intruder@example.com")),
+                ..TokenBehavior::default()
+            },
+            403,
+        ),
+    ];
+
+    for (case_name, behavior, expected_status) in negative_cases {
+        idp.set_behavior(behavior);
+        let (cb_resp, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+        assert_eq!(
+            cb_resp.status().as_u16(),
+            expected_status,
+            "cas négatif OIDC `{case_name}` doit renvoyer {expected_status}"
+        );
+        assert!(
+            extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME).is_none(),
+            "cas négatif OIDC `{case_name}` ne doit émettre aucun cookie de session"
+        );
+    }
+
+    // State inconnu -> 401
+    let bad_state = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code=fake&state=unknown-state"
+        ))
+        .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}=fake"))
+        .send()
+        .await
+        .expect("bad state");
+    assert_eq!(bad_state.status(), 401);
+
+    // 3. Audit acteur présent et canaris secrets OIDC absents de toutes les traces `tracing`
+    let logs = capture.snapshot();
+    assert!(
+        logs.contains("oidc:user-42"),
+        "l'acteur OIDC doit figurer dans l'audit tracing : {logs}"
+    );
+    let last_id = idp
+        .state
+        .last_id_token
+        .lock()
+        .expect("lock")
+        .clone()
+        .unwrap();
+    let last_at = idp
+        .state
+        .last_access_token
+        .lock()
+        .expect("lock")
+        .clone()
+        .unwrap();
+    for canary in [client_secret_canary, last_id.as_str(), last_at.as_str()] {
+        assert!(
+            !logs.contains(canary),
+            "FUITE DE SECRET OIDC CANARI dans les logs tracing !"
+        );
+    }
+
+    let _ = idp.addr;
+    server.shutdown().await;
+}

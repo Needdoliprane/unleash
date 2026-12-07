@@ -19,6 +19,7 @@ use unleash_protocol::{
 };
 use unleash_tui::TerminalLifecycleError;
 use unleash_update::UpdateError;
+use unleash_web::WebError;
 
 mod op;
 
@@ -236,6 +237,21 @@ fn bootstrap_error_exit(error: &BootstrapError) -> CliExit {
     }
 }
 
+fn web_error_exit(error: &WebError) -> CliExit {
+    match error {
+        WebError::Config(_) | WebError::Tls(_) => CliExit::Usage,
+        WebError::Platform(platform) => platform_error_exit(platform),
+        WebError::SecretFile { .. } | WebError::Auth(_) => CliExit::Denied,
+        WebError::Bind { .. } => CliExit::Unavailable,
+        WebError::Io(io) => match io.kind() {
+            std::io::ErrorKind::NotFound => CliExit::Usage,
+            std::io::ErrorKind::PermissionDenied => CliExit::Denied,
+            _ => CliExit::Busy,
+        },
+        _ => CliExit::Busy,
+    }
+}
+
 fn cli_error_exit(error: &CliError) -> CliExit {
     match error {
         CliError::Platform(platform) => platform_error_exit(platform),
@@ -245,6 +261,7 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         | CliError::ConfigurationReceiptMissing { source, .. } => client_error_exit(source, true),
         CliError::Update(source) => update_error_exit(source),
         CliError::Bootstrap(source) => bootstrap_error_exit(source),
+        CliError::Web(source) => web_error_exit(source),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
@@ -366,7 +383,7 @@ async fn main() -> ExitCode {
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
-            if !matches!(cli.command, Commands::Tui { .. }) || emit_json {
+            if !matches!(cli.command, Commands::Tui { .. } | Commands::Web { .. }) || emit_json {
                 let mut out = std::io::stdout().lock();
                 let rendered =
                     serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
@@ -915,5 +932,50 @@ mod tests {
             }),
             CliExit::Unknown,
         );
+    }
+
+    #[test]
+    fn f015_adr27_web_errors_map_to_documented_exit_codes_never_1() {
+        let cases: Vec<(WebError, CliExit)> = vec![
+            (
+                WebError::Config(String::from(
+                    "auth_mode=none refusé hors loopback sans opt-in",
+                )),
+                CliExit::Usage,
+            ),
+            (
+                WebError::Tls(String::from("certificat PEM invalide")),
+                CliExit::Usage,
+            ),
+            (
+                WebError::Platform(PlatformError::ForbiddenDocumentationPath {
+                    path: String::from(".claude/web.toml"),
+                }),
+                CliExit::Usage,
+            ),
+            (
+                WebError::SecretFile {
+                    field: "password_hash_file",
+                    reason: String::from("mode 0644"),
+                },
+                CliExit::Denied,
+            ),
+            (
+                WebError::Auth(String::from("argon2 invalide")),
+                CliExit::Denied,
+            ),
+            (
+                WebError::Bind {
+                    addr: "127.0.0.1:7432".parse().unwrap(),
+                    source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use"),
+                },
+                CliExit::Unavailable,
+            ),
+            (WebError::Server(String::from("internal")), CliExit::Busy),
+        ];
+        for (err, expected) in cases {
+            assert_ne!(expected as u8, 1);
+            assert_exit(&CliError::Web(err), expected);
+        }
     }
 }

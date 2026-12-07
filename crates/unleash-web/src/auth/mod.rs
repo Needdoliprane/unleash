@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Orchestration des 5 profils d'authentification d'`unleash-web` (`ADR-27`).
+//!
+//! Expose les contrats JSON exacts attendus par `apps/gui-renderer/src/ipc/webBridge.ts` :
+//! - [`WebAuthStatus`] (`GET /api/v1/auth/status`, `POST /api/v1/auth/login`)
+//! - [`WebLogoutResult`] (`POST /api/v1/auth/logout`)
+//! - [`WebLoginPayload`] (`POST /api/v1/auth/login`)
+
+pub mod oidc;
+pub mod otp;
+pub mod password;
+pub mod proxy;
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use zeroize::Zeroizing;
+
+use crate::auth::oidc::OidcAuthenticator;
+use crate::auth::otp::OtpAuthenticator;
+use crate::auth::password::PasswordAuthenticator;
+use crate::auth::proxy::TrustedProxyAuthenticator;
+use crate::config::{AuthMode, ValidatedConfig};
+use crate::error::WebError;
+
+/// Capacités locales exposées au renderer dans `/api/v1/auth/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebCapabilities {
+    /// `true` uniquement si `allow_web_secret_write_only = true` sous HTTPS + auth forte.
+    pub secret_write_only: bool,
+    /// OAuth connecteurs loopback reste local (`false` en mode distant tant que non qualifié).
+    pub remote_oauth: bool,
+}
+
+/// Réponse JSON canonique de `GET /api/v1/auth/status` et `POST /api/v1/auth/login`.
+///
+/// Alignée champ pour champ sur `WebAuthStatus` dans `apps/gui-renderer/src/ipc/webBridge.ts`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Contrat JSON exact de WebAuthStatus attendu par apps/gui-renderer/src/ipc/webBridge.ts"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthStatus {
+    /// Mode d'authentification actif (`none`, `one_time_code`, `password`, `oidc`, `trusted_proxy`).
+    pub auth_mode: AuthMode,
+    /// `true` si la session courante est authentifiée.
+    pub authenticated: bool,
+    /// Étiquette non secrète de l'acteur connecté (`null` hors session).
+    pub actor_label: Option<String>,
+    /// Jeton CSRF associé à la session (ou pré-auth), `null` si aucun cookie émis.
+    pub csrf_token: Option<String>,
+    /// `true` en mode `none` distant opt-in (affiche le bandeau permanent dans l'UI).
+    pub unauthenticated_remote_warning: bool,
+    /// `true` lorsque l'hôte sert une exposition distante.
+    pub remote_mode: bool,
+    /// Toujours `true` : rappelle que `navigator.clipboard` exige un contexte sécurisé.
+    pub secure_context_required_for_clipboard: bool,
+    /// Capacités locales autorisées sur cette instance.
+    pub capabilities: WebCapabilities,
+}
+
+/// Réponse JSON canonique de `POST /api/v1/auth/logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebLogoutResult {
+    /// Toujours `true` après révocation de la session serveur.
+    pub logged_out: bool,
+    /// URL HTTPS optionnelle de fin de session OIDC (`end_session_endpoint`).
+    pub end_session_url: Option<String>,
+}
+
+/// Champ secret zéroïsé dans les requêtes de login (jamais affiché en `Debug`).
+pub struct RedactedLoginField(Zeroizing<String>);
+
+impl RedactedLoginField {
+    /// Retourne le contenu zéroïsé consommable une seule fois.
+    #[must_use]
+    pub fn into_zeroizing(self) -> Zeroizing<String> {
+        self.0
+    }
+}
+
+impl fmt::Debug for RedactedLoginField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedLoginField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(raw)))
+    }
+}
+
+/// Charge utile JSON fermée acceptée par `POST /api/v1/auth/login`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum WebLoginPayload {
+    /// Authentification `password` (`username` + `password`).
+    Password(PasswordLoginPayload),
+    /// Authentification `one_time_code` (`code`).
+    OneTimeCode(OtpLoginPayload),
+}
+
+/// Charge utile fermée pour `auth_mode = "password"`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordLoginPayload {
+    /// Identifiant utilisateur.
+    pub username: String,
+    /// Mot de passe en mémoire zéroïsée.
+    pub password: RedactedLoginField,
+}
+
+/// Charge utile fermée pour `auth_mode = "one_time_code"`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtpLoginPayload {
+    /// Code unique en mémoire zéroïsée.
+    pub code: RedactedLoginField,
+}
+
+/// Moteur d'authentification instancié selon [`AuthMode`].
+#[derive(Debug)]
+pub enum AuthRuntime {
+    /// Mode `none` (local loopback ou distant opt-in explicite).
+    None {
+        /// `true` si exposé hors loopback avec `allow_unauthenticated_remote = true`.
+        unauthenticated_remote: bool,
+    },
+    /// Mode `one_time_code`.
+    OneTimeCode(OtpAuthenticator),
+    /// Mode `password` Argon2id.
+    Password(PasswordAuthenticator),
+    /// Mode `oidc` (Keycloak Authorization Code + PKCE S256).
+    Oidc(Box<OidcAuthenticator>),
+    /// Mode `trusted_proxy`.
+    TrustedProxy(TrustedProxyAuthenticator),
+}
+
+impl AuthRuntime {
+    /// Construit le moteur d'authentification à partir d'une [`ValidatedConfig`].
+    ///
+    /// En mode `one_time_code`, retourne également le code unique initial destiné à l'opérateur
+    /// (jamais conservé en clair ni écrit dans les logs `tracing`).
+    ///
+    /// # Errors
+    /// Retourne [`WebError`] si l'initialisation crypto/TLS/OTP échoue.
+    pub fn from_validated(
+        validated: &ValidatedConfig,
+    ) -> Result<(Self, Option<Zeroizing<String>>), WebError> {
+        match validated.config.auth_mode {
+            AuthMode::None => Ok((
+                Self::None {
+                    unauthenticated_remote: !validated.config.listen_addr.ip().is_loopback()
+                        && validated.config.allow_unauthenticated_remote,
+                },
+                None,
+            )),
+            AuthMode::OneTimeCode => {
+                let otp_cfg = validated
+                    .config
+                    .auth
+                    .one_time_code
+                    .clone()
+                    .unwrap_or_default();
+                let (otp, initial_code) = OtpAuthenticator::generate(&otp_cfg)?;
+                Ok((Self::OneTimeCode(otp), Some(initial_code)))
+            }
+            AuthMode::Password => {
+                let pw_cfg = validated.config.auth.password.as_ref().ok_or_else(|| {
+                    WebError::Auth(String::from("configuration [web.auth.password] absente"))
+                })?;
+                let hash = validated
+                    .password_hash
+                    .clone()
+                    .ok_or_else(|| WebError::Auth(String::from("hash Argon2id non chargé")))?;
+                let auth = PasswordAuthenticator::new(pw_cfg.username.clone(), hash)?;
+                Ok((Self::Password(auth), None))
+            }
+            AuthMode::Oidc => {
+                let oidc_cfg = validated.config.auth.oidc.clone().ok_or_else(|| {
+                    WebError::Auth(String::from("configuration [web.auth.oidc] absente"))
+                })?;
+                let auth = OidcAuthenticator::new(
+                    oidc_cfg,
+                    validated.oidc_client_secret.clone(),
+                    validated.oidc_ca_pem.as_deref(),
+                )?;
+                Ok((Self::Oidc(Box::new(auth)), None))
+            }
+            AuthMode::TrustedProxy => {
+                let tp_cfg = validated
+                    .config
+                    .auth
+                    .trusted_proxy
+                    .clone()
+                    .unwrap_or_default();
+                Ok((
+                    Self::TrustedProxy(TrustedProxyAuthenticator::new(tp_cfg)),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// Retourne le mode d'authentification correspondant.
+    #[must_use]
+    pub const fn mode(&self) -> AuthMode {
+        match self {
+            Self::None { .. } => AuthMode::None,
+            Self::OneTimeCode(_) => AuthMode::OneTimeCode,
+            Self::Password(_) => AuthMode::Password,
+            Self::Oidc(_) => AuthMode::Oidc,
+            Self::TrustedProxy(_) => AuthMode::TrustedProxy,
+        }
+    }
+
+    /// Indique si le bandeau d'avertissement `unauthenticated_remote_warning` doit être affiché.
+    #[must_use]
+    pub const fn unauthenticated_remote_warning(&self) -> bool {
+        matches!(
+            self,
+            Self::None {
+                unauthenticated_remote: true
+            }
+        )
+    }
+}
