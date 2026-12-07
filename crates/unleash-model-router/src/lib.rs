@@ -26,6 +26,10 @@ pub mod connect_transport;
 pub mod context_v2;
 /// Explicit text-only conversations through an authorized action broker.
 pub mod conversation_transport;
+/// Native Google Gemini request builder and bounded SSE stream decoder (`ADR-28` Axe B).
+pub mod gemini;
+/// Native Google Gemini `reqwest` + `rustls` streaming, non-streaming, and inventory transport (`ADR-28` Axe B).
+pub mod gemini_transport;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Strict `Hector Local Pro` (`allow_external=false`) local model guardrails (`ADR-25` Lot 3).
@@ -58,6 +62,10 @@ mod anthropic_tests;
 mod anthropic_transport_tests;
 #[cfg(test)]
 mod connect_transport_tests;
+#[cfg(test)]
+mod gemini_tests;
+#[cfg(test)]
+mod gemini_transport_tests;
 #[cfg(test)]
 mod http_fixture_tests;
 #[cfg(test)]
