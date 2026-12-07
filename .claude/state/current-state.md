@@ -132,4 +132,14 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
+### g0021-stack-e2e-ovtp-ops — Montage de la stack complète Unleash & tests E2E sur Keycloak mutualisé `ovtp-ops` — En cours
+
+[Fiche](goals/g0021-stack-e2e-ovtp-ops/goal.md) · [Journal](goals/g0021-stack-e2e-ovtp-ops/journal.md)
+
+| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
+| --- | --- | --- |
+| Gouvernance Handoff & Traçabilité | `.claude/rules/handoff-traceability.md`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` et [`HANDOFF.md`](../HANDOFF.md) validés à `0 errors` | En cours sur `goal/g0021-stack-e2e-ovtp-ops` (ROOT) |
+| Stack locale reproductible `ovtp-ops` | `deploy/web/compose.ovtp-ops.yaml` + Nginx TLS `https://unleash.ovpt.localhost:17432` + `unleashd` + `unleash-web` sur `ovtp-identity` + `ovtp_ops_public_ca:ro` | À déployer et qualifier (ROOT) |
+| Campagne E2E Auth/BFF & Métier | Preuves réelles OIDC (`unleash-operator`/`unleash-viewer`/cross-realm/CA/logout), Argon2id/OTP/`none` distant, Workflow `v1.2` + ledger, `ActionBroker`+`GuardPort` fail-closed, `F019` + SSE temps réel | À exécuter après démarrage stack (ROOT) |
+
 ## Travaux à venir
