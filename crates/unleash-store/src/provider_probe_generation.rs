@@ -282,7 +282,8 @@ fn build_preparation(
     };
     let secret_refs = match profile.auth() {
         ProviderAuthentication::None => vec![],
-        ProviderAuthentication::SecretRef { secret_ref } => vec![secret_ref.clone()],
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => vec![secret_ref.clone()],
         _ => return Err(unavailable("authentification du profil non reconnue")),
     };
     Ok(AuthenticatedGenerationPreparation {

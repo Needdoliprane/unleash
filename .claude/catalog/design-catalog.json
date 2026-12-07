@@ -5063,6 +5063,16 @@
         "subject": "ADR-27"
       },
       "related_ids": []
+    },
+    {
+      "id": "ADR-28",
+      "status": "accepted",
+      "title": "ADR-28 — Couverture étendue des fournisseurs & modèles (Google/Gemini natif, locaux modernes et auto-hébergés CA/mTLS)",
+      "source": {
+        "path": "architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md",
+        "subject": "ADR-28"
+      },
+      "related_ids": []
     }
   ],
   "assumptions": [

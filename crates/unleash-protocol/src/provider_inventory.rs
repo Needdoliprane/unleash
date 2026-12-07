@@ -71,3 +71,98 @@ impl fmt::Debug for OllamaModelDetails {
         f.debug_struct("OllamaModelDetails").finish_non_exhaustive()
     }
 }
+
+/// Inventaire passif `GET /v1/models` pour serveurs compatibles `OpenAI` (locaux et auto-hébergés,
+/// ADR-28). Ne prouve aucune capacité d'outils ou de sortie structurée avant probe dédié.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenAiModelsInventory {
+    /// Liste des modèles retournés par le serveur (`data`).
+    #[serde(default)]
+    pub data: Vec<OpenAiListedModel>,
+}
+
+impl fmt::Debug for OpenAiModelsInventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiModelsInventory")
+            .field("model_count", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Entrée individuelle d'un inventaire `GET /v1/models`.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenAiListedModel {
+    /// Identifiant exact du modèle tel qu'exposé par le serveur.
+    pub id: String,
+    /// Propriétaire / éditeur déclaré, si présent.
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    /// Horodatage Unix de création déclaré, si présent.
+    #[serde(default)]
+    pub created: Option<u64>,
+}
+
+impl fmt::Debug for OpenAiListedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiListedModel")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Inventaire passif natif Google Gemini `GET /v1beta/models` (ADR-28).
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GeminiModelsInventory {
+    /// Liste des modèles retournés par Google AI / Vertex (`models`).
+    #[serde(default)]
+    pub models: Vec<GeminiListedModel>,
+    /// Jeton de pagination suivant éventuel.
+    #[serde(default, rename = "nextPageToken")]
+    pub next_page_token: Option<String>,
+}
+
+impl fmt::Debug for GeminiModelsInventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiModelsInventory")
+            .field("model_count", &self.models.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Entrée individuelle d'un inventaire `GET /v1beta/models`.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GeminiListedModel {
+    /// Nom ressource complet (`models/gemini-...`).
+    pub name: String,
+    /// Libellé humain déclaré, si présent.
+    #[serde(default, rename = "displayName")]
+    pub display_name: Option<String>,
+    /// Version déclarée, si présente.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Limite de tokens d'entrée déclarée, si présente.
+    #[serde(default, rename = "inputTokenLimit")]
+    pub input_token_limit: Option<u64>,
+    /// Limite de tokens de sortie déclarée, si présente.
+    #[serde(default, rename = "outputTokenLimit")]
+    pub output_token_limit: Option<u64>,
+    /// Méthodes de génération supportées (`generateContent`, `streamGenerateContent`, etc.).
+    #[serde(default, rename = "supportedGenerationMethods")]
+    pub supported_generation_methods: Vec<String>,
+}
+
+impl GeminiListedModel {
+    /// Identifiant court sans le préfixe `models/`.
+    #[must_use]
+    pub fn short_id(&self) -> &str {
+        self.name.strip_prefix("models/").unwrap_or(&self.name)
+    }
+}
+
+impl fmt::Debug for GeminiListedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiListedModel")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}

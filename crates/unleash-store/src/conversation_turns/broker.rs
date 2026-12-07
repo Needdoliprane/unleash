@@ -107,6 +107,7 @@ pub(crate) fn validate_intent(
             unleash_protocol::ProviderDialectKind::OpenaiResponses => "openai",
             unleash_protocol::ProviderDialectKind::AnthropicMessages => "anthropic",
             unleash_protocol::ProviderDialectKind::OpenaiChatCompletions => "openai-compatible",
+            unleash_protocol::ProviderDialectKind::GoogleGeminiNative => "google_gemini",
             _ => return Err(invalid("conversation_dialect_unsupported")),
         }
     };
@@ -140,7 +141,10 @@ pub(crate) fn validate_intent(
     }
     let secrets = match context.profile.payload.auth() {
         unleash_protocol::ProviderAuthentication::None => json!([]),
-        unleash_protocol::ProviderAuthentication::SecretRef { secret_ref } => json!([secret_ref]),
+        unleash_protocol::ProviderAuthentication::SecretRef { secret_ref }
+        | unleash_protocol::ProviderAuthentication::CustomHeader { secret_ref, .. } => {
+            json!([secret_ref])
+        }
         _ => return Err(invalid("conversation_auth_unsupported")),
     };
     if intent.manifest.get("secret_refs") != Some(&secrets) {

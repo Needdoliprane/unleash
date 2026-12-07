@@ -18,6 +18,8 @@ pub mod aifm_relay;
 pub mod anthropic;
 /// One-attempt Anthropic Messages HTTPS executor using the existing broker port.
 pub mod anthropic_transport;
+/// Embedded versioned model catalog and ADR-28 provider presets (Q-14, ADR-28).
+pub mod catalog;
 /// One-attempt loopback TCP/TLS component; no HTTP or provider qualification.
 pub mod connect_transport;
 /// Context v2 validation, anti-continuation guard, lineage enforcement, and serialization.

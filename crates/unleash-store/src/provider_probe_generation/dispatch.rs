@@ -44,15 +44,16 @@ const PERMIT_UNAVAILABLE_REASON: &str = "ollama_chat_managed_permit_unavailable"
 
 /// Indique si un adaptateur exécute la génération d'une sonde (managée ou distante approuvée).
 pub(crate) fn is_generation_adapter(adapter: &str) -> bool {
-    let [responses, messages] = remote_adapters();
-    adapter == MANAGED_GENERATION_ADAPTER || adapter == responses || adapter == messages
+    adapter == MANAGED_GENERATION_ADAPTER || remote_adapters().contains(&adapter)
 }
 
 /// Adaptateurs des transports distants qualifiés.
-pub(crate) fn remote_adapters() -> [&'static str; 2] {
+pub(crate) fn remote_adapters() -> [&'static str; 4] {
     [
         RemoteProbeDialect::OpenaiResponses.adapter_id(),
         RemoteProbeDialect::AnthropicMessages.adapter_id(),
+        RemoteProbeDialect::OpenaiChatCompletions.adapter_id(),
+        RemoteProbeDialect::GoogleGeminiNative.adapter_id(),
     ]
 }
 
@@ -745,14 +746,16 @@ pub(crate) fn reject_generic_observation(
     action: ActionId,
     dedicated_port: bool,
 ) -> Result<(), StoreError> {
-    let [responses, messages] = remote_adapters();
+    let [responses, messages, chat_completions, gemini] = remote_adapters();
     let generation: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?1 AND adapter_id IN (?2,?3,?4))",
+        "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?1 AND adapter_id IN (?2,?3,?4,?5,?6))",
         params![
             action.to_string(),
             MANAGED_GENERATION_ADAPTER,
             responses,
-            messages
+            messages,
+            chat_completions,
+            gemini
         ],
         |row| row.get(0),
     )?;

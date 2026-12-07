@@ -1,6 +1,6 @@
 # Modèles locaux — contrat proposé pour la V1
 
-**Date : 16 novembre 2026. Statut : spécification, non implémentée.** LM Studio, Ollama et « CPP », interprété ici comme le serveur llama.cpp, entrent dans la V1 de F012. L’interprétation du dernier nom reste explicite. Les faits fournisseurs sont vérifiés dans [les sources primaires datées](../research/local-model-sources.md). Les mécanismes Unleash ci-dessous sont adoptés par [ADR-17](../architecture/adr/ADR-17-local-model-providers.md), accepté en R7 ; la matrice qualifiée est celle de Q-19 ([plan de qualification](../testing/local-model-tests.md)), qui ne restreint pas les modèles que l'utilisateur peut configurer.
+**Date : 16 novembre 2026 (étendu le 7 décembre 2026 par [ADR-28](../architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md)).** LM Studio, Ollama et « CPP » (serveur `llama.cpp`), rejoints sous ADR-28 par `mlx` (Apple Silicon), `vllm`, `sglang`, `ramalama`, `localai` et `jan` (ainsi que les profils auto-hébergés privés LAN/VPC/K8s avec CA PEM et mTLS), entrent dans F012. Les faits fournisseurs sont vérifiés dans [les sources primaires datées](../research/local-model-sources.md). Les mécanismes Unleash ci-dessous sont adoptés par [ADR-17](../architecture/adr/ADR-17-local-model-providers.md) et [ADR-28](../architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md) ; la matrice qualifiée est celle de Q-19 ([plan de qualification](../testing/local-model-tests.md)), qui ne restreint pas les modèles que l'utilisateur peut configurer.
 
 ## Périmètre
 

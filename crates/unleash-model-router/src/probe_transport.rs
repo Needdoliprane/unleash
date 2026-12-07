@@ -512,10 +512,12 @@ impl ProbeExecutor<'_> {
     /// En-tête d'authentification du dialecte, marqué sensible ; jamais journalisé.
     fn credential(&self, secret: &ResolvedSecret) -> Option<reqwest::header::HeaderValue> {
         let value = Zeroizing::new(match self.request.dialect {
-            RemoteProbeDialect::OpenaiResponses => {
+            RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
                 format!("Bearer {}", secret.expose_for_transport())
             }
-            RemoteProbeDialect::AnthropicMessages => secret.expose_for_transport().to_owned(),
+            RemoteProbeDialect::AnthropicMessages | RemoteProbeDialect::GoogleGeminiNative => {
+                secret.expose_for_transport().to_owned()
+            }
         });
         let mut credential = reqwest::header::HeaderValue::from_str(value.as_str()).ok()?;
         credential.set_sensitive(true);

@@ -101,12 +101,18 @@ pub(super) async fn exchange(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
     let request = match dialect {
-        RemoteProbeDialect::OpenaiResponses => {
+        RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
             request.header(reqwest::header::AUTHORIZATION, credential)
         }
         RemoteProbeDialect::AnthropicMessages => request
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("x-api-key", credential),
+        RemoteProbeDialect::GoogleGeminiNative => {
+            if url.query().is_some_and(|q| q.contains("key=")) {
+                return Err(ExchangeFailure::Unknown);
+            }
+            request.header("x-goog-api-key", credential)
+        }
     };
     // Une redirection n'est jamais suivie : le client la refuse et son issue reste inconnue.
     let mut response = request.send().await.map_err(|_| ExchangeFailure::Unknown)?;
@@ -227,6 +233,8 @@ fn messages_usage(outcome: &AnthropicOutcome) -> Option<ProbeUsage> {
 enum Decoder {
     Responses(OpenAiStream),
     Messages(AnthropicStream),
+    ChatCompletions(crate::SseDecoder, Vec<serde_json::Value>),
+    GeminiNative(crate::SseDecoder, Vec<serde_json::Value>),
 }
 
 impl Decoder {
@@ -238,6 +246,12 @@ impl Decoder {
             RemoteProbeDialect::AnthropicMessages => {
                 Ok(Self::Messages(AnthropicStream::new(BTreeMap::new())?))
             }
+            RemoteProbeDialect::OpenaiChatCompletions => {
+                Ok(Self::ChatCompletions(crate::SseDecoder::new(), Vec::new()))
+            }
+            RemoteProbeDialect::GoogleGeminiNative => {
+                Ok(Self::GeminiNative(crate::SseDecoder::new(), Vec::new()))
+            }
         }
     }
 
@@ -245,6 +259,28 @@ impl Decoder {
         match self {
             Self::Responses(stream) => stream.push(bytes),
             Self::Messages(stream) => stream.push(bytes),
+            Self::ChatCompletions(sse, frames) => {
+                for ev in sse.push(bytes)? {
+                    if ev.data.trim() == "[DONE]" {
+                        continue;
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(&ev.data).map_err(|_| StreamError::InvalidEvent)?;
+                    frames.push(val);
+                }
+                Ok(())
+            }
+            Self::GeminiNative(sse, frames) => {
+                for ev in sse.push(bytes)? {
+                    if ev.data.trim().is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(&ev.data).map_err(|_| StreamError::InvalidEvent)?;
+                    frames.push(val);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -299,6 +335,14 @@ impl Decoder {
                         )
                     })
             }
+            Self::ChatCompletions(sse, frames) => {
+                sse.finish().map_err(|_| ExchangeFailure::Unknown)?;
+                Some(decode_chat_completions_probe(frames)?)
+            }
+            Self::GeminiNative(sse, frames) => {
+                sse.finish().map_err(|_| ExchangeFailure::Unknown)?;
+                Some(decode_gemini_native_probe(frames)?)
+            }
         };
         let (value, terminal_kind, reported_model, usage, usage_incoherent) =
             decoded.ok_or(ExchangeFailure::Unknown)?;
@@ -311,4 +355,163 @@ impl Decoder {
             usage_incoherent,
         })
     }
+}
+
+type DecodedProbeTuple = (
+    serde_json::Value,
+    ProbeTerminalKind,
+    Option<String>,
+    Option<ProbeUsage>,
+    bool,
+);
+
+fn decode_chat_completions_probe(
+    frames: &[serde_json::Value],
+) -> Result<DecodedProbeTuple, ExchangeFailure> {
+    let mut text = String::new();
+    let mut reported_model: Option<String> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<ProbeUsage> = None;
+    for frame in frames {
+        if reported_model.is_none() {
+            reported_model = frame
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
+        if let Some(choices) = frame.get("choices").and_then(serde_json::Value::as_array)
+            && let Some(first) = choices.first()
+        {
+            if let Some(delta_text) = first
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(serde_json::Value::as_str)
+            {
+                text.push_str(delta_text);
+            }
+            if let Some(fr) = first
+                .get("finish_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                finish_reason = Some(fr.to_owned());
+            }
+        }
+        if let Some(u) = frame.get("usage").and_then(serde_json::Value::as_object) {
+            let input = u.get("prompt_tokens").and_then(serde_json::Value::as_u64);
+            let output = u
+                .get("completion_tokens")
+                .and_then(serde_json::Value::as_u64);
+            if input.is_some() || output.is_some() {
+                usage = Some(ProbeUsage {
+                    input,
+                    cached_input: u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(serde_json::Value::as_u64),
+                    cache_write: None,
+                    output,
+                    reasoning: u
+                        .get("completion_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens"))
+                        .and_then(serde_json::Value::as_u64),
+                });
+            }
+        }
+    }
+    let terminal = match finish_reason.as_deref() {
+        Some("stop" | "tool_calls") => ProbeTerminalKind::Complete,
+        Some("length") => ProbeTerminalKind::Truncated,
+        Some("content_filter") => ProbeTerminalKind::Refusal,
+        _ => return Err(ExchangeFailure::Unknown),
+    };
+    Ok((
+        serde_json::json!({ "text": text, "finish_reason": finish_reason }),
+        terminal,
+        reported_model,
+        usage,
+        false,
+    ))
+}
+
+fn decode_gemini_native_probe(
+    frames: &[serde_json::Value],
+) -> Result<DecodedProbeTuple, ExchangeFailure> {
+    let mut text = String::new();
+    let mut reported_model: Option<String> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<ProbeUsage> = None;
+    for frame in frames {
+        if reported_model.is_none() {
+            reported_model = frame
+                .get("modelVersion")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
+        if let Some(candidates) = frame
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            && let Some(first) = candidates.first()
+        {
+            if let Some(parts) = first
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(serde_json::Value::as_array)
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                        text.push_str(t);
+                    }
+                }
+            }
+            if let Some(fr) = first
+                .get("finishReason")
+                .and_then(serde_json::Value::as_str)
+            {
+                finish_reason = Some(fr.to_owned());
+            }
+        }
+        if let Some(u) = frame
+            .get("usageMetadata")
+            .and_then(serde_json::Value::as_object)
+        {
+            let input = u
+                .get("promptTokenCount")
+                .and_then(serde_json::Value::as_u64);
+            let output = u
+                .get("candidatesTokenCount")
+                .and_then(serde_json::Value::as_u64);
+            let cached_input = u
+                .get("cachedContentTokenCount")
+                .and_then(serde_json::Value::as_u64);
+            let reasoning = u
+                .get("thoughtsTokenCount")
+                .and_then(serde_json::Value::as_u64);
+            if input.is_some() || output.is_some() || cached_input.is_some() || reasoning.is_some()
+            {
+                usage = Some(ProbeUsage {
+                    input,
+                    cached_input,
+                    cache_write: None,
+                    output,
+                    reasoning,
+                });
+            }
+        }
+    }
+    let terminal = match finish_reason.as_deref() {
+        Some("STOP") => ProbeTerminalKind::Complete,
+        Some("MAX_TOKENS") => ProbeTerminalKind::Truncated,
+        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII") => {
+            ProbeTerminalKind::Refusal
+        }
+        Some("MALFORMED_FUNCTION_CALL") => ProbeTerminalKind::InvalidContract,
+        _ => return Err(ExchangeFailure::Unknown),
+    };
+    Ok((
+        serde_json::json!({ "text": text, "finish_reason": finish_reason }),
+        terminal,
+        reported_model,
+        usage,
+        false,
+    ))
 }

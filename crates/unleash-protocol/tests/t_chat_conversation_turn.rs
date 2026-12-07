@@ -70,10 +70,20 @@ fn t_chat_compatible_origin_routes_without_extending_probe_qualification()
                 .as_deref(),
             Some(expected)
         );
+        assert_eq!(
+            unleash_protocol::provider_probe::RemoteProbeDialect::qualified(payload.dialect()),
+            Some(unleash_protocol::provider_probe::RemoteProbeDialect::OpenaiChatCompletions),
+            "ADR-28 qualifies openai_chat_completions v1 explicitly"
+        );
         assert!(
-            unleash_protocol::provider_probe::RemoteProbeDialect::qualified(payload.dialect())
-                .is_none(),
-            "a conversation route must not invent a qualified probe dialect"
+            unleash_protocol::provider_probe::RemoteProbeDialect::qualified(
+                &unleash_protocol::ProviderDialect {
+                    kind: unleash_protocol::ProviderDialectKind::OpenaiChatCompletions,
+                    version: 2,
+                }
+            )
+            .is_none(),
+            "unqualified dialect version must never be invented"
         );
     }
     Ok(())
