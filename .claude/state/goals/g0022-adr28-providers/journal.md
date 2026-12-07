@@ -9,3 +9,4 @@
 - 2026-12-07T23:24:00+01:00 | phase-3-parallel | Lancement parallèle Axe B (`.claude/worktrees/g0022-axe-b`), Axe C (ROOT) et Axe D (`.claude/worktrees/g0022-axe-d-ui`).
 
 - 2026-12-07T23:46:30+01:00 | phase-3-axe-c | Axe C terminé : `tls.rs` (CA PEM + mTLS `rustls` + contrôle `0600`/`0400` + DNS anti-faux-local + découverte `/v1/models` & `/v1beta/models`), `local_pro.rs` (+6 backends locaux), `decoder.rs`, `role_model_policy.rs` (souveraineté fallback), `adr28_selfhosted_tls_mtls_and_sovereignty.rs`. Clippy `-D warnings` 0 warning, `unleash-model-router` 190/190 PASS, `unleash-store` 6/6 PASS.
+- 2026-12-08T00:01:30+01:00 | phase-3-axe-b | Axe B (`03e00f44`, port natif Google Gemini & Vertex AI, 18 tests) fusionné sans conflit dans `goal/g0022-adr28-providers` ; worktree `g0022-axe-b` et branche `task/g0022-axe-b` retirés ; vérification combinée Axes A+B+C : `unleash-model-router` clippy 0 warning et 208/208 tests PASS.
