@@ -917,13 +917,13 @@ impl AifmHttpClient {
         {
             EndpointOutcome::Ok(reply) => {
                 let receipt = decode_event_receipt_strict(&reply.body)?;
-                if receipt.correlation_id != reply.correlation_id
-                    || receipt.sequence != req.sequence
-                {
+                // Sur rejeu idempotent cross-processus (`_lookup_idempotency`), AIFM C12 retourne le
+                // corps JSON original mis en cache (avec le `correlation_id` initial non-nil, vérifié
+                // par `decode_event_receipt_strict`) tout en renvoyant le `X-Correlation-Id` courant
+                // dans l'en-tête HTTP (déjà strictement vérifié par `verify_v2_response_headers`).
+                if receipt.sequence != req.sequence {
                     return Err(BootstrapError::IntegrityViolation {
-                        reason: String::from(
-                            "reçu /events divergent de (correlation_id, sequence)",
-                        ),
+                        reason: String::from("reçu /events divergent de sequence"),
                     });
                 }
                 Ok(EndpointOutcome::Ok(receipt))
@@ -972,14 +972,17 @@ impl AifmHttpClient {
         {
             EndpointOutcome::Ok(reply) => {
                 let receipt = decode_checkpoint_receipt_strict(&reply.body)?;
-                if receipt.correlation_id != reply.correlation_id
-                    || receipt.mission_id != req.mission_id
+                // Sur rejeu idempotent cross-processus (`_lookup_idempotency`), AIFM C12 retourne le
+                // corps JSON original mis en cache (avec le `correlation_id` initial non-nil, vérifié
+                // par `decode_checkpoint_receipt_strict`) tout en renvoyant le `X-Correlation-Id`
+                // courant dans l'en-tête HTTP (déjà vérifié par `verify_v2_response_headers`).
+                if receipt.mission_id != req.mission_id
                     || receipt.attempt_id != req.attempt_id
                     || receipt.checkpoint_digest != req.checkpoint_digest
                 {
                     return Err(BootstrapError::IntegrityViolation {
                         reason: String::from(
-                            "reçu /checkpoint divergent de (correlation_id, mission_id, attempt_id, checkpoint_digest)",
+                            "reçu /checkpoint divergent de (mission_id, attempt_id, checkpoint_digest)",
                         ),
                     });
                 }
@@ -1029,14 +1032,17 @@ impl AifmHttpClient {
         {
             EndpointOutcome::Ok(reply) => {
                 let ctx = decode_resume_context_strict(&reply.body)?;
-                if ctx.correlation_id != reply.correlation_id
-                    || ctx.mission_id != req.mission_id
+                // Sur rejeu idempotent cross-processus (`_lookup_idempotency`), AIFM C12 retourne le
+                // corps JSON original mis en cache (avec le `correlation_id` initial non-nil, vérifié
+                // par `decode_resume_context_strict`) tout en renvoyant le `X-Correlation-Id` courant
+                // dans l'en-tête HTTP (déjà vérifié par `verify_v2_response_headers`).
+                if ctx.mission_id != req.mission_id
                     || ctx.attempt_id != req.attempt_id
                     || ctx.checkpoint_digest != req.checkpoint_digest
                 {
                     return Err(BootstrapError::IntegrityViolation {
                         reason: String::from(
-                            "réponse /resume-context divergente de (correlation_id, mission_id, attempt_id, checkpoint_digest)",
+                            "réponse /resume-context divergente de (mission_id, attempt_id, checkpoint_digest)",
                         ),
                     });
                 }

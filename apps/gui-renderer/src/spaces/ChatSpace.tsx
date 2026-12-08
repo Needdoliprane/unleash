@@ -308,7 +308,7 @@ function ScopedChat({
     threadId,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (
       !active ||
       appliedComposeRequest === undefined ||
