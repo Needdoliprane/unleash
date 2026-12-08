@@ -697,7 +697,7 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     let server = LoopbackMtlsRelayServer::start(Arc::clone(&mtls.server_config)).await?;
     let tokens = Arc::new(RotatingTokenProvider::new([
         "tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6", "tok-7", "tok-8", "tok-9", "tok-10",
-        "tok-11", "tok-12",
+        "tok-11", "tok-12", "tok-13", "tok-14",
     ]));
     let cfg = AifmC14RelayConfig::new(
         server.base_url(),
@@ -984,5 +984,73 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     .to_string();
     assert!(serde_json::from_str::<AifmLlmRelayRequest>(&bad_req_json).is_err());
 
+    // 13. Real C12 returns HTTP 403 BUDGET_EXCEEDED -> must classify as BudgetExceeded (not Forbidden)
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "403 Forbidden",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json(
+            "BUDGET_EXCEEDED",
+            "Run token budget exceeded",
+            CORR_1,
+            false,
+        ),
+    )));
+    let err_403_budget = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-403-budget",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_403_budget, AifmRelayError::BudgetExceeded { ref code, .. } if code == "BUDGET_EXCEEDED"),
+        "expected BudgetExceeded on 403 BUDGET_EXCEEDED, got: {err_403_budget:?}"
+    );
+
+    // 14. Multi-byte UTF-8 ErrorResponse.message (300 'é' = 600 bytes <= 512 Unicode chars) must be accepted
+    let utf8_msg = "é".repeat(300);
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "403 Forbidden",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json("MISSION_REVOKED", &utf8_msg, CORR_1, false),
+    )));
+    let err_utf8 = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-utf8-msg",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_utf8, AifmRelayError::MissionRevoked { status: 403, ref code } if code == "MISSION_REVOKED"),
+        "expected MissionRevoked with 300-char UTF-8 message, got: {err_utf8:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn t_adr25_canonical_utf8_json_matches_cpython_floats_and_unicode() -> TestResult {
+    let val = serde_json::json!({
+        "small": 1e-5_f64,
+        "large16": 1e16_f64,
+        "large20": 1e20_f64,
+        "neg_zero": -0.0_f64,
+        "emoji": "🚀",
+        "accent": "é",
+        "del": "\u{007f}"
+    });
+    let bytes = unleash_model_router::aifm_relay::canonical_utf8_json_bytes_for(&val)?;
+    let text = std::str::from_utf8(&bytes)?;
+    assert_eq!(
+        text,
+        "{\"accent\":\"é\",\"del\":\"\u{007f}\",\"emoji\":\"🚀\",\"large16\":1e+16,\"large20\":1e+20,\"neg_zero\":-0.0,\"small\":1e-05}"
+    );
     Ok(())
 }

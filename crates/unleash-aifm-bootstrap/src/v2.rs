@@ -24,7 +24,7 @@ use crate::wire::{
     encode_bounded_utf8_request_with_limit, parse_canonical_uuid, parse_prefixed_sha256,
     prefixed_sha256, validate_workflow_name,
 };
-use crate::wire_v2::{deserialize_pod_uid, validate_pod_uid};
+use crate::wire_v2::{deserialize_pod_uid, require_canonical_uuid, validate_pod_uid};
 
 /// Schéma d'un shard d'exécution `worker-missions.v2` (`ADR-26`).
 pub const SCHEMA_BATCH_SHARD_V2: &str = "aifm.worker-batch-shard.v2";
@@ -264,6 +264,14 @@ impl BatchShardSpec {
                     ),
                 });
             }
+            if item.trigger.nats_stream_seq == Some(0) {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!(
+                        "nats_stream_seq doit être >= 1 pour l'item {}",
+                        item.item_index
+                    ),
+                });
+            }
             if !seen_events.insert(item.trigger.event_id.as_str()) {
                 return Err(BootstrapError::IntegrityViolation {
                     reason: format!(
@@ -463,6 +471,9 @@ impl WorkerShardContextRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
+        require_canonical_uuid(&self.shard_id, "shard_id")?;
         validate_pod_uid(&self.pod_uid, "pod_uid")?;
         let _ = encode_bounded_utf8_request_with_limit(self, MAX_SHARD_CONTEXT_REQUEST_BYTES)?;
         Ok(())
@@ -543,6 +554,9 @@ impl WorkerItemCommitRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.shard_id, "shard_id")?;
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
         validate_pod_uid(&self.pod_uid, "pod_uid")?;
         self.item.validate()?;
         let _ = encode_bounded_utf8_request_with_limit(self, MAX_ITEM_COMMIT_REQUEST_BYTES)?;
@@ -639,6 +653,85 @@ impl WorkerBatchReportRequest {
             report,
             report_sha256,
         })
+    }
+
+    /// Valide les bornes `OpenAPI` v2 et la concordance cryptographique `report_sha256` avant envoi.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de divergence ou dépassement de borne.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_BATCH_REPORT_REQUEST_V2 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version batch-report requête inattendue '{}' (attendu '{SCHEMA_BATCH_REPORT_REQUEST_V2}')",
+                    self.schema_version
+                ),
+            });
+        }
+        require_canonical_uuid(&self.report.shard_id, "report.shard_id")?;
+        require_canonical_uuid(&self.report.mission_id, "report.mission_id")?;
+        require_canonical_uuid(&self.report.attempt_id, "report.attempt_id")?;
+        require_canonical_uuid(&self.report.tenant_id, "report.tenant_id")?;
+        validate_workflow_name(&self.report.workflow).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("report.workflow invalide : {reason}"),
+            }
+        })?;
+        if self.report.workflow_revision < 1 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from("report.workflow_revision doit être >= 1"),
+            });
+        }
+        if self.report.items.len() > MAX_BATCH_SHARD_ITEMS as usize {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "report.items dépasse {MAX_BATCH_SHARD_ITEMS} ({})",
+                    self.report.items.len()
+                ),
+            });
+        }
+        if self.report.succeeded_count > MAX_BATCH_SHARD_ITEMS
+            || self.report.retryable_count > MAX_BATCH_SHARD_ITEMS
+            || self.report.failed_dlq_count > MAX_BATCH_SHARD_ITEMS
+            || self.report.outcome_unknown_count > MAX_BATCH_SHARD_ITEMS
+            || self.report.skipped_circuit_open_count > MAX_BATCH_SHARD_ITEMS
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from("compteur de report hors bornes (<= 1000)"),
+            });
+        }
+        if let Some(last_idx) = self.report.last_committed_index
+            && last_idx >= MAX_BATCH_SHARD_ITEMS
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "report.last_committed_index hors bornes ({last_idx} >= {MAX_BATCH_SHARD_ITEMS})"
+                ),
+            });
+        }
+        for item in &self.report.items {
+            item.validate()?;
+        }
+        parse_prefixed_sha256(&self.report_sha256).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("report_sha256 invalide : {reason}"),
+            }
+        })?;
+        let report_value = serde_json::to_value(&self.report).map_err(|err| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("sérialisation BatchShardReport échouée : {err}"),
+            }
+        })?;
+        let expected_sha256 = prefixed_sha256(&canonical_ascii_json_bytes(&report_value)?);
+        if expected_sha256 != self.report_sha256 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "report_sha256 divergent : calculé {expected_sha256}, déclaré {}",
+                    self.report_sha256
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -900,7 +993,7 @@ fn validate_bounded_clean_str(
     field_name: &str,
 ) -> Result<(), BootstrapError> {
     if raw.is_empty()
-        || raw.len() > max_len
+        || raw.chars().count() > max_len
         || raw
             .chars()
             .any(|ch| (ch as u32) < 0x20 || (ch as u32) == 0x7f)

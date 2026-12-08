@@ -197,6 +197,8 @@ pub(crate) struct PersistedCheckpointState {
     pub(crate) step_id: String,
     pub(crate) checkpoint_digest: String,
     pub(crate) pod_release_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_event_sequence: Option<u64>,
 }
 
 /// Étape durcie du journal privé de reprise (`Pod 2`, `<state>.resume.json`).

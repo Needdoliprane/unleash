@@ -349,6 +349,8 @@ impl WorkerArtifactRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
         validate_step_identifier(&self.step_id, "step_id")?;
         validate_artifact_filename(&self.filename)?;
         validate_artifact_mime_type(&self.mime_type)?;
@@ -533,6 +535,8 @@ impl WorkerEventRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
         if self.sequence == 0 || i64::try_from(self.sequence).is_err() {
             return Err(BootstrapError::IntegrityViolation {
                 reason: String::from("sequence event doit être compris entre 1 et i64::MAX"),
@@ -675,6 +679,10 @@ pub struct SuspendedCheckpointBlob {
     /// Curseur d'état local optionnel pour la reprise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_state_cursor: Option<Value>,
+    /// Dernière séquence d'événement `/events` réservée par Pod 1 (permet à Pod 2 de poursuivre
+    /// strictement monotone sur la partition `worker-events:{mission_id}` côté AIFM C12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_sequence: Option<u64>,
 }
 
 fn default_checkpoint_blob_schema() -> String {
@@ -844,6 +852,8 @@ impl WorkerCheckpointRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
         validate_step_identifier(&self.step_id, "step_id")?;
         let raw = decode_checkpoint_b64_and_verify(
             &self.checkpoint_payload_b64,
@@ -1080,6 +1090,8 @@ impl WorkerResumeContextRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
         validate_pod_uid(&self.pod_uid, "pod_uid")?;
         parse_prefixed_sha256(&self.checkpoint_digest).map_err(|reason| {
             BootstrapError::IntegrityViolation {
@@ -1399,6 +1411,13 @@ impl ToolProxyExecuteRequest {
                 ),
             });
         }
+        require_canonical_uuid(&self.mission_id, "mission_id")?;
+        require_canonical_uuid(&self.attempt_id, "attempt_id")?;
+        require_canonical_uuid(&self.action_id, "action_id")?;
+        require_canonical_uuid(
+            &self.tool_proxy_execution_nonce,
+            "tool_proxy_execution_nonce",
+        )?;
         validate_pod_uid(&self.pod_uid, "pod_uid")?;
         validate_connector_id(&self.connector_id, "connector_id")?;
         parse_prefixed_sha256(&self.approval_receipt_digest).map_err(|reason| {
@@ -2512,6 +2531,7 @@ mod tests {
             target_scope: Some(String::from("project:demo")),
             action_payload: Some(serde_json::json!({ "sensor": "H25", "qty": 4 })),
             local_state_cursor: None,
+            last_event_sequence: Some(2),
         };
         let (b64, ckpt_digest) = blob.to_canonical_b64_with_digest().unwrap();
 

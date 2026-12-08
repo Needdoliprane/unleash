@@ -2320,6 +2320,7 @@ fn build_checkpoint_request_from_pending(
     mission_kind: MissionKind,
     claim_start: &ClaimStartOutcome,
     pending: &PendingApprovalSpec,
+    last_event_sequence: Option<u64>,
 ) -> Result<(WorkerCheckpointRequest, String), BootstrapError> {
     validate_step_identifier(&pending.step_id, "step_id")?;
     if let Some(ref cid) = pending.connector_id {
@@ -2345,6 +2346,7 @@ fn build_checkpoint_request_from_pending(
         target_scope: Some(pending.target_scope.clone()),
         action_payload: Some(pending.action_payload.clone()),
         local_state_cursor: pending.local_state_cursor.clone(),
+        last_event_sequence,
     };
     let (checkpoint_payload_b64, checkpoint_digest) = blob.to_canonical_b64_with_digest()?;
     let ckpt_req = WorkerCheckpointRequest::new_waiting_approval(
@@ -2388,8 +2390,18 @@ async fn suspend_pod1_with_checkpoint(
         });
     }
 
-    let (ckpt_req, checkpoint_digest) =
-        build_checkpoint_request_from_pending(mission_kind, claim_start, &pending)?;
+    // Réserver la séquence de l'événement APPROVAL_REQUIRED avant de sceller le blob checkpoint
+    // pour que Pod 2 (même sans journal local Pod 1) poursuive strictement monotone sur
+    // `worker-events:{mission_id}` côté AIFM C12.
+    let approval_seq = next_event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .saturating_add(1);
+    let (ckpt_req, checkpoint_digest) = build_checkpoint_request_from_pending(
+        mission_kind,
+        claim_start,
+        &pending,
+        Some(approval_seq),
+    )?;
     let ckpt_idem_key = derive_v2_idempotency_key(
         "ckpt",
         claim_start.mission_id,
@@ -2430,16 +2442,14 @@ async fn suspend_pod1_with_checkpoint(
         step_id: pending.step_id.clone(),
         checkpoint_digest: checkpoint_digest.clone(),
         pod_release_requested: receipt.pod_release_requested,
+        last_event_sequence: Some(approval_seq),
     };
     save_checkpoint_state(checkpoint_journal_path, &persisted)?;
 
-    let seq = next_event_seq
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .saturating_add(1);
     let wait_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        seq,
+        approval_seq,
         WorkerEventKind::ApprovalRequired,
         pending.step_id.clone(),
         String::from("waiting_human_approval"),
@@ -2457,7 +2467,7 @@ async fn suspend_pod1_with_checkpoint(
         "event",
         claim_start.mission_id,
         claim_start.attempt_id,
-        &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+        &[claim_start.claim_id.as_bytes(), &approval_seq.to_be_bytes()],
     );
     let _ev_rcpt = http_client
         .publish_event(&wait_idem_key, &wait_event)
@@ -2662,25 +2672,11 @@ pub async fn run_worker_resume_with_options(
     let claim_start = internal.claim_outcome;
     let http_client = internal.http_client;
 
-    let resumed_event = WorkerEventRequest::new(
-        claim_start.mission_id,
-        claim_start.attempt_id,
-        1,
-        WorkerEventKind::Resumed,
-        String::from("resume_context"),
-        String::from("resuming"),
-        25,
-        None,
-        None,
-    )?;
-    let ev1_idem = derive_v2_idempotency_key(
-        "event",
-        claim_start.mission_id,
-        claim_start.attempt_id,
-        &[claim_start.claim_id.as_bytes(), &1u64.to_be_bytes()],
-    );
-    let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
-
+    // Interroger /resume-context AVANT d'émettre l'événement RESUMED :
+    // 1. Sur 403 MISSION_REVOKED ou 403 APPROVAL_DENIED_OR_REVOKED, aucun RESUMED erroné n'est
+    //    émis et le journal local DeniedOrRevoked est persisté proprement ;
+    // 2. Sur 200 OK, Pod 2 récupère `last_event_sequence` depuis le blob checkpoint (même sans
+    //    journal local Pod 1) afin de respecter la stricte monotonie par mission de C12.
     let resume_req = WorkerResumeContextRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
@@ -2742,10 +2738,15 @@ pub async fn run_worker_resume_with_options(
             } else {
                 "denied_or_revoked"
             };
+            let revoked_seq = saved_ckpt
+                .as_ref()
+                .and_then(|c| c.last_event_sequence)
+                .unwrap_or(2)
+                .saturating_add(1);
             if let Ok(end_event) = WorkerEventRequest::new(
                 claim_start.mission_id,
                 claim_start.attempt_id,
-                2,
+                revoked_seq,
                 WorkerEventKind::RunRevoked,
                 saved_ckpt
                     .as_ref()
@@ -2755,13 +2756,13 @@ pub async fn run_worker_resume_with_options(
                 saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
                 None,
             ) {
-                let ev2_idem = derive_v2_idempotency_key(
+                let ev_rev_idem = derive_v2_idempotency_key(
                     "event",
                     claim_start.mission_id,
                     claim_start.attempt_id,
-                    &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+                    &[claim_start.claim_id.as_bytes(), &revoked_seq.to_be_bytes()],
                 );
-                let _ = http_client.publish_event(&ev2_idem, &end_event).await;
+                let _ = http_client.publish_event(&ev_rev_idem, &end_event).await;
             }
 
             let saved_action_id = saved_ckpt
@@ -2796,17 +2797,48 @@ pub async fn run_worker_resume_with_options(
     };
 
     if resume_ctx.checkpoint_state == CheckpointState::PausedRetryable {
-        let _raw = resume_ctx.validate_envelope()?;
+        let raw = resume_ctx.validate_envelope()?;
+        let base_seq = saved_ckpt
+            .as_ref()
+            .and_then(|c| c.last_event_sequence)
+            .or_else(|| {
+                serde_json::from_slice::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("last_event_sequence")?.as_u64())
+            })
+            .unwrap_or(2);
+        let resumed_seq = base_seq.saturating_add(1);
+        let done_seq = resumed_seq.saturating_add(1);
+
+        let resumed_event = WorkerEventRequest::new(
+            claim_start.mission_id,
+            claim_start.attempt_id,
+            resumed_seq,
+            WorkerEventKind::Resumed,
+            String::from("resume_context"),
+            String::from("resuming"),
+            25,
+            None,
+            None,
+        )?;
+        let ev1_idem = derive_v2_idempotency_key(
+            "event",
+            claim_start.mission_id,
+            claim_start.attempt_id,
+            &[claim_start.claim_id.as_bytes(), &resumed_seq.to_be_bytes()],
+        );
+        let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
+
         let ev2_idem = derive_v2_idempotency_key(
             "event",
             claim_start.mission_id,
             claim_start.attempt_id,
-            &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+            &[claim_start.claim_id.as_bytes(), &done_seq.to_be_bytes()],
         );
         let done_event = WorkerEventRequest::new(
             claim_start.mission_id,
             claim_start.attempt_id,
-            2,
+            done_seq,
             WorkerEventKind::StepCompleted,
             String::from("resume_context"),
             String::from("resumed_retryable"),
@@ -2931,6 +2963,31 @@ pub async fn run_worker_resume_with_options(
         ],
     );
 
+    let base_seq = blob
+        .last_event_sequence
+        .or_else(|| saved_ckpt.as_ref().and_then(|c| c.last_event_sequence))
+        .unwrap_or(2);
+    let resumed_seq = base_seq.saturating_add(1);
+    let done_seq = resumed_seq.saturating_add(1);
+    let resumed_event = WorkerEventRequest::new(
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        resumed_seq,
+        WorkerEventKind::Resumed,
+        String::from("resume_context"),
+        String::from("resuming"),
+        25,
+        None,
+        None,
+    )?;
+    let ev1_idem = derive_v2_idempotency_key(
+        "event",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), &resumed_seq.to_be_bytes()],
+    );
+    let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
+
     // Écrire le marqueur Dispatching AVANT tout envoi réseau vers Tool Proxy C15 (at-most-once strict).
     let mut dispatch_state = PersistedResumeDispatchState {
         schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
@@ -3018,7 +3075,7 @@ pub async fn run_worker_resume_with_options(
     let done_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        2,
+        done_seq,
         WorkerEventKind::RunCompleted,
         blob.step_id
             .unwrap_or_else(|| String::from("tool_proxy_execute")),
@@ -3037,7 +3094,7 @@ pub async fn run_worker_resume_with_options(
         "event",
         claim_start.mission_id,
         claim_start.attempt_id,
-        &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+        &[claim_start.claim_id.as_bytes(), &done_seq.to_be_bytes()],
     );
     let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
 
@@ -3073,10 +3130,14 @@ async fn save_checkpoint_with_retry(
     options: &BootstrapOptions,
     clock_now_secs: &impl Fn() -> i64,
 ) -> Result<WorkerCheckpointReceipt, BootstrapError> {
+    let correlation_id = Uuid::new_v4();
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
-        match client.save_checkpoint_attempt(idempotency_key, req).await? {
+        match client
+            .save_checkpoint_attempt_with_correlation(idempotency_key, correlation_id, req)
+            .await?
+        {
             EndpointOutcome::Ok(receipt) => return Ok(receipt),
             EndpointOutcome::Unavailable {
                 status,
@@ -3109,11 +3170,12 @@ async fn fetch_resume_context_with_retry(
     options: &BootstrapOptions,
     clock_now_secs: &impl Fn() -> i64,
 ) -> Result<WorkerResumeContext, BootstrapError> {
+    let correlation_id = Uuid::new_v4();
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
         match client
-            .fetch_resume_context_attempt(idempotency_key, req)
+            .fetch_resume_context_attempt_with_correlation(idempotency_key, correlation_id, req)
             .await?
         {
             EndpointOutcome::Ok(ctx) => return Ok(ctx),

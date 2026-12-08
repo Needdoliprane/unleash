@@ -434,7 +434,11 @@ impl AifmHttpClient {
     ) -> Result<(WorkerArtifactReceipt, bool), BootstrapError> {
         validate_idempotency_key(idempotency_key)?;
         let _decoded = req.validate_and_decode_bytes()?;
-        match self.deposit_artifact_attempt(idempotency_key, req).await {
+        let correlation_id = Uuid::new_v4();
+        match self
+            .deposit_artifact_attempt_with_correlation(idempotency_key, correlation_id, req)
+            .await
+        {
             Ok(EndpointOutcome::Ok((receipt, replayed))) => return Ok((receipt, replayed)),
             Err(BootstrapError::AifmConflict {
                 status,
@@ -458,9 +462,19 @@ impl AifmHttpClient {
         }
 
         // Reprise après perte de réponse : rejeu idempotent strict de POST /artifacts avec
-        // la même Idempotency-Key et le même X-Request-Digest (200 replay ou 201 création).
-        let (receipt, replayed) = self.deposit_artifact(idempotency_key, req).await?;
-        Ok((receipt, replayed))
+        // la même Idempotency-Key, le même X-Correlation-Id et le même X-Request-Digest
+        // (200 replay ou 201 création).
+        match self
+            .deposit_artifact_attempt_with_correlation(idempotency_key, correlation_id, req)
+            .await?
+        {
+            EndpointOutcome::Ok(pair) => Ok(pair),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(endpoint_unavailable_error("/artifacts", status, code)),
+        }
     }
 
     /// Route v2 — Publie un jalon d'exécution expurgé sur `POST /internal/v1/worker-missions/events`.
@@ -580,7 +594,10 @@ impl AifmHttpClient {
         {
             Ok(EndpointOutcome::Ok(reply)) => {
                 let resp = decode_tool_proxy_response_strict(&reply.body)?;
-                if resp.correlation_id != reply.correlation_id
+                // En cas de rejeu idempotent (`replayed == true`), AIFM C12 restitue le corps JSON
+                // original mis en cache (avec le `correlation_id` initial) tout en renvoyant le
+                // `X-Correlation-Id` de la requête courante dans l'en-tête HTTP (déjà vérifié).
+                if (!resp.replayed && resp.correlation_id != reply.correlation_id)
                     || resp.mission_id != req.mission_id
                     || resp.attempt_id != req.attempt_id
                     || resp.action_id != req.action_id
@@ -727,6 +744,7 @@ impl AifmHttpClient {
         req: &WorkerBatchReportRequest,
     ) -> Result<WorkerBatchReportReceipt, BootstrapError> {
         validate_idempotency_key(idempotency_key)?;
+        req.validate()?;
         match self
             .post_v2_json(
                 "batch-report",
@@ -820,6 +838,16 @@ impl AifmHttpClient {
         idempotency_key: &str,
         req: &WorkerArtifactRequest,
     ) -> Result<EndpointOutcome<(WorkerArtifactReceipt, bool)>, BootstrapError> {
+        self.deposit_artifact_attempt_with_correlation(idempotency_key, Uuid::new_v4(), req)
+            .await
+    }
+
+    pub(crate) async fn deposit_artifact_attempt_with_correlation(
+        &self,
+        idempotency_key: &str,
+        correlation_id: Uuid,
+        req: &WorkerArtifactRequest,
+    ) -> Result<EndpointOutcome<(WorkerArtifactReceipt, bool)>, BootstrapError> {
         validate_idempotency_key(idempotency_key)?;
         let decoded = req.validate_and_decode_bytes()?;
         let expected_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
@@ -828,7 +856,7 @@ impl AifmHttpClient {
                 "artifacts",
                 ARTIFACTS_PATH,
                 idempotency_key,
-                Uuid::new_v4(),
+                correlation_id,
                 req,
                 MAX_ARTIFACT_REQUEST_BYTES,
                 MAX_ARTIFACT_RECEIPT_BYTES,
@@ -838,7 +866,12 @@ impl AifmHttpClient {
         {
             EndpointOutcome::Ok(reply) => {
                 let receipt = decode_artifact_receipt_strict(&reply.body)?;
-                if receipt.correlation_id != reply.correlation_id
+                let replayed = reply.status == StatusCode::OK;
+                // Sur création (201 Created), le corps JSON porte exactement le correlation_id émis.
+                // Sur rejeu idempotent (200 OK), AIFM C12 retourne le corps JSON original mis en cache
+                // (correlation_id initial valide) tandis que l'en-tête HTTP X-Correlation-Id porte
+                // celui de la requête courante (déjà vérifié par verify_v2_response_headers).
+                if (!replayed && receipt.correlation_id != reply.correlation_id)
                     || receipt.sha256 != req.sha256
                     || receipt.byte_length != expected_len
                 {
@@ -848,7 +881,6 @@ impl AifmHttpClient {
                         ),
                     });
                 }
-                let replayed = reply.status == StatusCode::OK;
                 Ok(EndpointOutcome::Ok((receipt, replayed)))
             }
             EndpointOutcome::Unavailable {
@@ -913,6 +945,16 @@ impl AifmHttpClient {
         idempotency_key: &str,
         req: &WorkerCheckpointRequest,
     ) -> Result<EndpointOutcome<WorkerCheckpointReceipt>, BootstrapError> {
+        self.save_checkpoint_attempt_with_correlation(idempotency_key, Uuid::new_v4(), req)
+            .await
+    }
+
+    pub(crate) async fn save_checkpoint_attempt_with_correlation(
+        &self,
+        idempotency_key: &str,
+        correlation_id: Uuid,
+        req: &WorkerCheckpointRequest,
+    ) -> Result<EndpointOutcome<WorkerCheckpointReceipt>, BootstrapError> {
         validate_idempotency_key(idempotency_key)?;
         req.validate()?;
         match self
@@ -920,7 +962,7 @@ impl AifmHttpClient {
                 "checkpoint",
                 CHECKPOINT_PATH,
                 idempotency_key,
-                Uuid::new_v4(),
+                correlation_id,
                 req,
                 MAX_CHECKPOINT_REQUEST_BYTES,
                 MAX_ARTIFACT_RECEIPT_BYTES,
@@ -960,6 +1002,16 @@ impl AifmHttpClient {
         idempotency_key: &str,
         req: &WorkerResumeContextRequest,
     ) -> Result<EndpointOutcome<WorkerResumeContext>, BootstrapError> {
+        self.fetch_resume_context_attempt_with_correlation(idempotency_key, Uuid::new_v4(), req)
+            .await
+    }
+
+    pub(crate) async fn fetch_resume_context_attempt_with_correlation(
+        &self,
+        idempotency_key: &str,
+        correlation_id: Uuid,
+        req: &WorkerResumeContextRequest,
+    ) -> Result<EndpointOutcome<WorkerResumeContext>, BootstrapError> {
         validate_idempotency_key(idempotency_key)?;
         req.validate()?;
         match self
@@ -967,7 +1019,7 @@ impl AifmHttpClient {
                 "resume-context",
                 RESUME_CONTEXT_PATH,
                 idempotency_key,
-                Uuid::new_v4(),
+                correlation_id,
                 req,
                 MAX_RESUME_CONTEXT_REQUEST_BYTES,
                 MAX_RESUME_CONTEXT_BYTES,
