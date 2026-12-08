@@ -29,7 +29,7 @@ use crate::wire::{
     WorkerModelPolicy, parse_canonical_uuid, parse_prefixed_sha256, validate_egress_profile,
     validate_git_revision_40,
 };
-use crate::wire_v2::validate_strict_https_endpoint_url;
+use crate::wire_v2::{validate_pod_uid, validate_strict_https_endpoint_url};
 
 /// Seuil minimal par défaut d'espace disque libre exigé sur `data_root` (`1 GiB`).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1_073_741_824;
@@ -164,6 +164,10 @@ pub struct InstallationTrustConfig {
     pub egress_profile: Option<String>,
     /// Endpoint HTTPS optionnel du Tool Proxy `C15` pour la reprise Pod 2.
     pub tool_proxy_url: Option<String>,
+    /// Identifiant `pod_uid` optionnel du Pod worker (`^[A-Za-z0-9._:-]{8,128}$`).
+    pub pod_uid: Option<String>,
+    /// Empreinte `checkpoint_digest` (`sha256:<64hex>`) attendue pour la reprise Pod 2.
+    pub checkpoint_digest: Option<String>,
 }
 
 impl fmt::Debug for InstallationTrustConfig {
@@ -189,6 +193,8 @@ impl fmt::Debug for InstallationTrustConfig {
                 "tool_proxy_url",
                 &self.tool_proxy_url.as_deref().map(redact_url_for_audit),
             )
+            .field("pod_uid", &self.pod_uid)
+            .field("checkpoint_digest", &self.checkpoint_digest)
             .finish()
     }
 }
@@ -273,6 +279,12 @@ pub struct WorkerBootstrapConfigV2 {
     /// Génération de worker personnel associée (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<i64>,
+    /// Identifiant `pod_uid` optionnel du Pod worker (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+    /// Empreinte `checkpoint_digest` (`sha256:<64hex>`) attendue pour la reprise Pod 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<String>,
 }
 
 impl fmt::Debug for WorkerBootstrapConfigV2 {
@@ -308,6 +320,8 @@ impl fmt::Debug for WorkerBootstrapConfigV2 {
             .field("account_ref", &self.account_ref)
             .field("tenant_id", &self.tenant_id)
             .field("generation", &self.generation)
+            .field("pod_uid", &self.pod_uid)
+            .field("checkpoint_digest", &self.checkpoint_digest)
             .finish()
     }
 }
@@ -390,6 +404,16 @@ impl WorkerBootstrapConfigV2 {
             Some(ref url) => Some(validate_strict_https_endpoint_url(url, "tool_proxy_url")?),
             None => None,
         };
+        if let Some(ref pod_uid) = self.pod_uid {
+            validate_pod_uid(pod_uid, "pod_uid").map_err(|_| BootstrapError::ConfigValidation {
+                reason: String::from("pod_uid hors grammaire ^[A-Za-z0-9._:-]{8,128}$"),
+            })?;
+        }
+        if let Some(ref ckpt_digest) = self.checkpoint_digest {
+            parse_prefixed_sha256(ckpt_digest).map_err(|err| BootstrapError::ConfigValidation {
+                reason: format!("checkpoint_digest invalide : {err}"),
+            })?;
+        }
 
         let v1 = self.as_v1_projection();
         let (mut validated, material) = v1.validate_and_load()?;
@@ -400,6 +424,11 @@ impl WorkerBootstrapConfigV2 {
             .egress_profile
             .clone_from(&self.egress_profile);
         validated.trust.tool_proxy_url = normalized_proxy;
+        validated.trust.pod_uid.clone_from(&self.pod_uid);
+        validated
+            .trust
+            .checkpoint_digest
+            .clone_from(&self.checkpoint_digest);
         Ok((validated, material))
     }
 }
@@ -542,6 +571,24 @@ impl WorkerBootstrapConfig {
         match self {
             Self::V1(_) => None,
             Self::V2(cfg) => cfg.tool_proxy_url.as_deref(),
+        }
+    }
+
+    /// Identifiant `pod_uid` optionnel configuré pour ce Pod worker.
+    #[must_use]
+    pub fn pod_uid(&self) -> Option<&str> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(cfg) => cfg.pod_uid.as_deref(),
+        }
+    }
+
+    /// Empreinte `checkpoint_digest` optionnelle configurée pour la reprise Pod 2.
+    #[must_use]
+    pub fn checkpoint_digest(&self) -> Option<&str> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(cfg) => cfg.checkpoint_digest.as_deref(),
         }
     }
 
@@ -722,6 +769,8 @@ impl AifmBootstrapConfig {
             model_policy: None,
             egress_profile: None,
             tool_proxy_url: None,
+            pod_uid: None,
+            checkpoint_digest: None,
         })
     }
 
@@ -1832,6 +1881,8 @@ mod tests {
             account_ref: Some(String::from("acct-local-1")),
             tenant_id: Some(Uuid::from_u128(0x40)),
             generation: Some(1),
+            pod_uid: Some(String::from("pod-local-pro-001")),
+            checkpoint_digest: None,
         };
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
         let loaded = WorkerBootstrapConfig::load_from_path(&cfg_path).unwrap();

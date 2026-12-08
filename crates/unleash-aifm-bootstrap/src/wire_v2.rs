@@ -1,197 +1,264 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Structures wire fermées `worker-missions.v2` (`ADR-25`) :
-//! relais LLM `C14` Zero-Secret, artefacts structurés `C07`, événements bornés `C12/C21`,
-//! checkpoint/reprise `GuardPort v1.1 (approval_v1)` et exécution Tool Proxy `C15`.
+//! Structures wire fermées `worker-missions.v2` (`ADR-25`, `AIFM-031`) alignées 1:1 sur
+//! `ovpt-aifm/infra/orchestration/worker-missions-v2.openapi.yaml` :
+//! relais LLM `C14` Zero-Secret (unifié avec `unleash-model-router::aifm_relay`), artefacts
+//! structurés `C07`, événements bornés `C12/C21`, checkpoint/reprise `GuardPort v1.1 (approval_v1)`
+//! et exécution Tool Proxy `C15`.
 
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::DateTime;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unleash_model_router::aifm_relay::{is_canonical_lowercase_uuid, is_valid_step_or_provider_id};
 use unleash_platform::redact_url_for_audit;
 use unleash_protocol::from_json_str_strict;
 use url::Url;
 use uuid::Uuid;
 
-use crate::error::BootstrapError;
-use crate::wire::{
-    MissionKind, canonical_ascii_json_bytes, decode_strict_bounded, deserialize_canonical_uuid,
-    deserialize_non_blank_id, deserialize_positive_i64, deserialize_prefixed_sha256,
-    encode_bounded_request_with_limit, is_python_whitespace, parse_canonical_uuid,
-    parse_prefixed_sha256, prefixed_sha256, validate_workflow_name,
+pub use unleash_model_router::aifm_relay::{
+    AifmLlmRelayRequest, AifmLlmRelayResponse, AifmV2ErrorResponse, HEADER_CORRELATION_ID,
+    HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_DIGEST, LlmRelayAccountingStatus, LlmRelayCapability,
+    LlmRelayEgressClass, MAX_RELAY_OUTPUT_TOKENS as MAX_LLM_OUTPUT_TOKENS,
+    MAX_RELAY_REQUEST_BYTES as MAX_LLM_RELAY_REQUEST_BYTES,
+    MAX_RELAY_RESPONSE_BYTES as MAX_LLM_RELAY_RESPONSE_BYTES, SCHEMA_LLM_RELAY_REQUEST_V2,
+    SCHEMA_LLM_RELAY_RESPONSE_V2,
 };
 
-/// Version de schéma de la requête `POST /internal/v1/worker-missions/llm-relay`.
-pub const SCHEMA_LLM_RELAY_REQUEST_V2: &str = "aifm.worker-llm-relay-request.v2";
+use crate::error::BootstrapError;
+use crate::wire::{
+    MissionKind, canonical_ascii_json_bytes, canonical_utf8_json_bytes, decode_strict_bounded,
+    deserialize_canonical_uuid, deserialize_non_blank_id, deserialize_positive_i64,
+    deserialize_prefixed_sha256, encode_bounded_utf8_request_with_limit, is_python_whitespace,
+    parse_canonical_uuid, parse_prefixed_sha256, prefixed_sha256,
+};
 
-/// Version de schéma de la réponse `POST /internal/v1/worker-missions/llm-relay`.
-pub const SCHEMA_LLM_RELAY_RESPONSE_V2: &str = "aifm.worker-llm-relay-response.v2";
+/// Alias canonique de [`AifmLlmRelayRequest`] (`aifm.worker.llm-relay.request.v2`), source unique
+/// de vérité partagée avec `unleash-model-router`.
+pub type WorkerLlmRelayRequest = AifmLlmRelayRequest;
+
+/// Alias canonique de [`AifmLlmRelayResponse`] (`aifm.worker.llm-relay.response.v2`), source unique
+/// de vérité partagée avec `unleash-model-router`.
+pub type WorkerLlmRelayResponse = AifmLlmRelayResponse;
 
 /// Version de schéma de la requête `POST /internal/v1/worker-missions/artifacts`.
-pub const SCHEMA_ARTIFACT_REQUEST_V2: &str = "aifm.worker-artifact-request.v2";
+pub const SCHEMA_ARTIFACT_REQUEST_V2: &str = "aifm.worker.artifact.submit.v2";
 
-/// Version de schéma de la requête `POST /internal/v1/worker-missions/artifacts/read`.
-pub const SCHEMA_ARTIFACT_READ_REQUEST_V2: &str = "aifm.worker-artifact-read.v2";
-
-/// Version de schéma du reçu durable retourné par `/artifacts` et `/artifacts/read`.
-pub const SCHEMA_ARTIFACT_RECEIPT_V2: &str = "aifm.worker-artifact-receipt.v2";
+/// Version de schéma du reçu durable retourné par `POST /internal/v1/worker-missions/artifacts`.
+pub const SCHEMA_ARTIFACT_RECEIPT_V2: &str = "aifm.worker.artifact.v2";
 
 /// Version de schéma de la requête `POST /internal/v1/worker-missions/events`.
-pub const SCHEMA_EVENT_REQUEST_V2: &str = "aifm.worker-event-request.v2";
+pub const SCHEMA_EVENT_REQUEST_V2: &str = "aifm.worker.event.publish.v2";
 
-/// Version de schéma du reçu retourné par `/events`.
-pub const SCHEMA_EVENT_RECEIPT_V2: &str = "aifm.worker-event-receipt.v2";
+/// Version de schéma du reçu retourné par `POST /internal/v1/worker-missions/events`.
+pub const SCHEMA_EVENT_RECEIPT_V2: &str = "aifm.worker.event.v2";
 
 /// Version de schéma de la requête `POST /internal/v1/worker-missions/checkpoint`.
-pub const SCHEMA_CHECKPOINT_REQUEST_V2: &str = "aifm.worker-checkpoint-request.v2";
+pub const SCHEMA_CHECKPOINT_REQUEST_V2: &str = "aifm.worker.checkpoint.save.v2";
 
-/// Version de schéma du reçu durable retourné par `/checkpoint`.
-pub const SCHEMA_CHECKPOINT_RECEIPT_V2: &str = "aifm.worker-checkpoint-receipt.v2";
+/// Version de schéma du reçu durable retourné par `POST /internal/v1/worker-missions/checkpoint`.
+pub const SCHEMA_CHECKPOINT_RECEIPT_V2: &str = "aifm.worker.checkpoint.v2";
 
-/// Version de schéma du blob canonique persisté dans un checkpoint suspendu.
+/// Version de schéma du blob canonique interne persisté dans un checkpoint suspendu.
 pub const SCHEMA_CHECKPOINT_BLOB_V2: &str = "unleash.aifm-checkpoint-blob.v2";
 
 /// Version de schéma de la requête `POST /internal/v1/worker-missions/resume-context`.
-pub const SCHEMA_RESUME_CONTEXT_REQUEST_V2: &str = "aifm.worker-resume-context-request.v2";
+pub const SCHEMA_RESUME_CONTEXT_REQUEST_V2: &str = "aifm.worker.resume.request.v2";
 
-/// Version de schéma de la réponse vérifiée retournée par `/resume-context`.
-pub const SCHEMA_RESUME_CONTEXT_V2: &str = "aifm.worker-resume-context.v2";
+/// Version de schéma de la réponse vérifiée retournée par `POST /internal/v1/worker-missions/resume-context`.
+pub const SCHEMA_RESUME_CONTEXT_V2: &str = "aifm.worker.resume.v2";
 
-/// Version de schéma de la requête d'exécution unique vers le Tool Proxy `C15`.
-pub const SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V1: &str = "aifm.tool-proxy-execute-request.v1";
+/// Version de schéma de la requête `POST /internal/v1/worker-missions/tool-proxy/execute`.
+pub const SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V2: &str = "aifm.worker.tool-proxy.execute.request.v2";
 
-/// Version de schéma de la réponse d'exécution unique retournée par le Tool Proxy `C15`.
-pub const SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V1: &str = "aifm.tool-proxy-execute-response.v1";
-
-/// Statut nominal du reçu durable de dépôt d'artefact `C07`.
-pub const STATUS_WORKER_ARTIFACT_RECORDED: &str = "WORKER_ARTIFACT_RECORDED";
-
-/// Statut nominal du reçu de publication d'événement jalon `C12/C21`.
-pub const STATUS_WORKER_EVENT_RECORDED: &str = "WORKER_EVENT_RECORDED";
-
-/// Statut nominal du reçu durable de checkpoint suspendu.
-pub const STATUS_WORKER_CHECKPOINT_RECORDED: &str = "WORKER_CHECKPOINT_RECORDED";
+/// Version de schéma de la réponse `POST /internal/v1/worker-missions/tool-proxy/execute`.
+pub const SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2: &str =
+    "aifm.worker.tool-proxy.execute.response.v2";
 
 /// État nominal d'un checkpoint suspendu en attente d'approbation humaine (`GuardPort v1.1`).
 pub const CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL: &str = "WAITING_HUMAN_APPROVAL";
 
-/// Statut nominal retourné par le Tool Proxy `C15` après exécution unique.
-pub const STATUS_TOOL_PROXY_EXECUTED: &str = "EXECUTED";
+/// État d'un checkpoint suspendu sur pause transitoire réessayable (`PAUSED_RETRYABLE`).
+pub const CHECKPOINT_STATE_PAUSED_RETRYABLE: &str = "PAUSED_RETRYABLE";
 
-/// Code `409` retourné par `/artifacts/read` lorsque l'artefact n'a pas encore été persisté.
-pub const ERR_ARTIFACT_NOT_RECORDED: &str = "ARTIFACT_NOT_RECORDED";
+/// Code `400` retourné par C12 lorsqu'un secret ou jeton interdit est détecté dans le payload/en-têtes.
+pub const ERR_SECRET_MATERIAL_FORBIDDEN: &str = "SECRET_MATERIAL_FORBIDDEN";
 
-/// Code `409` retourné par `/artifacts` ou `/artifacts/read` en cas de conflit durable.
-pub const ERR_ARTIFACT_CONFLICT: &str = "ARTIFACT_CONFLICT";
+/// Code `403` retourné par C12 lorsque la mission ou son acteur a été révoqué.
+pub const ERR_MISSION_REVOKED: &str = "MISSION_REVOKED";
 
-/// Plafond strict en octets pour une requête `/llm-relay` (`256 KiB`).
-pub const MAX_LLM_RELAY_REQUEST_BYTES: usize = 256 * 1024;
+/// Code `403` retourné par C12 lorsque l'approbation humaine est refusée, expirée ou révoquée.
+pub const ERR_APPROVAL_DENIED_OR_REVOKED: &str = "APPROVAL_DENIED_OR_REVOKED";
 
-/// Plafond strict en octets pour une réponse `/llm-relay` (`256 KiB`).
-pub const MAX_LLM_RELAY_RESPONSE_BYTES: usize = 256 * 1024;
+/// Code `409` retourné par C12 lors d'une réutilisation d'`Idempotency-Key` avec un `X-Request-Digest` différent.
+pub const ERR_IDEMPOTENCY_CONFLICT: &str = "idempotency_conflict";
 
-/// Nombre maximal de messages dans une requête `/llm-relay`.
-pub const MAX_LLM_MESSAGES: usize = 128;
+/// Code `409` retourné par C12 lorsque Pod 1 n'est pas encore terminé lors de la reprise Pod 2.
+pub const ERR_POD1_NOT_TERMINATED: &str = "POD1_NOT_TERMINATED";
 
-/// Nombre maximal de caractères par message dans `/llm-relay`.
-pub const MAX_LLM_MESSAGE_CHARS: usize = 65_536;
+/// Code `409` retourné par C12 lorsque le nonce à usage unique Tool Proxy a déjà été consommé.
+pub const ERR_TOOL_PROXY_NONCE_ALREADY_CONSUMED: &str = "TOOL_PROXY_NONCE_ALREADY_CONSUMED";
 
-/// Plafond maximal de jetons en sortie demandés à `/llm-relay`.
-pub const MAX_LLM_OUTPUT_TOKENS: u32 = 131_072;
+/// Code `409` retourné par C12 lorsqu'une exécution Tool Proxy antérieure est en issue inconnue (`INV-035`).
+pub const ERR_TOOL_PROXY_OUTCOME_UNKNOWN: &str = "TOOL_PROXY_OUTCOME_UNKNOWN";
 
-/// Plafond strict des octets bruts d'un artefact déposé vers `C07` (`16 MiB`).
-pub const MAX_ARTIFACT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Code `409` retourné par C12 contre un Pod zombie dépassé par une nouvelle tentative (`ADR 0012`).
+pub const ERR_STALE_ATTEMPT_FENCED: &str = "STALE_ATTEMPT_FENCED";
 
-/// Plafond encodé Base64 pour [`MAX_ARTIFACT_PAYLOAD_BYTES`].
-pub const MAX_ARTIFACT_BASE64_BYTES: usize = MAX_ARTIFACT_PAYLOAD_BYTES.div_ceil(3) * 4;
+/// Code `409` retourné par C12 en cas de divergence sur `report_sha256` (`/batch-report`).
+pub const ERR_REPORT_DIGEST_CONFLICT: &str = "REPORT_DIGEST_CONFLICT";
 
-/// Plafond strict en octets JSON canoniques pour la requête `POST /artifacts` (`24 MiB`).
-pub const MAX_ARTIFACT_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+/// Code `503` non réessayable retourné par C12/C14 lorsque le fournisseur local est indisponible sans repli externe.
+pub const ERR_PROVIDER_UNAVAILABLE_NO_EXTERNAL_FALLBACK: &str =
+    "provider_unavailable_no_external_fallback";
 
-/// Plafond strict en octets pour la réponse reçu de `/artifacts` et `/artifacts/read` (`64 KiB`).
+/// Plafond strict des octets bruts d'un artefact inline déposé vers `C07` (`4 MiB`).
+pub const MAX_ARTIFACT_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Plafond encodé Base64 pour [`MAX_ARTIFACT_PAYLOAD_BYTES`] (`5 592 408` octets, `OpenAPI` v2).
+pub const MAX_ARTIFACT_BASE64_BYTES: usize = 5_592_408;
+
+/// Plafond strict en octets JSON pour la requête `POST /artifacts` (`6 MiB`, `OpenAPI` v2).
+pub const MAX_ARTIFACT_REQUEST_BYTES: usize = 6 * 1024 * 1024;
+
+/// Plafond strict en octets pour la réponse de `/artifacts` (`64 KiB`).
 pub const MAX_ARTIFACT_RECEIPT_BYTES: usize = 65_536;
 
-/// Plafond strict en octets JSON canoniques pour `POST /events` (`8 KiB`).
-pub const MAX_EVENT_REQUEST_BYTES: usize = 8_192;
+/// Plafond strict en octets JSON pour `POST /events` (`16 KiB`, `OpenAPI` v2).
+pub const MAX_EVENT_REQUEST_BYTES: usize = 16 * 1024;
 
-/// Plafond strict en octets pour le blob d'un checkpoint suspendu (`1 MiB`).
-pub const MAX_CHECKPOINT_BLOB_BYTES: usize = 1_048_576;
+/// Nombre maximal de compteurs numériques autorisés sur `POST /events`.
+pub const MAX_EVENT_COUNTERS: usize = 8;
 
-/// Plafond strict en octets JSON canoniques pour `POST /checkpoint` (`1.5 MiB`).
-pub const MAX_CHECKPOINT_REQUEST_BYTES: usize = 1_572_864;
+/// Plafond strict en octets bruts pour le blob d'un checkpoint suspendu (`256 KiB`, `OpenAPI` v2).
+pub const MAX_CHECKPOINT_BLOB_BYTES: usize = 256 * 1024;
 
-/// Plafond strict en octets pour la réponse `POST /resume-context` (`1.5 MiB`).
-pub const MAX_RESUME_CONTEXT_BYTES: usize = 1_572_864;
+/// Plafond encodé Base64 pour [`MAX_CHECKPOINT_BLOB_BYTES`] (`349 528` octets, `OpenAPI` v2).
+pub const MAX_CHECKPOINT_BASE64_BYTES: usize = 349_528;
 
-/// Plafond strict en octets pour les appels vers le Tool Proxy `C15` (`256 KiB`).
+/// Plafond strict en octets JSON pour `POST /checkpoint` (`512 KiB`, `OpenAPI` v2).
+pub const MAX_CHECKPOINT_REQUEST_BYTES: usize = 512 * 1024;
+
+/// Plafond strict en octets JSON pour `POST /resume-context` requête (`16 KiB`, `OpenAPI` v2).
+pub const MAX_RESUME_CONTEXT_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Plafond strict en octets pour la réponse `POST /resume-context` (`512 KiB`).
+pub const MAX_RESUME_CONTEXT_BYTES: usize = 512 * 1024;
+
+/// Plafond strict en octets pour les appels `POST /tool-proxy/execute` (`256 KiB`, `OpenAPI` v2).
 pub const MAX_TOOL_PROXY_BYTES: usize = 256 * 1024;
 
-/// Rôle fermé d'un message transmis au relais LLM `C14`.
+/// Plafond strict en octets JSON canoniques pour `action_payload` (`64 KiB`, `OpenAPI` v2).
+pub const MAX_ACTION_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Type fermé d'artefact déposé vers `POST /internal/v1/worker-missions/artifacts` (`C07`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LlmMessageRole {
-    /// Consigne système non secrète.
-    System,
-    /// Invite utilisateur / contexte de tâche.
-    User,
-    /// Réponse précédente de l'assistant.
-    Assistant,
+pub enum ArtifactKind {
+    /// Rapport synthétique ou d'analyse.
+    Report,
+    /// Correctif / patch diff.
+    Patch,
+    /// Résumé borné de journaux d'exécution.
+    LogSummary,
+    /// Extrait de jeu de données structuré.
+    DatasetExtract,
+    /// Capture ou extraction Web sourcée.
+    WebCapture,
 }
 
-/// Message fermé transmis dans une requête `POST /internal/v1/worker-missions/llm-relay`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LlmRelayMessage {
-    /// Rôle fermé du message.
-    pub role: LlmMessageRole,
-    /// Contenu textuel non vide (`1..=65 536` caractères).
-    #[serde(deserialize_with = "deserialize_llm_message_content")]
-    pub content: String,
+impl ArtifactKind {
+    /// Parse un libellé `snake_case` fermé.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::ConfigValidation`] si la valeur est hors catalogue.
+    pub fn parse_str(raw: &str) -> Result<Self, BootstrapError> {
+        match raw {
+            "report" => Ok(Self::Report),
+            "patch" => Ok(Self::Patch),
+            "log_summary" => Ok(Self::LogSummary),
+            "dataset_extract" => Ok(Self::DatasetExtract),
+            "web_capture" => Ok(Self::WebCapture),
+            other => Err(BootstrapError::ConfigValidation {
+                reason: format!(
+                    "artifact_kind '{other}' invalide (attendu report|patch|log_summary|dataset_extract|web_capture)"
+                ),
+            }),
+        }
+    }
 }
 
-/// Raison de fin fermée retournée par le relais LLM `C14`.
+/// Statut fermé du scan antivirus / quarantaine `C07` retourné par `POST /artifacts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmFinishReason {
-    /// Fin naturelle du modèle.
-    Stop,
-    /// Plafond `max_output_tokens` atteint.
-    Length,
-    /// Filtrage de contenu appliqué.
-    ContentFilter,
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ArtifactScanStatus {
+    /// Artefact sain vérifié.
+    Clean,
+    /// Signature malveillante détectée.
+    Infected,
+    /// Maintenu en quarantaine `C07`.
+    Quarantined,
 }
 
-/// Reçu technique d'usage `C11` retourné par le relais LLM `C14` (`engine-api-v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Provenance optionnelle et fermée d'un artefact (`POST /internal/v1/worker-missions/artifacts`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkerLlmUsageReceipt {
-    /// Identifiant immuable du reçu d'usage (`1..=128` ASCII `[!-~]`).
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub receipt_id: String,
-    /// Identifiant effectif du modèle exécuté par `C14` (`1..=128`).
-    #[serde(deserialize_with = "deserialize_non_blank_128")]
-    pub model_id: String,
-    /// Jetons d'entrée consommés.
-    pub input_tokens: u64,
-    /// Jetons de sortie générés.
-    pub output_tokens: u64,
-    /// Durée d'inférence en millisecondes.
-    pub duration_ms: u64,
-    /// Coût technique optionnel en micro-USD.
+pub struct ArtifactProvenance {
+    /// URL HTTPS sans query string, fragment ni caractères de contrôle (`<= 512`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_microusd: Option<u64>,
+    pub source_url: Option<String>,
+    /// Horodatage RFC 3339 complet avec fuseau horaire ou `Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    /// Empreinte `sha256:<64hex>` de la source originale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
 }
 
-/// Alias canonique du reçu d'usage `C11` retourné par `/llm-relay`.
-pub type UsageReceipt = WorkerLlmUsageReceipt;
+impl ArtifactProvenance {
+    /// Valide les bornes et formats `OpenAPI` v2 de la provenance.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ viole le schéma fermé.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if let Some(ref url) = self.source_url {
+            validate_provenance_source_url(url)?;
+        }
+        if let Some(ref fetched_at) = self.fetched_at {
+            if !fetched_at.contains('T') && !fetched_at.contains('t') {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "provenance.fetched_at exige un horodatage RFC 3339 complet",
+                    ),
+                });
+            }
+            DateTime::parse_from_rfc3339(fetched_at).map_err(|_| {
+                BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "provenance.fetched_at invalide (RFC 3339 avec fuseau horaire requis)",
+                    ),
+                }
+            })?;
+        }
+        if let Some(ref digest) = self.source_digest {
+            parse_prefixed_sha256(digest).map_err(|reason| BootstrapError::IntegrityViolation {
+                reason: format!("provenance.source_digest invalide : {reason}"),
+            })?;
+        }
+        Ok(())
+    }
+}
 
-/// Requête fermée pour `POST /internal/v1/worker-missions/llm-relay`.
+/// Requête fermée pour `POST /internal/v1/worker-missions/artifacts` (`aifm.worker.artifact.submit.v2`).
+///
+/// Plafond inline strict : `4 MiB` bruts (`content_base64 <= 5 592 408` octets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkerLlmRelayRequest {
-    /// Identifiant de contrat (`aifm.worker-llm-relay-request.v2`).
+pub struct WorkerArtifactRequest {
+    /// Identifiant de contrat (`aifm.worker.artifact.submit.v2`).
     pub schema_version: String,
     /// UUID canonique de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
@@ -199,210 +266,49 @@ pub struct WorkerLlmRelayRequest {
     /// UUID canonique de la tentative.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// Identifiant de l'étape d'exécution (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`).
+    /// Identifiant de l'étape productrice (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     #[serde(deserialize_with = "deserialize_step_id")]
     pub step_id: String,
-    /// Clé d'idempotence déterministe (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`).
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub idempotency_key: String,
-    /// Indication logique de modèle demandée (`1..=128` caractères).
-    #[serde(deserialize_with = "deserialize_non_blank_128")]
-    pub model_hint: String,
-    /// Messages de conversation (`1..=128`).
-    #[serde(deserialize_with = "deserialize_llm_messages")]
-    pub messages: Vec<LlmRelayMessage>,
-    /// Plafond de jetons de sortie (`1..=131 072`).
-    #[serde(deserialize_with = "deserialize_max_output_tokens")]
-    pub max_output_tokens: u32,
-    /// Drapeau explicite de souveraineté (`false` interdit tout relais externe).
-    pub allow_external: bool,
+    /// Nature fermée de l'artefact (`report`, `patch`, `log_summary`, `dataset_extract`, `web_capture`).
+    pub artifact_kind: ArtifactKind,
+    /// Nom de fichier sûr (`^(?!.*\.\.)[A-Za-z0-9._ -]{1,128}$`).
+    #[serde(deserialize_with = "deserialize_artifact_filename")]
+    pub filename: String,
+    /// Type MIME fermé (`text/plain`, `text/markdown`, `application/json`, `application/pdf`, `text/x-diff`).
+    #[serde(deserialize_with = "deserialize_artifact_mime_type")]
+    pub mime_type: String,
+    /// Empreinte `sha256:<64hex>` des octets bruts décodés.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub sha256: String,
+    /// Contenu brut encodé en Base64 standard (`1..=5 592 408`).
+    pub content_base64: String,
+    /// Provenance optionnelle auditée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ArtifactProvenance>,
 }
 
-impl WorkerLlmRelayRequest {
-    /// Construit et valide une requête fermée `/llm-relay`.
+/// Alias `OpenAPI` canonique de [`WorkerArtifactRequest`].
+pub type SubmitArtifactRequest = WorkerArtifactRequest;
+
+impl WorkerArtifactRequest {
+    /// Construit une requête `/artifacts` en calculant le SHA-256 exact sur `raw_bytes` (`<= 4 MiB`).
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::IntegrityViolation`]
-    /// si un champ viole les bornes fermées.
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `raw_bytes` est vide ou dépasse `4 MiB`,
+    /// ou si un champ viole les bornes fermées `OpenAPI` v2.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Contrat fermé aifm.worker-llm-relay-request.v2 à 8 paramètres métier"
+        reason = "Contrat fermé SubmitArtifactRequest OpenAPI v2"
     )]
     pub fn new(
         mission_id: Uuid,
         attempt_id: Uuid,
         step_id: String,
-        idempotency_key: String,
-        model_hint: String,
-        messages: Vec<LlmRelayMessage>,
-        max_output_tokens: u32,
-        allow_external: bool,
-    ) -> Result<Self, BootstrapError> {
-        let req = Self {
-            schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
-            mission_id: mission_id.hyphenated().to_string(),
-            attempt_id: attempt_id.hyphenated().to_string(),
-            step_id,
-            idempotency_key,
-            model_hint,
-            messages,
-            max_output_tokens,
-            allow_external,
-        };
-        req.validate()?;
-        Ok(req)
-    }
-
-    /// Valide les bornes et la taille sérialisée `<= 256 KiB` de la requête.
-    ///
-    /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation de schéma ou de taille.
-    pub fn validate(&self) -> Result<(), BootstrapError> {
-        if self.schema_version != SCHEMA_LLM_RELAY_REQUEST_V2 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "schema_version llm-relay inattendu '{}' (attendu '{SCHEMA_LLM_RELAY_REQUEST_V2}')",
-                    self.schema_version
-                ),
-            });
-        }
-        validate_step_identifier(&self.step_id, "step_id")?;
-        validate_step_identifier(&self.idempotency_key, "idempotency_key")?;
-        validate_non_blank_bounded(&self.model_hint, "model_hint", 128)?;
-        if self.messages.is_empty() || self.messages.len() > MAX_LLM_MESSAGES {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "messages llm-relay hors bornes ({} éléments, 1..={MAX_LLM_MESSAGES})",
-                    self.messages.len()
-                ),
-            });
-        }
-        for msg in &self.messages {
-            validate_llm_content(&msg.content)?;
-        }
-        if self.max_output_tokens == 0 || self.max_output_tokens > MAX_LLM_OUTPUT_TOKENS {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "max_output_tokens hors bornes ({}, 1..={MAX_LLM_OUTPUT_TOKENS})",
-                    self.max_output_tokens
-                ),
-            });
-        }
-        let _ = encode_bounded_request_with_limit(self, MAX_LLM_RELAY_REQUEST_BYTES)?;
-        Ok(())
-    }
-}
-
-/// Réponse fermée retournée par `POST /internal/v1/worker-missions/llm-relay`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerLlmRelayResponse {
-    /// Identifiant de contrat (`aifm.worker-llm-relay-response.v2`).
-    pub schema_version: String,
-    /// UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Identifiant d'étape corrélé.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub step_id: String,
-    /// Clé d'idempotence corrélée.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub idempotency_key: String,
-    /// Sortie assistant produite côté `C14` (`1..=131 072` caractères).
-    #[serde(deserialize_with = "deserialize_assistant_output")]
-    pub assistant_output: String,
-    /// Raison de fin fermée.
-    pub finish_reason: LlmFinishReason,
-    /// Reçu technique d'usage `C11`.
-    pub usage: WorkerLlmUsageReceipt,
-}
-
-/// Métadonnées fermées associées à un artefact structuré déposé dans `C07`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerArtifactMetadata {
-    /// Type de mission productrice.
-    pub mission_kind: MissionKind,
-    /// Identifiant de l'étape productrice.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub step_id: String,
-    /// Références sources auditées (`0..=128` entrées de `1..=512` caractères).
-    #[serde(deserialize_with = "deserialize_source_refs")]
-    pub source_refs: Vec<String>,
-}
-
-impl WorkerArtifactMetadata {
-    /// Valide les bornes des métadonnées d'artefact.
-    ///
-    /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si `step_id` ou `source_refs` sortent des bornes.
-    pub fn validate(&self) -> Result<(), BootstrapError> {
-        validate_step_identifier(&self.step_id, "metadata.step_id")?;
-        if self.source_refs.len() > 128 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "metadata.source_refs dépasse 128 entrées ({})",
-                    self.source_refs.len()
-                ),
-            });
-        }
-        for src in &self.source_refs {
-            validate_non_blank_bounded(src, "metadata.source_refs[]", 512)?;
-        }
-        Ok(())
-    }
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/artifacts` (jusqu'à `16 MiB` utiles).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerArtifactRequest {
-    /// Identifiant de contrat (`aifm.worker-artifact-request.v2`).
-    pub schema_version: String,
-    /// UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// UUID déterministe de l'artefact.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub artifact_id: String,
-    /// Clé d'idempotence déterministe.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub idempotency_key: String,
-    /// Type MIME fermé (ex. `application/json`, `text/markdown`, `text/x-diff`).
-    #[serde(deserialize_with = "deserialize_content_type")]
-    pub content_type: String,
-    /// Empreinte `sha256:<64hex>` des octets bruts décodés.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub sha256: String,
-    /// Longueur exacte en octets bruts (`1..=16 MiB`).
-    #[serde(deserialize_with = "deserialize_artifact_byte_len")]
-    pub byte_len: u64,
-    /// Contenu brut encodé en Base64 standard avec padding.
-    pub content_base64: String,
-    /// Métadonnées fermées d'origine et d'étape.
-    pub metadata: WorkerArtifactMetadata,
-}
-
-impl WorkerArtifactRequest {
-    /// Construit une requête `/artifacts` en calculant le SHA-256 exact sur `raw_bytes`.
-    ///
-    /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si `raw_bytes` est vide ou dépasse `16 MiB`,
-    /// ou si un champ viole les bornes fermées.
-    pub fn new(
-        mission_id: Uuid,
-        attempt_id: Uuid,
-        artifact_id: Uuid,
-        idempotency_key: String,
-        content_type: String,
+        artifact_kind: ArtifactKind,
+        filename: String,
+        mime_type: String,
         raw_bytes: &[u8],
-        metadata: WorkerArtifactMetadata,
+        provenance: Option<ArtifactProvenance>,
     ) -> Result<Self, BootstrapError> {
         if raw_bytes.is_empty() || raw_bytes.len() > MAX_ARTIFACT_PAYLOAD_BYTES {
             return Err(BootstrapError::IntegrityViolation {
@@ -412,29 +318,25 @@ impl WorkerArtifactRequest {
                 ),
             });
         }
-        let byte_len =
-            u64::try_from(raw_bytes.len()).map_err(|_| BootstrapError::IntegrityViolation {
-                reason: String::from("taille d'artefact hors plage u64"),
-            })?;
         let sha256 = prefixed_sha256(raw_bytes);
         let content_base64 = BASE64_STANDARD.encode(raw_bytes);
         let req = Self {
             schema_version: String::from(SCHEMA_ARTIFACT_REQUEST_V2),
             mission_id: mission_id.hyphenated().to_string(),
             attempt_id: attempt_id.hyphenated().to_string(),
-            artifact_id: artifact_id.hyphenated().to_string(),
-            idempotency_key,
-            content_type,
+            step_id,
+            artifact_kind,
+            filename,
+            mime_type,
             sha256,
-            byte_len,
             content_base64,
-            metadata,
+            provenance,
         };
         let _ = req.validate_and_decode_bytes()?;
         Ok(req)
     }
 
-    /// Décode `content_base64`, vérifie `byte_len`, `sha256` et les bornes fermées.
+    /// Décode `content_base64`, vérifie `sha256`, la provenance et les bornes `OpenAPI` v2.
     ///
     /// # Errors
     /// Retourne [`BootstrapError::IntegrityViolation`] en cas d'écart ou de dépassement de taille.
@@ -447,17 +349,16 @@ impl WorkerArtifactRequest {
                 ),
             });
         }
-        validate_step_identifier(&self.idempotency_key, "idempotency_key")?;
-        validate_content_type(&self.content_type).map_err(|reason| {
-            BootstrapError::IntegrityViolation {
-                reason: format!("content_type artefact invalide : {reason}"),
-            }
-        })?;
-        self.metadata.validate()?;
+        validate_step_identifier(&self.step_id, "step_id")?;
+        validate_artifact_filename(&self.filename)?;
+        validate_artifact_mime_type(&self.mime_type)?;
+        if let Some(ref prov) = self.provenance {
+            prov.validate()?;
+        }
         if self.content_base64.is_empty() || self.content_base64.len() > MAX_ARTIFACT_BASE64_BYTES {
             return Err(BootstrapError::IntegrityViolation {
                 reason: format!(
-                    "content_base64 artefact hors bornes ({} octets)",
+                    "content_base64 artefact hors bornes ({} octets, max {MAX_ARTIFACT_BASE64_BYTES})",
                     self.content_base64.len()
                 ),
             });
@@ -475,15 +376,6 @@ impl WorkerArtifactRequest {
                 ),
             });
         }
-        if u64::try_from(raw.len()).unwrap_or(u64::MAX) != self.byte_len {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "byte_len artefact divergent : déclaré {}, réel {}",
-                    self.byte_len,
-                    raw.len()
-                ),
-            });
-        }
         let computed = prefixed_sha256(&raw);
         if computed != self.sha256 {
             return Err(BootstrapError::IntegrityViolation {
@@ -493,204 +385,145 @@ impl WorkerArtifactRequest {
                 ),
             });
         }
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_ARTIFACT_REQUEST_BYTES)?;
         Ok(raw)
     }
 }
 
-/// Requête fermée pour `POST /internal/v1/worker-missions/artifacts/read` (réconciliation).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerArtifactReadRequest {
-    /// Identifiant de contrat (`aifm.worker-artifact-read.v2`).
-    pub schema_version: String,
-    /// UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// UUID de l'artefact recherché.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub artifact_id: String,
-    /// Clé d'idempotence liée.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub idempotency_key: String,
-}
-
-impl WorkerArtifactReadRequest {
-    /// Construit une requête `/artifacts/read` fermée.
-    #[must_use]
-    pub fn new(
-        mission_id: Uuid,
-        attempt_id: Uuid,
-        artifact_id: Uuid,
-        idempotency_key: String,
-    ) -> Self {
-        Self {
-            schema_version: String::from(SCHEMA_ARTIFACT_READ_REQUEST_V2),
-            mission_id: mission_id.hyphenated().to_string(),
-            attempt_id: attempt_id.hyphenated().to_string(),
-            artifact_id: artifact_id.hyphenated().to_string(),
-            idempotency_key,
-        }
-    }
-}
-
-/// Reçu durable retourné par `/artifacts` et `/artifacts/read`.
+/// Reçu durable retourné par `POST /internal/v1/worker-missions/artifacts` (`201` ou `200` idempotent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerArtifactReceipt {
-    /// Identifiant de contrat (`aifm.worker-artifact-receipt.v2`).
+    /// Identifiant de contrat (`aifm.worker.artifact.v2`).
     pub schema_version: String,
-    /// Statut nominal attendu (`"WORKER_ARTIFACT_RECORDED"`).
-    pub status: String,
-    /// UUID de la mission.
+    /// UUID de corrélation retourné par C12.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
+    pub correlation_id: String,
     /// UUID de l'artefact enregistré.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub artifact_id: String,
-    /// Clé d'idempotence corrélée.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub idempotency_key: String,
-    /// Type MIME enregistré.
-    #[serde(deserialize_with = "deserialize_content_type")]
-    pub content_type: String,
+    /// UUID documentaire `C07` attribué.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub doc_id: String,
     /// Empreinte SHA-256 enregistrée côté `C07`.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
     pub sha256: String,
-    /// Longueur en octets bruts enregistrée.
+    /// Longueur vérifiée en octets bruts (`>= 1`).
     #[serde(deserialize_with = "deserialize_artifact_byte_len")]
-    pub byte_len: u64,
-    /// Référence de quarantaine `C07` attribuée.
-    #[serde(deserialize_with = "deserialize_non_blank_id")]
-    pub quarantine_ref: String,
-    /// Horodatage Unix serveur en secondes (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_i64")]
-    pub recorded_at: i64,
-    /// Métadonnées fermées conservées.
-    pub metadata: WorkerArtifactMetadata,
+    pub byte_length: u64,
+    /// Résultat du scan antivirus (`CLEAN`, `INFECTED`, `QUARANTINED`).
+    pub scan_status: ArtifactScanStatus,
+    /// Indique si l'artefact est placé en quarantaine `C07`.
+    pub quarantined: bool,
 }
 
-/// Statut fermé d'un jalon d'exécution publié vers `POST /internal/v1/worker-missions/events`.
+/// Alias `OpenAPI` canonique de [`WorkerArtifactReceipt`].
+pub type SubmitArtifactResponse = WorkerArtifactReceipt;
+
+/// Type fermé d'événement jalon publié vers `POST /internal/v1/worker-missions/events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerEventStatus {
-    /// Exécution démarrée après `/claim-start`.
-    Started,
-    /// Étape en cours.
-    Running,
-    /// Suspension propre en attente d'approbation humaine (`GuardPort v1.1`).
-    WaitingHumanApproval,
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkerEventKind {
+    /// Étape démarrée.
+    StepStarted,
+    /// Progression intermédiaire d'étape.
+    StepProgress,
+    /// Étape terminée.
+    StepCompleted,
+    /// Checkpoint sauvegardé sur C12.
+    CheckpointSaved,
+    /// Approbation humaine requise (`approval_request_id` obligatoire).
+    ApprovalRequired,
     /// Reprise engagée sur Pod 2.
     Resumed,
+    /// Artefact déposé dans `C07`.
+    ArtifactStored,
     /// Exécution terminée avec succès.
-    Completed,
-    /// Exécution arrêtée sur refus d'approbation humaine (`0` effet externe).
-    Denied,
-    /// Exécution arrêtée sur révocation (`0` effet externe).
-    Revoked,
-    /// Échec terminal borné.
-    Failed,
+    RunCompleted,
+    /// Exécution terminée en échec.
+    RunFailed,
+    /// Exécution interrompue sur révocation.
+    RunRevoked,
 }
 
-/// Compteurs bornés inclus dans un événement jalon `/events`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerEventCounters {
-    /// Étapes achevées.
-    pub steps_completed: u64,
-    /// Nombre total d'étapes connues.
-    pub steps_total: u64,
-    /// Nombre d'appels LLM effectués (relais `C14` ou local).
-    pub llm_calls: u64,
-    /// Nombre d'artefacts déposés dans `C07`.
-    pub artifacts_deposited: u64,
-    /// Nombre d'appels outils exécutés.
-    pub tool_calls: u64,
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/events` (`<= 8 KiB`, zéro secret).
+/// Requête fermée pour `POST /internal/v1/worker-missions/events` (`aifm.worker.event.publish.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerEventRequest {
-    /// Identifiant de contrat (`aifm.worker-event-request.v2`).
+    /// Identifiant de contrat (`aifm.worker.event.publish.v2`).
     pub schema_version: String,
-    /// UUID de la mission.
+    /// UUID canonique de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
-    /// UUID de la tentative.
+    /// UUID canonique de la tentative.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// Type de mission.
-    pub mission_kind: MissionKind,
     /// Numéro de séquence monotone (`>= 1`).
     #[serde(deserialize_with = "deserialize_positive_u64")]
-    pub event_seq: u64,
-    /// Phase d'exécution bornée (`^[a-z0-9][a-z0-9._-]{0,63}$`).
-    #[serde(deserialize_with = "deserialize_event_phase")]
-    pub phase: String,
-    /// Identifiant de l'étape courante.
+    pub sequence: u64,
+    /// Type d'événement fermé (`STEP_STARTED`, `STEP_PROGRESS`, etc.).
+    pub event_kind: WorkerEventKind,
+    /// Identifiant de l'étape courante (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     #[serde(deserialize_with = "deserialize_step_id")]
     pub step_id: String,
+    /// Statut borné (`^[A-Za-z0-9._-]{1,64}$`).
+    #[serde(deserialize_with = "deserialize_event_status")]
+    pub status: String,
     /// Pourcentage d'avancement (`0..=100`).
-    #[serde(deserialize_with = "deserialize_progress_pct")]
-    pub progress_pct: u8,
-    /// Statut fermé du jalon.
-    pub status: WorkerEventStatus,
-    /// Compteurs d'exécution bornés.
-    pub counters: WorkerEventCounters,
-    /// Libellé court expurgé optionnel (`1..=256`, sans secret ni payload privé brut).
+    #[serde(deserialize_with = "deserialize_progress_percent")]
+    pub progress_percent: u8,
+    /// Identifiant `approval_request_id` corrélé (`appr_v1_<32hex>` ou UUID non-nil), obligatoire si `APPROVAL_REQUIRED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    pub approval_request_id: Option<String>,
+    /// Compteurs numériques bornés (`<= 8` clés `^[a-z][a-z0-9_]{0,31}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<BTreeMap<String, u64>>,
 }
 
+/// Alias `OpenAPI` canonique de [`WorkerEventRequest`].
+pub type PublishWorkerEventRequest = WorkerEventRequest;
+
 impl WorkerEventRequest {
-    /// Construit, expurge et borne (`<= 8 KiB`) un événement jalon pour `/events`.
+    /// Construit et valide un événement jalon fermé pour `POST /internal/v1/worker-missions/events`.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si un secret/payload brut est détecté ou
-    /// si la taille dépasse `8 KiB`.
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ viole les bornes ou la limite `16 KiB`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Contrat fermé aifm.worker-event-request.v2"
+        reason = "Contrat fermé PublishWorkerEventRequest OpenAPI v2"
     )]
     pub fn new(
         mission_id: Uuid,
         attempt_id: Uuid,
-        mission_kind: MissionKind,
-        event_seq: u64,
-        phase: String,
+        sequence: u64,
+        event_kind: WorkerEventKind,
         step_id: String,
-        progress_pct: u8,
-        status: WorkerEventStatus,
-        counters: WorkerEventCounters,
-        message: Option<String>,
+        status: String,
+        progress_percent: u8,
+        approval_request_id: Option<String>,
+        counters: Option<BTreeMap<String, u64>>,
     ) -> Result<Self, BootstrapError> {
         let req = Self {
             schema_version: String::from(SCHEMA_EVENT_REQUEST_V2),
             mission_id: mission_id.hyphenated().to_string(),
             attempt_id: attempt_id.hyphenated().to_string(),
-            mission_kind,
-            event_seq,
-            phase,
+            sequence,
+            event_kind,
             step_id,
-            progress_pct,
             status,
+            progress_percent,
+            approval_request_id,
             counters,
-            message,
         };
         req.validate()?;
         Ok(req)
     }
 
-    /// Valide les bornes, l'absence de secrets/données privées brutes et la limite `<= 8 KiB`.
+    /// Valide les bornes, la présence obligatoire de `approval_request_id` sur `APPROVAL_REQUIRED`,
+    /// les compteurs et la limite `<= 16 KiB`.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de secret détecté ou de hors-bornes.
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation de contrat.
     pub fn validate(&self) -> Result<(), BootstrapError> {
         if self.schema_version != SCHEMA_EVENT_REQUEST_V2 {
             return Err(BootstrapError::IntegrityViolation {
@@ -700,51 +533,96 @@ impl WorkerEventRequest {
                 ),
             });
         }
-        if self.event_seq == 0 {
+        if self.sequence == 0 || i64::try_from(self.sequence).is_err() {
             return Err(BootstrapError::IntegrityViolation {
-                reason: String::from("event_seq doit être >= 1"),
+                reason: String::from("sequence event doit être compris entre 1 et i64::MAX"),
             });
         }
-        validate_event_phase(&self.phase).map_err(|reason| BootstrapError::IntegrityViolation {
-            reason: format!("phase event invalide : {reason}"),
-        })?;
         validate_step_identifier(&self.step_id, "step_id")?;
-        if self.progress_pct > 100 {
+        validate_event_status(&self.status)?;
+        if self.progress_percent > 100 {
             return Err(BootstrapError::IntegrityViolation {
-                reason: format!("progress_pct hors bornes ({} > 100)", self.progress_pct),
+                reason: format!(
+                    "progress_percent hors bornes ({} > 100)",
+                    self.progress_percent
+                ),
             });
         }
-        if let Some(ref msg) = self.message {
-            validate_scrubbed_event_text("message", msg, 256)?;
+        match &self.approval_request_id {
+            Some(req_id) => validate_approval_request_id(req_id, "approval_request_id")?,
+            None if self.event_kind == WorkerEventKind::ApprovalRequired => {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from("event_kind=APPROVAL_REQUIRED exige approval_request_id"),
+                });
+            }
+            None => {}
         }
-        let _ = encode_bounded_request_with_limit(self, MAX_EVENT_REQUEST_BYTES)?;
+        if let Some(ref counters) = self.counters {
+            if counters.len() > MAX_EVENT_COUNTERS {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!(
+                        "counters dépasse le maximum de {MAX_EVENT_COUNTERS} entrées ({})",
+                        counters.len()
+                    ),
+                });
+            }
+            for key in counters.keys() {
+                validate_counter_key(key)?;
+            }
+        }
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_EVENT_REQUEST_BYTES)?;
         Ok(())
     }
 }
 
-/// Reçu retourné par `POST /internal/v1/worker-missions/events`.
+/// Reçu retourné par `POST /internal/v1/worker-missions/events` (`aifm.worker.event.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerEventReceipt {
-    /// Identifiant de contrat (`aifm.worker-event-receipt.v2`).
+    /// Identifiant de contrat (`aifm.worker.event.v2`).
     pub schema_version: String,
-    /// Statut nominal (`"WORKER_EVENT_RECORDED"`).
-    pub status: String,
-    /// UUID de la mission.
+    /// UUID de corrélation retourné par C12.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de la tentative.
+    pub correlation_id: String,
+    /// UUID attribué à l'événement enregistré.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Séquence confirmée.
+    pub event_id: String,
+    /// Numéro de séquence confirmé (`>= 1`).
     #[serde(deserialize_with = "deserialize_positive_u64")]
-    pub event_seq: u64,
-    /// Horodatage Unix serveur en secondes (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_i64")]
-    pub recorded_at: i64,
+    pub sequence: u64,
+    /// Toujours `true`.
+    pub accepted: bool,
 }
 
-/// Contenu structuré sérialisé dans `checkpoint_blob` avant arrêt du Pod 1 sur `require_approval`.
+/// Alias `OpenAPI` canonique de [`WorkerEventReceipt`].
+pub type PublishWorkerEventResponse = WorkerEventReceipt;
+
+/// État fermé d'un checkpoint sauvegardé sur `POST /internal/v1/worker-missions/checkpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CheckpointState {
+    /// Suspension en attente de décision humaine (`GuardPort v1.1 / C15`), libération Pod 1.
+    WaitingHumanApproval,
+    /// Pause transitoire réessayable (sans aucun champ d'approbation).
+    PausedRetryable,
+}
+
+impl CheckpointState {
+    /// Représentation canonique `OpenAPI`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingHumanApproval => CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL,
+            Self::PausedRetryable => CHECKPOINT_STATE_PAUSED_RETRYABLE,
+        }
+    }
+}
+
+/// Contenu structuré sérialisé dans `checkpoint_payload_b64` avant arrêt du Pod 1 sur `require_approval`.
+///
+/// Conserve explicitement les **trois identifiants distincts corrélés** (`approval_request_id`
+/// `appr_v1_<32hex>`, `action_id` UUID C15, `previous_evaluation_id` Phase 1 `ai-guard`) sans
+/// jamais présumer leur égalité.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuspendedCheckpointBlob {
@@ -766,16 +644,26 @@ pub struct SuspendedCheckpointBlob {
     /// Identifiant d'étape suspendue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
-    /// Identifiant d'évaluation / demande d'approbation `GuardPort v1.1`.
-    #[serde(deserialize_with = "deserialize_printable_token")]
+    /// Identifiant `approval_request_id` issu d'`ai-guard` Phase 1 (`appr_v1_<32hex>` ou UUID non-nil).
     pub approval_request_id: String,
-    /// UUID de l'action en attente d'approbation.
+    /// UUID de l'action C15 soumise à `ai-guard` Phase 1.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub action_id: String,
+    /// Identifiant `evaluation_id` retourné par `ai-guard` Phase 1 (strictement distinct de `action_id` et `approval_request_id`).
+    pub previous_evaluation_id: String,
     /// Digest canonique `sha256:<64hex>` de l'intention d'action.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Verbe d'action expurgé (ex. `connector.send_email`).
+    pub action_canonical_digest: String,
+    /// Digest d'approbation canonique optionnel renvoyé par `ai-guard` Phase 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_approval_digest: Option<String>,
+    /// Horodatage Unix d'expiration en secondes émis par `ai-guard` Phase 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<i64>,
+    /// Identifiant fermé du connecteur C15 cible (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    /// Verbe d'action expurgé (ex. `erp.order_calibration`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_verb: Option<String>,
     /// Périmètre cible normalisé sans secret.
@@ -794,11 +682,11 @@ fn default_checkpoint_blob_schema() -> String {
 }
 
 impl SuspendedCheckpointBlob {
-    /// Sérialise ce blob en JSON ASCII canonique et retourne `(blob_str, sha256)`.
+    /// Sérialise ce blob en JSON canonique (`<= 256 KiB`) et retourne `(payload_b64, checkpoint_digest)`.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si la taille dépasse `1 MiB`.
-    pub fn to_canonical_json_with_sha256(&self) -> Result<(String, String), BootstrapError> {
+    /// Retourne [`BootstrapError::IntegrityViolation`] si la taille dépasse `256 KiB`.
+    pub fn to_canonical_b64_with_digest(&self) -> Result<(String, String), BootstrapError> {
         let value =
             serde_json::to_value(self).map_err(|err| BootstrapError::IntegrityViolation {
                 reason: format!("sérialisation checkpoint_blob impossible : {err}"),
@@ -812,298 +700,452 @@ impl SuspendedCheckpointBlob {
                 ),
             });
         }
-        let sha = prefixed_sha256(&bytes);
-        let text = String::from_utf8(bytes).map_err(|err| BootstrapError::IntegrityViolation {
-            reason: format!("checkpoint_blob non UTF-8 : {err}"),
-        })?;
-        Ok((text, sha))
+        let digest = prefixed_sha256(&bytes);
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        if b64.len() > MAX_CHECKPOINT_BASE64_BYTES {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "checkpoint_payload_b64 dépasse {MAX_CHECKPOINT_BASE64_BYTES} octets"
+                ),
+            });
+        }
+        Ok((b64, digest))
     }
 }
 
-/// Requête fermée pour `POST /internal/v1/worker-missions/checkpoint`.
+/// Requête fermée pour `POST /internal/v1/worker-missions/checkpoint` (`aifm.worker.checkpoint.save.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCheckpointRequest {
-    /// Identifiant de contrat (`aifm.worker-checkpoint-request.v2`).
+    /// Identifiant de contrat (`aifm.worker.checkpoint.save.v2`).
     pub schema_version: String,
-    /// UUID de la mission.
+    /// UUID canonique de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
-    /// UUID de la tentative Pod 1.
+    /// UUID canonique de la tentative Pod 1.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// UUID de l'acquittement durable.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub acknowledgement_id: String,
-    /// UUID de la réclamation `/claim-start`.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub claim_id: String,
-    /// État suspendu attendu (`"WAITING_HUMAN_APPROVAL"`).
-    #[serde(deserialize_with = "deserialize_waiting_approval_state")]
-    pub state: String,
-    /// Identifiant de demande d'approbation `GuardPort v1.1`.
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub approval_request_id: String,
-    /// UUID de l'action suspendue.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub action_id: String,
-    /// Digest canonique `sha256:<64hex>` de l'intention d'action.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Identifiant d'étape suspendue.
+    /// Identifiant de l'étape suspendue (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     #[serde(deserialize_with = "deserialize_step_id")]
     pub step_id: String,
-    /// Blob sérialisé du checkpoint (`<= 1 MiB`).
-    pub checkpoint_blob: String,
-    /// Empreinte `sha256:<64hex>` sur les octets exacts de `checkpoint_blob`.
+    /// État fermé (`WAITING_HUMAN_APPROVAL` ou `PAUSED_RETRYABLE`).
+    pub checkpoint_state: CheckpointState,
+    /// Empreinte `sha256:<64hex>` sur les octets bruts décodés de `checkpoint_payload_b64`.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
+    pub checkpoint_digest: String,
+    /// Octets du checkpoint encodés en Base64 standard (`1..=349 528`, décodés `<= 256 KiB`).
+    pub checkpoint_payload_b64: String,
+    /// Identifiant `approval_request_id` (`appr_v1_<32hex>` ou UUID non-nil == `action_id`) — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_request_id: Option<String>,
+    /// UUID de l'action C15 — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    /// Identifiant `evaluation_id` Phase 1 `ai-guard` (distinct de `action_id` et `approval_request_id`) — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_evaluation_id: Option<String>,
+    /// Digest canonique `sha256:<64hex>` de l'action — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_canonical_digest: Option<String>,
+    /// Digest d'approbation canonique renvoyé par `ai-guard` Phase 1 — optionnel si `WAITING_HUMAN_APPROVAL`, interdit si `PAUSED_RETRYABLE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_approval_digest: Option<String>,
+    /// Horodatage Unix d'expiration (secondes, `>= 1`) émis par `ai-guard` Phase 1 — optionnel si `WAITING_HUMAN_APPROVAL`, interdit si `PAUSED_RETRYABLE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<i64>,
 }
 
+/// Alias `OpenAPI` canonique de [`WorkerCheckpointRequest`].
+pub type SaveCheckpointRequest = WorkerCheckpointRequest;
+
 impl WorkerCheckpointRequest {
-    /// Construit et vérifie une requête `/checkpoint` fermée.
+    /// Construit et vérifie une requête `/checkpoint` en état `WAITING_HUMAN_APPROVAL`
+    /// avec les 6 champs d'approbation fermés `GuardPort v1.1`.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si l'empreinte `checkpoint_sha256` ou les
-    /// bornes sont invalides.
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un identifiant, un digest ou la taille échoue.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Contrat fermé aifm.worker-checkpoint-request.v2"
+        reason = "Contrat fermé SaveCheckpointRequest WAITING_HUMAN_APPROVAL (6 champs approbation OpenAPI v2)"
     )]
-    pub fn new(
+    pub fn new_waiting_approval(
         mission_id: Uuid,
         attempt_id: Uuid,
-        acknowledgement_id: Uuid,
-        claim_id: Uuid,
+        step_id: String,
+        checkpoint_payload_b64: String,
+        checkpoint_digest: String,
         approval_request_id: String,
         action_id: Uuid,
-        action_intent_digest: String,
-        step_id: String,
-        checkpoint_blob: String,
-        checkpoint_sha256: String,
+        previous_evaluation_id: String,
+        action_canonical_digest: String,
+        guard_approval_digest: Option<String>,
+        approval_expires_at: Option<i64>,
     ) -> Result<Self, BootstrapError> {
         let req = Self {
             schema_version: String::from(SCHEMA_CHECKPOINT_REQUEST_V2),
             mission_id: mission_id.hyphenated().to_string(),
             attempt_id: attempt_id.hyphenated().to_string(),
-            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
-            claim_id: claim_id.hyphenated().to_string(),
-            state: String::from(CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL),
-            approval_request_id,
-            action_id: action_id.hyphenated().to_string(),
-            action_intent_digest,
             step_id,
-            checkpoint_blob,
-            checkpoint_sha256,
+            checkpoint_state: CheckpointState::WaitingHumanApproval,
+            checkpoint_digest,
+            checkpoint_payload_b64,
+            approval_request_id: Some(approval_request_id),
+            action_id: Some(action_id.hyphenated().to_string()),
+            previous_evaluation_id: Some(previous_evaluation_id),
+            action_canonical_digest: Some(action_canonical_digest),
+            guard_approval_digest,
+            approval_expires_at,
         };
         req.validate()?;
         Ok(req)
     }
 
-    /// Vérifie le format, la taille et la correspondance exacte `checkpoint_sha256 == sha256(checkpoint_blob)`.
+    /// Construit et vérifie une requête `/checkpoint` en état `PAUSED_RETRYABLE`
+    /// en omettant strictement les 6 champs d'approbation.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de divergence ou de hors-bornes.
+    /// Retourne [`BootstrapError::IntegrityViolation`] si le payload ou le digest est invalide.
+    pub fn new_paused_retryable(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        step_id: String,
+        checkpoint_payload_b64: String,
+        checkpoint_digest: String,
+    ) -> Result<Self, BootstrapError> {
+        let req = Self {
+            schema_version: String::from(SCHEMA_CHECKPOINT_REQUEST_V2),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            step_id,
+            checkpoint_state: CheckpointState::PausedRetryable,
+            checkpoint_digest,
+            checkpoint_payload_b64,
+            approval_request_id: None,
+            action_id: None,
+            previous_evaluation_id: None,
+            action_canonical_digest: None,
+            guard_approval_digest: None,
+            approval_expires_at: None,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Vérifie le format, le décodage Base64, le SHA-256 exact et les règles conditionnelles `OpenAPI` v2.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation de contrat.
     pub fn validate(&self) -> Result<(), BootstrapError> {
         if self.schema_version != SCHEMA_CHECKPOINT_REQUEST_V2 {
             return Err(BootstrapError::IntegrityViolation {
                 reason: format!(
-                    "schema_version checkpoint inattendu '{}'",
+                    "schema_version checkpoint inattendu '{}' (attendu '{SCHEMA_CHECKPOINT_REQUEST_V2}')",
                     self.schema_version
                 ),
             });
         }
-        if self.state != CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!("état checkpoint inattendu '{}'", self.state),
-            });
-        }
-        validate_printable_token(&self.approval_request_id, "approval_request_id", 256)?;
-        parse_prefixed_sha256(&self.action_intent_digest).map_err(|reason| {
-            BootstrapError::IntegrityViolation {
-                reason: format!("action_intent_digest invalide : {reason}"),
-            }
-        })?;
         validate_step_identifier(&self.step_id, "step_id")?;
-        if self.checkpoint_blob.is_empty() || self.checkpoint_blob.len() > MAX_CHECKPOINT_BLOB_BYTES
-        {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "checkpoint_blob hors bornes ({} octets, 1..={MAX_CHECKPOINT_BLOB_BYTES})",
-                    self.checkpoint_blob.len()
-                ),
-            });
+        let raw = decode_checkpoint_b64_and_verify(
+            &self.checkpoint_payload_b64,
+            &self.checkpoint_digest,
+        )?;
+        let _ = raw;
+
+        match self.checkpoint_state {
+            CheckpointState::WaitingHumanApproval => {
+                let Some(ref approval_req_id) = self.approval_request_id else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("WAITING_HUMAN_APPROVAL exige approval_request_id"),
+                    });
+                };
+                let Some(ref action_id) = self.action_id else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("WAITING_HUMAN_APPROVAL exige action_id"),
+                    });
+                };
+                let Some(ref prev_eval_id) = self.previous_evaluation_id else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("WAITING_HUMAN_APPROVAL exige previous_evaluation_id"),
+                    });
+                };
+                let Some(ref action_digest) = self.action_canonical_digest else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "WAITING_HUMAN_APPROVAL exige action_canonical_digest",
+                        ),
+                    });
+                };
+                validate_approval_request_id(approval_req_id, "approval_request_id")?;
+                require_canonical_uuid(action_id, "action_id")?;
+                if is_canonical_lowercase_uuid(approval_req_id) && approval_req_id != action_id {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "approval_request_id au format UUID doit égaler action_id",
+                        ),
+                    });
+                }
+                validate_evaluation_id(prev_eval_id, "previous_evaluation_id")?;
+                if prev_eval_id == action_id || prev_eval_id == approval_req_id {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "previous_evaluation_id doit être strictement distinct de action_id et approval_request_id",
+                        ),
+                    });
+                }
+                parse_prefixed_sha256(action_digest).map_err(|reason| {
+                    BootstrapError::IntegrityViolation {
+                        reason: format!("action_canonical_digest invalide : {reason}"),
+                    }
+                })?;
+                if let Some(ref guard_digest) = self.guard_approval_digest {
+                    parse_prefixed_sha256(guard_digest).map_err(|reason| {
+                        BootstrapError::IntegrityViolation {
+                            reason: format!("guard_approval_digest invalide : {reason}"),
+                        }
+                    })?;
+                }
+                if let Some(exp) = self.approval_expires_at
+                    && exp < 1
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("approval_expires_at doit être >= 1"),
+                    });
+                }
+            }
+            CheckpointState::PausedRetryable => {
+                if self.approval_request_id.is_some()
+                    || self.action_id.is_some()
+                    || self.previous_evaluation_id.is_some()
+                    || self.action_canonical_digest.is_some()
+                    || self.guard_approval_digest.is_some()
+                    || self.approval_expires_at.is_some()
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "PAUSED_RETRYABLE interdit les 6 champs d'approbation",
+                        ),
+                    });
+                }
+            }
         }
-        let computed = prefixed_sha256(self.checkpoint_blob.as_bytes());
-        if computed != self.checkpoint_sha256 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "checkpoint_sha256 divergent : calculé {computed}, déclaré {}",
-                    self.checkpoint_sha256
-                ),
-            });
-        }
-        let _ = encode_bounded_request_with_limit(self, MAX_CHECKPOINT_REQUEST_BYTES)?;
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_CHECKPOINT_REQUEST_BYTES)?;
         Ok(())
     }
 }
 
-/// Reçu durable retourné par `POST /internal/v1/worker-missions/checkpoint`.
+/// Reçu durable retourné par `POST /internal/v1/worker-missions/checkpoint` (`aifm.worker.checkpoint.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCheckpointReceipt {
-    /// Identifiant de contrat (`aifm.worker-checkpoint-receipt.v2`).
+    /// Identifiant de contrat (`aifm.worker.checkpoint.v2`).
     pub schema_version: String,
-    /// Statut nominal (`"WORKER_CHECKPOINT_RECORDED"`).
-    pub status: String,
+    /// UUID de corrélation retourné par C12.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub correlation_id: String,
+    /// UUID du checkpoint persisté.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub checkpoint_id: String,
     /// UUID de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
     /// UUID de la tentative.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// État persisté (`"WAITING_HUMAN_APPROVAL"`).
-    #[serde(deserialize_with = "deserialize_waiting_approval_state")]
-    pub state: String,
-    /// Identifiant de demande d'approbation corrélé.
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub approval_request_id: String,
-    /// UUID de l'action.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub action_id: String,
-    /// Digest d'intention d'action.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Identifiant d'étape.
-    #[serde(deserialize_with = "deserialize_step_id")]
-    pub step_id: String,
     /// Empreinte SHA-256 confirmée du checkpoint.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
-    /// Horodatage Unix serveur en secondes (`>= 1`).
+    pub checkpoint_digest: String,
+    /// Indique que la libération immédiate du Pod 1 a été ordonnée via `AI-Guard`.
+    pub pod_release_requested: bool,
+}
+
+/// Alias `OpenAPI` canonique de [`WorkerCheckpointReceipt`].
+pub type SaveCheckpointResponse = WorkerCheckpointReceipt;
+
+/// Structure `ApprovalResolutionV1_1` retournée par `POST /resume-context` et acceptée verbatim par
+/// `ai-guard` Phase 2 `POST /v1/evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalResolutionV1_1 {
+    /// UUID unique de la décision d'approbation `C15`.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub approval_id: String,
+    /// Identifiant d'évaluation Phase 1 retourné par `ai-guard` (distinct de `action_id` et `approval_request_id`).
+    #[serde(deserialize_with = "deserialize_evaluation_id")]
+    pub previous_evaluation_id: String,
+    /// Décision fermée (toujours `"approved"` sur un `200` `/resume-context`).
+    pub decision: String,
+    /// Acteur humain ayant approuvé (`1..=256`, non blanc).
+    #[serde(deserialize_with = "deserialize_non_blank_id")]
+    pub actor_id: String,
+    /// Horodatage UTC de décision en millisecondes (`>= 1`).
     #[serde(deserialize_with = "deserialize_positive_i64")]
-    pub recorded_at: i64,
+    pub decided_at_ms: i64,
+    /// Empreinte `sha256:<64hex>` d'approbation corrélée verbatim `GuardPort v1.1`.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub approval_digest: String,
 }
 
-/// Décision humaine / de révocation retournée dans `/resume-context` (`C15` / `GuardPort v1.1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResumeApprovalDecision {
-    /// Action approuvée par l'humain et revalidée `C04`.
-    Approved,
-    /// Action refusée par l'humain (`0` effet externe).
-    Denied,
-    /// Autorisation ou sujet révoqué avant exécution (`0` effet externe).
-    Revoked,
-}
-
-impl ResumeApprovalDecision {
-    /// Représentation canonique `snake_case`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Approved => "approved",
-            Self::Denied => "denied",
-            Self::Revoked => "revoked",
+impl ApprovalResolutionV1_1 {
+    /// Valide la conformité stricte avec `ApprovalResolutionV1_1` d'`ai-guard` / `OpenAPI` v2.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `decision != "approved"` ou si un champ viole le schéma.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.decision != "approved" {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "approval_resolution.decision inattendu '{}' (attendu 'approved')",
+                    self.decision
+                ),
+            });
         }
+        validate_evaluation_id(
+            &self.previous_evaluation_id,
+            "approval_resolution.previous_evaluation_id",
+        )?;
+        require_canonical_uuid(&self.approval_id, "approval_resolution.approval_id")?;
+        parse_prefixed_sha256(&self.approval_digest).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("approval_resolution.approval_digest invalide : {reason}"),
+            }
+        })?;
+        if self.decided_at_ms < 1 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from("approval_resolution.decided_at_ms doit être >= 1"),
+            });
+        }
+        Ok(())
     }
 }
 
-/// Requête fermée pour `POST /internal/v1/worker-missions/resume-context` (Pod 2).
+/// Requête fermée pour `POST /internal/v1/worker-missions/resume-context` (`aifm.worker.resume.request.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResumeContextRequest {
-    /// Identifiant de contrat (`aifm.worker-resume-context-request.v2`).
+    /// Identifiant de contrat (`aifm.worker.resume.request.v2`).
     pub schema_version: String,
-    /// UUID de la mission.
+    /// UUID canonique de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
-    /// UUID de la nouvelle tentative Pod 2.
+    /// UUID canonique de la tentative Pod 2.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// UUID de l'acquittement durable Pod 2.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub acknowledgement_id: String,
-    /// UUID de la réclamation `/claim-start` Pod 2.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub claim_id: String,
+    /// Identifiant `pod_uid` du Pod 2 (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[serde(deserialize_with = "deserialize_pod_uid")]
+    pub pod_uid: String,
+    /// Empreinte `sha256:<64hex>` du checkpoint attendu.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub checkpoint_digest: String,
 }
 
+/// Alias `OpenAPI` canonique de [`WorkerResumeContextRequest`].
+pub type ResumeContextRequest = WorkerResumeContextRequest;
+
 impl WorkerResumeContextRequest {
-    /// Construit une requête `/resume-context` fermée pour Pod 2.
-    #[must_use]
+    /// Construit et valide une requête `/resume-context` fermée pour Pod 2.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `pod_uid` ou `checkpoint_digest` est invalide.
     pub fn new(
         mission_id: Uuid,
         attempt_id: Uuid,
-        acknowledgement_id: Uuid,
-        claim_id: Uuid,
-    ) -> Self {
-        Self {
+        pod_uid: String,
+        checkpoint_digest: String,
+    ) -> Result<Self, BootstrapError> {
+        validate_pod_uid(&pod_uid, "pod_uid")?;
+        parse_prefixed_sha256(&checkpoint_digest).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("checkpoint_digest invalide : {reason}"),
+            }
+        })?;
+        Ok(Self {
             schema_version: String::from(SCHEMA_RESUME_CONTEXT_REQUEST_V2),
             mission_id: mission_id.hyphenated().to_string(),
             attempt_id: attempt_id.hyphenated().to_string(),
-            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
-            claim_id: claim_id.hyphenated().to_string(),
+            pod_uid,
+            checkpoint_digest,
+        })
+    }
+
+    /// Valide les bornes `OpenAPI` v2 de la requête `/resume-context`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_RESUME_CONTEXT_REQUEST_V2 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version resume-context requête inattendu '{}'",
+                    self.schema_version
+                ),
+            });
         }
+        validate_pod_uid(&self.pod_uid, "pod_uid")?;
+        parse_prefixed_sha256(&self.checkpoint_digest).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("checkpoint_digest invalide : {reason}"),
+            }
+        })?;
+        Ok(())
     }
 }
 
-/// Contexte vérifié de reprise + reçu d'approbation `C15`/`GuardPort v1.1` retourné par `/resume-context`.
+/// Réponse vérifiée retournée par `POST /internal/v1/worker-missions/resume-context` (`aifm.worker.resume.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResumeContext {
-    /// Identifiant de contrat (`aifm.worker-resume-context.v2`).
+    /// Identifiant de contrat (`aifm.worker.resume.v2`).
     pub schema_version: String,
+    /// UUID de corrélation retourné par C12.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub correlation_id: String,
     /// UUID de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
     /// UUID de la tentative Pod 2.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// Identifiant unique du reçu d'approbation `C15`.
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub approval_id: String,
-    /// Identifiant d'évaluation Phase 1 corrélé (`== approval_request_id`).
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub previous_evaluation_id: String,
-    /// Décision fermée (`approved`, `denied`, `revoked`).
-    pub decision: ResumeApprovalDecision,
-    /// Acteur humain / système ayant décidé.
-    #[serde(deserialize_with = "deserialize_non_blank_id")]
-    pub actor_id: String,
-    /// Horodatage UTC de décision en millisecondes (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_i64")]
-    pub decided_at_ms: i64,
-    /// Empreinte canonique `sha256:<64hex>` du reçu d'approbation.
+    /// État du checkpoint restauré (`WAITING_HUMAN_APPROVAL` ou `PAUSED_RETRYABLE`).
+    pub checkpoint_state: CheckpointState,
+    /// Empreinte `sha256:<64hex>` du checkpoint.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub approval_digest: String,
-    /// URL HTTPS optionnelle du Tool Proxy `C15` (sans identifiants ni query/fragment).
+    pub checkpoint_digest: String,
+    /// Octets du checkpoint encodés en Base64 standard (`<= 349 528`).
+    pub checkpoint_payload_b64: String,
+    /// Identifiant `approval_request_id` (`appr_v1_<32hex>` ou UUID non-nil) — uniquement si `WAITING_HUMAN_APPROVAL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_proxy_url: Option<String>,
-    /// UUID de l'action approuvée/refusée.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub action_id: String,
-    /// Digest canonique `sha256:<64hex>` de l'intention d'action.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Blob sérialisé du checkpoint suspendu (`<= 1 MiB`).
-    pub checkpoint_blob: String,
-    /// Empreinte `sha256:<64hex>` de `checkpoint_blob`.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
-    /// Échéance Unix optionnelle en secondes de validité de la reprise.
+    pub approval_request_id: Option<String>,
+    /// UUID de l'action C15 — uniquement si `WAITING_HUMAN_APPROVAL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
+    pub action_id: Option<String>,
+    /// Digest canonique `sha256:<64hex>` de l'action — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_canonical_digest: Option<String>,
+    /// Empreinte `sha256:<64hex>` signée du reçu d'approbation `C15` — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_receipt_digest: Option<String>,
+    /// Structure `ApprovalResolutionV1_1` verbatim pour Phase 2 `ai-guard` — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_resolution: Option<ApprovalResolutionV1_1>,
+    /// Nonce UUID à usage unique pour `POST /tool-proxy/execute` — uniquement si `WAITING_HUMAN_APPROVAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_proxy_execution_nonce: Option<String>,
 }
 
+/// Alias `OpenAPI` canonique de [`WorkerResumeContext`].
+pub type ResumeContextResponse = WorkerResumeContext;
+
 impl WorkerResumeContext {
-    /// Vérifie l'intégrité cryptographique complète du checkpoint et sa concordance exacte avec
-    /// la décision `C15`/`GuardPort v1.1`.
+    /// Vérifie l'intégrité cryptographique complète de l'enveloppe `/resume-context` (schéma,
+    /// Base64 + `checkpoint_digest`, et règles conditionnelles `WAITING_HUMAN_APPROVAL` /
+    /// `PAUSED_RETRYABLE`) et retourne les octets bruts du checkpoint.
+    ///
+    /// Ne présume jamais `previous_evaluation_id == approval_request_id` ni
+    /// `action_id == approval_request_id`.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError::IntegrityViolation`] si `checkpoint_sha256`, `mission_id`,
-    /// `action_id`, `action_intent_digest`, `previous_evaluation_id` ou `tool_proxy_url` diverge.
-    pub fn validate(&self) -> Result<SuspendedCheckpointBlob, BootstrapError> {
+    /// Retourne [`BootstrapError::IntegrityViolation`] si une invariant cryptographique ou schéma échoue.
+    pub fn validate_envelope(&self) -> Result<Vec<u8>, BootstrapError> {
         if self.schema_version != SCHEMA_RESUME_CONTEXT_V2 {
             return Err(BootstrapError::IntegrityViolation {
                 reason: format!(
@@ -1112,39 +1154,112 @@ impl WorkerResumeContext {
                 ),
             });
         }
-        if let Some(exp) = self.expires_at
-            && exp < 1
-        {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: String::from("expires_at resume-context doit être >= 1"),
-            });
-        }
-        if let Some(ref proxy_url) = self.tool_proxy_url {
-            let _ = validate_strict_https_endpoint_url(proxy_url, "tool_proxy_url")?;
-        }
-        if self.checkpoint_blob.is_empty() || self.checkpoint_blob.len() > MAX_CHECKPOINT_BLOB_BYTES
-        {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "checkpoint_blob resume-context hors bornes ({} octets)",
-                    self.checkpoint_blob.len()
-                ),
-            });
-        }
-        let computed = prefixed_sha256(self.checkpoint_blob.as_bytes());
-        if computed != self.checkpoint_sha256 {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "checkpoint_sha256 divergent : calculé {computed}, reçu {}",
-                    self.checkpoint_sha256
-                ),
-            });
-        }
-        let blob: SuspendedCheckpointBlob =
-            from_json_str_strict(&self.checkpoint_blob).map_err(|err| {
-                BootstrapError::IntegrityViolation {
-                    reason: format!("checkpoint_blob JSON invalide : {err}"),
+        let raw = decode_checkpoint_b64_and_verify(
+            &self.checkpoint_payload_b64,
+            &self.checkpoint_digest,
+        )?;
+
+        match self.checkpoint_state {
+            CheckpointState::WaitingHumanApproval => {
+                let Some(ref approval_req_id) = self.approval_request_id else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans approval_request_id",
+                        ),
+                    });
+                };
+                let Some(ref action_id) = self.action_id else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans action_id",
+                        ),
+                    });
+                };
+                let Some(ref action_digest) = self.action_canonical_digest else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans action_canonical_digest",
+                        ),
+                    });
+                };
+                let Some(ref receipt_digest) = self.approval_receipt_digest else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans approval_receipt_digest",
+                        ),
+                    });
+                };
+                let Some(ref resolution) = self.approval_resolution else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans approval_resolution",
+                        ),
+                    });
+                };
+                let Some(ref nonce) = self.tool_proxy_execution_nonce else {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context WAITING_HUMAN_APPROVAL sans tool_proxy_execution_nonce",
+                        ),
+                    });
+                };
+                validate_approval_request_id(approval_req_id, "approval_request_id")?;
+                require_canonical_uuid(action_id, "action_id")?;
+                parse_prefixed_sha256(action_digest).map_err(|reason| {
+                    BootstrapError::IntegrityViolation {
+                        reason: format!("action_canonical_digest invalide : {reason}"),
+                    }
+                })?;
+                parse_prefixed_sha256(receipt_digest).map_err(|reason| {
+                    BootstrapError::IntegrityViolation {
+                        reason: format!("approval_receipt_digest invalide : {reason}"),
+                    }
+                })?;
+                resolution.validate()?;
+                if resolution.previous_evaluation_id == *action_id
+                    || resolution.previous_evaluation_id == *approval_req_id
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "approval_resolution.previous_evaluation_id doit être distinct de action_id et approval_request_id",
+                        ),
+                    });
                 }
+                require_canonical_uuid(nonce, "tool_proxy_execution_nonce")?;
+            }
+            CheckpointState::PausedRetryable => {
+                if self.approval_request_id.is_some()
+                    || self.action_id.is_some()
+                    || self.action_canonical_digest.is_some()
+                    || self.approval_receipt_digest.is_some()
+                    || self.approval_resolution.is_some()
+                    || self.tool_proxy_execution_nonce.is_some()
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "resume-context PAUSED_RETRYABLE interdit les champs d'approbation",
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    /// Décode le payload du checkpoint comme [`SuspendedCheckpointBlob`] et contrôle la concordance
+    /// des trois identifiants distincts (`approval_request_id`, `action_id`, `previous_evaluation_id`)
+    /// et du digest canonique `action_canonical_digest`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si le blob ou un identifiant diverge.
+    pub fn validate_suspended_blob(&self) -> Result<SuspendedCheckpointBlob, BootstrapError> {
+        let raw = self.validate_envelope()?;
+        let text = std::str::from_utf8(&raw).map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("checkpoint_payload_b64 non UTF-8 : {err}"),
+        })?;
+        let blob: SuspendedCheckpointBlob =
+            from_json_str_strict(text).map_err(|err| BootstrapError::IntegrityViolation {
+                reason: format!("checkpoint_blob JSON invalide : {err}"),
             })?;
         if blob.mission_id != self.mission_id {
             return Err(BootstrapError::IntegrityViolation {
@@ -1154,127 +1269,203 @@ impl WorkerResumeContext {
                 ),
             });
         }
-        if blob.action_id != self.action_id {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "action_id du checkpoint '{}' diverge de resume-context '{}'",
-                    blob.action_id, self.action_id
-                ),
-            });
-        }
-        if blob.action_intent_digest != self.action_intent_digest {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "action_intent_digest du checkpoint '{}' diverge de resume-context '{}'",
-                    blob.action_intent_digest, self.action_intent_digest
-                ),
-            });
-        }
-        if blob.approval_request_id != self.previous_evaluation_id {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "previous_evaluation_id '{}' != approval_request_id du checkpoint '{}'",
-                    self.previous_evaluation_id, blob.approval_request_id
-                ),
-            });
+        if self.checkpoint_state == CheckpointState::WaitingHumanApproval {
+            if self.action_id.as_deref() != Some(blob.action_id.as_str()) {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from("action_id du checkpoint diverge de resume-context"),
+                });
+            }
+            if self.approval_request_id.as_deref() != Some(blob.approval_request_id.as_str()) {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "approval_request_id du checkpoint diverge de resume-context",
+                    ),
+                });
+            }
+            if self.action_canonical_digest.as_deref()
+                != Some(blob.action_canonical_digest.as_str())
+            {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "action_canonical_digest du checkpoint diverge de resume-context",
+                    ),
+                });
+            }
+            if self
+                .approval_resolution
+                .as_ref()
+                .map(|r| r.previous_evaluation_id.as_str())
+                != Some(blob.previous_evaluation_id.as_str())
+            {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: String::from(
+                        "previous_evaluation_id du checkpoint diverge de approval_resolution.previous_evaluation_id",
+                    ),
+                });
+            }
         }
         Ok(blob)
     }
 }
 
-/// Requête fermée émise au plus une fois par Pod 2 vers le Tool Proxy `C15` (`<= 256 KiB`).
+/// Issue fermée retournée par `POST /internal/v1/worker-missions/tool-proxy/execute`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ToolExecutionOutcome {
+    /// Effet externe exécuté avec preuve.
+    Executed,
+    /// Issue inconnue réconciliable (`INV-035`) — jamais convertie en succès ni réessayée aveuglément.
+    Unknown,
+    /// Effet externe non exécuté.
+    NotExecuted,
+}
+
+/// Requête fermée émise au plus une fois par Pod 2 vers `POST /internal/v1/worker-missions/tool-proxy/execute`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolProxyExecuteRequest {
-    /// Identifiant de contrat (`aifm.tool-proxy-execute-request.v1`).
+    /// Identifiant de contrat (`aifm.worker.tool-proxy.execute.request.v2`).
     pub schema_version: String,
+    /// UUID canonique de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique de la tentative Pod 2.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// Identifiant `pod_uid` du Pod 2 (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[serde(deserialize_with = "deserialize_pod_uid")]
+    pub pod_uid: String,
+    /// UUID de l'action approuvée.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub action_id: String,
+    /// Nonce UUID à usage unique retourné par `/resume-context`.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub tool_proxy_execution_nonce: String,
+    /// Empreinte `sha256:<64hex>` du reçu d'approbation retourné par `/resume-context`.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub approval_receipt_digest: String,
+    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    #[serde(deserialize_with = "deserialize_connector_id")]
+    pub connector_id: String,
+    /// Objet JSON expurgé de l'action (profondeur `<= 8`, `<= 64 KiB`, zéro token OAuth côté worker).
+    pub action_payload: Value,
+}
+
+impl ToolProxyExecuteRequest {
+    /// Construit et valide une requête fermée `POST /tool-proxy/execute`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ ou `action_payload` viole le contrat.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Contrat fermé ToolProxyExecuteRequest OpenAPI v2"
+    )]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        pod_uid: String,
+        action_id: Uuid,
+        tool_proxy_execution_nonce: Uuid,
+        approval_receipt_digest: String,
+        connector_id: String,
+        action_payload: Value,
+    ) -> Result<Self, BootstrapError> {
+        let req = Self {
+            schema_version: String::from(SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V2),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            pod_uid,
+            action_id: action_id.hyphenated().to_string(),
+            tool_proxy_execution_nonce: tool_proxy_execution_nonce.hyphenated().to_string(),
+            approval_receipt_digest,
+            connector_id,
+            action_payload,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Valide les bornes, l'objet `action_payload` (`<= 64 KiB`, profondeur `<= 8`, zéro secret)
+    /// et la taille totale `<= 256 KiB`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V2 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version tool-proxy requête inattendu '{}' (attendu '{SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V2}')",
+                    self.schema_version
+                ),
+            });
+        }
+        validate_pod_uid(&self.pod_uid, "pod_uid")?;
+        validate_connector_id(&self.connector_id, "connector_id")?;
+        parse_prefixed_sha256(&self.approval_receipt_digest).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("approval_receipt_digest invalide : {reason}"),
+            }
+        })?;
+        validate_sanitized_action_payload(&self.action_payload)?;
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_TOOL_PROXY_BYTES)?;
+        Ok(())
+    }
+}
+
+/// Réponse fermée retournée par `POST /internal/v1/worker-missions/tool-proxy/execute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolProxyExecuteResponse {
+    /// Identifiant de contrat (`aifm.worker.tool-proxy.execute.response.v2`).
+    pub schema_version: String,
+    /// UUID de corrélation retourné par C12.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub correlation_id: String,
     /// UUID de la mission.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub mission_id: String,
     /// UUID de la tentative Pod 2.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub attempt_id: String,
-    /// UUID déterministe du dispatch unique.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub dispatch_id: String,
-    /// Identifiant du reçu d'approbation `C15`.
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub approval_id: String,
-    /// Identifiant d'évaluation Phase 1 (`== approval_request_id`).
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub previous_evaluation_id: String,
-    /// Empreinte `sha256:<64hex>` du reçu d'approbation.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub approval_digest: String,
-    /// UUID de l'action approuvée.
+    /// UUID de l'action ciblée.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
     pub action_id: String,
-    /// Digest canonique `sha256:<64hex>` de l'intention d'action.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Charge utile expurgée de l'action (zéro token OAuth côté worker).
-    pub payload: Value,
+    /// Identifiant du connecteur `C15`.
+    #[serde(deserialize_with = "deserialize_connector_id")]
+    pub connector_id: String,
+    /// Issue fermée (`EXECUTED`, `UNKNOWN`, `NOT_EXECUTED`).
+    pub outcome: ToolExecutionOutcome,
+    /// UUID unique de l'exécution côté Tool Proxy `C15`.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub execution_id: String,
+    /// Indique si cette réponse résulte d'un rejeu idempotent connu côté C15.
+    pub replayed: bool,
+    /// Indique si une issue `UNKNOWN` est réconciliable.
+    pub reconcilable: bool,
+    /// Résumé expurgé d'exécution (objet JSON sans secret OAuth).
+    pub summary: Value,
 }
 
-/// Réponse fermée retournée par le Tool Proxy `C15` après exécution unique.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolProxyExecuteResponse {
-    /// Identifiant de contrat (`aifm.tool-proxy-execute-response.v1`).
-    pub schema_version: String,
-    /// Statut nominal (`"EXECUTED"`).
-    pub status: String,
-    /// UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// UUID de l'action exécutée.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub action_id: String,
-    /// Digest canonique de l'intention exécutée.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_intent_digest: String,
-    /// Identifiant d'approbation corrélé.
-    #[serde(deserialize_with = "deserialize_printable_token")]
-    pub approval_id: String,
-    /// UUID de dispatch corrélé.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub dispatch_id: String,
-    /// Référence distante d'exécution côté Tool Proxy `C15`.
-    #[serde(deserialize_with = "deserialize_non_blank_id")]
-    pub execution_ref: String,
-    /// Empreinte `sha256:<64hex>` du résultat observé.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub output_digest: String,
-    /// Horodatage UTC d'exécution en millisecondes (`>= 1`).
-    #[serde(deserialize_with = "deserialize_positive_i64")]
-    pub executed_at_ms: i64,
-}
-
-/// Décode strictement une réponse `/llm-relay`.
+/// Décode strictement une réponse `/llm-relay` (`aifm.worker.llm-relay.response.v2`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou le `schema_version` échoue.
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou le contrat échoue.
 pub fn decode_llm_relay_response_strict(
     raw_bytes: &[u8],
 ) -> Result<WorkerLlmRelayResponse, BootstrapError> {
     let resp: WorkerLlmRelayResponse =
         decode_strict_bounded(raw_bytes, MAX_LLM_RELAY_RESPONSE_BYTES, "llm-relay")?;
-    if resp.schema_version != SCHEMA_LLM_RELAY_RESPONSE_V2 {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "schema_version llm-relay réponse inattendu '{}' (attendu '{SCHEMA_LLM_RELAY_RESPONSE_V2}')",
-                resp.schema_version
-            ),
-        });
-    }
+    resp.validate()
+        .map_err(|err| BootstrapError::IntegrityViolation {
+            reason: err.to_string(),
+        })?;
     Ok(resp)
 }
 
-/// Décode strictement un reçu `/artifacts` ou `/artifacts/read`.
+/// Décode strictement un reçu `/artifacts` (`aifm.worker.artifact.v2`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si le corps dépasse `64 KiB`, viole le schéma
-/// ou présente un statut inattendu.
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps dépasse `64 KiB` ou viole le schéma.
 pub fn decode_artifact_receipt_strict(
     raw_bytes: &[u8],
 ) -> Result<WorkerArtifactReceipt, BootstrapError> {
@@ -1288,22 +1479,13 @@ pub fn decode_artifact_receipt_strict(
             ),
         });
     }
-    if receipt.status != STATUS_WORKER_ARTIFACT_RECORDED {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "statut artifact-receipt inattendu '{}' (attendu '{STATUS_WORKER_ARTIFACT_RECORDED}')",
-                receipt.status
-            ),
-        });
-    }
-    receipt.metadata.validate()?;
     Ok(receipt)
 }
 
-/// Décode strictement un reçu `/events`.
+/// Décode strictement un reçu `/events` (`aifm.worker.event.v2`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] en cas de schéma ou statut invalide.
+/// Retourne [`BootstrapError::IntegrityViolation`] en cas de schéma ou `accepted != true`.
 pub fn decode_event_receipt_strict(raw_bytes: &[u8]) -> Result<WorkerEventReceipt, BootstrapError> {
     let receipt: WorkerEventReceipt =
         decode_strict_bounded(raw_bytes, MAX_EVENT_REQUEST_BYTES, "event-receipt")?;
@@ -1315,21 +1497,18 @@ pub fn decode_event_receipt_strict(raw_bytes: &[u8]) -> Result<WorkerEventReceip
             ),
         });
     }
-    if receipt.status != STATUS_WORKER_EVENT_RECORDED {
+    if !receipt.accepted {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "statut event-receipt inattendu '{}' (attendu '{STATUS_WORKER_EVENT_RECORDED}')",
-                receipt.status
-            ),
+            reason: String::from("reçu /events avec accepted=false interdit par OpenAPI v2"),
         });
     }
     Ok(receipt)
 }
 
-/// Décode strictement un reçu `/checkpoint`.
+/// Décode strictement un reçu `/checkpoint` (`aifm.worker.checkpoint.v2`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] en cas de schéma, statut ou état invalide.
+/// Retourne [`BootstrapError::IntegrityViolation`] en cas de schéma invalide.
 pub fn decode_checkpoint_receipt_strict(
     raw_bytes: &[u8],
 ) -> Result<WorkerCheckpointReceipt, BootstrapError> {
@@ -1343,57 +1522,102 @@ pub fn decode_checkpoint_receipt_strict(
             ),
         });
     }
-    if receipt.status != STATUS_WORKER_CHECKPOINT_RECORDED {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "statut checkpoint-receipt inattendu '{}' (attendu '{STATUS_WORKER_CHECKPOINT_RECORDED}')",
-                receipt.status
-            ),
-        });
-    }
     Ok(receipt)
 }
 
-/// Décode strictement une réponse `/resume-context` et vérifie l'intégrité du checkpoint.
+/// Décode strictement une réponse `/resume-context` (`aifm.worker.resume.v2`) et vérifie
+/// l'intégrité cryptographique de l'enveloppe et du payload Base64.
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON, le SHA-256 du blob ou
-/// la corrélation `previous_evaluation_id`/`action_intent_digest` échoue.
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON, le SHA-256 ou
+/// les champs conditionnels d'approbation échouent.
 pub fn decode_resume_context_strict(
     raw_bytes: &[u8],
 ) -> Result<WorkerResumeContext, BootstrapError> {
     let ctx: WorkerResumeContext =
         decode_strict_bounded(raw_bytes, MAX_RESUME_CONTEXT_BYTES, "resume-context")?;
-    let _ = ctx.validate()?;
+    let _ = ctx.validate_envelope()?;
     Ok(ctx)
 }
 
-/// Décode strictement une réponse du Tool Proxy `C15`.
+/// Décode strictement une réponse `POST /tool-proxy/execute` (`aifm.worker.tool-proxy.execute.response.v2`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si le corps ou le statut est invalide.
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps, le schéma ou `summary` est invalide.
 pub fn decode_tool_proxy_response_strict(
     raw_bytes: &[u8],
 ) -> Result<ToolProxyExecuteResponse, BootstrapError> {
     let resp: ToolProxyExecuteResponse =
         decode_strict_bounded(raw_bytes, MAX_TOOL_PROXY_BYTES, "tool-proxy-response")?;
-    if resp.schema_version != SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V1 {
+    if resp.schema_version != SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2 {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "schema_version tool-proxy inattendu '{}' (attendu '{SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V1}')",
+                "schema_version tool-proxy inattendu '{}' (attendu '{SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2}')",
                 resp.schema_version
             ),
         });
     }
-    if resp.status != STATUS_TOOL_PROXY_EXECUTED {
+    if !resp.summary.is_object() {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "statut tool-proxy inattendu '{}' (attendu '{STATUS_TOOL_PROXY_EXECUTED}')",
-                resp.status
-            ),
+            reason: String::from("tool-proxy response.summary doit être un objet JSON"),
         });
     }
     Ok(resp)
+}
+
+/// Décode strictement une enveloppe d'erreur fermée `ErrorResponse` v2 (`code`, `message`,
+/// `correlation_id`, `retryable`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si l'enveloppe n'est pas conforme à `OpenAPI` v2.
+pub fn decode_v2_error_strict(raw_bytes: &[u8]) -> Result<AifmV2ErrorResponse, BootstrapError> {
+    if raw_bytes.is_empty() || raw_bytes.len() > 16 * 1024 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("corps ErrorResponse v2 vide ou supérieur à 16 KiB"),
+        });
+    }
+    let text = std::str::from_utf8(raw_bytes).map_err(|_| BootstrapError::IntegrityViolation {
+        reason: String::from("corps ErrorResponse v2 non UTF-8"),
+    })?;
+    AifmV2ErrorResponse::decode_strict(text).map_err(|err| BootstrapError::IntegrityViolation {
+        reason: err.to_string(),
+    })
+}
+
+fn decode_checkpoint_b64_and_verify(
+    payload_b64: &str,
+    expected_digest: &str,
+) -> Result<Vec<u8>, BootstrapError> {
+    if payload_b64.is_empty() || payload_b64.len() > MAX_CHECKPOINT_BASE64_BYTES {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "checkpoint_payload_b64 hors bornes ({} octets, 1..={MAX_CHECKPOINT_BASE64_BYTES})",
+                payload_b64.len()
+            ),
+        });
+    }
+    let raw = BASE64_STANDARD
+        .decode(payload_b64.as_bytes())
+        .map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("décodage base64 checkpoint échoué : {err}"),
+        })?;
+    if raw.is_empty() || raw.len() > MAX_CHECKPOINT_BLOB_BYTES {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "checkpoint décodé hors bornes ({} octets, 1..={MAX_CHECKPOINT_BLOB_BYTES})",
+                raw.len()
+            ),
+        });
+    }
+    let computed = prefixed_sha256(&raw);
+    if computed != expected_digest {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "checkpoint_digest divergent : calculé {computed}, déclaré {expected_digest}"
+            ),
+        });
+    }
+    Ok(raw)
 }
 
 /// Valide une URL HTTPS stricte (avec chemin optionnel, sans userinfo, query ni fragment).
@@ -1447,30 +1671,227 @@ pub fn validate_strict_https_endpoint_url(
     }
 }
 
-/// Vérifie qu'un identifiant d'étape ou clé d'idempotence respecte `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`.
+/// Vérifie qu'un `StepId` respecte la grammaire `OpenAPI` `^[a-z0-9][a-z0-9._-]{0,63}$`.
 ///
 /// # Errors
 /// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
 pub fn validate_step_identifier(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
-    let mut bytes = raw.bytes();
-    let Some(first) = bytes.next() else {
+    if !is_valid_step_or_provider_id(raw) {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!("{field_name} ne peut pas être vide"),
-        });
-    };
-    if raw.len() > 128
-        || !first.is_ascii_alphanumeric()
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-    {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!("{field_name} hors grammaire ^[A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}$"),
+            reason: format!("{field_name} hors grammaire ^[a-z0-9][a-z0-9._-]{{0,63}}$"),
         });
     }
     Ok(())
 }
 
-/// Vérifie qu'un texte court publié dans `/events` ne contient ni secret, ni identifiant URL,
-/// ni contenu JSON/documentaire brut (`INV-052`).
+/// Vérifie qu'un `ConnectorId` respecte la grammaire `OpenAPI` `^[a-z0-9][a-z0-9._-]{0,63}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_connector_id(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
+    if !is_valid_step_or_provider_id(raw) {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("{field_name} hors grammaire ^[a-z0-9][a-z0-9._-]{{0,63}}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'un `PodUid` respecte la grammaire `OpenAPI` `^[A-Za-z0-9._:-]{8,128}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_pod_uid(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
+    if raw.len() < 8
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("{field_name} hors grammaire ^[A-Za-z0-9._:-]{{8,128}}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'un `EvaluationId` respecte la grammaire `OpenAPI` `^[A-Za-z0-9._:-]{1,128}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_evaluation_id(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("{field_name} hors grammaire ^[A-Za-z0-9._:-]{{1,128}}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'un `ApprovalRequestId` respecte `^appr_v1_[0-9a-f]{32}$` ou un UUID canonique minuscule non-nil.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_approval_request_id(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
+    const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+    if let Some(hex_part) = raw.strip_prefix("appr_v1_")
+        && hex_part.len() == 32
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Ok(());
+    }
+    if raw != NIL_UUID && is_canonical_lowercase_uuid(raw) {
+        return Ok(());
+    }
+    Err(BootstrapError::IntegrityViolation {
+        reason: format!(
+            "{field_name} doit respecter appr_v1_<32hex> ou un UUID canonique minuscule non-nil"
+        ),
+    })
+}
+
+/// Vérifie qu'un en-tête `Idempotency-Key` respecte `^[!-~]{1,128}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_idempotency_key(raw: &str) -> Result<(), BootstrapError> {
+    if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|b| matches!(b, 0x21..=0x7e)) {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("Idempotency-Key doit respecter ^[!-~]{1,128}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie un nom de fichier d'artefact `^(?!.*\.\.)[A-Za-z0-9._ -]{1,128}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le nom est invalide ou contient `..`.
+pub fn validate_artifact_filename(raw: &str) -> Result<(), BootstrapError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b' ' | b'-'))
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "filename artefact hors grammaire ^(?!.*\\.\\.)[A-Za-z0-9._ -]{1,128}$",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'un `mime_type` appartient au catalogue fermé `OpenAPI` v2.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le type MIME est hors catalogue.
+pub fn validate_artifact_mime_type(raw: &str) -> Result<(), BootstrapError> {
+    if matches!(
+        raw,
+        "text/plain" | "text/markdown" | "application/json" | "application/pdf" | "text/x-diff"
+    ) {
+        Ok(())
+    } else {
+        Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "mime_type artefact '{raw}' hors catalogue fermé (text/plain|text/markdown|application/json|application/pdf|text/x-diff)"
+            ),
+        })
+    }
+}
+
+/// Vérifie qu'un statut d'événement respecte `^[A-Za-z0-9._-]{1,64}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_event_status(raw: &str) -> Result<(), BootstrapError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("status event hors grammaire ^[A-Za-z0-9._-]{1,64}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'une clé de compteur `/events` respecte `^[a-z][a-z0-9_]{0,31}$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le format est violé.
+pub fn validate_counter_key(raw: &str) -> Result<(), BootstrapError> {
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("clé counter vide"),
+        });
+    };
+    if raw.len() > 32
+        || !first.is_ascii_lowercase()
+        || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("clé counter hors grammaire ^[a-z][a-z0-9_]{0,31}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie une `provenance.source_url` conforme à `^https://[A-Za-z0-9._:-]{1,255}(/[A-Za-z0-9._~:/@-]*)?$`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si l'URL est invalide ou dépasse 512 octets.
+pub fn validate_provenance_source_url(raw: &str) -> Result<(), BootstrapError> {
+    if raw.len() > 512 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("provenance.source_url dépasse 512 octets"),
+        });
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("provenance.source_url doit débuter par https://"),
+        });
+    };
+    let (host_part, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+    if host_part.is_empty()
+        || host_part.len() > 255
+        || !host_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("hôte provenance.source_url invalide"),
+        });
+    }
+    if let Some(path) = path_part
+        && !path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'~' | b':' | b'@' | b'-')
+        })
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("chemin provenance.source_url invalide"),
+        });
+    }
+    Ok(())
+}
+
+/// Vérifie qu'un texte court ne contient ni secret, ni identifiant URL, ni charge JSON brute (`INV-052`).
 ///
 /// # Errors
 /// Retourne [`BootstrapError::IntegrityViolation`] sans exposer le secret détecté.
@@ -1482,18 +1903,18 @@ pub fn validate_scrubbed_event_text(
     let char_len = raw.chars().count();
     if char_len == 0 || char_len > max_chars || raw.chars().all(is_python_whitespace) {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!("{field_name} event vide, blanc ou supérieur à {max_chars} caractères"),
+            reason: format!("{field_name} vide, blanc ou supérieur à {max_chars} caractères"),
         });
     }
     if raw.chars().any(char::is_control) {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!("{field_name} event interdit les caractères de contrôle"),
+            reason: format!("{field_name} interdit les caractères de contrôle"),
         });
     }
     if contains_url_userinfo(raw) || contains_sensitive_secret_marker(raw) {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "{field_name} event refusé : marqueur de secret ou donnée privée brute détecté"
+                "{field_name} refusé : marqueur de secret ou donnée privée brute détecté"
             ),
         });
     }
@@ -1503,7 +1924,7 @@ pub fn validate_scrubbed_event_text(
     {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "{field_name} event refuse les charges JSON brutes (jalon synthétique uniquement)"
+                "{field_name} refuse les charges JSON brutes (jalon synthétique uniquement)"
             ),
         });
     }
@@ -1539,6 +1960,7 @@ fn contains_sensitive_secret_marker(value: &str) -> bool {
         || lower.contains("os-secret:")
         || has_kv_secret_marker(value)
         || has_token_prefix(&lower, "sk-")
+        || has_token_prefix(&lower, "ya29.")
         || has_token_prefix(&lower, "ghp_")
         || has_token_prefix(&lower, "gho_")
         || has_token_prefix(&lower, "ghu_")
@@ -1629,6 +2051,14 @@ fn is_forbidden_secret_key(key: &str) -> bool {
             | "bearer_token"
             | "id_token"
             | "oauth_token"
+            | "oauth_access"
+            | "oauth_refresh"
+            | "auth_token"
+            | "provider_key"
+            | "openrouter_key"
+            | "openai_key"
+            | "byom_secret"
+            | "secret_key"
             | "api_key"
             | "apikey"
             | "private_key"
@@ -1664,89 +2094,6 @@ fn is_forbidden_secret_key(key: &str) -> bool {
     })
 }
 
-/// Valide un type MIME fermé `type/subtype`.
-///
-/// # Errors
-/// Retourne une description statique si la syntaxe MIME est invalide.
-pub fn validate_content_type(raw: &str) -> Result<(), &'static str> {
-    let Some((major, minor)) = raw.split_once('/') else {
-        return Err("type/sous-type MIME attendu");
-    };
-    if major.is_empty()
-        || minor.is_empty()
-        || major.len() > 64
-        || minor.len() > 64
-        || !is_mime_segment(major)
-        || !is_mime_segment(minor)
-    {
-        return Err("segment MIME hors grammaire [a-z0-9][a-z0-9.+_-]{0,63}");
-    }
-    Ok(())
-}
-
-fn is_mime_segment(seg: &str) -> bool {
-    let mut bytes = seg.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes.all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'_' | b'-')
-        })
-}
-
-fn validate_event_phase(raw: &str) -> Result<(), &'static str> {
-    if raw.len() > 64 {
-        return Err("phase dépasse 64 octets");
-    }
-    validate_workflow_name(raw).map_err(|_| "phase hors grammaire [a-z0-9][a-z0-9._-]{0,63}")
-}
-
-fn validate_printable_token(
-    raw: &str,
-    field_name: &str,
-    max_bytes: usize,
-) -> Result<(), BootstrapError> {
-    if raw.is_empty() || raw.len() > max_bytes || !raw.bytes().all(|b| matches!(b, 0x21..=0x7e)) {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!("{field_name} doit contenir 1..={max_bytes} octets ASCII [!-~]"),
-        });
-    }
-    Ok(())
-}
-
-fn validate_non_blank_bounded(
-    raw: &str,
-    field_name: &str,
-    max_chars: usize,
-) -> Result<(), BootstrapError> {
-    let len = raw.chars().count();
-    if len == 0
-        || len > max_chars
-        || raw.chars().all(is_python_whitespace)
-        || raw.chars().any(char::is_control)
-    {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "{field_name} doit être non blanc sans contrôle (1..={max_chars} caractères)"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn validate_llm_content(raw: &str) -> Result<(), BootstrapError> {
-    let len = raw.chars().count();
-    if len == 0 || len > MAX_LLM_MESSAGE_CHARS {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "contenu message llm-relay hors bornes ({len} caractères, 1..={MAX_LLM_MESSAGE_CHARS})"
-            ),
-        });
-    }
-    Ok(())
-}
-
 fn deserialize_step_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -1756,93 +2103,48 @@ where
     Ok(raw)
 }
 
-fn deserialize_printable_token<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_connector_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    validate_printable_token(&raw, "token", 256).map_err(de::Error::custom)?;
+    validate_connector_id(&raw, "connector_id").map_err(de::Error::custom)?;
     Ok(raw)
 }
 
-fn deserialize_non_blank_128<'de, D>(deserializer: D) -> Result<String, D::Error>
+pub(crate) fn deserialize_pod_uid<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    validate_non_blank_bounded(&raw, "identifiant", 128).map_err(de::Error::custom)?;
+    validate_pod_uid(&raw, "pod_uid").map_err(de::Error::custom)?;
     Ok(raw)
 }
 
-fn deserialize_llm_message_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_evaluation_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    validate_llm_content(&raw).map_err(de::Error::custom)?;
+    validate_evaluation_id(&raw, "previous_evaluation_id").map_err(de::Error::custom)?;
     Ok(raw)
 }
 
-fn deserialize_llm_messages<'de, D>(deserializer: D) -> Result<Vec<LlmRelayMessage>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let items = Vec::<LlmRelayMessage>::deserialize(deserializer)?;
-    if items.is_empty() || items.len() > MAX_LLM_MESSAGES {
-        return Err(de::Error::custom(format!(
-            "messages doit contenir entre 1 et {MAX_LLM_MESSAGES} entrées"
-        )));
-    }
-    Ok(items)
-}
-
-fn deserialize_max_output_tokens<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let val = u32::deserialize(deserializer)?;
-    if val == 0 || val > MAX_LLM_OUTPUT_TOKENS {
-        return Err(de::Error::custom(format!(
-            "max_output_tokens doit être compris entre 1 et {MAX_LLM_OUTPUT_TOKENS}"
-        )));
-    }
-    Ok(val)
-}
-
-fn deserialize_assistant_output<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_artifact_filename<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    let len = raw.chars().count();
-    if len == 0 || len > 131_072 {
-        return Err(de::Error::custom(
-            "assistant_output doit contenir entre 1 et 131072 caractères",
-        ));
-    }
+    validate_artifact_filename(&raw).map_err(de::Error::custom)?;
     Ok(raw)
 }
 
-fn deserialize_source_refs<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let refs = Vec::<String>::deserialize(deserializer)?;
-    if refs.len() > 128 {
-        return Err(de::Error::custom("source_refs limité à 128 entrées"));
-    }
-    for item in &refs {
-        validate_non_blank_bounded(item, "source_refs[]", 512).map_err(de::Error::custom)?;
-    }
-    Ok(refs)
-}
-
-fn deserialize_content_type<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_artifact_mime_type<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    validate_content_type(&raw).map_err(de::Error::custom)?;
+    validate_artifact_mime_type(&raw).map_err(de::Error::custom)?;
     Ok(raw)
 }
 
@@ -1851,11 +2153,8 @@ where
     D: Deserializer<'de>,
 {
     let val = u64::deserialize(deserializer)?;
-    let max_u64 = u64::try_from(MAX_ARTIFACT_PAYLOAD_BYTES).unwrap_or(u64::MAX);
-    if val == 0 || val > max_u64 {
-        return Err(de::Error::custom(format!(
-            "byte_len doit être compris entre 1 et {MAX_ARTIFACT_PAYLOAD_BYTES}"
-        )));
+    if val == 0 {
+        return Err(de::Error::custom("byte_length doit être >= 1"));
     }
     Ok(val)
 }
@@ -1871,56 +2170,49 @@ where
     Ok(val)
 }
 
-fn deserialize_event_phase<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_event_status<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    validate_event_phase(&raw).map_err(de::Error::custom)?;
+    validate_event_status(&raw).map_err(de::Error::custom)?;
     Ok(raw)
 }
 
-fn deserialize_progress_pct<'de, D>(deserializer: D) -> Result<u8, D::Error>
+fn deserialize_progress_percent<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: Deserializer<'de>,
 {
     let val = u8::deserialize(deserializer)?;
     if val > 100 {
-        return Err(de::Error::custom("progress_pct doit être <= 100"));
+        return Err(de::Error::custom("progress_percent doit être <= 100"));
     }
     Ok(val)
 }
 
-fn deserialize_waiting_approval_state<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = String::deserialize(deserializer)?;
-    if raw != CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL {
-        return Err(de::Error::custom(format!(
-            "state doit valoir '{CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL}'"
-        )));
-    }
-    Ok(raw)
-}
-
-/// Construit une carte d'attributs JSON canonique pour `tool_proxy_payload` sans champ inconnu.
+/// Construit une carte d'attributs JSON canonique pour `action_payload` sans champ inconnu.
 #[must_use]
 pub fn sanitize_empty_action_payload(payload: Option<Value>) -> Value {
     payload.unwrap_or_else(|| Value::Object(serde_json::Map::new()))
 }
 
-/// Vérifie qu'un objet JSON plat ou structuré ne contient aucun champ caché interdit pour le Tool Proxy.
+/// Vérifie qu'un `action_payload` destiné au Tool Proxy `C15` est un objet JSON de profondeur
+/// `<= 8`, de taille canonique `<= 64 KiB`, et ne contient aucun secret ou token OAuth (`INV-052`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si un secret brut est détecté dans les clés
-/// ou valeurs textuelles de `payload`.
+/// Retourne [`BootstrapError::IntegrityViolation`] si un secret, type non-objet, profondeur > 8
+/// ou dépassement > 64 KiB est détecté.
 pub fn validate_sanitized_action_payload(payload: &Value) -> Result<(), BootstrapError> {
+    if !payload.is_object() {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("action_payload doit être un objet JSON"),
+        });
+    }
     let mut stack = vec![(0_usize, payload)];
     while let Some((depth, node)) = stack.pop() {
-        if depth > 32 {
+        if depth > 8 {
             return Err(BootstrapError::IntegrityViolation {
-                reason: String::from("profondeur action_payload excessive (> 32)"),
+                reason: String::from("profondeur action_payload excessive (> 8)"),
             });
         }
         match node {
@@ -1953,41 +2245,16 @@ pub fn validate_sanitized_action_payload(payload: &Value) -> Result<(), Bootstra
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
+    let canonical = canonical_utf8_json_bytes(payload)?;
+    if canonical.len() > MAX_ACTION_PAYLOAD_BYTES {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "action_payload dépasse le plafond de {MAX_ACTION_PAYLOAD_BYTES} octets ({})",
+                canonical.len()
+            ),
+        });
+    }
     Ok(())
-}
-
-/// Décode un éventuel code d'erreur `409` v2 (`ARTIFACT_NOT_RECORDED` / `ARTIFACT_CONFLICT`) sans
-/// relâcher `decode_error_strict` sur le catalogue `aifm.worker-mission-error.v1`.
-pub(crate) fn extract_v2_conflict_code(err_bytes: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct V2ConflictErrorRaw {
-        schema_version: String,
-        code: String,
-        #[allow(dead_code)]
-        retryable: bool,
-    }
-    let text = std::str::from_utf8(err_bytes).ok()?;
-    let parsed: V2ConflictErrorRaw = from_json_str_strict(text).ok()?;
-    if (parsed.schema_version == "aifm.worker-mission-error.v1"
-        || parsed.schema_version == "aifm.worker-mission-error.v2")
-        && (parsed.code == ERR_ARTIFACT_NOT_RECORDED || parsed.code == ERR_ARTIFACT_CONFLICT)
-    {
-        return Some(parsed.code);
-    }
-    None
-}
-
-/// Convertit une table de compteurs en `BTreeMap` pour journaux/tests sans secrets.
-#[must_use]
-pub fn counters_summary_map(counters: WorkerEventCounters) -> BTreeMap<&'static str, u64> {
-    BTreeMap::from([
-        ("steps_completed", counters.steps_completed),
-        ("steps_total", counters.steps_total),
-        ("llm_calls", counters.llm_calls),
-        ("artifacts_deposited", counters.artifacts_deposited),
-        ("tool_calls", counters.tool_calls),
-    ])
 }
 
 /// Résout l'identifiant canonique `UUID` d'une chaîne validée.
@@ -2047,14 +2314,6 @@ mod tests {
         );
         assert!(!v1_manifest.is_v2());
 
-        // v1 doit rejeter un champ v2 inconnu de v1.
-        let mut bad_v1 = v1_json.clone();
-        bad_v1.as_object_mut().unwrap().insert(
-            String::from("mission_kind"),
-            Value::String(String::from("workflow_run")),
-        );
-        assert!(decode_manifest_strict(bad_v1.to_string().as_bytes()).is_err());
-
         for (kind_str, expected_kind) in [
             ("workflow_run", MissionKind::WorkflowRun),
             ("automation_replay", MissionKind::AutomationReplay),
@@ -2090,75 +2349,70 @@ mod tests {
             assert_eq!(m.egress_profile.as_deref(), Some("connect_permits"));
             assert!(m.is_v2());
         }
-
-        // v2 sans mission_kind -> refusé.
-        let mut missing_kind = v1_json;
-        missing_kind.as_object_mut().unwrap().insert(
-            String::from("schema_version"),
-            Value::String(String::from(SCHEMA_MANIFEST_V2)),
-        );
-        assert!(decode_manifest_strict(missing_kind.to_string().as_bytes()).is_err());
     }
 
     #[test]
-    fn event_rejects_secrets_raw_json_and_oversized_payloads() {
-        let m = Uuid::from_u128(0x1111);
-        let a = Uuid::from_u128(0x2222);
+    fn event_publish_v2_enforces_openapi_bounds_and_approval_required_rule() {
+        let m = Uuid::from_u128(0x1111_0000_4000_8000_0000_0000_0000_0001);
+        let a = Uuid::from_u128(0x2222_0000_4000_8000_0000_0000_0000_0002);
 
+        let ok = WorkerEventRequest::new(
+            m,
+            a,
+            1,
+            WorkerEventKind::StepProgress,
+            String::from("step-erp-write"),
+            String::from("RUNNING"),
+            50,
+            None,
+            Some(BTreeMap::from([(String::from("steps_completed"), 1)])),
+        )
+        .unwrap();
+        assert_eq!(ok.schema_version, "aifm.worker.event.publish.v2");
+
+        // APPROVAL_REQUIRED without approval_request_id -> rejected
         assert!(
             WorkerEventRequest::new(
                 m,
                 a,
-                MissionKind::WorkflowRun,
-                1,
-                String::from("execution"),
-                String::from("step_1"),
+                2,
+                WorkerEventKind::ApprovalRequired,
+                String::from("step-erp-write"),
+                String::from("WAITING"),
                 50,
-                WorkerEventStatus::Running,
-                WorkerEventCounters::default(),
-                Some(String::from("Étape validée sans secret")),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // APPROVAL_REQUIRED with valid appr_v1_<32hex> -> accepted
+        assert!(
+            WorkerEventRequest::new(
+                m,
+                a,
+                2,
+                WorkerEventKind::ApprovalRequired,
+                String::from("step-erp-write"),
+                String::from("WAITING"),
+                50,
+                Some(format!("appr_v1_{}", "a".repeat(32))),
+                None,
             )
             .is_ok()
         );
 
-        for forbidden in [
-            "Bearer secret-token-123",
-            "sk-live-abcdef123456",
-            "api_key=mysecret",
-            "https://user:pass@example.com/hook",
-            "-----BEGIN PRIVATE KEY-----",
-            "{\"private_doc\":\"raw content\"}",
-            "x\ny",
-        ] {
-            assert!(
-                WorkerEventRequest::new(
-                    m,
-                    a,
-                    MissionKind::WorkflowRun,
-                    1,
-                    String::from("execution"),
-                    String::from("step_1"),
-                    50,
-                    WorkerEventStatus::Running,
-                    WorkerEventCounters::default(),
-                    Some(String::from(forbidden)),
-                )
-                .is_err(),
-                "message sensible doit être rejeté : {forbidden}"
-            );
-        }
-
+        // progress_percent > 100 -> rejected
         assert!(
             WorkerEventRequest::new(
                 m,
                 a,
-                MissionKind::WorkflowRun,
-                1,
-                String::from("execution"),
-                String::from("step_1"),
+                3,
+                WorkerEventKind::StepProgress,
+                String::from("step-1"),
+                String::from("RUNNING"),
                 101,
-                WorkerEventStatus::Running,
-                WorkerEventCounters::default(),
+                None,
                 None,
             )
             .is_err()
@@ -2166,38 +2420,79 @@ mod tests {
     }
 
     #[test]
-    fn artifact_supports_payloads_beyond_32kib_and_detects_tampered_sha() {
-        let m = Uuid::from_u128(0x1111);
-        let a = Uuid::from_u128(0x2222);
-        let art = Uuid::from_u128(0x3333);
-        let big = vec![b'A'; 96 * 1024]; // 96 KiB > 32 KiB
+    fn artifact_submit_v2_enforces_4mib_cap_mime_catalog_and_sha256() {
+        let m = Uuid::from_u128(0x1111_0000_4000_8000_0000_0000_0000_0001);
+        let a = Uuid::from_u128(0x2222_0000_4000_8000_0000_0000_0000_0002);
+        let big = vec![b'A'; 96 * 1024];
         let mut req = WorkerArtifactRequest::new(
             m,
             a,
-            art,
-            String::from("art-key-1"),
+            String::from("synthesize"),
+            ArtifactKind::Report,
+            String::from("triple-stack-report.md"),
             String::from("text/markdown"),
             &big,
-            WorkerArtifactMetadata {
-                mission_kind: MissionKind::WebResearch,
-                step_id: String::from("synthesize"),
-                source_refs: vec![String::from("https://example.invalid/doc")],
-            },
+            Some(ArtifactProvenance {
+                source_url: Some(String::from("https://example.invalid/doc")),
+                fetched_at: Some(String::from("2026-12-07T10:00:00Z")),
+                source_digest: Some(prefixed_sha256(b"src")),
+            }),
         )
         .unwrap();
+        assert_eq!(req.schema_version, "aifm.worker.artifact.submit.v2");
         assert_eq!(req.validate_and_decode_bytes().unwrap().len(), 96 * 1024);
 
         req.sha256 = format!("sha256:{}", "0".repeat(64));
         assert!(req.validate_and_decode_bytes().is_err());
+
+        // Oversized > 4 MiB -> rejected
+        let oversized = vec![b'B'; MAX_ARTIFACT_PAYLOAD_BYTES + 1];
+        assert!(
+            WorkerArtifactRequest::new(
+                m,
+                a,
+                String::from("step-1"),
+                ArtifactKind::Report,
+                String::from("big.txt"),
+                String::from("text/plain"),
+                &oversized,
+                None,
+            )
+            .is_err()
+        );
+
+        // Unsupported MIME -> rejected
+        assert!(
+            WorkerArtifactRequest::new(
+                m,
+                a,
+                String::from("step-1"),
+                ArtifactKind::Report,
+                String::from("bin.dat"),
+                String::from("application/octet-stream"),
+                b"hello",
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn resume_context_validates_checkpoint_hash_and_evaluation_binding() {
-        let m = Uuid::from_u128(0x1111);
-        let a1 = Uuid::from_u128(0x2221);
-        let a2 = Uuid::from_u128(0x2222);
-        let action_id = Uuid::from_u128(0x4444);
-        let digest = format!("sha256:{}", "c".repeat(64));
+    #[allow(clippy::too_many_lines)]
+    fn checkpoint_and_resume_context_correlate_three_distinct_guardport_ids() {
+        let m = Uuid::from_u128(0x1111_0000_4000_8000_0000_0000_0000_0001);
+        let a1 = Uuid::from_u128(0x2221_0000_4000_8000_0000_0000_0000_0001);
+        let a2 = Uuid::from_u128(0x2222_0000_4000_8000_0000_0000_0000_0002);
+        let action_id = Uuid::from_u128(0x4444_0000_4000_8000_0000_0000_0000_0004);
+        let corr_id = Uuid::from_u128(0x5555_0000_4000_8000_0000_0000_0000_0005);
+        let approval_id = Uuid::from_u128(0x6666_0000_4000_8000_0000_0000_0000_0006);
+        let nonce = Uuid::from_u128(0x7777_0000_4000_8000_0000_0000_0000_0007);
+        let approval_req_id = format!("appr_v1_{}", "a".repeat(32));
+        let prev_eval_id = Uuid::from_u128(0x8888_0000_4000_8000_0000_0000_0000_0008)
+            .hyphenated()
+            .to_string();
+        let action_digest = format!("sha256:{}", "c".repeat(64));
+        let guard_digest = format!("sha256:{}", "d".repeat(64));
 
         let blob = SuspendedCheckpointBlob {
             schema_version: String::from(SCHEMA_CHECKPOINT_BLOB_V2),
@@ -2205,48 +2500,108 @@ mod tests {
             attempt_id: Some(a1.hyphenated().to_string()),
             mission_kind: Some(MissionKind::WorkflowRun),
             run_id: None,
-            step_id: Some(String::from("send_mail")),
-            approval_request_id: String::from("eval-req-001"),
+            step_id: Some(String::from("step-erp-write")),
+            approval_request_id: approval_req_id.clone(),
             action_id: action_id.hyphenated().to_string(),
-            action_intent_digest: digest.clone(),
-            action_verb: Some(String::from("connector.send_email")),
-            target_scope: Some(String::from("mail:recipient")),
-            action_payload: Some(serde_json::json!({ "subject": "Rapport" })),
+            previous_evaluation_id: prev_eval_id.clone(),
+            action_canonical_digest: action_digest.clone(),
+            guard_approval_digest: Some(guard_digest.clone()),
+            approval_expires_at: Some(1_893_456_000),
+            connector_id: Some(String::from("erp-connector")),
+            action_verb: Some(String::from("erp.order_calibration")),
+            target_scope: Some(String::from("project:demo")),
+            action_payload: Some(serde_json::json!({ "sensor": "H25", "qty": 4 })),
             local_state_cursor: None,
         };
-        let (blob_str, blob_sha) = blob.to_canonical_json_with_sha256().unwrap();
+        let (b64, ckpt_digest) = blob.to_canonical_b64_with_digest().unwrap();
 
+        let ckpt_req = WorkerCheckpointRequest::new_waiting_approval(
+            m,
+            a1,
+            String::from("step-erp-write"),
+            b64.clone(),
+            ckpt_digest.clone(),
+            approval_req_id.clone(),
+            action_id,
+            prev_eval_id.clone(),
+            action_digest.clone(),
+            Some(guard_digest.clone()),
+            Some(1_893_456_000),
+        )
+        .unwrap();
+        assert_eq!(ckpt_req.schema_version, "aifm.worker.checkpoint.save.v2");
+
+        // PAUSED_RETRYABLE omits all 6 approval fields
+        let paused = WorkerCheckpointRequest::new_paused_retryable(
+            m,
+            a1,
+            String::from("step-retry"),
+            b64.clone(),
+            ckpt_digest.clone(),
+        )
+        .unwrap();
+        let paused_json = serde_json::to_value(&paused).unwrap();
+        for forbidden in [
+            "approval_request_id",
+            "action_id",
+            "previous_evaluation_id",
+            "action_canonical_digest",
+            "guard_approval_digest",
+            "approval_expires_at",
+        ] {
+            assert!(paused_json.get(forbidden).is_none());
+        }
+
+        // ResumeContextResponse with nested ApprovalResolutionV1_1 and 3 distinct IDs!
         let ctx_val = serde_json::json!({
             "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": corr_id.hyphenated().to_string(),
             "mission_id": m.hyphenated().to_string(),
             "attempt_id": a2.hyphenated().to_string(),
-            "approval_id": "appr-001",
-            "previous_evaluation_id": "eval-req-001",
-            "decision": "approved",
-            "actor_id": "user:louis",
-            "decided_at_ms": 1_767_225_600_000_i64,
-            "approval_digest": format!("sha256:{}", "d".repeat(64)),
-            "tool_proxy_url": "https://127.0.0.1:9443/internal/v1/tool-proxy/execute",
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": b64,
+            "approval_request_id": approval_req_id,
             "action_id": action_id.hyphenated().to_string(),
-            "action_intent_digest": digest,
-            "checkpoint_blob": blob_str,
-            "checkpoint_sha256": blob_sha,
+            "action_canonical_digest": action_digest,
+            "approval_receipt_digest": format!("sha256:{}", "e".repeat(64)),
+            "approval_resolution": {
+                "approval_id": approval_id.hyphenated().to_string(),
+                "previous_evaluation_id": prev_eval_id,
+                "decision": "approved",
+                "actor_id": "user:louis",
+                "decided_at_ms": 1_767_225_600_000_i64,
+                "approval_digest": guard_digest
+            },
+            "tool_proxy_execution_nonce": nonce.hyphenated().to_string()
         });
         let ctx = decode_resume_context_strict(ctx_val.to_string().as_bytes()).unwrap();
-        assert_eq!(ctx.decision, ResumeApprovalDecision::Approved);
+        let decoded_blob = ctx.validate_suspended_blob().unwrap();
+        assert_eq!(decoded_blob.connector_id.as_deref(), Some("erp-connector"));
 
+        // Tampered previous_evaluation_id -> rejected
         let mut bad_eval = ctx_val.clone();
-        bad_eval.as_object_mut().unwrap().insert(
-            String::from("previous_evaluation_id"),
-            Value::String(String::from("eval-other")),
-        );
-        assert!(decode_resume_context_strict(bad_eval.to_string().as_bytes()).is_err());
+        if let Some(res_obj) = bad_eval
+            .as_object_mut()
+            .and_then(|o| o.get_mut("approval_resolution"))
+            .and_then(Value::as_object_mut)
+        {
+            res_obj.insert(
+                String::from("previous_evaluation_id"),
+                Value::String(String::from("eval-other-123")),
+            );
+        }
+        let parsed_bad = decode_resume_context_strict(bad_eval.to_string().as_bytes()).unwrap();
+        assert!(parsed_bad.validate_suspended_blob().is_err());
 
+        // Tampered checkpoint_digest -> rejected at decode
         let mut tampered_sha = ctx_val;
-        tampered_sha.as_object_mut().unwrap().insert(
-            String::from("checkpoint_sha256"),
-            Value::String(format!("sha256:{}", "f".repeat(64))),
-        );
+        if let Some(obj) = tampered_sha.as_object_mut() {
+            obj.insert(
+                String::from("checkpoint_digest"),
+                Value::String(format!("sha256:{}", "f".repeat(64))),
+            );
+        }
         assert!(decode_resume_context_strict(tampered_sha.to_string().as_bytes()).is_err());
     }
 }

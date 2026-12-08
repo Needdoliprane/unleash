@@ -30,7 +30,7 @@
     "properties": [
       {
         "name": "unleash:lockfile:Cargo.lock:sha256",
-        "value": "67dd322515988944e8c7e5c6ceeafdb0992c246adc26dd7b8b399be303b12694"
+        "value": "5b0efb8061225c276790b1c80643f24aa9430e066ae56275466bceb02792ffee"
       },
       {
         "name": "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256",

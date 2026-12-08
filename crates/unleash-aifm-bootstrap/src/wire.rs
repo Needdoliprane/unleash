@@ -1222,14 +1222,29 @@ pub struct WorkerReviewReportReceipt {
 /// nombre non fini est rencontré.
 pub fn canonical_ascii_json_bytes(value: &Value) -> Result<Vec<u8>, BootstrapError> {
     let mut out = String::new();
-    write_canonical_ascii_json(value, &mut out, 0)?;
+    write_canonical_json(value, &mut out, 0, true)?;
     Ok(out.into_bytes())
 }
 
-fn write_canonical_ascii_json(
+/// Sérialise une valeur JSON au format UTF-8 canonique strict RFC 8785 (`sort_keys=True`,
+/// sans espaces, `ensure_ascii=False`, identique à `worker_missions_v2_schema.py::canonical_json_bytes`).
+///
+/// Utilisé pour le calcul de l'en-tête `X-Request-Digest` sur les 9 routes `worker-missions.v2`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si l'imbrication dépasse `128` niveaux ou si un
+/// nombre non fini est rencontré.
+pub fn canonical_utf8_json_bytes(value: &Value) -> Result<Vec<u8>, BootstrapError> {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out, 0, false)?;
+    Ok(out.into_bytes())
+}
+
+fn write_canonical_json(
     value: &Value,
     out: &mut String,
     depth: usize,
+    ensure_ascii: bool,
 ) -> Result<(), BootstrapError> {
     if depth > 128 {
         return Err(BootstrapError::IntegrityViolation {
@@ -1253,14 +1268,20 @@ fn write_canonical_ascii_json(
                 });
             }
         }
-        Value::String(text) => write_canonical_ascii_string(text, out),
+        Value::String(text) => {
+            if ensure_ascii {
+                write_canonical_ascii_string(text, out);
+            } else {
+                write_canonical_utf8_string(text, out);
+            }
+        }
         Value::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                write_canonical_ascii_json(item, out, depth + 1)?;
+                write_canonical_json(item, out, depth + 1, ensure_ascii)?;
             }
             out.push(']');
         }
@@ -1274,9 +1295,13 @@ fn write_canonical_ascii_json(
                 if idx > 0 {
                     out.push(',');
                 }
-                write_canonical_ascii_string(key, out);
+                if ensure_ascii {
+                    write_canonical_ascii_string(key, out);
+                } else {
+                    write_canonical_utf8_string(key, out);
+                }
                 out.push(':');
-                write_canonical_ascii_json(val, out, depth + 1)?;
+                write_canonical_json(val, out, depth + 1, ensure_ascii)?;
             }
             out.push('}');
         }
@@ -1430,6 +1455,26 @@ fn write_canonical_ascii_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
+fn write_canonical_utf8_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// Sérialise une requête au format JSON ASCII canonique borné par `max_bytes`.
 ///
 /// # Errors
@@ -1447,6 +1492,31 @@ pub fn encode_bounded_request_with_limit<T: Serialize>(
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
                 "taille de requête hors bornes ({} octets, max {max_bytes})",
+                encoded.len()
+            ),
+        });
+    }
+    Ok(encoded)
+}
+
+/// Sérialise une requête `worker-missions.v2` au format JSON UTF-8 canonique (RFC 8785 /
+/// `ensure_ascii=False`) borné par `max_bytes`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse `max_bytes`.
+pub fn encode_bounded_utf8_request_with_limit<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BootstrapError> {
+    let json_val =
+        serde_json::to_value(value).map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("conversion JSON requête v2 impossible : {err}"),
+        })?;
+    let encoded = canonical_utf8_json_bytes(&json_val)?;
+    if encoded.is_empty() || encoded.len() > max_bytes {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "taille de requête v2 hors bornes ({} octets, max {max_bytes})",
                 encoded.len()
             ),
         });

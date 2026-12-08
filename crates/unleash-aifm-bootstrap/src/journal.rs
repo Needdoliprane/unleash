@@ -21,7 +21,7 @@ use crate::wire::{
     AppliedWorkflowReport, MissionKind, WorkerModelPolicy, WorkerReviewContext,
     WorkerReviewReportReceipt, WorkerReviewReportRequest, validate_report_markdown,
 };
-use crate::wire_v2::{CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, ResumeApprovalDecision};
+use crate::wire_v2::{CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, ToolExecutionOutcome};
 
 /// Version de schéma du fichier d'état de reprise `0600` bootstrap/claim/start.
 pub(crate) const SCHEMA_BOOTSTRAP_STATE_V1: &str = "unleash.aifm-bootstrap-state.v1";
@@ -182,13 +182,21 @@ pub(crate) struct PersistedCheckpointState {
     pub(crate) mission_id: String,
     pub(crate) attempt_id: String,
     pub(crate) mission_kind: MissionKind,
+    pub(crate) checkpoint_id: String,
     pub(crate) state: String,
     pub(crate) approval_request_id: String,
     pub(crate) action_id: String,
-    pub(crate) action_intent_digest: String,
+    pub(crate) previous_evaluation_id: String,
+    pub(crate) action_canonical_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) guard_approval_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connector_id: Option<String>,
     pub(crate) step_id: String,
-    pub(crate) checkpoint_sha256: String,
-    pub(crate) recorded_at: i64,
+    pub(crate) checkpoint_digest: String,
+    pub(crate) pod_release_requested: bool,
 }
 
 /// Étape durcie du journal privé de reprise (`Pod 2`, `<state>.resume.json`).
@@ -197,11 +205,13 @@ pub(crate) struct PersistedCheckpointState {
 pub enum ResumeDispatchStage {
     /// Émission unique vers Tool Proxy `C15` engagée ; toute interruption empêche tout rejeu.
     Dispatching,
-    /// Issue de transport incertaine après envoi (`OutcomeUnknown`), aucun rejeu automatique.
+    /// Issue de transport incertaine après envoi (`OutcomeUnknown` / `UNKNOWN`), aucun rejeu automatique.
     Unknown,
     /// Exécution approuvée confirmée et observée côté Tool Proxy `C15`.
     Executed,
-    /// Décision `denied` ou `revoked` appliquée avec `0` effet externe.
+    /// Effet explicitement non exécuté (`NOT_EXECUTED`) côté Tool Proxy `C15`.
+    NotExecuted,
+    /// Décision `APPROVAL_DENIED_OR_REVOKED` ou `MISSION_REVOKED` appliquée avec `0` effet externe.
     DeniedOrRevoked,
 }
 
@@ -213,6 +223,7 @@ impl ResumeDispatchStage {
             Self::Dispatching => "dispatching",
             Self::Unknown => "unknown",
             Self::Executed => "executed",
+            Self::NotExecuted => "not_executed",
             Self::DeniedOrRevoked => "denied_or_revoked",
         }
     }
@@ -225,20 +236,35 @@ pub(crate) struct PersistedResumeDispatchState {
     pub(crate) schema_version: String,
     pub(crate) mission_id: String,
     pub(crate) attempt_id: String,
+    pub(crate) pod_uid: String,
+    pub(crate) checkpoint_digest: String,
     pub(crate) stage: ResumeDispatchStage,
-    pub(crate) approval_id: String,
-    pub(crate) previous_evaluation_id: String,
-    pub(crate) decision: ResumeApprovalDecision,
-    pub(crate) action_id: String,
-    pub(crate) action_intent_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dispatch_id: Option<String>,
+    pub(crate) approval_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_evaluation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) action_canonical_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connector_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_proxy_execution_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) execution_ref: Option<String>,
+    pub(crate) outcome: Option<ToolExecutionOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) output_digest: Option<String>,
+    pub(crate) execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replayed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reconcilable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rejection_code: Option<String>,
 }
 
 /// Verrou exclusif `flock` porté par un fichier compagnon `0600` (`<state>.lock`).

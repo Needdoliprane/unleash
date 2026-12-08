@@ -75,6 +75,7 @@ unleash-agent-worker = { version = "1.0.0", path = "crates/unleash-agent-worker"
 unleash-testkit = { version = "1.0.0", path = "crates/unleash-testkit" }
 unleash-browser = { version = "1.0.0", path = "crates/unleash-browser" }
 unleash-connectors = { version = "1.0.0", path = "crates/unleash-connectors" }
+unleash-model-router = { version = "1.0.0", path = "crates/unleash-model-router" }
 unleash-process-host = { version = "1.0.0", path = "crates/unleash-process-host" }
 portable-pty = "0.9.0"
 unleash-daemon = { version = "1.0.0", path = "crates/unleash-daemon" }

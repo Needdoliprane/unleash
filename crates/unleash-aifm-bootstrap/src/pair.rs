@@ -363,6 +363,8 @@ impl PairedLocalProConfig {
             account_ref: Some(self.account_ref.clone()),
             tenant_id: Some(self.tenant_id),
             generation: Some(self.generation),
+            pod_uid: None,
+            checkpoint_digest: None,
         })
     }
 

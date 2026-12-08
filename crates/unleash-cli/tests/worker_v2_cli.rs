@@ -543,10 +543,26 @@ STATE = {
     "events": [],
     "requests": [],
     "tool_proxy_calls": 0,
+    "v2_headers_verified": 0,
+}
+
+V2_ROUTES = {
+    "/internal/v1/worker-missions/llm-relay",
+    "/internal/v1/worker-missions/artifacts",
+    "/internal/v1/worker-missions/events",
+    "/internal/v1/worker-missions/checkpoint",
+    "/internal/v1/worker-missions/resume-context",
+    "/internal/v1/worker-missions/tool-proxy/execute",
+    "/internal/v1/worker-missions/shard-context",
+    "/internal/v1/worker-missions/item-commit",
+    "/internal/v1/worker-missions/batch-report",
 }
 
 def sha256_prefixed(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+def canonical_utf8_json_bytes(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 def write_audit():
     tmp = audit_file + ".tmp"
@@ -559,11 +575,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def do_POST(self):
+        import uuid as _uuid
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
         req = json.loads(body.decode("utf-8"))
+        status_code = 200
+        is_v2 = self.path in V2_ROUTES
+        corr_id = self.headers.get("X-Correlation-Id")
+        idem_key = self.headers.get("Idempotency-Key")
+        req_digest = self.headers.get("X-Request-Digest")
         with LOCK:
             STATE["requests"].append(self.path)
+            if is_v2:
+                expected_digest = sha256_prefixed(canonical_utf8_json_bytes(req))
+                if not corr_id or not idem_key or req_digest != expected_digest:
+                    out = json.dumps({
+                        "code": "INVALID_REQUEST",
+                        "message": f"missing or invalid v2 headers (got digest={req_digest}, expected={expected_digest})",
+                        "correlation_id": corr_id or str(_uuid.uuid4()),
+                        "retryable": False,
+                    }).encode("utf-8")
+                    write_audit()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Correlation-Id", corr_id or str(_uuid.uuid4()))
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                STATE["v2_headers_verified"] += 1
+
             if self.path == "/v1/account/personal-workers/pairings/claim":
                 resp = {
                     "schema_version": "aifm.hector-pairing-claim.v1",
@@ -661,71 +703,92 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/artifacts":
+                assert req["schema_version"] == "aifm.worker.artifact.submit.v2"
+                decoded = base64.b64decode(req["content_base64"])
+                assert sha256_prefixed(decoded) == req["sha256"]
+                status_code = 200 if idem_key in STATE["artifacts"] else 201
                 resp = {
-                    "schema_version": "aifm.worker-artifact-receipt.v2",
-                    "status": "WORKER_ARTIFACT_RECORDED",
-                    "mission_id": req["mission_id"],
-                    "attempt_id": req["attempt_id"],
-                    "artifact_id": req["artifact_id"],
-                    "idempotency_key": req["idempotency_key"],
-                    "content_type": req["content_type"],
+                    "schema_version": "aifm.worker.artifact.v2",
+                    "correlation_id": corr_id,
+                    "artifact_id": str(_uuid.uuid4()),
+                    "doc_id": str(_uuid.uuid4()),
                     "sha256": req["sha256"],
-                    "byte_len": req["byte_len"],
-                    "quarantine_ref": "c07-" + req["artifact_id"],
-                    "recorded_at": int(time.time()),
-                    "metadata": req["metadata"],
+                    "byte_length": len(decoded),
+                    "scan_status": "CLEAN",
+                    "quarantined": False,
                 }
-                STATE["artifacts"][req["idempotency_key"]] = resp
+                STATE["artifacts"][idem_key] = resp
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/events":
+                assert req["schema_version"] == "aifm.worker.event.publish.v2"
                 STATE["events"].append(req)
                 resp = {
-                    "schema_version": "aifm.worker-event-receipt.v2",
-                    "status": "WORKER_EVENT_RECORDED",
-                    "mission_id": req["mission_id"],
-                    "attempt_id": req["attempt_id"],
-                    "event_seq": req["event_seq"],
-                    "recorded_at": int(time.time()),
+                    "schema_version": "aifm.worker.event.v2",
+                    "correlation_id": corr_id,
+                    "event_id": str(_uuid.uuid4()),
+                    "sequence": req["sequence"],
+                    "accepted": True,
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/checkpoint":
+                assert req["schema_version"] == "aifm.worker.checkpoint.save.v2"
                 STATE["checkpoints"][req["mission_id"]] = req
                 resp = {
-                    "schema_version": "aifm.worker-checkpoint-receipt.v2",
-                    "status": "WORKER_CHECKPOINT_RECORDED",
+                    "schema_version": "aifm.worker.checkpoint.v2",
+                    "correlation_id": corr_id,
+                    "checkpoint_id": str(_uuid.uuid4()),
                     "mission_id": req["mission_id"],
                     "attempt_id": req["attempt_id"],
-                    "state": req["state"],
-                    "approval_request_id": req["approval_request_id"],
-                    "action_id": req["action_id"],
-                    "action_intent_digest": req["action_intent_digest"],
-                    "step_id": req["step_id"],
-                    "checkpoint_sha256": req["checkpoint_sha256"],
-                    "recorded_at": int(time.time()),
+                    "checkpoint_digest": req["checkpoint_digest"],
+                    "pod_release_requested": True,
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/resume-context":
+                assert req["schema_version"] == "aifm.worker.resume.request.v2"
                 k = f"{req['mission_id']}:{req['attempt_id']}"
                 m = CONF["missions"][k]
                 ckpt = STATE["checkpoints"][req["mission_id"]]
+                if m["decision"] != "approved":
+                    out = json.dumps({
+                        "code": "APPROVAL_DENIED_OR_REVOKED",
+                        "message": "human denied approval",
+                        "correlation_id": corr_id,
+                        "retryable": False,
+                    }).encode("utf-8")
+                    write_audit()
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Correlation-Id", corr_id)
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
                 resp = {
-                    "schema_version": "aifm.worker-resume-context.v2",
+                    "schema_version": "aifm.worker.resume.v2",
+                    "correlation_id": corr_id,
                     "mission_id": req["mission_id"],
                     "attempt_id": req["attempt_id"],
-                    "approval_id": m["approval_id"],
-                    "previous_evaluation_id": ckpt["approval_request_id"],
-                    "decision": m["decision"],
-                    "actor_id": "human:louis",
-                    "decided_at_ms": 1767225600500,
-                    "approval_digest": "sha256:" + "8" * 64,
-                    "tool_proxy_url": f"https://127.0.0.1:{MTLS_PORT}/internal/v1/tool-proxy/execute",
+                    "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+                    "checkpoint_digest": ckpt["checkpoint_digest"],
+                    "checkpoint_payload_b64": ckpt["checkpoint_payload_b64"],
+                    "approval_request_id": ckpt["approval_request_id"],
                     "action_id": ckpt["action_id"],
-                    "action_intent_digest": ckpt["action_intent_digest"],
-                    "checkpoint_blob": ckpt["checkpoint_blob"],
-                    "checkpoint_sha256": ckpt["checkpoint_sha256"],
+                    "action_canonical_digest": ckpt["action_canonical_digest"],
+                    "approval_receipt_digest": "sha256:" + "9" * 64,
+                    "approval_resolution": {
+                        "approval_id": m["approval_id"],
+                        "previous_evaluation_id": ckpt["previous_evaluation_id"],
+                        "decision": "approved",
+                        "actor_id": "human:louis",
+                        "decided_at_ms": 1767225600500,
+                        "approval_digest": "sha256:" + "8" * 64,
+                    },
+                    "tool_proxy_execution_nonce": str(_uuid.uuid4()),
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
-            elif self.path == "/internal/v1/tool-proxy/execute":
+            elif self.path == "/internal/v1/worker-missions/tool-proxy/execute":
+                assert req["schema_version"] == "aifm.worker.tool-proxy.execute.request.v2"
                 STATE["tool_proxy_calls"] += 1
                 m = CONF["missions"].get(f"{req['mission_id']}:{req['attempt_id']}", {})
                 if m.get("drop_proxy"):
@@ -733,16 +796,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.connection.close()
                     return
                 resp = {
-                    "schema_version": "aifm.tool-proxy-execute-response.v1",
-                    "status": "EXECUTED",
+                    "schema_version": "aifm.worker.tool-proxy.execute.response.v2",
+                    "correlation_id": corr_id,
                     "mission_id": req["mission_id"],
+                    "attempt_id": req["attempt_id"],
                     "action_id": req["action_id"],
-                    "action_intent_digest": req["action_intent_digest"],
-                    "approval_id": req["approval_id"],
-                    "dispatch_id": req["dispatch_id"],
-                    "execution_ref": "c15-cli-exec-1",
-                    "output_digest": "sha256:" + "9" * 64,
-                    "executed_at_ms": 1767225601000,
+                    "connector_id": req["connector_id"],
+                    "outcome": "EXECUTED",
+                    "execution_id": str(_uuid.uuid4()),
+                    "replayed": False,
+                    "reconcilable": True,
+                    "summary": {"ref": "c15-cli-exec-1"},
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
             else:
@@ -754,8 +818,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = json.dumps(resp).encode("utf-8")
             write_audit()
 
-        self.send_response(200)
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
+        if is_v2:
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Correlation-Id", corr_id)
         self.send_header("Content-Length", str(len(out)))
         self.send_header(hdr, sha256_prefixed(out))
         self.end_headers()
@@ -841,7 +908,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
             "run_id": Uuid::new_v4().hyphenated().to_string(),
             "admission_id": Uuid::new_v4().hyphenated().to_string(),
             "mission_kind": "workflow_run",
-            "approval_id": "cli-appr-ok",
+            "approval_id": Uuid::new_v4().hyphenated().to_string(),
             "decision": "approved"
         },
         format!("{}:{}", m_ckpt.hyphenated(), a_pod2_drop.hyphenated()): {
@@ -851,7 +918,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
             "run_id": Uuid::new_v4().hyphenated().to_string(),
             "admission_id": Uuid::new_v4().hyphenated().to_string(),
             "mission_kind": "workflow_run",
-            "approval_id": "cli-appr-drop",
+            "approval_id": Uuid::new_v4().hyphenated().to_string(),
             "decision": "approved",
             "drop_proxy": true
         },
@@ -862,7 +929,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
             "run_id": Uuid::new_v4().hyphenated().to_string(),
             "admission_id": Uuid::new_v4().hyphenated().to_string(),
             "mission_kind": "workflow_run",
-            "approval_id": "cli-appr-denied",
+            "approval_id": Uuid::new_v4().hyphenated().to_string(),
             "decision": "denied"
         }
     });
@@ -1017,7 +1084,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         .arg(&cfg_art)
         .arg("--artifact-file")
         .arg(&big_art_path)
-        .args(["--artifact-content-type", "application/octet-stream"])
+        .args(["--artifact-content-type", "text/plain"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1030,12 +1097,12 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let art_json: Value = serde_json::from_slice(&art_ok.stdout).unwrap();
     assert_eq!(art_json["status"], "completed");
     assert_eq!(art_json["mission_kind"], "web_research");
-    assert_eq!(art_json["artifacts"][0]["byte_len"], 66 * 1024);
+    assert_eq!(art_json["artifacts"][0]["byte_length"], 66 * 1024);
 
     // 3. Pod 1 require_approval -> waiting_human_approval, exit code 0!
     let cfg_pod1 = write_cfg("cfg-pod1.json", m_ckpt, a_pod1, "state-pod1.json");
     let action_id = Uuid::new_v4();
-    let action_intent_digest = canonical_sha256(&json!({
+    let action_canonical_digest = canonical_sha256(&json!({
         "verb": "connector.send_email",
         "recipient": "ops@example.invalid"
     }));
@@ -1044,9 +1111,13 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         &step_action_path,
         serde_json::to_vec(&json!({
             "decision": "require_approval",
-            "approval_request_id": "eval-cli-001",
+            "approval_request_id": "appr_v1_0123456789abcdef0123456789abcdef",
             "action_id": action_id.hyphenated().to_string(),
-            "action_intent_digest": action_intent_digest,
+            "previous_evaluation_id": "eval_cli_phase1_001",
+            "action_canonical_digest": action_canonical_digest,
+            "guard_approval_digest": format!("sha256:{}", "8".repeat(64)),
+            "approval_expires_at": 1_900_000_000_i64,
+            "connector_id": "erp-mail",
             "step_id": "send_email",
             "action_verb": "connector.send_email",
             "target_scope": "mail:ops@example.invalid",
@@ -1072,12 +1143,14 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let pod1_json: Value = serde_json::from_slice(&pod1_out.stdout).unwrap();
     assert_eq!(pod1_json["status"], "waiting_human_approval");
     assert_eq!(pod1_json["external_effects_executed"], 0);
+    let ckpt_digest = pod1_json["checkpoint_digest"].as_str().unwrap().to_owned();
 
     // 4. Pod 2 approved -> executed (exit 0), puis second appel refusé (exit 7)!
     let cfg_pod2_ok = write_cfg("cfg-pod2-ok.json", m_ckpt, a_pod2_ok, "state-pod2-ok.json");
     let pod2_ok = Command::new(bin)
         .args(["--json", "worker", "resume", "--aifm-config"])
         .arg(&cfg_pod2_ok)
+        .args(["--checkpoint-digest", &ckpt_digest])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1094,6 +1167,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let pod2_dup = Command::new(bin)
         .args(["--json", "worker", "resume", "--aifm-config"])
         .arg(&cfg_pod2_ok)
+        .args(["--checkpoint-digest", &ckpt_digest])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1109,6 +1183,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let pod2_drop = Command::new(bin)
         .args(["--json", "worker", "resume", "--aifm-config"])
         .arg(&cfg_pod2_drop)
+        .args(["--checkpoint-digest", &ckpt_digest])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1119,7 +1194,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         String::from_utf8_lossy(&pod2_drop.stderr)
     );
 
-    // 6. Pod 2 denied -> 0 effet externe, exit 0!
+    // 6. Pod 2 denied (HTTP 403 APPROVAL_DENIED_OR_REVOKED) -> 0 effet externe, exit 0!
     let cfg_pod2_denied = write_cfg(
         "cfg-pod2-denied.json",
         m_ckpt,
@@ -1129,6 +1204,7 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let pod2_denied = Command::new(bin)
         .args(["--json", "worker", "resume", "--aifm-config"])
         .arg(&cfg_pod2_denied)
+        .args(["--checkpoint-digest", &ckpt_digest])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1139,10 +1215,15 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         String::from_utf8_lossy(&pod2_denied.stderr)
     );
     let pod2_denied_json: Value = serde_json::from_slice(&pod2_denied.stdout).unwrap();
-    assert_eq!(pod2_denied_json["status"], "denied");
+    assert_eq!(pod2_denied_json["status"], "denied_or_revoked");
+    assert_eq!(
+        pod2_denied_json["rejection_code"],
+        "APPROVAL_DENIED_OR_REVOKED"
+    );
     assert_eq!(pod2_denied_json["external_effects_executed"], 0);
 
     let final_audit: Value = serde_json::from_slice(&std::fs::read(&audit_file).unwrap()).unwrap();
     // Exactement 2 appels Tool Proxy au total (pod2_ok + pod2_drop) — 0 sur pair, 0 sur pod1, 0 sur dup, 0 sur denied.
     assert_eq!(final_audit["tool_proxy_calls"], 2);
+    assert!(final_audit["v2_headers_verified"].as_u64().unwrap() >= 10);
 }

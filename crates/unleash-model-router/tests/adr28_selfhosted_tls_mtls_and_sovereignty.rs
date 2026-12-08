@@ -28,7 +28,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs};
 use unleash_domain::ModelPolicy;
-use unleash_model_router::aifm_relay::AifmLlmRelayRequest;
+use unleash_model_router::aifm_relay::{
+    AifmLlmRelayRequest, LlmRelayCapability, SCHEMA_LLM_RELAY_REQUEST_V2,
+};
 use unleash_model_router::local_pro::{
     LocalProBackendKind, LocalProChatMessage, LocalProClient, LocalProError,
     LocalProInferencePolicy, LocalProInferenceRequest,
@@ -591,14 +593,15 @@ async fn t_adr28_sovereignty_fallback_http_guard_and_extended_local_engines() ->
 
     // Cloud/C14 relay fallback strictly forbidden under LocalProInferencePolicy
     let relay_req = AifmLlmRelayRequest {
-        schema_version: "aifm.worker-llm-relay-request.v2".to_owned(),
-        mission_id: "m1".to_owned(),
-        attempt_id: "a1".to_owned(),
+        schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
+        mission_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        attempt_id: "22222222-2222-4222-8222-222222222222".to_owned(),
         step_id: "s1".to_owned(),
-        idempotency_key: "k1".to_owned(),
-        model_hint: Some("gemini-2.5-flash".to_owned()),
-        messages: vec![],
-        max_output_tokens: 16,
+        capability: LlmRelayCapability::Generate,
+        prompt: "ping".to_owned(),
+        documents: None,
+        max_output_tokens: Some(16),
+        provider_id: Some("gemini-2.5-flash".to_owned()),
         allow_external: false,
     };
     assert!(matches!(

@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use unleash_domain::{DataLocality, ModelPolicy};
 use unleash_model_router::aifm_relay::{
-    AifmLlmRelayRequest, AifmRelayMessage, SCHEMA_LLM_RELAY_REQUEST_V2,
+    AifmLlmRelayRequest, LlmRelayCapability, SCHEMA_LLM_RELAY_REQUEST_V2,
 };
 use unleash_model_router::local_pro::{
     LocalProBackendKind, LocalProChatMessage, LocalProClient, LocalProError,
@@ -307,16 +307,14 @@ async fn t_adr25_lot3_non_loopback_rejected_before_socket_and_cloud_fallback_for
     // Explicitly refuse any cloud fallback or aifm_c14_relay call when allow_external == false
     let relay_req = AifmLlmRelayRequest {
         schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
-        mission_id: String::from("m1"),
-        attempt_id: String::from("a1"),
+        mission_id: String::from("11111111-1111-4111-8111-111111111111"),
+        attempt_id: String::from("22222222-2222-4222-8222-222222222222"),
         step_id: String::from("s1"),
-        idempotency_key: String::from("k1"),
-        model_hint: Some(String::from("gpt-6-luna")),
-        messages: vec![AifmRelayMessage {
-            role: String::from("user"),
-            content: String::from("hello"),
-        }],
-        max_output_tokens: 100,
+        capability: LlmRelayCapability::Generate,
+        prompt: String::from("hello"),
+        documents: None,
+        max_output_tokens: Some(100),
+        provider_id: Some(String::from("gpt-6-luna")),
         allow_external: true,
     };
     let err_relay = client.reject_cloud_relay_fallback(&relay_req).unwrap_err();

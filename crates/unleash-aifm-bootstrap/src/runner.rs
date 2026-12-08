@@ -2,6 +2,7 @@
 //! Exécution Tranche 2 AIFM C12 (`ADR-24`) : `claim-start` atomique, `CreateRun`/`StartRun`
 //! épinglés, récupération `review-context` et réconciliation durable `review-report` / `/read`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -44,12 +45,13 @@ use crate::wire::{
     prefixed_sha256, validate_git_revision_40, validate_report_markdown,
 };
 use crate::wire_v2::{
-    CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, LlmRelayMessage, ResumeApprovalDecision,
-    SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V1, SuspendedCheckpointBlob, ToolProxyExecuteRequest,
-    WorkerArtifactMetadata, WorkerArtifactReceipt, WorkerArtifactRequest, WorkerCheckpointReceipt,
-    WorkerCheckpointRequest, WorkerEventCounters, WorkerEventReceipt, WorkerEventRequest,
-    WorkerEventStatus, WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext,
-    WorkerResumeContextRequest, require_canonical_uuid, sanitize_empty_action_payload,
+    ApprovalResolutionV1_1, ArtifactKind, ArtifactProvenance,
+    CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL, CheckpointState, ERR_APPROVAL_DENIED_OR_REVOKED,
+    ERR_MISSION_REVOKED, LlmRelayCapability, SuspendedCheckpointBlob, ToolExecutionOutcome,
+    ToolProxyExecuteRequest, WorkerArtifactReceipt, WorkerArtifactRequest, WorkerCheckpointReceipt,
+    WorkerCheckpointRequest, WorkerEventKind, WorkerEventReceipt, WorkerEventRequest,
+    WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext, WorkerResumeContextRequest,
+    require_canonical_uuid, sanitize_empty_action_payload, validate_connector_id, validate_pod_uid,
     validate_sanitized_action_payload, validate_step_identifier,
     validate_strict_https_endpoint_url,
 };
@@ -1606,28 +1608,43 @@ pub fn format_worker_run_human_summary(outcome: &WorkerRunOutcome) -> String {
 /// Spécification locale d'un artefact structuré à déposer vers `C07` (`POST /artifacts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactInputSpec {
-    /// Identifiant de l'étape productrice (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`).
+    /// Identifiant de l'étape productrice (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     pub step_id: String,
-    /// Type MIME fermé (`application/json`, `text/markdown`, etc.).
-    pub content_type: String,
-    /// Octets bruts utiles (accepte > 32 KiB, jusqu'à `16 MiB`).
+    /// Nature fermée de l'artefact (`report`, `patch`, `log_summary`, `dataset_extract`, `web_capture`).
+    pub artifact_kind: ArtifactKind,
+    /// Nom de fichier sûr (`^(?!.*\.\.)[A-Za-z0-9._ -]{1,128}$`).
+    pub filename: String,
+    /// Type MIME fermé (`text/plain`, `text/markdown`, `application/json`, `application/pdf`, `text/x-diff`).
+    pub mime_type: String,
+    /// Octets bruts utiles (`1..=4 MiB` inline).
     pub payload: Vec<u8>,
-    /// Références sources auditées associées.
-    pub source_refs: Vec<String>,
+    /// Provenance optionnelle auditée.
+    pub provenance: Option<ArtifactProvenance>,
 }
 
 /// Demande d'action sensible suspendant proprement Pod 1 sur `require_approval` (`GuardPort v1.1`).
+///
+/// Conserve explicitement les trois identifiants corrélés (`approval_request_id`, `action_id`,
+/// `previous_evaluation_id`) sans jamais présumer leur égalité.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApprovalSpec {
-    /// Identifiant d'évaluation Phase 1 retourné par `AI-Guard` (`evaluation_id`).
+    /// Identifiant `approval_request_id` (`appr_v1_<32hex>` ou UUID non-nil == `action_id`).
     pub approval_request_id: String,
-    /// UUID de l'action en attente d'approbation.
+    /// UUID de l'action C15 en attente d'approbation.
     pub action_id: Uuid,
-    /// Digest canonique `sha256:<64hex>` de l'intention d'action.
-    pub action_intent_digest: String,
-    /// Identifiant d'étape suspendue.
+    /// Identifiant `evaluation_id` Phase 1 retourné par `ai-guard` (strictement distinct de `action_id` et `approval_request_id`).
+    pub previous_evaluation_id: String,
+    /// Digest canonique `sha256:<64hex>` de l'action.
+    pub action_canonical_digest: String,
+    /// Digest d'approbation canonique optionnel renvoyé par `ai-guard` Phase 1.
+    pub guard_approval_digest: Option<String>,
+    /// Horodatage Unix d'expiration en secondes émis par `ai-guard` Phase 1.
+    pub approval_expires_at: Option<i64>,
+    /// Identifiant fermé du connecteur `C15` cible (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    pub connector_id: Option<String>,
+    /// Identifiant d'étape suspendue (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     pub step_id: String,
-    /// Verbe d'action expurgé (ex. `connector.send_email`).
+    /// Verbe d'action expurgé (ex. `erp.order_calibration`).
     pub action_verb: String,
     /// Périmètre cible normalisé sans secret.
     pub target_scope: String,
@@ -1641,10 +1658,8 @@ pub struct PendingApprovalSpec {
 /// `code_diagnostic_j05`, `web_research`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkerStepOutput {
-    /// Artefacts structurés à déposer dans `C07` (avec récupération `/artifacts/read`).
+    /// Artefacts structurés à déposer dans `C07` (avec rejeu idempotent sur `POST /artifacts`).
     pub artifacts: Vec<ArtifactInputSpec>,
-    /// Résumé final court expurgé (publié dans l'événement terminal `/events`, `<= 256` car.).
-    pub summary_message: Option<String>,
     /// Compteur d'appels LLM réalisés pendant l'étape.
     pub llm_calls: u64,
     /// Compteur d'appels outils réalisés pendant l'étape.
@@ -1661,7 +1676,7 @@ pub enum WorkerStepDecision {
     /// Exécution achevée : déposer les artefacts et clôturer sur `/events`.
     Complete(WorkerStepOutput),
     /// Action sensible soumise à approbation humaine : sauvegarder `/checkpoint` et quitter proprement Pod 1.
-    RequireApproval(PendingApprovalSpec),
+    RequireApproval(Box<PendingApprovalSpec>),
     /// Clôture historique `commit_review` (`abc@7`) soumise sur `/review-report`.
     CommitReview(ReviewReportInput),
 }
@@ -1713,19 +1728,19 @@ impl std::fmt::Debug for WorkerV2StepContext {
 }
 
 impl WorkerV2StepContext {
-    /// Publie un jalon d'exécution borné (`<= 8 KiB`, zéro secret) sur `/events` avec numéro
-    /// de séquence strictement monotone.
+    /// Publie un jalon d'exécution borné (`<= 16 KiB`, zéro secret) sur `/events` avec numéro
+    /// de séquence strictement monotone et `Idempotency-Key` en en-tête HTTP.
     ///
     /// # Errors
-    /// Retourne [`BootstrapError`] si le libellé contient un secret/JSON brut ou si `/events` échoue.
+    /// Retourne [`BootstrapError`] si la requête viole le contrat `OpenAPI` v2 ou si `/events` échoue.
     pub async fn publish_milestone(
         &self,
-        phase: &str,
+        event_kind: WorkerEventKind,
         step_id: &str,
-        progress_pct: u8,
-        status: WorkerEventStatus,
-        counters: WorkerEventCounters,
-        message: Option<String>,
+        status: &str,
+        progress_percent: u8,
+        approval_request_id: Option<String>,
+        counters: Option<BTreeMap<String, u64>>,
     ) -> Result<WorkerEventReceipt, BootstrapError> {
         let seq = self
             .next_event_seq
@@ -1734,16 +1749,21 @@ impl WorkerV2StepContext {
         let req = WorkerEventRequest::new(
             self.claim_start.mission_id,
             self.claim_start.attempt_id,
-            self.mission_kind,
             seq,
-            phase.to_owned(),
+            event_kind,
             step_id.to_owned(),
-            progress_pct,
-            status,
+            status.to_owned(),
+            progress_percent,
+            approval_request_id,
             counters,
-            message,
         )?;
-        self.client.publish_event(&req).await
+        let idem_key = derive_v2_idempotency_key(
+            "event",
+            self.claim_start.mission_id,
+            self.claim_start.attempt_id,
+            &[self.claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+        );
+        self.client.publish_event(&idem_key, &req).await
     }
 
     /// Relais LLM Zero-Secret (`C14`) : refuse avant tout appel HTTP si `allow_external=false` ou
@@ -1755,9 +1775,11 @@ impl WorkerV2StepContext {
     pub async fn relay_llm(
         &self,
         step_id: &str,
-        model_hint: &str,
-        messages: Vec<LlmRelayMessage>,
-        max_output_tokens: u32,
+        capability: LlmRelayCapability,
+        prompt: &str,
+        documents: Option<Vec<String>>,
+        max_output_tokens: Option<u32>,
+        provider_id: Option<String>,
     ) -> Result<WorkerLlmRelayResponse, BootstrapError> {
         if !self.allow_external
             || matches!(
@@ -1772,26 +1794,27 @@ impl WorkerV2StepContext {
             });
         }
         validate_step_identifier(step_id, "step_id")?;
-        let key_uuid = derive_uuid(
-            "llm-relay-idempotency",
-            &[
-                self.claim_start.mission_id.as_bytes(),
-                self.claim_start.attempt_id.as_bytes(),
-                self.claim_start.claim_id.as_bytes(),
-                step_id.as_bytes(),
-            ],
+        let idem_key = derive_v2_idempotency_key(
+            "llm",
+            self.claim_start.mission_id,
+            self.claim_start.attempt_id,
+            &[self.claim_start.claim_id.as_bytes(), step_id.as_bytes()],
         );
         let req = WorkerLlmRelayRequest::new(
             self.claim_start.mission_id,
             self.claim_start.attempt_id,
             step_id.to_owned(),
-            format!("llm-{key_uuid}"),
-            model_hint.to_owned(),
-            messages,
+            capability,
+            prompt.to_owned(),
+            documents,
             max_output_tokens,
+            provider_id,
             self.allow_external,
-        )?;
-        self.client.relay_llm(&req).await
+        )
+        .map_err(|err| BootstrapError::IntegrityViolation {
+            reason: err.to_string(),
+        })?;
+        self.client.relay_llm(&idem_key, &req).await
     }
 }
 
@@ -1812,18 +1835,31 @@ pub struct CheckpointSuspendReport {
     pub acknowledgement_id: Uuid,
     /// UUID de la réclamation `/claim-start`.
     pub claim_id: Uuid,
-    /// Identifiant d'évaluation `GuardPort v1.1` en attente de décision humaine.
+    /// UUID du checkpoint persisté côté C12.
+    pub checkpoint_id: Uuid,
+    /// Identifiant `approval_request_id` (`appr_v1_<32hex>` ou UUID non-nil == `action_id`).
     pub approval_request_id: String,
-    /// UUID de l'action suspendue.
+    /// UUID de l'action C15 suspendue.
     pub action_id: Uuid,
-    /// Digest canonique `sha256:<64hex>` de l'intention d'action.
-    pub action_intent_digest: String,
+    /// Identifiant `evaluation_id` Phase 1 `ai-guard` (distinct de `action_id` et `approval_request_id`).
+    pub previous_evaluation_id: String,
+    /// Digest canonique `sha256:<64hex>` de l'action.
+    pub action_canonical_digest: String,
+    /// Digest d'approbation canonique optionnel renvoyé par `ai-guard` Phase 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_approval_digest: Option<String>,
+    /// Horodatage Unix d'expiration émis par `ai-guard` Phase 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<i64>,
+    /// Identifiant du connecteur `C15` cible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
     /// Identifiant de l'étape suspendue.
     pub step_id: String,
     /// Empreinte `sha256:<64hex>` du blob checkpoint persisté.
-    pub checkpoint_sha256: String,
-    /// Horodatage Unix serveur de sauvegarde du checkpoint.
-    pub recorded_at: i64,
+    pub checkpoint_digest: String,
+    /// Indique que la libération immédiate du Pod 1 a été ordonnée via `AI-Guard`.
+    pub pod_release_requested: bool,
     /// Confirme qu'aucun effet externe sensible n'a été exécuté avant approbation (`0`).
     pub external_effects_executed: u64,
     /// Chemin du journal local `0600` de checkpoint.
@@ -1847,7 +1883,7 @@ pub struct WorkerV2CompletionReport {
     pub claim_start: ClaimStartOutcome,
     /// Reçus durables des artefacts déposés sur `C07`.
     pub artifacts: Vec<WorkerArtifactReceipt>,
-    /// Nombre d'artefacts réconciliés via `/artifacts/read` après perte de réponse.
+    /// Nombre d'artefacts réconciliés par rejeu idempotent `200` sur `POST /artifacts`.
     pub recovered_artifacts: usize,
     /// Détail complet `review-report` lorsque `mission_kind == commit_review`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1880,7 +1916,13 @@ impl WorkerV2Outcome {
 pub struct WorkerResumeOptions {
     /// Options de transport IPC et backoff `503`.
     pub bootstrap: BootstrapOptions,
-    /// Endpoint HTTPS explicite du Tool Proxy `C15` (surcharge `config` / `/resume-context`).
+    /// Identifiant `pod_uid` du Pod 2 (`^[A-Za-z0-9._:-]{8,128}$`) ; surcharge la configuration.
+    pub pod_uid: Option<String>,
+    /// Empreinte `sha256:<64hex>` du checkpoint attendu ; surcharge la configuration / le journal local.
+    pub checkpoint_digest: Option<String>,
+    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`) ; surcharge le blob checkpoint.
+    pub connector_id: Option<String>,
+    /// Endpoint HTTPS explicite du Tool Proxy `C15` (défaut : `<aifm_base_origin>/internal/v1/worker-missions/tool-proxy/execute`).
     pub tool_proxy_endpoint: Option<String>,
     /// Chemin optionnel du journal privé `0600` de reprise (défaut : `<state_file_path>.resume.json`).
     pub resume_journal_path: Option<PathBuf>,
@@ -1893,34 +1935,77 @@ pub struct WorkerResumeOptions {
 pub struct WorkerResumeOutcome {
     /// Identifiant de contrat (`unleash.aifm-worker-resume-outcome.v2`).
     pub schema_version: String,
-    /// Statut terminal (`"executed"`, `"denied"`, ou `"revoked"`).
+    /// Statut terminal (`"executed"`, `"not_executed"`, `"resumed_retryable"`, `"denied_or_revoked"`, ou `"mission_revoked"`).
     pub status: String,
     /// UUID de la mission.
     pub mission_id: Uuid,
     /// UUID de la tentative Pod 2.
     pub attempt_id: Uuid,
+    /// Identifiant `pod_uid` du Pod 2.
+    pub pod_uid: String,
     /// Preuve `claim-start` fraîche (`emit_once`) du Pod 2.
     pub claim_start: ClaimStartOutcome,
-    /// Décision fermée appliquée (`approved`, `denied`, `revoked`).
-    pub decision: ResumeApprovalDecision,
-    /// Identifiant du reçu d'approbation `C15`.
-    pub approval_id: String,
-    /// Identifiant d'évaluation Phase 1 corrélé (`== approval_request_id`).
-    pub previous_evaluation_id: String,
-    /// UUID de l'action ciblée.
-    pub action_id: Uuid,
-    /// Digest canonique de l'intention d'action.
-    pub action_intent_digest: String,
+    /// État du checkpoint restauré (`WAITING_HUMAN_APPROVAL` ou `PAUSED_RETRYABLE`).
+    pub checkpoint_state: CheckpointState,
     /// Digest vérifié du checkpoint restauré.
-    pub checkpoint_sha256: String,
-    /// Nombre d'effets externes déclenchés (`1` si `approved`, strictement `0` si `denied`/`revoked`).
+    pub checkpoint_digest: String,
+    /// Identifiant `approval_request_id` (`appr_v1_<32hex>` ou UUID non-nil), si applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_request_id: Option<String>,
+    /// Structure `ApprovalResolutionV1_1` vérifiée, si approuvée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_resolution: Option<ApprovalResolutionV1_1>,
+    /// UUID de l'action C15 ciblée, si applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<Uuid>,
+    /// Digest canonique de l'action, si applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_canonical_digest: Option<String>,
+    /// Identifiant du connecteur `C15`, si applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    /// Nombre d'effets externes déclenchés (`1` si `EXECUTED`, strictement `0` sinon).
     pub external_effects_executed: u64,
-    /// Référence d'exécution retournée par le Tool Proxy `C15` lorsque `decision == approved`.
+    /// Issue retournée par le Tool Proxy `C15` (`EXECUTED` ou `NOT_EXECUTED`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_ref: Option<String>,
-    /// Empreinte `sha256:<64hex>` du résultat côté Tool Proxy `C15`.
+    pub outcome: Option<ToolExecutionOutcome>,
+    /// UUID d'exécution retourné par le Tool Proxy `C15`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_digest: Option<String>,
+    pub execution_id: Option<String>,
+    /// Indique si la réponse Tool Proxy provient d'un rejeu idempotent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
+    /// Indique si l'exécution est réconciliable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcilable: Option<bool>,
+    /// Résumé expurgé retourné par le Tool Proxy `C15`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
+    /// Code d'erreur C12 (`APPROVAL_DENIED_OR_REVOKED` / `MISSION_REVOKED`) en cas d'arrêt propre sur refus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<String>,
+}
+
+fn derive_v2_idempotency_key(
+    prefix: &str,
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    extra: &[&[u8]],
+) -> String {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(2 + extra.len());
+    parts.push(mission_id.as_bytes());
+    parts.push(attempt_id.as_bytes());
+    parts.extend_from_slice(extra);
+    let derived = derive_uuid(prefix, &parts);
+    format!("{prefix}-{}", derived.hyphenated())
+}
+
+fn counters_map(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        map.insert((*k).to_owned(), *v);
+    }
+    map
 }
 
 /// Exécute le pipeline universel `worker-missions.v2` pour les 5 [`MissionKind`]s (`workflow_run`,
@@ -1928,8 +2013,8 @@ pub struct WorkerResumeOutcome {
 ///
 /// - Enforce `allow_external=false` avant tout I/O réseau lorsqu'un relais cloud est requis ;
 /// - Délègue `commit_review` au parcours `abc@7` (`review-context` -> `review-report`) ;
-/// - Publie des jalons bornés sans secret sur `/events`, dépose des artefacts > 32 KiB sur
-///   `/artifacts` avec récupération `/artifacts/read`, ou sauvegarde `/checkpoint` et quitte
+/// - Publie des jalons bornés sans secret sur `/events`, dépose des artefacts `<= 4 MiB` sur
+///   `/artifacts` avec rejeu idempotent (`201`/`200`), ou sauvegarde `/checkpoint` et quitte
 ///   proprement sur `"status": "waiting_human_approval"` lorsque `require_approval` est levé.
 ///
 /// # Errors
@@ -2025,18 +2110,18 @@ where
 
     step_ctx
         .publish_milestone(
+            WorkerEventKind::StepStarted,
             "claim_start",
-            "claim_start",
+            "started",
             10,
-            WorkerEventStatus::Started,
-            WorkerEventCounters {
-                steps_completed: 0,
-                steps_total: 1,
-                llm_calls: 0,
-                artifacts_deposited: 0,
-                tool_calls: 0,
-            },
-            Some(format!("Mission {mission_kind} démarrée")),
+            None,
+            Some(counters_map(&[
+                ("steps_completed", 0),
+                ("steps_total", 1),
+                ("llm_calls", 0),
+                ("artifacts_deposited", 0),
+                ("tool_calls", 0),
+            ])),
         )
         .await?;
 
@@ -2048,7 +2133,7 @@ where
                 &checkpoint_journal_path,
                 mission_kind,
                 &claim_start,
-                pending,
+                *pending,
                 &options.review.bootstrap,
                 &next_event_seq,
                 &clock_now_secs,
@@ -2237,6 +2322,9 @@ fn build_checkpoint_request_from_pending(
     pending: &PendingApprovalSpec,
 ) -> Result<(WorkerCheckpointRequest, String), BootstrapError> {
     validate_step_identifier(&pending.step_id, "step_id")?;
+    if let Some(ref cid) = pending.connector_id {
+        validate_connector_id(cid, "connector_id")?;
+    }
     validate_sanitized_action_payload(&pending.action_payload)?;
 
     let blob = SuspendedCheckpointBlob {
@@ -2248,31 +2336,37 @@ fn build_checkpoint_request_from_pending(
         step_id: Some(pending.step_id.clone()),
         approval_request_id: pending.approval_request_id.clone(),
         action_id: pending.action_id.hyphenated().to_string(),
-        action_intent_digest: pending.action_intent_digest.clone(),
+        previous_evaluation_id: pending.previous_evaluation_id.clone(),
+        action_canonical_digest: pending.action_canonical_digest.clone(),
+        guard_approval_digest: pending.guard_approval_digest.clone(),
+        approval_expires_at: pending.approval_expires_at,
+        connector_id: pending.connector_id.clone(),
         action_verb: Some(pending.action_verb.clone()),
         target_scope: Some(pending.target_scope.clone()),
         action_payload: Some(pending.action_payload.clone()),
         local_state_cursor: pending.local_state_cursor.clone(),
     };
-    let (checkpoint_blob, checkpoint_sha256) = blob.to_canonical_json_with_sha256()?;
-    let ckpt_req = WorkerCheckpointRequest::new(
+    let (checkpoint_payload_b64, checkpoint_digest) = blob.to_canonical_b64_with_digest()?;
+    let ckpt_req = WorkerCheckpointRequest::new_waiting_approval(
         claim_start.mission_id,
         claim_start.attempt_id,
-        claim_start.acknowledgement_id,
-        claim_start.claim_id,
+        pending.step_id.clone(),
+        checkpoint_payload_b64,
+        checkpoint_digest.clone(),
         pending.approval_request_id.clone(),
         pending.action_id,
-        pending.action_intent_digest.clone(),
-        pending.step_id.clone(),
-        checkpoint_blob,
-        checkpoint_sha256.clone(),
+        pending.previous_evaluation_id.clone(),
+        pending.action_canonical_digest.clone(),
+        pending.guard_approval_digest.clone(),
+        pending.approval_expires_at,
     )?;
-    Ok((ckpt_req, checkpoint_sha256))
+    Ok((ckpt_req, checkpoint_digest))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Enregistrement checkpoint Pod 1 + journal 0600 + événement WaitingHumanApproval"
+    clippy::too_many_lines,
+    reason = "Enregistrement checkpoint Pod 1 + journal 0600 + événement APPROVAL_REQUIRED"
 )]
 async fn suspend_pod1_with_checkpoint(
     http_client: &AifmHttpClient,
@@ -2294,17 +2388,29 @@ async fn suspend_pod1_with_checkpoint(
         });
     }
 
-    let (ckpt_req, checkpoint_sha256) =
+    let (ckpt_req, checkpoint_digest) =
         build_checkpoint_request_from_pending(mission_kind, claim_start, &pending)?;
+    let ckpt_idem_key = derive_v2_idempotency_key(
+        "ckpt",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[
+            claim_start.claim_id.as_bytes(),
+            pending.action_id.as_bytes(),
+            pending.step_id.as_bytes(),
+        ],
+    );
 
     let receipt: WorkerCheckpointReceipt = save_checkpoint_with_retry(
         http_client,
+        &ckpt_idem_key,
         &ckpt_req,
         claim_start.aifm_report.expires_at,
         options,
         clock_now_secs,
     )
     .await?;
+    let checkpoint_id = require_canonical_uuid(&receipt.checkpoint_id, "checkpoint_id")?;
 
     let persisted = PersistedCheckpointState {
         schema_version: String::from(SCHEMA_CHECKPOINT_JOURNAL_V2),
@@ -2312,13 +2418,18 @@ async fn suspend_pod1_with_checkpoint(
         mission_id: claim_start.mission_id.hyphenated().to_string(),
         attempt_id: claim_start.attempt_id.hyphenated().to_string(),
         mission_kind,
+        checkpoint_id: receipt.checkpoint_id.clone(),
         state: String::from(CHECKPOINT_STATE_WAITING_HUMAN_APPROVAL),
         approval_request_id: pending.approval_request_id.clone(),
         action_id: pending.action_id.hyphenated().to_string(),
-        action_intent_digest: pending.action_intent_digest.clone(),
+        previous_evaluation_id: pending.previous_evaluation_id.clone(),
+        action_canonical_digest: pending.action_canonical_digest.clone(),
+        guard_approval_digest: pending.guard_approval_digest.clone(),
+        approval_expires_at: pending.approval_expires_at,
+        connector_id: pending.connector_id.clone(),
         step_id: pending.step_id.clone(),
-        checkpoint_sha256: checkpoint_sha256.clone(),
-        recorded_at: receipt.recorded_at,
+        checkpoint_digest: checkpoint_digest.clone(),
+        pod_release_requested: receipt.pod_release_requested,
     };
     save_checkpoint_state(checkpoint_journal_path, &persisted)?;
 
@@ -2328,24 +2439,29 @@ async fn suspend_pod1_with_checkpoint(
     let wait_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        mission_kind,
         seq,
-        String::from("approval"),
+        WorkerEventKind::ApprovalRequired,
         pending.step_id.clone(),
+        String::from("waiting_human_approval"),
         50,
-        WorkerEventStatus::WaitingHumanApproval,
-        WorkerEventCounters {
-            steps_completed: 0,
-            steps_total: 1,
-            llm_calls: 0,
-            artifacts_deposited: 0,
-            tool_calls: 0,
-        },
-        Some(String::from(
-            "Pod 1 checkpoint saved awaiting human approval",
-        )),
+        Some(pending.approval_request_id.clone()),
+        Some(counters_map(&[
+            ("steps_completed", 0),
+            ("steps_total", 1),
+            ("llm_calls", 0),
+            ("artifacts_deposited", 0),
+            ("tool_calls", 0),
+        ])),
     )?;
-    let _ev_rcpt = http_client.publish_event(&wait_event).await?;
+    let wait_idem_key = derive_v2_idempotency_key(
+        "event",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+    );
+    let _ev_rcpt = http_client
+        .publish_event(&wait_idem_key, &wait_event)
+        .await?;
 
     Ok(CheckpointSuspendReport {
         schema_version: String::from(SCHEMA_CHECKPOINT_SUSPEND_REPORT_V2),
@@ -2355,12 +2471,17 @@ async fn suspend_pod1_with_checkpoint(
         mission_kind,
         acknowledgement_id: claim_start.acknowledgement_id,
         claim_id: claim_start.claim_id,
+        checkpoint_id,
         approval_request_id: pending.approval_request_id,
         action_id: pending.action_id,
-        action_intent_digest: pending.action_intent_digest,
+        previous_evaluation_id: pending.previous_evaluation_id,
+        action_canonical_digest: pending.action_canonical_digest,
+        guard_approval_digest: pending.guard_approval_digest,
+        approval_expires_at: pending.approval_expires_at,
+        connector_id: pending.connector_id,
         step_id: pending.step_id,
-        checkpoint_sha256,
-        recorded_at: receipt.recorded_at,
+        checkpoint_digest,
+        pod_release_requested: receipt.pod_release_requested,
         external_effects_executed: 0,
         checkpoint_journal_path: checkpoint_journal_path.to_path_buf(),
     })
@@ -2378,31 +2499,29 @@ async fn complete_v2_step_with_artifacts(
 
     for (idx, item) in output.artifacts.iter().enumerate() {
         validate_step_identifier(&item.step_id, "artifact.step_id")?;
-        let artifact_id = derive_uuid(
-            "worker-artifact-id",
+        let idempotency_key = derive_v2_idempotency_key(
+            "art",
+            claim_start.mission_id,
+            claim_start.attempt_id,
             &[
-                claim_start.mission_id.as_bytes(),
-                claim_start.attempt_id.as_bytes(),
                 claim_start.claim_id.as_bytes(),
                 item.step_id.as_bytes(),
                 &idx.to_be_bytes(),
             ],
         );
-        let idempotency_key = format!("art-{artifact_id}");
         let req = WorkerArtifactRequest::new(
             claim_start.mission_id,
             claim_start.attempt_id,
-            artifact_id,
-            idempotency_key,
-            item.content_type.clone(),
+            item.step_id.clone(),
+            item.artifact_kind,
+            item.filename.clone(),
+            item.mime_type.clone(),
             &item.payload,
-            WorkerArtifactMetadata {
-                mission_kind,
-                step_id: item.step_id.clone(),
-                source_refs: item.source_refs.clone(),
-            },
+            item.provenance.clone(),
         )?;
-        let (rcpt, recovered) = http_client.deposit_artifact_with_recovery(&req).await?;
+        let (rcpt, recovered) = http_client
+            .deposit_artifact_with_recovery(&idempotency_key, &req)
+            .await?;
         if recovered {
             recovered_artifacts = recovered_artifacts.saturating_add(1);
         }
@@ -2416,24 +2535,29 @@ async fn complete_v2_step_with_artifacts(
     let done_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        mission_kind,
         seq,
+        WorkerEventKind::RunCompleted,
         String::from("complete"),
-        String::from("complete"),
+        String::from("completed"),
         100,
-        WorkerEventStatus::Completed,
-        WorkerEventCounters {
-            steps_completed: output.steps_completed.max(1),
-            steps_total: output.steps_total.max(1),
-            llm_calls: output.llm_calls,
-            artifacts_deposited: artifacts_u64,
-            tool_calls: output.tool_calls,
-        },
-        output
-            .summary_message
-            .or_else(|| Some(format!("Mission {mission_kind} completed"))),
+        None,
+        Some(counters_map(&[
+            ("steps_completed", output.steps_completed.max(1)),
+            ("steps_total", output.steps_total.max(1)),
+            ("llm_calls", output.llm_calls),
+            ("artifacts_deposited", artifacts_u64),
+            ("tool_calls", output.tool_calls),
+        ])),
     )?;
-    let _ev_rcpt = http_client.publish_event(&done_event).await?;
+    let done_idem_key = derive_v2_idempotency_key(
+        "event",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+    );
+    let _ev_rcpt = http_client
+        .publish_event(&done_idem_key, &done_event)
+        .await?;
 
     Ok(WorkerV2CompletionReport {
         schema_version: String::from(SCHEMA_WORKER_V2_COMPLETION_V2),
@@ -2451,12 +2575,16 @@ async fn complete_v2_step_with_artifacts(
 /// Exécute la reprise Pod 2 (`unleash worker resume`, `ADR-25` Lot 2) après approbation ou refus
 /// `C15` / `GuardPort v1.1` :
 /// - Bootstrap + `/claim-start` (`emit_once`) frais sur Pod 2 ;
-/// - Lecture et vérification cryptographique complète de `/resume-context` (`checkpoint_sha256`,
-///   `mission_id`, `action_id`, `action_intent_digest`, `previous_evaluation_id == approval_request_id`) ;
-/// - Si `denied` ou `revoked` : `0` appel Tool Proxy, journalisation locale + événement terminal ;
-/// - Si `approved` : écrit le journal `Dispatching` **avant** l'unique appel Tool Proxy `C15` (zéro
-///   jeton OAuth dans le worker) et bascule en `UncertainStartState` (`Unknown`) sur toute perte de
-///   réponse/timeout sans jamais réessayer silencieusement.
+/// - Lecture et vérification cryptographique complète de `/resume-context` (`checkpoint_digest`,
+///   `mission_id`, trois identifiants distincts `approval_request_id` / `action_id` /
+///   `approval_resolution.previous_evaluation_id`, `action_canonical_digest`,
+///   `approval_receipt_digest`, `tool_proxy_execution_nonce`) ;
+/// - Si `403 APPROVAL_DENIED_OR_REVOKED` ou `403 MISSION_REVOKED` : `0` appel Tool Proxy,
+///   journalisation locale `DeniedOrRevoked` + événement `RUN_REVOKED` best-effort ;
+/// - Si `WAITING_HUMAN_APPROVAL` approuvé : écrit le journal `Dispatching` **avant** l'unique
+///   appel `POST /internal/v1/worker-missions/tool-proxy/execute` (zéro jeton OAuth dans le
+///   worker) et bascule en `UncertainStartState` (`Unknown`) sur `outcome == UNKNOWN`,
+///   `409 TOOL_PROXY_OUTCOME_UNKNOWN`, `503` ou coupure TCP sans jamais réessayer silencieusement.
 ///
 /// # Errors
 /// Retourne [`BootstrapError::UncertainStartState`] si un dispatch précédent existe déjà ou si le
@@ -2495,6 +2623,17 @@ pub async fn run_worker_resume_with_options(
         "checkpoint_journal_path",
     )?;
 
+    let pod_uid = options
+        .pod_uid
+        .clone()
+        .or_else(|| cfg.pod_uid().map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("pod-{}", cfg.attempt_id().hyphenated()));
+    validate_pod_uid(&pod_uid, "pod_uid")?;
+
+    if let Some(ref cid) = options.connector_id {
+        validate_connector_id(cid, "connector_id")?;
+    }
+
     let _resume_lock = acquire_lock_blocking(&resume_journal_path).await?;
     if let Some(prev) =
         load_resume_dispatch_state(&resume_journal_path, cfg.mission_id(), cfg.attempt_id())?
@@ -2507,186 +2646,329 @@ pub async fn run_worker_resume_with_options(
         });
     }
 
+    let saved_ckpt = load_checkpoint_state(&checkpoint_journal_path, cfg.mission_id())?;
+    let expected_checkpoint_digest = options
+        .checkpoint_digest
+        .clone()
+        .or_else(|| cfg.checkpoint_digest().map(ToOwned::to_owned))
+        .or_else(|| saved_ckpt.as_ref().map(|c| c.checkpoint_digest.clone()))
+        .ok_or_else(|| BootstrapError::ConfigValidation {
+            reason: String::from(
+                "checkpoint_digest requis pour /resume-context (--checkpoint-digest, champ config checkpoint_digest ou journal checkpoint local)",
+            ),
+        })?;
+
     let internal = run_worker_claim_start_internal(cfg, options.bootstrap, &clock_now_secs).await?;
     let claim_start = internal.claim_outcome;
     let http_client = internal.http_client;
-    let mission_kind = internal.mission_kind;
 
     let resumed_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        mission_kind,
         1,
-        String::from("resume"),
+        WorkerEventKind::Resumed,
         String::from("resume_context"),
+        String::from("resuming"),
         25,
-        WorkerEventStatus::Resumed,
-        WorkerEventCounters::default(),
-        Some(String::from("Pod 2 fetching resume context")),
+        None,
+        None,
     )?;
-    let _ev1 = http_client.publish_event(&resumed_event).await?;
+    let ev1_idem = derive_v2_idempotency_key(
+        "event",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), &1u64.to_be_bytes()],
+    );
+    let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
 
     let resume_req = WorkerResumeContextRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        claim_start.acknowledgement_id,
-        claim_start.claim_id,
+        pod_uid.clone(),
+        expected_checkpoint_digest.clone(),
+    )?;
+    let resume_idem = derive_v2_idempotency_key(
+        "resume",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), pod_uid.as_bytes()],
     );
-    let resume_ctx = fetch_resume_context_with_retry(
+
+    let resume_ctx = match fetch_resume_context_with_retry(
         &http_client,
+        &resume_idem,
         &resume_req,
         claim_start.aifm_report.expires_at,
         &options.bootstrap,
         &clock_now_secs,
     )
-    .await?;
-    let blob = resume_ctx.validate()?;
-
-    if let Some(exp) = resume_ctx.expires_at
-        && clock_now_secs() >= exp
+    .await
     {
-        return Err(BootstrapError::AifmRejected {
+        Ok(ctx) => ctx,
+        Err(BootstrapError::AifmRejected {
             status: 403,
-            code: String::from("RESUME_CONTEXT_EXPIRED"),
-            retryable: false,
-            retry_after_secs: None,
+            ref code,
+            ..
+        }) if code == ERR_APPROVAL_DENIED_OR_REVOKED || code == ERR_MISSION_REVOKED => {
+            let terminal_journal = PersistedResumeDispatchState {
+                schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
+                mission_id: claim_start.mission_id.hyphenated().to_string(),
+                attempt_id: claim_start.attempt_id.hyphenated().to_string(),
+                pod_uid: pod_uid.clone(),
+                checkpoint_digest: expected_checkpoint_digest.clone(),
+                stage: ResumeDispatchStage::DeniedOrRevoked,
+                approval_request_id: saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
+                approval_id: None,
+                previous_evaluation_id: saved_ckpt
+                    .as_ref()
+                    .map(|c| c.previous_evaluation_id.clone()),
+                action_id: saved_ckpt.as_ref().map(|c| c.action_id.clone()),
+                action_canonical_digest: saved_ckpt
+                    .as_ref()
+                    .map(|c| c.action_canonical_digest.clone()),
+                connector_id: saved_ckpt.as_ref().and_then(|c| c.connector_id.clone()),
+                tool_proxy_execution_nonce: None,
+                tool_proxy_url: None,
+                outcome: None,
+                execution_id: None,
+                replayed: None,
+                reconcilable: None,
+                rejection_code: Some(code.clone()),
+            };
+            save_resume_dispatch_state(&resume_journal_path, &terminal_journal)?;
+
+            let status_label = if code == ERR_MISSION_REVOKED {
+                "mission_revoked"
+            } else {
+                "denied_or_revoked"
+            };
+            if let Ok(end_event) = WorkerEventRequest::new(
+                claim_start.mission_id,
+                claim_start.attempt_id,
+                2,
+                WorkerEventKind::RunRevoked,
+                saved_ckpt
+                    .as_ref()
+                    .map_or_else(|| String::from("approval_gate"), |c| c.step_id.clone()),
+                String::from(status_label),
+                100,
+                saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
+                None,
+            ) {
+                let ev2_idem = derive_v2_idempotency_key(
+                    "event",
+                    claim_start.mission_id,
+                    claim_start.attempt_id,
+                    &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+                );
+                let _ = http_client.publish_event(&ev2_idem, &end_event).await;
+            }
+
+            let saved_action_id = saved_ckpt
+                .as_ref()
+                .and_then(|c| parse_canonical_uuid(&c.action_id).ok());
+            return Ok(WorkerResumeOutcome {
+                schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
+                status: String::from(status_label),
+                mission_id: claim_start.mission_id,
+                attempt_id: claim_start.attempt_id,
+                pod_uid,
+                claim_start,
+                checkpoint_state: CheckpointState::WaitingHumanApproval,
+                checkpoint_digest: expected_checkpoint_digest,
+                approval_request_id: saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
+                approval_resolution: None,
+                action_id: saved_action_id,
+                action_canonical_digest: saved_ckpt
+                    .as_ref()
+                    .map(|c| c.action_canonical_digest.clone()),
+                connector_id: saved_ckpt.as_ref().and_then(|c| c.connector_id.clone()),
+                external_effects_executed: 0,
+                outcome: None,
+                execution_id: None,
+                replayed: None,
+                reconcilable: None,
+                summary: None,
+                rejection_code: Some(code.clone()),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    if resume_ctx.checkpoint_state == CheckpointState::PausedRetryable {
+        let _raw = resume_ctx.validate_envelope()?;
+        let ev2_idem = derive_v2_idempotency_key(
+            "event",
+            claim_start.mission_id,
+            claim_start.attempt_id,
+            &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+        );
+        let done_event = WorkerEventRequest::new(
+            claim_start.mission_id,
+            claim_start.attempt_id,
+            2,
+            WorkerEventKind::StepCompleted,
+            String::from("resume_context"),
+            String::from("resumed_retryable"),
+            100,
+            None,
+            None,
+        )?;
+        let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
+        return Ok(WorkerResumeOutcome {
+            schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
+            status: String::from("resumed_retryable"),
+            mission_id: claim_start.mission_id,
+            attempt_id: claim_start.attempt_id,
+            pod_uid,
+            claim_start,
+            checkpoint_state: CheckpointState::PausedRetryable,
+            checkpoint_digest: resume_ctx.checkpoint_digest,
+            approval_request_id: None,
+            approval_resolution: None,
+            action_id: None,
+            action_canonical_digest: None,
+            connector_id: None,
+            external_effects_executed: 0,
+            outcome: None,
+            execution_id: None,
+            replayed: None,
+            reconcilable: None,
+            summary: None,
+            rejection_code: None,
         });
     }
 
-    if let Some(saved_ckpt) =
-        load_checkpoint_state(&checkpoint_journal_path, claim_start.mission_id)?
-        && (saved_ckpt.checkpoint_sha256 != resume_ctx.checkpoint_sha256
-            || saved_ckpt.approval_request_id != resume_ctx.previous_evaluation_id
-            || saved_ckpt.action_id != resume_ctx.action_id
-            || saved_ckpt.action_intent_digest != resume_ctx.action_intent_digest)
+    let blob = resume_ctx.validate_suspended_blob()?;
+    let approval_request_id = resume_ctx.approval_request_id.clone().ok_or_else(|| {
+        BootstrapError::IntegrityViolation {
+            reason: String::from("approval_request_id absent après validation resume-context"),
+        }
+    })?;
+    let action_id_str =
+        resume_ctx
+            .action_id
+            .clone()
+            .ok_or_else(|| BootstrapError::IntegrityViolation {
+                reason: String::from("action_id absent après validation resume-context"),
+            })?;
+    let action_canonical_digest = resume_ctx.action_canonical_digest.clone().ok_or_else(|| {
+        BootstrapError::IntegrityViolation {
+            reason: String::from("action_canonical_digest absent après validation resume-context"),
+        }
+    })?;
+    let approval_receipt_digest = resume_ctx.approval_receipt_digest.clone().ok_or_else(|| {
+        BootstrapError::IntegrityViolation {
+            reason: String::from("approval_receipt_digest absent après validation resume-context"),
+        }
+    })?;
+    let approval_resolution = resume_ctx.approval_resolution.clone().ok_or_else(|| {
+        BootstrapError::IntegrityViolation {
+            reason: String::from("approval_resolution absent après validation resume-context"),
+        }
+    })?;
+    let nonce_str = resume_ctx
+        .tool_proxy_execution_nonce
+        .clone()
+        .ok_or_else(|| BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "tool_proxy_execution_nonce absent après validation resume-context",
+            ),
+        })?;
+
+    if let Some(ref ckpt) = saved_ckpt
+        && (ckpt.checkpoint_digest != resume_ctx.checkpoint_digest
+            || ckpt.approval_request_id != approval_request_id
+            || ckpt.action_id != action_id_str
+            || ckpt.previous_evaluation_id != approval_resolution.previous_evaluation_id
+            || ckpt.action_canonical_digest != action_canonical_digest)
     {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("resume-context diverge du checkpoint local persisté sur Pod 1"),
         });
     }
 
-    let action_id = require_canonical_uuid(&resume_ctx.action_id, "action_id")?;
-
-    if matches!(
-        resume_ctx.decision,
-        ResumeApprovalDecision::Denied | ResumeApprovalDecision::Revoked
-    ) {
-        let terminal_journal = PersistedResumeDispatchState {
-            schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
-            mission_id: claim_start.mission_id.hyphenated().to_string(),
-            attempt_id: claim_start.attempt_id.hyphenated().to_string(),
-            stage: ResumeDispatchStage::DeniedOrRevoked,
-            approval_id: resume_ctx.approval_id.clone(),
-            previous_evaluation_id: resume_ctx.previous_evaluation_id.clone(),
-            decision: resume_ctx.decision,
-            action_id: resume_ctx.action_id.clone(),
-            action_intent_digest: resume_ctx.action_intent_digest.clone(),
-            dispatch_id: None,
-            tool_proxy_url: None,
-            execution_ref: None,
-            output_digest: None,
-        };
-        save_resume_dispatch_state(&resume_journal_path, &terminal_journal)?;
-
-        let ev_status = match resume_ctx.decision {
-            ResumeApprovalDecision::Denied => WorkerEventStatus::Denied,
-            ResumeApprovalDecision::Revoked => WorkerEventStatus::Revoked,
-            ResumeApprovalDecision::Approved => WorkerEventStatus::Completed,
-        };
-        let end_event = WorkerEventRequest::new(
-            claim_start.mission_id,
-            claim_start.attempt_id,
-            mission_kind,
-            2,
-            String::from("approval"),
-            blob.step_id
-                .unwrap_or_else(|| String::from("approval_gate")),
-            100,
-            ev_status,
-            WorkerEventCounters::default(),
-            Some(format!(
-                "Execution halted on {} with zero external effects",
-                resume_ctx.decision.as_str()
-            )),
-        )?;
-        let _ev2 = http_client.publish_event(&end_event).await?;
-
-        return Ok(WorkerResumeOutcome {
-            schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
-            status: resume_ctx.decision.as_str().to_owned(),
-            mission_id: claim_start.mission_id,
-            attempt_id: claim_start.attempt_id,
-            claim_start,
-            decision: resume_ctx.decision,
-            approval_id: resume_ctx.approval_id,
-            previous_evaluation_id: resume_ctx.previous_evaluation_id,
-            action_id,
-            action_intent_digest: resume_ctx.action_intent_digest,
-            checkpoint_sha256: resume_ctx.checkpoint_sha256,
-            external_effects_executed: 0,
-            execution_ref: None,
-            output_digest: None,
-        });
-    }
-
-    let resolved_proxy_url = cli_proxy_override
-        .or_else(|| cfg.tool_proxy_url().map(ToOwned::to_owned))
-        .or_else(|| resume_ctx.tool_proxy_url.clone())
+    let action_id = require_canonical_uuid(&action_id_str, "action_id")?;
+    let nonce_uuid = require_canonical_uuid(&nonce_str, "tool_proxy_execution_nonce")?;
+    let connector_id = options
+        .connector_id
+        .clone()
+        .or_else(|| blob.connector_id.clone())
+        .or_else(|| saved_ckpt.as_ref().and_then(|c| c.connector_id.clone()))
         .ok_or_else(|| BootstrapError::ConfigValidation {
             reason: String::from(
-                "tool_proxy_url C15 requis pour exécuter l'effet approuvé sur Pod 2",
+                "connector_id requis pour /tool-proxy/execute (--connector-id ou champ connector_id du checkpoint)",
             ),
         })?;
-    let proxy_url = validate_strict_https_endpoint_url(&resolved_proxy_url, "tool_proxy_url")?;
+    validate_connector_id(&connector_id, "connector_id")?;
+
+    let explicit_proxy_url = cli_proxy_override
+        .or_else(|| cfg.tool_proxy_url().map(ToOwned::to_owned))
+        .map(|u| validate_strict_https_endpoint_url(&u, "tool_proxy_url"))
+        .transpose()?;
 
     let sanitized_payload = sanitize_empty_action_payload(blob.action_payload);
     validate_sanitized_action_payload(&sanitized_payload)?;
 
-    let dispatch_id = derive_uuid(
-        "tool-proxy-dispatch",
+    let proxy_req = ToolProxyExecuteRequest::new(
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        pod_uid.clone(),
+        action_id,
+        nonce_uuid,
+        approval_receipt_digest,
+        connector_id.clone(),
+        sanitized_payload,
+    )?;
+    let proxy_idem = derive_v2_idempotency_key(
+        "tpx",
+        claim_start.mission_id,
+        claim_start.attempt_id,
         &[
-            claim_start.mission_id.as_bytes(),
-            claim_start.attempt_id.as_bytes(),
             claim_start.claim_id.as_bytes(),
             action_id.as_bytes(),
-            resume_ctx.approval_id.as_bytes(),
+            nonce_uuid.as_bytes(),
         ],
     );
-    let proxy_req = ToolProxyExecuteRequest {
-        schema_version: String::from(SCHEMA_TOOL_PROXY_EXECUTE_REQUEST_V1),
-        mission_id: claim_start.mission_id.hyphenated().to_string(),
-        attempt_id: claim_start.attempt_id.hyphenated().to_string(),
-        dispatch_id: dispatch_id.hyphenated().to_string(),
-        approval_id: resume_ctx.approval_id.clone(),
-        previous_evaluation_id: resume_ctx.previous_evaluation_id.clone(),
-        approval_digest: resume_ctx.approval_digest.clone(),
-        action_id: resume_ctx.action_id.clone(),
-        action_intent_digest: resume_ctx.action_intent_digest.clone(),
-        payload: sanitized_payload,
-    };
 
     // Écrire le marqueur Dispatching AVANT tout envoi réseau vers Tool Proxy C15 (at-most-once strict).
     let mut dispatch_state = PersistedResumeDispatchState {
         schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
         mission_id: claim_start.mission_id.hyphenated().to_string(),
         attempt_id: claim_start.attempt_id.hyphenated().to_string(),
+        pod_uid: pod_uid.clone(),
+        checkpoint_digest: resume_ctx.checkpoint_digest.clone(),
         stage: ResumeDispatchStage::Dispatching,
-        approval_id: resume_ctx.approval_id.clone(),
-        previous_evaluation_id: resume_ctx.previous_evaluation_id.clone(),
-        decision: resume_ctx.decision,
-        action_id: resume_ctx.action_id.clone(),
-        action_intent_digest: resume_ctx.action_intent_digest.clone(),
-        dispatch_id: Some(dispatch_id.hyphenated().to_string()),
-        tool_proxy_url: Some(proxy_url.clone()),
-        execution_ref: None,
-        output_digest: None,
+        approval_request_id: Some(approval_request_id.clone()),
+        approval_id: Some(approval_resolution.approval_id.clone()),
+        previous_evaluation_id: Some(approval_resolution.previous_evaluation_id.clone()),
+        action_id: Some(action_id_str.clone()),
+        action_canonical_digest: Some(action_canonical_digest.clone()),
+        connector_id: Some(connector_id.clone()),
+        tool_proxy_execution_nonce: Some(nonce_str.clone()),
+        tool_proxy_url: explicit_proxy_url.clone(),
+        outcome: None,
+        execution_id: None,
+        replayed: None,
+        reconcilable: None,
+        rejection_code: None,
     };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
-    let proxy_resp = match http_client
-        .execute_tool_proxy_once(&proxy_url, &proxy_req)
-        .await
-    {
+    let proxy_call = match explicit_proxy_url.as_deref() {
+        Some(url) => {
+            http_client
+                .execute_tool_proxy_once_at(url, &proxy_idem, &proxy_req)
+                .await
+        }
+        None => {
+            http_client
+                .execute_tool_proxy_once(&proxy_idem, &proxy_req)
+                .await
+        }
+    };
+
+    let proxy_resp = match proxy_call {
         Ok(resp) => resp,
         Err(err) => {
             dispatch_state.stage = ResumeDispatchStage::Unknown;
@@ -2705,54 +2987,87 @@ pub async fn run_worker_resume_with_options(
         }
     };
 
-    dispatch_state.stage = ResumeDispatchStage::Executed;
-    dispatch_state.execution_ref = Some(proxy_resp.execution_ref.clone());
-    dispatch_state.output_digest = Some(proxy_resp.output_digest.clone());
+    dispatch_state.outcome = Some(proxy_resp.outcome);
+    dispatch_state.execution_id = Some(proxy_resp.execution_id.clone());
+    dispatch_state.replayed = Some(proxy_resp.replayed);
+    dispatch_state.reconcilable = Some(proxy_resp.reconcilable);
+
+    let (status_str, external_effects_executed) = match proxy_resp.outcome {
+        ToolExecutionOutcome::Unknown => {
+            dispatch_state.stage = ResumeDispatchStage::Unknown;
+            save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
+            return Err(BootstrapError::UncertainStartState {
+                stage: ResumeDispatchStage::Unknown.as_str().to_owned(),
+                reason: format!(
+                    "Tool Proxy C15 retourne outcome=UNKNOWN (execution_id={}, reconcilable={}) ; jamais considéré comme succès ni réessayé (INV-035)",
+                    proxy_resp.execution_id, proxy_resp.reconcilable
+                ),
+            });
+        }
+        ToolExecutionOutcome::Executed => {
+            dispatch_state.stage = ResumeDispatchStage::Executed;
+            ("executed", 1_u64)
+        }
+        ToolExecutionOutcome::NotExecuted => {
+            dispatch_state.stage = ResumeDispatchStage::NotExecuted;
+            ("not_executed", 0_u64)
+        }
+    };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
     let done_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
-        mission_kind,
         2,
-        String::from("complete"),
+        WorkerEventKind::RunCompleted,
         blob.step_id
             .unwrap_or_else(|| String::from("tool_proxy_execute")),
+        String::from(status_str),
         100,
-        WorkerEventStatus::Completed,
-        WorkerEventCounters {
-            steps_completed: 1,
-            steps_total: 1,
-            llm_calls: 0,
-            artifacts_deposited: 0,
-            tool_calls: 1,
-        },
-        Some(String::from(
-            "Approved action executed once via Tool Proxy C15",
-        )),
+        None,
+        Some(counters_map(&[
+            ("steps_completed", 1),
+            ("steps_total", 1),
+            ("llm_calls", 0),
+            ("artifacts_deposited", 0),
+            ("tool_calls", external_effects_executed),
+        ])),
     )?;
-    let _ev2 = http_client.publish_event(&done_event).await?;
+    let ev2_idem = derive_v2_idempotency_key(
+        "event",
+        claim_start.mission_id,
+        claim_start.attempt_id,
+        &[claim_start.claim_id.as_bytes(), &2u64.to_be_bytes()],
+    );
+    let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
 
     Ok(WorkerResumeOutcome {
         schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
-        status: String::from("executed"),
+        status: String::from(status_str),
         mission_id: claim_start.mission_id,
         attempt_id: claim_start.attempt_id,
+        pod_uid,
         claim_start,
-        decision: resume_ctx.decision,
-        approval_id: resume_ctx.approval_id,
-        previous_evaluation_id: resume_ctx.previous_evaluation_id,
-        action_id,
-        action_intent_digest: resume_ctx.action_intent_digest,
-        checkpoint_sha256: resume_ctx.checkpoint_sha256,
-        external_effects_executed: 1,
-        execution_ref: Some(proxy_resp.execution_ref),
-        output_digest: Some(proxy_resp.output_digest),
+        checkpoint_state: CheckpointState::WaitingHumanApproval,
+        checkpoint_digest: resume_ctx.checkpoint_digest,
+        approval_request_id: Some(approval_request_id),
+        approval_resolution: Some(approval_resolution),
+        action_id: Some(action_id),
+        action_canonical_digest: Some(action_canonical_digest),
+        connector_id: Some(connector_id),
+        external_effects_executed,
+        outcome: Some(proxy_resp.outcome),
+        execution_id: Some(proxy_resp.execution_id),
+        replayed: Some(proxy_resp.replayed),
+        reconcilable: Some(proxy_resp.reconcilable),
+        summary: Some(proxy_resp.summary),
+        rejection_code: None,
     })
 }
 
 async fn save_checkpoint_with_retry(
     client: &AifmHttpClient,
+    idempotency_key: &str,
     req: &WorkerCheckpointRequest,
     expires_at: i64,
     options: &BootstrapOptions,
@@ -2761,7 +3076,7 @@ async fn save_checkpoint_with_retry(
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
-        match client.save_checkpoint_attempt(req).await? {
+        match client.save_checkpoint_attempt(idempotency_key, req).await? {
             EndpointOutcome::Ok(receipt) => return Ok(receipt),
             EndpointOutcome::Unavailable {
                 status,
@@ -2788,6 +3103,7 @@ async fn save_checkpoint_with_retry(
 
 async fn fetch_resume_context_with_retry(
     client: &AifmHttpClient,
+    idempotency_key: &str,
     req: &WorkerResumeContextRequest,
     expires_at: i64,
     options: &BootstrapOptions,
@@ -2796,7 +3112,10 @@ async fn fetch_resume_context_with_retry(
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
-        match client.fetch_resume_context_attempt(req).await? {
+        match client
+            .fetch_resume_context_attempt(idempotency_key, req)
+            .await?
+        {
             EndpointOutcome::Ok(ctx) => return Ok(ctx),
             EndpointOutcome::Unavailable {
                 status,
@@ -2840,12 +3159,13 @@ pub fn format_worker_v2_human_summary(outcome: &WorkerV2Outcome) -> String {
         WorkerV2Outcome::WaitingHumanApproval(suspend) => {
             let _ = writeln!(
                 out,
-                "AIFM worker v2 waiting_human_approval: mission={} attempt={} approval_request_id={} action_id={} checkpoint_sha256={}",
+                "AIFM worker v2 waiting_human_approval: mission={} attempt={} checkpoint_id={} approval_request_id={} action_id={} checkpoint_digest={}",
                 suspend.mission_id,
                 suspend.attempt_id,
+                suspend.checkpoint_id,
                 suspend.approval_request_id,
                 suspend.action_id,
-                suspend.checkpoint_sha256,
+                suspend.checkpoint_digest,
             );
         }
     }
@@ -2858,12 +3178,12 @@ pub fn format_worker_resume_human_summary(outcome: &WorkerResumeOutcome) -> Stri
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "AIFM worker resume {}: mission={} attempt={} approval_id={} action_id={} external_effects={}",
+        "AIFM worker resume {}: mission={} attempt={} pod_uid={} approval_request_id={} external_effects={}",
         outcome.status,
         outcome.mission_id,
         outcome.attempt_id,
-        outcome.approval_id,
-        outcome.action_id,
+        outcome.pod_uid,
+        outcome.approval_request_id.as_deref().unwrap_or("none"),
         outcome.external_effects_executed,
     );
     out
