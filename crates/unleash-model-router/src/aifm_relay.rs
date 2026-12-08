@@ -418,14 +418,14 @@ impl AifmLlmRelayResponse {
                 reason: String::from("unexpected response schema_version"),
             });
         }
-        if !is_canonical_lowercase_uuid(&self.correlation_id)
+        if !is_canonical_non_nil_uuid(&self.correlation_id)
             || !is_canonical_lowercase_uuid(&self.mission_id)
             || !is_canonical_lowercase_uuid(&self.attempt_id)
             || !is_canonical_lowercase_uuid(&self.receipt_id)
         {
             return Err(AifmRelayError::MalformedResponse {
                 reason: String::from(
-                    "correlation_id, mission_id, attempt_id, and receipt_id must be canonical lowercase UUIDs",
+                    "correlation_id must be a non-nil canonical lowercase UUID and mission_id, attempt_id, and receipt_id must be canonical lowercase UUIDs",
                 ),
             });
         }
@@ -515,18 +515,29 @@ impl AifmLlmRelayResponse {
         Ok(())
     }
 
-    /// Validate response contract and exact correlation against the sent request & correlation UUID.
+    /// Validate response contract and domain bindings against the sent request & correlation UUID.
+    ///
+    /// On cross-process idempotent replays (`_lookup_idempotency` in AIFM C12), C12 returns the
+    /// cached original JSON body verbatim (preserving the original non-nil canonical
+    /// `correlation_id`) while echoing the current request's `X-Correlation-Id` in the HTTP
+    /// response header (strictly verified by `validate_v2_response_headers`). Therefore a valid
+    /// non-nil canonical cached `self.correlation_id` is accepted while all domain bindings
+    /// (`mission_id`, `attempt_id`, `step_id`, `capability`, `egress_class`) remain strictly enforced.
     ///
     /// # Errors
-    /// Returns [`AifmRelayError::MalformedResponse`] on any schema or correlation mismatch.
+    /// Returns [`AifmRelayError::MalformedResponse`] on any schema or domain correlation mismatch.
     pub fn validate_against_request(
         &self,
         req: &AifmLlmRelayRequest,
         expected_correlation_id: &str,
     ) -> Result<(), AifmRelayError> {
         self.validate()?;
-        if self.correlation_id != expected_correlation_id
-            || self.mission_id != req.mission_id
+        if !is_canonical_non_nil_uuid(expected_correlation_id) {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("expected_correlation_id must be a non-nil canonical UUID"),
+            });
+        }
+        if self.mission_id != req.mission_id
             || self.attempt_id != req.attempt_id
             || self.step_id != req.step_id
             || self.capability != req.capability
@@ -1071,6 +1082,12 @@ pub fn is_canonical_lowercase_uuid(raw: &str) -> bool {
         }
     }
     Uuid::parse_str(raw).is_ok()
+}
+
+/// Check canonical lowercase hyphenated non-nil UUID grammar.
+#[must_use]
+pub fn is_canonical_non_nil_uuid(raw: &str) -> bool {
+    raw != "00000000-0000-0000-0000-000000000000" && is_canonical_lowercase_uuid(raw)
 }
 
 /// Check `StepId` / `ProviderId` / `ConnectorId` `OpenAPI` grammar (`^[a-z0-9][a-z0-9._-]{0,63}$`).
@@ -1726,6 +1743,27 @@ mod tests {
         resp.input_tokens = None;
         resp.output_tokens = None;
         assert!(resp.validate_against_request(&req, C_UUID).is_ok());
+
+        // Cross-process idempotent replay: cached original non-nil correlation_id differs from
+        // current request's X-Correlation-Id header (already verified at transport layer).
+        let replay_corr = "0193a8c0-0009-7000-8000-000000000099";
+        assert!(resp.validate_against_request(&req, replay_corr).is_ok());
+
+        // Nil body correlation_id must still be rejected fail-closed.
+        let mut nil_corr_resp = resp.clone();
+        nil_corr_resp.correlation_id = String::from("00000000-0000-0000-0000-000000000000");
+        assert!(matches!(
+            nil_corr_resp.validate_against_request(&req, replay_corr),
+            Err(AifmRelayError::MalformedResponse { .. })
+        ));
+
+        // Domain binding mismatch (step_id / mission_id) must still be rejected.
+        let mut wrong_step = resp;
+        wrong_step.step_id = String::from("other-step");
+        assert!(matches!(
+            wrong_step.validate_against_request(&req, replay_corr),
+            Err(AifmRelayError::MalformedResponse { .. })
+        ));
     }
 
     #[test]

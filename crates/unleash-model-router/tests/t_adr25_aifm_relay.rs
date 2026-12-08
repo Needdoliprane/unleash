@@ -697,7 +697,7 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     let server = LoopbackMtlsRelayServer::start(Arc::clone(&mtls.server_config)).await?;
     let tokens = Arc::new(RotatingTokenProvider::new([
         "tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6", "tok-7", "tok-8", "tok-9", "tok-10",
-        "tok-11", "tok-12", "tok-13", "tok-14",
+        "tok-11", "tok-12", "tok-13", "tok-14", "tok-15", "tok-16",
     ]));
     let cfg = AifmC14RelayConfig::new(
         server.base_url(),
@@ -728,9 +728,9 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
         .unwrap_err();
     assert!(matches!(err_unk, AifmRelayError::MalformedResponse { .. }));
 
-    // 2. Correlation mismatch (body correlation_id altered) -> MalformedResponse
-    server.push_v2_json(CORR_1, &sample_response_json(CORR_2));
-    let err_corr = transport
+    // 2a. HTTP header X-Correlation-Id mismatch -> MalformedResponse
+    server.push_v2_json(CORR_2, &sample_response_json(CORR_2));
+    let err_hdr_corr = transport
         .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
@@ -740,7 +740,46 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
         )
         .await
         .unwrap_err();
-    assert!(matches!(err_corr, AifmRelayError::MalformedResponse { .. }));
+    assert!(matches!(
+        err_hdr_corr,
+        AifmRelayError::MalformedResponse { .. }
+    ));
+
+    // 2b. Nil body correlation_id -> MalformedResponse
+    server.push_v2_json(
+        CORR_1,
+        &sample_response_json("00000000-0000-0000-0000-000000000000"),
+    );
+    let err_nil_corr = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-nil-corr",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_nil_corr,
+        AifmRelayError::MalformedResponse { .. }
+    ));
+
+    // 2c. Real C12 cross-process idempotent replay: HTTP header X-Correlation-Id matches sent corr1,
+    //     while cached JSON body preserves original non-nil CORR_2 with matching domain fields -> Ok
+    server.push_v2_json(CORR_1, &sample_response_json(CORR_2));
+    let replayed = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-cross-process-replay",
+            corr1,
+            &sample_request(true),
+        )
+        .await?;
+    assert_eq!(replayed.correlation_id, CORR_2);
+    assert_eq!(replayed.mission_id, "0193a8c0-0001-7000-8000-000000000001");
+    assert_eq!(replayed.attempt_id, "0193a8c0-0002-7000-8000-000000000002");
 
     // 3. Tampered X-AIFM-Receipt-SHA256 header -> MalformedResponse
     let body_ok = sample_response_json(CORR_1);

@@ -1166,6 +1166,7 @@ impl WorkerResumeContext {
                 ),
             });
         }
+        let _ = require_non_nil_canonical_uuid(&self.correlation_id, "correlation_id")?;
         let raw = decode_checkpoint_b64_and_verify(
             &self.checkpoint_payload_b64,
             &self.checkpoint_digest,
@@ -1498,6 +1499,7 @@ pub fn decode_artifact_receipt_strict(
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&receipt.correlation_id, "correlation_id")?;
     Ok(receipt)
 }
 
@@ -1516,6 +1518,7 @@ pub fn decode_event_receipt_strict(raw_bytes: &[u8]) -> Result<WorkerEventReceip
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&receipt.correlation_id, "correlation_id")?;
     if !receipt.accepted {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("reçu /events avec accepted=false interdit par OpenAPI v2"),
@@ -1541,6 +1544,7 @@ pub fn decode_checkpoint_receipt_strict(
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&receipt.correlation_id, "correlation_id")?;
     Ok(receipt)
 }
 
@@ -1576,6 +1580,7 @@ pub fn decode_tool_proxy_response_strict(
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&resp.correlation_id, "correlation_id")?;
     if !resp.summary.is_object() {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("tool-proxy response.summary doit être un objet JSON"),
@@ -2284,6 +2289,20 @@ pub fn require_canonical_uuid(raw: &str, field_name: &str) -> Result<Uuid, Boots
     parse_canonical_uuid(raw).map_err(|reason| BootstrapError::IntegrityViolation {
         reason: format!("{field_name} invalide : {reason}"),
     })
+}
+
+/// Parse un UUID canonique minuscule non-nil et retourne [`BootstrapError::IntegrityViolation`] sinon.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si l'UUID est malformé ou nil.
+pub fn require_non_nil_canonical_uuid(raw: &str, field_name: &str) -> Result<Uuid, BootstrapError> {
+    let parsed = require_canonical_uuid(raw, field_name)?;
+    if parsed.is_nil() {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("{field_name} invalide : UUID nil interdit"),
+        });
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]

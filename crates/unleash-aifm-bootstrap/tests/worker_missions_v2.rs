@@ -753,6 +753,8 @@ struct MockAifmV2State {
     next_tool_proxy_outcome: Option<ToolExecutionOutcome>,
     next_tool_proxy_error: Option<(u16, String, bool)>,
     next_tool_proxy_replayed_original_cid: Option<String>,
+    v2_idempotency_cache: HashMap<(String, String), (String, Vec<u8>)>,
+    force_next_body_correlation_id: Option<String>,
     next_llm_error: Option<(u16, String, bool)>,
     next_event_error: Option<(u16, String, bool)>,
     enforce_monotonic_event_seq: bool,
@@ -791,6 +793,8 @@ impl MockAifmV2State {
             next_tool_proxy_outcome: None,
             next_tool_proxy_error: None,
             next_tool_proxy_replayed_original_cid: None,
+            v2_idempotency_cache: HashMap::new(),
+            force_next_body_correlation_id: None,
             next_llm_error: None,
             next_event_error: None,
             enforce_monotonic_event_seq: false,
@@ -1440,9 +1444,26 @@ fn dispatch_canonical_v2_route(
             if let Some((status, code, retryable)) = st.next_llm_error.take() {
                 return v2_error_reply(status, &code, "llm relay error", cid, retryable);
             }
+            let cache_key = (path.to_owned(), idem.to_owned());
+            if let Some((prev_digest, prev_raw)) = st.v2_idempotency_cache.get(&cache_key) {
+                if prev_digest != req_digest {
+                    return v2_error_reply(
+                        409,
+                        ERR_IDEMPOTENCY_CONFLICT,
+                        "same Idempotency-Key with different digest",
+                        cid,
+                        false,
+                    );
+                }
+                return respond_v2(200, "OK", cid, prev_raw.clone());
+            }
+            let body_cid = st
+                .force_next_body_correlation_id
+                .take()
+                .unwrap_or_else(|| cid.to_owned());
             let raw = serde_json::to_vec(&json!({
                 "schema_version": SCHEMA_LLM_RELAY_RESPONSE_V2,
-                "correlation_id": cid,
+                "correlation_id": body_cid,
                 "mission_id": req_val["mission_id"],
                 "attempt_id": req_val["attempt_id"],
                 "step_id": req_val["step_id"],
@@ -1456,6 +1477,8 @@ fn dispatch_canonical_v2_route(
                 "output_text": "Relayed response from C14"
             }))
             .unwrap();
+            st.v2_idempotency_cache
+                .insert(cache_key, (req_digest.to_owned(), raw.clone()));
             respond_v2(200, "OK", cid, raw)
         }
         "/internal/v1/worker-missions/artifacts" => {
@@ -1508,6 +1531,19 @@ fn dispatch_canonical_v2_route(
             if let Some((status, code, retryable)) = st.next_event_error.take() {
                 return v2_error_reply(status, &code, "event error", cid, retryable);
             }
+            let cache_key = (path.to_owned(), idem.to_owned());
+            if let Some((prev_digest, prev_raw)) = st.v2_idempotency_cache.get(&cache_key) {
+                if prev_digest != req_digest {
+                    return v2_error_reply(
+                        409,
+                        ERR_IDEMPOTENCY_CONFLICT,
+                        "same Idempotency-Key with different digest",
+                        cid,
+                        false,
+                    );
+                }
+                return respond_v2(200, "OK", cid, prev_raw.clone());
+            }
             if st.enforce_monotonic_event_seq {
                 let seq = req_val["sequence"].as_u64().unwrap();
                 let last = st.last_event_seq_by_mission.get(&mid).copied().unwrap_or(0);
@@ -1523,23 +1559,46 @@ fn dispatch_canonical_v2_route(
                 st.last_event_seq_by_mission.insert(mid, seq);
             }
             st.events.push(req_val.clone());
+            let body_cid = st
+                .force_next_body_correlation_id
+                .take()
+                .unwrap_or_else(|| cid.to_owned());
             let raw = serde_json::to_vec(&json!({
                 "schema_version": SCHEMA_EVENT_RECEIPT_V2,
-                "correlation_id": cid,
+                "correlation_id": body_cid,
                 "event_id": next_v4().hyphenated().to_string(),
                 "sequence": req_val["sequence"],
                 "accepted": true
             }))
             .unwrap();
+            st.v2_idempotency_cache
+                .insert(cache_key, (req_digest.to_owned(), raw.clone()));
             respond_v2(200, "OK", cid, raw)
         }
         "/internal/v1/worker-missions/checkpoint" => {
             assert_eq!(req_val["schema_version"], "aifm.worker.checkpoint.save.v2");
+            let cache_key = (path.to_owned(), idem.to_owned());
+            if let Some((prev_digest, prev_raw)) = st.v2_idempotency_cache.get(&cache_key) {
+                if prev_digest != req_digest {
+                    return v2_error_reply(
+                        409,
+                        ERR_IDEMPOTENCY_CONFLICT,
+                        "same Idempotency-Key with different digest",
+                        cid,
+                        false,
+                    );
+                }
+                return respond_v2(200, "OK", cid, prev_raw.clone());
+            }
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
             st.checkpoints.insert(mid, req_val.clone());
+            let body_cid = st
+                .force_next_body_correlation_id
+                .take()
+                .unwrap_or_else(|| cid.to_owned());
             let raw = serde_json::to_vec(&json!({
                 "schema_version": SCHEMA_CHECKPOINT_RECEIPT_V2,
-                "correlation_id": cid,
+                "correlation_id": body_cid,
                 "checkpoint_id": next_v4().hyphenated().to_string(),
                 "mission_id": req_val["mission_id"],
                 "attempt_id": req_val["attempt_id"],
@@ -1547,6 +1606,8 @@ fn dispatch_canonical_v2_route(
                 "pod_release_requested": true
             }))
             .unwrap();
+            st.v2_idempotency_cache
+                .insert(cache_key, (req_digest.to_owned(), raw.clone()));
             respond_v2(200, "OK", cid, raw)
         }
         "/internal/v1/worker-missions/resume-context" => {
@@ -1555,12 +1616,32 @@ fn dispatch_canonical_v2_route(
             if st.revoked_missions.contains(&mid) {
                 return v2_error_reply(403, ERR_MISSION_REVOKED, "mission revoked", cid, false);
             }
+            let cache_key = (path.to_owned(), idem.to_owned());
+            if let Some((prev_digest, prev_raw)) = st.v2_idempotency_cache.get(&cache_key) {
+                if prev_digest != req_digest {
+                    return v2_error_reply(
+                        409,
+                        ERR_IDEMPOTENCY_CONFLICT,
+                        "same Idempotency-Key with different digest",
+                        cid,
+                        false,
+                    );
+                }
+                return respond_v2(200, "OK", cid, prev_raw.clone());
+            }
             let key = format!("{}:{}", mid, req_val["attempt_id"].as_str().unwrap());
+            let body_cid = st
+                .force_next_body_correlation_id
+                .take()
+                .unwrap_or_else(|| cid.to_owned());
             match st.resume_contexts.get(&key).unwrap() {
                 ResumeMockReply::Ok(ctx) => {
                     let mut out = ctx.clone();
-                    out["correlation_id"] = json!(cid);
-                    respond_v2(200, "OK", cid, serde_json::to_vec(&out).unwrap())
+                    out["correlation_id"] = json!(body_cid);
+                    let raw = serde_json::to_vec(&out).unwrap();
+                    st.v2_idempotency_cache
+                        .insert(cache_key, (req_digest.to_owned(), raw.clone()));
+                    respond_v2(200, "OK", cid, raw)
                 }
                 ResumeMockReply::Error(status, code, retryable) => {
                     v2_error_reply(*status, code, "resume rejected", cid, *retryable)
@@ -3341,7 +3422,9 @@ async fn t_v2_real_c12_stateful_semantics_sequence_replay_revocation_and_bounds(
     //    (a) /artifacts HTTP 200 replay returns cached original correlation_id even when caller sends a new X-Correlation-Id
     //    (b) /tool-proxy/execute with replayed=true returns cached original correlation_id
     let (validated, material) = pod1_cfg.validate_and_load().unwrap();
-    let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
+    let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material)
+        .unwrap()
+        .with_allow_external(true);
     let art_req = WorkerArtifactRequest::new(
         mission_id,
         pod1_attempt,
@@ -3391,6 +3474,137 @@ async fn t_v2_real_c12_stateful_semantics_sequence_replay_revocation_and_bounds(
         );
     assert!(tpx_resp.replayed);
     assert_eq!(tpx_resp.correlation_id, orig_tpx_cid);
+
+    //    (c) Cross-process idempotent replays on /llm-relay, /events, /checkpoint, and /resume-context:
+    //        each second call emits a brand new X-Correlation-Id header, while C12 returns the cached
+    //        original JSON body verbatim (with original non-nil correlation_id). All 4 MUST succeed,
+    //        while a nil body correlation_id MUST be rejected fail-closed.
+    let llm_req = WorkerLlmRelayRequest::new(
+        mission_id,
+        pod1_attempt,
+        String::from("step_replay_llm"),
+        LlmRelayCapability::Generate,
+        String::from("Replay idempotence check"),
+        None,
+        Some(32),
+        Some(String::from("c14-bounded-cloud")),
+        true,
+    )
+    .unwrap();
+    let llm_first = client
+        .relay_llm("idem-replay-llm-1", &llm_req)
+        .await
+        .unwrap();
+    let llm_second = client
+        .relay_llm("idem-replay-llm-1", &llm_req)
+        .await
+        .expect(
+            "/llm-relay cross-process idempotent replay MUST accept cached original correlation_id",
+        );
+    assert_eq!(llm_second.receipt_id, llm_first.receipt_id);
+    assert_eq!(llm_second.correlation_id, llm_first.correlation_id);
+
+    let ev_req = WorkerEventRequest::new(
+        mission_id,
+        pod1_attempt,
+        99,
+        WorkerEventKind::StepCompleted,
+        String::from("step_replay_ev"),
+        String::from("completed"),
+        80,
+        None,
+        None,
+    )
+    .unwrap();
+    let ev_first = client
+        .publish_event("idem-replay-event-1", &ev_req)
+        .await
+        .unwrap();
+    let ev_second = client
+        .publish_event("idem-replay-event-1", &ev_req)
+        .await
+        .expect(
+            "/events cross-process idempotent replay MUST accept cached original correlation_id",
+        );
+    assert_eq!(ev_second.event_id, ev_first.event_id);
+    assert_eq!(ev_second.correlation_id, ev_first.correlation_id);
+
+    let ckpt_bytes = br#"{"cursor":"replay-test"}"#;
+    let ckpt_b64 = BASE64_STANDARD.encode(ckpt_bytes);
+    let ckpt_digest = prefixed_sha256(ckpt_bytes);
+    let ckpt_req = WorkerCheckpointRequest::new_paused_retryable(
+        mission_id,
+        pod1_attempt,
+        String::from("step_replay_ckpt"),
+        ckpt_b64.clone(),
+        ckpt_digest.clone(),
+    )
+    .unwrap();
+    let ckpt_first = client
+        .save_checkpoint("idem-replay-ckpt-1", &ckpt_req)
+        .await
+        .unwrap();
+    let ckpt_second = client
+        .save_checkpoint("idem-replay-ckpt-1", &ckpt_req)
+        .await
+        .expect("/checkpoint cross-process idempotent replay MUST accept cached original correlation_id");
+    assert_eq!(ckpt_second.checkpoint_id, ckpt_first.checkpoint_id);
+    assert_eq!(ckpt_second.correlation_id, ckpt_first.correlation_id);
+
+    let replay_resume_key = format!("{}:{}", mission_id.hyphenated(), pod1_attempt.hyphenated());
+    server.state.lock().unwrap().resume_contexts.insert(
+        replay_resume_key,
+        ResumeMockReply::Ok(json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": pod1_attempt.hyphenated().to_string(),
+            "checkpoint_state": "PAUSED_RETRYABLE",
+            "checkpoint_payload_b64": ckpt_b64,
+            "checkpoint_digest": ckpt_digest,
+        })),
+    );
+    let res_req = WorkerResumeContextRequest::new(
+        mission_id,
+        pod1_attempt,
+        String::from("pod-replay-002"),
+        ckpt_digest.clone(),
+    )
+    .unwrap();
+    let res_first = client
+        .fetch_resume_context("idem-replay-resume-1", &res_req)
+        .await
+        .unwrap();
+    let res_second = client
+        .fetch_resume_context("idem-replay-resume-1", &res_req)
+        .await
+        .expect("/resume-context cross-process idempotent replay MUST accept cached original correlation_id");
+    assert_eq!(res_second.correlation_id, res_first.correlation_id);
+    assert_eq!(res_second.checkpoint_digest, ckpt_digest);
+
+    //    (d) Nil body correlation_id MUST be rejected fail-closed even on replay-tolerant routes.
+    server.state.lock().unwrap().force_next_body_correlation_id =
+        Some(String::from("00000000-0000-0000-0000-000000000000"));
+    let ev_nil_req = WorkerEventRequest::new(
+        mission_id,
+        pod1_attempt,
+        100,
+        WorkerEventKind::StepCompleted,
+        String::from("step_nil_cid"),
+        String::from("completed"),
+        90,
+        None,
+        None,
+    )
+    .unwrap();
+    let ev_nil_err = client
+        .publish_event("idem-nil-event-cid", &ev_nil_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ev_nil_err, BootstrapError::IntegrityViolation { .. }),
+        "nil body correlation_id on /events MUST be rejected: {ev_nil_err:?}"
+    );
 
     // 4. Schema bounds: nats_stream_seq == Some(0) rejected, UTF-8 multi-byte reason (200 chars = 400 bytes) accepted,
     //    and submit_batch_report validates tampered report_sha256 before network IO.
