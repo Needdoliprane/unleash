@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Standalone-safe `aifm_c14_relay` backend for Worker Zero-Secret LLM relay (`ADR-25` Lot 1).
 //!
+//! Single canonical Rust source of truth for `POST /internal/v1/worker-missions/llm-relay`
+//! aligned 1:1 with `ovpt-aifm/infra/orchestration/worker-missions-v2.openapi.yaml`
+//! (`aifm.worker.llm-relay.request.v2` / `aifm.worker.llm-relay.response.v2`).
+//!
 //! This module lives in `unleash-model-router` and depends ONLY on standard HTTP/TLS crates plus
 //! `unleash-domain` / `unleash-platform` / `unleash-protocol` — never on `unleash-aifm-bootstrap`.
 //! Callers in opt-in worker mode inject `AifmRelayTokenProvider` so a fresh projected bearer
@@ -8,32 +12,44 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+    RETRY_AFTER,
+};
 use reqwest::{Certificate, Client, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use unleash_domain::{DataLocality, ModelPolicy};
 use unleash_platform::redact_url_for_audit;
 use unleash_protocol::from_json_str_strict;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{MAX_MODEL_NAME, is_valid_reported_model};
+/// Canonical schema identifier for `POST /internal/v1/worker-missions/llm-relay` requests.
+pub const SCHEMA_LLM_RELAY_REQUEST_V2: &str = "aifm.worker.llm-relay.request.v2";
 
-/// Schema identifier for `POST /internal/v1/worker-missions/llm-relay` requests.
-pub const SCHEMA_LLM_RELAY_REQUEST_V2: &str = "aifm.worker-llm-relay-request.v2";
-
-/// Schema identifier for `POST /internal/v1/worker-missions/llm-relay` responses.
-pub const SCHEMA_LLM_RELAY_RESPONSE_V2: &str = "aifm.worker-llm-relay-response.v2";
-
-/// Schema identifier for structured AIFM mission/relay error envelopes.
-pub const SCHEMA_ERROR_V1: &str = "aifm.worker-mission-error.v1";
+/// Canonical schema identifier for `POST /internal/v1/worker-missions/llm-relay` responses.
+pub const SCHEMA_LLM_RELAY_RESPONSE_V2: &str = "aifm.worker.llm-relay.response.v2";
 
 /// HTTP path appended to the AIFM base URL for C14 LLM relay requests.
 pub const LLM_RELAY_PATH: &str = "/internal/v1/worker-missions/llm-relay";
+
+/// Mandatory v2 request/response correlation UUID header.
+pub const HEADER_CORRELATION_ID: &str = "X-Correlation-Id";
+
+/// Mandatory v2 idempotency key header (`^[!-~]{1,128}$`).
+pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
+
+/// Mandatory v2 canonical RFC 8785 request digest header (`^sha256:[0-9a-f]{64}$`).
+pub const HEADER_REQUEST_DIGEST: &str = "X-Request-Digest";
+
+/// Mandatory v2 receipt SHA-256 header emitted on all 2xx responses (`^sha256:[0-9a-f]{64}$`).
+pub const HEADER_RECEIPT_SHA256: &str = "X-AIFM-Receipt-SHA256";
 
 /// Default TCP/TLS connect timeout for relay calls.
 pub const DEFAULT_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,8 +57,8 @@ pub const DEFAULT_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default end-to-end request timeout for relay calls.
 pub const DEFAULT_RELAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum size in bytes of an outbound serialized JSON request body (512 KiB).
-pub const MAX_RELAY_REQUEST_BYTES: usize = 512 * 1024;
+/// Maximum size in bytes of an outbound serialized JSON request body (256 KiB).
+pub const MAX_RELAY_REQUEST_BYTES: usize = 256 * 1024;
 
 /// Maximum size in bytes of an inbound JSON response body (1 MiB).
 pub const MAX_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -50,80 +66,94 @@ pub const MAX_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum size in bytes of a structured non-200 error body (16 KiB).
 const MAX_RELAY_ERROR_BYTES: usize = 16 * 1024;
 
-/// Maximum number of messages accepted in one relay request.
-pub const MAX_RELAY_MESSAGES: usize = 256;
+/// Maximum prompt length in Unicode characters (`1..=32768`).
+pub const MAX_RELAY_PROMPT_CHARS: usize = 32_768;
 
-/// Maximum number of tool calls accepted in one relay response.
-pub const MAX_RELAY_TOOL_CALLS: usize = 64;
+/// Maximum number of documents for `rerank` capability (`1..=32`).
+pub const MAX_RELAY_DOCUMENTS: usize = 32;
 
-/// Maximum allowed `max_output_tokens` ceiling.
-pub const MAX_RELAY_OUTPUT_TOKENS: u32 = 131_072;
+/// Maximum document length in Unicode characters for `rerank` (`1..=4096`).
+pub const MAX_RELAY_DOCUMENT_CHARS: usize = 4_096;
 
-const MAX_CORRELATION_ID_LEN: usize = 128;
+/// Maximum allowed `max_output_tokens` ceiling (`1..=8192`).
+pub const MAX_RELAY_OUTPUT_TOKENS: u32 = 8_192;
+
+/// Maximum output text length in Unicode characters (`<= 65536`).
+pub const MAX_RELAY_OUTPUT_TEXT_CHARS: usize = 65_536;
+
+/// Maximum embedding vector length (`1..=4096`).
+pub const MAX_RELAY_EMBEDDING_DIMS: usize = 4_096;
+
+/// Maximum rerank score vector length (`1..=32`).
+pub const MAX_RELAY_SCORES: usize = 32;
+
 const MAX_ERROR_CODE_LEN: usize = 64;
+const MAX_ERROR_MESSAGE_LEN: usize = 512;
 
-/// Single conversational message carried by [`AifmLlmRelayRequest`].
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AifmRelayMessage {
-    /// Closed role label (e.g. `"system"`, `"user"`, `"assistant"`, `"tool"`).
-    pub role: String,
-    /// Message text payload (redacted from `Debug` output).
-    pub content: String,
+/// Closed inference capability requested through `POST /internal/v1/worker-missions/llm-relay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmRelayCapability {
+    /// Text generation (`max_output_tokens` required, returns `output_text`).
+    Generate,
+    /// Vector embedding generation (returns `embedding` + `embedding_space_id`).
+    Embed,
+    /// Document reranking (`documents` required, returns `scores`).
+    Rerank,
+    /// Evaluation / judgement generation (`max_output_tokens` required, returns `output_text`).
+    JudgeJev,
 }
 
-impl fmt::Debug for AifmRelayMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AifmRelayMessage")
-            .field("role", &self.role)
-            .field("content", &"[REDACTED]")
-            .field("content_len", &self.content.len())
-            .finish()
-    }
+/// Closed egress class reported by `AIFM C14` on `/llm-relay` responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmRelayEgressClass {
+    /// Strictly local execution inside the customer/tenant boundary.
+    Local,
+    /// Customer-managed BYOM endpoint.
+    ClientByom,
+    /// External cloud provider relayed by `C14`.
+    ExternalCloud,
 }
 
-/// Model-proposed tool call returned by `AifmLlmRelayResponse` (arguments redacted in `Debug`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AifmRelayToolCall {
-    /// Provider/relay-assigned correlation identifier for this tool call.
-    pub id: String,
-    /// Name of the invoked tool.
-    pub name: String,
-    /// Unexecuted JSON arguments (redacted from `Debug` output).
-    pub arguments: serde_json::Value,
-}
-
-impl fmt::Debug for AifmRelayToolCall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AifmRelayToolCall")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("arguments", &"[REDACTED]")
-            .finish()
-    }
+/// Closed token accounting status returned by `C11`/`C14`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LlmRelayAccountingStatus {
+    /// Exact `input_tokens` and `output_tokens` observed and required.
+    Observed,
+    /// Metering unavailable (`input_tokens` and `output_tokens` must be omitted).
+    Unknown,
 }
 
 /// Closed request DTO sent to `POST /internal/v1/worker-missions/llm-relay`.
+///
+/// Aligns 1:1 with `LlmRelayRequest` in `worker-missions-v2.openapi.yaml`
+/// (`Idempotency-Key`, `X-Correlation-Id`, and `X-Request-Digest` are carried in HTTP headers).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmLlmRelayRequest {
-    /// Contract schema identifier (`aifm.worker-llm-relay-request.v2`).
+    /// Contract schema identifier (`aifm.worker.llm-relay.request.v2`).
     pub schema_version: String,
-    /// Assigned AIFM mission UUID.
+    /// Canonical lowercase UUID of the assigned AIFM mission.
     pub mission_id: String,
-    /// Assigned AIFM attempt UUID.
+    /// Canonical lowercase UUID of the assigned AIFM attempt.
     pub attempt_id: String,
-    /// Logical step identifier within the mission.
+    /// Logical step identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`).
     pub step_id: String,
-    /// Deterministic idempotency key scoping this LLM step call.
-    pub idempotency_key: String,
-    /// Optional model selector hint (e.g. `"claude-haiku-5-5"`).
-    pub model_hint: Option<String>,
-    /// Prompt messages (redacted from `Debug` output).
-    pub messages: Vec<AifmRelayMessage>,
-    /// Maximum generation output tokens requested.
-    pub max_output_tokens: u32,
+    /// Closed inference capability (`generate`, `embed`, `rerank`, `judge_jev`).
+    pub capability: LlmRelayCapability,
+    /// Prompt text (`1..=32768` chars, redacted from `Debug` output).
+    pub prompt: String,
+    /// Optional documents list (`1..=32` strings of `1..=4096` chars; required for `rerank`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Vec<String>>,
+    /// Maximum generation output tokens (`1..=8192`; required for `generate` and `judge_jev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Optional C14 provider selector (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     /// Must be `true` to allow remote C14 relay dispatch; `false` forces local-only refusal.
     pub allow_external: bool,
 }
@@ -135,18 +165,80 @@ impl fmt::Debug for AifmLlmRelayRequest {
             .field("mission_id", &self.mission_id)
             .field("attempt_id", &self.attempt_id)
             .field("step_id", &self.step_id)
-            .field("idempotency_key", &self.idempotency_key)
-            .field("model_hint", &self.model_hint)
-            .field("messages_count", &self.messages.len())
-            .field("messages", &"[REDACTED]")
+            .field("capability", &self.capability)
+            .field("prompt", &"[REDACTED]")
+            .field("prompt_len", &self.prompt.len())
+            .field("documents_count", &self.documents.as_ref().map(Vec::len))
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("provider_id", &self.provider_id)
             .field("allow_external", &self.allow_external)
             .finish()
     }
 }
 
 impl AifmLlmRelayRequest {
-    /// Validate closed schema version, correlation identifiers, and numeric bounds.
+    /// Construct and validate a closed `/llm-relay` request.
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::InvalidRequest`] if any field or conditional constraint fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Closed OpenAPI LlmRelayRequest constructor with 9 domain parameters"
+    )]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        step_id: String,
+        capability: LlmRelayCapability,
+        prompt: String,
+        documents: Option<Vec<String>>,
+        max_output_tokens: Option<u32>,
+        provider_id: Option<String>,
+        allow_external: bool,
+    ) -> Result<Self, AifmRelayError> {
+        let req = Self {
+            schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            step_id,
+            capability,
+            prompt,
+            documents,
+            max_output_tokens,
+            provider_id,
+            allow_external,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Construct and validate a `generate` request targeting `POST /llm-relay`.
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::InvalidRequest`] if any field violates schema bounds.
+    pub fn generate(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        step_id: String,
+        prompt: String,
+        max_output_tokens: u32,
+        provider_id: Option<String>,
+        allow_external: bool,
+    ) -> Result<Self, AifmRelayError> {
+        Self::new(
+            mission_id,
+            attempt_id,
+            step_id,
+            LlmRelayCapability::Generate,
+            prompt,
+            None,
+            Some(max_output_tokens),
+            provider_id,
+            allow_external,
+        )
+    }
+
+    /// Validate closed schema version, identifiers, conditional fields, and 256 KiB ceiling.
     ///
     /// # Errors
     /// Returns [`AifmRelayError::InvalidRequest`] if any required field or bound is invalid.
@@ -156,100 +248,336 @@ impl AifmLlmRelayRequest {
                 reason: String::from("unexpected schema_version on AifmLlmRelayRequest"),
             });
         }
-        validate_id_field("mission_id", &self.mission_id)?;
-        validate_id_field("attempt_id", &self.attempt_id)?;
-        validate_id_field("step_id", &self.step_id)?;
-        validate_id_field("idempotency_key", &self.idempotency_key)?;
-        if let Some(hint) = &self.model_hint
-            && !is_valid_reported_model(hint)
+        if !is_canonical_lowercase_uuid(&self.mission_id) {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("mission_id must be a canonical lowercase UUID"),
+            });
+        }
+        if !is_canonical_lowercase_uuid(&self.attempt_id) {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("attempt_id must be a canonical lowercase UUID"),
+            });
+        }
+        if !is_valid_step_or_provider_id(&self.step_id) {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("step_id must match ^[a-z0-9][a-z0-9._-]{0,63}$"),
+            });
+        }
+        let prompt_len = self.prompt.chars().count();
+        if prompt_len == 0 || prompt_len > MAX_RELAY_PROMPT_CHARS {
+            return Err(AifmRelayError::InvalidRequest {
+                reason: String::from("prompt length outside 1..=32768 characters"),
+            });
+        }
+        if let Some(ref provider) = self.provider_id
+            && !is_valid_step_or_provider_id(provider)
         {
             return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("model_hint exceeds bounds or contains control characters"),
+                reason: String::from("provider_id must match ^[a-z0-9][a-z0-9._-]{0,63}$"),
             });
         }
-        if self.messages.is_empty() || self.messages.len() > MAX_RELAY_MESSAGES {
-            return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("messages count outside 1..=256"),
-            });
-        }
-        for msg in &self.messages {
-            if msg.role.trim().is_empty()
-                || msg.role.len() > 64
-                || msg.role.chars().any(char::is_control)
-            {
+        match self.max_output_tokens {
+            Some(tokens) if tokens == 0 || tokens > MAX_RELAY_OUTPUT_TOKENS => {
                 return Err(AifmRelayError::InvalidRequest {
-                    reason: String::from("message role invalid"),
+                    reason: String::from("max_output_tokens outside 1..=8192"),
                 });
             }
+            None if matches!(
+                self.capability,
+                LlmRelayCapability::Generate | LlmRelayCapability::JudgeJev
+            ) =>
+            {
+                return Err(AifmRelayError::InvalidRequest {
+                    reason: String::from(
+                        "max_output_tokens is required for generate and judge_jev capabilities",
+                    ),
+                });
+            }
+            _ => {}
         }
-        if self.max_output_tokens == 0 || self.max_output_tokens > MAX_RELAY_OUTPUT_TOKENS {
+        match &self.documents {
+            Some(docs) => {
+                if docs.is_empty() || docs.len() > MAX_RELAY_DOCUMENTS {
+                    return Err(AifmRelayError::InvalidRequest {
+                        reason: String::from("documents count outside 1..=32"),
+                    });
+                }
+                for doc in docs {
+                    let doc_len = doc.chars().count();
+                    if doc_len == 0 || doc_len > MAX_RELAY_DOCUMENT_CHARS {
+                        return Err(AifmRelayError::InvalidRequest {
+                            reason: String::from(
+                                "document entry length outside 1..=4096 characters",
+                            ),
+                        });
+                    }
+                }
+            }
+            None if self.capability == LlmRelayCapability::Rerank => {
+                return Err(AifmRelayError::InvalidRequest {
+                    reason: String::from("documents is required for rerank capability"),
+                });
+            }
+            None => {}
+        }
+
+        let canonical = canonical_utf8_json_bytes_for(self)?;
+        if canonical.len() > MAX_RELAY_REQUEST_BYTES {
             return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("max_output_tokens outside 1..=131072"),
+                reason: String::from("serialized relay request exceeds 256 KiB"),
             });
         }
         Ok(())
     }
 }
 
-/// Token accounting and optional micro-USD C11 budget debit returned by C14.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AifmRelayUsageReceipt {
-    /// Number of input prompt tokens metered by C14.
-    pub input_tokens: u64,
-    /// Number of output completion tokens metered by C14.
-    pub output_tokens: u64,
-    /// Number of cache-read tokens reported by C14.
-    pub cache_read_tokens: u64,
-    /// Number of cache-write tokens reported by C14.
-    pub cache_write_tokens: u64,
-    /// End-to-end provider/relay duration in milliseconds.
-    pub duration_ms: u64,
-    /// Optional C11 budget debit in micro-USD.
-    pub budget_debited_micro_usd: Option<u64>,
-}
-
 /// Closed response DTO returned by `POST /internal/v1/worker-missions/llm-relay`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Aligns 1:1 with `LlmRelayResponse` in `worker-missions-v2.openapi.yaml`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmLlmRelayResponse {
-    /// Contract schema identifier (`aifm.worker-llm-relay-response.v2`).
+    /// Contract schema identifier (`aifm.worker.llm-relay.response.v2`).
     pub schema_version: String,
-    /// Correlated mission identifier matching the request.
+    /// Canonical lowercase correlation UUID echoed by C12.
+    pub correlation_id: String,
+    /// Correlated mission UUID matching the request.
     pub mission_id: String,
-    /// Correlated attempt identifier matching the request.
+    /// Correlated attempt UUID matching the request.
     pub attempt_id: String,
     /// Correlated step identifier matching the request.
     pub step_id: String,
-    /// Correlated idempotency key matching the request.
-    pub idempotency_key: String,
-    /// Model identifier actually used by C14.
-    pub model_used: String,
-    /// Generated assistant text (redacted from `Debug` output).
-    pub assistant_text: String,
-    /// Model-proposed tool calls (arguments redacted from `Debug` output).
-    pub tool_calls: Vec<AifmRelayToolCall>,
-    /// Closed finish reason reported by C14 (e.g. `"stop"`, `"tool_calls"`, `"length"`).
-    pub finish_reason: String,
-    /// Usage and budget accounting receipt.
-    pub usage_receipt: AifmRelayUsageReceipt,
+    /// Correlated inference capability matching the request.
+    pub capability: LlmRelayCapability,
+    /// Provider identifier executed by C14 (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    pub provider_id: String,
+    /// Effective egress classification (`local`, `client_byom`, `external_cloud`).
+    pub egress_class: LlmRelayEgressClass,
+    /// Token accounting status (`OBSERVED` or `UNKNOWN`).
+    pub accounting_status: LlmRelayAccountingStatus,
+    /// Input tokens metered by C14 (required iff `OBSERVED`, forbidden iff `UNKNOWN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    /// Output tokens metered by C14 (required iff `OBSERVED`, forbidden iff `UNKNOWN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// Durable C11 usage receipt UUID.
+    pub receipt_id: String,
+    /// Generated output text for `generate`/`judge_jev` (redacted from `Debug`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    /// Embedding vector for `embed` (redacted from `Debug`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f64>>,
+    /// Embedding vector space identifier for `embed` (`^[a-z0-9][a-z0-9._:-]{0,127}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_space_id: Option<String>,
+    /// Rerank relevance scores for `rerank`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<Vec<f64>>,
 }
 
 impl fmt::Debug for AifmLlmRelayResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AifmLlmRelayResponse")
             .field("schema_version", &self.schema_version)
+            .field("correlation_id", &self.correlation_id)
             .field("mission_id", &self.mission_id)
             .field("attempt_id", &self.attempt_id)
             .field("step_id", &self.step_id)
-            .field("idempotency_key", &self.idempotency_key)
-            .field("model_used", &self.model_used)
-            .field("assistant_text", &"[REDACTED]")
-            .field("assistant_text_len", &self.assistant_text.len())
-            .field("tool_calls_count", &self.tool_calls.len())
-            .field("finish_reason", &self.finish_reason)
-            .field("usage_receipt", &self.usage_receipt)
+            .field("capability", &self.capability)
+            .field("provider_id", &self.provider_id)
+            .field("egress_class", &self.egress_class)
+            .field("accounting_status", &self.accounting_status)
+            .field("input_tokens", &self.input_tokens)
+            .field("output_tokens", &self.output_tokens)
+            .field("receipt_id", &self.receipt_id)
+            .field(
+                "output_text",
+                &self.output_text.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "output_text_len",
+                &self.output_text.as_ref().map(String::len),
+            )
+            .field("embedding_len", &self.embedding.as_ref().map(Vec::len))
+            .field("embedding_space_id", &self.embedding_space_id)
+            .field("scores_len", &self.scores.as_ref().map(Vec::len))
             .finish()
+    }
+}
+
+impl AifmLlmRelayResponse {
+    /// Validate closed schema bounds and conditional fields independently of a request.
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::MalformedResponse`] if any contract invariant is violated.
+    pub fn validate(&self) -> Result<(), AifmRelayError> {
+        if self.schema_version != SCHEMA_LLM_RELAY_RESPONSE_V2 {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("unexpected response schema_version"),
+            });
+        }
+        if !is_canonical_lowercase_uuid(&self.correlation_id)
+            || !is_canonical_lowercase_uuid(&self.mission_id)
+            || !is_canonical_lowercase_uuid(&self.attempt_id)
+            || !is_canonical_lowercase_uuid(&self.receipt_id)
+        {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from(
+                    "correlation_id, mission_id, attempt_id, and receipt_id must be canonical lowercase UUIDs",
+                ),
+            });
+        }
+        if !is_valid_step_or_provider_id(&self.step_id)
+            || !is_valid_step_or_provider_id(&self.provider_id)
+        {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("invalid step_id or provider_id in relay response"),
+            });
+        }
+        match self.accounting_status {
+            LlmRelayAccountingStatus::Observed => {
+                if self.input_tokens.is_none() || self.output_tokens.is_none() {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from(
+                            "OBSERVED accounting_status requires input_tokens and output_tokens",
+                        ),
+                    });
+                }
+            }
+            LlmRelayAccountingStatus::Unknown => {
+                if self.input_tokens.is_some() || self.output_tokens.is_some() {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from(
+                            "UNKNOWN accounting_status forbids input_tokens and output_tokens",
+                        ),
+                    });
+                }
+            }
+        }
+        match self.capability {
+            LlmRelayCapability::Generate | LlmRelayCapability::JudgeJev => {
+                let Some(ref text) = self.output_text else {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from(
+                            "output_text is required for generate and judge_jev responses",
+                        ),
+                    });
+                };
+                if text.chars().count() > MAX_RELAY_OUTPUT_TEXT_CHARS {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("output_text exceeds 65536 character limit"),
+                    });
+                }
+            }
+            LlmRelayCapability::Embed => {
+                let Some(ref emb) = self.embedding else {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("embedding is required for embed responses"),
+                    });
+                };
+                if emb.is_empty()
+                    || emb.len() > MAX_RELAY_EMBEDDING_DIMS
+                    || !emb.iter().all(|v| v.is_finite())
+                {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("embedding must contain 1..=4096 finite numbers"),
+                    });
+                }
+                let Some(ref space_id) = self.embedding_space_id else {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("embedding_space_id is required for embed responses"),
+                    });
+                };
+                if !is_valid_embedding_space_id(space_id) {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("embedding_space_id violates schema pattern"),
+                    });
+                }
+            }
+            LlmRelayCapability::Rerank => {
+                let Some(ref scores) = self.scores else {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("scores is required for rerank responses"),
+                    });
+                };
+                if scores.is_empty()
+                    || scores.len() > MAX_RELAY_SCORES
+                    || !scores.iter().all(|v| v.is_finite())
+                {
+                    return Err(AifmRelayError::MalformedResponse {
+                        reason: String::from("scores must contain 1..=32 finite numbers"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate response contract and exact correlation against the sent request & correlation UUID.
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::MalformedResponse`] on any schema or correlation mismatch.
+    pub fn validate_against_request(
+        &self,
+        req: &AifmLlmRelayRequest,
+        expected_correlation_id: &str,
+    ) -> Result<(), AifmRelayError> {
+        self.validate()?;
+        if self.correlation_id != expected_correlation_id
+            || self.mission_id != req.mission_id
+            || self.attempt_id != req.attempt_id
+            || self.step_id != req.step_id
+            || self.capability != req.capability
+        {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("relay response correlation fields mismatch request"),
+            });
+        }
+        if !req.allow_external && self.egress_class == LlmRelayEgressClass::ExternalCloud {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("external_cloud egress returned despite allow_external=false"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Closed `ErrorResponse` DTO returned by all 9 `worker-missions.v2` routes on non-2xx statuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AifmV2ErrorResponse {
+    /// Closed error code (`1..=64`).
+    pub code: String,
+    /// Human-readable error message without secret material (`1..=512`).
+    pub message: String,
+    /// Canonical lowercase correlation UUID.
+    pub correlation_id: String,
+    /// Explicit server-side retryability indicator.
+    pub retryable: bool,
+}
+
+impl AifmV2ErrorResponse {
+    /// Strictly decode and validate a closed v2 `ErrorResponse` JSON payload.
+    ///
+    /// # Errors
+    /// Returns [`AifmRelayError::MalformedResponse`] if the payload violates `ErrorResponse`.
+    pub fn decode_strict(raw: &str) -> Result<Self, AifmRelayError> {
+        let env: Self =
+            from_json_str_strict(raw).map_err(|_| AifmRelayError::MalformedResponse {
+                reason: String::from("v2 ErrorResponse JSON failed strict schema decoding"),
+            })?;
+        if !is_valid_v2_error_code(&env.code)
+            || env.message.is_empty()
+            || env.message.len() > MAX_ERROR_MESSAGE_LEN
+            || !is_canonical_lowercase_uuid(&env.correlation_id)
+        {
+            return Err(AifmRelayError::MalformedResponse {
+                reason: String::from("v2 ErrorResponse field bounds violated"),
+            });
+        }
+        Ok(env)
     }
 }
 
@@ -408,7 +736,7 @@ pub enum AifmRelayError {
         /// Human-readable static reason without secrets.
         reason: String,
     },
-    /// Outbound relay request failed schema or size validation prior to network I/O.
+    /// Outbound relay request failed schema, header, or size validation prior to network I/O.
     #[error("invalid AIFM C14 relay request: {reason}")]
     InvalidRequest {
         /// Human-readable static reason without prompt text.
@@ -440,7 +768,7 @@ pub enum AifmRelayError {
         /// Redacted interruption description.
         reason: String,
     },
-    /// Relay returned a malformed response, unexpected schema, unknown field, or mismatched correlation.
+    /// Relay returned a malformed response, invalid headers/digest, unexpected schema, or mismatch.
     #[error("malformed AIFM C14 relay response: {reason}")]
     MalformedResponse {
         /// Description without response payload contents.
@@ -571,8 +899,8 @@ impl AifmC14RelayTransport {
         })
     }
 
-    /// Execute one non-retried relay inference call after enforcing `model_policy`, `data_locality`,
-    /// `allow_external`, request validation, and fresh bearer token loading.
+    /// Execute one non-retried relay inference call with a fresh correlation UUID and mandatory
+    /// `worker-missions.v2` headers (`X-Correlation-Id`, `Idempotency-Key`, `X-Request-Digest`).
     ///
     /// # Errors
     /// Refuses locally with zero HTTP traffic when policy or locality forbids cloud relay, or
@@ -581,6 +909,30 @@ impl AifmC14RelayTransport {
         &self,
         model_policy: ModelPolicy,
         data_locality: DataLocality,
+        idempotency_key: &str,
+        request: &AifmLlmRelayRequest,
+    ) -> Result<AifmLlmRelayResponse, AifmRelayError> {
+        self.relay_with_correlation(
+            model_policy,
+            data_locality,
+            idempotency_key,
+            Uuid::new_v4(),
+            request,
+        )
+        .await
+    }
+
+    /// Execute one non-retried relay inference call with an explicit correlation UUID.
+    ///
+    /// # Errors
+    /// Refuses locally with zero HTTP traffic when policy or locality forbids cloud relay, or
+    /// returns typed [`AifmRelayError`] values.
+    pub async fn relay_with_correlation(
+        &self,
+        model_policy: ModelPolicy,
+        data_locality: DataLocality,
+        idempotency_key: &str,
+        correlation_id: Uuid,
         request: &AifmLlmRelayRequest,
     ) -> Result<AifmLlmRelayResponse, AifmRelayError> {
         if model_policy == ModelPolicy::Forbidden {
@@ -589,21 +941,26 @@ impl AifmC14RelayTransport {
         if data_locality == DataLocality::LocalOnly || !request.allow_external {
             return Err(AifmRelayError::LocalOnlyBlocksCloudRelay);
         }
+        validate_idempotency_key_header(idempotency_key)?;
         request.validate()?;
 
-        let body_json =
-            serde_json::to_string(request).map_err(|_| AifmRelayError::InvalidRequest {
-                reason: String::from("failed to serialize AifmLlmRelayRequest"),
-            })?;
-        if body_json.len() > MAX_RELAY_REQUEST_BYTES {
+        let body_bytes = canonical_utf8_json_bytes_for(request)?;
+        if body_bytes.len() > MAX_RELAY_REQUEST_BYTES {
             return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("serialized relay request exceeds 512 KiB"),
+                reason: String::from("serialized relay request exceeds 256 KiB"),
             });
         }
+        let content_len = body_bytes.len();
+        let request_digest = prefixed_sha256_bytes(&body_bytes);
+        let correlation_str = correlation_id.hyphenated().to_string();
 
         // Reread projected bearer token fresh on EVERY POST (ADR-24 / ADR-25).
         let token = self.read_fresh_token().await?;
-        if !token.is_empty() && body_json.contains(token.as_str()) {
+        let body_text =
+            std::str::from_utf8(&body_bytes).map_err(|_| AifmRelayError::InvalidRequest {
+                reason: String::from("serialized relay request is not UTF-8"),
+            })?;
+        if !token.is_empty() && body_text.contains(token.as_str()) {
             return Err(AifmRelayError::InvalidRequest {
                 reason: String::from("relay request payload must never contain bearer token"),
             });
@@ -617,8 +974,12 @@ impl AifmC14RelayTransport {
                 .post(self.relay_url.clone())
                 .header(ACCEPT, "application/json")
                 .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, content_len)
                 .header(AUTHORIZATION, auth_header)
-                .body(body_json)
+                .header(HEADER_CORRELATION_ID, correlation_str.as_str())
+                .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
+                .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
+                .body(body_bytes)
                 .send()
                 .await
                 .map_err(|err| map_send_error(&err, &redacted_url))?;
@@ -630,22 +991,29 @@ impl AifmC14RelayTransport {
                 });
             }
 
+            let headers = response.headers().clone();
             if status == StatusCode::OK {
-                validate_json_content_type(&response)?;
+                validate_json_content_type(&headers)?;
+                validate_v2_response_headers(&headers, &correlation_str)?;
+                let raw = read_bounded_bytes(&mut response, self.config.max_response_bytes, false)
+                    .await?;
+                verify_receipt_sha256_header(&headers, &raw)?;
                 let text =
-                    read_bounded_utf8(&mut response, self.config.max_response_bytes, false).await?;
+                    String::from_utf8(raw).map_err(|_| AifmRelayError::MalformedResponse {
+                        reason: String::from("relay response body is not valid UTF-8"),
+                    })?;
                 let parsed: AifmLlmRelayResponse =
                     from_json_str_strict(&text).map_err(|_| AifmRelayError::MalformedResponse {
                         reason: String::from("relay response JSON failed strict schema decoding"),
                     })?;
-                validate_relay_response(&parsed, request)?;
+                parsed.validate_against_request(request, &correlation_str)?;
                 return Ok(parsed);
             }
 
-            let headers = response.headers().clone();
-            let err_text = read_bounded_utf8(&mut response, MAX_RELAY_ERROR_BYTES, true)
+            let err_bytes = read_bounded_bytes(&mut response, MAX_RELAY_ERROR_BYTES, true)
                 .await
                 .unwrap_or_default();
+            let err_text = String::from_utf8(err_bytes).unwrap_or_default();
             Err(classify_error_reply(status, &headers, &err_text))
         };
 
@@ -672,15 +1040,177 @@ impl AifmC14RelayTransport {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AifmRelayErrorEnvelope {
-    schema_version: String,
-    code: String,
-    #[serde(default)]
-    retryable: bool,
-    #[serde(default)]
-    message: Option<String>,
+/// Validate `Idempotency-Key` header value against `OpenAPI` grammar `^[!-~]{1,128}$`.
+///
+/// # Errors
+/// Returns [`AifmRelayError::InvalidRequest`] if empty, longer than 128 bytes, or non-printable.
+pub fn validate_idempotency_key_header(key: &str) -> Result<(), AifmRelayError> {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| matches!(b, 0x21..=0x7e)) {
+        return Err(AifmRelayError::InvalidRequest {
+            reason: String::from("Idempotency-Key header must match ^[!-~]{1,128}$"),
+        });
+    }
+    Ok(())
+}
+
+/// Check canonical lowercase hyphenated UUID grammar (`^[0-9a-f]{8}-...-[0-9a-f]{12}$`).
+#[must_use]
+pub fn is_canonical_lowercase_uuid(raw: &str) -> bool {
+    if raw.len() != 36 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    Uuid::parse_str(raw).is_ok()
+}
+
+/// Check `StepId` / `ProviderId` / `ConnectorId` `OpenAPI` grammar (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+#[must_use]
+pub fn is_valid_step_or_provider_id(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    raw.len() <= 64
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn is_valid_embedding_space_id(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    raw.len() <= 128
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+        })
+}
+
+fn is_valid_v2_error_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_ERROR_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Compute `sha256:<64-lowercase-hex>` digest over raw bytes.
+#[must_use]
+pub fn prefixed_sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Serialize a value to canonical compact UTF-8 JSON bytes (`sort_keys=True`, `separators=(",",":")`,
+/// `ensure_ascii=False`, matching RFC 8785 and `worker_missions_v2_schema.py::canonical_json_bytes`).
+///
+/// # Errors
+/// Returns [`AifmRelayError::InvalidRequest`] if serialization fails or contains non-finite numbers.
+pub fn canonical_utf8_json_bytes_for<T: Serialize>(value: &T) -> Result<Vec<u8>, AifmRelayError> {
+    let json_val = serde_json::to_value(value).map_err(|_| AifmRelayError::InvalidRequest {
+        reason: String::from("failed to convert relay payload to JSON value"),
+    })?;
+    let mut out = String::new();
+    write_canonical_utf8_json(&json_val, &mut out, 0)?;
+    Ok(out.into_bytes())
+}
+
+fn write_canonical_utf8_json(
+    value: &serde_json::Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), AifmRelayError> {
+    if depth > 64 {
+        return Err(AifmRelayError::InvalidRequest {
+            reason: String::from("JSON nesting depth exceeds limit"),
+        });
+    }
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(true) => out.push_str("true"),
+        serde_json::Value::Bool(false) => out.push_str("false"),
+        serde_json::Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = num.as_u64() {
+                let _ = write!(out, "{u}");
+            } else if let Some(f) = num.as_f64() {
+                if !f.is_finite() {
+                    return Err(AifmRelayError::InvalidRequest {
+                        reason: String::from("non-finite float forbidden in canonical JSON"),
+                    });
+                }
+                let _ = write!(out, "{num}");
+            } else {
+                return Err(AifmRelayError::InvalidRequest {
+                    reason: String::from("unsupported JSON number"),
+                });
+            }
+        }
+        serde_json::Value::String(text) => {
+            out.push('"');
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\x08' => out.push_str("\\b"),
+                    '\x0c' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        let _ = write!(out, "\\u{:04x}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_utf8_json(item, out, depth + 1)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (idx, (key, val)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_utf8_json(
+                    &serde_json::Value::String(key.to_owned()),
+                    out,
+                    depth + 1,
+                )?;
+                out.push(':');
+                write_canonical_utf8_json(val, out, depth + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
 }
 
 fn build_sensitive_bearer_header(token: &Zeroizing<String>) -> Result<HeaderValue, AifmRelayError> {
@@ -709,8 +1239,8 @@ fn map_send_error(err: &reqwest::Error, redacted_url: &str) -> AifmRelayError {
     }
 }
 
-fn validate_json_content_type(response: &reqwest::Response) -> Result<(), AifmRelayError> {
-    let Some(raw) = response.headers().get(CONTENT_TYPE) else {
+fn validate_json_content_type(headers: &HeaderMap) -> Result<(), AifmRelayError> {
+    let Some(raw) = headers.get(CONTENT_TYPE) else {
         return Err(AifmRelayError::MalformedResponse {
             reason: String::from("missing Content-Type header"),
         });
@@ -732,11 +1262,60 @@ fn validate_json_content_type(response: &reqwest::Response) -> Result<(), AifmRe
     }
 }
 
-async fn read_bounded_utf8(
+fn single_ascii_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, AifmRelayError> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: format!("missing mandatory {name} response header"),
+        });
+    };
+    if iter.next().is_some() {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: format!("duplicate {name} response header forbidden"),
+        });
+    }
+    first
+        .to_str()
+        .map_err(|_| AifmRelayError::MalformedResponse {
+            reason: format!("non-ASCII {name} response header"),
+        })
+}
+
+fn validate_v2_response_headers(
+    headers: &HeaderMap,
+    expected_correlation_id: &str,
+) -> Result<(), AifmRelayError> {
+    let cache_ctrl = single_ascii_header(headers, CACHE_CONTROL.as_str())?;
+    if cache_ctrl.trim() != "no-store" {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: String::from("Cache-Control response header must be no-store"),
+        });
+    }
+    let corr = single_ascii_header(headers, HEADER_CORRELATION_ID)?;
+    if corr.trim() != expected_correlation_id {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: String::from("X-Correlation-Id response header mismatch"),
+        });
+    }
+    Ok(())
+}
+
+fn verify_receipt_sha256_header(headers: &HeaderMap, raw: &[u8]) -> Result<(), AifmRelayError> {
+    let declared = single_ascii_header(headers, HEADER_RECEIPT_SHA256)?.trim();
+    let actual = prefixed_sha256_bytes(raw);
+    if declared != actual {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: String::from("X-AIFM-Receipt-SHA256 header digest mismatch"),
+        });
+    }
+    Ok(())
+}
+
+async fn read_bounded_bytes(
     response: &mut reqwest::Response,
     max_bytes: usize,
     allow_empty: bool,
-) -> Result<String, AifmRelayError> {
+) -> Result<Vec<u8>, AifmRelayError> {
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if response
         .content_length()
@@ -763,89 +1342,18 @@ async fn read_bounded_utf8(
         buf.extend_from_slice(&chunk);
     }
 
-    if buf.is_empty() {
-        return if allow_empty {
-            Ok(String::new())
-        } else {
-            Err(AifmRelayError::MalformedResponse {
-                reason: String::from("empty HTTP 200 relay response body"),
-            })
-        };
+    if buf.is_empty() && !allow_empty {
+        return Err(AifmRelayError::MalformedResponse {
+            reason: String::from("empty HTTP 200 relay response body"),
+        });
     }
-
-    String::from_utf8(buf).map_err(|_| AifmRelayError::MalformedResponse {
-        reason: String::from("relay response body is not valid UTF-8"),
-    })
+    Ok(buf)
 }
 
-fn validate_relay_response(
-    resp: &AifmLlmRelayResponse,
-    req: &AifmLlmRelayRequest,
-) -> Result<(), AifmRelayError> {
-    if resp.schema_version != SCHEMA_LLM_RELAY_RESPONSE_V2 {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: String::from("unexpected response schema_version"),
-        });
-    }
-    if resp.mission_id != req.mission_id
-        || resp.attempt_id != req.attempt_id
-        || resp.step_id != req.step_id
-        || resp.idempotency_key != req.idempotency_key
-    {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: String::from("relay response correlation fields mismatch request"),
-        });
-    }
-    if !is_valid_reported_model(&resp.model_used) {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: String::from("invalid model_used in relay response"),
-        });
-    }
-    if resp.finish_reason.trim().is_empty()
-        || resp.finish_reason.len() > 64
-        || resp.finish_reason.chars().any(char::is_control)
-    {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: String::from("invalid finish_reason in relay response"),
-        });
-    }
-    if resp.tool_calls.len() > MAX_RELAY_TOOL_CALLS {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: String::from("tool_calls exceeds bounded limit"),
-        });
-    }
-    for tc in &resp.tool_calls {
-        validate_response_id("tool_call.id", &tc.id)?;
-        validate_response_id("tool_call.name", &tc.name)?;
-    }
-    Ok(())
-}
-
-fn validate_response_id(label: &str, value: &str) -> Result<(), AifmRelayError> {
-    if value.trim().is_empty()
-        || value.len() > MAX_CORRELATION_ID_LEN
-        || value.chars().any(char::is_control)
-    {
-        return Err(AifmRelayError::MalformedResponse {
-            reason: format!("invalid '{label}' field in relay response"),
-        });
-    }
-    Ok(())
-}
-
-fn classify_error_reply(
-    status: StatusCode,
-    headers: &reqwest::header::HeaderMap,
-    body: &str,
-) -> AifmRelayError {
+fn classify_error_reply(status: StatusCode, headers: &HeaderMap, body: &str) -> AifmRelayError {
     let parsed = (!body.trim().is_empty())
-        .then(|| from_json_str_strict::<AifmRelayErrorEnvelope>(body).ok())
-        .flatten()
-        .filter(|env| {
-            env.schema_version == SCHEMA_ERROR_V1
-                && is_closed_error_code(&env.code)
-                && env.message.as_deref().is_none_or(|m| m.len() <= 512)
-        });
+        .then(|| AifmV2ErrorResponse::decode_strict(body).ok())
+        .flatten();
 
     let code = parsed.as_ref().map_or_else(
         || format!("HTTP_{}", status.as_u16()),
@@ -886,33 +1394,13 @@ fn classify_error_reply(
     }
 }
 
-fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     let mut values = headers.get_all(RETRY_AFTER).iter();
     let first = values.next()?;
     if values.next().is_some() {
         return None;
     }
     first.to_str().ok()?.trim().parse::<u64>().ok()
-}
-
-fn is_closed_error_code(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= MAX_ERROR_CODE_LEN
-        && code
-            .bytes()
-            .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
-}
-
-fn validate_id_field(label: &str, value: &str) -> Result<(), AifmRelayError> {
-    if value.trim().is_empty()
-        || value.len() > MAX_CORRELATION_ID_LEN
-        || value.chars().any(char::is_control)
-    {
-        return Err(AifmRelayError::InvalidRequest {
-            reason: format!("invalid '{label}' field"),
-        });
-    }
-    Ok(())
 }
 
 fn validate_relay_base_url(raw: &str) -> Result<Url, AifmRelayError> {
@@ -970,11 +1458,14 @@ fn append_relay_path(base: &Url) -> Result<Url, AifmRelayError> {
     Ok(url)
 }
 
-const _: usize = MAX_MODEL_NAME;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const M_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    const A_UUID: &str = "22222222-2222-4222-8222-222222222222";
+    const C_UUID: &str = "33333333-3333-4333-8333-333333333333";
+    const R_UUID: &str = "44444444-4444-4444-8444-444444444444";
 
     #[test]
     fn config_rejects_non_https_empty_pem_and_invalid_bounds() {
@@ -1023,42 +1514,113 @@ mod tests {
     }
 
     #[test]
-    fn validate_request_enforces_schema_messages_and_token_bounds() {
+    fn validate_request_enforces_canonical_openapi_v2_bounds() {
         let base = AifmLlmRelayRequest {
             schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
-            mission_id: String::from("m-1"),
-            attempt_id: String::from("a-1"),
-            step_id: String::from("s-1"),
-            idempotency_key: String::from("k-1"),
-            model_hint: Some(String::from("claude-haiku-5-5")),
-            messages: vec![AifmRelayMessage {
-                role: String::from("user"),
-                content: String::from("hello"),
-            }],
-            max_output_tokens: 128,
+            mission_id: String::from(M_UUID),
+            attempt_id: String::from(A_UUID),
+            step_id: String::from("step-1"),
+            capability: LlmRelayCapability::Generate,
+            prompt: String::from("Synthétiser le relevé H25."),
+            documents: None,
+            max_output_tokens: Some(128),
+            provider_id: Some(String::from("openrouter-bounded")),
             allow_external: true,
         };
         assert!(base.validate().is_ok());
 
         let mut bad_schema = base.clone();
-        bad_schema.schema_version = String::from("wrong.v1");
+        bad_schema.schema_version = String::from("aifm.worker-llm-relay-request.v2");
         assert!(matches!(
             bad_schema.validate(),
             Err(AifmRelayError::InvalidRequest { .. })
         ));
 
-        let mut empty_msgs = base.clone();
-        empty_msgs.messages.clear();
+        let mut missing_tokens = base.clone();
+        missing_tokens.max_output_tokens = None;
         assert!(matches!(
-            empty_msgs.validate(),
+            missing_tokens.validate(),
             Err(AifmRelayError::InvalidRequest { .. })
         ));
 
-        let mut zero_tokens = base;
-        zero_tokens.max_output_tokens = 0;
+        let mut over_tokens = base.clone();
+        over_tokens.max_output_tokens = Some(8_193);
         assert!(matches!(
-            zero_tokens.validate(),
+            over_tokens.validate(),
             Err(AifmRelayError::InvalidRequest { .. })
         ));
+
+        let mut rerank_missing_docs = base.clone();
+        rerank_missing_docs.capability = LlmRelayCapability::Rerank;
+        rerank_missing_docs.max_output_tokens = None;
+        assert!(matches!(
+            rerank_missing_docs.validate(),
+            Err(AifmRelayError::InvalidRequest { .. })
+        ));
+
+        rerank_missing_docs.documents = Some(vec![String::from("doc 1")]);
+        assert!(rerank_missing_docs.validate().is_ok());
+
+        let mut bad_step = base;
+        bad_step.step_id = String::from("BAD_UPPERCASE");
+        assert!(matches!(
+            bad_step.validate(),
+            Err(AifmRelayError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_response_enforces_accounting_and_capability_invariants() {
+        let req = AifmLlmRelayRequest {
+            schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
+            mission_id: String::from(M_UUID),
+            attempt_id: String::from(A_UUID),
+            step_id: String::from("step-1"),
+            capability: LlmRelayCapability::Generate,
+            prompt: String::from("hello"),
+            documents: None,
+            max_output_tokens: Some(64),
+            provider_id: None,
+            allow_external: true,
+        };
+        let mut resp = AifmLlmRelayResponse {
+            schema_version: String::from(SCHEMA_LLM_RELAY_RESPONSE_V2),
+            correlation_id: String::from(C_UUID),
+            mission_id: String::from(M_UUID),
+            attempt_id: String::from(A_UUID),
+            step_id: String::from("step-1"),
+            capability: LlmRelayCapability::Generate,
+            provider_id: String::from("c14-openai"),
+            egress_class: LlmRelayEgressClass::ExternalCloud,
+            accounting_status: LlmRelayAccountingStatus::Observed,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            receipt_id: String::from(R_UUID),
+            output_text: Some(String::from("world")),
+            embedding: None,
+            embedding_space_id: None,
+            scores: None,
+        };
+        assert!(resp.validate_against_request(&req, C_UUID).is_ok());
+
+        resp.accounting_status = LlmRelayAccountingStatus::Unknown;
+        assert!(resp.validate_against_request(&req, C_UUID).is_err());
+
+        resp.input_tokens = None;
+        resp.output_tokens = None;
+        assert!(resp.validate_against_request(&req, C_UUID).is_ok());
+    }
+
+    #[test]
+    fn error_response_parses_v2_closed_envelope_including_lowercase_codes() {
+        let raw = format!(
+            r#"{{"code":"provider_unavailable_no_external_fallback","message":"local unavailable","correlation_id":"{C_UUID}","retryable":false}}"#
+        );
+        let parsed = AifmV2ErrorResponse::decode_strict(&raw).expect("valid v2 error");
+        assert_eq!(parsed.code, "provider_unavailable_no_external_fallback");
+        assert!(!parsed.retryable);
+
+        let legacy = r#"{"schema_version":"aifm.worker-mission-error.v1","code":"INVALID_REQUEST","retryable":false}"#;
+        assert!(AifmV2ErrorResponse::decode_strict(legacy).is_err());
     }
 }

@@ -30,11 +30,12 @@ use tokio_rustls::rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs};
 use unleash_domain::{DataLocality, ModelPolicy};
 use unleash_model_router::aifm_relay::{
     AifmC14RelayConfig, AifmC14RelayTransport, AifmLlmRelayRequest, AifmLlmRelayResponse,
-    AifmRelayError, AifmRelayMessage, AifmRelayTokenProvider, AifmRelayToolCall,
-    AifmRelayUsageReceipt, LLM_RELAY_PATH, SCHEMA_LLM_RELAY_REQUEST_V2,
-    SCHEMA_LLM_RELAY_RESPONSE_V2,
+    AifmRelayError, AifmRelayTokenProvider, LLM_RELAY_PATH, LlmRelayAccountingStatus,
+    LlmRelayCapability, LlmRelayEgressClass, SCHEMA_LLM_RELAY_REQUEST_V2,
+    SCHEMA_LLM_RELAY_RESPONSE_V2, prefixed_sha256_bytes,
 };
 use unleash_testkit::local_test_dir;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -344,7 +345,7 @@ impl LoopbackMtlsRelayServer {
                                 }
                                 ScriptedReply::TruncatedAfterHeaders { declared_len, partial } => {
                                     let head = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Correlation-Id: 0193a8c0-0009-7000-8000-000000000009\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
                                     );
                                     let _ = tls_stream.write_all(head.as_bytes()).await;
                                     let _ = tls_stream.write_all(&partial).await;
@@ -378,8 +379,12 @@ impl LoopbackMtlsRelayServer {
         self.replies.lock().unwrap().push_back(reply);
     }
 
-    fn push_json(&self, body: &str) {
-        self.push_reply(ScriptedReply::Raw(http_json("200 OK", "", body)));
+    fn push_v2_json(&self, correlation_id: &str, body: &str) {
+        let receipt_sha = prefixed_sha256_bytes(body.as_bytes());
+        let extra = format!(
+            "Cache-Control: no-store\r\nX-Correlation-Id: {correlation_id}\r\nX-AIFM-Receipt-SHA256: {receipt_sha}\r\n"
+        );
+        self.push_reply(ScriptedReply::Raw(http_json("200 OK", &extra, body)));
     }
 
     fn count(&self) -> usize {
@@ -436,48 +441,56 @@ impl AifmRelayTokenProvider for RotatingTokenProvider {
     }
 }
 
-fn sample_request(idempotency_key: &str, allow_external: bool) -> AifmLlmRelayRequest {
+const CORR_1: &str = "0193a8c0-0009-7000-8000-000000000001";
+const CORR_2: &str = "0193a8c0-0009-7000-8000-000000000002";
+const CORR_DROP: &str = "0193a8c0-0009-7000-8000-000000000009";
+const RECEIPT_1: &str = "0193a8c0-0008-7000-8000-000000000001";
+
+fn sample_request(allow_external: bool) -> AifmLlmRelayRequest {
     AifmLlmRelayRequest {
         schema_version: String::from(SCHEMA_LLM_RELAY_REQUEST_V2),
         mission_id: String::from("0193a8c0-0001-7000-8000-000000000001"),
         attempt_id: String::from("0193a8c0-0002-7000-8000-000000000002"),
         step_id: String::from("step-summarize-diff"),
-        idempotency_key: idempotency_key.to_owned(),
-        model_hint: Some(String::from("claude-haiku-5-5")),
-        messages: vec![AifmRelayMessage {
-            role: String::from("user"),
-            content: String::from("SECRET_PROMPT_PAYLOAD_CANARY_98765"),
-        }],
-        max_output_tokens: 512,
+        capability: LlmRelayCapability::Generate,
+        prompt: String::from("SECRET_PROMPT_PAYLOAD_CANARY_98765 — Synthétiser le relevé."),
+        documents: None,
+        max_output_tokens: Some(512),
+        provider_id: Some(String::from("c14-haiku")),
         allow_external,
     }
 }
 
-fn sample_response_json(idempotency_key: &str) -> String {
+fn sample_response_json(correlation_id: &str) -> String {
     let resp = AifmLlmRelayResponse {
         schema_version: String::from(SCHEMA_LLM_RELAY_RESPONSE_V2),
+        correlation_id: correlation_id.to_owned(),
         mission_id: String::from("0193a8c0-0001-7000-8000-000000000001"),
         attempt_id: String::from("0193a8c0-0002-7000-8000-000000000002"),
         step_id: String::from("step-summarize-diff"),
-        idempotency_key: idempotency_key.to_owned(),
-        model_used: String::from("claude-haiku-5-5"),
-        assistant_text: String::from("SECRET_ASSISTANT_PAYLOAD_CANARY_54321"),
-        tool_calls: vec![AifmRelayToolCall {
-            id: String::from("call_1"),
-            name: String::from("read_file"),
-            arguments: serde_json::json!({"path": "SECRET_ARG_CANARY_111"}),
-        }],
-        finish_reason: String::from("stop"),
-        usage_receipt: AifmRelayUsageReceipt {
-            input_tokens: 120,
-            output_tokens: 45,
-            cache_read_tokens: 30,
-            cache_write_tokens: 10,
-            duration_ms: 420,
-            budget_debited_micro_usd: Some(850),
-        },
+        capability: LlmRelayCapability::Generate,
+        provider_id: String::from("c14-haiku"),
+        egress_class: LlmRelayEgressClass::ExternalCloud,
+        accounting_status: LlmRelayAccountingStatus::Observed,
+        input_tokens: Some(120),
+        output_tokens: Some(45),
+        receipt_id: String::from(RECEIPT_1),
+        output_text: Some(String::from("SECRET_ASSISTANT_PAYLOAD_CANARY_54321")),
+        embedding: None,
+        embedding_space_id: None,
+        scores: None,
     };
     serde_json::to_string(&resp).unwrap()
+}
+
+fn v2_error_json(code: &str, message: &str, correlation_id: &str, retryable: bool) -> String {
+    serde_json::json!({
+        "code": code,
+        "message": message,
+        "correlation_id": correlation_id,
+        "retryable": retryable,
+    })
+    .to_string()
 }
 
 #[tokio::test]
@@ -508,42 +521,49 @@ async fn t_adr25_lot1_nominal_mtls_relay_token_rotation_and_redacted_debug() -> 
     assert!(!transport_dbg.contains(token_canary_1));
     assert!(!transport_dbg.contains(token_canary_2));
 
-    // Request 1: token v1
-    let req1 = sample_request("idem-1", true);
+    // Request 1: token v1 + mandatory v2 headers + UTF-8 canonical digest
+    let req1 = sample_request(true);
     let req1_dbg = format!("{req1:?}");
     assert!(!req1_dbg.contains("SECRET_PROMPT_PAYLOAD_CANARY_98765"));
 
-    server.push_json(&sample_response_json("idem-1"));
+    let corr1 = Uuid::parse_str(CORR_1)?;
+    server.push_v2_json(CORR_1, &sample_response_json(CORR_1));
     let resp1 = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
+            "idem-1",
+            corr1,
             &req1,
         )
         .await?;
     let resp1_dbg = format!("{resp1:?}");
     assert!(!resp1_dbg.contains("SECRET_ASSISTANT_PAYLOAD_CANARY_54321"));
-    assert!(!resp1_dbg.contains("SECRET_ARG_CANARY_111"));
 
-    assert_eq!(resp1.model_used, "claude-haiku-5-5");
-    assert_eq!(resp1.usage_receipt.input_tokens, 120);
-    assert_eq!(resp1.usage_receipt.output_tokens, 45);
-    assert_eq!(resp1.usage_receipt.cache_read_tokens, 30);
-    assert_eq!(resp1.usage_receipt.cache_write_tokens, 10);
-    assert_eq!(resp1.usage_receipt.duration_ms, 420);
-    assert_eq!(resp1.usage_receipt.budget_debited_micro_usd, Some(850));
+    assert_eq!(resp1.provider_id, "c14-haiku");
+    assert_eq!(resp1.egress_class, LlmRelayEgressClass::ExternalCloud);
+    assert_eq!(resp1.accounting_status, LlmRelayAccountingStatus::Observed);
+    assert_eq!(resp1.input_tokens, Some(120));
+    assert_eq!(resp1.output_tokens, Some(45));
+    assert_eq!(
+        resp1.output_text.as_deref(),
+        Some("SECRET_ASSISTANT_PAYLOAD_CANARY_54321")
+    );
 
     // Request 2: dynamic token reread gets rotated token v2!
-    let req2 = sample_request("idem-2", true);
-    server.push_json(&sample_response_json("idem-2"));
+    let corr2 = Uuid::parse_str(CORR_2)?;
+    let req2 = sample_request(true);
+    server.push_v2_json(CORR_2, &sample_response_json(CORR_2));
     let resp2 = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
+            "idem-2",
+            corr2,
             &req2,
         )
         .await?;
-    assert_eq!(resp2.idempotency_key, "idem-2");
+    assert_eq!(resp2.correlation_id, CORR_2);
     assert_eq!(tokens.calls(), 2);
 
     let captured = server.captured();
@@ -555,13 +575,48 @@ async fn t_adr25_lot1_nominal_mtls_relay_token_rotation_and_redacted_debug() -> 
         captured[0].headers.get("authorization").map(String::as_str),
         Some("Bearer canary-pod-token-v1-never-log")
     );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get("x-correlation-id")
+            .map(String::as_str),
+        Some(CORR_1)
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get("idempotency-key")
+            .map(String::as_str),
+        Some("idem-1")
+    );
+    assert_eq!(
+        captured[0]
+            .headers
+            .get("x-request-digest")
+            .map(String::as_str),
+        Some(prefixed_sha256_bytes(&captured[0].body).as_str())
+    );
+    // Ensure idempotency_key is NOT present in JSON body (HTTP header only per OpenAPI v2)
+    let raw_val: serde_json::Value = serde_json::from_slice(&captured[0].body)?;
+    assert!(raw_val.get("idempotency_key").is_none());
+    assert_eq!(
+        raw_val.get("schema_version").and_then(|v| v.as_str()),
+        Some(SCHEMA_LLM_RELAY_REQUEST_V2)
+    );
+
     assert!(captured[1].had_client_cert);
     assert_eq!(
         captured[1].headers.get("authorization").map(String::as_str),
         Some("Bearer canary-pod-token-v2-rotated-never-log")
     );
+    assert_eq!(
+        captured[1]
+            .headers
+            .get("idempotency-key")
+            .map(String::as_str),
+        Some("idem-2")
+    );
     let sent_req1: AifmLlmRelayRequest = serde_json::from_slice(&captured[0].body)?;
-    assert_eq!(sent_req1.idempotency_key, "idem-1");
     assert!(sent_req1.allow_external);
 
     Ok(())
@@ -581,11 +636,12 @@ async fn t_adr25_lot1_policy_and_locality_block_before_network_io() -> TestResul
         AifmC14RelayTransport::new(cfg, Arc::clone(&tokens) as Arc<dyn AifmRelayTokenProvider>)?;
 
     // 1. ModelPolicy::Forbidden => 0 HTTP calls, 0 token reads
-    let req_ok = sample_request("idem-forbid", true);
+    let req_ok = sample_request(true);
     let err_forbidden = transport
         .relay(
             ModelPolicy::Forbidden,
             DataLocality::ApprovedRemote,
+            "idem-forbid",
             &req_ok,
         )
         .await
@@ -600,6 +656,7 @@ async fn t_adr25_lot1_policy_and_locality_block_before_network_io() -> TestResul
         .relay(
             ModelPolicy::AllowedBounded,
             DataLocality::LocalOnly,
+            "idem-local",
             &req_ok,
         )
         .await
@@ -613,11 +670,12 @@ async fn t_adr25_lot1_policy_and_locality_block_before_network_io() -> TestResul
     assert_eq!(tokens.calls(), 0);
 
     // 3. allow_external == false => 0 HTTP calls, 0 token reads
-    let req_no_ext = sample_request("idem-no-ext", false);
+    let req_no_ext = sample_request(false);
     let err_no_ext = transport
         .relay(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
+            "idem-no-ext",
             &req_no_ext,
         )
         .await
@@ -638,7 +696,8 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     let mtls = generate_mtls_test_material()?;
     let server = LoopbackMtlsRelayServer::start(Arc::clone(&mtls.server_config)).await?;
     let tokens = Arc::new(RotatingTokenProvider::new([
-        "tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6", "tok-7", "tok-8",
+        "tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6", "tok-7", "tok-8", "tok-9", "tok-10",
+        "tok-11", "tok-12",
     ]));
     let cfg = AifmC14RelayConfig::new(
         server.base_url(),
@@ -648,46 +707,76 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     .with_connect_timeout(Duration::from_millis(300))
     .with_request_timeout(Duration::from_millis(300));
     let transport = AifmC14RelayTransport::new(cfg, tokens)?;
+    let corr1 = Uuid::parse_str(CORR_1)?;
+    let corr_drop = Uuid::parse_str(CORR_DROP)?;
 
     // 1. Unknown field in response rejected (deny_unknown_fields)
-    let mut val: serde_json::Value = serde_json::from_str(&sample_response_json("idem-unk"))?;
+    let mut val: serde_json::Value = serde_json::from_str(&sample_response_json(CORR_1))?;
     val.as_object_mut()
         .unwrap()
         .insert(String::from("unexpected_extra"), serde_json::json!("bad"));
-    server.push_json(&val.to_string());
+    server.push_v2_json(CORR_1, &val.to_string());
     let err_unk = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-unk", true),
+            "idem-unk",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
     assert!(matches!(err_unk, AifmRelayError::MalformedResponse { .. }));
 
-    // 2. Correlation mismatch (idempotency_key altered) -> MalformedResponse
-    server.push_json(&sample_response_json("idem-wrong-key"));
+    // 2. Correlation mismatch (body correlation_id altered) -> MalformedResponse
+    server.push_v2_json(CORR_1, &sample_response_json(CORR_2));
     let err_corr = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-expected-key", true),
+            "idem-expected-key",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
     assert!(matches!(err_corr, AifmRelayError::MalformedResponse { .. }));
 
-    // 3. Mid-response drop -> OutcomeUnknown (no retry!)
+    // 3. Tampered X-AIFM-Receipt-SHA256 header -> MalformedResponse
+    let body_ok = sample_response_json(CORR_1);
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "200 OK",
+        &format!(
+            "Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\nX-AIFM-Receipt-SHA256: sha256:{}\r\n",
+            "0".repeat(64)
+        ),
+        &body_ok,
+    )));
+    let err_sha = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-bad-sha",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_sha, AifmRelayError::MalformedResponse { .. }));
+
+    // 4. Mid-response drop -> OutcomeUnknown (no retry!)
     server.push_reply(ScriptedReply::TruncatedAfterHeaders {
         declared_len: 500,
         partial: b"{\"schema_version\":\"aifm.worker".to_vec(),
     });
     let count_before_drop = server.count();
     let err_drop = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-drop", true),
+            "idem-drop",
+            corr_drop,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -695,14 +784,16 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     assert!(!err_drop.is_retryable());
     assert_eq!(server.count() - count_before_drop, 1);
 
-    // 4. Request timeout after send -> OutcomeUnknown (no retry!)
+    // 5. Request timeout after send -> OutcomeUnknown (no retry!)
     server.push_reply(ScriptedReply::Hang(Duration::from_secs(2)));
     let count_before_to = server.count();
     let err_to = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-timeout", true),
+            "idem-timeout",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -710,17 +801,45 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     assert!(!err_to.is_retryable());
     assert_eq!(server.count() - count_before_to, 1);
 
-    // 5. HTTP 401 -> Unauthorized
+    // 6. HTTP 400 SECRET_MATERIAL_FORBIDDEN -> Rejected (non-retryable)
     server.push_reply(ScriptedReply::Raw(http_json(
-        "401 Unauthorized",
-        "",
-        r#"{"schema_version":"aifm.worker-mission-error.v1","code":"UNAUTHORIZED","retryable":false}"#,
+        "400 Bad Request",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json(
+            "SECRET_MATERIAL_FORBIDDEN",
+            "secret rejected",
+            CORR_1,
+            false,
+        ),
     )));
-    let err_401 = transport
-        .relay(
+    let err_400 = transport
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-401", true),
+            "idem-400",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_400,
+        AifmRelayError::Rejected { status: 400, ref code, retryable: false } if code == "SECRET_MATERIAL_FORBIDDEN"
+    ));
+
+    // 7. HTTP 401 -> Unauthorized
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "401 Unauthorized",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json("UNAUTHORIZED", "bad token", CORR_1, false),
+    )));
+    let err_401 = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-401",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -730,17 +849,19 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     ));
     assert!(!err_401.is_retryable());
 
-    // 6. HTTP 403 MISSION_REVOKED -> MissionRevoked
+    // 8. HTTP 403 MISSION_REVOKED -> MissionRevoked
     server.push_reply(ScriptedReply::Raw(http_json(
         "403 Forbidden",
-        "",
-        r#"{"schema_version":"aifm.worker-mission-error.v1","code":"MISSION_REVOKED","retryable":false}"#,
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json("MISSION_REVOKED", "mission revoked", CORR_1, false),
     )));
     let err_rev = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-rev", true),
+            "idem-rev",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -750,17 +871,19 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     ));
     assert!(!err_rev.is_retryable());
 
-    // 7. HTTP 402 -> BudgetExceeded
+    // 9. HTTP 402 -> BudgetExceeded
     server.push_reply(ScriptedReply::Raw(http_json(
         "402 Payment Required",
-        "",
-        r#"{"schema_version":"aifm.worker-mission-error.v1","code":"BUDGET_EXHAUSTED","retryable":false}"#,
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json("BUDGET_EXHAUSTED", "budget exhausted", CORR_1, false),
     )));
     let err_402 = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-402", true),
+            "idem-402",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -770,18 +893,69 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     ));
     assert!(!err_402.is_retryable());
 
-    // 8. HTTP 429 with Retry-After -> RateLimited (no automatic retry!)
+    // 10. HTTP 409 idempotency_conflict -> Rejected(409, "idempotency_conflict", false)
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "409 Conflict",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json("idempotency_conflict", "digest mismatch", CORR_1, false),
+    )));
+    let err_409 = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-409",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_409,
+        AifmRelayError::Rejected { status: 409, ref code, retryable: false } if code == "idempotency_conflict"
+    ));
+
+    // 11. HTTP 503 provider_unavailable_no_external_fallback -> Rejected(503, non-retryable)
+    server.push_reply(ScriptedReply::Raw(http_json(
+        "503 Service Unavailable",
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\n"),
+        &v2_error_json(
+            "provider_unavailable_no_external_fallback",
+            "no external fallback permitted",
+            CORR_1,
+            false,
+        ),
+    )));
+    let err_503 = transport
+        .relay_with_correlation(
+            ModelPolicy::AllowedBounded,
+            DataLocality::ApprovedRemote,
+            "idem-503",
+            corr1,
+            &sample_request(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_503,
+        AifmRelayError::Rejected { status: 503, ref code, retryable: false }
+            if code == "provider_unavailable_no_external_fallback"
+    ));
+    assert!(!err_503.is_retryable());
+
+    // 12. HTTP 429 with Retry-After -> RateLimited (no automatic retry!)
     let count_before_429 = server.count();
     server.push_reply(ScriptedReply::Raw(http_json(
         "429 Too Many Requests",
-        "Retry-After: 17\r\n",
-        r#"{"schema_version":"aifm.worker-mission-error.v1","code":"RATE_LIMITED","retryable":false}"#,
+        &format!("Cache-Control: no-store\r\nX-Correlation-Id: {CORR_1}\r\nRetry-After: 17\r\n"),
+        &v2_error_json("RATE_LIMITED", "too many requests", CORR_1, false),
     )));
     let err_429 = transport
-        .relay(
+        .relay_with_correlation(
             ModelPolicy::AllowedBounded,
             DataLocality::ApprovedRemote,
-            &sample_request("idem-429", true),
+            "idem-429",
+            corr1,
+            &sample_request(true),
         )
         .await
         .unwrap_err();
@@ -798,12 +972,11 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
     // Request DTO deny_unknown_fields check
     let bad_req_json = serde_json::json!({
         "schema_version": SCHEMA_LLM_RELAY_REQUEST_V2,
-        "mission_id": "m1",
-        "attempt_id": "a1",
+        "mission_id": "0193a8c0-0001-7000-8000-000000000001",
+        "attempt_id": "0193a8c0-0002-7000-8000-000000000002",
         "step_id": "s1",
-        "idempotency_key": "k1",
-        "model_hint": null,
-        "messages": [{"role": "user", "content": "hi"}],
+        "capability": "generate",
+        "prompt": "hi",
         "max_output_tokens": 10,
         "allow_external": true,
         "extra_field": 123

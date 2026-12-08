@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "1fd3dacb2855b6b0b5493cd9ccd5bc4556b4865f850742cbd126a94adc164660",
+  "source_tree_digest": "86a8cabe29ce4414676c54672f8024f25ecfd37bcdad5be9ddca92e1a663517b",
   "files": [
     {
       "path": "INDEX.md",
@@ -420,8 +420,8 @@
     },
     {
       "path": "architecture/rust-workspace.md",
-      "sha256": "a9b7219fefdef0e321d7b7d0f213292d34fccb6e2a296fa64a09b9d471140287",
-      "bytes": 13908,
+      "sha256": "d2bb3c86c273d85d5d447e632e1d6c428fd82d0cc3c9a84e4a0c72a7d6f94d00",
+      "bytes": 14218,
       "media_type": "text/markdown"
     },
     {
@@ -2904,8 +2904,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "4ffea5889cc3f0274d0a6b3586289f30d1cf35b7a00d1fe7da6513b45612ad11",
-      "bytes": 11605,
+      "sha256": "90dd7e028df36828b338b2388ae9334e535babe2fe30794fbaddaf88e7f91aa6",
+      "bytes": 14924,
       "media_type": "text/markdown"
     },
     {

@@ -24,7 +24,7 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -47,16 +47,29 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use unleash_aifm_bootstrap::{
-    ArtifactInputSpec, BootstrapError, LlmMessageRole, LlmRelayMessage, MissionKind,
-    PairedLocalProConfig, PendingApprovalSpec, RedactedPairingRef, ReviewReportInput,
-    SCHEMA_HECTOR_PAIRING_CLAIM_V1, SCHEMA_MANIFEST_V1, SCHEMA_MANIFEST_V2,
-    SCHEMA_REVIEW_CONTEXT_V1, SCHEMA_REVIEW_REPORT_V1, SCHEMA_START_CLAIM_V1,
+    ArtifactInputSpec, ArtifactKind, ArtifactScanStatus, BatchItemOutcome, BatchShardItem,
+    BatchShardSpec, BootstrapError, CheckpointState, DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+    DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, ERR_APPROVAL_DENIED_OR_REVOKED, ERR_IDEMPOTENCY_CONFLICT,
+    ERR_MISSION_REVOKED, ERR_POD1_NOT_TERMINATED, ERR_PROVIDER_UNAVAILABLE_NO_EXTERNAL_FALLBACK,
+    ERR_REPORT_DIGEST_CONFLICT, ERR_SECRET_MATERIAL_FORBIDDEN, ERR_STALE_ATTEMPT_FENCED,
+    ERR_TOOL_PROXY_NONCE_ALREADY_CONSUMED, ERR_TOOL_PROXY_OUTCOME_UNKNOWN, EventTriggerMetadata,
+    ExecutionProfile, ItemDisposition, LlmRelayCapability, LlmRelayEgressClass,
+    MAX_BATCH_SHARD_ITEMS, MissionKind, PairedLocalProConfig, PendingApprovalSpec,
+    RedactedPairingRef, ReviewReportInput, SCHEMA_ARTIFACT_RECEIPT_V2,
+    SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2, SCHEMA_CHECKPOINT_RECEIPT_V2,
+    SCHEMA_EVENT_RECEIPT_V2, SCHEMA_HECTOR_PAIRING_CLAIM_V1, SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+    SCHEMA_LLM_RELAY_RESPONSE_V2, SCHEMA_MANIFEST_V1, SCHEMA_MANIFEST_V2, SCHEMA_RESUME_CONTEXT_V2,
+    SCHEMA_REVIEW_CONTEXT_V1, SCHEMA_REVIEW_REPORT_V1, SCHEMA_SHARD_CONTEXT_V2,
+    SCHEMA_START_CLAIM_V1, SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
     STATUS_WORKER_DECLARATION_RECORDED, STATUS_WORKER_REVIEW_RECORDED, StartClaimDisposition,
-    WorkerArtifactReceipt, WorkerBootstrapConfig, WorkerBootstrapConfigV2, WorkerEventCounters,
-    WorkerEventRequest, WorkerEventStatus, WorkerLlmRelayRequest, WorkerModelPolicy,
-    WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision, WorkerStepOutput, WorkerV2Outcome,
-    WorkerV2RunOptions, canonical_ascii_json_bytes, prefixed_sha256, run_worker_pair,
-    run_worker_resume_with_options, run_worker_v2_with_options,
+    ToolExecutionOutcome, ToolProxyExecuteRequest, WorkerArtifactReceipt, WorkerArtifactRequest,
+    WorkerBatchReportRequest, WorkerBootstrapConfig, WorkerBootstrapConfigV2,
+    WorkerCheckpointRequest, WorkerEventKind, WorkerEventRequest, WorkerItemCommitRequest,
+    WorkerLlmRelayRequest, WorkerModelPolicy, WorkerPairRequest, WorkerResumeContextRequest,
+    WorkerResumeOptions, WorkerShardContextRequest, WorkerStepDecision, WorkerStepOutput,
+    WorkerV2Outcome, WorkerV2RunOptions, canonical_ascii_json_bytes, canonical_utf8_json_bytes,
+    execute_batch_shard, prefixed_sha256, run_worker_pair, run_worker_resume_with_options,
+    run_worker_v2_with_options,
 };
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DraftId, OperationId, ProjectId, ReceiptId,
@@ -717,22 +730,38 @@ struct MissionSpec {
     egress_profile: Option<String>,
 }
 
+enum ResumeMockReply {
+    Ok(Value),
+    Error(u16, String, bool),
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct MockAifmV2State {
     expected_bearer: String,
     missions: HashMap<(String, String), MissionSpec>,
     acks: HashMap<(String, String), Value>,
     claims: HashMap<String, String>,
-    artifacts: HashMap<String, Value>,
+    artifacts: HashMap<String, (String, Value)>,
     drop_next_artifact_response: bool,
     events: Vec<Value>,
     checkpoints: HashMap<String, Value>,
-    resume_contexts: HashMap<String, Value>,
+    resume_contexts: HashMap<String, ResumeMockReply>,
+    shards: HashMap<String, Value>,
+    committed_items: HashMap<String, u32>,
+    batch_reports: HashMap<String, String>,
+    consumed_nonces: std::collections::HashSet<String>,
+    next_tool_proxy_outcome: Option<ToolExecutionOutcome>,
+    next_tool_proxy_error: Option<(u16, String, bool)>,
+    next_llm_error: Option<(u16, String, bool)>,
+    next_event_error: Option<(u16, String, bool)>,
+    stale_attempt_fence: bool,
     llm_relay_calls: usize,
     tool_proxy_calls: usize,
     drop_next_tool_proxy_response: bool,
     pairing_allow_external_override: Option<bool>,
     pairing_expired: bool,
     requests_seen: Vec<String>,
+    v2_headers_verified: usize,
     server_origin: String,
     pki_ca: String,
     pki_cert: String,
@@ -751,12 +780,22 @@ impl MockAifmV2State {
             events: Vec::new(),
             checkpoints: HashMap::new(),
             resume_contexts: HashMap::new(),
+            shards: HashMap::new(),
+            committed_items: HashMap::new(),
+            batch_reports: HashMap::new(),
+            consumed_nonces: std::collections::HashSet::new(),
+            next_tool_proxy_outcome: None,
+            next_tool_proxy_error: None,
+            next_llm_error: None,
+            next_event_error: None,
+            stale_attempt_fence: false,
             llm_relay_calls: 0,
             tool_proxy_calls: 0,
             drop_next_tool_proxy_response: false,
             pairing_allow_external_override: None,
             pairing_expired: false,
             requests_seen: Vec::new(),
+            v2_headers_verified: 0,
             server_origin: origin,
             pki_ca: pki.ca_pem.clone(),
             pki_cert: pki.client_cert_pem.clone(),
@@ -856,12 +895,20 @@ async fn send_http_response<S: AsyncWriteExt + Unpin>(
     status: u16,
     reason: &str,
     sha_header_name: Option<&str>,
+    correlation_id: Option<&str>,
+    no_store: bool,
     body: &[u8],
 ) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
+    if no_store {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
+    if let Some(cid) = correlation_id {
+        let _ = write!(head, "X-Correlation-Id: {cid}\r\n");
+    }
     if let Some(hdr) = sha_header_name {
         let hex_digest = sha256_hex(body);
         let _ = write!(head, "{hdr}: sha256:{hex_digest}\r\n");
@@ -870,6 +917,53 @@ async fn send_http_response<S: AsyncWriteExt + Unpin>(
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await
+}
+
+fn is_v2_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/internal/v1/worker-missions/llm-relay"
+            | "/internal/v1/worker-missions/artifacts"
+            | "/internal/v1/worker-missions/events"
+            | "/internal/v1/worker-missions/checkpoint"
+            | "/internal/v1/worker-missions/resume-context"
+            | "/internal/v1/worker-missions/tool-proxy/execute"
+            | "/internal/v1/worker-missions/shard-context"
+            | "/internal/v1/worker-missions/item-commit"
+            | "/internal/v1/worker-missions/batch-report"
+    )
+}
+
+fn v2_error_reply(
+    status: u16,
+    code: &str,
+    message: &str,
+    correlation_id: &str,
+    retryable: bool,
+) -> HttpReplyAction {
+    let reason = match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let err_body = serde_json::to_vec(&json!({
+        "code": code,
+        "message": message,
+        "correlation_id": correlation_id,
+        "retryable": retryable,
+    }))
+    .unwrap();
+    HttpReplyAction::Respond {
+        status,
+        reason,
+        sha_header: None,
+        correlation_id: Some(correlation_id.to_owned()),
+        no_store: true,
+        body: err_body,
+    }
 }
 
 async fn serve_http_requests<S: AsyncReadExt + AsyncWriteExt + Unpin>(
@@ -881,11 +975,17 @@ async fn serve_http_requests<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             let mut st = state.lock().unwrap();
             st.requests_seen.push(path.clone());
             if path == "/v1/account/personal-workers/pairings/claim" {
-                dispatch_aifm_v2_route(&mut st, &path, &body)
+                dispatch_aifm_v2_route(&mut st, &path, &headers, &body)
             } else {
                 let expected = format!("Bearer {}", st.expected_bearer);
                 if headers.get("authorization").map(String::as_str) == Some(expected.as_str()) {
-                    dispatch_aifm_v2_route(&mut st, &path, &body)
+                    dispatch_aifm_v2_route(&mut st, &path, &headers, &body)
+                } else if is_v2_route(&path) {
+                    let cid = headers
+                        .get("x-correlation-id")
+                        .cloned()
+                        .unwrap_or_else(|| next_v4().hyphenated().to_string());
+                    v2_error_reply(401, "TOKEN_EXPIRED", "unauthorized", &cid, false)
                 } else {
                     let err_body = serde_json::to_vec(&json!({
                         "schema_version": "aifm.worker-mission-error.v1",
@@ -893,14 +993,37 @@ async fn serve_http_requests<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                         "retryable": false
                     }))
                     .unwrap();
-                    HttpReplyAction::Respond(401, "Unauthorized", None, err_body)
+                    HttpReplyAction::Respond {
+                        status: 401,
+                        reason: "Unauthorized",
+                        sha_header: None,
+                        correlation_id: None,
+                        no_store: false,
+                        body: err_body,
+                    }
                 }
             }
         };
         match action {
             HttpReplyAction::DropConnection => return Ok(()),
-            HttpReplyAction::Respond(code, reason, hdr, resp_body) => {
-                send_http_response(stream, code, reason, hdr, &resp_body).await?;
+            HttpReplyAction::Respond {
+                status,
+                reason,
+                sha_header,
+                correlation_id,
+                no_store,
+                body: resp_body,
+            } => {
+                send_http_response(
+                    stream,
+                    status,
+                    reason,
+                    sha_header,
+                    correlation_id.as_deref(),
+                    no_store,
+                    &resp_body,
+                )
+                .await?;
             }
         }
     }
@@ -909,11 +1032,115 @@ async fn serve_http_requests<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 enum HttpReplyAction {
     DropConnection,
-    Respond(u16, &'static str, Option<&'static str>, Vec<u8>),
+    Respond {
+        status: u16,
+        reason: &'static str,
+        sha_header: Option<&'static str>,
+        correlation_id: Option<String>,
+        no_store: bool,
+        body: Vec<u8>,
+    },
 }
 
-fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> HttpReplyAction {
+fn respond_v1(
+    status: u16,
+    reason: &'static str,
+    sha_header: Option<&'static str>,
+    body: Vec<u8>,
+) -> HttpReplyAction {
+    HttpReplyAction::Respond {
+        status,
+        reason,
+        sha_header,
+        correlation_id: None,
+        no_store: false,
+        body,
+    }
+}
+
+fn respond_v2(
+    status: u16,
+    reason: &'static str,
+    correlation_id: &str,
+    body: Vec<u8>,
+) -> HttpReplyAction {
+    HttpReplyAction::Respond {
+        status,
+        reason,
+        sha_header: Some("X-AIFM-Receipt-SHA256"),
+        correlation_id: Some(correlation_id.to_owned()),
+        no_store: true,
+        body,
+    }
+}
+
+fn verify_v2_request_headers(
+    st: &mut MockAifmV2State,
+    headers: &HashMap<String, String>,
+    req_val: &Value,
+) -> Result<(String, String, String), HttpReplyAction> {
+    let cid = headers.get("x-correlation-id").cloned().ok_or_else(|| {
+        v2_error_reply(
+            400,
+            "INVALID_REQUEST",
+            "missing X-Correlation-Id",
+            &next_v4().hyphenated().to_string(),
+            false,
+        )
+    })?;
+    assert!(
+        Uuid::parse_str(&cid).is_ok() && cid == cid.to_ascii_lowercase(),
+        "X-Correlation-Id must be canonical lowercase UUID: {cid}"
+    );
+    let idem = headers.get("idempotency-key").cloned().ok_or_else(|| {
+        v2_error_reply(
+            400,
+            "INVALID_REQUEST",
+            "missing Idempotency-Key",
+            &cid,
+            false,
+        )
+    })?;
+    assert!(
+        !idem.is_empty() && idem.len() <= 128 && idem.bytes().all(|b| (0x21..=0x7E).contains(&b)),
+        "invalid Idempotency-Key: {idem}"
+    );
+    let digest = headers.get("x-request-digest").cloned().ok_or_else(|| {
+        v2_error_reply(
+            400,
+            "INVALID_REQUEST",
+            "missing X-Request-Digest",
+            &cid,
+            false,
+        )
+    })?;
+    let expected_digest = prefixed_sha256(&canonical_utf8_json_bytes(req_val).unwrap());
+    assert_eq!(
+        digest, expected_digest,
+        "X-Request-Digest must match canonical UTF-8 JSON SHA-256"
+    );
+    assert!(
+        headers.contains_key("content-length"),
+        "Content-Length must be explicitly sent"
+    );
+    st.v2_headers_verified += 1;
+    Ok((cid, idem, digest))
+}
+
+fn dispatch_aifm_v2_route(
+    st: &mut MockAifmV2State,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> HttpReplyAction {
     let req_val: Value = from_json_str_strict(std::str::from_utf8(body).unwrap()).unwrap();
+    if is_v2_route(path) {
+        let (cid, idem, req_digest) = match verify_v2_request_headers(st, headers, &req_val) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        return dispatch_canonical_v2_route(st, path, &cid, &idem, &req_digest, &req_val);
+    }
     match path {
         "/internal/v1/worker-missions/fetch" => {
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
@@ -977,7 +1204,7 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                 }
             }
             let raw = serde_json::to_vec(&Value::Object(obj)).unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Manifest-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Manifest-SHA256"), raw)
         }
         "/internal/v1/worker-missions/acknowledge" => {
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
@@ -1024,13 +1251,13 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
             });
             st.acks.insert((mid, aid), receipt.clone());
             let raw = serde_json::to_vec(&receipt).unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         "/internal/v1/worker-missions/acknowledgement" => {
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
             let aid = req_val["attempt_id"].as_str().unwrap().to_owned();
             if let Some(rcpt) = st.acks.get(&(mid, aid)) {
-                HttpReplyAction::Respond(
+                respond_v1(
                     200,
                     "OK",
                     Some("X-AIFM-Receipt-SHA256"),
@@ -1043,7 +1270,7 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                     "retryable": false
                 }))
                 .unwrap();
-                HttpReplyAction::Respond(409, "Conflict", None, err)
+                respond_v1(409, "Conflict", None, err)
             }
         }
         "/internal/v1/worker-missions/claim-start" => {
@@ -1066,7 +1293,7 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                 "disposition": disposition,
             }))
             .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         "/internal/v1/worker-missions/review-context" => {
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
@@ -1107,7 +1334,7 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                 "task_digest": task_digest,
             }))
             .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         "/internal/v1/worker-missions/review-report" => {
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
@@ -1157,149 +1384,7 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                 "report_markdown": req_val["report_markdown"],
             }))
             .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
-        }
-        "/internal/v1/worker-missions/llm-relay" => {
-            st.llm_relay_calls += 1;
-            let raw = serde_json::to_vec(&json!({
-                "schema_version": "aifm.worker-llm-relay-response.v2",
-                "mission_id": req_val["mission_id"],
-                "attempt_id": req_val["attempt_id"],
-                "step_id": req_val["step_id"],
-                "idempotency_key": req_val["idempotency_key"],
-                "assistant_output": "Relayed response from C14",
-                "finish_reason": "stop",
-                "usage": {
-                    "receipt_id": "c11-rcpt-001",
-                    "model_id": req_val["model_hint"],
-                    "input_tokens": 24,
-                    "output_tokens": 12,
-                    "duration_ms": 15,
-                    "cost_microusd": 42
-                }
-            }))
-            .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
-        }
-        "/internal/v1/worker-missions/artifacts" => {
-            let key = req_val["idempotency_key"].as_str().unwrap().to_owned();
-            let raw_b64 = req_val["content_base64"].as_str().unwrap();
-            let decoded = BASE64_STANDARD.decode(raw_b64.as_bytes()).unwrap();
-            assert_eq!(
-                prefixed_sha256(&decoded),
-                req_val["sha256"].as_str().unwrap()
-            );
-            let rcpt = json!({
-                "schema_version": "aifm.worker-artifact-receipt.v2",
-                "status": "WORKER_ARTIFACT_RECORDED",
-                "mission_id": req_val["mission_id"],
-                "attempt_id": req_val["attempt_id"],
-                "artifact_id": req_val["artifact_id"],
-                "idempotency_key": key,
-                "content_type": req_val["content_type"],
-                "sha256": req_val["sha256"],
-                "byte_len": req_val["byte_len"],
-                "quarantine_ref": format!("c07-qref-{}", req_val["artifact_id"].as_str().unwrap()),
-                "recorded_at": now_unix_secs(),
-                "metadata": req_val["metadata"],
-            });
-            st.artifacts.insert(key, rcpt.clone());
-            if st.drop_next_artifact_response {
-                st.drop_next_artifact_response = false;
-                return HttpReplyAction::DropConnection;
-            }
-            HttpReplyAction::Respond(
-                200,
-                "OK",
-                Some("X-AIFM-Receipt-SHA256"),
-                serde_json::to_vec(&rcpt).unwrap(),
-            )
-        }
-        "/internal/v1/worker-missions/artifacts/read" => {
-            let key = req_val["idempotency_key"].as_str().unwrap();
-            if let Some(rcpt) = st.artifacts.get(key) {
-                HttpReplyAction::Respond(
-                    200,
-                    "OK",
-                    Some("X-AIFM-Receipt-SHA256"),
-                    serde_json::to_vec(rcpt).unwrap(),
-                )
-            } else {
-                let err = serde_json::to_vec(&json!({
-                    "schema_version": "aifm.worker-mission-error.v1",
-                    "code": "ARTIFACT_NOT_RECORDED",
-                    "retryable": false
-                }))
-                .unwrap();
-                HttpReplyAction::Respond(409, "Conflict", None, err)
-            }
-        }
-        "/internal/v1/worker-missions/events" => {
-            st.events.push(req_val.clone());
-            let raw = serde_json::to_vec(&json!({
-                "schema_version": "aifm.worker-event-receipt.v2",
-                "status": "WORKER_EVENT_RECORDED",
-                "mission_id": req_val["mission_id"],
-                "attempt_id": req_val["attempt_id"],
-                "event_seq": req_val["event_seq"],
-                "recorded_at": now_unix_secs(),
-            }))
-            .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
-        }
-        "/internal/v1/worker-missions/checkpoint" => {
-            let mid = req_val["mission_id"].as_str().unwrap().to_owned();
-            st.checkpoints.insert(mid, req_val.clone());
-            let raw = serde_json::to_vec(&json!({
-                "schema_version": "aifm.worker-checkpoint-receipt.v2",
-                "status": "WORKER_CHECKPOINT_RECORDED",
-                "mission_id": req_val["mission_id"],
-                "attempt_id": req_val["attempt_id"],
-                "state": req_val["state"],
-                "approval_request_id": req_val["approval_request_id"],
-                "action_id": req_val["action_id"],
-                "action_intent_digest": req_val["action_intent_digest"],
-                "step_id": req_val["step_id"],
-                "checkpoint_sha256": req_val["checkpoint_sha256"],
-                "recorded_at": now_unix_secs(),
-            }))
-            .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
-        }
-        "/internal/v1/worker-missions/resume-context" => {
-            let key = format!(
-                "{}:{}",
-                req_val["mission_id"].as_str().unwrap(),
-                req_val["attempt_id"].as_str().unwrap()
-            );
-            let ctx = st.resume_contexts.get(&key).unwrap().clone();
-            HttpReplyAction::Respond(
-                200,
-                "OK",
-                Some("X-AIFM-Receipt-SHA256"),
-                serde_json::to_vec(&ctx).unwrap(),
-            )
-        }
-        "/internal/v1/tool-proxy/execute" => {
-            st.tool_proxy_calls += 1;
-            if st.drop_next_tool_proxy_response {
-                st.drop_next_tool_proxy_response = false;
-                return HttpReplyAction::DropConnection;
-            }
-            let raw = serde_json::to_vec(&json!({
-                "schema_version": "aifm.tool-proxy-execute-response.v1",
-                "status": "EXECUTED",
-                "mission_id": req_val["mission_id"],
-                "action_id": req_val["action_id"],
-                "action_intent_digest": req_val["action_intent_digest"],
-                "approval_id": req_val["approval_id"],
-                "dispatch_id": req_val["dispatch_id"],
-                "execution_ref": "c15-exec-001",
-                "output_digest": format!("sha256:{}", "9".repeat(64)),
-                "executed_at_ms": 1_767_225_601_000_i64,
-            }))
-            .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         "/v1/account/personal-workers/pairings/claim" => {
             let exp = if st.pairing_expired {
@@ -1322,9 +1407,293 @@ fn dispatch_aifm_v2_route(st: &mut MockAifmV2State, path: &str, body: &[u8]) -> 
                 "allow_external": allow_ext,
             }))
             .unwrap();
-            HttpReplyAction::Respond(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
+            respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         other => panic!("unexpected AIFM path: {other}"),
+    }
+}
+
+fn dispatch_canonical_v2_route(
+    st: &mut MockAifmV2State,
+    path: &str,
+    cid: &str,
+    idem: &str,
+    req_digest: &str,
+    req_val: &Value,
+) -> HttpReplyAction {
+    match path {
+        "/internal/v1/worker-missions/llm-relay" => {
+            st.llm_relay_calls += 1;
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker.llm-relay.request.v2"
+            );
+            assert!(req_val.get("idempotency_key").is_none());
+            if let Some((status, code, retryable)) = st.next_llm_error.take() {
+                return v2_error_reply(status, &code, "llm relay error", cid, retryable);
+            }
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_LLM_RELAY_RESPONSE_V2,
+                "correlation_id": cid,
+                "mission_id": req_val["mission_id"],
+                "attempt_id": req_val["attempt_id"],
+                "step_id": req_val["step_id"],
+                "capability": req_val["capability"],
+                "provider_id": req_val.get("provider_id").and_then(Value::as_str).unwrap_or("c14-bounded-cloud"),
+                "egress_class": "external_cloud",
+                "accounting_status": "OBSERVED",
+                "input_tokens": 24,
+                "output_tokens": 12,
+                "receipt_id": next_v4().hyphenated().to_string(),
+                "output_text": "Relayed response from C14"
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/artifacts" => {
+            assert_eq!(req_val["schema_version"], "aifm.worker.artifact.submit.v2");
+            assert!(req_val.get("idempotency_key").is_none());
+            let raw_b64 = req_val["content_base64"].as_str().unwrap();
+            let decoded = BASE64_STANDARD.decode(raw_b64.as_bytes()).unwrap();
+            assert_eq!(
+                prefixed_sha256(&decoded),
+                req_val["sha256"].as_str().unwrap()
+            );
+            if let Some((prev_digest, prev_rcpt)) = st.artifacts.get(idem) {
+                if prev_digest != req_digest {
+                    return v2_error_reply(
+                        409,
+                        ERR_IDEMPOTENCY_CONFLICT,
+                        "same Idempotency-Key with different digest",
+                        cid,
+                        false,
+                    );
+                }
+                let mut replayed = prev_rcpt.clone();
+                replayed["correlation_id"] = json!(cid);
+                return respond_v2(200, "OK", cid, serde_json::to_vec(&replayed).unwrap());
+            }
+            let rcpt = json!({
+                "schema_version": SCHEMA_ARTIFACT_RECEIPT_V2,
+                "correlation_id": cid,
+                "artifact_id": next_v4().hyphenated().to_string(),
+                "doc_id": next_v4().hyphenated().to_string(),
+                "sha256": req_val["sha256"],
+                "byte_length": decoded.len(),
+                "scan_status": "CLEAN",
+                "quarantined": false
+            });
+            st.artifacts
+                .insert(idem.to_owned(), (req_digest.to_owned(), rcpt.clone()));
+            if st.drop_next_artifact_response {
+                st.drop_next_artifact_response = false;
+                return HttpReplyAction::DropConnection;
+            }
+            respond_v2(201, "Created", cid, serde_json::to_vec(&rcpt).unwrap())
+        }
+        "/internal/v1/worker-missions/events" => {
+            assert_eq!(req_val["schema_version"], "aifm.worker.event.publish.v2");
+            if let Some((status, code, retryable)) = st.next_event_error.take() {
+                return v2_error_reply(status, &code, "event error", cid, retryable);
+            }
+            st.events.push(req_val.clone());
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_EVENT_RECEIPT_V2,
+                "correlation_id": cid,
+                "event_id": next_v4().hyphenated().to_string(),
+                "sequence": req_val["sequence"],
+                "accepted": true
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/checkpoint" => {
+            assert_eq!(req_val["schema_version"], "aifm.worker.checkpoint.save.v2");
+            let mid = req_val["mission_id"].as_str().unwrap().to_owned();
+            st.checkpoints.insert(mid, req_val.clone());
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_CHECKPOINT_RECEIPT_V2,
+                "correlation_id": cid,
+                "checkpoint_id": next_v4().hyphenated().to_string(),
+                "mission_id": req_val["mission_id"],
+                "attempt_id": req_val["attempt_id"],
+                "checkpoint_digest": req_val["checkpoint_digest"],
+                "pod_release_requested": true
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/resume-context" => {
+            assert_eq!(req_val["schema_version"], "aifm.worker.resume.request.v2");
+            let key = format!(
+                "{}:{}",
+                req_val["mission_id"].as_str().unwrap(),
+                req_val["attempt_id"].as_str().unwrap()
+            );
+            match st.resume_contexts.get(&key).unwrap() {
+                ResumeMockReply::Ok(ctx) => {
+                    let mut out = ctx.clone();
+                    out["correlation_id"] = json!(cid);
+                    respond_v2(200, "OK", cid, serde_json::to_vec(&out).unwrap())
+                }
+                ResumeMockReply::Error(status, code, retryable) => {
+                    v2_error_reply(*status, code, "resume rejected", cid, *retryable)
+                }
+            }
+        }
+        "/internal/v1/worker-missions/tool-proxy/execute" => {
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker.tool-proxy.execute.request.v2"
+            );
+            st.tool_proxy_calls += 1;
+            if let Some((status, code, retryable)) = st.next_tool_proxy_error.take() {
+                return v2_error_reply(status, &code, "tool proxy error", cid, retryable);
+            }
+            let nonce = req_val["tool_proxy_execution_nonce"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if !st.consumed_nonces.insert(nonce) {
+                return v2_error_reply(
+                    409,
+                    ERR_TOOL_PROXY_NONCE_ALREADY_CONSUMED,
+                    "nonce already consumed",
+                    cid,
+                    false,
+                );
+            }
+            if st.drop_next_tool_proxy_response {
+                st.drop_next_tool_proxy_response = false;
+                return HttpReplyAction::DropConnection;
+            }
+            let outcome = st
+                .next_tool_proxy_outcome
+                .take()
+                .unwrap_or(ToolExecutionOutcome::Executed);
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
+                "correlation_id": cid,
+                "mission_id": req_val["mission_id"],
+                "attempt_id": req_val["attempt_id"],
+                "action_id": req_val["action_id"],
+                "connector_id": req_val["connector_id"],
+                "outcome": outcome,
+                "execution_id": next_v4().hyphenated().to_string(),
+                "replayed": false,
+                "reconcilable": true,
+                "summary": { "status": "ok" }
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/shard-context" => {
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker-shard-context-request.v2"
+            );
+            if st.stale_attempt_fence {
+                return v2_error_reply(
+                    409,
+                    ERR_STALE_ATTEMPT_FENCED,
+                    "stale attempt fenced",
+                    cid,
+                    false,
+                );
+            }
+            let shard_id = req_val["shard_id"].as_str().unwrap();
+            let shard = st.shards.get(shard_id).unwrap().clone();
+            let resume_after = st.committed_items.get(shard_id).copied();
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                String::from("schema_version"),
+                json!(SCHEMA_SHARD_CONTEXT_V2),
+            );
+            obj.insert(String::from("correlation_id"), json!(cid));
+            obj.insert(String::from("shard"), shard);
+            if let Some(idx) = resume_after {
+                obj.insert(String::from("resume_after_index"), json!(idx));
+            }
+            respond_v2(
+                200,
+                "OK",
+                cid,
+                serde_json::to_vec(&Value::Object(obj)).unwrap(),
+            )
+        }
+        "/internal/v1/worker-missions/item-commit" => {
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker-item-commit-request.v2"
+            );
+            if st.stale_attempt_fence {
+                return v2_error_reply(
+                    409,
+                    ERR_STALE_ATTEMPT_FENCED,
+                    "stale attempt fenced",
+                    cid,
+                    false,
+                );
+            }
+            let shard_id = req_val["shard_id"].as_str().unwrap().to_owned();
+            let idx = u32::try_from(req_val["item"]["item_index"].as_u64().unwrap()).unwrap();
+            let last = st
+                .committed_items
+                .entry(shard_id.clone())
+                .and_modify(|cur| *cur = (*cur).max(idx))
+                .or_insert(idx);
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+                "correlation_id": cid,
+                "shard_id": shard_id,
+                "item_index": idx,
+                "last_committed_index": *last,
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        "/internal/v1/worker-missions/batch-report" => {
+            assert_eq!(
+                req_val["schema_version"],
+                "aifm.worker-batch-report-request.v2"
+            );
+            if st.stale_attempt_fence {
+                return v2_error_reply(
+                    409,
+                    ERR_STALE_ATTEMPT_FENCED,
+                    "stale attempt fenced",
+                    cid,
+                    false,
+                );
+            }
+            let shard_id = req_val["report"]["shard_id"].as_str().unwrap().to_owned();
+            let report_sha = req_val["report_sha256"].as_str().unwrap().to_owned();
+            if let Some(prev_sha) = st.batch_reports.get(&shard_id)
+                && prev_sha != &report_sha
+            {
+                return v2_error_reply(
+                    409,
+                    ERR_REPORT_DIGEST_CONFLICT,
+                    "report_sha256 conflict",
+                    cid,
+                    false,
+                );
+            }
+            st.batch_reports
+                .insert(shard_id.clone(), report_sha.clone());
+            let raw = serde_json::to_vec(&json!({
+                "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+                "shard_id": shard_id,
+                "report_sha256": report_sha,
+                "queue_paused": false,
+                "dlq_routed_count": req_val["report"]["failed_dlq_count"],
+                "requeued_count": 0,
+                "recorded_at_unix_secs": now_unix_secs(),
+            }))
+            .unwrap();
+            respond_v2(200, "OK", cid, raw)
+        }
+        other => panic!("unexpected v2 path: {other}"),
     }
 }
 
@@ -1361,6 +1730,8 @@ fn build_v2_config(
         model_policy,
         egress_profile: Some(String::from("c12_only")),
         tool_proxy_url,
+        pod_uid: None,
+        checkpoint_digest: None,
         account_ref: None,
         tenant_id: None,
         generation: None,
@@ -1450,31 +1821,30 @@ async fn t_v2_all_five_mission_kinds_and_v1_backward_compat_succeed() {
                         report_markdown: format!("# Review ok ({idx})"),
                     }));
                 }
+                let mut counters = BTreeMap::new();
+                counters.insert(String::from("steps_completed"), 1);
+                counters.insert(String::from("steps_total"), 2);
+                counters.insert(String::from("tool_calls"), 1);
                 ctx.publish_milestone(
-                    "execution",
+                    WorkerEventKind::StepProgress,
                     "step_work",
+                    "running",
                     50,
-                    WorkerEventStatus::Running,
-                    WorkerEventCounters {
-                        steps_completed: 1,
-                        steps_total: 2,
-                        llm_calls: 0,
-                        artifacts_deposited: 0,
-                        tool_calls: 1,
-                    },
-                    Some(format!("Executed {kind} milestone")),
+                    None,
+                    Some(counters),
                 )
                 .await?;
                 Ok(WorkerStepDecision::Complete(WorkerStepOutput {
                     artifacts: vec![ArtifactInputSpec {
                         step_id: String::from("emit_result"),
-                        content_type: String::from("application/json"),
+                        artifact_kind: ArtifactKind::Report,
+                        filename: format!("report-{idx}.json"),
+                        mime_type: String::from("application/json"),
                         payload: json!({ "kind": kind.as_str(), "ok": true })
                             .to_string()
                             .into_bytes(),
-                        source_refs: vec![String::from("ref:unit-test")],
+                        provenance: None,
                     }],
-                    summary_message: Some(format!("{kind} completed cleanly")),
                     llm_calls: 0,
                     tool_calls: 1,
                     steps_completed: 2,
@@ -1496,12 +1866,14 @@ async fn t_v2_all_five_mission_kinds_and_v1_backward_compat_succeed() {
             assert!(report.artifacts.is_empty());
         } else {
             assert_eq!(report.artifacts.len(), 1);
-            assert_eq!(report.artifacts[0].status, "WORKER_ARTIFACT_RECORDED");
+            assert_eq!(report.artifacts[0].scan_status, ArtifactScanStatus::Clean);
+            assert!(!report.artifacts[0].quarantined);
         }
     }
 
     assert_eq!(ipc.state.lock().unwrap().run_starts, 6);
     assert!(server.state.lock().unwrap().events.len() >= 12);
+    assert!(server.state.lock().unwrap().v2_headers_verified >= 16);
 }
 
 #[tokio::test]
@@ -1547,16 +1919,19 @@ async fn t_v2_llm_relay_dynamic_bearer_rotation_and_local_pro_zero_http_refusal(
             let llm_resp = ctx
                 .relay_llm(
                     "synthesize",
-                    "bounded-fast",
-                    vec![LlmRelayMessage {
-                        role: LlmMessageRole::User,
-                        content: String::from("Synthétise la recherche sans secret."),
-                    }],
-                    512,
+                    LlmRelayCapability::Generate,
+                    "Synthétise la recherche sans secret (accents UTF-8 : éàü).",
+                    None,
+                    Some(512),
+                    Some(String::from("c14-bounded-cloud")),
                 )
                 .await?;
-            assert_eq!(llm_resp.assistant_output, "Relayed response from C14");
-            assert_eq!(llm_resp.usage.output_tokens, 12);
+            assert_eq!(
+                llm_resp.output_text.as_deref(),
+                Some("Relayed response from C14")
+            );
+            assert_eq!(llm_resp.output_tokens, Some(12));
+            assert_eq!(llm_resp.egress_class, LlmRelayEgressClass::ExternalCloud);
             Ok(WorkerStepDecision::Complete(WorkerStepOutput::default()))
         },
         now_unix_secs,
@@ -1619,22 +1994,43 @@ async fn t_v2_llm_relay_dynamic_bearer_rotation_and_local_pro_zero_http_refusal(
         m2,
         a2,
         String::from("step_x"),
-        String::from("idem-x"),
-        String::from("cloud-model"),
-        vec![LlmRelayMessage {
-            role: LlmMessageRole::User,
-            content: String::from("Hello"),
-        }],
-        128,
+        LlmRelayCapability::Generate,
+        String::from("Hello"),
+        None,
+        Some(128),
+        None,
         true,
     )
     .unwrap();
-    let direct_err = client.relay_llm(&direct_req).await.unwrap_err();
+    let direct_err = client.relay_llm("idem-x", &direct_req).await.unwrap_err();
     assert!(matches!(
         direct_err,
         BootstrapError::ConfigValidation { .. }
     ));
     assert_eq!(server.state.lock().unwrap().llm_relay_calls, 1);
+
+    // Cas 4 : 503 provider_unavailable_no_external_fallback (retryable=false) -> rejet immédiat sans retry.
+    let (validated1, material1) = cfg1.validate_and_load().unwrap();
+    let client1 =
+        unleash_aifm_bootstrap::AifmHttpClient::new(&validated1.trust, &material1).unwrap();
+    server.state.lock().unwrap().next_llm_error = Some((
+        503,
+        String::from(ERR_PROVIDER_UNAVAILABLE_NO_EXTERNAL_FALLBACK),
+        false,
+    ));
+    let unavail_err = client1
+        .relay_llm("idem-unavail", &direct_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unavail_err,
+        BootstrapError::AifmRejected {
+            status: 503,
+            ref code,
+            retryable: false,
+            ..
+        } if code == ERR_PROVIDER_UNAVAILABLE_NO_EXTERNAL_FALLBACK
+    ));
 }
 
 #[tokio::test]
@@ -1656,10 +2052,10 @@ async fn t_v2_artifacts_exceed_32kib_and_recover_idempotently_on_dropped_respons
         Some(false),
         Some(WorkerModelPolicy::LocalOnly),
     );
-    // Provoquer une perte de réponse TCP juste après l'enregistrement de /artifacts côté AIFM !
+    // Provoquer une perte de réponse TCP juste après l'enregistrement 201 de /artifacts côté AIFM !
     server.state.lock().unwrap().drop_next_artifact_response = true;
 
-    let large_payload = vec![b'X'; 96 * 1024]; // 96 KiB (> plafond historique 32 KiB)
+    let large_payload = vec![b'X'; 96 * 1024]; // 96 KiB (> plafond historique 32 KiB, <= 4 MiB)
     let expected_sha = prefixed_sha256(&large_payload);
     let cfg = build_v2_config(
         &pki,
@@ -1680,11 +2076,12 @@ async fn t_v2_artifacts_exceed_32kib_and_recover_idempotently_on_dropped_respons
             Ok(WorkerStepDecision::Complete(WorkerStepOutput {
                 artifacts: vec![ArtifactInputSpec {
                     step_id: String::from("patch_bundle"),
-                    content_type: String::from("text/x-diff"),
+                    artifact_kind: ArtifactKind::Patch,
+                    filename: String::from("fix.diff"),
+                    mime_type: String::from("text/x-diff"),
                     payload: large_payload,
-                    source_refs: vec![String::from("commit:abcdef12")],
+                    provenance: None,
                 }],
-                summary_message: Some(String::from("Large diagnostic artifact uploaded")),
                 llm_calls: 0,
                 tool_calls: 1,
                 steps_completed: 1,
@@ -1702,16 +2099,73 @@ async fn t_v2_artifacts_exceed_32kib_and_recover_idempotently_on_dropped_respons
     assert_eq!(report.recovered_artifacts, 1);
     assert_eq!(report.artifacts.len(), 1);
     let rcpt: &WorkerArtifactReceipt = &report.artifacts[0];
-    assert_eq!(rcpt.byte_len, 96 * 1024);
+    assert_eq!(rcpt.byte_length, 96 * 1024);
     assert_eq!(rcpt.sha256, expected_sha);
 
-    let seen = &server.state.lock().unwrap().requests_seen;
-    assert!(seen.contains(&String::from("/internal/v1/worker-missions/artifacts")));
-    assert!(seen.contains(&String::from("/internal/v1/worker-missions/artifacts/read")));
+    {
+        let st = server.state.lock().unwrap();
+        let artifact_posts = st
+            .requests_seen
+            .iter()
+            .filter(|p| p.as_str() == "/internal/v1/worker-missions/artifacts")
+            .count();
+        assert_eq!(
+            artifact_posts, 2,
+            "rejeu idempotent 200 sur POST /artifacts"
+        );
+        assert!(
+            !st.requests_seen
+                .contains(&String::from("/internal/v1/worker-missions/artifacts/read")),
+            "aucun appel vers /artifacts/read ne doit être émis"
+        );
+    }
+
+    // Conflit d'idempotence 409 idempotency_conflict (même clé, digest différent).
+    let (validated, material) = cfg.validate_and_load().unwrap();
+    let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
+    let req_a = WorkerArtifactRequest::new(
+        mission_id,
+        attempt_id,
+        String::from("step_a"),
+        ArtifactKind::Report,
+        String::from("a.json"),
+        String::from("application/json"),
+        b"{\"a\":1}",
+        None,
+    )
+    .unwrap();
+    let req_b = WorkerArtifactRequest::new(
+        mission_id,
+        attempt_id,
+        String::from("step_a"),
+        ArtifactKind::Report,
+        String::from("a.json"),
+        String::from("application/json"),
+        b"{\"a\":2}",
+        None,
+    )
+    .unwrap();
+    let (_, replayed_first) = client
+        .deposit_artifact("same-idem-key", &req_a)
+        .await
+        .unwrap();
+    assert!(!replayed_first);
+    let conflict_err = client
+        .deposit_artifact("same-idem-key", &req_b)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        conflict_err,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_IDEMPOTENCY_CONFLICT
+    ));
 }
 
 #[tokio::test]
-async fn t_v2_events_reject_secrets_and_oversize_before_http() {
+async fn t_v2_events_reject_invalid_payloads_and_handle_secret_material_forbidden() {
     let pki = PkiBundle::generate();
     let server = MockAifmV2Server::start(&pki, false).await;
     let dir = local_test_dir("v2-events-scrub").unwrap();
@@ -1742,6 +2196,8 @@ async fn t_v2_events_reject_secrets_and_oversize_before_http() {
         model_policy: Some(WorkerModelPolicy::LocalOnly),
         egress_profile: None,
         tool_proxy_url: None,
+        pod_uid: None,
+        checkpoint_digest: None,
         account_ref: None,
         tenant_id: None,
         generation: None,
@@ -1749,44 +2205,71 @@ async fn t_v2_events_reject_secrets_and_oversize_before_http() {
     let (validated, material) = cfg.validate_and_load().unwrap();
     let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
 
-    for secret in [
-        "Bearer live-secret-123",
-        "api_key: supersecret",
-        "https://alice:hunter2@evil.invalid/path",
-        "sk-secretkey999",
-    ] {
-        let err = WorkerEventRequest::new(
-            Uuid::from_u128(0x5555),
-            Uuid::from_u128(0x6666),
-            MissionKind::WorkflowRun,
-            1,
-            String::from("exec"),
-            String::from("step_1"),
-            20,
-            WorkerEventStatus::Running,
-            WorkerEventCounters::default(),
-            Some(String::from(secret)),
-        )
-        .unwrap_err();
-        assert!(matches!(err, BootstrapError::IntegrityViolation { .. }));
-    }
+    // APPROVAL_REQUIRED sans approval_request_id -> rejeté avant HTTP.
+    let missing_appr = WorkerEventRequest::new(
+        Uuid::from_u128(0x5555),
+        Uuid::from_u128(0x6666),
+        1,
+        WorkerEventKind::ApprovalRequired,
+        String::from("step_1"),
+        String::from("waiting"),
+        50,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_appr,
+        BootstrapError::IntegrityViolation { .. }
+    ));
 
-    // Dépassement <= 8 KiB via champ message désérialisé directement : refusé avant HTTP.
-    let tampered = WorkerEventRequest {
-        schema_version: String::from("aifm.worker-event-request.v2"),
-        mission_id: Uuid::from_u128(0x5555).hyphenated().to_string(),
-        attempt_id: Uuid::from_u128(0x6666).hyphenated().to_string(),
-        mission_kind: MissionKind::WorkflowRun,
-        event_seq: 1,
-        phase: String::from("exec"),
-        step_id: String::from("step_1"),
-        progress_pct: 50,
-        status: WorkerEventStatus::Running,
-        counters: WorkerEventCounters::default(),
-        message: Some("x".repeat(9_000)),
-    };
-    assert!(client.publish_event(&tampered).await.is_err());
+    // Statut contenant des espaces/secrets -> rejeté avant HTTP.
+    let bad_status = WorkerEventRequest::new(
+        Uuid::from_u128(0x5555),
+        Uuid::from_u128(0x6666),
+        1,
+        WorkerEventKind::StepProgress,
+        String::from("step_1"),
+        String::from("Bearer live-secret-123"),
+        20,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        bad_status,
+        BootstrapError::IntegrityViolation { .. }
+    ));
     assert!(server.state.lock().unwrap().requests_seen.is_empty());
+
+    // Retour serveur 400 SECRET_MATERIAL_FORBIDDEN -> AifmRejected(400, SECRET_MATERIAL_FORBIDDEN).
+    server.state.lock().unwrap().next_event_error =
+        Some((400, String::from(ERR_SECRET_MATERIAL_FORBIDDEN), false));
+    let valid_ev = WorkerEventRequest::new(
+        Uuid::from_u128(0x5555),
+        Uuid::from_u128(0x6666),
+        1,
+        WorkerEventKind::StepProgress,
+        String::from("step_1"),
+        String::from("running"),
+        20,
+        None,
+        None,
+    )
+    .unwrap();
+    let secret_err = client
+        .publish_event("ev-secret-400", &valid_ev)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        secret_err,
+        BootstrapError::AifmRejected {
+            status: 400,
+            ref code,
+            retryable: false,
+            ..
+        } if code == ERR_SECRET_MATERIAL_FORBIDDEN
+    ));
 }
 
 #[tokio::test]
@@ -1800,9 +2283,13 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     let pod1_attempt = next_v4();
     let project_id = next_v4();
     let action_id = next_v4();
-    let action_intent_digest = format!("sha256:{}", "7".repeat(64));
-    let approval_req_id = String::from("eval-phase1-12345");
-    let tool_proxy_url = format!("{}/internal/v1/tool-proxy/execute", server.origin);
+    let action_canonical_digest = format!("sha256:{}", "7".repeat(64));
+    let guard_approval_digest = format!("sha256:{}", "8".repeat(64));
+    let approval_receipt_digest = format!("sha256:{}", "9".repeat(64));
+    // Trois identifiants strictement distincts (OpenAPI v2 / GuardPort v1.1).
+    let approval_req_id = String::from("appr_v1_0123456789abcdef0123456789abcdef");
+    let prev_eval_id = String::from("eval_phase1_0001");
+    let connector_id = String::from("erp-mail");
 
     register_mission(
         &server,
@@ -1827,22 +2314,31 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         None,
     );
 
-    let act_digest_clone = action_intent_digest.clone();
+    let act_digest_clone = action_canonical_digest.clone();
+    let guard_digest_clone = guard_approval_digest.clone();
     let req_id_clone = approval_req_id.clone();
+    let prev_eval_clone = prev_eval_id.clone();
+    let conn_clone = connector_id.clone();
     let suspend_out = run_worker_v2_with_options(
         &pod1_cfg,
         WorkerV2RunOptions::default(),
         |_ctx| async move {
-            Ok(WorkerStepDecision::RequireApproval(PendingApprovalSpec {
-                approval_request_id: req_id_clone,
-                action_id,
-                action_intent_digest: act_digest_clone,
-                step_id: String::from("send_email_step"),
-                action_verb: String::from("connector.send_email"),
-                target_scope: String::from("mail:dest@example.invalid"),
-                action_payload: json!({ "recipient": "dest@example.invalid", "subject": "Hello" }),
-                local_state_cursor: Some(json!({ "cursor": 42 })),
-            }))
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: req_id_clone,
+                    action_id,
+                    previous_evaluation_id: prev_eval_clone,
+                    action_canonical_digest: act_digest_clone,
+                    guard_approval_digest: Some(guard_digest_clone),
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: Some(conn_clone),
+                    step_id: String::from("send_email_step"),
+                    action_verb: String::from("connector.send_email"),
+                    target_scope: String::from("mail:dest@example.invalid"),
+                    action_payload: json!({ "recipient": "dest@example.invalid", "subject": "Hello" }),
+                    local_state_cursor: Some(json!({ "cursor": 42 })),
+                },
+            )))
         },
         now_unix_secs,
     )
@@ -1854,6 +2350,7 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         panic!("expected WaitingHumanApproval");
     };
     assert_eq!(suspend.external_effects_executed, 0);
+    assert!(suspend.pod_release_requested);
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 0);
 
     let saved_ckpt = server
@@ -1864,11 +2361,43 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         .get(&mission_id.hyphenated().to_string())
         .unwrap()
         .clone();
-    let ckpt_blob = saved_ckpt["checkpoint_blob"].as_str().unwrap().to_owned();
-    let ckpt_sha = saved_ckpt["checkpoint_sha256"].as_str().unwrap().to_owned();
-    assert_eq!(ckpt_sha, suspend.checkpoint_sha256);
+    assert_eq!(saved_ckpt["checkpoint_state"], "WAITING_HUMAN_APPROVAL");
+    assert_eq!(saved_ckpt["approval_request_id"], approval_req_id);
+    assert_eq!(saved_ckpt["previous_evaluation_id"], prev_eval_id);
+    assert_eq!(saved_ckpt["guard_approval_digest"], guard_approval_digest);
+    let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ckpt_digest = saved_ckpt["checkpoint_digest"].as_str().unwrap().to_owned();
+    assert_eq!(ckpt_digest, suspend.checkpoint_digest);
 
-    // 1. Pod 2 approuvé -> 1 seul dispatch Tool Proxy C15.
+    let make_approved_resume_ctx = |attempt: Uuid, eval_id: &str, nonce: Uuid| {
+        json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": attempt.hyphenated().to_string(),
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": ckpt_b64,
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_canonical_digest,
+            "approval_receipt_digest": approval_receipt_digest,
+            "approval_resolution": {
+                "approval_id": next_v4().hyphenated().to_string(),
+                "previous_evaluation_id": eval_id,
+                "decision": "approved",
+                "actor_id": "human:louis",
+                "decided_at_ms": 1_767_225_600_500_i64,
+                "approval_digest": guard_approval_digest
+            },
+            "tool_proxy_execution_nonce": nonce.hyphenated().to_string()
+        })
+    };
+
+    // 1. Pod 2 approuvé -> 1 seul dispatch Tool Proxy C15 sur la route canonique C12.
     let pod2_attempt = next_v4();
     register_mission(
         &server,
@@ -1882,22 +2411,11 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     );
     server.state.lock().unwrap().resume_contexts.insert(
         format!("{}:{}", mission_id.hyphenated(), pod2_attempt.hyphenated()),
-        json!({
-            "schema_version": "aifm.worker-resume-context.v2",
-            "mission_id": mission_id.hyphenated().to_string(),
-            "attempt_id": pod2_attempt.hyphenated().to_string(),
-            "approval_id": "appr-c15-001",
-            "previous_evaluation_id": approval_req_id,
-            "decision": "approved",
-            "actor_id": "human:louis",
-            "decided_at_ms": 1_767_225_600_500_i64,
-            "approval_digest": format!("sha256:{}", "8".repeat(64)),
-            "tool_proxy_url": tool_proxy_url,
-            "action_id": action_id.hyphenated().to_string(),
-            "action_intent_digest": action_intent_digest,
-            "checkpoint_blob": ckpt_blob,
-            "checkpoint_sha256": ckpt_sha,
-        }),
+        ResumeMockReply::Ok(make_approved_resume_ctx(
+            pod2_attempt,
+            &prev_eval_id,
+            next_v4(),
+        )),
     );
     let pod2_state = dir.path().join("pod2-state.json");
     let pod2_cfg = build_v2_config(
@@ -1914,6 +2432,7 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     let res_ok = run_worker_resume_with_options(
         &pod2_cfg,
         WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-uid-approved-001")),
             checkpoint_journal_path: Some(suspend.checkpoint_journal_path.clone()),
             ..WorkerResumeOptions::default()
         },
@@ -1923,14 +2442,21 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     .unwrap();
     assert_eq!(res_ok.status, "executed");
     assert_eq!(res_ok.external_effects_executed, 1);
-    assert_eq!(res_ok.execution_ref.as_deref(), Some("c15-exec-001"));
+    assert_eq!(res_ok.outcome, Some(ToolExecutionOutcome::Executed));
+    assert!(res_ok.execution_id.is_some());
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 1);
 
     // Seconde tentative sur même Pod 2 -> refusée at-most-once !
-    let second_resume =
-        run_worker_resume_with_options(&pod2_cfg, WorkerResumeOptions::default(), now_unix_secs)
-            .await
-            .unwrap_err();
+    let second_resume = run_worker_resume_with_options(
+        &pod2_cfg,
+        WorkerResumeOptions {
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         second_resume,
         BootstrapError::UncertainStartState { .. }
@@ -1951,22 +2477,11 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     );
     server.state.lock().unwrap().resume_contexts.insert(
         format!("{}:{}", mission_id.hyphenated(), drop_attempt.hyphenated()),
-        json!({
-            "schema_version": "aifm.worker-resume-context.v2",
-            "mission_id": mission_id.hyphenated().to_string(),
-            "attempt_id": drop_attempt.hyphenated().to_string(),
-            "approval_id": "appr-c15-drop",
-            "previous_evaluation_id": approval_req_id,
-            "decision": "approved",
-            "actor_id": "human:louis",
-            "decided_at_ms": 1_767_225_600_600_i64,
-            "approval_digest": format!("sha256:{}", "8".repeat(64)),
-            "tool_proxy_url": tool_proxy_url,
-            "action_id": action_id.hyphenated().to_string(),
-            "action_intent_digest": action_intent_digest,
-            "checkpoint_blob": ckpt_blob,
-            "checkpoint_sha256": ckpt_sha,
-        }),
+        ResumeMockReply::Ok(make_approved_resume_ctx(
+            drop_attempt,
+            &prev_eval_id,
+            next_v4(),
+        )),
     );
     server.state.lock().unwrap().drop_next_tool_proxy_response = true;
     let drop_cfg = build_v2_config(
@@ -1980,18 +2495,78 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         Some(WorkerModelPolicy::LocalOnly),
         None,
     );
-    let drop_err =
-        run_worker_resume_with_options(&drop_cfg, WorkerResumeOptions::default(), now_unix_secs)
-            .await
-            .unwrap_err();
+    let drop_err = run_worker_resume_with_options(
+        &drop_cfg,
+        WorkerResumeOptions {
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         drop_err,
         BootstrapError::UncertainStartState { ref stage, .. } if stage == "unknown"
     ));
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 2);
 
-    // 3. Décisions denied & revoked -> 0 appel Tool Proxy.
-    for (idx, dec) in [(0_usize, "denied"), (1_usize, "revoked")] {
+    // 2b. Tool Proxy retourne 200 outcome=UNKNOWN -> UncertainStartState ("unknown"), JAMAIS succès !
+    let unk_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        unk_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!("{}:{}", mission_id.hyphenated(), unk_attempt.hyphenated()),
+        ResumeMockReply::Ok(make_approved_resume_ctx(
+            unk_attempt,
+            &prev_eval_id,
+            next_v4(),
+        )),
+    );
+    server.state.lock().unwrap().next_tool_proxy_outcome = Some(ToolExecutionOutcome::Unknown);
+    let unk_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        unk_attempt,
+        dir.path().join("pod2-unknown.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let unk_err = run_worker_resume_with_options(
+        &unk_cfg,
+        WorkerResumeOptions {
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        unk_err,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "unknown"
+    ));
+    assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
+
+    // 3. Rejets 403 APPROVAL_DENIED_OR_REVOKED & 403 MISSION_REVOKED -> 0 appel Tool Proxy !
+    for (idx, (code, expected_status)) in [
+        (ERR_APPROVAL_DENIED_OR_REVOKED, "denied_or_revoked"),
+        (ERR_MISSION_REVOKED, "mission_revoked"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let a_dec = next_v4();
         register_mission(
             &server,
@@ -2005,22 +2580,7 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         );
         server.state.lock().unwrap().resume_contexts.insert(
             format!("{}:{}", mission_id.hyphenated(), a_dec.hyphenated()),
-            json!({
-                "schema_version": "aifm.worker-resume-context.v2",
-                "mission_id": mission_id.hyphenated().to_string(),
-                "attempt_id": a_dec.hyphenated().to_string(),
-                "approval_id": format!("appr-{dec}"),
-                "previous_evaluation_id": approval_req_id,
-                "decision": dec,
-                "actor_id": "human:louis",
-                "decided_at_ms": 1_767_225_600_700_i64,
-                "approval_digest": format!("sha256:{}", "8".repeat(64)),
-                "tool_proxy_url": tool_proxy_url,
-                "action_id": action_id.hyphenated().to_string(),
-                "action_intent_digest": action_intent_digest,
-                "checkpoint_blob": ckpt_blob,
-                "checkpoint_sha256": ckpt_sha,
-            }),
+            ResumeMockReply::Error(403, String::from(code), false),
         );
         let dec_cfg = build_v2_config(
             &pki,
@@ -2033,17 +2593,74 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
             Some(WorkerModelPolicy::LocalOnly),
             None,
         );
-        let res_dec =
-            run_worker_resume_with_options(&dec_cfg, WorkerResumeOptions::default(), now_unix_secs)
-                .await
-                .unwrap();
-        assert_eq!(res_dec.status, dec);
+        let res_dec = run_worker_resume_with_options(
+            &dec_cfg,
+            WorkerResumeOptions {
+                checkpoint_digest: Some(ckpt_digest.clone()),
+                ..WorkerResumeOptions::default()
+            },
+            now_unix_secs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_dec.status, expected_status);
+        assert_eq!(res_dec.rejection_code.as_deref(), Some(code));
         assert_eq!(res_dec.external_effects_executed, 0);
-        assert!(res_dec.execution_ref.is_none());
+        assert!(res_dec.execution_id.is_none());
     }
-    assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 2);
+    assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
 
-    // 4. Falsification SHA-256 ou previous_evaluation_id -> IntegrityViolation & 0 Tool Proxy.
+    // 3b. Conflit 409 POD1_NOT_TERMINATED sur /resume-context -> AifmConflict(409, POD1_NOT_TERMINATED).
+    let pod1_alive_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        pod1_alive_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!(
+            "{}:{}",
+            mission_id.hyphenated(),
+            pod1_alive_attempt.hyphenated()
+        ),
+        ResumeMockReply::Error(409, String::from(ERR_POD1_NOT_TERMINATED), false),
+    );
+    let pod1_alive_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod1_alive_attempt,
+        dir.path().join("pod2-pod1-alive.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let pod1_err = run_worker_resume_with_options(
+        &pod1_alive_cfg,
+        WorkerResumeOptions {
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        pod1_err,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_POD1_NOT_TERMINATED
+    ));
+
+    // 4. Falsification previous_evaluation_id -> IntegrityViolation & 0 Tool Proxy.
     let tamper_attempt = next_v4();
     register_mission(
         &server,
@@ -2061,22 +2678,11 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
             mission_id.hyphenated(),
             tamper_attempt.hyphenated()
         ),
-        json!({
-            "schema_version": "aifm.worker-resume-context.v2",
-            "mission_id": mission_id.hyphenated().to_string(),
-            "attempt_id": tamper_attempt.hyphenated().to_string(),
-            "approval_id": "appr-tampered",
-            "previous_evaluation_id": "eval-wrong-substitution",
-            "decision": "approved",
-            "actor_id": "human:louis",
-            "decided_at_ms": 1_767_225_600_800_i64,
-            "approval_digest": format!("sha256:{}", "8".repeat(64)),
-            "tool_proxy_url": tool_proxy_url,
-            "action_id": action_id.hyphenated().to_string(),
-            "action_intent_digest": action_intent_digest,
-            "checkpoint_blob": ckpt_blob,
-            "checkpoint_sha256": ckpt_sha,
-        }),
+        ResumeMockReply::Ok(make_approved_resume_ctx(
+            tamper_attempt,
+            "eval_wrong_substitution",
+            next_v4(),
+        )),
     );
     let tamper_cfg = build_v2_config(
         &pki,
@@ -2089,15 +2695,296 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         Some(WorkerModelPolicy::LocalOnly),
         None,
     );
-    let tamper_err =
-        run_worker_resume_with_options(&tamper_cfg, WorkerResumeOptions::default(), now_unix_secs)
-            .await
-            .unwrap_err();
+    let tamper_err = run_worker_resume_with_options(
+        &tamper_cfg,
+        WorkerResumeOptions {
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         tamper_err,
         BootstrapError::IntegrityViolation { .. }
     ));
-    assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 2);
+    assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
+}
+
+#[tokio::test]
+async fn t_v2_all_adr0012_routes_paused_retryable_and_tool_proxy_conflicts() {
+    let pki = PkiBundle::generate();
+    let ipc = MockIpcDaemon::start();
+    let server = MockAifmV2Server::start(&pki, false).await;
+    let dir = local_test_dir("v2-adr0012-routes").unwrap();
+
+    let mission_id = next_v4();
+    let attempt_id = next_v4();
+    let cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_id,
+        dir.path().join("state-adr12.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let (validated, material) = cfg.validate_and_load().unwrap();
+    let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
+
+    // 1. PAUSED_RETRYABLE checkpoint (omet strictement les 6 champs d'approbation sur le fil).
+    let paused_bytes = br#"{"cursor":7}"#;
+    let paused_digest = prefixed_sha256(paused_bytes);
+    let paused_b64 = BASE64_STANDARD.encode(paused_bytes);
+    let paused_req = WorkerCheckpointRequest::new_paused_retryable(
+        mission_id,
+        attempt_id,
+        String::from("step_pause"),
+        paused_b64.clone(),
+        paused_digest.clone(),
+    )
+    .unwrap();
+    let paused_val = serde_json::to_value(&paused_req).unwrap();
+    for forbidden in [
+        "approval_request_id",
+        "action_id",
+        "previous_evaluation_id",
+        "action_canonical_digest",
+        "guard_approval_digest",
+        "approval_expires_at",
+    ] {
+        assert!(paused_val.get(forbidden).is_none());
+    }
+    let ckpt_rcpt = client
+        .save_checkpoint("ckpt-paused-1", &paused_req)
+        .await
+        .unwrap();
+    assert_eq!(ckpt_rcpt.checkpoint_digest, paused_digest);
+
+    // Reprise PAUSED_RETRYABLE sur /resume-context (sans champs d'approbation).
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!("{}:{}", mission_id.hyphenated(), attempt_id.hyphenated()),
+        ResumeMockReply::Ok(json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": attempt_id.hyphenated().to_string(),
+            "checkpoint_state": "PAUSED_RETRYABLE",
+            "checkpoint_digest": paused_digest,
+            "checkpoint_payload_b64": paused_b64
+        })),
+    );
+    let resume_req = WorkerResumeContextRequest::new(
+        mission_id,
+        attempt_id,
+        String::from("pod-retryable-01"),
+        paused_digest,
+    )
+    .unwrap();
+    let resume_ctx = client
+        .fetch_resume_context("resume-paused-1", &resume_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        resume_ctx.checkpoint_state,
+        CheckpointState::PausedRetryable
+    );
+
+    // 2. Tool Proxy 409 TOOL_PROXY_NONCE_ALREADY_CONSUMED & 409 TOOL_PROXY_OUTCOME_UNKNOWN.
+    let reused_nonce = next_v4();
+    let act_id = next_v4();
+    let tpx_req = ToolProxyExecuteRequest::new(
+        mission_id,
+        attempt_id,
+        String::from("pod-tpx-0001"),
+        act_id,
+        reused_nonce,
+        format!("sha256:{}", "c".repeat(64)),
+        String::from("erp-sage"),
+        json!({ "op": "noop" }),
+    )
+    .unwrap();
+    let tpx_ok = client
+        .execute_tool_proxy_once("tpx-once-1", &tpx_req)
+        .await
+        .unwrap();
+    assert_eq!(tpx_ok.outcome, ToolExecutionOutcome::Executed);
+    let nonce_err = client
+        .execute_tool_proxy_once("tpx-once-2", &tpx_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        nonce_err,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_TOOL_PROXY_NONCE_ALREADY_CONSUMED
+    ));
+    server.state.lock().unwrap().next_tool_proxy_error =
+        Some((409, String::from(ERR_TOOL_PROXY_OUTCOME_UNKNOWN), false));
+    let unk_tpx_err = client
+        .execute_tool_proxy_once("tpx-once-3", &tpx_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unk_tpx_err,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "unknown"
+    ));
+
+    // 3. Routes ADR 0012 : /shard-context, /item-commit (+ STALE_ATTEMPT_FENCED), /batch-report (+ REPORT_DIGEST_CONFLICT).
+    let shard_id = next_v4();
+    let tenant_id = Uuid::from_u128(0x7000_0001).hyphenated().to_string();
+    let payload0 = json!({ "event": "invoice", "seq": 0 });
+    let payload1 = json!({ "event": "invoice", "seq": 1 });
+    let shard_spec = BatchShardSpec {
+        schema_version: String::from(SCHEMA_BATCH_SHARD_V2),
+        shard_id: shard_id.hyphenated().to_string(),
+        tenant_id: tenant_id.clone(),
+        workflow: String::from("abc"),
+        workflow_revision: 7,
+        mission_kind: MissionKind::AutomationReplay,
+        execution_profile: ExecutionProfile::MicroBatch,
+        max_items: MAX_BATCH_SHARD_ITEMS,
+        circuit_breaker_failure_ratio_bps: DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+        circuit_breaker_min_samples: DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+        items: vec![
+            BatchShardItem {
+                item_index: 0,
+                trigger: EventTriggerMetadata {
+                    event_id: String::from("evt-0"),
+                    ordering_key: Some(String::from("k-0")),
+                    ingested_at_unix_ms: 1_796_590_000_000,
+                    nats_stream_seq: Some(1),
+                },
+                payload_sha256: prefixed_sha256(&canonical_ascii_json_bytes(&payload0).unwrap()),
+                payload: payload0,
+            },
+            BatchShardItem {
+                item_index: 1,
+                trigger: EventTriggerMetadata {
+                    event_id: String::from("evt-1"),
+                    ordering_key: Some(String::from("k-1")),
+                    ingested_at_unix_ms: 1_796_590_000_001,
+                    nats_stream_seq: Some(2),
+                },
+                payload_sha256: prefixed_sha256(&canonical_ascii_json_bytes(&payload1).unwrap()),
+                payload: payload1,
+            },
+        ],
+    };
+    server.state.lock().unwrap().shards.insert(
+        shard_id.hyphenated().to_string(),
+        serde_json::to_value(&shard_spec).unwrap(),
+    );
+
+    let shard_ctx_req = WorkerShardContextRequest::new(
+        mission_id,
+        attempt_id,
+        shard_id,
+        String::from("pod-shard-0001"),
+    )
+    .unwrap();
+    let shard_ctx = client
+        .fetch_shard_context("shard-ctx-1", &shard_ctx_req)
+        .await
+        .unwrap();
+    assert_eq!(shard_ctx.resume_after_index, None);
+    assert_eq!(shard_ctx.shard.items.len(), 2);
+
+    let item0_outcome = BatchItemOutcome {
+        item_index: 0,
+        event_id: String::from("evt-0"),
+        ordering_key: Some(String::from("k-0")),
+        disposition: ItemDisposition::Succeeded {
+            result_sha256: prefixed_sha256(b"item-0-ok"),
+        },
+        observed_at_unix_secs: now_unix_secs(),
+    };
+    let commit_req = WorkerItemCommitRequest::new(
+        mission_id,
+        attempt_id,
+        shard_id,
+        String::from("pod-shard-0001"),
+        item0_outcome,
+    )
+    .unwrap();
+    let commit_rcpt = client
+        .commit_shard_item("item-commit-0", &commit_req)
+        .await
+        .unwrap();
+    assert_eq!(commit_rcpt.last_committed_index, 0);
+
+    // Relecture /shard-context après commit item 0 -> resume_after_index == Some(0).
+    let shard_ctx_resumed = client
+        .fetch_shard_context("shard-ctx-2", &shard_ctx_req)
+        .await
+        .unwrap();
+    assert_eq!(shard_ctx_resumed.resume_after_index, Some(0));
+
+    // Soumission /batch-report avec les 3 en-têtes v2 obligatoires.
+    let report1 = execute_batch_shard(
+        &shard_spec,
+        &mission_id.hyphenated().to_string(),
+        &attempt_id.hyphenated().to_string(),
+        None,
+        |_| ItemDisposition::Succeeded {
+            result_sha256: prefixed_sha256(b"ok"),
+        },
+        now_unix_secs,
+    )
+    .unwrap();
+    let report_req1 = WorkerBatchReportRequest::from_report(report1).unwrap();
+    let report_rcpt = client
+        .submit_batch_report("batch-report-1", &report_req1)
+        .await
+        .unwrap();
+    assert_eq!(report_rcpt.shard_id, shard_id.hyphenated().to_string());
+
+    // Conflit 409 REPORT_DIGEST_CONFLICT sur second rapport différent pour même shard.
+    let report2 = execute_batch_shard(
+        &shard_spec,
+        &mission_id.hyphenated().to_string(),
+        &attempt_id.hyphenated().to_string(),
+        None,
+        |_| ItemDisposition::FailedDlq {
+            error_code: String::from("E_DIFF"),
+            reason: String::from("digest conflict test"),
+        },
+        now_unix_secs,
+    )
+    .unwrap();
+    let report_req2 = WorkerBatchReportRequest::from_report(report2).unwrap();
+    let report_conflict = client
+        .submit_batch_report("batch-report-2", &report_req2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        report_conflict,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_REPORT_DIGEST_CONFLICT
+    ));
+
+    // Fencing 409 STALE_ATTEMPT_FENCED sur /item-commit.
+    server.state.lock().unwrap().stale_attempt_fence = true;
+    let fenced = client
+        .commit_shard_item("item-commit-fenced", &commit_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        fenced,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_STALE_ATTEMPT_FENCED
+    ));
 }
 
 #[tokio::test]

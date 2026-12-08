@@ -12,14 +12,15 @@ use clap::Args;
 use serde::Deserialize;
 use serde_json::Value;
 use unleash_aifm_bootstrap::{
-    ArtifactInputSpec, BootstrapError, BootstrapOptions, MAX_ARTIFACT_PAYLOAD_BYTES,
+    ArtifactInputSpec, ArtifactKind, BootstrapError, BootstrapOptions, MAX_ARTIFACT_PAYLOAD_BYTES,
     PendingApprovalSpec, RedactedPairingRef, ReviewReportInput, ReviewRunOptions,
     WorkerBootstrapConfig, WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision,
     WorkerStepOutput, WorkerV2RunOptions, read_confined_cli_input_file,
     read_verified_review_report_file, resume_worker_review_with_options,
     run_worker_bootstrap_v2_with_options, run_worker_claim_start_v2_with_options, run_worker_pair,
     run_worker_pipeline_with_options, run_worker_resume_with_options, run_worker_v2_with_options,
-    validate_git_revision_40, validate_sanitized_action_payload, validate_step_identifier,
+    validate_artifact_filename, validate_git_revision_40, validate_sanitized_action_payload,
+    validate_step_identifier,
 };
 use unleash_platform::{SOCKET_FILENAME, assert_not_under_claude};
 use unleash_protocol::from_json_str_strict;
@@ -53,12 +54,18 @@ pub struct WorkerRunArgs {
         conflicts_with = "resume_review"
     )]
     pub review_report_file: Option<PathBuf>,
-    /// Fichier d'artefact structuré (> 32 KiB pris en charge jusqu'à 16 MiB) à déposer vers `C07`.
+    /// Fichier d'artefact structuré (`<= 4 MiB` inline) à déposer vers `C07`.
     #[arg(
         long,
         conflicts_with_all = ["review_report_file", "resume_review", "step_action_file"]
     )]
     pub artifact_file: Option<PathBuf>,
+    /// Nature fermée de l'artefact (`report`, `patch`, `log_summary`, `dataset_extract`, `web_capture`).
+    #[arg(long, requires = "artifact_file", default_value = "report")]
+    pub artifact_kind: String,
+    /// Nom de fichier sûr exposé à `C07` (défaut : nom du fichier `--artifact-file`).
+    #[arg(long, requires = "artifact_file")]
+    pub artifact_filename: Option<String>,
     /// Type MIME fermé associé à `--artifact-file` (défaut : `application/json`).
     #[arg(long, requires = "artifact_file", default_value = "application/json")]
     pub artifact_content_type: String,
@@ -95,7 +102,16 @@ pub struct WorkerResumeArgs {
     /// Chemin du fichier JSON de configuration d'amorçage worker Pod 2 (opt-in explicite).
     #[arg(long)]
     pub aifm_config: PathBuf,
-    /// Endpoint HTTPS explicite du Tool Proxy `C15` (surcharge la configuration et `/resume-context`).
+    /// Identifiant `pod_uid` du Pod 2 (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[arg(long)]
+    pub pod_uid: Option<String>,
+    /// Empreinte `sha256:<64hex>` du checkpoint attendu (surcharge la configuration et le journal local).
+    #[arg(long)]
+    pub checkpoint_digest: Option<String>,
+    /// Identifiant fermé du connecteur `C15` (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+    #[arg(long)]
+    pub connector_id: Option<String>,
+    /// Endpoint HTTPS explicite du Tool Proxy `C15` (défaut : route canonique C12 `/internal/v1/worker-missions/tool-proxy/execute`).
     #[arg(long)]
     pub tool_proxy_endpoint: Option<String>,
     /// Chemin optionnel du journal privé `0600` de reprise Pod 2 (défaut : `<state_file_path>.resume.json`).
@@ -124,29 +140,40 @@ pub struct WorkerPairArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliRequireApprovalPayload {
+    approval_request_id: String,
+    action_id: Uuid,
+    previous_evaluation_id: String,
+    action_canonical_digest: String,
+    #[serde(default)]
+    guard_approval_digest: Option<String>,
+    #[serde(default)]
+    approval_expires_at: Option<i64>,
+    #[serde(default)]
+    connector_id: Option<String>,
+    step_id: String,
+    action_verb: String,
+    target_scope: String,
+    action_payload: Value,
+    #[serde(default)]
+    local_state_cursor: Option<Value>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 enum CliStepActionDescriptor {
     Complete {
         #[serde(default)]
         step_id: Option<String>,
         #[serde(default)]
-        summary_message: Option<String>,
+        artifact_kind: Option<ArtifactKind>,
+        #[serde(default)]
+        filename: Option<String>,
         #[serde(default)]
         artifact_json: Option<Value>,
-        #[serde(default)]
-        source_refs: Vec<String>,
     },
-    RequireApproval {
-        approval_request_id: String,
-        action_id: Uuid,
-        action_intent_digest: String,
-        step_id: String,
-        action_verb: String,
-        target_scope: String,
-        action_payload: Value,
-        #[serde(default)]
-        local_state_cursor: Option<Value>,
-    },
+    RequireApproval(Box<CliRequireApprovalPayload>),
 }
 
 /// Exécute `unleash worker bootstrap --aifm-config <chemin>` sans démarrer de run métier.
@@ -300,9 +327,18 @@ async fn run_v2_with_artifact_file(
     artifact_path: &Path,
 ) -> Result<Value, CliError> {
     validate_step_identifier(&args.artifact_step_id, "--artifact-step-id")?;
+    let artifact_kind = ArtifactKind::parse_str(&args.artifact_kind)?;
+    let filename = match args.artifact_filename {
+        Some(ref name) => name.clone(),
+        None => artifact_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| String::from("artifact.json"), ToOwned::to_owned),
+    };
+    validate_artifact_filename(&filename)?;
     let payload =
         read_confined_cli_input_file(artifact_path, MAX_ARTIFACT_PAYLOAD_BYTES, "--artifact-file")?;
-    let content_type = args.artifact_content_type.clone();
+    let mime_type = args.artifact_content_type.clone();
     let step_id = args.artifact_step_id.clone();
     let v2_opts = WorkerV2RunOptions {
         review: review_options,
@@ -316,11 +352,12 @@ async fn run_v2_with_artifact_file(
             Ok(WorkerStepDecision::Complete(WorkerStepOutput {
                 artifacts: vec![ArtifactInputSpec {
                     step_id,
-                    content_type,
+                    artifact_kind,
+                    filename,
+                    mime_type,
                     payload,
-                    source_refs: Vec::new(),
+                    provenance: None,
                 }],
-                summary_message: Some(String::from("Structured artifact deposited via CLI")),
                 llm_calls: 0,
                 tool_calls: 0,
                 steps_completed: 1,
@@ -357,51 +394,51 @@ async fn run_v2_with_step_action_file(
     let decision = match parsed {
         CliStepActionDescriptor::Complete {
             step_id,
-            summary_message,
+            artifact_kind,
+            filename,
             artifact_json,
-            source_refs,
         } => {
             let sid = step_id.unwrap_or_else(|| String::from("step_1"));
             validate_step_identifier(&sid, "step_id")?;
             let artifacts = match artifact_json {
-                Some(val) => vec![ArtifactInputSpec {
-                    step_id: sid,
-                    content_type: String::from("application/json"),
-                    payload: serde_json::to_vec(&val)?,
-                    source_refs,
-                }],
+                Some(val) => {
+                    let fname = filename.unwrap_or_else(|| String::from("artifact.json"));
+                    validate_artifact_filename(&fname)?;
+                    vec![ArtifactInputSpec {
+                        step_id: sid,
+                        artifact_kind: artifact_kind.unwrap_or(ArtifactKind::Report),
+                        filename: fname,
+                        mime_type: String::from("application/json"),
+                        payload: serde_json::to_vec(&val)?,
+                        provenance: None,
+                    }]
+                }
                 None => Vec::new(),
             };
             WorkerStepDecision::Complete(WorkerStepOutput {
                 artifacts,
-                summary_message,
                 llm_calls: 0,
                 tool_calls: 0,
                 steps_completed: 1,
                 steps_total: 1,
             })
         }
-        CliStepActionDescriptor::RequireApproval {
-            approval_request_id,
-            action_id,
-            action_intent_digest,
-            step_id,
-            action_verb,
-            target_scope,
-            action_payload,
-            local_state_cursor,
-        } => {
-            validate_sanitized_action_payload(&action_payload)?;
-            WorkerStepDecision::RequireApproval(PendingApprovalSpec {
-                approval_request_id,
-                action_id,
-                action_intent_digest,
-                step_id,
-                action_verb,
-                target_scope,
-                action_payload,
-                local_state_cursor,
-            })
+        CliStepActionDescriptor::RequireApproval(req) => {
+            validate_sanitized_action_payload(&req.action_payload)?;
+            WorkerStepDecision::RequireApproval(Box::new(PendingApprovalSpec {
+                approval_request_id: req.approval_request_id,
+                action_id: req.action_id,
+                previous_evaluation_id: req.previous_evaluation_id,
+                action_canonical_digest: req.action_canonical_digest,
+                guard_approval_digest: req.guard_approval_digest,
+                approval_expires_at: req.approval_expires_at,
+                connector_id: req.connector_id,
+                step_id: req.step_id,
+                action_verb: req.action_verb,
+                target_scope: req.target_scope,
+                action_payload: req.action_payload,
+                local_state_cursor: req.local_state_cursor,
+            }))
         }
     };
     let v2_opts = WorkerV2RunOptions {
@@ -439,6 +476,9 @@ pub async fn run_resume(
     }
     let resume_options = WorkerResumeOptions {
         bootstrap: bootstrap_options,
+        pod_uid: args.pod_uid.clone(),
+        checkpoint_digest: args.checkpoint_digest.clone(),
+        connector_id: args.connector_id.clone(),
         tool_proxy_endpoint: args.tool_proxy_endpoint.clone(),
         resume_journal_path: args.resume_journal.clone(),
         checkpoint_journal_path: args.checkpoint_journal.clone(),

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Contrat wire `worker-missions.v2` et moteur déterministe de shards (`ADR-25` · `ADR-26`).
-//!
-//! Ce module implémente la couche opt-in côté worker Unleash pour :
-//! - la typologie `mission_kind` et `execution_profile` (`per_event` / `micro_batch`) ;
-//! - la validation et l'exécution bornée d'un shard d'une **seule** entreprise (`1 workflow = 1 entreprise`,
+//! Contrat wire ADR 0012 / `AIFM-033` et moteur déterministe de shards (`ADR-26`) :
+//! - `POST /internal/v1/worker-missions/shard-context` (`aifm.worker-shard-context-request.v2` -> `aifm.worker-shard-context.v2`)
+//! - `POST /internal/v1/worker-missions/item-commit` (`aifm.worker-item-commit-request.v2` -> `aifm.worker-item-commit-receipt.v2`)
+//! - `POST /internal/v1/worker-missions/batch-report` (`aifm.worker-batch-report-request.v2` -> `aifm.worker-batch-report-receipt.v2`)
+//! - Validation et exécution bornée d'un shard d'une **seule** entreprise (`1 workflow = 1 entreprise`,
 //!   `1 Pod = 1 tenant`, `max_items <= 1000` conforme à `ADR-18`/`ADR-26`) avec reprise après
 //!   `last_committed_index`, isolation par item (`failed_dlq`), respect strict d'`INV-035`
-//!   (`outcome_unknown` jamais réessayé automatiquement) et circuit-breaker déterministe ;
-//! - les enveloppes fermées des échanges mTLS `worker-missions.v2` (`/events`, `/artifacts`,
-//!   `/checkpoint`, `/resume-context`, `/batch-report`).
+//!   (`outcome_unknown` jamais réessayé automatiquement) et circuit-breaker déterministe.
 //!
 //! Le worker ne se connecte jamais directement à `NATS JetStream` ni à `PostgreSQL` : seul
 //! `AIFM C12` porte le bus durable et relaie les coordonnées de corrélation (`nats_stream_seq`).
@@ -17,46 +15,37 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::error::BootstrapError;
 use crate::wire::{
     canonical_ascii_json_bytes, decode_strict_bounded, deserialize_canonical_uuid,
     deserialize_positive_i64, deserialize_prefixed_sha256, deserialize_workflow_name,
-    parse_canonical_uuid, parse_prefixed_sha256, prefixed_sha256, validate_workflow_name,
+    encode_bounded_utf8_request_with_limit, parse_canonical_uuid, parse_prefixed_sha256,
+    prefixed_sha256, validate_workflow_name,
 };
+use crate::wire_v2::{deserialize_pod_uid, validate_pod_uid};
 
 /// Schéma d'un shard d'exécution `worker-missions.v2` (`ADR-26`).
 pub const SCHEMA_BATCH_SHARD_V2: &str = "aifm.worker-batch-shard.v2";
+
+/// Schéma d'une requête `POST /internal/v1/worker-missions/shard-context` (`ADR 0012` / `AIFM-033`).
+pub const SCHEMA_SHARD_CONTEXT_REQUEST_V2: &str = "aifm.worker-shard-context-request.v2";
+
+/// Schéma d'une réponse `POST /internal/v1/worker-missions/shard-context` (`ADR 0012` / `AIFM-033`).
+pub const SCHEMA_SHARD_CONTEXT_V2: &str = "aifm.worker-shard-context.v2";
+
+/// Schéma d'une requête `POST /internal/v1/worker-missions/item-commit` (`ADR 0012` / `AIFM-033`).
+pub const SCHEMA_ITEM_COMMIT_REQUEST_V2: &str = "aifm.worker-item-commit-request.v2";
+
+/// Schéma du reçu durable retourné par `POST /internal/v1/worker-missions/item-commit` (`ADR 0012`).
+pub const SCHEMA_ITEM_COMMIT_RECEIPT_V2: &str = "aifm.worker-item-commit-receipt.v2";
 
 /// Schéma d'une requête `POST /internal/v1/worker-missions/batch-report` (`ADR-26`).
 pub const SCHEMA_BATCH_REPORT_REQUEST_V2: &str = "aifm.worker-batch-report-request.v2";
 
 /// Schéma du reçu durable retourné par `/batch-report` (`ADR-26`).
 pub const SCHEMA_BATCH_REPORT_RECEIPT_V2: &str = "aifm.worker-batch-report-receipt.v2";
-
-/// Schéma d'une requête `POST /internal/v1/worker-missions/events` (`ADR-25`).
-pub const SCHEMA_WORKER_EVENTS_REQUEST_V2: &str = "aifm.worker-events-request.v2";
-
-/// Schéma du reçu retourné par `/events` (`ADR-25`).
-pub const SCHEMA_WORKER_EVENTS_RECEIPT_V2: &str = "aifm.worker-events-receipt.v2";
-
-/// Schéma d'une requête `POST /internal/v1/worker-missions/artifacts` (`ADR-25`).
-pub const SCHEMA_WORKER_ARTIFACT_REQUEST_V2: &str = "aifm.worker-artifact-request.v2";
-
-/// Schéma du reçu retourné par `/artifacts` (`ADR-25`).
-pub const SCHEMA_WORKER_ARTIFACT_RECEIPT_V2: &str = "aifm.worker-artifact-receipt.v2";
-
-/// Schéma d'une requête `POST /internal/v1/worker-missions/checkpoint` (`ADR-25`).
-pub const SCHEMA_WORKER_CHECKPOINT_REQUEST_V2: &str = "aifm.worker-checkpoint-request.v2";
-
-/// Schéma du reçu retourné par `/checkpoint` (`ADR-25`).
-pub const SCHEMA_WORKER_CHECKPOINT_RECEIPT_V2: &str = "aifm.worker-checkpoint-receipt.v2";
-
-/// Schéma d'une requête `POST /internal/v1/worker-missions/resume-context` (`ADR-25`).
-pub const SCHEMA_WORKER_RESUME_CONTEXT_REQUEST_V2: &str = "aifm.worker-resume-context-request.v2";
-
-/// Schéma du contexte signé retourné par `/resume-context` (`ADR-25`).
-pub const SCHEMA_WORKER_RESUME_CONTEXT_V2: &str = "aifm.worker-resume-context.v2";
 
 /// Plafond absolu d'items dans un shard `micro_batch` (`ADR-18` / `ADR-26`).
 pub const MAX_BATCH_SHARD_ITEMS: u32 = 1_000;
@@ -70,20 +59,17 @@ pub const DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES: u32 = 10;
 /// Longueur maximale d'un identifiant `event_id` ou `ordering_key` (`128` octets).
 pub const MAX_EVENT_KEY_BYTES: usize = 128;
 
+/// Taille maximale en octets d'une requête `/shard-context` (`16 KiB`).
+pub const MAX_SHARD_CONTEXT_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Taille maximale en octets d'une réponse `/shard-context` (`2 MiB`).
+pub const MAX_SHARD_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Taille maximale en octets d'une requête `/item-commit` (`32 KiB`).
+pub const MAX_ITEM_COMMIT_REQUEST_BYTES: usize = 32 * 1024;
+
 /// Taille maximale en octets d'une requête `/batch-report` (`2 MiB`).
 pub const MAX_BATCH_REPORT_REQUEST_BYTES: usize = 2 * 1024 * 1024;
-
-/// Taille maximale en octets d'une requête `/events` (`64 KiB`).
-pub const MAX_WORKER_EVENTS_REQUEST_BYTES: usize = 65_536;
-
-/// Taille maximale en octets d'une requête `/artifacts` (`4 MiB`).
-pub const MAX_WORKER_ARTIFACT_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-
-/// Taille maximale en octets d'une requête `/checkpoint` ou réponse `/resume-context` (`512 KiB`).
-pub const MAX_WORKER_CHECKPOINT_BYTES: usize = 512 * 1024;
-
-/// Nombre maximal d'événements de progression dans un lot `/events`.
-pub const MAX_WORKER_EVENTS_PER_BATCH: usize = 100;
 
 /// Nature typée d'une mission `worker-missions.v2` (`ADR-25`), réexportée depuis [`crate::wire`].
 pub use crate::wire::MissionKind;
@@ -347,7 +333,7 @@ pub enum ItemDisposition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchItemOutcome {
-    /// Rang séquentiel de l'item dans le shard.
+    /// Rang séquentiel de l'item dans le shard (`0..=999`).
     pub item_index: u32,
     /// Identifiant d'événement dédupliqué.
     pub event_id: String,
@@ -356,8 +342,230 @@ pub struct BatchItemOutcome {
     pub ordering_key: Option<String>,
     /// Issue fermée de l'item.
     pub disposition: ItemDisposition,
-    /// Horodatage UTC d'observation (secondes Unix).
+    /// Horodatage UTC d'observation (secondes Unix, `>= 0`).
     pub observed_at_unix_secs: i64,
+}
+
+impl BatchItemOutcome {
+    /// Valide les bornes `OpenAPI` v2 d'une issue d'item avant envoi sur `/item-commit` ou `/batch-report`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ sort des bornes.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.item_index >= MAX_BATCH_SHARD_ITEMS {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!("item_index hors bornes ({} >= 1000)", self.item_index),
+            });
+        }
+        validate_event_key(&self.event_id, "item.event_id")?;
+        if let Some(ref key) = self.ordering_key {
+            validate_event_key(key, "item.ordering_key")?;
+        }
+        if self.observed_at_unix_secs < 0 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: String::from("item.observed_at_unix_secs doit être >= 0"),
+            });
+        }
+        match &self.disposition {
+            ItemDisposition::Succeeded { result_sha256 } => {
+                parse_prefixed_sha256(result_sha256).map_err(|reason| {
+                    BootstrapError::IntegrityViolation {
+                        reason: format!("disposition.result_sha256 invalide : {reason}"),
+                    }
+                })?;
+            }
+            ItemDisposition::RetryableError {
+                error_code,
+                retry_after_secs,
+            } => {
+                validate_bounded_clean_str(error_code, 64, "disposition.error_code")?;
+                if let Some(secs) = retry_after_secs
+                    && *secs > 86_400
+                {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("disposition.retry_after_secs dépasse 86400"),
+                    });
+                }
+            }
+            ItemDisposition::FailedDlq { error_code, reason } => {
+                validate_bounded_clean_str(error_code, 64, "disposition.error_code")?;
+                validate_bounded_clean_str(reason, 256, "disposition.reason")?;
+            }
+            ItemDisposition::OutcomeUnknown {
+                action_id,
+                reconciliation_ref,
+            } => {
+                validate_bounded_clean_str(action_id, 128, "disposition.action_id")?;
+                validate_bounded_clean_str(
+                    reconciliation_ref,
+                    128,
+                    "disposition.reconciliation_ref",
+                )?;
+            }
+            ItemDisposition::SkippedCircuitOpen => {}
+        }
+        Ok(())
+    }
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/shard-context` (`ADR 0012` / `AIFM-033`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerShardContextRequest {
+    /// Version de contrat (`aifm.worker-shard-context-request.v2`).
+    pub schema_version: String,
+    /// UUID canonique de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID canonique du shard.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub shard_id: String,
+    /// Identifiant `pod_uid` du Pod worker (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[serde(deserialize_with = "deserialize_pod_uid")]
+    pub pod_uid: String,
+}
+
+impl WorkerShardContextRequest {
+    /// Construit et valide une requête fermée `/shard-context`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `pod_uid` est invalide.
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        shard_id: Uuid,
+        pod_uid: String,
+    ) -> Result<Self, BootstrapError> {
+        let req = Self {
+            schema_version: String::from(SCHEMA_SHARD_CONTEXT_REQUEST_V2),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            shard_id: shard_id.hyphenated().to_string(),
+            pod_uid,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Valide les bornes `OpenAPI` v2 de la requête `/shard-context`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_SHARD_CONTEXT_REQUEST_V2 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version shard-context requête inattendue '{}'",
+                    self.schema_version
+                ),
+            });
+        }
+        validate_pod_uid(&self.pod_uid, "pod_uid")?;
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_SHARD_CONTEXT_REQUEST_BYTES)?;
+        Ok(())
+    }
+}
+
+/// Réponse fermée retournée par `POST /internal/v1/worker-missions/shard-context` (`ADR 0012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerShardContextResponse {
+    /// Version de contrat (`aifm.worker-shard-context.v2`).
+    pub schema_version: String,
+    /// UUID de corrélation retourné par C12.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub correlation_id: String,
+    /// Spécification du shard alignée 1:1 sur [`BatchShardSpec`].
+    pub shard: BatchShardSpec,
+    /// Dernier `item_index` déjà commité avant reprise (`None` si aucun).
+    pub resume_after_index: Option<u32>,
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/item-commit` (`ADR 0012` / `AIFM-033`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerItemCommitRequest {
+    /// Version de contrat (`aifm.worker-item-commit-request.v2`).
+    pub schema_version: String,
+    /// UUID canonique du shard.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub shard_id: String,
+    /// UUID canonique de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// Identifiant `pod_uid` du Pod worker (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[serde(deserialize_with = "deserialize_pod_uid")]
+    pub pod_uid: String,
+    /// Issue de l'item à persister immédiatement pré-crash.
+    pub item: BatchItemOutcome,
+}
+
+impl WorkerItemCommitRequest {
+    /// Construit et valide une requête fermée `/item-commit`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `pod_uid` ou `item` est invalide.
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        shard_id: Uuid,
+        pod_uid: String,
+        item: BatchItemOutcome,
+    ) -> Result<Self, BootstrapError> {
+        let req = Self {
+            schema_version: String::from(SCHEMA_ITEM_COMMIT_REQUEST_V2),
+            shard_id: shard_id.hyphenated().to_string(),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            pod_uid,
+            item,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Valide les bornes `OpenAPI` v2 de la requête `/item-commit` (`<= 32 KiB`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de violation.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_ITEM_COMMIT_REQUEST_V2 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version item-commit requête inattendue '{}'",
+                    self.schema_version
+                ),
+            });
+        }
+        validate_pod_uid(&self.pod_uid, "pod_uid")?;
+        self.item.validate()?;
+        let _ = encode_bounded_utf8_request_with_limit(self, MAX_ITEM_COMMIT_REQUEST_BYTES)?;
+        Ok(())
+    }
+}
+
+/// Reçu durable retourné par `POST /internal/v1/worker-missions/item-commit` (`ADR 0012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerItemCommitReceipt {
+    /// Version de contrat (`aifm.worker-item-commit-receipt.v2`).
+    pub schema_version: String,
+    /// UUID de corrélation retourné par C12.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub correlation_id: String,
+    /// UUID du shard acquitté.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub shard_id: String,
+    /// Index de l'item acquitté (`0..=999`).
+    pub item_index: u32,
+    /// Dernier `item_index` commité monotone côté C12 (`0..=999`).
+    pub last_committed_index: u32,
 }
 
 /// Rapport fermé d'exécution d'un shard `per_event` ou `micro_batch` (`ADR-26`).
@@ -409,13 +617,13 @@ pub struct WorkerBatchReportRequest {
     pub schema_version: String,
     /// Rapport détaillé du shard.
     pub report: BatchShardReport,
-    /// Empreinte canonique `sha256:...` du champ `report`.
+    /// Empreinte canonique ASCII `sha256:...` du champ `report`.
     #[serde(deserialize_with = "deserialize_prefixed_sha256")]
     pub report_sha256: String,
 }
 
 impl WorkerBatchReportRequest {
-    /// Construit une requête `/batch-report` avec calcul de son empreinte SHA-256 canonique.
+    /// Construit une requête `/batch-report` avec calcul de son empreinte SHA-256 canonique ASCII.
     ///
     /// # Errors
     /// Retourne [`BootstrapError::IntegrityViolation`] si la canonisation JSON échoue.
@@ -454,184 +662,6 @@ pub struct WorkerBatchReportReceipt {
     pub requeued_count: u32,
     /// Horodatage UTC d'enregistrement (secondes Unix).
     pub recorded_at_unix_secs: i64,
-}
-
-/// Jalon d'exécution borné publié vers `POST /internal/v1/worker-missions/events` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerExecutionEvent {
-    /// Numéro de séquence monotone dans la tentative (`>= 1`).
-    pub sequence: u64,
-    /// Type d'événement fermé (ex. `shard_started`, `item_completed`, `circuit_breaker_tripped`).
-    pub event_type: String,
-    /// État ou étape courante bornée.
-    pub stage: String,
-    /// Pourcentage d'avancement optionnel (`0..=100`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub progress_percent: Option<u8>,
-    /// Horodatage UTC d'émission (secondes Unix).
-    pub emitted_at_unix_secs: i64,
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/events` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerEventBatchRequest {
-    /// Version de contrat (`aifm.worker-events-request.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// Identifiant UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Lot borné d'événements sans secret ni contenu documentaire brut.
-    pub events: Vec<WorkerExecutionEvent>,
-}
-
-/// Reçu retourné par `POST /internal/v1/worker-missions/events` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerEventBatchReceipt {
-    /// Version de contrat (`aifm.worker-events-receipt.v2`).
-    pub schema_version: String,
-    /// Nombre d'événements acceptés.
-    pub accepted_count: u32,
-    /// Dernière séquence persistée pour la tentative.
-    pub last_sequence: u64,
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/artifacts` (`C07`, `ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerArtifactUploadRequest {
-    /// Version de contrat (`aifm.worker-artifact-request.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// Identifiant UUID de la tentative.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Clé d'idempotence déterministe de l'artefact.
-    pub artifact_key: String,
-    /// Type MIME fermé (ex. `application/json`, `text/markdown`).
-    pub media_type: String,
-    /// Taille exacte des octets bruts avant encodage Base64.
-    pub byte_length: u64,
-    /// Empreinte `sha256:...` des octets bruts.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub content_sha256: String,
-    /// Contenu encodé en Base64 standard.
-    pub content_base64: String,
-}
-
-/// Reçu idempotent retourné par `POST /internal/v1/worker-missions/artifacts` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerArtifactUploadReceipt {
-    /// Version de contrat (`aifm.worker-artifact-receipt.v2`).
-    pub schema_version: String,
-    /// Référence durable `C07` attribuée à l'artefact.
-    pub artifact_ref: String,
-    /// Empreinte `sha256:...` vérifiée par `C07`/`C12`.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub content_sha256: String,
-    /// Taille vérifiée en octets.
-    pub byte_length: u64,
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/checkpoint` (`GuardPort v1.1`, `ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerCheckpointRequest {
-    /// Version de contrat (`aifm.worker-checkpoint-request.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// Identifiant UUID de la tentative suspendue (Pod 1).
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Identifiant de demande d'approbation `C15` / `GuardPort v1.1`.
-    pub approval_request_id: String,
-    /// Empreinte canonique `sha256:...` de l'action en attente d'approbation.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_digest_sha256: String,
-    /// État sérialisé du checkpoint (sans aucun secret) encodé en Base64.
-    pub checkpoint_base64: String,
-    /// Empreinte `sha256:...` des octets bruts du checkpoint.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
-}
-
-/// Reçu durable retourné par `POST /internal/v1/worker-missions/checkpoint` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerCheckpointReceipt {
-    /// Version de contrat (`aifm.worker-checkpoint-receipt.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID du checkpoint persisté.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub checkpoint_id: String,
-    /// Empreinte `sha256:...` confirmée par `C12`.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
-    /// Indique que le Pod 1 peut s'arrêter proprement (`waiting_human_approval`).
-    pub pod_release_authorized: bool,
-}
-
-/// Requête fermée pour `POST /internal/v1/worker-missions/resume-context` (Pod 2, `ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerResumeContextRequest {
-    /// Version de contrat (`aifm.worker-resume-context-request.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID de la mission.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub mission_id: String,
-    /// Identifiant UUID de la nouvelle tentative (Pod 2).
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub attempt_id: String,
-    /// Identifiant UUID du checkpoint à recharger.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub checkpoint_id: String,
-}
-
-/// Décision humaine vérifiée attachée à un contexte de reprise (`GuardPort v1.1`, `ADR-25`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ResumeApprovalDecision {
-    /// Action approuvée exactement pour `action_digest_sha256`.
-    Approved,
-    /// Action refusée par l'opérateur ; aucun effet externe ne doit être émis.
-    Rejected,
-    /// Mandat ou approbation révoquée (`C04`) ; clôture sans effet externe.
-    Revoked,
-}
-
-/// Contexte vérifié retourné par `POST /internal/v1/worker-missions/resume-context` (`ADR-25`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerResumeContext {
-    /// Version de contrat (`aifm.worker-resume-context.v2`).
-    pub schema_version: String,
-    /// Identifiant UUID du checkpoint rechargé.
-    #[serde(deserialize_with = "deserialize_canonical_uuid")]
-    pub checkpoint_id: String,
-    /// Identifiant de la demande d'approbation `C15` / `GuardPort v1.1`.
-    pub approval_request_id: String,
-    /// Décision d'approbation vérifiée.
-    pub approval_decision: ResumeApprovalDecision,
-    /// Empreinte canonique `sha256:...` de l'action approuvée/refusée.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub action_digest_sha256: String,
-    /// État sérialisé du checkpoint encodé en Base64.
-    pub checkpoint_base64: String,
-    /// Empreinte `sha256:...` des octets bruts du checkpoint.
-    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
-    pub checkpoint_sha256: String,
 }
 
 /// Exécute de façon déterministe un shard validé `per_event` ou `micro_batch` (`ADR-26`).
@@ -768,6 +798,65 @@ where
     })
 }
 
+/// Décode strictement une réponse `/shard-context` (`ADR 0012` / `AIFM-033`) et valide le shard.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le schéma, le shard ou
+/// `resume_after_index` viole le contrat.
+pub fn decode_shard_context_strict(
+    raw_bytes: &[u8],
+) -> Result<WorkerShardContextResponse, BootstrapError> {
+    let resp: WorkerShardContextResponse =
+        decode_strict_bounded(raw_bytes, MAX_SHARD_RESPONSE_BYTES, "réponse shard-context")?;
+    if resp.schema_version != SCHEMA_SHARD_CONTEXT_V2 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "schema_version inattendue pour shard-context : '{}'",
+                resp.schema_version
+            ),
+        });
+    }
+    resp.shard.validate()?;
+    if let Some(idx) = resp.resume_after_index
+        && idx >= MAX_BATCH_SHARD_ITEMS
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("resume_after_index hors bornes ({idx} >= 1000)"),
+        });
+    }
+    Ok(resp)
+}
+
+/// Décode strictement un reçu `/item-commit` (`ADR 0012` / `AIFM-033`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le schéma ou les bornes échouent.
+pub fn decode_item_commit_receipt_strict(
+    raw_bytes: &[u8],
+) -> Result<WorkerItemCommitReceipt, BootstrapError> {
+    let receipt: WorkerItemCommitReceipt = decode_strict_bounded(
+        raw_bytes,
+        crate::wire::MAX_RECEIPT_BYTES,
+        "reçu item-commit",
+    )?;
+    if receipt.schema_version != SCHEMA_ITEM_COMMIT_RECEIPT_V2 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "schema_version inattendue pour item-commit : '{}'",
+                receipt.schema_version
+            ),
+        });
+    }
+    if receipt.item_index >= MAX_BATCH_SHARD_ITEMS
+        || receipt.last_committed_index >= MAX_BATCH_SHARD_ITEMS
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("item_index ou last_committed_index hors bornes (>= 1000)"),
+        });
+    }
+    Ok(receipt)
+}
+
 /// Décode strictement un reçu `/batch-report` (`ADR-26`).
 ///
 /// # Errors
@@ -791,102 +880,34 @@ pub fn decode_batch_report_receipt_strict(
     Ok(receipt)
 }
 
-/// Décode strictement un reçu `/events` (`ADR-25`).
-///
-/// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou `schema_version` échoue.
-pub fn decode_worker_events_receipt_strict(
-    raw_bytes: &[u8],
-) -> Result<WorkerEventBatchReceipt, BootstrapError> {
-    let receipt: WorkerEventBatchReceipt =
-        decode_strict_bounded(raw_bytes, crate::wire::MAX_RECEIPT_BYTES, "reçu events")?;
-    if receipt.schema_version != SCHEMA_WORKER_EVENTS_RECEIPT_V2 {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "schema_version inattendue pour events : '{}'",
-                receipt.schema_version
-            ),
-        });
-    }
-    Ok(receipt)
-}
-
-/// Décode strictement un reçu `/artifacts` (`ADR-25`).
-///
-/// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou `schema_version` échoue.
-pub fn decode_worker_artifact_receipt_strict(
-    raw_bytes: &[u8],
-) -> Result<WorkerArtifactUploadReceipt, BootstrapError> {
-    let receipt: WorkerArtifactUploadReceipt =
-        decode_strict_bounded(raw_bytes, crate::wire::MAX_RECEIPT_BYTES, "reçu artifacts")?;
-    if receipt.schema_version != SCHEMA_WORKER_ARTIFACT_RECEIPT_V2 {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "schema_version inattendue pour artifacts : '{}'",
-                receipt.schema_version
-            ),
-        });
-    }
-    Ok(receipt)
-}
-
-/// Décode strictement un reçu `/checkpoint` (`ADR-25`).
-///
-/// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou `schema_version` échoue.
-pub fn decode_worker_checkpoint_receipt_strict(
-    raw_bytes: &[u8],
-) -> Result<WorkerCheckpointReceipt, BootstrapError> {
-    let receipt: WorkerCheckpointReceipt =
-        decode_strict_bounded(raw_bytes, crate::wire::MAX_RECEIPT_BYTES, "reçu checkpoint")?;
-    if receipt.schema_version != SCHEMA_WORKER_CHECKPOINT_RECEIPT_V2 {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "schema_version inattendue pour checkpoint : '{}'",
-                receipt.schema_version
-            ),
-        });
-    }
-    Ok(receipt)
-}
-
-/// Décode strictement un contexte signé `/resume-context` (`ADR-25`).
-///
-/// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la taille, le JSON ou `schema_version` échoue.
-pub fn decode_worker_resume_context_strict(
-    raw_bytes: &[u8],
-) -> Result<WorkerResumeContext, BootstrapError> {
-    let ctx: WorkerResumeContext = decode_strict_bounded(
-        raw_bytes,
-        MAX_WORKER_CHECKPOINT_BYTES,
-        "contexte resume-context",
-    )?;
-    if ctx.schema_version != SCHEMA_WORKER_RESUME_CONTEXT_V2 {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "schema_version inattendue pour resume-context : '{}'",
-                ctx.schema_version
-            ),
-        });
-    }
-    Ok(ctx)
-}
-
 fn validate_event_key(raw: &str, field_name: &str) -> Result<(), BootstrapError> {
-    if raw.is_empty() || raw.len() > MAX_EVENT_KEY_BYTES {
+    if raw.is_empty()
+        || raw.len() > MAX_EVENT_KEY_BYTES
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "{field_name} hors bornes ({} octets, attendu 1..={MAX_EVENT_KEY_BYTES})",
-                raw.len()
-            ),
+            reason: format!("{field_name} hors grammaire ^[A-Za-z0-9._-]{{1,128}}$"),
         });
     }
-    if raw.trim() != raw || raw.chars().any(char::is_control) {
+    Ok(())
+}
+
+fn validate_bounded_clean_str(
+    raw: &str,
+    max_len: usize,
+    field_name: &str,
+) -> Result<(), BootstrapError> {
+    if raw.is_empty()
+        || raw.len() > max_len
+        || raw
+            .chars()
+            .any(|ch| (ch as u32) < 0x20 || (ch as u32) == 0x7f)
+    {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "{field_name} ne doit contenir ni espaces de bord ni caractères de contrôle"
+                "{field_name} hors bornes (1..={max_len}) ou contient un caractère de contrôle"
             ),
         });
     }
@@ -903,6 +924,7 @@ mod tests {
     const TEST_TENANT_ID: &str = "22222222-2222-4222-8222-222222222222";
     const TEST_MISSION_ID: &str = "33333333-3333-4333-8333-333333333333";
     const TEST_ATTEMPT_ID: &str = "44444444-4444-4444-8444-444444444444";
+    const TEST_CORR_ID: &str = "55555555-5555-4555-8555-555555555555";
 
     fn make_item(idx: u32, event_id: &str, ordering_key: Option<&str>) -> BatchShardItem {
         let payload = json!({ "event_index": idx, "kind": "event_c" });
@@ -1040,7 +1062,6 @@ mod tests {
         )
         .expect("exécution avec circuit-breaker");
 
-        // Après 10 échantillons (min_samples=10), 2 échecs = 2000 bps (20 %) => ouverture immédiate.
         assert!(report.circuit_breaker_tripped);
         assert_eq!(report.failed_dlq_count, 2);
         assert_eq!(report.succeeded_count, 8);
@@ -1076,5 +1097,31 @@ mod tests {
         assert_eq!(report.succeeded_count, 10);
         assert_eq!(report.items.len(), 10);
         assert_eq!(report.last_committed_index, Some(19));
+    }
+
+    #[test]
+    fn adr0012_shard_context_and_item_commit_roundtrip_and_strict_decode() {
+        let shard = make_micro_batch_spec(2);
+        let sc_resp_bytes = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_SHARD_CONTEXT_V2,
+            "correlation_id": TEST_CORR_ID,
+            "shard": shard,
+            "resume_after_index": 0
+        }))
+        .expect("serialize shard-context");
+        let sc = decode_shard_context_strict(&sc_resp_bytes).expect("decode shard-context");
+        assert_eq!(sc.resume_after_index, Some(0));
+        assert_eq!(sc.shard.items.len(), 2);
+
+        let ic_bytes = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": TEST_CORR_ID,
+            "shard_id": TEST_SHARD_ID,
+            "item_index": 1,
+            "last_committed_index": 1
+        }))
+        .expect("serialize item-commit");
+        let ic = decode_item_commit_receipt_strict(&ic_bytes).expect("decode item-commit");
+        assert_eq!(ic.last_committed_index, 1);
     }
 }
