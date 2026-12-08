@@ -706,18 +706,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert req["schema_version"] == "aifm.worker.artifact.submit.v2"
                 decoded = base64.b64decode(req["content_base64"])
                 assert sha256_prefixed(decoded) == req["sha256"]
-                status_code = 200 if idem_key in STATE["artifacts"] else 201
-                resp = {
-                    "schema_version": "aifm.worker.artifact.v2",
-                    "correlation_id": corr_id,
-                    "artifact_id": str(_uuid.uuid4()),
-                    "doc_id": str(_uuid.uuid4()),
-                    "sha256": req["sha256"],
-                    "byte_length": len(decoded),
-                    "scan_status": "CLEAN",
-                    "quarantined": False,
-                }
-                STATE["artifacts"][idem_key] = resp
+                if idem_key in STATE["artifacts"]:
+                    status_code = 200
+                    resp = STATE["artifacts"][idem_key]
+                else:
+                    status_code = 201
+                    resp = {
+                        "schema_version": "aifm.worker.artifact.v2",
+                        "correlation_id": corr_id,
+                        "artifact_id": str(_uuid.uuid4()),
+                        "doc_id": str(_uuid.uuid4()),
+                        "sha256": req["sha256"],
+                        "byte_length": len(decoded),
+                        "scan_status": "CLEAN",
+                        "quarantined": False,
+                    }
+                    STATE["artifacts"][idem_key] = resp
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/events":
                 assert req["schema_version"] == "aifm.worker.event.publish.v2"
@@ -948,7 +952,9 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     )
     .unwrap();
 
-    let _server = OwnedChild::new(
+    let server_stderr_path = dir.path().join("mock-server-stderr.log");
+    let server_stderr = std::fs::File::create(&server_stderr_path).unwrap();
+    let mut server = OwnedChild::new(
         Command::new("python3")
             .arg(&script_path)
             .arg(&server_conf_path)
@@ -960,12 +966,12 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
             .arg(&cli_crt)
             .arg(&cli_key)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(server_stderr))
             .spawn()
             .expect("spawn python TLS mock server"),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let (mtls_port, pair_port) = loop {
         if ports_file.exists() {
             let ports: Value =
@@ -975,12 +981,18 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
                 ports["pair_port"].as_u64().unwrap(),
             );
         }
+        if let Some(status) = server.try_wait().unwrap() {
+            let stderr_text = std::fs::read_to_string(&server_stderr_path).unwrap_or_default();
+            panic!("python TLS mock server exited early ({status}): {stderr_text}");
+        }
         assert!(
             Instant::now() < deadline,
-            "timeout waiting mock server ports"
+            "timeout waiting mock server ports; stderr: {}",
+            std::fs::read_to_string(&server_stderr_path).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    let _server = server;
 
     let bin = env!("CARGO_BIN_EXE_unleash");
     let aifm_origin = format!("https://127.0.0.1:{mtls_port}");

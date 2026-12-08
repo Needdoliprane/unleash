@@ -5,7 +5,7 @@
 //! 2. Relais LLM `/llm-relay` avec rotation dynamique du jeton porteur et refus pré-réseau de
 //!    `allow_external=false` / `local_only` / `forbidden` (0 appel HTTP).
 //! 3. Dépôt d'artefacts `/artifacts` > 32 KiB (96 KiB) + vérification SHA-256 + récupération
-//!    idempotente `/artifacts/read` après perte de réponse TCP.
+//!    idempotente `200 OK` sur `POST /artifacts` après perte de réponse TCP (zéro appel `/artifacts/read`).
 //! 4. Publication `/events` avec séquence monotone + rejet pré-réseau des secrets et payloads > 8 KiB.
 //! 5. Cycle complet Pod 1 (`require_approval` -> `/checkpoint` -> `"waiting_human_approval"` sortie
 //!    propre `0`) -> Pod 2 (`run_worker_resume_with_options` -> `/resume-context` -> dispatch unique
@@ -752,8 +752,12 @@ struct MockAifmV2State {
     consumed_nonces: std::collections::HashSet<String>,
     next_tool_proxy_outcome: Option<ToolExecutionOutcome>,
     next_tool_proxy_error: Option<(u16, String, bool)>,
+    next_tool_proxy_replayed_original_cid: Option<String>,
     next_llm_error: Option<(u16, String, bool)>,
     next_event_error: Option<(u16, String, bool)>,
+    enforce_monotonic_event_seq: bool,
+    last_event_seq_by_mission: HashMap<String, u64>,
+    revoked_missions: std::collections::HashSet<String>,
     stale_attempt_fence: bool,
     llm_relay_calls: usize,
     tool_proxy_calls: usize,
@@ -786,8 +790,12 @@ impl MockAifmV2State {
             consumed_nonces: std::collections::HashSet::new(),
             next_tool_proxy_outcome: None,
             next_tool_proxy_error: None,
+            next_tool_proxy_replayed_original_cid: None,
             next_llm_error: None,
             next_event_error: None,
+            enforce_monotonic_event_seq: false,
+            last_event_seq_by_mission: HashMap::new(),
+            revoked_missions: std::collections::HashSet::new(),
             stale_attempt_fence: false,
             llm_relay_calls: 0,
             tool_proxy_calls: 0,
@@ -1469,9 +1477,9 @@ fn dispatch_canonical_v2_route(
                         false,
                     );
                 }
-                let mut replayed = prev_rcpt.clone();
-                replayed["correlation_id"] = json!(cid);
-                return respond_v2(200, "OK", cid, serde_json::to_vec(&replayed).unwrap());
+                // Real C12 returns the cached original JSON body verbatim (keeping the original
+                // correlation_id) while setting the HTTP X-Correlation-Id header to the current cid.
+                return respond_v2(200, "OK", cid, serde_json::to_vec(prev_rcpt).unwrap());
             }
             let rcpt = json!({
                 "schema_version": SCHEMA_ARTIFACT_RECEIPT_V2,
@@ -1493,8 +1501,26 @@ fn dispatch_canonical_v2_route(
         }
         "/internal/v1/worker-missions/events" => {
             assert_eq!(req_val["schema_version"], "aifm.worker.event.publish.v2");
+            let mid = req_val["mission_id"].as_str().unwrap().to_owned();
+            if st.revoked_missions.contains(&mid) {
+                return v2_error_reply(403, ERR_MISSION_REVOKED, "mission revoked", cid, false);
+            }
             if let Some((status, code, retryable)) = st.next_event_error.take() {
                 return v2_error_reply(status, &code, "event error", cid, retryable);
+            }
+            if st.enforce_monotonic_event_seq {
+                let seq = req_val["sequence"].as_u64().unwrap();
+                let last = st.last_event_seq_by_mission.get(&mid).copied().unwrap_or(0);
+                if seq <= last {
+                    return v2_error_reply(
+                        409,
+                        "EVENT_SEQUENCE_CONFLICT",
+                        "Event sequence must be strictly greater than previous sequence",
+                        cid,
+                        false,
+                    );
+                }
+                st.last_event_seq_by_mission.insert(mid, seq);
             }
             st.events.push(req_val.clone());
             let raw = serde_json::to_vec(&json!({
@@ -1525,11 +1551,11 @@ fn dispatch_canonical_v2_route(
         }
         "/internal/v1/worker-missions/resume-context" => {
             assert_eq!(req_val["schema_version"], "aifm.worker.resume.request.v2");
-            let key = format!(
-                "{}:{}",
-                req_val["mission_id"].as_str().unwrap(),
-                req_val["attempt_id"].as_str().unwrap()
-            );
+            let mid = req_val["mission_id"].as_str().unwrap().to_owned();
+            if st.revoked_missions.contains(&mid) {
+                return v2_error_reply(403, ERR_MISSION_REVOKED, "mission revoked", cid, false);
+            }
+            let key = format!("{}:{}", mid, req_val["attempt_id"].as_str().unwrap());
             match st.resume_contexts.get(&key).unwrap() {
                 ResumeMockReply::Ok(ctx) => {
                     let mut out = ctx.clone();
@@ -1571,16 +1597,20 @@ fn dispatch_canonical_v2_route(
                 .next_tool_proxy_outcome
                 .take()
                 .unwrap_or(ToolExecutionOutcome::Executed);
+            let (body_cid, replayed) = match st.next_tool_proxy_replayed_original_cid.take() {
+                Some(orig_cid) => (orig_cid, true),
+                None => (cid.to_owned(), false),
+            };
             let raw = serde_json::to_vec(&json!({
                 "schema_version": SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
-                "correlation_id": cid,
+                "correlation_id": body_cid,
                 "mission_id": req_val["mission_id"],
                 "attempt_id": req_val["attempt_id"],
                 "action_id": req_val["action_id"],
                 "connector_id": req_val["connector_id"],
                 "outcome": outcome,
                 "execution_id": next_v4().hyphenated().to_string(),
-                "replayed": false,
+                "replayed": replayed,
                 "reconcilable": true,
                 "summary": { "status": "ok" }
             }))
@@ -1611,9 +1641,10 @@ fn dispatch_canonical_v2_route(
             );
             obj.insert(String::from("correlation_id"), json!(cid));
             obj.insert(String::from("shard"), shard);
-            if let Some(idx) = resume_after {
-                obj.insert(String::from("resume_after_index"), json!(idx));
-            }
+            obj.insert(
+                String::from("resume_after_index"),
+                resume_after.map_or(Value::Null, |idx| json!(idx)),
+            );
             respond_v2(
                 200,
                 "OK",
@@ -3085,5 +3116,371 @@ async fn t_v2_hector_local_pro_pairing_persists_0600_enforces_local_only_and_rej
     assert_eq!(
         server.state.lock().unwrap().requests_seen.len(),
         requests_after_pair
+    );
+}
+
+#[tokio::test]
+async fn t_v2_real_c12_stateful_semantics_sequence_replay_revocation_and_bounds() {
+    let pki = PkiBundle::generate();
+    let ipc = MockIpcDaemon::start();
+    let server = MockAifmV2Server::start(&pki, false).await;
+    server.state.lock().unwrap().enforce_monotonic_event_seq = true;
+    let dir = local_test_dir("v2-real-c12-semantics").unwrap();
+
+    // 1. Pod 1 -> Pod 2 resume against strict C12 mission-wide monotonic event sequence
+    //    (Pod 1 emits seq=1,2; Pod 2 MUST emit seq=3,4 even WITHOUT Pod 1's local journal file!).
+    let mission_id = next_v4();
+    let pod1_attempt = next_v4();
+    let pod2_attempt = next_v4();
+    let project_id = next_v4();
+    let action_id = next_v4();
+    let action_canonical_digest = format!("sha256:{}", "7".repeat(64));
+    let guard_approval_digest = format!("sha256:{}", "8".repeat(64));
+    let approval_receipt_digest = format!("sha256:{}", "9".repeat(64));
+    let approval_req_id = String::from("appr_v1_abcdef0123456789abcdef0123456789");
+    let prev_eval_id = String::from("eval_phase1_monotonic_01");
+    let connector_id = String::from("erp-mail");
+
+    register_mission(
+        &server,
+        mission_id,
+        pod1_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let pod1_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod1_attempt,
+        dir.path().join("mono-pod1-state.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let act_d = action_canonical_digest.clone();
+    let guard_d = guard_approval_digest.clone();
+    let req_id_c = approval_req_id.clone();
+    let prev_eval_c = prev_eval_id.clone();
+    let conn_c = connector_id.clone();
+    let suspend = match run_worker_v2_with_options(
+        &pod1_cfg,
+        WorkerV2RunOptions::default(),
+        |_ctx| async move {
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: req_id_c,
+                    action_id,
+                    previous_evaluation_id: prev_eval_c,
+                    action_canonical_digest: act_d,
+                    guard_approval_digest: Some(guard_d),
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: Some(conn_c),
+                    step_id: String::from("erp_write"),
+                    action_verb: String::from("connector.write"),
+                    target_scope: String::from("erp:orders"),
+                    action_payload: json!({ "order_id": "ORD-1" }),
+                    local_state_cursor: None,
+                },
+            )))
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("Pod 1 suspend must succeed")
+    {
+        WorkerV2Outcome::WaitingHumanApproval(rep) => rep,
+        other @ WorkerV2Outcome::Completed(_) => {
+            panic!("expected WaitingHumanApproval, got {other:?}")
+        }
+    };
+
+    let saved_ckpt = server
+        .state
+        .lock()
+        .unwrap()
+        .checkpoints
+        .get(&mission_id.hyphenated().to_string())
+        .unwrap()
+        .clone();
+    let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ckpt_digest = suspend.checkpoint_digest.clone();
+
+    register_mission(
+        &server,
+        mission_id,
+        pod2_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!("{}:{}", mission_id.hyphenated(), pod2_attempt.hyphenated()),
+        ResumeMockReply::Ok(json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": pod2_attempt.hyphenated().to_string(),
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": ckpt_b64,
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_canonical_digest,
+            "approval_receipt_digest": approval_receipt_digest,
+            "approval_resolution": {
+                "approval_id": next_v4().hyphenated().to_string(),
+                "previous_evaluation_id": prev_eval_id,
+                "decision": "approved",
+                "actor_id": "human:louis",
+                "decided_at_ms": 1_767_225_600_500_i64,
+                "approval_digest": guard_approval_digest
+            },
+            "tool_proxy_execution_nonce": next_v4().hyphenated().to_string()
+        })),
+    );
+    // Simulate a brand-new ephemeral Pod 2 with NO Pod 1 local checkpoint journal file!
+    let pod2_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod2_attempt,
+        dir.path().join("mono-pod2-state.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let resumed = run_worker_resume_with_options(
+        &pod2_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-ephemeral-001")),
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("Pod 2 resume MUST succeed against strict C12 mission-wide sequence monotonicity");
+    assert_eq!(resumed.status, "executed");
+    let seqs: Vec<u64> = server
+        .state
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e["mission_id"].as_str() == Some(&mission_id.hyphenated().to_string()))
+        .map(|e| e["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4],
+        "mission-wide event sequences must be strictly monotonic"
+    );
+
+    // 2. Pod 2 against a REVOKED mission where C12 rejects EVERY route (including /events & /resume-context)
+    //    with 403 MISSION_REVOKED -> MUST return Ok(status="mission_revoked", external_effects_executed=0)
+    //    without crashing on /events before /resume-context!
+    let rev_mission = next_v4();
+    let rev_pod2 = next_v4();
+    register_mission(
+        &server,
+        rev_mission,
+        rev_pod2,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server
+        .state
+        .lock()
+        .unwrap()
+        .revoked_missions
+        .insert(rev_mission.hyphenated().to_string());
+    let rev_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        rev_mission,
+        rev_pod2,
+        dir.path().join("rev-pod2-state.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let rev_outcome = run_worker_resume_with_options(
+        &rev_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-revoked-001")),
+            checkpoint_digest: Some(format!("sha256:{}", "c".repeat(64))),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("Pod 2 on revoked mission MUST return clean Ok(mission_revoked), not crash on /events");
+    assert_eq!(rev_outcome.status, "mission_revoked");
+    assert_eq!(rev_outcome.external_effects_executed, 0);
+    assert_eq!(
+        rev_outcome.rejection_code.as_deref(),
+        Some(ERR_MISSION_REVOKED)
+    );
+
+    // 3. Real C12 idempotent replay semantics:
+    //    (a) /artifacts HTTP 200 replay returns cached original correlation_id even when caller sends a new X-Correlation-Id
+    //    (b) /tool-proxy/execute with replayed=true returns cached original correlation_id
+    let (validated, material) = pod1_cfg.validate_and_load().unwrap();
+    let client = unleash_aifm_bootstrap::AifmHttpClient::new(&validated.trust, &material).unwrap();
+    let art_req = WorkerArtifactRequest::new(
+        mission_id,
+        pod1_attempt,
+        String::from("step_replay"),
+        ArtifactKind::Report,
+        String::from("replay.txt"),
+        String::from("text/plain"),
+        b"hello real c12 replay",
+        None,
+    )
+    .unwrap();
+    let (first_rcpt, first_replayed) = client
+        .deposit_artifact("idem-cross-corr-replay", &art_req)
+        .await
+        .unwrap();
+    assert!(!first_replayed);
+    let (second_rcpt, second_replayed) = client
+        .deposit_artifact("idem-cross-corr-replay", &art_req)
+        .await
+        .expect("HTTP 200 idempotent replay with cached original correlation_id MUST succeed");
+    assert!(second_replayed);
+    assert_eq!(second_rcpt.artifact_id, first_rcpt.artifact_id);
+    assert_eq!(second_rcpt.correlation_id, first_rcpt.correlation_id);
+
+    let orig_tpx_cid = next_v4().hyphenated().to_string();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .next_tool_proxy_replayed_original_cid = Some(orig_tpx_cid.clone());
+    let tpx_req = ToolProxyExecuteRequest::new(
+        mission_id,
+        pod1_attempt,
+        String::from("pod-replay-001"),
+        next_v4(),
+        next_v4(),
+        format!("sha256:{}", "9".repeat(64)),
+        String::from("erp-mail"),
+        json!({ "op": "noop" }),
+    )
+    .unwrap();
+    let tpx_resp = client
+        .execute_tool_proxy_once("idem-tpx-replayed-cid", &tpx_req)
+        .await
+        .expect(
+            "replayed=true Tool Proxy response with cached original correlation_id MUST succeed",
+        );
+    assert!(tpx_resp.replayed);
+    assert_eq!(tpx_resp.correlation_id, orig_tpx_cid);
+
+    // 4. Schema bounds: nats_stream_seq == Some(0) rejected, UTF-8 multi-byte reason (200 chars = 400 bytes) accepted,
+    //    and submit_batch_report validates tampered report_sha256 before network IO.
+    let payload_val = json!({"k": 1});
+    let payload_sha =
+        prefixed_sha256(&unleash_aifm_bootstrap::canonical_ascii_json_bytes(&payload_val).unwrap());
+    let bad_shard = unleash_aifm_bootstrap::BatchShardSpec {
+        schema_version: String::from(unleash_aifm_bootstrap::SCHEMA_BATCH_SHARD_V2),
+        shard_id: next_v4().hyphenated().to_string(),
+        tenant_id: next_v4().hyphenated().to_string(),
+        workflow: String::from("wf-bounds"),
+        workflow_revision: 1,
+        mission_kind: MissionKind::WorkflowRun,
+        execution_profile: unleash_aifm_bootstrap::ExecutionProfile::PerEvent,
+        max_items: 1,
+        circuit_breaker_failure_ratio_bps: 2000,
+        circuit_breaker_min_samples: 1,
+        items: vec![unleash_aifm_bootstrap::BatchShardItem {
+            item_index: 0,
+            trigger: unleash_aifm_bootstrap::EventTriggerMetadata {
+                event_id: String::from("evt-0"),
+                ordering_key: None,
+                ingested_at_unix_ms: 1_767_225_600_000,
+                nats_stream_seq: Some(0),
+            },
+            payload_sha256: payload_sha,
+            payload: payload_val,
+        }],
+    };
+    assert!(
+        bad_shard.validate().is_err(),
+        "nats_stream_seq == Some(0) must be rejected (OpenAPI minimum: 1)"
+    );
+
+    let utf8_reason = "é".repeat(200); // 200 chars (<= 256), 400 UTF-8 bytes (> 256)
+    let utf8_item = unleash_aifm_bootstrap::BatchItemOutcome {
+        item_index: 0,
+        event_id: String::from("evt-utf8"),
+        ordering_key: None,
+        disposition: unleash_aifm_bootstrap::ItemDisposition::FailedDlq {
+            error_code: String::from("ERR_UTF8"),
+            reason: utf8_reason,
+        },
+        observed_at_unix_secs: 1_767_225_600,
+    };
+    assert!(
+        utf8_item.validate().is_ok(),
+        "200 Unicode chars reason (400 UTF-8 bytes <= 256 chars) must be accepted"
+    );
+
+    let bad_report = unleash_aifm_bootstrap::WorkerBatchReportRequest {
+        schema_version: String::from(unleash_aifm_bootstrap::SCHEMA_BATCH_REPORT_REQUEST_V2),
+        report_sha256: format!("sha256:{}", "0".repeat(64)),
+        report: unleash_aifm_bootstrap::BatchShardReport {
+            shard_id: next_v4().hyphenated().to_string(),
+            tenant_id: next_v4().hyphenated().to_string(),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: pod1_attempt.hyphenated().to_string(),
+            workflow: String::from("wf-bounds"),
+            workflow_revision: 1,
+            succeeded_count: 1,
+            retryable_count: 0,
+            failed_dlq_count: 0,
+            outcome_unknown_count: 0,
+            skipped_circuit_open_count: 0,
+            circuit_breaker_tripped: false,
+            last_committed_index: Some(0),
+            items: vec![unleash_aifm_bootstrap::BatchItemOutcome {
+                item_index: 0,
+                event_id: String::from("evt-0"),
+                ordering_key: None,
+                disposition: unleash_aifm_bootstrap::ItemDisposition::Succeeded {
+                    result_sha256: format!("sha256:{}", "1".repeat(64)),
+                },
+                observed_at_unix_secs: 1_767_225_600,
+            }],
+        },
+    };
+    let reqs_before = server.state.lock().unwrap().requests_seen.len();
+    let bad_rep_err = client
+        .submit_batch_report("idem-bad-batch-digest", &bad_report)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_rep_err,
+        BootstrapError::IntegrityViolation { .. }
+    ));
+    assert_eq!(
+        server.state.lock().unwrap().requests_seen.len(),
+        reqs_before,
+        "submit_batch_report MUST reject tampered report_sha256 locally before network IO"
     );
 }
