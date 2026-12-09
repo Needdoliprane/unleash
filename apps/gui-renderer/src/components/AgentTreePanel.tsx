@@ -1,15 +1,18 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Skeleton } from "./Skeleton";
-import { Button, Input, Label, SearchField } from "react-aria-components";
+import { Input, Label, SearchField } from "react-aria-components";
 import type { AgentNode, PoolStatus } from "../ipc/types";
 import { formatEnumLabel } from "../spaces/shared";
+import { Network } from "lucide-react";
+import { EmptyState } from "./ui/EmptyState";
 import { toHierarchyAgents } from "./hierarchyData";
 import "./VirtualRows.css";
 
 type AgentTreePanelProps = {
   agents: readonly AgentNode[];
   pool: PoolStatus | null;
+  compact?: boolean;
   loading?: boolean;
   errorMessage?: string | null;
   selectedAgentId: string | null;
@@ -19,6 +22,7 @@ type AgentTreePanelProps = {
 export function AgentTreePanel({
   agents,
   pool,
+  compact = false,
   loading = false,
   errorMessage = null,
   selectedAgentId,
@@ -34,18 +38,33 @@ export function AgentTreePanel({
     () => new Map(toHierarchyAgents(agents).map((agent) => [agent.node.id, agent.name])),
     [agents],
   );
+  const searchIndex = useMemo(
+    () =>
+      agents.map((agent) => ({
+        agent,
+        haystack: [
+          agent.name,
+          displayNames.get(agent.id) ?? "",
+          agent.role,
+          agent.logicalState,
+          agent.model,
+        ]
+          .join("\0")
+          .toLowerCase(),
+      })),
+    [agents, displayNames],
+  );
 
   const visibleAgents = useMemo(() => {
     const query = committedFilter.trim().toLowerCase();
     if (query.length > 0) {
-      return agents.filter(
-        (agent) =>
-          agent.name.toLowerCase().includes(query) ||
-          displayNames.get(agent.id)?.toLowerCase().includes(query) ||
-          agent.role.toLowerCase().includes(query) ||
-          agent.logicalState.toLowerCase().includes(query) ||
-          agent.model.toLowerCase().includes(query),
-      );
+      const matched: AgentNode[] = [];
+      for (const entry of searchIndex) {
+        if (entry.haystack.includes(query)) {
+          matched.push(entry.agent);
+        }
+      }
+      return matched;
     }
 
     const byId = new Map<string, AgentNode>();
@@ -65,7 +84,7 @@ export function AgentTreePanel({
     };
 
     return agents.filter((agent) => !isAncestorCollapsed(agent));
-  }, [agents, collapsedIds, committedFilter, displayNames]);
+  }, [agents, collapsedIds, committedFilter, searchIndex]);
 
   const virtualizer = useVirtualizer({
     count: visibleAgents.length,
@@ -148,7 +167,16 @@ export function AgentTreePanel({
       <div className="panel-header">
         <div>
           <h2 id="agents-panel-title" className="panel-title">
-            Arbre hiérarchique des agents ({agents.length} logiques)
+            {compact ? (
+              <>
+                Agents du projet{" "}
+                <span className="badge ui-title-count" aria-hidden="true">
+                  {agents.length}
+                </span>
+              </>
+            ) : (
+              `Arbre hiérarchique des agents (${String(agents.length)} logiques)`
+            )}
           </h2>
           <div className="header-meta panel-meta-offset">
             <span className="badge badge-success">Actifs : {activeCount}</span>
@@ -190,15 +218,16 @@ export function AgentTreePanel({
             }}
           />
           {filterInput.length > 0 ? (
-            <Button
+            <button
+              type="button"
               className="control-button filter-clear-button"
-              onPress={() => {
+              onClick={() => {
                 setFilterInput("");
                 setCommittedFilter("");
               }}
             >
               Effacer
-            </Button>
+            </button>
           ) : null}
         </SearchField>
       </div>
@@ -214,9 +243,14 @@ export function AgentTreePanel({
           <span>{errorMessage}</span>
         </div>
       ) : agents.length === 0 ? (
-        <p className="space-empty-note" role="status" data-testid="agents-empty-state">
-          Aucun agent logique enregistré par le daemon.
-        </p>
+        <div role="status" data-testid="agents-empty-state">
+          <EmptyState
+            compact
+            icon={<Network size={18} strokeWidth={1.75} />}
+            title="Aucun agent logique enregistré par le daemon."
+            description="Créez un agent stratégique (N+2), de pilotage (N+1) ou d’exécution (N) depuis l’espace Agents."
+          />
+        </div>
       ) : (
         <div
           ref={scrollContainerRef}
@@ -334,9 +368,12 @@ export function AgentTreePanel({
         </div>
       )}
 
-      <p className="mono panel-footer-note">
-        Résultats : {visibleAgents.length} / {agents.length} (virtualisés)
-      </p>
+      {agents.length > 0 ? (
+        <p className="panel-footer-note">
+          {visibleAgents.length} agent{visibleAgents.length > 1 ? "s" : ""} affiché
+          {visibleAgents.length > 1 ? "s" : ""} sur {agents.length}
+        </p>
+      ) : null}
     </section>
   );
 }

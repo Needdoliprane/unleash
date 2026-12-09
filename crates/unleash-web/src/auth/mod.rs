@@ -49,6 +49,9 @@ pub struct WebAuthStatus {
     pub authenticated: bool,
     /// Étiquette non secrète de l'acteur connecté (`null` hors session).
     pub actor_label: Option<String>,
+    /// Nom d'affichage humain non technique (`null` hors session ou si non disponible).
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Jeton CSRF associé à la session (ou pré-auth), `null` si aucun cookie émis.
     pub csrf_token: Option<String>,
     /// `true` en mode `none` distant opt-in (affiche le bandeau permanent dans l'UI).

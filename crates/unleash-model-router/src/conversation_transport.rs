@@ -3,14 +3,14 @@
 mod decoder;
 mod remote;
 pub(crate) mod timing;
-use crate::transport::{ProfileRef, TransportError, parse_https_route};
+use crate::transport::{ProfileRef, TransportError, parse_https_gemini_route, parse_https_route};
 pub use remote::execute_remote;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fmt;
 use unleash_action_broker::{ActionBrokerError, ActionReceipt, BoxFuture, NormalizedResourceRef};
 use unleash_domain::{ActionId, DataLocality, DispatchId, SecretRef, Sha256Digest, TimestampMs};
-use unleash_protocol::{canonical_sha256, canonicalize_to_vec};
+use unleash_protocol::{ProviderTlsConfig, canonical_sha256, canonicalize_to_vec};
 
 /// Exact broker verb for every remote conversational dialect.
 pub const REMOTE_CONVERSATION_VERB: &str = "model.conversation.remote";
@@ -137,6 +137,8 @@ pub enum ConversationDialect {
     AnthropicMessages,
     /// `OpenAI` compatible Chat Completions SSE, text-only subset.
     OpenaiChatCompletions,
+    /// Google Gemini / Vertex AI native `:streamGenerateContent?alt=sse` SSE.
+    GoogleGeminiNative,
 }
 impl ConversationDialect {
     fn path(self) -> &'static str {
@@ -144,6 +146,7 @@ impl ConversationDialect {
             Self::OpenaiResponses => "/v1/responses",
             Self::AnthropicMessages => "/v1/messages",
             Self::OpenaiChatCompletions => "/v1/chat/completions",
+            Self::GoogleGeminiNative => "/v1beta/models",
         }
     }
 }
@@ -155,6 +158,9 @@ pub struct FrozenRemoteConversationRequest {
     model: String,
     profile: ProfileRef,
     secret_ref: Option<SecretRef>,
+    custom_auth_header: Option<String>,
+    use_bearer_auth: Option<bool>,
+    tls: Option<ProviderTlsConfig>,
     body: Value,
     encoded: Vec<u8>,
     limits: ConversationLimits,
@@ -185,9 +191,22 @@ impl FrozenRemoteConversationRequest {
         limits: ConversationLimits,
     ) -> Result<Self, TransportError> {
         limits.validate()?;
-        let endpoint = parse_https_route(endpoint, dialect.path(), model)?;
+        let endpoint = match dialect {
+            ConversationDialect::GoogleGeminiNative => parse_https_gemini_route(endpoint, model)?,
+            ConversationDialect::OpenaiResponses
+            | ConversationDialect::AnthropicMessages
+            | ConversationDialect::OpenaiChatCompletions => {
+                parse_https_route(endpoint, dialect.path(), model)?
+            }
+        };
+        let valid_model = match dialect {
+            ConversationDialect::GoogleGeminiNative => {
+                crate::gemini::validate_gemini_model_id(model).is_ok()
+            }
+            _ => crate::is_valid_reported_model(model),
+        };
         if locality != DataLocality::ApprovedRemote
-            || !crate::is_valid_reported_model(model)
+            || !valid_model
             || provider.is_empty()
             || provider.len() > 64
             || provider.chars().any(char::is_control)
@@ -204,6 +223,28 @@ impl FrozenRemoteConversationRequest {
             ConversationDialect::OpenaiChatCompletions => {
                 json!({"model":model,"messages":history.messages,"stream":true,"max_completion_tokens":limits.output_tokens,"stream_options":{"include_usage":true}})
             }
+            ConversationDialect::GoogleGeminiNative => {
+                let contents: Vec<Value> = history
+                    .messages
+                    .iter()
+                    .map(|msg| {
+                        let role = match msg.role {
+                            ConversationRole::User => "user",
+                            ConversationRole::Assistant => "model",
+                        };
+                        json!({
+                            "role": role,
+                            "parts": [{ "text": msg.content }]
+                        })
+                    })
+                    .collect();
+                json!({
+                    "contents": contents,
+                    "generationConfig": {
+                        "maxOutputTokens": limits.output_tokens
+                    }
+                })
+            }
         };
         // Assistant history is explicit; there are no remotely stored continuation references.
         let encoded = canonicalize_to_vec(&body).map_err(|_| TransportError::Digest)?;
@@ -217,10 +258,48 @@ impl FrozenRemoteConversationRequest {
             model: model.into(),
             profile,
             secret_ref,
+            custom_auth_header: None,
+            use_bearer_auth: None,
+            tls: None,
             body,
             encoded,
             limits,
         })
+    }
+
+    /// Configure an explicit custom HTTP authentication header (`ProviderAuthentication::CustomHeader`).
+    ///
+    /// # Errors
+    /// Rejects empty, oversized, or syntactically invalid HTTP header names.
+    pub fn with_custom_auth_header(
+        mut self,
+        header_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let name = header_name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || reqwest::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err()
+        {
+            return Err(TransportError::InvalidRequest);
+        }
+        self.custom_auth_header = Some(trimmed.to_owned());
+        Ok(self)
+    }
+
+    /// Override whether `Authorization: Bearer <secret>` is sent (e.g. Vertex AI `OAuth2` Bearer
+    /// vs Google AI Studio `x-goog-api-key` on [`ConversationDialect::GoogleGeminiNative`]).
+    #[must_use]
+    pub const fn with_bearer_auth(mut self, use_bearer: bool) -> Self {
+        self.use_bearer_auth = Some(use_bearer);
+        self
+    }
+
+    /// Attach private CA PEM / mTLS client identity configuration (`ADR-28`).
+    #[must_use]
+    pub fn with_tls_config(mut self, tls: ProviderTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
     }
     /// Canonical native body, without secret material.
     pub fn request_body(&self) -> Value {

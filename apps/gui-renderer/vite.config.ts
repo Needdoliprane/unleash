@@ -1,9 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
 import { readFileSync } from "node:fs";
-import { defineConfig } from "vitest/config";
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { defineConfig } from "vitest/config";
+
+const isVitest = Boolean(process.env.VITEST);
 
 export default defineConfig({
   plugins: [
+    ...(isVitest ? [] : [tailwindcss()]),
     react(),
     {
       name: "virtual-styles-raw",
@@ -53,6 +58,10 @@ export default defineConfig({
           ) {
             return "code-editor";
           }
+          if (id.includes("/recharts/") || id.includes("/d3-") || id.includes("/victory-vendor/")) {
+            return "dataviz";
+          }
+          if (id.includes("/lucide-react/")) return "icons";
           if (id.includes("/react-aria-components/")) return "accessible-controls";
           if (
             id.includes("/@react-aria/") ||

@@ -581,6 +581,7 @@ async fn t_adr27_trusted_proxy_anti_spoofing_and_https_health_probe() {
     let ok_json: WebAuthStatus = recv_json(ok_proxy).await;
     assert!(ok_json.authenticated);
     assert_eq!(ok_json.actor_label.as_deref(), Some("proxy:alice"));
+    assert_eq!(ok_json.display_name.as_deref(), Some("alice"));
 
     trusted_srv.shutdown().await;
 
@@ -1326,4 +1327,129 @@ async fn t_adr27_m8_session_eviction_cancels_sse_auto_session_rate_limit_and_pre
         assert!((32..=128).contains(&regen_tok.len()));
     }
     otp_srv.shutdown().await;
+}
+
+// F-SEC-02 : auth_mode=none local (allow_unauthenticated_remote=false) DOIT refuser fail-closed
+// toute requête portant un IP client hors loopback ou des en-têtes proxy de transfert distant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_sec02_local_none_rejects_off_loopback_proxy_headers_fail_closed() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2020));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::None,
+        allow_unauthenticated_remote: false,
+        ..WebConfig::default()
+    };
+    let srv =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let base = format!("http://{}", srv.addr);
+    let client = plain_http_client();
+
+    // 1. Requête loopback directe légitime -> 200 + session local:none.
+    let direct = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("direct local status");
+    assert_eq!(direct.status(), 200);
+    let (local_tok, _) =
+        extract_set_cookie_pair(&direct, LOCAL_SESSION_COOKIE_NAME).expect("local cookie");
+
+    // 2. Requête avec X-Forwarded-For / Forwarded / X-Real-IP distant -> 403 fail-closed, zéro cookie.
+    for (hdr, val) in [
+        ("x-forwarded-for", "203.0.113.55"),
+        ("forwarded", "for=203.0.113.55;proto=https"),
+        ("x-real-ip", "203.0.113.55"),
+        ("x-forwarded-host", "evil-tunnel.example.com"),
+    ] {
+        let resp = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header(hdr, val)
+            .send()
+            .await
+            .expect("proxied status");
+        assert_eq!(
+            resp.status(),
+            403,
+            "local auth_mode=none MUST reject `{hdr}: {val}` with 403 Forbidden"
+        );
+        assert!(
+            extract_set_cookie_pair(&resp, LOCAL_SESSION_COOKIE_NAME).is_none()
+                && extract_set_cookie_pair(&resp, SECURE_SESSION_COOKIE_NAME).is_none(),
+            "local auth_mode=none MUST NOT mint session cookie when `{hdr}: {val}` is present"
+        );
+
+        // Même avec un cookie local existant, une requête relayée hors loopback est refusée fail-closed.
+        let with_cookie = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header("cookie", format!("{LOCAL_SESSION_COOKIE_NAME}={local_tok}"))
+            .header(hdr, val)
+            .send()
+            .await
+            .expect("proxied status with existing cookie");
+        assert_eq!(
+            with_cookie.status(),
+            403,
+            "local auth_mode=none MUST refuse existing cookie when `{hdr}: {val}` is present"
+        );
+    }
+
+    srv.shutdown().await;
+}
+
+// F-SEC-05 : 413 Payload Too Large DOIT renvoyer Connection: close sur client keep-alive HTTP/1.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_sec05_413_payload_too_large_sets_connection_close() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_2021));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::None,
+        ..WebConfig::default()
+    };
+    let srv =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let base = format!("http://{}", srv.addr);
+    let client = plain_http_client();
+
+    let status_resp = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("status");
+    let (tok, _) =
+        extract_set_cookie_pair(&status_resp, LOCAL_SESSION_COOKIE_NAME).expect("cookie");
+    let status: WebAuthStatus = recv_json(status_resp).await;
+    let csrf = status.csrf_token.expect("csrf");
+    let declared_len = unleash_gui_core::MAX_GUI_PAYLOAD_BYTES + 4096;
+
+    // Client HTTP/1.1 keep-alive (SANS Connection: close côté client) -> serveur DOIT clore avec Connection: close.
+    let mut raw = TcpStream::connect(srv.addr).await.expect("tcp connect");
+    let req = format!(
+        "POST /api/v1/query/GetDaemonStatus HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Origin: {base}\r\n\
+         Cookie: {LOCAL_SESSION_COOKIE_NAME}={tok}\r\n\
+         X-Unleash-CSRF: {csrf}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {declared_len}\r\n\r\n",
+        srv.addr
+    );
+    raw.write_all(req.as_bytes()).await.expect("write req");
+    let mut resp_text = String::new();
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(3), raw.read_to_string(&mut resp_text)).await;
+    assert!(
+        read_res.is_ok(),
+        "413 MUST close connection cleanly without waiting on unread keep-alive body"
+    );
+    assert!(
+        resp_text.starts_with("HTTP/1.1 413"),
+        "expected HTTP/1.1 413, got: {resp_text}"
+    );
+    assert!(
+        resp_text.to_ascii_lowercase().contains("connection: close"),
+        "413 response MUST include Connection: close header, got: {resp_text}"
+    );
+
+    srv.shutdown().await;
 }

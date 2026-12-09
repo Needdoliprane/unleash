@@ -1049,38 +1049,72 @@ fn ensure_source_restore_tracking(
 }
 
 fn mark_source_restore_blocked(src_db: &Path, restore_id: RestoreId, reason: &str) {
-    if let Ok(mut conn) = Connection::open_with_flags(
+    let mut conn = match Connection::open_with_flags(
         src_db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
-        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-            let _ = tx.execute(
-                "UPDATE restore_requests
-                 SET state = 'blocked', blocked_reason = ?1, capsule_object_hash = NULL, revision = revision + 1
-                 WHERE restore_id = ?2",
-                rusqlite::params![reason, restore_id.to_string()],
-            );
-            let _ = tx.commit();
+        Ok(conn) => conn,
+        Err(error) => {
+            tracing::warn!(%restore_id, %error, "Ouverture base source impossible pour marquer la restauration bloquée");
+            return;
         }
+    };
+    if let Err(error) = conn.busy_timeout(std::time::Duration::from_millis(5_000)) {
+        tracing::warn!(%restore_id, %error, "Configuration busy_timeout base source impossible");
+    }
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(error) => {
+            tracing::warn!(%restore_id, %error, "Transaction base source impossible pour marquer la restauration bloquée");
+            return;
+        }
+    };
+    if let Err(error) = tx.execute(
+        "UPDATE restore_requests
+         SET state = 'blocked', blocked_reason = ?1, capsule_object_hash = NULL, revision = revision + 1
+         WHERE restore_id = ?2",
+        rusqlite::params![reason, restore_id.to_string()],
+    ) {
+        tracing::warn!(%restore_id, %error, "Mise à jour état blocked sur base source échouée");
+        return;
+    }
+    if let Err(error) = tx.commit() {
+        tracing::warn!(%restore_id, %error, "Validation transaction blocked sur base source échouée");
     }
 }
 
 fn mark_source_restore_handed_over(src_db: &Path, restore_id: RestoreId) {
-    if let Ok(mut conn) = Connection::open_with_flags(
+    let mut conn = match Connection::open_with_flags(
         src_db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
-        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-            let _ = tx.execute(
-                "UPDATE restore_requests
-                 SET state = 'handed_over', blocked_reason = NULL, revision = revision + 1
-                 WHERE restore_id = ?1",
-                [restore_id.to_string()],
-            );
-            let _ = tx.commit();
+        Ok(conn) => conn,
+        Err(error) => {
+            tracing::warn!(%restore_id, %error, "Ouverture base source impossible pour marquer la passation de restauration");
+            return;
         }
+    };
+    if let Err(error) = conn.busy_timeout(std::time::Duration::from_millis(5_000)) {
+        tracing::warn!(%restore_id, %error, "Configuration busy_timeout base source impossible");
+    }
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(error) => {
+            tracing::warn!(%restore_id, %error, "Transaction base source impossible pour marquer la passation de restauration");
+            return;
+        }
+    };
+    if let Err(error) = tx.execute(
+        "UPDATE restore_requests
+         SET state = 'handed_over', blocked_reason = NULL, revision = revision + 1
+         WHERE restore_id = ?1",
+        [restore_id.to_string()],
+    ) {
+        tracing::warn!(%restore_id, %error, "Mise à jour état handed_over sur base source échouée");
+        return;
+    }
+    if let Err(error) = tx.commit() {
+        tracing::warn!(%restore_id, %error, "Validation transaction handed_over sur base source échouée");
     }
 }
 

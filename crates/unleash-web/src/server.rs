@@ -14,10 +14,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION,
-    RETRY_AFTER, SET_COOKIE,
+    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    HeaderName, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -59,7 +61,7 @@ use crate::security::{
 };
 use crate::session::{
     MAX_ACTIVE_SESSIONS, SessionSnapshot, SessionStore, constant_time_eq_str,
-    generate_random_token_256,
+    generate_random_token_256, sha256_digest,
 };
 use crate::sse::{DEFAULT_SSE_HEARTBEAT_INTERVAL, SseBody, SseEventSink, parse_sse_request};
 
@@ -549,6 +551,23 @@ async fn handle_request(
         return build_error_response(&err, peer.is_secure);
     }
 
+    // 1b. En mode `auth_mode = "none"` local (allow_unauthenticated_remote = false),
+    //     refuser fail-closed toute requête hors loopback ou relayée par un reverse proxy distant.
+    if is_local_none_off_loopback(req.headers(), &peer, &state) {
+        tracing::warn!(
+            peer_ip = %peer.peer_addr.ip(),
+            client_ip = %peer.client_ip,
+            path = %req.uri().path(),
+            "Requête refusée fail-closed : auth_mode=none strictement réservé au loopback direct"
+        );
+        return build_error_response(
+            &HttpApiError::forbidden(
+                "Accès refusé : auth_mode=none sans allow_unauthenticated_remote est réservé au loopback local direct.",
+            ),
+            peer.is_secure,
+        );
+    }
+
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -556,7 +575,7 @@ async fn handle_request(
     if state.https_required && !peer.is_secure {
         // Exception sonde de santé kubelet/HAProxy : GET /api/v1/auth/status -> 200 JSON sans Set-Cookie.
         if method == Method::GET && path == "/api/v1/auth/status" {
-            let status = build_auth_status(&state, false, None, None);
+            let status = build_auth_status(&state, false, None, None, None);
             return build_json_response(StatusCode::OK, &status, false, &[], false);
         }
         let err = HttpApiError::upgrade_required(
@@ -662,16 +681,51 @@ fn is_known_api_path(path: &str) -> bool {
         || path.starts_with("/api/v1/command/")
 }
 
+fn is_local_none_off_loopback(
+    headers: &HeaderMap,
+    peer: &PeerContext,
+    state: &WebAppState,
+) -> bool {
+    if !matches!(
+        state.auth,
+        AuthRuntime::None {
+            unauthenticated_remote: false
+        }
+    ) {
+        return false;
+    }
+    if !peer.peer_addr.ip().to_canonical().is_loopback()
+        || !peer.client_ip.to_canonical().is_loopback()
+    {
+        return true;
+    }
+    headers.contains_key("x-forwarded-for")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("x-forwarded-host")
+}
+
+fn sanitize_human_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn build_auth_status(
     state: &WebAppState,
     authenticated: bool,
     actor_label: Option<String>,
+    display_name: Option<String>,
     csrf_token: Option<String>,
 ) -> WebAuthStatus {
     WebAuthStatus {
         auth_mode: state.auth.mode(),
         authenticated,
         actor_label,
+        display_name: if authenticated { display_name } else { None },
         csrf_token,
         unauthenticated_remote_warning: state.auth.unauthenticated_remote_warning(),
         remote_mode: state.remote_mode,
@@ -696,6 +750,9 @@ fn resolve_active_session(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Option<(String, SessionSnapshot)> {
+    if is_local_none_off_loopback(headers, peer, state) {
+        return None;
+    }
     let cookie_name = session_cookie_name(peer.is_secure);
     let raw_token = extract_cookie(headers, cookie_name)?;
     let snapshot = state.sessions.get_and_touch(&raw_token)?;
@@ -753,6 +810,7 @@ fn handle_auth_status(
             state,
             true,
             Some(session.actor_label),
+            session.display_name,
             Some(session.csrf_token.as_str().to_owned()),
         );
         return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
@@ -767,17 +825,21 @@ fn handle_auth_status(
             } else {
                 "local:none"
             };
-            issue_auto_session_status(state, peer, actor)
+            issue_auto_session_status(state, peer, actor, None)
         }
         AuthRuntime::TrustedProxy(tp) => match tp.authenticate(peer) {
             Ok(actor) => {
+                let display_name = peer
+                    .trusted_proxy_user
+                    .as_deref()
+                    .and_then(sanitize_human_display_name);
                 tracing::info!(
                     actor = %actor,
                     auth_mode = "trusted_proxy",
                     client_ip = %peer.client_ip,
                     "Session web créée via trusted_proxy"
                 );
-                issue_auto_session_status(state, peer, &actor)
+                issue_auto_session_status(state, peer, &actor, display_name)
             }
             Err(reason) => {
                 tracing::warn!(
@@ -785,7 +847,7 @@ fn handle_auth_status(
                     reason,
                     "Accès trusted_proxy non authentifié"
                 );
-                let status = build_auth_status(state, false, None, None);
+                let status = build_auth_status(state, false, None, None, None);
                 build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false)
             }
         },
@@ -793,7 +855,7 @@ fn handle_auth_status(
             issue_preauth_csrf_status(headers, peer, state)
         }
         AuthRuntime::Oidc(_) => {
-            let status = build_auth_status(state, false, None, None);
+            let status = build_auth_status(state, false, None, None, None);
             build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false)
         }
     }
@@ -803,6 +865,7 @@ fn issue_auto_session_status(
     state: &WebAppState,
     peer: &PeerContext,
     actor: &str,
+    display_name: Option<String>,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     if matches!(state.auth, AuthRuntime::None { .. })
         && let Err(retry_after) = state.auto_session_limiter.check_and_record(peer.client_ip)
@@ -820,10 +883,12 @@ fn issue_auto_session_status(
             peer.is_secure,
         );
     }
-    match state
-        .sessions
-        .create_or_rotate(None, actor.to_owned(), None)
-    {
+    match state.sessions.create_or_rotate_with_display_name(
+        None,
+        actor.to_owned(),
+        display_name,
+        None,
+    ) {
         Ok(outcome) => {
             cancel_session_outcome_streams(state, &outcome);
             let created = outcome.created;
@@ -836,6 +901,7 @@ fn issue_auto_session_status(
                 state,
                 true,
                 Some(created.snapshot.actor_label),
+                created.snapshot.display_name,
                 Some(created.snapshot.csrf_token.as_str().to_owned()),
             );
             build_json_response(StatusCode::OK, &status, peer.is_secure, &[cookie], false)
@@ -875,15 +941,15 @@ fn issue_preauth_csrf_status(
     if let Some(existing) = extract_cookie(headers, preauth_name)
         && is_valid_preauth_csrf_token(&existing)
     {
-        let status = build_auth_status(state, false, None, Some(existing));
+        let status = build_auth_status(state, false, None, None, Some(existing));
         return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
     }
     if let Ok(token) = generate_random_token_256() {
         let cookie = format_preauth_csrf_cookie(token.as_str(), peer.is_secure);
-        let status = build_auth_status(state, false, None, Some(token.as_str().to_owned()));
+        let status = build_auth_status(state, false, None, None, Some(token.as_str().to_owned()));
         build_json_response(StatusCode::OK, &status, peer.is_secure, &[cookie], false)
     } else {
-        let status = build_auth_status(state, false, None, None);
+        let status = build_auth_status(state, false, None, None, None);
         build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false)
     }
 }
@@ -1003,6 +1069,7 @@ async fn handle_password_login(
             peer.is_secure,
         );
     }
+    let human_username = sanitize_human_display_name(&creds.username);
     match pw_auth
         .verify(creds.username, creds.password.into_zeroizing())
         .await
@@ -1011,7 +1078,13 @@ async fn handle_password_login(
             state
                 .rate_limiter
                 .record_success(peer.client_ip, &account_key);
-            finish_interactive_login(state, peer, previous_session_cookie, &actor_label)
+            finish_interactive_login(
+                state,
+                peer,
+                previous_session_cookie,
+                &actor_label,
+                human_username,
+            )
         }
         Ok(None) => {
             let locked = state
@@ -1077,7 +1150,7 @@ fn handle_otp_login(
             state
                 .rate_limiter
                 .record_success(peer.client_ip, account_key);
-            finish_interactive_login(state, peer, previous_session_cookie, &actor_label)
+            finish_interactive_login(state, peer, previous_session_cookie, &actor_label, None)
         }
         Err(reason) => {
             let locked = state
@@ -1109,11 +1182,14 @@ fn finish_interactive_login(
     peer: &PeerContext,
     previous_cookie: Option<&str>,
     actor_label: &str,
+    display_name: Option<String>,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    match state
-        .sessions
-        .create_or_rotate(previous_cookie, actor_label.to_owned(), None)
-    {
+    match state.sessions.create_or_rotate_with_display_name(
+        previous_cookie,
+        actor_label.to_owned(),
+        display_name,
+        None,
+    ) {
         Ok(outcome) => {
             cancel_session_outcome_streams(state, &outcome);
             let created = outcome.created;
@@ -1135,6 +1211,7 @@ fn finish_interactive_login(
                 state,
                 true,
                 Some(created.snapshot.actor_label),
+                created.snapshot.display_name,
                 Some(created.snapshot.csrf_token.as_str().to_owned()),
             );
             build_json_response(StatusCode::OK, &status, peer.is_secure, &cookies, false)
@@ -1206,9 +1283,10 @@ async fn handle_oidc_callback(
         .await
     {
         Ok(user) => {
-            match state.sessions.create_or_rotate(
+            match state.sessions.create_or_rotate_with_display_name(
                 previous_session_cookie.as_deref(),
                 user.actor_label.clone(),
+                user.display_name,
                 user.end_session_endpoint,
             ) {
                 Ok(outcome) => {
@@ -1227,7 +1305,8 @@ async fn handle_oidc_callback(
                     );
                     build_redirect_response("/", peer.is_secure, &[session_cookie, clear_tx_cookie])
                 }
-                Err(_) => build_error_response_with_cookies(
+                Err(_) => build_oidc_callback_error_response(
+                    headers,
                     &HttpApiError::internal("Impossible de créer la session OIDC."),
                     peer.is_secure,
                     &[clear_tx_cookie],
@@ -1240,7 +1319,7 @@ async fn handle_oidc_callback(
                 status = err.status.as_u16(),
                 "Échec du callback OIDC"
             );
-            build_error_response_with_cookies(&err, peer.is_secure, &[clear_tx_cookie])
+            build_oidc_callback_error_response(headers, &err, peer.is_secure, &[clear_tx_cookie])
         }
     }
 }
@@ -1683,9 +1762,125 @@ fn build_error_response_with_cookies(
     {
         resp.headers_mut().insert(RETRY_AFTER, val);
     }
-    if err.status == StatusCode::REQUEST_TIMEOUT {
+    if err.status == StatusCode::REQUEST_TIMEOUT || err.status == StatusCode::PAYLOAD_TOO_LARGE {
         resp.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+const OIDC_ERROR_PAGE_CSS: &str = "\
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e2e8f0;--fg:#0f172a;--muted:#475569;--accent:#0f766e;--accent-fg:#ffffff;--badge-bg:#fef2f2;--badge-fg:#b91c1c;--badge-bd:#fecaca}\
+@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--border:#1f2937;--fg:#f8fafc;--muted:#94a3b8;--accent:#14b8a6;--accent-fg:#042f2e;--badge-bg:#450a0a;--badge-fg:#fca5a5;--badge-bd:#7f1d1d}}\
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif;line-height:1.5}\
+main{width:100%;max-width:460px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:0 12px 32px rgba(15,23,42,.08)}\
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:.02em;color:var(--fg);margin-bottom:20px}\
+.dot{width:10px;height:10px;border-radius:999px;background:var(--accent);display:inline-block}\
+.badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--badge-bg);color:var(--badge-fg);border:1px solid var(--badge-bd);margin-bottom:14px}\
+h1{margin:0 0 10px;font-size:21px;line-height:1.3;font-weight:700}\
+p{margin:0 0 24px;color:var(--muted);font-size:14.5px}\
+.actions{display:flex;gap:12px;flex-wrap:wrap}\
+a.btn{display:inline-flex;align-items:center;justify-content:center;padding:10px 18px;border-radius:10px;background:var(--accent);color:var(--accent-fg);text-decoration:none;font-weight:600;font-size:14px}\
+a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}";
+
+fn accept_prefers_html(headers: &HeaderMap) -> bool {
+    let mut html_q: f32 = 0.0;
+    let mut json_q: f32 = 0.0;
+    for val in headers.get_all(ACCEPT) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let Some(media) = parts.next().map(str::trim) else {
+                continue;
+            };
+            let mut q: f32 = 1.0;
+            for param in parts {
+                let trimmed = param.trim();
+                if let Some(q_val) = trimmed
+                    .strip_prefix("q=")
+                    .or_else(|| trimmed.strip_prefix("Q="))
+                    && let Ok(parsed) = q_val.trim().parse::<f32>()
+                    && (0.0..=1.0).contains(&parsed)
+                {
+                    q = parsed;
+                }
+            }
+            if media.eq_ignore_ascii_case("text/html") && q > html_q {
+                html_q = q;
+            } else if media.eq_ignore_ascii_case("application/json") && q > json_q {
+                json_q = q;
+            }
+        }
+    }
+    html_q > 0.0 && html_q >= json_q
+}
+
+fn build_oidc_callback_error_response(
+    req_headers: &HeaderMap,
+    err: &HttpApiError,
+    is_secure: bool,
+    set_cookies: &[String],
+) -> Response<BoxBody<Bytes, std::io::Error>> {
+    if !accept_prefers_html(req_headers) {
+        return build_error_response_with_cookies(err, is_secure, set_cookies);
+    }
+
+    let (badge, title, detail) = match err.status {
+        StatusCode::FORBIDDEN => (
+            "403 · Accès refusé",
+            "Autorisation requise pour cet espace Unleash",
+            "Votre compte SSO a bien été authentifié, mais il ne dispose pas du rôle ou de l'autorisation requise pour accéder à cette instance. Contactez votre administrateur ou utilisez un compte habilité.",
+        ),
+        StatusCode::UNAUTHORIZED => (
+            "401 · Session SSO invalide",
+            "Authentification SSO interrompue",
+            "La transaction de connexion SSO est expirée, déjà utilisée ou invalide. Relancez la connexion depuis la page d'accueil Unleash.",
+        ),
+        _ => (
+            "Erreur SSO",
+            "Connexion SSO momentanément indisponible",
+            "L'authentification auprès du fournisseur d'identité n'a pas pu aboutir. Réessayez depuis la page d'accueil Unleash.",
+        ),
+    };
+
+    let html = format!(
+        "<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title} — OVPT Unleash</title>\
+         <style>{OIDC_ERROR_PAGE_CSS}</style></head>\
+         <body><main role=\"alert\">\
+         <div class=\"brand\"><span class=\"dot\" aria-hidden=\"true\"></span><span>OVPT Unleash</span></div>\
+         <div class=\"badge\">{badge}</div>\
+         <h1>{title}</h1>\
+         <p>{detail}</p>\
+         <div class=\"actions\"><a class=\"btn\" href=\"/\">Retour à la connexion</a></div>\
+         </main></body></html>"
+    );
+
+    let style_hash = BASE64_STANDARD.encode(sha256_digest(OIDC_ERROR_PAGE_CSS.as_bytes()));
+    let strict_html_csp = format!(
+        "default-src 'none'; style-src 'sha256-{style_hash}'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'"
+    );
+
+    let mut resp = Response::new(full_body(Bytes::from(html)));
+    *resp.status_mut() = err.status;
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    append_set_cookies(headers, set_cookies);
+    apply_security_headers(headers, is_secure, false);
+    if let Ok(csp_val) = HeaderValue::from_str(&strict_html_csp) {
+        headers.insert(CONTENT_SECURITY_POLICY, csp_val);
+    }
+    if let Some(secs) = err.retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        headers.insert(RETRY_AFTER, val);
     }
     resp
 }

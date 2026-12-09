@@ -47,6 +47,12 @@ impl UnleashClient {
         &mut self.conn
     }
 
+    /// Indique sans bloquer si la socket Unix sous-jacente a déjà été fermée par le daemon.
+    #[must_use]
+    pub fn is_peer_closed(&self) -> bool {
+        self.conn.is_peer_closed()
+    }
+
     /// Ferme la connexion courante et ouvre une nouvelle connexion `Hello` avec la même
     /// configuration, sans jamais modifier les enveloppes en attente dans [`CommandCorrelationQueue`].
     ///

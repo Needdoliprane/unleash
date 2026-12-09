@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Tailwind CSS v4 utility & theme layer wired to canonical OVPT Unleash tokens (strict CSP, 0 external assets). */
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@theme {
+  --color-ovpt-bg: var(--ovpt-bg);
+  --color-ovpt-surface: var(--color-surface);
+  --color-ovpt-subtle: var(--color-surface-subtle);
+  --color-ovpt-ink: var(--color-text-primary);
+  --color-ovpt-muted: var(--color-text-secondary);
+  --color-ovpt-border: var(--color-border);
+  --color-ovpt-nav: var(--color-nav-bg);
+  --color-ovpt-accent: var(--color-accent);
+  --color-ovpt-accent-hover: var(--color-accent-hover);
+  --color-ovpt-accent-ink: var(--color-accent-contrast);
+  --color-ovpt-focus: var(--ovpt-focus);
+  --color-ovpt-success: var(--color-success);
+  --color-ovpt-attention: var(--color-attention);
+  --color-ovpt-danger: var(--color-danger);
+  --color-ovpt-unknown: var(--color-unknown);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}

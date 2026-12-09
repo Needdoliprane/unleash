@@ -748,3 +748,220 @@ async fn bug_p1_3_post_persistence_clock_advance_preserves_completed_response() 
     assert!(!worker.await??.second_socket);
     Ok(())
 }
+
+async fn run_with_secret(
+    b: &BrokerFixture,
+    r: FrozenRemoteConversationRequest,
+    port: &dyn ConversationObservationPort,
+    ca: reqwest::Certificate,
+) -> Result<ConversationExecution, Box<dyn Error>> {
+    let auth = compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: "explicit-conversation-tls-secret-fixture".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::ModelDispatch])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([REMOTE_CONVERSATION_VERB.into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![]),
+            allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+            allowed_secret_refs: Some(BTreeSet::from([b.secret.as_opaque_str().to_owned()])),
+            model_policy: ModelPolicy::AllowedBounded,
+            data_locality: DataLocality::ApprovedRemote,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+    let action = ActionIntent {
+        action_id: ActionId::from_u128(101),
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("conversation-fixture")?,
+            "explicit-tls-fixture".into(),
+        )?,
+        project_id: None,
+        verb: REMOTE_CONVERSATION_VERB.into(),
+        resource_refs: r.resources(),
+        payload_digest: r.payload_digest()?,
+        reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+        effects_class: EffectsClass::ModelDispatch,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: b.fence,
+        action_deadline: TimestampMs::new(1_767_225_660_000),
+        isolation_requirements: IsolationRequirements::from_authority(&auth),
+        secret_refs: vec![b.secret.clone()],
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let AuthorizationOutcome::Authorized(d) =
+        b.broker.authorize_action(action.clone(), &auth).await?
+    else {
+        return Err("unexpected fixture approval".into());
+    };
+    Ok(super::remote::execute_fixture(
+        r,
+        BrokerDispatch {
+            broker: &b.broker,
+            action: action.action_id,
+            decision: &d.decision_ref,
+            fence: b.fence,
+            authority: &auth,
+            clock: b.clock.clone(),
+            secrets: &b.secrets,
+        },
+        port,
+        ca,
+    )
+    .await?)
+}
+
+fn default_test_limits() -> ConversationLimits {
+    ConversationLimits {
+        connect_ms: 2_000,
+        total_ms: 60_000,
+        output_tokens: 4_096,
+        load_ms: 60_000,
+        first_token_ms: 60_000,
+        generation_ms: 60_000,
+    }
+}
+
+#[tokio::test]
+async fn t_f_func_02_gemini_native_sse_and_x_goog_api_key_over_tls() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let conv_limits = default_test_limits();
+    let gemini_sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Bonjour Gemini\"}]}}],\"modelVersion\":\"gemini-2.5-pro\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":1,\"totalTokenCount\":15},\"modelVersion\":\"gemini-2.5-pro\"}\n\n"
+    );
+
+    // 1. Gemini `?key=` MUST be rejected pre-network (`INV-052`).
+    let secret_query_err = FrozenRemoteConversationRequest::new(
+        "https://localhost:443/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=AIzaSecret",
+        "google",
+        ConversationDialect::GoogleGeminiNative,
+        "gemini-2.5-pro",
+        ProfileRef::new("prof-gemini", 1, Sha256Digest::from_bytes(b"p"))?,
+        Some(SecretRef::new("provider/gemini")?),
+        DataLocality::ApprovedRemote,
+        &history()?,
+        conv_limits,
+    );
+    assert!(
+        secret_query_err.is_err(),
+        "Gemini conversation endpoint with ?key= MUST be rejected pre-network"
+    );
+
+    // 2. Real TLS Gemini `:streamGenerateContent?alt=sse` with `x-goog-api-key` header (zero `?key=`).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            gemini_sse,
+            gemini_sse.len(),
+        ),
+    );
+    let broker = BrokerFixture::new()?;
+    let gem_req = FrozenRemoteConversationRequest::new(
+        &format!(
+            "https://localhost:{port}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ),
+        "google",
+        ConversationDialect::GoogleGeminiNative,
+        "gemini-2.5-pro",
+        ProfileRef::new("prof-gemini", 1, Sha256Digest::from_bytes(b"p"))?,
+        Some(broker.secret.clone()),
+        DataLocality::ApprovedRemote,
+        &history()?,
+        conv_limits,
+    )?;
+    let adopt = Adoption::new(false);
+    let gem_exec = run_with_secret(&broker, gem_req, &adopt, tls.ca.clone()).await?;
+    assert!(
+        gem_exec.receipt.is_ok(),
+        "Gemini receipt failed: {:?}",
+        gem_exec.receipt
+    );
+    let gem_outcome = gem_exec
+        .result
+        .ok_or("Gemini ConversationResult expected")?;
+    assert_eq!(gem_outcome.outcome.terminal, ConversationTerminal::Complete);
+    assert_eq!(gem_outcome.outcome.text, "Bonjour Gemini!");
+    assert_eq!(
+        gem_outcome.outcome.reported_model.as_deref(),
+        Some("gemini-2.5-pro")
+    );
+    let cap_gem = worker.await??;
+    let raw_gem_req = std::str::from_utf8(&cap_gem.request)?;
+    assert!(
+        raw_gem_req.starts_with(
+            "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse HTTP/1.1\r\n"
+        ),
+        "unexpected Gemini request line: {raw_gem_req}"
+    );
+    assert!(
+        raw_gem_req
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: fixture-token-not-a-secret"),
+        "Gemini MUST transmit key via x-goog-api-key header"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_f_func_02_openrouter_prefix_and_custom_auth_header_over_tls() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener2 = TcpListener::bind("127.0.0.1:0").await?;
+    let port2 = listener2.local_addr()?.port();
+    let worker2 = serve(
+        listener2,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            COMPLETIONS,
+            COMPLETIONS.len(),
+        ),
+    );
+    let broker2 = BrokerFixture::new()?;
+    let or_req = FrozenRemoteConversationRequest::new(
+        &format!("https://localhost:{port2}/api/v1/chat/completions"),
+        "openrouter",
+        ConversationDialect::OpenaiChatCompletions,
+        "fixture-model",
+        ProfileRef::new("prof-or", 1, Sha256Digest::from_bytes(b"p"))?,
+        Some(broker2.secret.clone()),
+        DataLocality::ApprovedRemote,
+        &history()?,
+        default_test_limits(),
+    )?
+    .with_custom_auth_header("x-custom-key")?;
+    let adopt2 = Adoption::new(false);
+    let or_exec = run_with_secret(&broker2, or_req, &adopt2, tls.ca.clone()).await?;
+    assert!(
+        or_exec.receipt.is_ok(),
+        "OpenRouter receipt failed: {:?}",
+        or_exec.receipt
+    );
+    let cap_or = worker2.await??;
+    let raw_or_req = std::str::from_utf8(&cap_or.request)?;
+    assert!(
+        raw_or_req.starts_with("POST /api/v1/chat/completions HTTP/1.1\r\n"),
+        "unexpected OpenRouter request line: {raw_or_req}"
+    );
+    assert!(
+        raw_or_req
+            .to_ascii_lowercase()
+            .contains("x-custom-key: fixture-token-not-a-secret"),
+        "CustomHeader MUST be sent verbatim without Bearer prefix"
+    );
+    Ok(())
+}

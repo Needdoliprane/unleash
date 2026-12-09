@@ -68,9 +68,12 @@ pub enum OllamaChatError {
     /// Unable to build the canonical identity.
     #[error("Ollama Chat digest unavailable")]
     DigestUnavailable,
-    /// The result could not be obtained.
+    /// The result could not be obtained (outcome uncertain).
     #[error("Ollama Chat result unavailable")]
     Unavailable,
+    /// Definite pre-send or server-rejected failure with no unrecorded generation effect (`F-RES-01`).
+    #[error("Ollama Chat confirmed failure without effect: {0}")]
+    ConfirmedNoEffect(String),
 }
 
 /// Canal mémoire dont l'établissement peut être piloté par le temps simulé.
@@ -611,7 +614,7 @@ impl Executor<'_> {
         })
         .await
         .map_err(|_| OllamaChatError::Unavailable)?
-        .map_err(|_| OllamaChatError::Unavailable)?;
+        .map_err(|_| OllamaChatError::ConfirmedNoEffect(String::from("ollama_connect_failed")))?;
         if !live() || Instant::now() >= connect_deadline {
             return Err(OllamaChatError::Unavailable);
         }
@@ -637,7 +640,9 @@ impl Executor<'_> {
         let mut wire = head.into_bytes();
         wire.extend_from_slice(&self.request.body);
         if !can_send() || !live() {
-            return Err(OllamaChatError::Unavailable);
+            return Err(OllamaChatError::ConfirmedNoEffect(String::from(
+                "ollama_connect_deadline_before_send",
+            )));
         }
         channel
             .write_all(&wire)
@@ -666,7 +671,14 @@ impl Executor<'_> {
         } else {
             read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES).await
         }
-        .map_err(|_| OllamaChatError::Unavailable)?;
+        .map_err(|err| match err {
+            crate::inventory_transport::http::NdjsonReadError::HttpError(code) => {
+                OllamaChatError::ConfirmedNoEffect(format!("ollama_http_error_{code}"))
+            }
+            crate::inventory_transport::http::NdjsonReadError::Other(_) => {
+                OllamaChatError::Unavailable
+            }
+        })?;
         channel
             .shutdown()
             .await
@@ -679,7 +691,9 @@ impl Executor<'_> {
         }
         let outcome = decoder.finish().map_err(|_| OllamaChatError::Unavailable)?;
         if matches!(outcome, OllamaOutcome::Failed { .. }) {
-            return Err(OllamaChatError::Unavailable);
+            return Err(OllamaChatError::ConfirmedNoEffect(String::from(
+                "ollama_generation_failed",
+            )));
         }
         let response_digest = Sha256Digest::from_bytes(&bytes);
         let outcome_digest = canonical_sha256(&json!({
@@ -836,7 +850,15 @@ impl ActionExecutorPort for Executor<'_> {
             ))
             .await
             .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|err| match err {
+                OllamaChatError::ConfirmedNoEffect(reason) => {
+                    ActionExecutionFailure::ConfirmedFailureNoEffect {
+                        dispatch_id,
+                        reason,
+                    }
+                }
+                _ => unknown(),
+            })?;
             if !self.authorized(intent, decision)
                 || Instant::now() >= authority_deadline
                 || phase_deadline.is_some_and(|deadline| Instant::now() >= deadline)

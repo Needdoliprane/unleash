@@ -68,13 +68,13 @@ pub use effects::{
 pub use error::{ActionBrokerError, GuardPortError, SecretStoreError};
 pub use guard_port::{
     ApprovalDecision, BoxFuture, DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
-    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardApprovalResolution, GuardAuditReference,
-    GuardCapabilities, GuardConstraint, GuardDecisionRef, GuardEvaluateRequest,
-    GuardEvaluationResponse, GuardExecuteRequest, GuardExecutionOutcome, GuardHealthReport,
-    GuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort, GuardRemotePolicySummary,
-    GuardRevocationReceipt, GuardSubjectActionRequest, GuardSubjectSnapshot,
-    GuardSuspensionReceipt, InternalObligation, MonotonicClockPort, NONE_ACCEPTED_PROFILE_ID,
-    NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
+    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardApprovalCorrelation, GuardApprovalResolution,
+    GuardAuditReference, GuardCapabilities, GuardConstraint, GuardDecisionRef,
+    GuardEvaluateRequest, GuardEvaluationResponse, GuardExecuteRequest, GuardExecutionOutcome,
+    GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort,
+    GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
+    GuardSubjectSnapshot, GuardSuspensionReceipt, InternalObligation, MonotonicClockPort,
+    NONE_ACCEPTED_PROFILE_ID, NegotiateCapabilitiesRequest, ObligationCapabilityPort, SleepPort,
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, map_and_validate_obligations,
     revalidate_obligations,
 };

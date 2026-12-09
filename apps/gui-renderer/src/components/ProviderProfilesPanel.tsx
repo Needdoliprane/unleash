@@ -3,7 +3,6 @@ import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import {
   currentProviderInventory,
-  placementBadgeLabel,
   profileDetail,
   profilePage,
   providerLabel,
@@ -31,6 +30,12 @@ import { CloudProviderProfileForm } from "./CloudProviderProfileForm";
 import { LocalProviderProfileForm } from "./LocalProviderProfileForm";
 import { SmartField } from "./SmartField";
 import { ProviderProbeOutcome } from "./ProviderProbeOutcome";
+import { ProviderFleetChart } from "./charts/ProviderFleetChart";
+import { EmptyState } from "./ui/EmptyState";
+import { HumanTime } from "./ui/HumanTime";
+import { PlacementBadge, TlsSecurityBadge } from "./ui/PlacementBadge";
+import { TechnicalDetails } from "./ui/TechnicalDetails";
+import { Cpu } from "lucide-react";
 import "./providerProfilesV2.css";
 
 const PHASE_LABELS = new Map([
@@ -39,7 +44,6 @@ const PHASE_LABELS = new Map([
   ["inventory", "Inventaire"],
   ["generation_probe", "Génération"],
 ]);
-const DATE_FORMAT = new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeStyle: "short" });
 
 function qualificationLabel(value: string) {
   if (value === "required") return "Qualification requise";
@@ -474,21 +478,17 @@ function SelectedProfile({
         <div className="provider-readiness">
           <span>{providerCaption(profile.provider, read.data.dataLocality)}</span>
           <span className="provider-badges">
-            {placementBadgeLabel(
-              read.data.placementClass ?? profile.placementClass,
-              read.data.dataLocality,
-            ) ? (
-              <span className="badge">
-                {placementBadgeLabel(
-                  read.data.placementClass ?? profile.placementClass,
-                  read.data.dataLocality,
-                )}
-              </span>
-            ) : null}
-            {tlsBadgeLabel(read.data.tls ?? profile.tls) ? (
-              <span className="badge">{tlsBadgeLabel(read.data.tls ?? profile.tls)}</span>
-            ) : null}
-            <span className="provider-qualification">
+            <PlacementBadge
+              placementClass={read.data.placementClass ?? profile.placementClass}
+              dataLocality={read.data.dataLocality}
+            />
+            <TlsSecurityBadge tls={read.data.tls ?? profile.tls} />
+            <span
+              className="provider-qualification"
+              data-qualified={
+                read.data.qualification === "qualified" || read.data.qualification === "ready"
+              }
+            >
               {qualificationLabel(read.data.qualification)}
             </span>
           </span>
@@ -571,7 +571,7 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
             ({ id, phase, status, observedAt, models, generationOutcome }, index) => (
               <li key={id}>
                 <span>{observationLabel(phase, generationOutcome ?? status)}</span>
-                <time dateTime={observedAt}>{DATE_FORMAT.format(new Date(observedAt))}</time>
+                <HumanTime value={observedAt} />
                 {index === 0 && !profile.latestProbeOutcome ? (
                   <small>Dernière observation</small>
                 ) : null}
@@ -583,51 +583,36 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
           )}
         </ul>
       )}
-      <details className="local-disclosure">
-        <summary>Détails du profil</summary>
-        <dl className="provider-detail-fields">
-          <dt>Version configurée</dt>
-          <dd>{profile.version}</dd>
-          <dt>Référence de version</dt>
-          <dd className="mono">{profile.reference}</dd>
-          {profile.placementClass ? (
-            <>
-              <dt>Classe de placement</dt>
-              <dd className="mono">{profile.placementClass}</dd>
-            </>
-          ) : null}
-          {tlsBadgeLabel(profile.tls) ? (
-            <>
-              <dt>Sécurité TLS / mTLS</dt>
-              <dd>{tlsBadgeLabel(profile.tls)}</dd>
-            </>
-          ) : null}
-          {profile.maxInflight !== null ? (
-            <>
-              <dt>Concurrence maximale (max_inflight)</dt>
-              <dd className="mono">{profile.maxInflight}</dd>
-            </>
-          ) : null}
-          {profile.declaredCapabilities.length > 0 ? (
-            <>
-              <dt>Capacités déclarées</dt>
-              <dd>{profile.declaredCapabilities.join(", ")}</dd>
-            </>
-          ) : null}
-          {Object.keys(profile.extraHeaders).length > 0 ? (
-            <>
-              <dt>En-têtes non-secrets</dt>
-              <dd className="mono">{Object.keys(profile.extraHeaders).join(", ")}</dd>
-            </>
-          ) : null}
-          {profile.configurationDigest ? (
-            <>
-              <dt>Empreinte de configuration</dt>
-              <dd className="mono">{profile.configurationDigest}</dd>
-            </>
-          ) : null}
-        </dl>
-      </details>
+      <TechnicalDetails
+        title="Détails du profil"
+        entries={[
+          { label: "Version configurée", value: profile.version, mono: false },
+          { label: "Référence de version", value: profile.reference, copyable: true },
+          { label: "Classe de placement", value: profile.placementClass },
+          { label: "Sécurité TLS / mTLS", value: tlsBadgeLabel(profile.tls), mono: false },
+          { label: "Concurrence maximale (max_inflight)", value: profile.maxInflight },
+          {
+            label: "Capacités déclarées",
+            value:
+              profile.declaredCapabilities.length > 0
+                ? profile.declaredCapabilities.join(", ")
+                : null,
+            mono: false,
+          },
+          {
+            label: "En-têtes non-secrets",
+            value:
+              Object.keys(profile.extraHeaders).length > 0
+                ? Object.keys(profile.extraHeaders).join(", ")
+                : null,
+          },
+          {
+            label: "Empreinte de configuration",
+            value: profile.configurationDigest,
+            copyable: true,
+          },
+        ]}
+      />
     </>
   );
 }
@@ -724,11 +709,12 @@ function ProfileRow({
       setLoadingMandate(false);
     }
   }
-  const rowPlacement = placementBadgeLabel(
-    (read.state === "ready" ? read.data.placementClass : null) ?? profile.placementClass,
-    (read.state === "ready" ? read.data.dataLocality : null) ?? profile.dataLocality,
-  );
-  const rowTls = tlsBadgeLabel((read.state === "ready" ? read.data.tls : null) ?? profile.tls);
+  const effectivePlacement =
+    (read.state === "ready" ? read.data.placementClass : null) ?? profile.placementClass;
+  const effectiveLocality =
+    (read.state === "ready" ? read.data.dataLocality : null) ?? profile.dataLocality;
+  const effectiveTls = (read.state === "ready" ? read.data.tls : null) ?? profile.tls;
+  const isQualified = profile.qualification === "qualified" || profile.qualification === "ready";
   return (
     <li className="provider-profile-item">
       <Button className="provider-row" aria-pressed={selected} onPress={onSelect}>
@@ -737,9 +723,9 @@ function ProfileRow({
           <span>{providerCaption(profile.provider, profile.dataLocality)}</span>
         </span>
         <span className="provider-badges">
-          {rowPlacement ? <span className="badge">{rowPlacement}</span> : null}
-          {rowTls ? <span className="badge">{rowTls}</span> : null}
-          <span className="provider-qualification">
+          <PlacementBadge placementClass={effectivePlacement} dataLocality={effectiveLocality} />
+          <TlsSecurityBadge tls={effectiveTls} />
+          <span className="provider-qualification" data-qualified={isQualified}>
             {qualificationLabel(profile.qualification)}
           </span>
         </span>
@@ -1016,13 +1002,23 @@ function ScopedProfiles({
         />
       ) : null}
 
+      {knownProfiles && knownProfiles.length > 0 ? (
+        <ProviderFleetChart profiles={knownProfiles} />
+      ) : null}
+
       <div className="provider-layout">
         <div className="provider-list-region">
           {profiles.state === "loading" ? <p role="status">Lecture des profils…</p> : null}
           {profiles.state === "error" ? <p role="alert">Impossible de lire les profils.</p> : null}
           {profiles.state === "ready" ? (
             profiles.data.profiles.length === 0 ? (
-              <p className="provider-empty">Aucun profil dans cette portée.</p>
+              <div className="provider-empty">
+                <EmptyState
+                  icon={<Cpu size={20} strokeWidth={1.75} />}
+                  title="Aucun profil dans cette portée."
+                  description="Ajoutez un modèle local souverain (Ollama, LM Studio, llama.cpp, MLX), auto-hébergé (vLLM, LiteLLM, Relais AIFM) ou cloud (Google Gemini, OpenAI, Anthropic, Mistral)."
+                />
+              </div>
             ) : (
               <ul className="provider-list" aria-label="Profils configurés">
                 {profiles.data.profiles.map((profile) => (

@@ -118,6 +118,7 @@ export function KnowledgeSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const [resourcesOpen, setResourcesOpen] = useState(false);
   const [search, setSearch] = useState({ query: "", kind: "all", cursor: null as string | null });
   const { query, kind, cursor } = search;
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
@@ -163,7 +164,13 @@ export function KnowledgeSpace({
   );
   const knowledge = useIpcRead(transport, "SearchKnowledge", searchReq, decodeKnowledge, attempt);
   const worktrees = useIpcRead(transport, "ListWorktrees", worktreesReq, decodeWorktrees, attempt);
-  const resources = useIpcRead(transport, "BrowseResources", scopedReq, decodeResources, attempt);
+  const resources = useIpcRead(
+    transport,
+    "BrowseResources",
+    resourcesOpen ? scopedReq : null,
+    decodeResources,
+    attempt,
+  );
   const decodeDiff = useCallback(
     (value: unknown) =>
       decodeWorkspaceDiffOutcome(value, projectsDir.selectedProject?.name ?? null),
@@ -362,10 +369,19 @@ export function KnowledgeSpace({
 
           <aside className="catalog-pane" aria-label="Sources du projet">
             <h3>Sources du projet</h3>
-            <CatalogDetails title="Documents connectés">
+            <details
+              className="catalog-details"
+              onToggle={(event) => {
+                setResourcesOpen(event.currentTarget.open);
+              }}
+            >
+              <summary>Documents connectés</summary>
               {resources.state === "error" && resources.code === "CapabilityDenied" ? (
                 <>
-                  <p>L’accès aux documents connectés est restreint pour cette session.</p>
+                  <p>
+                    Aucun connecteur documentaire actif ou accès restreint pour cette session.
+                    Connectez un compte dans « Connecteurs » pour parcourir vos documents.
+                  </p>
                   <CatalogDetails title="Détails techniques">
                     <p>CapabilityDenied · BrowseResources</p>
                   </CatalogDetails>
@@ -395,7 +411,7 @@ export function KnowledgeSpace({
                   )}
                 </QueryStateView>
               )}
-            </CatalogDetails>
+            </details>
             {activeRepoId ? (
               <CatalogDetails title="Dépôt Git et copies de travail">
                 <QueryStateView

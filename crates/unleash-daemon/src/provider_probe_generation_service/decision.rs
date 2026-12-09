@@ -767,7 +767,7 @@ fn remote_request(
         transport.profile_digest,
     )
     .map_err(|_| ProbeTransportError::InvalidRequest)?;
-    let request = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+    let mut request = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
         placement,
         dialect: transport.dialect,
         host: &placement.host,
@@ -785,6 +785,11 @@ fn remote_request(
         TransportError::Digest => ProbeTransportError::Digest,
         _ => ProbeTransportError::InvalidRequest,
     })?;
+    if let Some(ref header_name) = transport.custom_auth_header {
+        request = request
+            .with_custom_auth_header(header_name.clone())
+            .map_err(|_| ProbeTransportError::InvalidRequest)?;
+    }
     if request.payload_digest() != transport.request_digest {
         return Err(ProbeTransportError::InvalidRequest.into());
     }

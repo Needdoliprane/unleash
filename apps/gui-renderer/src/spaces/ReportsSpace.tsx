@@ -21,7 +21,6 @@ import {
   decodeReportSnapshot,
   reportDate,
   reportChoiceLabel,
-  reportReference,
   reportScopeLabel,
   reportSectionLabel,
   reportStatusLabel,
@@ -88,8 +87,7 @@ function ReportList({
               <span className="catalog-row-name">
                 <strong>{reportTitle(item.title, item.scope, item.reportId, projectName)}</strong>
                 <span className="catalog-caption">
-                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)} ·{" "}
-                  {reportReference(item.reportId)}
+                  {reportDate(item.capturedAt) ?? reportScopeLabel(item.scope)}
                 </span>
               </span>
               <ReportStatus status={item.status} />

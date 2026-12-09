@@ -1,8 +1,9 @@
 //! Authenticated terminal configuration and allocation orchestration.
 
 use crate::ipc::DaemonRuntimeState;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Mutex, OnceLock};
 use unleash_action_broker::{
     ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
     AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome, EffectiveAuthority,
@@ -1239,6 +1240,64 @@ fn spawn_registered_host(
     Ok(host_identity)
 }
 
+const MAX_RETAINED_REAPED_TERMINAL_EXITS: usize = 64;
+
+static REAPED_TERMINAL_EXITS: OnceLock<Mutex<VecDeque<(u32, std::process::ExitStatus)>>> =
+    OnceLock::new();
+
+fn reaped_terminal_exits() -> &'static Mutex<VecDeque<(u32, std::process::ExitStatus)>> {
+    REAPED_TERMINAL_EXITS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn record_reaped_terminal_exit(pid: u32, status: std::process::ExitStatus) {
+    let mut ring = reaped_terminal_exits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ring.retain(|(existing_pid, _)| *existing_pid != pid);
+    while ring.len() >= MAX_RETAINED_REAPED_TERMINAL_EXITS {
+        let _ = ring.pop_front();
+    }
+    ring.push_back((pid, status));
+}
+
+fn take_reaped_terminal_exit(pid: u32) -> Option<std::process::ExitStatus> {
+    let mut ring = reaped_terminal_exits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = ring
+        .iter()
+        .position(|(existing_pid, _)| *existing_pid == pid)?;
+    ring.remove(idx).map(|(_, status)| status)
+}
+
+/// Moissonne sans bloquer tout enfant `unleash-process-host` déjà terminé afin d'éviter
+/// tout processus `<defunct>` pendant la vie du daemon (`F-RES-03`), tout en conservant son
+/// [`std::process::ExitStatus`] borné pour `try_wait_spawned_host`.
+pub(crate) fn reap_exited_terminal_children(state: &DaemonRuntimeState) -> usize {
+    let mut children = state
+        .terminal_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reaped = 0_usize;
+    let mut i = 0_usize;
+    while i < children.len() {
+        let exited = children
+            .get_mut(i)
+            .and_then(|child| child.try_wait().ok().flatten());
+        if let Some(status) = exited {
+            let mut child = children.swap_remove(i);
+            let pid = child.id();
+            let _ = child.wait();
+            record_reaped_terminal_exit(pid, status);
+            tracing::debug!(pid, %status, "Processus hôte terminal moissonné");
+            reaped = reaped.saturating_add(1);
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    reaped
+}
+
 pub(crate) fn try_wait_spawned_host(
     state: &DaemonRuntimeState,
     pid: u32,
@@ -1247,17 +1306,18 @@ pub(crate) fn try_wait_spawned_host(
         .terminal_children
         .lock()
         .map_err(|_| "terminal child registry poisoned")?;
-    let Some(index) = children.iter().position(|child| child.id() == pid) else {
-        return Ok(None);
-    };
-    let Some(status) = children
-        .get_mut(index)
-        .and_then(|child| child.try_wait().ok().flatten())
-    else {
-        return Ok(None);
-    };
-    let _ = children.swap_remove(index).wait();
-    Ok(Some(status))
+    if let Some(index) = children.iter().position(|child| child.id() == pid) {
+        let Some(status) = children
+            .get_mut(index)
+            .and_then(|child| child.try_wait().ok().flatten())
+        else {
+            return Ok(None);
+        };
+        let _ = children.swap_remove(index).wait();
+        return Ok(Some(status));
+    }
+    drop(children);
+    Ok(take_reaped_terminal_exit(pid))
 }
 
 fn host_early_exit_error(
@@ -2325,5 +2385,81 @@ mod track_b_point4_tests {
         ));
 
         crate::guard_runtime::cleanup_daemon_state(daemon_id);
+    }
+
+    #[test]
+    fn t_resilience_f_res_03_reap_exited_terminal_children_clears_zombie_and_preserves_exit_status()
+    {
+        let dir = unleash_testkit::local_test_dir("f-res-03-zombie-reap").unwrap();
+        let data_root = dir.path().join("data");
+        let rdv_root = dir.path().join("rdv");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&rdv_root).unwrap();
+        let store = std::sync::Arc::new(
+            unleash_store::UnleashStore::open(unleash_store::StoreConfig::new(&data_root)).unwrap(),
+        );
+        let daemon = store.daemon_state().unwrap();
+        let config = crate::DaemonConfig::default();
+        let (drain_started_tx, _) = tokio::sync::watch::channel(false);
+        let (stop_tx, _) = tokio::sync::mpsc::channel(1);
+        let state = std::sync::Arc::new(DaemonRuntimeState {
+            rendezvous_dir: rdv_root.clone(),
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: config.terminal_host_launcher,
+            broker_activity: crate::broker_activity::BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(rdv_root),
+            provider_transport:
+                crate::provider_probe_generation_service::RemoteProbeEnvironment::default(),
+            store: std::sync::Arc::clone(&store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            daemon_instance_id: daemon.daemon_instance_id,
+            stream_id: daemon.stream_id,
+            mode: std::sync::Arc::new(std::sync::RwLock::new(unleash_domain::DaemonMode::Ready)),
+            browser_search_paths: unleash_browser::LocalInventorySearchPaths::default(),
+            access: crate::ipc::SocketAccess::new(config.auth_verifier, 1),
+            post_commit_hook: None,
+            subscriptions: crate::subscriptions::SubscriptionHub::new(8),
+            last_published_seq: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            subscriber_write_timeout: std::time::Duration::from_secs(2),
+            in_flight_mutations: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            drain_started_tx,
+            stop_tx,
+            supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+        });
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        child.kill().expect("SIGKILL child");
+        state.terminal_children.lock().unwrap().push(child);
+
+        // Wait briefly for kernel to mark killed child waitable, then reap.
+        let mut reaped = 0;
+        for _ in 0..50 {
+            reaped = reap_exited_terminal_children(&state);
+            if reaped > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reaped, 1, "crashed terminal host child must be reaped");
+        assert!(state.terminal_children.lock().unwrap().is_empty());
+
+        // Subsequent `try_wait_spawned_host` still receives the preserved ExitStatus once.
+        let status = try_wait_spawned_host(&state, pid)
+            .expect("try_wait_spawned_host")
+            .expect("exit status preserved after background reap");
+        assert!(!status.success());
+        assert_eq!(try_wait_spawned_host(&state, pid).unwrap(), None);
+        drop(state);
+        if let Ok(owned) = std::sync::Arc::try_unwrap(store) {
+            let _ = owned.shutdown();
+        }
     }
 }

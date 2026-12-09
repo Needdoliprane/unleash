@@ -21,22 +21,36 @@ enum Framing {
     UntilClosed,
 }
 
-fn framing(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), InventoryError> {
+/// Closed read error for NDJSON chat framing distinguishing definite HTTP 4xx/5xx refusals
+/// from ambiguous network or framing interruptions (`F-RES-01`).
+pub(crate) enum NdjsonReadError {
+    /// Server returned an explicit HTTP 4xx/5xx error status before streaming NDJSON.
+    HttpError(u16),
+    /// Any other transport, redirect, limit, or framing failure.
+    Other(InventoryError),
+}
+
+fn framing_status(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), NdjsonReadError> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
     if !response
         .parse(head)
-        .map_err(|_| InventoryError::InvalidResponse)?
+        .map_err(|_| NdjsonReadError::Other(InventoryError::InvalidResponse))?
         .is_complete()
     {
-        return Err(InventoryError::InvalidResponse);
+        return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
     }
-    let code = response.code.ok_or(InventoryError::InvalidResponse)?;
+    let code = response
+        .code
+        .ok_or(NdjsonReadError::Other(InventoryError::InvalidResponse))?;
     if (300..400).contains(&code) {
-        return Err(InventoryError::RedirectRejected);
+        return Err(NdjsonReadError::Other(InventoryError::RedirectRejected));
+    }
+    if (400..600).contains(&code) {
+        return Err(NdjsonReadError::HttpError(code));
     }
     if code != 200 {
-        return Err(InventoryError::InvalidResponse);
+        return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
     }
     let mut length = None;
     let mut chunked = false;
@@ -49,7 +63,7 @@ fn framing(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), Inventor
             if matched_media
                 || !value.is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(expected))
             {
-                return Err(InventoryError::InvalidResponse);
+                return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
             }
             matched_media = true;
         }
@@ -58,29 +72,29 @@ fn framing(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), Inventor
                 || !header.value.iter().all(u8::is_ascii_digit)
                 || length.is_some()
             {
-                return Err(InventoryError::InvalidResponse);
+                return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
             }
             length = Some(
                 std::str::from_utf8(header.value)
-                    .map_err(|_| InventoryError::InvalidResponse)?
+                    .map_err(|_| NdjsonReadError::Other(InventoryError::InvalidResponse))?
                     .parse::<usize>()
-                    .map_err(|_| InventoryError::InvalidResponse)?,
+                    .map_err(|_| NdjsonReadError::Other(InventoryError::InvalidResponse))?,
             );
         }
         if header.name.eq_ignore_ascii_case("transfer-encoding") {
             if chunked || !header.value.eq_ignore_ascii_case(b"chunked") {
-                return Err(InventoryError::InvalidResponse);
+                return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
             }
             chunked = true;
         }
         if header.name.eq_ignore_ascii_case("content-encoding")
             && !header.value.eq_ignore_ascii_case(b"identity")
         {
-            return Err(InventoryError::InvalidResponse);
+            return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
         }
     }
     if (chunked && length.is_some()) || (media.is_some() && !matched_media) {
-        return Err(InventoryError::InvalidResponse);
+        return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
     }
     Ok((
         code,
@@ -90,6 +104,13 @@ fn framing(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), Inventor
             length.map_or(Framing::UntilClosed, Framing::Length)
         },
     ))
+}
+
+fn framing(head: &[u8], media: Option<&[u8]>) -> Result<(u16, Framing), InventoryError> {
+    framing_status(head, media).map_err(|err| match err {
+        NdjsonReadError::HttpError(_) => InventoryError::InvalidResponse,
+        NdjsonReadError::Other(inv) => inv,
+    })
 }
 
 async fn read_line<S: AsyncRead + Unpin + ?Sized>(
@@ -193,7 +214,7 @@ pub(super) async fn read_response<S: AsyncRead + Unpin + ?Sized>(
 pub(crate) async fn read_ndjson_body<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
-) -> Result<Vec<u8>, InventoryError> {
+) -> Result<Vec<u8>, NdjsonReadError> {
     let mut ignore = |_: &[u8]| Ok(());
     read_ndjson_body_observed(stream, bound, &mut ignore).await
 }
@@ -203,40 +224,38 @@ pub(crate) async fn read_ndjson_body_observed<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     bound: usize,
     observer: &mut BodyObserver<'_>,
-) -> Result<Vec<u8>, InventoryError> {
-    Ok(
-        read_with_media(stream, bound, Some(b"application/x-ndjson"), observer)
-            .await?
-            .body,
-    )
-}
-
-async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
-    stream: &mut S,
-    bound: usize,
-    media: Option<&[u8]>,
-    observer: &mut BodyObserver<'_>,
-) -> Result<Response, InventoryError> {
+) -> Result<Vec<u8>, NdjsonReadError> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(
             stream
                 .read_u8()
                 .await
-                .map_err(|_| InventoryError::InvalidResponse)?,
+                .map_err(|_| NdjsonReadError::Other(InventoryError::InvalidResponse))?,
         );
         if head.len() > MAX_HEAD {
-            return Err(InventoryError::InvalidResponse);
+            return Err(NdjsonReadError::Other(InventoryError::InvalidResponse));
         }
     }
-    let (status, framing) = framing(&head, media)?;
-    let body = match framing {
+    let (_status, framing) = framing_status(&head, Some(b"application/x-ndjson"))?;
+    read_body_for_framing(stream, framing, bound, observer)
+        .await
+        .map_err(NdjsonReadError::Other)
+}
+
+async fn read_body_for_framing<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    framing: Framing,
+    bound: usize,
+    observer: &mut BodyObserver<'_>,
+) -> Result<Vec<u8>, InventoryError> {
+    match framing {
         Framing::Length(length) => {
             let mut body = Vec::new();
             exact_bytes(stream, &mut body, length, bound, observer).await?;
-            body
+            Ok(body)
         }
-        Framing::Chunked => chunks(stream, bound, observer).await?,
+        Framing::Chunked => chunks(stream, bound, observer).await,
         Framing::UntilClosed => {
             let mut body = Vec::new();
             let mut buffer = [0; 4096];
@@ -261,9 +280,31 @@ async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
                 observer(bytes)?;
                 body.extend_from_slice(bytes);
             }
-            body
+            Ok(body)
         }
-    };
+    }
+}
+
+async fn read_with_media<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    bound: usize,
+    media: Option<&[u8]>,
+    observer: &mut BodyObserver<'_>,
+) -> Result<Response, InventoryError> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(
+            stream
+                .read_u8()
+                .await
+                .map_err(|_| InventoryError::InvalidResponse)?,
+        );
+        if head.len() > MAX_HEAD {
+            return Err(InventoryError::InvalidResponse);
+        }
+    }
+    let (status, framing) = framing(&head, media)?;
+    let body = read_body_for_framing(stream, framing, bound, observer).await?;
     Ok(Response { status, body })
 }
 

@@ -185,6 +185,54 @@ impl ProfileRef {
     }
 }
 
+pub(crate) fn is_safe_prefixed_route(path: &str, expected_suffix: &str) -> bool {
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    path == expected_suffix || path.ends_with(expected_suffix)
+}
+
+pub(crate) fn is_allowed_gemini_query(url: &reqwest::Url) -> bool {
+    let Some(raw_query) = url.query() else {
+        return true;
+    };
+    if raw_query.is_empty() {
+        return false;
+    }
+    let mut pairs = url.query_pairs();
+    match (pairs.next(), pairs.next()) {
+        (Some((k, v)), None) => k == "alt" && v == "sse",
+        _ => false,
+    }
+}
+
+pub(crate) fn is_safe_gemini_stream_path(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    if path == "/v1beta/models" {
+        return true;
+    }
+    let Some(before_action) = path.strip_suffix(":streamGenerateContent") else {
+        return false;
+    };
+    before_action.contains("/models/") || before_action.contains("/endpoints/")
+}
+
 pub(crate) fn parse_https_route(
     endpoint: &str,
     expected_path: &str,
@@ -195,11 +243,36 @@ pub(crate) fn parse_https_route(
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != expected_path
+        || !is_safe_prefixed_route(url.path(), expected_path)
         || url.query().is_some()
         || url.fragment().is_some()
         || model.trim().is_empty()
         || model.len() > MAX_MODEL_NAME
+        || url.host_str().is_some_and(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(unleash_protocol::is_forbidden_remote_ip)
+        })
+    {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(url)
+}
+
+pub(crate) fn parse_https_gemini_route(
+    endpoint: &str,
+    model: &str,
+) -> Result<reqwest::Url, TransportError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| TransportError::InvalidRequest)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !is_safe_gemini_stream_path(url.path())
+        || !is_allowed_gemini_query(&url)
+        || url.fragment().is_some()
+        || crate::gemini::validate_gemini_model_id(model).is_err()
         || url.host_str().is_some_and(|host| {
             host.trim_start_matches('[')
                 .trim_end_matches(']')

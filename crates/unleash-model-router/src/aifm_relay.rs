@@ -894,6 +894,7 @@ impl AifmC14RelayTransport {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .retry(reqwest::retry::never())
+            .dns_resolver(Arc::new(AifmRelayDnsResolver))
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.request_timeout)
             .timeout(config.request_timeout)
@@ -1537,6 +1538,37 @@ fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     first.to_str().ok()?.trim().parse::<u64>().ok()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AifmRelayDnsResolver;
+
+impl reqwest::dns::Resolve for AifmRelayDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<std::net::SocketAddr> =
+                if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    vec![std::net::SocketAddr::new(ip, 0)]
+                } else {
+                    tokio::net::lookup_host((trimmed, 0)).await?.collect()
+                };
+            let allowed: Vec<std::net::SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| !unleash_protocol::is_forbidden_remote_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AIFM C14 relay endpoint resolved to a forbidden IMDS/link-local/unspecified IP",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 fn validate_relay_base_url(raw: &str) -> Result<Url, AifmRelayError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
@@ -1571,6 +1603,16 @@ fn validate_relay_base_url(raw: &str) -> Result<Url, AifmRelayError> {
     {
         return Err(AifmRelayError::InvalidConfig {
             reason: String::from("relay base_url host or port invalid"),
+        });
+    }
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>()
+        && unleash_protocol::is_forbidden_remote_ip(ip)
+    {
+        return Err(AifmRelayError::InvalidConfig {
+            reason: String::from(
+                "relay base_url forbids IMDS/link-local, unspecified, broadcast, or multicast IPs",
+            ),
         });
     }
     Ok(url)
@@ -1777,5 +1819,24 @@ mod tests {
 
         let legacy = r#"{"schema_version":"aifm.worker-mission-error.v1","code":"INVALID_REQUEST","retryable":false}"#;
         assert!(AifmV2ErrorResponse::decode_strict(legacy).is_err());
+    }
+
+    #[test]
+    fn relay_base_url_rejects_imds_link_local_unspecified_and_multicast() {
+        for bad in [
+            "https://169.254.169.254/v1",
+            "https://[fe80::1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://0.0.0.0:8443",
+            "https://[::]:8443",
+            "https://224.0.0.1:8443",
+        ] {
+            assert!(
+                validate_relay_base_url(bad).is_err(),
+                "relay base_url MUST reject forbidden SSRF IP {bad}"
+            );
+        }
+        assert!(validate_relay_base_url("https://aifm-c14.internal:8443").is_ok());
+        assert!(validate_relay_base_url("https://127.0.0.1:8443").is_ok());
     }
 }

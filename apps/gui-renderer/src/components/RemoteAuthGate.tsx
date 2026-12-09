@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useRef, useState, type SyntheticEvent } from "react";
+import { Eye, EyeOff, KeyRound, Lock, LogIn, RefreshCw, ShieldCheck } from "lucide-react";
 import type { ThemeMode } from "../ipc/types";
 import {
   sanitizeHttpsUrl,
@@ -204,6 +205,15 @@ export function RemoteAuthGate({
 
         <main className="remote-auth-card" aria-labelledby="remote-auth-heading">
           <div className="remote-auth-header">
+            <div className="remote-auth-emblem" aria-hidden="true">
+              {authStatus.auth_mode === "one_time_code" ? (
+                <KeyRound size={20} strokeWidth={1.85} />
+              ) : authStatus.auth_mode === "oidc" ? (
+                <ShieldCheck size={20} strokeWidth={1.85} />
+              ) : (
+                <Lock size={20} strokeWidth={1.85} />
+              )}
+            </div>
             <h1 id="remote-auth-heading" className="remote-auth-title">
               {heading.title}
             </h1>
@@ -318,7 +328,12 @@ export function RemoteAuthGate({
                       setShowPassword((current) => !current);
                     }}
                   >
-                    {showPassword ? "Masquer" : "Afficher"}
+                    {showPassword ? (
+                      <EyeOff size={15} strokeWidth={1.85} aria-hidden="true" />
+                    ) : (
+                      <Eye size={15} strokeWidth={1.85} aria-hidden="true" />
+                    )}
+                    <span>{showPassword ? "Masquer" : "Afficher"}</span>
                   </button>
                 </div>
               </div>
@@ -330,7 +345,8 @@ export function RemoteAuthGate({
                 aria-busy={submitting}
                 data-testid="remote-auth-submit"
               >
-                {submitting ? "Connexion en cours…" : "Se connecter"}
+                <LogIn size={16} strokeWidth={2} aria-hidden="true" />
+                <span>{submitting ? "Connexion en cours…" : "Se connecter"}</span>
               </button>
             </form>
           ) : authStatus.auth_mode === "one_time_code" ? (
@@ -383,7 +399,8 @@ export function RemoteAuthGate({
                 aria-busy={submitting}
                 data-testid="remote-auth-submit"
               >
-                {submitting ? "Vérification en cours…" : "Valider le code"}
+                <KeyRound size={16} strokeWidth={2} aria-hidden="true" />
+                <span>{submitting ? "Vérification en cours…" : "Valider le code"}</span>
               </button>
             </form>
           ) : authStatus.auth_mode === "oidc" ? (
@@ -394,7 +411,8 @@ export function RemoteAuthGate({
                 onClick={handleOidcLogin}
                 data-testid="remote-auth-oidc-button"
               >
-                Se connecter avec SSO (OIDC / Keycloak)
+                <ShieldCheck size={17} strokeWidth={2} aria-hidden="true" />
+                <span>Se connecter avec SSO (OIDC / Keycloak)</span>
               </button>
             </div>
           ) : (
@@ -407,12 +425,23 @@ export function RemoteAuthGate({
                 }}
                 data-testid="remote-auth-retry-button"
               >
-                Vérifier la session
+                <RefreshCw size={16} strokeWidth={2} aria-hidden="true" />
+                <span>Vérifier la session</span>
               </button>
             </div>
           )}
 
           <footer className="remote-auth-footer">
+            <div className="remote-auth-pillars" aria-label="Garanties de sécurité">
+              <span className="remote-auth-pillar">
+                <Lock size={12} strokeWidth={2} aria-hidden="true" />
+                Cookie HttpOnly
+              </span>
+              <span className="remote-auth-pillar">
+                <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
+                Zéro secret navigateur
+              </span>
+            </div>
             <p>
               Session protégée par cookie HttpOnly côté serveur — aucun jeton ni mot de passe n’est
               enregistré dans le navigateur.

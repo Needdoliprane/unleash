@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Button } from "react-aria-components";
+import { PanelLeft } from "lucide-react";
 import { Icon } from "../components/Icons";
 import type { TransportAdapter } from "../ipc/types";
 import { newUuid } from "../ipc/uuid";
@@ -355,8 +356,8 @@ function ScopedChat({
         return (
           retained ?? {
             attachment,
-            label: `${REFERENCE_LABELS.get(attachment.kind) ?? "Référence"} ${attachment.id.slice(-8)}`,
-            description: attachment.id,
+            label: REFERENCE_LABELS.get(attachment.kind) ?? "Référence",
+            description: REFERENCE_LABELS.get(attachment.kind) ?? "Élément joint",
           }
         );
       }),
@@ -428,7 +429,8 @@ function ScopedChat({
             setHistoryOpen((open) => !open);
           }}
         >
-          <Icon name="menu" />
+          <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Historique</span>
         </Button>
         {!historyOpen ? (
           <Button

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "ca21028886e9ade8c7b0522913150352b83ecce1603d7ce01a695fa052623ae1",
+  "source_tree_digest": "a22a050ae3452aac22faf35f4a6c9fbec0245ab24828699f3c5c2c15cde8c310",
   "files": [
     {
       "path": "INDEX.md",
@@ -476,6 +476,12 @@
       "path": "architecture/workflow-dsl.md",
       "sha256": "ca1179043d72db954acde81cfdab24e09290ff17df3be1d6d9bf55cac477f7a0",
       "bytes": 14944,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "audits/V1_AUDIT_CERTIFICATION.md",
+      "sha256": "99c3a02bdf2584b57380aae27df9c9802ff17254c86e481606c4b214c36a8b11",
+      "bytes": 30846,
       "media_type": "text/markdown"
     },
     {

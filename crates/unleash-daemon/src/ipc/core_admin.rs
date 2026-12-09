@@ -3629,6 +3629,7 @@ async fn query_list_processes(
     session: &AuthenticatedSession,
     query: &QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
+    let _ = crate::terminal_service::reap_exited_terminal_children(state);
     let input: ListProcessesQuery = decode_query_payload(query)?;
     let (offset, limit) = parse_page_params(
         input.page_size,
@@ -3710,6 +3711,7 @@ async fn query_discover_terminals(
     session: &AuthenticatedSession,
     query: &QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
+    let _ = crate::terminal_service::reap_exited_terminal_children(state);
     let input: DiscoverTerminalsQuery = decode_query_payload(query)?;
     let (offset, limit) = parse_page_params(
         input.page_size,

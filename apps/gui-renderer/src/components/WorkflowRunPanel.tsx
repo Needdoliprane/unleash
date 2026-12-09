@@ -29,7 +29,10 @@ import {
   isValidUuid,
   useProjectDirectory,
 } from "../spaces/shared";
+import { GitBranch } from "lucide-react";
 import { SmartField } from "./SmartField";
+import { WorkflowRunFlowChart } from "./charts/WorkflowRunFlowChart";
+import { EmptyState } from "./ui/EmptyState";
 import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
 import { workflowLabel } from "./workflows/workflowGraphModel";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
@@ -429,6 +432,18 @@ function RunDetail({
         ) : null}
         {detail && !verified ? <span className="space-muted">Dernière observation</span> : null}
       </div>
+      {detail !== null ? (
+        <WorkflowRunFlowChart
+          state={detail.state}
+          stepCount={detail.forEachCursors.length}
+          {...(detail.forEachCursors[0]
+            ? {
+                batchCompleted: detail.forEachCursors[0].nextIndex,
+                batchTotal: detail.forEachCursors[0].itemCount,
+              }
+            : {})}
+        />
+      ) : null}
       {detail === null ? null : (
         <details className="workflow-run-expert">
           <summary>Informations techniques du run</summary>
@@ -731,9 +746,14 @@ function WorkflowRunList({
       </label>
       {showActive ? <p className="space-muted">Exécutions non terminées de cette page.</p> : null}
       {page && rows.length === 0 ? (
-        <p>
-          {showActive ? "Aucune exécution active sur cette page." : "Aucun run sur cette page."}
-        </p>
+        <EmptyState
+          compact
+          icon={<GitBranch size={18} strokeWidth={1.75} />}
+          title={
+            showActive ? "Aucune exécution active sur cette page." : "Aucun run sur cette page."
+          }
+          description="Décrivez un workflow à automatiser ou lancez une procédure préparée pour suivre ses étapes ici."
+        />
       ) : null}
       {page && rows.length > 0 ? (
         // eslint-disable-next-line jsx-a11y/no-redundant-roles -- WebKit omet les listes sans puces de l’arbre d’accessibilité.

@@ -170,17 +170,23 @@ impl PresentationCore {
     async fn take_or_connect_client(
         &self,
         client_guard: &mut Option<UnleashClient>,
-    ) -> Result<UnleashClient, PresentationError> {
+    ) -> Result<(UnleashClient, bool), PresentationError> {
         if let Some(existing) = client_guard.take() {
-            return Ok(existing);
+            if !existing.is_peer_closed() {
+                return Ok((existing, true));
+            }
+            tracing::info!(
+                "Connexion IPC présentation en cache fermée par le pair ; ouverture d'une connexion fraîche"
+            );
         }
         let cfg = {
             let guard = self.client_config.read().await;
             guard.clone().ok_or(PresentationError::ClientNotConnected)?
         };
-        UnleashClient::connect(cfg)
+        let fresh = UnleashClient::connect(cfg)
             .await
-            .map_err(PresentationError::from)
+            .map_err(PresentationError::from)?;
+        Ok((fresh, false))
     }
 
     /// Exécute une opération de lecture exposée du catalogue via `unleash-client`.
@@ -210,8 +216,22 @@ impl PresentationCore {
         };
 
         let mut client_guard = self.client.lock().await;
-        let mut client = self.take_or_connect_client(&mut client_guard).await?;
-        let res = client.query(&envelope).await;
+        let (mut client, was_cached) = self.take_or_connect_client(&mut client_guard).await?;
+        let mut res = client.query(&envelope).await;
+        if was_cached
+            && let Err(ref err) = res
+            && should_reset_client_connection(err)
+        {
+            tracing::info!(
+                operation = verified.as_str(),
+                error = %err,
+                "Reconnexion IPC transparente sur lecture pure après coupure de connexion en cache"
+            );
+            drop(client);
+            let (mut fresh_client, _) = self.take_or_connect_client(&mut client_guard).await?;
+            res = fresh_client.query(&envelope).await;
+            client = fresh_client;
+        }
         match &res {
             Err(err) if should_reset_client_connection(err) => {
                 tracing::warn!(
@@ -262,7 +282,7 @@ impl PresentationCore {
         let command_id = input.command_id;
 
         let mut client_guard = self.client.lock().await;
-        let mut client = self.take_or_connect_client(&mut client_guard).await?;
+        let (mut client, _) = self.take_or_connect_client(&mut client_guard).await?;
         let envelope = CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: fresh_request_id,
@@ -369,8 +389,26 @@ impl PresentationCore {
             let req_id = self.next_request_id();
             let (initial, reader, cursor) = {
                 let mut client_guard = self.client.lock().await;
-                let mut client = self.take_or_connect_client(&mut client_guard).await?;
-                match sync.sync_initial(client.connection_mut(), req_id).await {
+                let (mut client, was_cached) =
+                    self.take_or_connect_client(&mut client_guard).await?;
+                let mut init_res = sync.sync_initial(client.connection_mut(), req_id).await;
+                if was_cached
+                    && let Err(ref err) = init_res
+                    && should_reset_client_connection(err)
+                {
+                    tracing::info!(
+                        error = %err,
+                        "Reconnexion IPC transparente pour sync_initial après coupure de socket en cache"
+                    );
+                    drop(client);
+                    let (mut fresh_client, _) =
+                        self.take_or_connect_client(&mut client_guard).await?;
+                    init_res = sync
+                        .sync_initial(fresh_client.connection_mut(), req_id)
+                        .await;
+                    client = fresh_client;
+                }
+                match init_res {
                     Ok((initial, reader)) => {
                         *client_guard = Some(client);
                         let cursor = sync

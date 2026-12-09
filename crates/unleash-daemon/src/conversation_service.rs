@@ -108,6 +108,22 @@ pub(crate) fn start_for_receipt(
                                 | "conversation_daemon_draining"
                                 | "conversation_policy_changed"
                                 | "conversation_authorization_refused"
+                                | "conversation_local_exchange_failed"
+                                | "conversation_remote_exchange_failed"
+                                | "conversation_local_provider_failed"
+                                | "conversation_remote_provider_failed"
+                                | "conversation_local_outcome_unknown"
+                                | "conversation_remote_outcome_unknown"
+                                | "conversation_provider_refused"
+                                | "provider_authentication_refused"
+                                | "provider_access_refused"
+                                | "provider_model_unavailable"
+                                | "provider_request_rejected"
+                                | "conversation_rate_limited"
+                                | "conversation_dialect_unsupported"
+                                | "conversation_auth_unsupported"
+                                | "conversation_guard_unavailable"
+                                | "conversation_human_approval_required"
                         ) =>
                     {
                         message.clone()
@@ -509,12 +525,23 @@ fn prepare_remote_request(
             ConversationDialect::OpenaiChatCompletions,
             "openai-compatible",
         ),
+        ProviderDialectKind::GoogleGeminiNative => (
+            ConversationDialect::GoogleGeminiNative,
+            if payload.provider_kind() == ProviderKind::GoogleVertex {
+                "google-vertex"
+            } else {
+                "google-gemini"
+            },
+        ),
         _ => return Err(invalid("conversation_dialect_unsupported")),
     };
-    let secret = match payload.auth() {
-        ProviderAuthentication::None => None,
-        ProviderAuthentication::SecretRef { secret_ref }
-        | ProviderAuthentication::CustomHeader { secret_ref, .. } => Some(secret_ref.clone()),
+    let (secret, custom_header) = match payload.auth() {
+        ProviderAuthentication::None => (None, None),
+        ProviderAuthentication::SecretRef { secret_ref } => (Some(secret_ref.clone()), None),
+        ProviderAuthentication::CustomHeader {
+            header_name,
+            secret_ref,
+        } => (Some(secret_ref.clone()), Some(header_name.clone())),
         _ => return Err(invalid("conversation_auth_unsupported")),
     };
     let endpoint = match dialect {
@@ -527,9 +554,13 @@ fn prepare_remote_request(
         ConversationDialect::OpenaiChatCompletions => {
             destination.remote_chat_completions_endpoint()
         }
+        ConversationDialect::GoogleGeminiNative => destination.remote_dialect_endpoint_for_model(
+            unleash_protocol::provider_probe::RemoteProbeDialect::GoogleGeminiNative,
+            payload.model(),
+        ),
     }
     .ok_or_else(|| invalid("conversation_remote_request_invalid"))?;
-    FrozenRemoteConversationRequest::new(
+    let mut request = FrozenRemoteConversationRequest::new(
         &endpoint,
         provider,
         dialect,
@@ -540,8 +571,20 @@ fn prepare_remote_request(
         history,
         limits,
     )
-    .map(|request| Request::Remote(Box::new(request)))
-    .map_err(|_| invalid("conversation_remote_request_invalid"))
+    .map_err(|_| invalid("conversation_remote_request_invalid"))?;
+    if let Some(header_name) = custom_header {
+        request = request
+            .with_custom_auth_header(header_name)
+            .map_err(|_| invalid("conversation_remote_request_invalid"))?;
+    } else if dialect == ConversationDialect::GoogleGeminiNative
+        && payload.provider_kind() == ProviderKind::GoogleVertex
+    {
+        request = request.with_bearer_auth(true);
+    }
+    if let Some(tls) = payload.tls().filter(|cfg| !cfg.is_empty()) {
+        request = request.with_tls_config(tls.clone());
+    }
+    Ok(Request::Remote(Box::new(request)))
 }
 fn text_only_authority(
     admitted: &AdmittedConversationTurn,
@@ -697,9 +740,11 @@ async fn execute_admitted(
     };
     match request {
         Request::Local(request) => {
-            let _ = unleash_model_router::ollama_transport::execute(*request, dispatch, sink)
-                .await
-                .map_err(|_| invalid("conversation_local_exchange_failed"))?;
+            let execution =
+                unleash_model_router::ollama_transport::execute(*request, dispatch, sink)
+                    .await
+                    .map_err(|_| invalid("conversation_local_exchange_failed"))?;
+            classify_local_execution(&execution)?;
         }
         Request::Remote(request) => {
             let execution = unleash_model_router::conversation_transport::execute_remote(
@@ -707,17 +752,77 @@ async fn execute_admitted(
             )
             .await
             .map_err(|_| invalid("conversation_remote_exchange_failed"))?;
-            if let Err(ref err) = execution.receipt {
-                tracing::warn!(
-                    %err,
-                    refusal = ?execution.refusal,
-                    rate_limited = ?execution.rate_limited,
-                    "Remote conversation broker execution failed"
-                );
-            }
+            classify_remote_execution(&execution)?;
         }
     }
     Ok(())
+}
+
+fn classify_local_execution(
+    execution: &unleash_model_router::ollama_transport::OllamaChatExecution,
+) -> Result<(), StoreError> {
+    match &execution.receipt {
+        Ok(receipt) if receipt.state == unleash_domain::ActionState::ObservedSuccess => Ok(()),
+        Ok(receipt) if receipt.state == unleash_domain::ActionState::OutcomeUnknown => {
+            Err(invalid("conversation_local_outcome_unknown"))
+        }
+        Ok(receipt) => {
+            tracing::warn!(
+                action_state = ?receipt.state,
+                "Local Ollama conversation exchange returned non-success receipt"
+            );
+            Err(invalid("conversation_local_provider_failed"))
+        }
+        Err(unleash_action_broker::ActionBrokerError::OutcomeUnknown { .. }) => {
+            tracing::warn!("Local Ollama conversation broker execution ended outcome_unknown");
+            Err(invalid("conversation_local_outcome_unknown"))
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Local Ollama conversation broker execution failed");
+            Err(invalid("conversation_local_provider_failed"))
+        }
+    }
+}
+
+fn classify_remote_execution(
+    execution: &unleash_model_router::conversation_transport::ConversationExecution,
+) -> Result<(), StoreError> {
+    if execution.rate_limited.is_some() {
+        tracing::warn!(
+            rate_limited = ?execution.rate_limited,
+            "Remote conversation rate-limited by provider"
+        );
+        return Err(invalid("conversation_rate_limited"));
+    }
+    if let Some(refusal) = execution.refusal {
+        tracing::warn!(
+            status = refusal.status,
+            reason = refusal.refusal.reason(),
+            "Remote conversation refused by provider"
+        );
+        return Err(invalid(refusal.refusal.reason()));
+    }
+    match &execution.receipt {
+        Ok(receipt) if receipt.state == unleash_domain::ActionState::ObservedSuccess => Ok(()),
+        Ok(receipt) if receipt.state == unleash_domain::ActionState::OutcomeUnknown => {
+            Err(invalid("conversation_remote_outcome_unknown"))
+        }
+        Ok(receipt) => {
+            tracing::warn!(
+                action_state = ?receipt.state,
+                "Remote conversation exchange returned non-success receipt"
+            );
+            Err(invalid("conversation_remote_provider_failed"))
+        }
+        Err(unleash_action_broker::ActionBrokerError::OutcomeUnknown { .. }) => {
+            tracing::warn!("Remote conversation broker execution ended outcome_unknown");
+            Err(invalid("conversation_remote_outcome_unknown"))
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Remote conversation broker execution failed");
+            Err(invalid("conversation_remote_provider_failed"))
+        }
+    }
 }
 struct Sink {
     store: Arc<UnleashStore>,

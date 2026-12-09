@@ -11,14 +11,16 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use secrecy::ExposeSecret as _;
 use sha2::{Digest, Sha256};
 use unleash_action_broker::{
-    BoxFuture, ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities,
-    GuardConstraint, GuardDecisionRef, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
-    GuardEvaluationResponse, GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardPort,
-    GuardPortError, GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
+    BoxFuture, ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardApprovalCorrelation,
+    GuardAuditReference, GuardCapabilities, GuardConstraint, GuardDecisionRef,
+    GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse, GuardHealthReport,
+    GuardHealthStatus, GuardMappingProfile, GuardPort, GuardPortError, GuardRemotePolicySummary,
+    GuardRevocationReceipt, GuardSubjectActionRequest, NONE_ACCEPTED_PROFILE_ID,
     NegotiateCapabilitiesRequest, SystemClockAndTimer,
 };
 use unleash_domain::{
-    ActionId, ApprovalScopeId, ClockPort, IdGeneratorPort, ProjectId, Revision, TimestampMs,
+    ActionId, ApprovalScopeId, ClockPort, IdGeneratorPort, ProjectId, Revision, Sha256Digest,
+    TimestampMs,
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -36,8 +38,10 @@ use crate::wire::{
 };
 
 const HEADER_CONTRACT_VERSION: &str = "x-unleash-guard-contract";
+const HEADER_MAPPING_PROFILE: &str = "x-unleash-guard-mapping-profile";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
 const HEADER_TIMEOUT_MS: &str = "x-unleash-timeout-ms";
+const APPROVAL_V1_CONSTRAINT_KIND: &str = "unleash.approval_v1.request";
 const MAX_OBSERVED_LEN: usize = 128;
 const MAX_AUDIT_REF_LEN: usize = 517;
 const MAX_CACHED_AUDIT_REFS: usize = 256;
@@ -60,6 +64,7 @@ pub struct HttpGuardAdapter {
     cached_capabilities: Mutex<Option<GuardCapabilities>>,
     active_eval_contract: Mutex<String>,
     latest_eval_audit_refs: Mutex<VecDeque<(String, String)>>,
+    latest_approval_correlations: Mutex<VecDeque<(String, GuardApprovalCorrelation)>>,
 }
 
 impl fmt::Debug for HttpGuardAdapter {
@@ -86,6 +91,7 @@ impl HttpGuardAdapter {
             cached_capabilities: Mutex::new(None),
             active_eval_contract: Mutex::new(initial_contract),
             latest_eval_audit_refs: Mutex::new(VecDeque::new()),
+            latest_approval_correlations: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -128,6 +134,53 @@ impl HttpGuardAdapter {
             guard.pop_front();
         }
         guard.push_back((evaluation_id, audit_ref));
+    }
+
+    /// Retourne la corrélation `approval_v1` (`unleash.approval_v1.request`) observée en Phase 1
+    /// pour `evaluation_id`, si présente dans le cache borné.
+    #[must_use]
+    pub fn lookup_approval_correlation(
+        &self,
+        evaluation_id: &str,
+    ) -> Option<GuardApprovalCorrelation> {
+        self.latest_approval_correlations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(id, _)| id == evaluation_id)
+            .map(|(_, corr)| corr.clone())
+    }
+
+    fn record_approval_correlation(
+        &self,
+        evaluation_id: String,
+        correlation: GuardApprovalCorrelation,
+    ) {
+        let mut guard = self
+            .latest_approval_correlations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(id, _)| id != &evaluation_id);
+        if guard.len() >= MAX_CACHED_AUDIT_REFS {
+            guard.pop_front();
+        }
+        guard.push_back((evaluation_id, correlation));
+    }
+
+    fn apply_mapping_profile_header(
+        &self,
+        req_builder: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        let profile_id = self.config.mapping_profile().profile_id();
+        if matches!(
+            profile_id,
+            NONE_ACCEPTED_PROFILE_ID | APPROVAL_V1_PROFILE_ID
+        ) {
+            req_builder.header(HEADER_MAPPING_PROFILE, profile_id)
+        } else {
+            req_builder
+        }
     }
 
     /// Retourne les dernières capacités négociées et mises en cache par [`GuardPort::negotiate_capabilities`].
@@ -211,11 +264,12 @@ impl HttpGuardAdapter {
         self.ensure_no_adapter_secret(&body_json)?;
 
         let url = self.endpoint_url("evaluate")?;
-        let req_builder = self
-            .client
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_json);
+        let req_builder = self.apply_mapping_profile_header(
+            self.client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body_json),
+        );
 
         tracing::debug!(
             action_id = %request.action_id,
@@ -246,7 +300,11 @@ impl HttpGuardAdapter {
                 detail: String::from("request_id de réponse discordant"),
             });
         }
-        validate_evaluate_response_semantics(&parsed, self.clock.now_ms())?;
+        if let Some(correlation) =
+            validate_evaluate_response_semantics(&parsed, self.clock.now_ms(), &self.config)?
+        {
+            self.record_approval_correlation(parsed.evaluation_id.clone(), correlation);
+        }
 
         Ok(parsed)
     }
@@ -277,11 +335,12 @@ impl HttpGuardAdapter {
         self.ensure_no_adapter_secret(&body_json)?;
 
         let url = self.endpoint_url("evaluate")?;
-        let req_builder = self
-            .client
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body_json);
+        let req_builder = self.apply_mapping_profile_header(
+            self.client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body_json),
+        );
 
         tracing::debug!(
             action_id = %request.action_id,
@@ -321,7 +380,11 @@ impl HttpGuardAdapter {
                 detail: String::from("authorization_evaluation_id de réponse v1.1 discordant"),
             });
         }
-        validate_evaluate_v1_1_response_semantics(&parsed, self.clock.now_ms(), &self.config)?;
+        if let Some(correlation) =
+            validate_evaluate_v1_1_response_semantics(&parsed, self.clock.now_ms(), &self.config)?
+        {
+            self.record_approval_correlation(parsed.evaluation_id.clone(), correlation);
+        }
         self.record_eval_audit_ref(parsed.evaluation_id.clone(), parsed.audit_ref.clone());
 
         Ok(parsed)
@@ -1479,7 +1542,8 @@ fn validate_wire_constraints(constraints: &[GuardConstraint]) -> Result<(), Guar
 fn validate_evaluate_response_semantics(
     resp: &GuardEvaluateResponse,
     now_utc: TimestampMs,
-) -> Result<(), GuardAdapterError> {
+    config: &GuardAdapterConfig,
+) -> Result<Option<GuardApprovalCorrelation>, GuardAdapterError> {
     validate_response_text("evaluation_id", &resp.evaluation_id, MAX_WIRE_STR_LEN)?;
     if GuardDecisionRef::new(resp.evaluation_id.clone()).is_err() {
         return Err(GuardAdapterError::MalformedResponse {
@@ -1495,12 +1559,14 @@ fn validate_evaluate_response_semantics(
             detail: String::from("reason_code obligatoire pour une décision Deny"),
         });
     }
-    if !matches!(resp.decision, WireGuardDecision::Allow) && !resp.constraints.is_empty() {
-        return Err(GuardAdapterError::MalformedResponse {
-            detail: String::from("constraints interdit hors décision Allow"),
-        });
-    }
     validate_wire_constraints(&resp.constraints)?;
+    let approval_correlation = validate_decision_constraints(
+        resp.decision,
+        &resp.constraints,
+        &resp.evaluation_id,
+        None,
+        config,
+    )?;
 
     if let Some(ts) = resp.expires_at_ms {
         if ts <= 0 {
@@ -1514,14 +1580,14 @@ fn validate_evaluate_response_semantics(
             });
         }
     }
-    Ok(())
+    Ok(approval_correlation)
 }
 
 fn validate_evaluate_v1_1_response_semantics(
     resp: &GuardEvaluateResponseV1_1,
     now_utc: TimestampMs,
     config: &GuardAdapterConfig,
-) -> Result<(), GuardAdapterError> {
+) -> Result<Option<GuardApprovalCorrelation>, GuardAdapterError> {
     validate_response_text("evaluation_id", &resp.evaluation_id, MAX_WIRE_STR_LEN)?;
     if GuardDecisionRef::new(resp.evaluation_id.clone()).is_err() {
         return Err(GuardAdapterError::MalformedResponse {
@@ -1563,12 +1629,14 @@ fn validate_evaluate_v1_1_response_semantics(
             detail: String::from("reason_code obligatoire pour une décision Deny v1.1"),
         });
     }
-    if !matches!(resp.decision, WireGuardDecision::Allow) && !resp.constraints.is_empty() {
-        return Err(GuardAdapterError::MalformedResponse {
-            detail: String::from("constraints interdit hors décision Allow v1.1"),
-        });
-    }
     validate_wire_constraints(&resp.constraints)?;
+    let approval_correlation = validate_decision_constraints(
+        resp.decision,
+        &resp.constraints,
+        &resp.evaluation_id,
+        Some(&resp.authorization_evaluation_id),
+        config,
+    )?;
 
     if let Some(ts) = resp.expires_at_ms {
         if ts <= 0 {
@@ -1582,7 +1650,153 @@ fn validate_evaluate_v1_1_response_semantics(
             });
         }
     }
-    Ok(())
+    Ok(approval_correlation)
+}
+
+fn validate_decision_constraints(
+    decision: WireGuardDecision,
+    constraints: &[GuardConstraint],
+    resp_evaluation_id: &str,
+    auth_evaluation_id: Option<&str>,
+    config: &GuardAdapterConfig,
+) -> Result<Option<GuardApprovalCorrelation>, GuardAdapterError> {
+    match decision {
+        WireGuardDecision::Allow => Ok(None),
+        WireGuardDecision::Deny => {
+            if !constraints.is_empty() {
+                return Err(GuardAdapterError::MalformedResponse {
+                    detail: String::from("constraints interdit sur décision Deny"),
+                });
+            }
+            Ok(None)
+        }
+        WireGuardDecision::RequireApproval => {
+            if constraints.is_empty() {
+                return Ok(None);
+            }
+            if config.mapping_profile().profile_id() != APPROVAL_V1_PROFILE_ID {
+                return Err(GuardAdapterError::MalformedResponse {
+                    detail: String::from(
+                        "constraints sur RequireApproval interdit hors profil approval_v1",
+                    ),
+                });
+            }
+            let [constraint] = constraints else {
+                return Err(GuardAdapterError::MalformedResponse {
+                    detail: String::from(
+                        "une seule contrainte unleash.approval_v1.request attendue sur RequireApproval",
+                    ),
+                });
+            };
+            parse_approval_v1_correlation_constraint(
+                constraint,
+                resp_evaluation_id,
+                auth_evaluation_id,
+                config,
+            )
+            .map(Some)
+        }
+    }
+}
+
+fn parse_approval_v1_correlation_constraint(
+    constraint: &GuardConstraint,
+    resp_evaluation_id: &str,
+    auth_evaluation_id: Option<&str>,
+    config: &GuardAdapterConfig,
+) -> Result<GuardApprovalCorrelation, GuardAdapterError> {
+    if constraint.kind != APPROVAL_V1_CONSTRAINT_KIND
+        || constraint.continuous
+        || constraint.contradiction_group.is_some()
+    {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from(
+                "contrainte RequireApproval non autorisée (attendu unleash.approval_v1.request)",
+            ),
+        });
+    }
+    for (k, v) in &constraint.parameters {
+        if !matches!(
+            k.as_str(),
+            "profile"
+                | "approval_request_id"
+                | "approval_digest"
+                | "evaluation_id"
+                | "tenant_id"
+                | "subject_key"
+                | "expires_at_ms"
+                | "mission_id"
+        ) {
+            return Err(GuardAdapterError::MalformedResponse {
+                detail: String::from("paramètre inconnu dans unleash.approval_v1.request"),
+            });
+        }
+        ensure_no_response_secret("approval_v1.parameters", v, config)?;
+    }
+    if constraint.parameters.get("profile").map(String::as_str) != Some(APPROVAL_V1_PROFILE_ID) {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("profile invalide dans unleash.approval_v1.request"),
+        });
+    }
+    let approval_request_id = constraint
+        .parameters
+        .get("approval_request_id")
+        .filter(|id| !id.trim().is_empty() && id.as_str() == constraint.constraint_id.as_str())
+        .ok_or_else(|| GuardAdapterError::MalformedResponse {
+            detail: String::from(
+                "approval_request_id absent ou discordant avec constraint_id dans unleash.approval_v1.request",
+            ),
+        })?
+        .clone();
+    let raw_digest = constraint
+        .parameters
+        .get("approval_digest")
+        .filter(|d| d.starts_with("sha256:"))
+        .ok_or_else(|| GuardAdapterError::MalformedResponse {
+            detail: String::from(
+                "approval_digest sha256:... absent dans unleash.approval_v1.request",
+            ),
+        })?;
+    let approval_digest =
+        Sha256Digest::from_str(raw_digest).map_err(|_| GuardAdapterError::MalformedResponse {
+            detail: String::from("approval_digest malformé dans unleash.approval_v1.request"),
+        })?;
+    let corr_eval_id = constraint
+        .parameters
+        .get("evaluation_id")
+        .map(String::as_str)
+        .ok_or_else(|| GuardAdapterError::MalformedResponse {
+            detail: String::from("evaluation_id absent dans unleash.approval_v1.request"),
+        })?;
+    if corr_eval_id != resp_evaluation_id && auth_evaluation_id != Some(corr_eval_id) {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("evaluation_id discordant dans unleash.approval_v1.request"),
+        });
+    }
+    for req_key in ["tenant_id", "subject_key"] {
+        if constraint
+            .parameters
+            .get(req_key)
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            return Err(GuardAdapterError::MalformedResponse {
+                detail: format!("{req_key} absent dans unleash.approval_v1.request"),
+            });
+        }
+    }
+    let expires_at_ms = constraint
+        .parameters
+        .get("expires_at_ms")
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|&ts| ts > 0)
+        .ok_or_else(|| GuardAdapterError::MalformedResponse {
+            detail: String::from("expires_at_ms invalide dans unleash.approval_v1.request"),
+        })?;
+    Ok(GuardApprovalCorrelation {
+        approval_request_id,
+        approval_digest,
+        expires_at_ms: TimestampMs::new(expires_at_ms),
+    })
 }
 
 fn map_wire_decision_to_broker(
@@ -1922,6 +2136,13 @@ impl GuardPort for HttpGuardAdapter {
                 .await
                 .map_err(GuardAdapterError::into_guard_port_error)
         })
+    }
+
+    fn lookup_approval_correlation(
+        &self,
+        decision_ref: &GuardDecisionRef,
+    ) -> Option<GuardApprovalCorrelation> {
+        Self::lookup_approval_correlation(self, decision_ref.as_str())
     }
 }
 

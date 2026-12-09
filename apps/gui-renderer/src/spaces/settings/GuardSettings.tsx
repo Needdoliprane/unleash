@@ -2,6 +2,8 @@
 
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
+import { HumanTime } from "../../components/ui/HumanTime";
+import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
 import { SmartField } from "../../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
@@ -266,19 +268,19 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                 const disp = readOptionalString(found, "disposition");
                 const dispReason = readOptionalString(found, "disposition_reason");
                 setApprovalResolutionNotice(
-                  `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur : état = ${stateLabel}${
+                  `Cette demande a déjà été tranchée par un autre opérateur : état = ${stateLabel}${
                     disp ? ` (${formatEnumLabel(disp)})` : ""
                   }${dispReason ? ` · motif : ${dispReason}` : ""}.`,
                 );
               } else {
                 setApprovalResolutionNotice(
-                  `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur et retirée de la file.`,
+                  "Cette demande a déjà été tranchée par un autre opérateur et retirée de la file.",
                 );
               }
             })
             .catch(() => {
               setApprovalResolutionNotice(
-                `Cette demande (${conflictedId}) a déjà été tranchée par un autre opérateur ; la file a été rechargée.`,
+                "Cette demande a déjà été tranchée par un autre opérateur ; la file a été rechargée.",
               );
             });
         }
@@ -380,14 +382,28 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                         {targetLabel} · {formatEnumLabel(item.classification)}
                       </p>
                       {expiresAtLabel ? (
-                        <p className="space-subtitle">Échéance {expiresAtLabel}</p>
+                        <p className="space-subtitle">
+                          Échéance{" "}
+                          {item.expiresAtMs ? (
+                            <HumanTime value={item.expiresAtMs} />
+                          ) : (
+                            expiresAtLabel
+                          )}
+                        </p>
                       ) : null}
-                      <details className="local-disclosure">
-                        <summary>Détails techniques</summary>
-                        {item.projectId ? <p className="mono">Projet {item.projectId}</p> : null}
-                        {requestedAtLabel ? <p>Demandée le {requestedAtLabel}</p> : null}
-                        <p>{formatEnumLabel(item.state)}</p>
-                      </details>
+                      <TechnicalDetails
+                        title="Détails techniques"
+                        entries={[
+                          { label: "Identifiant d’action", value: item.actionId, copyable: true },
+                          {
+                            label: "Projet",
+                            value: item.projectId ? `Projet ${item.projectId}` : null,
+                            copyable: Boolean(item.projectId),
+                          },
+                          { label: "Demandée le", value: requestedAtLabel, mono: false },
+                          { label: "État", value: formatEnumLabel(item.state), mono: false },
+                        ]}
+                      />
                     </div>
                     <Button
                       className="control-button"
@@ -412,8 +428,8 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
           <div className="space-receipt-card space-mt-2" data-testid="approval-examine-panel">
             <dl className="space-kv-list">
               <div>
-                <dt>Action</dt>
-                <dd className="mono">{examinedApproval.actionId}</dd>
+                <dt>Demande</dt>
+                <dd>{examinedApproval.reason}</dd>
               </div>
               {examinedApproval.commandSummary ? (
                 <div>
@@ -422,20 +438,23 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                 </div>
               ) : null}
               <div>
-                <dt>Périmètre (approval_scope)</dt>
-                <dd className="mono">
-                  {examinedApproval.approvalScope ?? examinedApproval.scopeKey}
-                </dd>
-              </div>
-              <div>
-                <dt>Empreinte (payload_digest)</dt>
-                <dd className="mono">{examinedApproval.payloadHash}</dd>
-              </div>
-              <div>
-                <dt>Révision</dt>
-                <dd className="mono">{String(examinedApproval.revision)}</dd>
+                <dt>Périmètre</dt>
+                <dd>{examinedApproval.approvalScope ?? examinedApproval.scopeKey}</dd>
               </div>
             </dl>
+            <TechnicalDetails
+              title="Détails techniques"
+              className="space-mt-2"
+              entries={[
+                { label: "Action", value: examinedApproval.actionId, copyable: true },
+                {
+                  label: "Empreinte (payload_digest)",
+                  value: examinedApproval.payloadHash,
+                  copyable: true,
+                },
+                { label: "Révision", value: examinedApproval.revision },
+              ]}
+            />
             <label className="space-field space-mt-2">
               <span>Motif décision approbation (obligatoire)</span>
               <input

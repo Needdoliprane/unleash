@@ -5,6 +5,8 @@ import {
   probePhaseLabel,
   probeReasonLabel,
 } from "../ipc/providerProbePresentation";
+import { HumanTime } from "./ui/HumanTime";
+import { TechnicalDetails } from "./ui/TechnicalDetails";
 
 export function ProviderProbeOutcome({ outcome }: { outcome: LatestProbeOutcome | null }) {
   if (!outcome) return <p className="space-muted provider-outcome">Aucune sonde enregistrée.</p>;
@@ -16,18 +18,12 @@ export function ProviderProbeOutcome({ outcome }: { outcome: LatestProbeOutcome 
         <span> · {probePhaseLabel(outcome.phase)}</span>
       </p>
       {reason ? <p>{reason}</p> : null}
-      {outcome.observedAt ? (
-        <time dateTime={outcome.observedAt}>
-          {new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeStyle: "short" }).format(
-            new Date(outcome.observedAt),
-          )}
-        </time>
-      ) : null}
+      {outcome.observedAt ? <HumanTime value={outcome.observedAt} /> : null}
       {outcome.reason ? (
-        <details>
-          <summary>Motif technique</summary>
-          <code>{outcome.reason}</code>
-        </details>
+        <TechnicalDetails
+          title="Motif technique"
+          entries={[{ label: "Code", value: outcome.reason }]}
+        />
       ) : null}
     </div>
   );
