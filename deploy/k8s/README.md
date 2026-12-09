@@ -14,31 +14,71 @@ Le pod unique `Deployment/unleash` (`replicas: 1`, `strategy: Recreate`) respect
     - *Compromis de reprise après crash* : toute mise à jour ou redémarrage propre préserve 100 % du ledger sur TrueNAS NFS ; en cas de panne matérielle brutale d'un nœud sans `SIGTERM`, le redémarrage repart du dernier instantané NFS synchronisé (jusqu'à l'ajout éventuel d'un CSI bloc).
   - `unleash-web` (port TCP interne `7432`) ne monte **jamais** `unleash-local` ni `unleash-data` et ne sert que les routes fermées `/api/v1/*` + les assets statiques `/usr/share/unleash-web/dist`.
 - **`INV-052` (confinement des secrets)** :
-  - Zéro secret dans Git, les ConfigMaps ou les variables d'environnement.
+  - Zéro secret dans Git, les ConfigMaps, les variables d'environnement ou l'image conteneur publique (`.dockerignore` exclut `.env*`, `.state/`, `*.pem`, `*.key`, `*.crt`, `*.sqlite*`, `deploy/`).
   - Un initContainer dédié (`init-unleash-web-secrets`, sans accès à `unleash-data`) copie `OIDC_CLIENT_SECRET` depuis le Secret pré-provisionné `ovtp-identity-oidc-secret` vers un `emptyDir` RAM privé (`/run/unleash/secrets/unleash_oidc_client_secret`, mode `0400`). `unleashd` ne monte jamais ce volume ni le Secret OIDC.
   - Les cookies de session sont opaques (`__Host-unleash_session`, `HttpOnly; Secure; SameSite=Strict`) ; aucun jeton OIDC n'est exposé au navigateur.
 - **`INV-046`** : l'image runtime (`deploy/k8s/Dockerfile`, `linux/amd64`) ne copie jamais `.claude/`.
 - **Durcissement PodSecurity `restricted`** : `runAsNonRoot: true`, `UID/GID 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false` sur le `ServiceAccount` et le pod.
 - **Routage Traefik & SSE** : `Certificate/unleash-web-tls` (`ClusterIssuer homelab-ca`), `IngressRoute` sur `websecure` (HTTP → HTTPS 301 global), `ServersTransport` sans timeout d'en-tête et `flushInterval: 1ms` pour `/api/v1/events`, `Middleware` anti-spoofing (`Forwarded`, `X-Forwarded-User/Groups/Email` vidés, `X-Powered-By` supprimé ; HSTS/CSP/COOP émis en occurrence unique par `unleash-web`).
 
-## 2. Séparation des responsabilités (RACI avec `ovtp-ops`)
+## 2. Stratégie 2 registres OCI & CI/CD (`linux/amd64`, immuable)
+
+OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux validée sur le homelab :
+
+| Environnement | Registre & image | Visibilité | Pull secret K8s | Politique d'immuabilité |
+| :--- | :--- | :--- | :--- | :--- |
+| **K8s DEV** (`--context dev`) | `registry.k8s.home.arpa/dev/unleash:sha-<short-sha>@sha256:…` (Harbor LAN `192.168.1.201`, scan Trivy auto, rétention des 5 derniers tags) | Privé LAN | `ovtp-registry-pull` (déjà provisionné dans `unleash` par `ovtp-ops`, référencé via `imagePullSecrets` dans `overlays/dev/patches-dev.yaml` car `Deployment/unleash` utilise `ServiceAccount/unleash`) | Tag traçable `sha-<short-sha>` + digest `@sha256:…` |
+| **K8s QA** (`--context qa`) | `docker.io/ovpt/unleash:sha-<short-sha>@sha256:…` (Docker Hub public ; miroir CI identique sur `ghcr.io/needdoliprane/unleash`) | **Public** (`is_private: false`, open source Apache-2.0) | **Aucun** (`imagePullSecrets` non requis en QA) | Tag immuable (jamais `:latest`) + digest `@sha256:…` obligatoire (`ValidatingAdmissionPolicy qa-immutable-images`) |
+
+- **Parité binaire DEV ↔ QA** : le même manifeste `linux/amd64` (même digest `@sha256:…`, `--provenance=false --sbom=false`) est poussé vers Harbor DEV et vers Docker Hub public `docker.io/ovpt/unleash`, afin que `verify_k8s_unleash.py --env qa --compare-dev` prouve l'identité exacte de `imageID` entre DEV et QA sans coupler QA au réseau Harbor DEV.
+- **Double publication CI/CD (`.github/workflows/container-image.yml`)** :
+  - Publie systématiquement sur `ghcr.io/needdoliprane/unleash` (via `GITHUB_TOKEN`, compatible PR/forks).
+  - Active automatiquement la double publication vers `docker.io/ovpt/unleash` (mêmes tags immuables `sha-<short-sha>`, `<version>` sur GitHub Release, labels OCI `org.opencontainers.image.{source,revision,licenses=Apache-2.0}`, même digest `@sha256:…` publié dans `$GITHUB_STEP_SUMMARY`) dès que les deux secrets GitHub Repository suivants sont configurés :
+    - `DOCKERHUB_USERNAME` : identifiant Docker Hub autorisé sur l'organisation `ovpt`.
+    - `DOCKERHUB_TOKEN` : Personal Access Token Docker Hub scopé **Read & Write** sur l'organisation `ovpt` (jamais committé ni journalisé).
+- **Build & push local depuis le Mac (`--platform linux/amd64`)** :
+
+  ```bash
+  # 1. Connexion Harbor DEV via le robot push du Trousseau macOS (sans jamais afficher le secret)
+  security find-generic-password -s homelab-harbor-dev-push -a 'robot$dev+mac-push' -w \
+    | docker login registry.k8s.home.arpa -u 'robot$dev+mac-push' --password-stdin
+
+  # 2. Build linux/amd64 immuable + push Harbor DEV (et Docker Hub public ovpt/unleash)
+  SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+  FULL_SHA="$(git rev-parse HEAD)"
+  BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+    -f deploy/k8s/Dockerfile \
+    --build-arg VCS_REF="${FULL_SHA}" \
+    --build-arg IMAGE_VERSION="sha-${SHORT_SHA}" \
+    --build-arg BUILD_DATE="${BUILD_DATE}" \
+    -t "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}" \
+    -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
+    --push .
+  ```
+
+## 3. Séparation des responsabilités (RACI avec `ovtp-ops`)
 
 | Périmètre | Propriétaire | Objets concernés |
 | :--- | :--- | :--- |
-| **Socle plateforme & identité** | **`ovtp-ops`** (ne jamais créer ni modifier depuis Unleash) | `Namespace/unleash` (labels `pod-security.kubernetes.io/enforce: restricted`, `homelab.k8s/immutable-images: required`), `NetworkPolicy/ovtp-app-baseline`, `ConfigMap/ovtp-identity-config` (`ca.crt`, URLs), `Secret/ovtp-identity-oidc-secret`, `ovtp-identity` (Keycloak), namespaces système |
+| **Socle plateforme & identité** | **`ovtp-ops`** (ne jamais créer ni modifier depuis Unleash) | `Namespace/unleash` (labels `pod-security.kubernetes.io/enforce: restricted`, `homelab.k8s/immutable-images: required`), `NetworkPolicy/ovtp-app-baseline`, `ConfigMap/ovtp-identity-config` (`ca.crt`, URLs, clés Harbor), `Secret/ovtp-identity-oidc-secret`, `Secret/ovtp-registry-pull` (DEV), `ovtp-identity` (Keycloak), namespaces système |
 | **Charge applicative Unleash** | **Unleash (`deploy/k8s/`)** | `ServiceAccount/unleash`, `PersistentVolumeClaim/unleash-data`, `ConfigMap/unleash-web-config-*`, `Deployment/unleash`, `Service/unleash-web`, `Certificate/unleash-web-tls`, `ServersTransport/unleash-web-sse`, `Middleware/unleash-web-headers`, `IngressRoute/unleash-web` |
 
-## 3. Déploiement sur DEV (`--context dev`)
+## 4. Déploiement sur DEV (`--context dev`, Harbor LAN)
 
 > **Rappel shell** : chaque commande doit sourcer `~/homelab-k8s/env.sh` dans le **même appel** et spécifier explicitement `--context dev` ou `--context qa`.
 
-1. Épingler le digest immuable `linux/amd64` publié sur GHCR dans `deploy/k8s/overlays/dev/kustomization.yaml` :
+1. Épingler le tag immuable et le digest `linux/amd64` poussés sur Harbor DEV dans `deploy/k8s/overlays/dev/kustomization.yaml` :
 
    ```yaml
    images:
      - name: ghcr.io/needdoliprane/unleash
+       newName: registry.k8s.home.arpa/dev/unleash
+       newTag: sha-<short-sha>
        digest: sha256:<digest-linux-amd64>
    ```
+
+   (`deploy/k8s/overlays/dev/patches-dev.yaml` attache déjà `imagePullSecrets: [{ name: ovtp-registry-pull }]` sur `Deployment/unleash`.)
 
 2. Contrôler le rendu Kustomize, le `dry-run=server` et appliquer :
 
@@ -63,9 +103,9 @@ Le pod unique `Deployment/unleash` (`replicas: 1`, `strategy: Recreate`) respect
    python3 -B tools/e2e/verify_k8s_unleash.py --env dev
    ```
 
-## 4. Promotion par digest immuable DEV → QA (`--context qa`)
+## 5. Promotion par digest immuable DEV → QA (`--context qa`, Docker Hub public `ovpt/unleash`)
 
-On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni la configuration, ni les données (le PVC QA utilise `truenas-nfs-qa` avec reclaim `Retain` ; ne jamais supprimer le PVC ou le namespace QA sans accord explicite de Louis).
+On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni la configuration, ni les données (le PVC QA utilise `truenas-nfs-qa` avec reclaim `Retain` ; ne jamais supprimer le PVC ou le namespace QA sans accord explicite de Louis). QA ne dépend jamais de Harbor DEV et tire depuis le dépôt public `docker.io/ovpt/unleash` sans `imagePullSecret`.
 
 1. Relever le digest exact exécuté en DEV :
 
@@ -75,7 +115,16 @@ On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni
        -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\n"}'
    ```
 
-2. Reporter ce **même** digest `sha256:...` dans `deploy/k8s/overlays/qa/kustomization.yaml` (requis par la `ValidatingAdmissionPolicy qa-immutable-images` et la parité DEV ↔ QA).
+2. Reporter ce **même** tag immuable et ce **même** digest `sha256:...` sur `docker.io/ovpt/unleash` dans `deploy/k8s/overlays/qa/kustomization.yaml` (requis par `ValidatingAdmissionPolicy qa-immutable-images` et la parité DEV ↔ QA) :
+
+   ```yaml
+   images:
+     - name: ghcr.io/needdoliprane/unleash
+       newName: docker.io/ovpt/unleash
+       newTag: sha-<short-sha>
+       digest: sha256:<digest-linux-amd64>
+   ```
+
 3. Valider côté serveur (`qa-immutable-images` + `PodSecurity restricted`), appliquer et attendre le rollout :
 
    ```bash
@@ -97,7 +146,7 @@ On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni
    source ~/homelab-k8s/env.sh && kubectl --context qa -n unleash rollout undo deploy/unleash
    ```
 
-## 5. Accès navigateur depuis le Mac de Louis (actions opérateur locales)
+## 6. Accès navigateur depuis le Mac de Louis (actions opérateur locales)
 
 Il n'y a pas de DNS wildcard local. Les commandes ci-dessous modifient le poste de travail et doivent être exécutées volontairement par l'opérateur :
 

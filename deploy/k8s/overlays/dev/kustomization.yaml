@@ -26,6 +26,7 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Qualified immutable linux/amd64 image built from dev@307c3350 (GH Actions run 48333831566).
-    newTag: dev-307c3350
-    digest: sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af
+    # Qualified immutable linux/amd64 image built from dev@4e319f8c and pushed to Harbor DEV (Mandat 16 / g0027).
+    newName: registry.k8s.home.arpa/dev/unleash
+    newTag: sha-4e319f8c
+    digest: sha256:83570a83c5500a9b2aadfb63a88a3ded80840622d0cb51610d7dbcb80672973a
