@@ -122,6 +122,12 @@ impl SeedDaemon {
             .stderr(Stdio::inherit())
             .process_group(0)
             .kill_on_drop(true);
+        // `unleash --json dev seed` émet son rapport d'erreur JSON sur `stderr` : garder le
+        // daemon éphémère silencieux sur `INFO`/`WARN` sauf si l'appelant demande explicitement
+        // `RUST_LOG` (les erreurs fatales avant `--ready-json` restent émises sur `stderr`).
+        if std::env::var_os("RUST_LOG").is_none() {
+            command.env("RUST_LOG", "error");
+        }
         if let Some(dir) = rendezvous_dir {
             command.arg("--rendezvous-dir").arg(dir);
         }
