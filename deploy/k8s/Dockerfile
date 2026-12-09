@@ -4,12 +4,13 @@
 # INV-032 (unleashd Unix socket 0600 only, no TCP port), INV-046 (no `.claude/` copied), and INV-052 (zero secrets).
 
 FROM node:22-bookworm-slim AS gui-builder
-WORKDIR /src
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+WORKDIR /src/apps/gui-renderer
 RUN corepack enable
-COPY apps/gui-renderer/package.json apps/gui-renderer/pnpm-lock.yaml apps/gui-renderer/
-RUN pnpm --dir apps/gui-renderer install --frozen-lockfile
-COPY apps/gui-renderer apps/gui-renderer
-RUN pnpm --dir apps/gui-renderer run build
+COPY apps/gui-renderer/package.json apps/gui-renderer/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY apps/gui-renderer ./
+RUN pnpm run build
 
 FROM rust:1.94.1-bookworm AS rust-builder
 WORKDIR /src
