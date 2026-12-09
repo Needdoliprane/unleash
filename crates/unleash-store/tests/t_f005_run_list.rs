@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F005-001 / AC-F005-001 / REQ-WF-001 : pages de runs au port du Store.
 
 #![expect(

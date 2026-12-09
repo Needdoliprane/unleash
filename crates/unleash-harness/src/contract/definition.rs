@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-C1 — validation d'une définition de profil de contrat et de règles
 //! (limites 1 Mio, profondeur 64, 128 règles, catalogue allowlisté v1/v2, digeste RFC 8785).
 

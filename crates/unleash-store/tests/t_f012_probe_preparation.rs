@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-006/009/014/018 : reçu, contexte, origine et admission réels dans `SQLite`.
 //! Contrat courant : profil configuré (UUID), mandat exact, manifeste puis placement.
 #![expect(

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Catalogue embarqué versionné et presets fournisseurs (ADR-11 Q-14, ADR-17, ADR-28).
 //!
 //! - Fournit un `ModelCatalogSnapshot` versionné par release, avec empreintes SHA-256 canoniques

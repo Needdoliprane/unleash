@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Immutable retirement intent and actual native retirement facts.
 use super::TerminalProcessIdentity;
 use super::terminal_control_history::HistoricalTransferHeader;

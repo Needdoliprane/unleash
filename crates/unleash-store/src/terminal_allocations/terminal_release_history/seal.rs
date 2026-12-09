@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Immutable native Release facts, with the old receipt as their cause.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

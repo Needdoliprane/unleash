@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Broker boundary regressions: T-F017-003/005/007/008/010; local doubles only.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

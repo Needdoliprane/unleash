@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sélection du validateur de forme JSON local du harness (REQ-CONTRACT-001 et 002).
 
 use std::io::{self, Write};

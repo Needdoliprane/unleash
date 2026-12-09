@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-015 / AC-F012-015 / REQ-MODEL-015 : issues d'une génération managée et d'un lancement
 //! refusé avant tout processus, engagées par leurs ports dédiés du writer dans `SQLite` réel.
 //! Aucun réseau, aucun processus fils, aucun confinement simulé : seuls les contrats du writer.

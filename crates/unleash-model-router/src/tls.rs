@@ -341,6 +341,13 @@ pub fn validate_endpoint_url_for_placement(
 pub fn build_provider_http_client(
     security: &ProviderTransportSecurity,
 ) -> Result<Client, TlsTransportError> {
+    build_provider_http_client_with_fixture_roots(security, &[])
+}
+
+pub(crate) fn build_provider_http_client_with_fixture_roots(
+    security: &ProviderTransportSecurity,
+    fixture_roots: &[Certificate],
+) -> Result<Client, TlsTransportError> {
     let https_only = security.placement != PlacementClass::LocalLoopback;
     let mut builder = Client::builder()
         .tls_backend_rustls()
@@ -356,6 +363,14 @@ pub fn build_provider_http_client(
         .connect_timeout(security.connect_timeout)
         .timeout(security.request_timeout);
 
+    let has_private_ca = security
+        .tls
+        .as_ref()
+        .and_then(|cfg| cfg.ca_cert_file.as_ref())
+        .is_some();
+    if !has_private_ca && !fixture_roots.is_empty() {
+        builder = builder.tls_certs_only(fixture_roots.iter().cloned());
+    }
     if let Some(tls) = &security.tls {
         builder = apply_provider_tls_to_builder(builder, tls)?;
     }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! W2B Audit Tests — FUN-011 (F004 Direct N+2 Delegation) & FUN-012 (Decision Chain 8-Turn Bound / `DecisionStalled`).
 //!
 //! Couvre `REQ-ORCH-001`, `REQ-ORCH-002`, `REQ-ORCH-004`, `REQ-ORCH-005`, `REQ-ORCH-006`,

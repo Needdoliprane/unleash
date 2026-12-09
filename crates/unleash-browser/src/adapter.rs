@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Adaptateur `WebDriver` W3C (`FantocciniBrowserAdapter`) implémentant [`BrowserPort`].
 //!
 //! Pilote un driver `WebDriver` W3C (typiquement `chromedriver` appairé à `Chrome for Testing`)

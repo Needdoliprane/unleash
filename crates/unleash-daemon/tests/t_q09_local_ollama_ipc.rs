@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Q09 / REQ-MODEL-015 : contrôle fail-closed en IPC réel sur daemon complet lorsqu'un
 //! endpoint `user_managed + local_only + ollama_chat` pointe vers un pair loopback non-Ollama.
 

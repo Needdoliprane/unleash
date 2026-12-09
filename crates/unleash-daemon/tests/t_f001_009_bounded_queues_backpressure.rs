@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-009 / AC-F001-009 / REQ-CORE-009
 //! Files IPC/writer et d'abonnement bornées : saturation retourne `ResourceBusy/BACKPRESSURE`
 //! sans bloquer le diagnostic (`GetDaemonStatus`, `GetHealth`, `GetCommandReceipt`), et un abonné

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-013 / T-F012-013: inventory cannot enter the generic broker writer.
 //! Synthetic trusted caller only; the source receipt uses the real command Tx.
 

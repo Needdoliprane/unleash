@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Deterministic memory-channel HTTP fixtures, never an attested inference executable.
 use super::*;
 use crate::connect_transport::OwnedLoopbackPeer;

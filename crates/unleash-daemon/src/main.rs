@@ -36,6 +36,12 @@ struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    unleash_platform::logging::init_stderr_tracing(unleash_platform::logging::LogLevel::Info);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        attach = args.attach,
+        "Démarrage du daemon OVPT Unleash"
+    );
     let cfg = DaemonConfig {
         data_root: args.data_root,
         rendezvous_dir: args.rendezvous_dir,
@@ -46,19 +52,23 @@ async fn main() -> ExitCode {
 
     match UnleashDaemon::start(cfg).await {
         Ok(DaemonStartOutcome::AlreadyRunning { hello, socket_path }) => {
-            if args.ready_json {
-                let line = json!({
+            tracing::info!(
+                authority_generation = %hello.authority_generation,
+                daemon_epoch = hello.daemon_epoch.as_u64(),
+                socket_path = %socket_path.display(),
+                "Daemon OVPT Unleash déjà actif"
+            );
+            emit_ready_json(
+                args.ready_json,
+                &json!({
                     "status": "already_running",
                     "authority_generation": hello.authority_generation,
                     "daemon_epoch": hello.daemon_epoch.as_u64(),
                     "daemon_instance_id": hello.daemon_instance_id,
                     "stream_id": hello.stream_id,
                     "socket_path": socket_path.display().to_string(),
-                });
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
+                }),
+            );
             ExitCode::SUCCESS
         }
         Ok(DaemonStartOutcome::Started(handle)) => {
@@ -74,35 +84,48 @@ async fn main() -> ExitCode {
                     "Chemin du binaire unleashd illisible ; aucun worker d'invocation sélectionné, le tour automatique reste sans exécuteur"
                 ),
             }
-            if args.ready_json {
-                let line = json!({
+            tracing::info!(
+                authority_generation = %handle.authority_generation(),
+                daemon_epoch = handle.daemon_epoch().as_u64(),
+                daemon_instance_id = %handle.daemon_instance_id(),
+                socket_path = %handle.socket_path().display(),
+                "Daemon OVPT Unleash prêt"
+            );
+            emit_ready_json(
+                args.ready_json,
+                &json!({
                     "status": "ready",
                     "authority_generation": handle.authority_generation(),
                     "daemon_epoch": handle.daemon_epoch().as_u64(),
                     "daemon_instance_id": handle.daemon_instance_id(),
                     "stream_id": handle.stream_id(),
                     "socket_path": handle.socket_path().display().to_string(),
-                });
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
+                }),
+            );
 
             let _ = args.foreground;
             wait_for_stop_or_signal(&handle).await;
+            tracing::info!(
+                authority_generation = %handle.authority_generation(),
+                daemon_epoch = handle.daemon_epoch().as_u64(),
+                "Daemon OVPT Unleash arrêté proprement"
+            );
             ExitCode::SUCCESS
         }
         Ok(DaemonStartOutcome::Diagnostic(handle)) => {
-            if args.ready_json {
-                let line = json!({
+            tracing::warn!(
+                socket_path = %handle.socket_path().display(),
+                "Daemon OVPT Unleash démarré en mode diagnostic lecture seule"
+            );
+            emit_ready_json(
+                args.ready_json,
+                &json!({
                     "status": "read_only_recovery",
                     "socket_path": handle.socket_path().display().to_string(),
-                });
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
+                }),
+            );
             wait_for_diagnostic_stop_or_signal(&handle).await;
+            tracing::info!("Daemon OVPT Unleash diagnostic arrêté proprement");
             ExitCode::SUCCESS
         }
         Ok(_) => ExitCode::SUCCESS,
@@ -120,12 +143,26 @@ async fn main() -> ExitCode {
     }
 }
 
+fn emit_ready_json(enabled: bool, line: &serde_json::Value) {
+    if enabled {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
 async fn wait_for_diagnostic_stop_or_signal(handle: &unleash_daemon::diagnostic::DiagnosticHandle) {
     let mut sigterm = signal(SignalKind::terminate()).ok();
     tokio::select! {
         () = handle.wait_stopped() => {}
-        _ = tokio::signal::ctrl_c() => handle.shutdown_graceful().await,
-        () = wait_sigterm(&mut sigterm) => handle.shutdown_graceful().await,
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!(signal = "SIGINT", "Arrêt gracieux du daemon diagnostic demandé");
+            handle.shutdown_graceful().await;
+        }
+        () = wait_sigterm(&mut sigterm) => {
+            tracing::info!(signal = "SIGTERM", "Arrêt gracieux du daemon diagnostic demandé");
+            handle.shutdown_graceful().await;
+        }
     }
 }
 
@@ -135,9 +172,11 @@ async fn wait_for_stop_or_signal(handle: &unleash_daemon::DaemonHandle) {
     tokio::select! {
         _ = handle.wait_stopped() => {}
         _ = tokio::signal::ctrl_c() => {
+            tracing::info!(signal = "SIGINT", "Arrêt gracieux du daemon OVPT Unleash demandé");
             let _ = handle.shutdown_graceful("SIGINT").await;
         }
         () = wait_sigterm(&mut sigterm) => {
+            tracing::info!(signal = "SIGTERM", "Arrêt gracieux du daemon OVPT Unleash demandé");
             let _ = handle.shutdown_graceful("SIGTERM").await;
         }
     }

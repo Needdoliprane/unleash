@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exercise the preparation disposition transaction with a held `SQLite` admission.
 
 use super::{UnleashStore, WriteCriticality, dispose};

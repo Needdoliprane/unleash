@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-009: publication respects the existing actor-scoped idempotency key.
 
 use std::os::unix::fs::PermissionsExt;

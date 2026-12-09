@@ -113,10 +113,23 @@ describe("REQ-UI-001 — contexte explicite et navigation V2", () => {
     expect(onCreateWorkspace).toHaveBeenCalledOnce();
   });
 
-  it("affiche une localité Git inconnue tant qu’aucune observation de propreté n’est fournie", () => {
-    render(<TopBar {...props} workspace={workspace} />);
-    expect(screen.getByText("État Git inconnu")).toBeVisible();
+  it("masque la puce Git inconnue dans le bandeau tout en gardant l’état accessible dans les détails techniques", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<TopBar {...props} workspace={workspace} />);
+    expect(document.querySelector(".shell-git-status")).not.toBeInTheDocument();
     expect(screen.queryByText("Git propre")).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId("connection-status-badge"));
+    await user.click(screen.getByText("Détails techniques"));
+    expect(screen.getByText("État Git inconnu")).toBeVisible();
+
+    rerender(<TopBar {...props} workspace={workspace} gitState="clean" gitBranch="dev" />);
+    const cleanPill = screen.getByText("Git propre", { selector: ".shell-git-status" });
+    expect(cleanPill).toBeVisible();
+    expect(cleanPill).toHaveAttribute("title", "dev");
+
+    rerender(<TopBar {...props} workspace={workspace} gitState="dirty" gitBranch="dev" />);
+    expect(screen.getByText("Git modifié", { selector: ".shell-git-status" })).toBeVisible();
   });
 
   it("garde Automatisations accessible par palette et conserve un seul accès latéral Workflows", () => {

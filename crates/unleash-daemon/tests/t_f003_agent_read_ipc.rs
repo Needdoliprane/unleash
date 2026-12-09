@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F003-001 / T-F004-002: inspect durable agent execution identities over actual UDS.
 #![expect(
     clippy::unwrap_used,

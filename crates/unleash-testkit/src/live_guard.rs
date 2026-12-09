@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Garde de sécurité pour les tests live payants pendant le développement.
 //!
 //! Applique strictement la politique `.claude/rules/testing.md` :

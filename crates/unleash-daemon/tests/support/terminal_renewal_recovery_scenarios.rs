@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Two distinct daemon-only losses. Neither case claims recovery of an
 //! ambiguous successor-transfer ACK, nor the packaged-host injection path.
 use super::*;

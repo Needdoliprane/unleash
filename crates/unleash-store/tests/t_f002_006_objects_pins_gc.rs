@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-006 / AC-F002-006 / REQ-PERSIST-006
 //! Protocole objets hors base, pins, collecte exclusive et cutpoints C10a..d.
 

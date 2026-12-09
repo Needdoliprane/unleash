@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-008 / AC-F001-008 / REQ-CORE-008
 //! Le cœur reste Rust, aucune écriture runtime n'intervient dans `.claude/`,
 //! `unleash-cli` ne dépend jamais de `rusqlite` et les projets supervisés restent polyglottes.

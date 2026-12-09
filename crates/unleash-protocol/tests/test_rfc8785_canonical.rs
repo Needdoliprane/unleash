@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests de conformité RFC 8785 (JCS) et de calcul du digest canonique d'idempotence v2.
 
 #![allow(

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-V1-SCHEMA-COMPLETE / REQ-PERSIST-005 (ADR-23) — schéma `SQLite` V1 complet (version 34,
 //! 137 tables applicatives STRICT, index, contraintes CHECK/FK et déclencheurs d'immuabilité).
 

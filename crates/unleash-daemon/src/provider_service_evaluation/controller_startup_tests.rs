@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bound control addresses must not turn a Prepared service into an attested service.
 use super::*;
 use std::io::{BufRead, Write};

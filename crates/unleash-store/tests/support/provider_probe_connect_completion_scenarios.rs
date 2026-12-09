@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Trusted-observer injection tests for `SQLite` only. No socket closure is
 //! attested by this fixture; the real native producer is tested separately by UDS.
 

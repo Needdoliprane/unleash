@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Recovery of an accepted release whose executor never started.
 use super::*;
 

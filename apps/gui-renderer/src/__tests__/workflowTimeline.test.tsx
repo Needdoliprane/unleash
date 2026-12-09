@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { TimelinePanel } from "../components/TimelinePanel";

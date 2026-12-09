@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-003/004/005/007/012 : réponse du fournisseur sur les deux dialectes cloud.
 //! Serveurs TLS de boucle, clés synthétiques, journal de fixture ; aucune clé réelle, aucun
 //! réseau hors de la boucle. REQ-MODEL-003, REQ-MODEL-004, REQ-MODEL-005, REQ-MODEL-007,

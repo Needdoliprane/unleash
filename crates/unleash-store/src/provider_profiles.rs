@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Versions F012 de configuration, sans réseau, coffre ou qualification implicite.
 //! Le service authentifié valide la normalisation et les sémantiques du catalogue.
 //! Le Store recoupe les objets publiés, l'autorité F017 et la portée dans le writer.

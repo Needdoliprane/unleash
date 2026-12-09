@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Preuve locale `user_managed + local_only + ollama_chat` (REQ-MODEL-015).
 //!
 //! Un endpoint loopback ou `localhost` ne prouve jamais à lui seul la localité. Cette voie

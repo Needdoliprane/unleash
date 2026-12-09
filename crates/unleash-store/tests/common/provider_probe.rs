@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Internal synthetic `SQLite` bench; no network and no claimed runtime qualification.
 
 use unleash_domain::{

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Classification of a provider's answer to one request: its status line and the model it names.
 //!
 //! A status line that states a refusal before any generation is a certain failure. Availability

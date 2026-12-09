@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Diagnostic subscriber limited to the connect service's closed stage/code fields.
 
 use std::{

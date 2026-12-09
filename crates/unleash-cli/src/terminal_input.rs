@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A single explicit binary command. Raw bytes are read once, bounded, and never
 //! rendered. A transport error retains the original command identity for receipt
 //! inspection; no branch retries, acquires control or guesses another sequence.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Journal the original generation intent and the admitted broker decision.
 
 use std::{fmt, sync::atomic::Ordering};

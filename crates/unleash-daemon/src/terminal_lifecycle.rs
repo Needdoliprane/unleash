@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Retire only the exact, completely stopped ephemeral terminal host.
 //! Historical allocation, process rows and durable output are preserved.
 

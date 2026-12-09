@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F008-001 / AC-F008-001 / REQ-CONTRACT-001 — contrôle structurel local.
 //! T-F008-002 / AC-F008-002 / REQ-CONTRACT-002 — paramètres et validateur.
 

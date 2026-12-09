@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Préparation transactionnelle F011 ; aucune identité OS ni opération de host.
 //! Le resolver serveur qualifie chemins et environnement. Les fixtures de tests
 //! n'attestent ni ce resolver ni un rattachement réel de PTY.

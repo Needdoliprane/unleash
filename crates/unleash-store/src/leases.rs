@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Clôtures monotones de ressources (`resource_fences`) et baux (`resource_leases`, `REQ-PERSIST-009`).
 
 use serde::{Deserialize, Serialize};

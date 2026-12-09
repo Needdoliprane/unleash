@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Independent UDS oracles for the next input tranche. No input route/helper is
 //! implemented by this file. The expected assertions come from the actual
 //! committed ledger and host, not from the proposed result projection.

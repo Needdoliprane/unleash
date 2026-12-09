@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Owned instrumented daemon/host library subprocesses. These are distinct from
 //! the packaged nominal binaries; native server, identity capture and PTY are real.
 use super::*;

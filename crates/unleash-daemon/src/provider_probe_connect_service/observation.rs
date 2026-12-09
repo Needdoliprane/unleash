@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native transport adoption after channel closure, before broker completion.
 
 use super::admission::FactSlot;
@@ -44,6 +45,7 @@ fn native_document(document: &ConnectObservation) -> ProviderConnectObservation 
             CertificateValidation::OfflineSystemRoots => {
                 ConnectCertificateValidation::OfflineSystemRoots
             }
+            CertificateValidation::PrivateCaPinned => ConnectCertificateValidation::PrivateCaPinned,
         },
         revocation_checked: document.revocation_checked,
         http_application_bytes_sent: document.http_application_bytes_sent,

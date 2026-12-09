@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests du codec de trames Unix IPC (synchrone, u32 big-endian + UTF-8, plafond strict 8 MiB).
 
 #![allow(

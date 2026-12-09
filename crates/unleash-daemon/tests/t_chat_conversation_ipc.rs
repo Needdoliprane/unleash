@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Real daemon/socket and HTTP-trap tests. A fixture is never disguised as Ollama.
 #![expect(
     clippy::unwrap_used,

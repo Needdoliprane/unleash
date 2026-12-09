@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exact scope selectors for mission preparation.
 
 use serde::{Deserialize, Serialize};

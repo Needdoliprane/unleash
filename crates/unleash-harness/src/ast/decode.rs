@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Contrôle structurel des trois profils, sans résolution de références.
 
 use std::collections::{BTreeMap, BTreeSet};

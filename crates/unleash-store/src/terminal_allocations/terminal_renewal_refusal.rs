@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable disposition of undispatched terminal intentions before any host or broker effect.
 use super::control_read_conn;
 use super::terminal_input_types::TerminalInputState;

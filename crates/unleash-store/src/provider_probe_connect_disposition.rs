@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Verified disposal before any durable permission to invoke the transport.
 //! This path never handles an uncertain dispatch or a native observation.
 

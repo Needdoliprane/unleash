@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machine d'état du Workflow Run (`state-machines.md`).
 //!
 //! Exécute les transitions pures d'un run, valide la terminalité irréversible

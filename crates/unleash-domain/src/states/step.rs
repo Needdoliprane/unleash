@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machine d'état d'une étape de workflow (`StepState`).
 //!
 //! Spécifie les états d'une activation d'étape de workflow selon `state-machines.md`.

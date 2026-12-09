@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Present a staged probe to the scheduler only inside its owner's admission transaction.
 
 use std::sync::{Arc, atomic::Ordering};

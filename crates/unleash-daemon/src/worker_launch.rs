@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Preparation of an admitted worker, held on its private channel.
 
 use std::collections::{BTreeMap, BTreeSet};

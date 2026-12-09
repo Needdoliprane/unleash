@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Keep diagnostic content within narrow panes, including unbroken identifiers. */
 .home-diagnostics-content {
   display: grid;

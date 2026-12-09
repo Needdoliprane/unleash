@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-009 / AC-F006-009 / REQ-COMP-009 : publication d'une version au port du Store.
 
 #![expect(

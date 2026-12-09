@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Préparation F012 sans agent/session ; aucun réseau ni résolution de secret.
 //! Le service authentifié fournit ses références résolues. Le writer les lie au
 //! reçu réel et au profil durable, puis Authorizing matérialise les dépendances.

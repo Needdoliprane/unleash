@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Compilation mécanique de la séquence v1 et de l'échec local v1.1 (REQ-COMP-007).
 
 use std::{collections::BTreeMap, fmt};

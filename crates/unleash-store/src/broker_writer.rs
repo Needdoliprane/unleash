@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Writer du journal broker. Aucun appel Guard, exécuteur ou I/O externe dans ces transactions.
 use crate::broker_phases::{
     BROKER_PHASE_SCHEMA_VERSION, BrokerActionSnapshot, BrokerAuthorizationCause,
@@ -1600,7 +1601,17 @@ fn validate_executor_profile(
     // secrète opaque unique avec son profil fournisseur (`verify_secret`).
     let remote_conversation_secret_bound = matches!(intent.origin, ActionOrigin::Invocation { .. })
         && intent.manifest.get("verb").and_then(Value::as_str) == Some("model.conversation.remote");
-    validate_executor_policy(tx, intent, decision, remote_conversation_secret_bound)
+    // Une sonde passive `model.provider.inventory` validée par `provider_probe_connect::validate_bound_destination`
+    // (appelé juste avant via `validate_phase_access` avec le jeton `InventoryLive`) a déjà recoupé
+    // sa référence secrète opaque unique avec le profil fournisseur authentique (`F-FUNC-04a`).
+    let inventory_secret_bound = matches!(intent.origin, ActionOrigin::ControlPlane { .. })
+        && intent.manifest.get("verb").and_then(Value::as_str) == Some("model.provider.inventory");
+    validate_executor_policy(
+        tx,
+        intent,
+        decision,
+        remote_conversation_secret_bound || inventory_secret_bound,
+    )
 }
 
 /// Profil de l'exécuteur d'un dispatch de génération de sonde, lié au marqueur par son port

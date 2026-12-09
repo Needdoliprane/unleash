@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native connection facts and the separate, verified execution disposition.
 //! Neither a published object nor a broker return alone authorizes release.
 
@@ -29,6 +30,8 @@ pub enum ConnectCertificateValidation {
     NotTls,
     /// The transport verified chain and name using locally loaded system roots.
     OfflineSystemRoots,
+    /// The transport verified chain and name against a pinned private CA PEM (`ProviderTlsConfig`).
+    PrivateCaPinned,
 }
 
 /// Closed native document. Only the trusted transport calls its publication port.
@@ -247,6 +250,47 @@ pub(crate) fn validate_observed_peer(
     certificate_validation: ConnectCertificateValidation,
 ) -> Result<(), StoreError> {
     let destination = permission.destination();
+    if record.context.phase == unleash_protocol::ProviderTestPhase::Inventory {
+        let payload = &permission.profile().configuration.payload;
+        let placement = payload.effective_placement_class();
+        let has_private_ca = payload
+            .tls()
+            .and_then(|cfg| cfg.ca_cert_file.as_ref())
+            .is_some();
+        let certificate_matches = match (destination.scheme(), has_private_ca) {
+            ("http", false) => certificate_validation == ConnectCertificateValidation::NotTls,
+            ("https", true) => {
+                certificate_validation == ConnectCertificateValidation::PrivateCaPinned
+            }
+            ("https", false) => {
+                certificate_validation == ConnectCertificateValidation::OfflineSystemRoots
+            }
+            _ => false,
+        };
+        let is_local_scope = record.context.locality == unleash_domain::DataLocality::LocalOnly
+            || placement == unleash_protocol::PlacementClass::LocalLoopback;
+        let peer_allowed = if is_local_scope {
+            let address_matches = destination.host() == "localhost"
+                || destination.host().parse::<std::net::IpAddr>().ok() == Some(peer.ip());
+            peer.ip().is_loopback() && address_matches
+        } else {
+            destination.scheme() == "https"
+                && !unleash_protocol::is_forbidden_remote_ip(peer.ip())
+                && destination
+                    .host()
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .is_none_or(|literal| literal == peer.ip())
+        };
+        if !peer_allowed
+            || peer.port() != destination.port()
+            || !certificate_matches
+            || destination.normalized_endpoint() != record.context.destination
+        {
+            return Err(invalid("pair natif divergent du contexte"));
+        }
+        return Ok(());
+    }
     let address_matches = destination.host() == "localhost"
         || destination.host().parse::<std::net::IpAddr>().ok() == Some(peer.ip());
     let certificate_matches = matches!(

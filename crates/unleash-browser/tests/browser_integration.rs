@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests d'intégration de `unleash-browser` contre un serveur `WebDriver` W3C fidèle
 //! en Rust et un site marchand synthétique local (zéro réseau externe).
 

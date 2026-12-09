@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-007 / AC-F002-007 / REQ-PERSIST-007
 //! Injection `SQLITE_BUSY`, espace bas, `SQLITE_FULL`, `SQLITE_IOERR` et `SQLITE_CORRUPT`.
 

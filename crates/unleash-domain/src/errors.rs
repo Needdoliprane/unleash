@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Types d'erreurs de domaine pour `unleash-domain`.
 //!
 //! Définit les erreurs typées pour les validations d'identifiants, les contrôles de fences

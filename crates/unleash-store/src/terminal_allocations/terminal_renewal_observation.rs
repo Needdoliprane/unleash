@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One-shot native renewal observation and deadline activation under the writer.
 use super::terminal_renewal::{read_renewal_conn, validate_live};
 use super::terminal_renewal_types::{

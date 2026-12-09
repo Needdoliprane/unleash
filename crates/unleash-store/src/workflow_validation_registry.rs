@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Published registry versions available to workflow validation.
 
 use unleash_domain::{ProjectId, Sha256Digest};

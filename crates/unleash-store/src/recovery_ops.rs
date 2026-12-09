@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Opérations F018 de récupération, réconciliation et approbations humaines :
 //! `InspectRecovery`, `ReconcileAction`, `ResolveActionOutcome` et `ResolveActionApproval`.
 

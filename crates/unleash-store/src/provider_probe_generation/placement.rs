@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Trusted observer ingress and the writer's admission check for generation probes.
 //! REQ-MODEL-015 : un placement managé (processus local sans sortie) ou distant approuvé
 //! (destination autorisée, transport épinglé). Tout autre état reste inconnu et bloqué.

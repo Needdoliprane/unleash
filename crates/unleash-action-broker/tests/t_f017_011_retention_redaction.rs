@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-011 / AC-F017-011 / REQ-SEC-011
 //! Tests de rédaction multi-lignes/chunkée des canaris et de rétention/purge `unleash.retention.default.v1`
 //! (tombstones, protection des runs non terminaux / `outcome_unknown` / pins, limites WAL/cache/backups/tiers).

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resolve and retain model authority for a workflow task assignment (REQ-MODEL-002).
 
 use std::collections::{HashMap, hash_map::Entry};

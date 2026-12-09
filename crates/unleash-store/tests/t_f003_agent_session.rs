@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Store portion of T-F003-001 and T-F004-002: durable identity before any worker starts.
 #![expect(
     clippy::unwrap_used,

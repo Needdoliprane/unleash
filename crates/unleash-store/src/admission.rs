@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Autorité transactionnelle d'admission F003 ; aucune politique de choix parallèle.
 //!
 //! La composition injecte la politique pure dans le writer. Les observations

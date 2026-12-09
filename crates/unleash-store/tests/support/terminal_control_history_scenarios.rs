@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Historical V012 evidence boundaries in `SQLite`; no native ACK is fabricated.
 use super::*;
 use unleash_domain::{CommandId, ReconcileOutcome};

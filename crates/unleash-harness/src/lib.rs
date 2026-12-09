@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # unleash-harness
 //!
 //! Responsabilité exclusive : machine d'état **pure** du daemon — moteur de workflow

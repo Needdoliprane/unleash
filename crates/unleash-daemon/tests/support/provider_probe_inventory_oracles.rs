@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only assertions over the real writer's rows and native object bytes.
 //! Inventory list projection/status are deliberately not invented by this bank.
 

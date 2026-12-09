@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Projection transactionnelle des suspensions et révocations d'un agent.
 
 use crate::StoreError;

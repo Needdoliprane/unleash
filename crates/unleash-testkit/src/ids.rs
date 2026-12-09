@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Générateur déterministe d'identifiants implémentant [`unleash_domain::IdGeneratorPort`].
 //!
 //! Produit une séquence reproductible et sans collision d'UUID v4 à partir d'une graine `u64`

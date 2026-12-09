@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-004: the explicit workspace adoption payload is closed.
 #![allow(clippy::expect_used)]
 use serde_json::json;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-003 / AC-F001-003 / REQ-CORE-003
 //! GUI, CLI et TUI utilisent les mêmes commandes, révisions et projections ;
 //! leurs snapshots normalisés au même watermark ont un diff sémantique vide.

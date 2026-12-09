@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-D — `closure::check` : clôture `mechanical`, `human` ou `owner_agent` (`REQ-ORCH-008`, `REQ-ORCH-011`, `F004/interfaces.md`).
 
 use thiserror::Error;

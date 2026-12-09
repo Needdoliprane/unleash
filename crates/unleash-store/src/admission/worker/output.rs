@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Observe exact task output from the current owned invocation attempt.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

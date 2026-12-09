@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-010 / REQ-PERSIST-006 : purge globale IPC et résultat physique observé.
 #![allow(
     clippy::unwrap_used,

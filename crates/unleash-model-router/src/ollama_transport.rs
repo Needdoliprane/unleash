@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Single authorized native Ollama Chat exchange. The caller retains ownership
 //! of admission, placement evidence and final resource disposition.
 

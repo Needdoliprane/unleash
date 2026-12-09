@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-002 / AC-F006-002 / REQ-COMP-002 — exemples de conception et rejets du décodeur.
 //!
 //! Les cinq exemples de `.claude/examples/` se décodent strictement sur leur profil :

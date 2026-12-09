@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-V1-STORE-2F — Couverture TDD Wave 2F pour `unleash-store` :
 //! - Automatisations réutilisables et points de contrôle de supervision (F019) ;
 //! - Décisions d'étapes, contrôle de run, normalisation et simulations de workflow (F005/F006) ;

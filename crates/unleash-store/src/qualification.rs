@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Qualification du build natif `SQLite` et profils PRAGMA vérifiés (ADR-01, REQ-PERSIST-002).
 
 use rusqlite::Connection;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Authenticated preparation of a bounded generation probe and its immutable inputs.
 //! The existing dispatch gate stays closed until the native producers are qualified.
 

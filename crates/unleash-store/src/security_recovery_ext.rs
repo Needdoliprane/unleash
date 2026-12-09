@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle F017/F018/F003/F011 : sessions d'import de secrets sans
 //! octets sensibles, chaîne d'évaluations d'autorisation, rapports de reprise, reprise
 //! d'invocations récupérées, compaction et comparaison de contexte, consultation d'opérations,

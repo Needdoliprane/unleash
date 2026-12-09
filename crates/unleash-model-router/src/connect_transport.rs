@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One-attempt loopback TCP/TLS component; no HTTP, model request or secret.
 //! The caller still owns the real mandate, admission and durable broker journal.
 //! Offline TLS chain/name validation is not native online revocation validation.
@@ -333,6 +334,8 @@ pub enum CertificateValidation {
     NotTls,
     /// Offline chain/date/name checking against locally loaded system roots.
     OfflineSystemRoots,
+    /// Offline chain/date/name checking against an explicit private CA PEM bundle (`ProviderTlsConfig`).
+    PrivateCaPinned,
     /// Synthetic fixture trust anchor, unavailable in production builds.
     #[cfg(test)]
     FixtureRoot,

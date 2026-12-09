@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Préparation F012 d'un contexte de transport, distinct du contexte modèle V009.
 //! Aucun état d'action, effet réseau ou réserve n'est créé par la résolution.
 
@@ -227,6 +228,7 @@ pub struct ProviderProbeConnectClaim {
     // Kept from the authenticated call, never reconstructed from a projection.
     request: Box<ClaimProviderProbeConnectRequest>,
     destination: unleash_protocol::provider_profile::ProviderEndpointDestination,
+    profile: Box<crate::ConfiguredProviderProfile>,
 }
 
 /// Private writer capability copied only from the original opaque fresh token.
@@ -234,6 +236,7 @@ pub(crate) struct ConnectPhasePermission {
     record: ProviderProbeConnectRecord,
     request: ClaimProviderProbeConnectRequest,
     destination: unleash_protocol::provider_profile::ProviderEndpointDestination,
+    profile: crate::ConfiguredProviderProfile,
 }
 
 impl ConnectPhasePermission {
@@ -241,6 +244,9 @@ impl ConnectPhasePermission {
         &self,
     ) -> &unleash_protocol::provider_profile::ProviderEndpointDestination {
         &self.destination
+    }
+    pub(crate) fn profile(&self) -> &crate::ConfiguredProviderProfile {
+        &self.profile
     }
 }
 
@@ -285,11 +291,17 @@ impl ProviderProbeConnectClaim {
     ) -> &unleash_protocol::provider_profile::ProviderEndpointDestination {
         &self.destination
     }
+    /// Frozen configured profile validated when this original claim was issued.
+    #[must_use]
+    pub fn profile(&self) -> &crate::ConfiguredProviderProfile {
+        &self.profile
+    }
     pub(crate) fn permission(&self) -> ConnectPhasePermission {
         ConnectPhasePermission {
             record: self.record.clone(),
             request: (*self.request).clone(),
             destination: self.destination.clone(),
+            profile: (*self.profile).clone(),
         }
     }
     /// Contexte immuable autorisé pour cet unique propriétaire.
@@ -620,7 +632,7 @@ fn validate_bound_intent(
         .payload
         .endpoint_destination()
         .map_err(|_| invalid("destination connect invalide"))?;
-    validate_bound_destination(context, &destination, intent)
+    validate_bound_destination(context, &destination, profile, intent)
 }
 
 pub(crate) fn validate_fact_intent(
@@ -628,12 +640,18 @@ pub(crate) fn validate_fact_intent(
     intent: &crate::BrokerIntent,
 ) -> Result<(), StoreError> {
     crate::broker_writer::validate_manifest(intent)?;
-    validate_bound_destination(&permission.record.context, &permission.destination, intent)
+    validate_bound_destination(
+        &permission.record.context,
+        &permission.destination,
+        &permission.profile,
+        intent,
+    )
 }
 
 fn validate_bound_destination(
     context: &ProviderProbeConnectContext,
     destination: &unleash_protocol::provider_profile::ProviderEndpointDestination,
+    profile: &crate::ConfiguredProviderProfile,
     intent: &crate::BrokerIntent,
 ) -> Result<(), StoreError> {
     use unleash_domain::{ActionOrigin, Fence, LineageFence, ReconcileStrategy};
@@ -653,6 +671,17 @@ fn validate_bound_destination(
         destination.host() == "localhost" || destination.is_loopback_literal();
     let resources = serde_json::json!([{"kind":"network_endpoint","value":{"host":destination.host(),
         "port":destination.port(),"is_private_or_loopback":is_loopback_or_localhost}}]);
+    let expected_secrets: serde_json::Value = match phase {
+        TransportPhase::Connect => serde_json::json!([]),
+        TransportPhase::Inventory => match profile.configuration.payload.auth() {
+            unleash_protocol::ProviderAuthentication::None => serde_json::json!([]),
+            unleash_protocol::ProviderAuthentication::SecretRef { secret_ref }
+            | unleash_protocol::ProviderAuthentication::CustomHeader { secret_ref, .. } => {
+                serde_json::json!([secret_ref.as_opaque_str()])
+            }
+            _ => return Err(invalid("authentification inventory non qualifiée")),
+        },
+    };
     if intent.action_id != context.action_id
         || intent.origin
             != (ActionOrigin::ControlPlane {
@@ -672,7 +701,7 @@ fn validate_bound_destination(
         || intent.manifest.get("verb") != Some(&serde_json::json!(phase.verb()))
         || intent.manifest.get("effects_class") != Some(&serde_json::json!("network_egress"))
         || intent.manifest.get("resource_refs") != Some(&resources)
-        || intent.manifest.get("secret_refs") != Some(&serde_json::json!([]))
+        || intent.manifest.get("secret_refs") != Some(&expected_secrets)
         || intent.manifest.get("provenance")
             != Some(&serde_json::json!({"origin":"engine_internal"}))
     {
@@ -1319,7 +1348,13 @@ fn validate_fresh_claim(
     request: &ClaimProviderProbeConnectRequest,
     record: &ProviderProbeConnectRecord,
     phase: TransportPhase,
-) -> Result<unleash_protocol::provider_profile::ProviderEndpointDestination, StoreError> {
+) -> Result<
+    (
+        unleash_protocol::provider_profile::ProviderEndpointDestination,
+        crate::ConfiguredProviderProfile,
+    ),
+    StoreError,
+> {
     let fresh = validate_live_transport_context(tx, daemon, now, request, record, phase)?;
     let c = &record.context;
     let queued: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM provider_probes WHERE probe_id=?1 AND state='queued' AND phase=?6 AND revision=1 AND fence=0 AND principal_id=?2 AND authority_generation=?3 AND daemon_epoch=?4) AND NOT EXISTS(SELECT 1 FROM actions WHERE action_id=?5)", params![c.probe_id.to_string(),c.principal_id.as_str(),c.authority_generation.to_string(),integer(c.daemon_epoch.as_u64())?,c.action_id.to_string(),phase.name()], |row|row.get(0))?;
@@ -1328,12 +1363,13 @@ fn validate_fresh_claim(
             "probe connect non disponible pour sa première claim",
         ));
     }
-    fresh
+    let destination = fresh
         .profile
         .configuration
         .payload
         .endpoint_destination()
-        .map_err(|_| invalid("destination de claim invalide"))
+        .map_err(|_| invalid("destination de claim invalide"))?;
+    Ok((destination, fresh.profile))
 }
 
 fn claim_tx(
@@ -1359,7 +1395,7 @@ pub(crate) fn claim_transport_tx(
         // including if a prior acknowledgement was lost or the mandate expired.
         return Ok(ProviderProbeConnectClaimOutcome::AlreadyClaimed(record));
     }
-    let destination = validate_fresh_claim(tx, &daemon, now, request, &record, phase)?;
+    let (destination, profile) = validate_fresh_claim(tx, &daemon, now, request, &record, phase)?;
     let claim_id = config.id_generator.new_uuid();
     if claim_id.is_nil() {
         return Err(invalid("identité de claim nulle"));
@@ -1384,6 +1420,7 @@ pub(crate) fn claim_transport_tx(
             claim,
             request: Box::new(request.clone()),
             destination,
+            profile: Box::new(profile),
         },
     ))
 }

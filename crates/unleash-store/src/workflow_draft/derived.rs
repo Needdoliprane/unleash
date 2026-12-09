@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Drafts created from an exact published workflow version (REQ-COMP-010).
 
 use std::collections::HashSet;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Hiérarchie organisationnelle et états des agents logiques (`session-model.md`).
 
 use core::fmt;

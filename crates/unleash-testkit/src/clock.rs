@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Horloge manuelle déterministe implémentant [`unleash_domain::ClockPort`].
 //!
 //! Maintient de manière séparée :

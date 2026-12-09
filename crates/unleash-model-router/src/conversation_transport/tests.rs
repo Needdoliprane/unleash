@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Fixtures are ordinary local TLS servers, never attested Ollama or provider identity.
 use super::*;
 use crate::transport::{BrokerDispatch, ProfileRef, RetryAfter};

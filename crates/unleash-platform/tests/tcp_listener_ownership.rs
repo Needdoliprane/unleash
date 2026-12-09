@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Inspection OS multiplateforme (`macOS` et `Linux /proc`) des listeners et connexions TCP loopback.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 

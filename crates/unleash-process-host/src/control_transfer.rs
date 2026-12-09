@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Additive private control-transfer protocol. It never spawns a process.
 use serde::{Deserialize, Serialize};
 use unleash_domain::{DispatchId, Sha256Digest};

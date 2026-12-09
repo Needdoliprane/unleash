@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Wire arguments and report projection for F006 workflow validation.
 
 use std::collections::BTreeSet;

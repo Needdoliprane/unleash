@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded SSE framing and normalization of a synthetic, closed fixture dialect.
 //!
 //! Native HTTPS transports run through the caller's action broker; this crate owns

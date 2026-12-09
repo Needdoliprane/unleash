@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance F004 des conversations, messages humains, goals, missions et agents.
 //!
 //! Couvre les 14 opérations du contrat F004 : `SendHumanMessage`, `ReviseGoal`, `ReviseMission`,

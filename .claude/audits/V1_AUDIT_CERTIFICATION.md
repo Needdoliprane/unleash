@@ -64,7 +64,7 @@
 | **F-FV-01** | 6 | `tools/e2e/run_business_and_modes_e2e.py:152` — Assertion tautologique `... or seed_json` passant sur tout JSON non vide. | `scribe-seams` : assertions strictes sur `dataset == "unleash-dev-seed-v1"`, `mode`, `steps >= 1`, `fixture.commit`. | **PASS Phase 2** (`run_business_and_modes_e2e.py` 4/4 PASS sur stack release) |
 | **F-FV-02** | 6 | `tools/e2e/run_business_and_modes_e2e.py:333-354` — Test `Last-Event-ID` acceptait `snapshot_loaded`/`resync_required` sans prouver l'événement incrémental. | `scribe-seams` : parsing JSON SSE strict, interdiction du repli `snapshot_loaded`, preuve de l'événement incrémental `CreateProject` (`seq` croissant). | **PASS Phase 2** (`run_business_and_modes_e2e.py` 4/4 PASS sur stack release) |
 
-### 3.3 Améliorations P2 & Suivi
+### 3.3 Améliorations P2, P3 & P4 — 100 % Soldées (`g0026-p2-p3-p4-polish`)
 
 | ID | Axe | Constat | Résolution / Statut |
 | --- | --- | --- | --- |
@@ -72,8 +72,10 @@
 | **F-OPS-01** | 5 | Warnings Nginx `an upstream response is buffered to a temporary file` sur `location /`. | **CORRIGÉ & PASS Phase 2** (`proxy_buffer_size 16k; proxy_buffers 16 64k;` + guide Day-2 `deploy/web/README.md` ; **0 warning** observé dans les logs live `unleash-proxy`). |
 | **F-FV-03** | 6 | `E2E-07` sans vérification de livraison SSE `CreateProject`, `E2E-09` sans logs `unleashd`, en-têtes SPDX manquants sur 2 scripts `tools/e2e/`. | **CORRIGÉ & PASS Phase 2** (`scribe-seams`, #15 ; `run_ovtp_ops_e2e.py` **9/9 PASS** sur stack release). |
 | **F-FV-04** | 6 | Erreurs silencieuses sans log dans `unleash-store/src/restore.rs:1058-1084` et `unleash-daemon/src/backup_service.rs:710`. | **CORRIGÉ & PASS Phase 2** (`func-resilience`, #33 : `tracing::warn!` explicites). |
-| **F-FUNC-04** | 2 | Sonde passive `Inventory` limitée à Ollama `/api/tags` ; absence d'init `tracing_subscriber` par défaut sur `unleashd`/`unleash`. | **DOCUMENTÉ P2** (non bloquant V1 ; recommandé en post-V1). |
-| **F-SC-02** | 5 | Couverture SPDX source : `610/1190` fichiers historiques (`580` sans en-tête individuel, contrôle informatif non bloquant ; `LICENSE` + `NOTICE` + `THIRD-PARTY-LICENSES` + `sbom.cdx.json` complets). | **DOCUMENTÉ P2** (en-têtes SPDX ajoutés à tous les fichiers modifiés/créés dans `g0025`). |
+| **F-FUNC-04a** | 2 | Sonde passive `TestProviderProfile(phase=Inventory)` limitée à Ollama `/api/tags`. | **CORRIGÉ & PASS (`g0026-p2-p3-p4-polish`, `rust-p2` #66 / `qa-p2` #73)** : étendue dans `unleash-{protocol,model-router,store,daemon}` à OpenAI-compat local/auto-hébergé/cloud (`.../v1/models`, OpenRouter `/api/v1/models`, `ProviderTlsConfig` CA PEM/mTLS, anti-IMDS/SSRF, `SecretRef` Bearer/`CustomHeader`/`None` auto-hébergé) et Google Gemini natif (`/v1beta/models` strictement via en-tête `x-goog-api-key`, zéro `?key=`), souveraineté `model_policy=forbidden`/`local_only` & Ollama `/api/tags` préservés (`inventory_transport::extended::tests` 5/5 + `t_f_func_04a_extended_inventory` PASS, `ts-rs` **0 drift**). |
+| **F-FUNC-04b** | 2 & 3 | Absence d'initialisation `tracing` par défaut sur `unleashd`/`unleash`. | **CORRIGÉ & PASS (`g0026-p2-p3-p4-polish`, `rust-p2` #66 / `qa-p2` #73)** : subscriber `StderrTracingSubscriber` zéro-dépendance dans `unleash-platform::logging` (`stderr` uniquement, respect `RUST_LOG`, rédaction `INV-052` intégrée, zéro ajout `Cargo.toml`/`Cargo.lock`), câblé dans `unleashd` (défaut `info`, logs démarrage/store/prêt/arrêt zéro secret) et `unleash` (défaut `warn`, `info` sur `web serve`, `stdout` `--json` pur) ; vérifié en tests (`logging::tests` 3/3, `t_f_func_04b_{tracing_stderr,cli_tracing}`) et en live (`docker logs unleash-ovtp-ops-unleashd-1` : `stdout` vide, 3 lignes `INFO` UTC ISO-8601 sur `stderr`, **0 fuite de secret** pré/post-E2E). |
+| **F-SC-02** | 5 | Couverture SPDX source incomplète (`610/1190` fichiers historiques sans en-tête individuel). | **CORRIGÉ & PASS (`g0026-p2-p3-p4-polish`, `rust-p2` #66 + `ui-p3` #58 / `qa-p2` #73)** : `SPDX-License-Identifier: Apache-2.0` ajouté sur les `552` fichiers manquants (`crates/`, `tools/design-package/`) et `22` TS/TSX (`apps/gui-renderer/src/`) → `python3 -B tools/generate_sbom.py --check-spdx` **100 % PASS (`1212/1212`, 0 manquant)**. |
+| **P3-UI-01..03 & P4-UI-04** | 4 | Polissage visuel post-V1 (`BudgetAllocationChart` labels 1 ligne, chevron unique `TechnicalDetails`, TopBar `1440px` lisible sans bruit `État Git inconnu`, contraste Dark mode de la jauge radiale). | **CORRIGÉ & PASS (`g0026-p2-p3-p4-polish`, `ui-p3` #58 / `qa-p2` #73 + revue `coordinator` #74)** : Frontend 64/64 suites / 513/513 tests (0 warn, 0 vuln), **50 captures `screenshots/after-p3/`** 0 défaut (`OVPT Plateforme V1` & `Racine du projet` non tronqués, `Critique (90 %)` sur 1 ligne, chevron unique `> Détails techniques`, piste Dark mode `#2b3028` nette, 0 erreur console/HTTP/CSP, 0px overflow). |
 
 ---
 
@@ -122,6 +124,18 @@
   - Auth & RBAC HTML OVPT : `00_login_desktop_1440x900.png`, `00_login_mobile_390x844.png`, `01_rbac_viewer_rejected_desktop_1440x900.png`
   - 12 espaces × 3 viewports (`1440×900`, `768×1024`, `390×844`) : `02_chat_*`, `03_overview_*` (incl. `desktop_full`), `04_workflows_*`, `05_conversations_*`, `06_agents_*`, `07_knowledge_*`, `08_activity_*` (incl. `desktop_full`), `09_reports_*`, `10_skills_*`, `11_connectors_*`, `12_workspaces_*`, `13_settings_*` (incl. `desktop_full`)
   - Vues avancées & thème sombre : `14_command_palette_desktop_1440x900.png`, `15_automations_desktop_1440x900.png`, `17_workflows_drafts_desktop_1440x900.png`, `18_settings_guard_desktop_1440x900.png`, `19_settings_budgets_desktop_1440x900.png`, `20_settings_system_desktop_1440x900.png`, `22_overview_dark_mode_desktop_1440x900.png`, `23_settings_models_dark_mode_desktop_1440x900.png`
+
+### 5.3 Addendum `g0026-p2-p3-p4-polish` — Contre-Audit Indépendant Final (`qa-p2`, #73)
+
+**Verdict post-polish `g0026` (`2026-12-09T21:36:26+01:00`)** : **0 P0 · 0 P1 · 0 P2 · 0 P3 · 0 P4 restant — 100 % PASS (`qa-p2` #73 + inspection visuelle directe `coordinator` #74)**.
+
+| Gate `g0026` | Commande / périmètre | Statut | Sortie réelle vérifiée |
+| --- | --- | --- | --- |
+| **Rust workspace complet** | `fmt --check` + `clippy --locked --workspace --all-targets --all-features -- -D warnings` + `doc --locked --workspace --no-deps` (`-D warnings`) + `test --locked --workspace --all-features` + `build --release --locked` (4 binaires) | **PASS** | **318 suites, 2 375 passed, 0 failed, 103 ignored** (`UNLEASH_LIVE_TESTS=0`), 0 diff `fmt`, 0 warning `clippy`/`rustdoc`, 4 binaires release compilés |
+| **Parité `ts-rs` & Frontend** | `git diff --exit-code apps/gui-renderer/src/generated{,-gui}` post-tests + `pnpm format:check/lint/typecheck/audit/test/build` | **PASS** | **`ts-rs` 0 drift** ; Frontend **64/64 suites, 513/513 tests**, 0 warn, 0 vuln `pnpm audit`, `vite build` 0 warn |
+| **SPDX 100 %, SBOM, Supply Chain & Dossier** | `generate_sbom.py --check-spdx` + `--check` + `cargo deny --all-features check` + `unittest discover -s tools` + `validate.py .` | **PASS** | **SPDX `1212/1212` (0 manquant)** ; SBOM & licences OK ; `cargo deny` 4/4 OK ; `tools` 37 tests OK (1 skipped) ; dossier `0 errors` |
+| **Stack live `unleash-ovtp-ops`, `unleashd` `stderr` & E2E** | `stage_ovtp_ops_stack.py --profile release` + `docker compose up --force-recreate --wait` + `docker logs unleashd` + `ovtp-ops/scripts/verify.py` + `run_ovtp_ops_e2e.py` + `run_business_and_modes_e2e.py` | **PASS** | 3/3 Healthy ; `unleashd` `stdout` vide + 3 lignes `INFO` UTC ISO-8601 sur `stderr` (**0 secret** pré/post-E2E `INV-052`) ; `ovtp-ops` ALL PASS ; `E2E-01..09` **9/9** ; `E2E-10..13` **4/4** |
+| **QA Navigateur `after-p3/`** | 50 PNGs capturés sous `/Users/louis/.gemini/antigravity/brain/12e27931-a073-4513-8f91-2f50e551363c/screenshots/after-p3/` (7 obligatoires + 2 bonus inspectés) | **PASS** | **0 erreur console/page/HTTP/CSP, 0px overflow, 0 UUID brut** ; TopBar `1440px` sans troncature, `BudgetAllocationChart` 1 ligne, chevron unique `TechnicalDetails`, Dark mode `#2b3028` contrasté |
 
 ---
 

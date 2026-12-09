@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-PERSIST-001 / T-F001-005. `MySQL` 8.4 transaction test on a disposable schema.
 #![expect(
     clippy::unwrap_used,

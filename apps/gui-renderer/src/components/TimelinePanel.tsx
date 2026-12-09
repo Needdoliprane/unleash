@@ -218,7 +218,7 @@ function DemoTimelinePanel({
             }
           }}
         >
-          <Label className="mono filter-label">Filtrer</Label>
+          <Label className="filter-label">Filtrer</Label>
           <Input
             className="control-input"
             placeholder="Type, lot, séquence..."
@@ -682,7 +682,7 @@ function ConnectedTimelinePanel({
               }
             }}
           >
-            <Label className="mono filter-label">Filtrer</Label>
+            <Label className="filter-label">Filtrer</Label>
             <Input
               className="control-input"
               placeholder="Type, agrégat, texte..."

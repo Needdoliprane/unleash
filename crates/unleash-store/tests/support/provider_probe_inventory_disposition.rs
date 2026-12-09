@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The real journal, capacity and lease are observed around the writer transaction.
 
 use super::*;

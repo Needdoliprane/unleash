@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-V1-IPC-3B-B: end-to-end integration tests on a real Unix daemon socket
 //! covering all 34 `missions_conv` operations (20 queries + 14 commands).
 #![expect(

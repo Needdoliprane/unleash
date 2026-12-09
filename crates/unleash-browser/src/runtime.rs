@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Épinglage strict du runtime navigateur (`Chrome for Testing` + `chromedriver`),
 //! vérification `SHA-256` et inventaire local passif pour `GetHealth`.
 //!

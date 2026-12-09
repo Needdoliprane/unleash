@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native receipt and C5 product oracles. The C5 daemon library runs in a real owned subprocess;
 //! authentication, `SQLite`, broker, native host binary and PTY remain real.
 //! Replays inspect an ambiguous write without using the native `SendInput` helper.

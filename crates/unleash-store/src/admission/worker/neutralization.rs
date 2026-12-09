@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Vérification durable et complétion de checkpoint pour workers d'invocation neutralisés (`B8-WORKER-CHECKPOINT`, `A01-001`).
 
 use rusqlite::{OptionalExtension, Transaction, params};

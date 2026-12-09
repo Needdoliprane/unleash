@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-006/015 / AC-F012-006 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : témoin
 //! d'intégration. Un vrai daemon place (`approved_remote`), admet avec réservation de budget,
 //! dispatche par le courtier et observe une sonde de génération vers un serveur TLS de boucle

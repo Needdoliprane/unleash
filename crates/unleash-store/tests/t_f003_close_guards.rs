@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Témoins TDD des gardes F003-C (E1-E5) sur `REQ-AGENT-007` et `REQ-AGENT-008`.
 
 #![expect(

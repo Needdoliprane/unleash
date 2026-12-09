@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F005-001: discover and open the pinned run through the local socket.
 
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};

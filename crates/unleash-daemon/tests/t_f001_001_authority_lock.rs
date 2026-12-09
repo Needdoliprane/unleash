@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-001 / AC-F001-001 / REQ-CORE-001
 //! Barrière d'autorité unique par UID effectif, indépendante du profil, de `data_root`,
 //! de `XDG_RUNTIME_DIR` et de `TMPDIR`, et blocage de bascule de racine tant qu'un host vit.

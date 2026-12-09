@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resize takes effect on the real PTY, then only the daemon loses its ACK.
 //! Instrumented host/daemon library subprocesses are distinct from packaged binaries.
 use super::super::super::resize_scenarios::{

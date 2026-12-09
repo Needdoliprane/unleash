@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-015 / AC-F012-015 / REQ-MODEL-015 : transport d'une sonde de génération vers une
 //! destination distante approuvée, derrière le courtier existant et son journal. Serveur TLS de
 //! boucle locale ; aucune clé réelle, aucun réseau hors de la boucle, aucune redirection suivie.

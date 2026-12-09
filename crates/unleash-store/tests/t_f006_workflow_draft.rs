@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-010 / AC-F006-010 / REQ-COMP-010 : brouillon manuel au port du Store.
 
 #![expect(

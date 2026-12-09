@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Suite d'intégration Wave 2D — `unleash-store` :
 //! - F004 Conversations / Goals / Missions / Agents (14 opérations)
 //! - F004/F017 Décisions métier append-only (5 opérations)

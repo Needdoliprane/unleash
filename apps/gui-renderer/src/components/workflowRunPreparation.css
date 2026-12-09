@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 .workflow-run-preparation:not([hidden]) {
   display: grid;
   max-width: 48rem;

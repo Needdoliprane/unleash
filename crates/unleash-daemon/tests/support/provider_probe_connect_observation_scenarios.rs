@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native loopback fixtures, with targeted pauses in the real writer path.
 //! No observation, receipt or reservation is injected into `SQLite` by this bank.
 

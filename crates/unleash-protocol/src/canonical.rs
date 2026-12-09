@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Canonisation JSON RFC 8785 (JCS) et digests cryptographiques
 //!
 //! Responsabilité exclusive : Normalisation canonique d'objets JSON selon la norme RFC 8785

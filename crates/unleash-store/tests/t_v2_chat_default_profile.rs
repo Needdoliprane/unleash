@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-UI-010, REQ-MODEL-002: explicit absence of a chat preference in the Settings snapshot.
 #![allow(
     clippy::unwrap_used,

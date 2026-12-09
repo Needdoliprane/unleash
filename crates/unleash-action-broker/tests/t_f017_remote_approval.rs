@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-008 / REQ-SEC-008
 //! Tests TDD de la résolution d'approbation Phase 2 distante (`ResolveActionApproval`) :
 //! circuit local vs appel distant Phase 2 (`previous_evaluation_id` + `approval_resolution`),

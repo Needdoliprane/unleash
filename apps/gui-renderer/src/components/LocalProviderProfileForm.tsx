@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { useId, useState, type SubmitEvent } from "react";
 import type { ProviderProfileRow } from "../ipc/providerProfileViews";
 import type { GuiCommandInput, TransportAdapter } from "../ipc/types";

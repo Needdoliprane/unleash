@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-007 / AC-F001-007 / REQ-CORE-007
 //! Pause et `StopDaemon` exposent intention, progression et résultat réel
 //! (`stop_outcome` complete / partial / unknown) sans contradiction avec les événements.

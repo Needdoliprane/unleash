@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Negative, cutpoint, suspect-lease and linked-run Store tests for F011-D (`REQ-TERM-010`).
 
 use super::*;

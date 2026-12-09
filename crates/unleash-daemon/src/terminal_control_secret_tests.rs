@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003 : le secret de contrôle d'un hôte de processus ne dérive pas du générateur
 //! d'identifiants, et une source d'aléa indisponible est un refus net rendu avant toute écriture
 //! durable.

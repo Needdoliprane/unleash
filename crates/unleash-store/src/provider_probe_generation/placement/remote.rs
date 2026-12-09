@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Placement distant approuvé d'une sonde de génération : décision du writer, preuve,
 //! proposition de budget et entrées admises. REQ-MODEL-015, REQ-MODEL-006.
 //!

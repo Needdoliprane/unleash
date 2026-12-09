@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Re-project the canonical Markdown sources into the JSON/Markdown projections.
 
 Usage: python3 tools/design-package/sync.py <package_root> [--revision R7]

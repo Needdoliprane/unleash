@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Partial T-F012-014/017 coverage on synthetic native Ollama NDJSON.
 
 use crate::ollama::{

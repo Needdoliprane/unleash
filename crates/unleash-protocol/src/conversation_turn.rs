@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded assistant turns retained with the conversation ledger (REQ-UI-010, REQ-MODEL-006).
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;

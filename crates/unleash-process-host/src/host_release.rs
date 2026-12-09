@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native retirement under the existing operation gate; replies never retain it.
 use super::{
     HostControlSecret, HostInputCutpoint, Ordering, ProcessHostError, ProcessInspector,

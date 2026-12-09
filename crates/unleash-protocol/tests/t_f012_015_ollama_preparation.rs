@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-015 — A definitive preparation refusal must belong to the exact admitted request.
 
 use std::collections::BTreeMap;

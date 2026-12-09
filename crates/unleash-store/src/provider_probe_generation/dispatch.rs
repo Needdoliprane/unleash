@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Claim one transport permit under the exact current admitted generation.
 //! REQ-MODEL-006, REQ-MODEL-007, REQ-MODEL-015 : le marqueur de dispatch lie la requête native au
 //! placement et à l'admission ; l'observation terminale rend la place et règle le budget.

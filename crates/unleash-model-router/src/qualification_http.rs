@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Test-only HTTP harness. This is not a model-router authority, ledger,
 //! budget reservation, production transport, TLS implementation, or API.
 //! Endpoints are constrained to literal IPv4 loopback fixture paths.

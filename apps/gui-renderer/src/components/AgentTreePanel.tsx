@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Skeleton } from "./Skeleton";
@@ -204,7 +205,7 @@ export function AgentTreePanel({
             }
           }}
         >
-          <Label className="mono filter-label">Filtre agents</Label>
+          <Label className="filter-label">Filtre agents</Label>
           <Input
             className="control-input"
             placeholder="Nom, rôle, état, modèle..."

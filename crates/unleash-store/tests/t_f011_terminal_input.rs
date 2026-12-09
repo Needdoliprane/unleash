@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Writer boundary tests. The initial routing oracle has no terminal, PID or
 //! permission fixture: an unsupported input mutation must never create a receipt.
 

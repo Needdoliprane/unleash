@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { M0_PROJECT } from "../data/m0Fixtures";
 import type {
   CommandReceipt,

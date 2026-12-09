@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-C2 — prédicats de claim v1 (`process.exit_code`, `test.expectation_satisfied`),
 //! séparation liens structurels vs vérité observable (REQ-CONTRACT-007).
 

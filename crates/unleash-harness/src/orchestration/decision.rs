@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-D — `decision::reduce` : autorité, révision, présence/digest de l'evidence bundle, epoch et budget (`REQ-ORCH-003`, `ADR-12`).
 
 use thiserror::Error;

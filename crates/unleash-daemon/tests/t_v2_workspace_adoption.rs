@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-003/005, REQ-KNOW-001: explicit workspace adoption on the real IPC socket.
 #![allow(
     clippy::unwrap_used,

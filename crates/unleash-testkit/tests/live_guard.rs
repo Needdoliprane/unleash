@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests d'intégration de [`LiveTestGuard`] (isolation `.env`, allowlist fermée, budget et masquage).
 // T-F001-008 / REQ-CORE-008
 

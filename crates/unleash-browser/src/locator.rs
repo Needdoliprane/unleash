@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Matrice V1 fermée des locators navigateur et contrôle strict de cardinalité/identité.
 //!
 //! Réalise `REQ-AUTO-009` :

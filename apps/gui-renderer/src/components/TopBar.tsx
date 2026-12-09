@@ -10,7 +10,7 @@ import { ShellIcon } from "./ShellIcon";
 import { Icon } from "./Icons";
 import { HumanUserChip } from "./ui/HumanUserChip";
 import { resolveHumanActor } from "./ui/humanIdentity";
-import { TechnicalDetails } from "./ui/TechnicalDetails";
+import { TechnicalDetails, type TechnicalDetailEntry } from "./ui/TechnicalDetails";
 import "./dashboard.css";
 
 function formatWebAuthModeLabel(mode: WebAuthMode): string {
@@ -164,6 +164,31 @@ export function TopBar(props: Props) {
   const showRemoteActorControls =
     remoteSession !== null && remoteSession.authenticated && remoteSession.auth_mode !== "none";
   const resolvedActor = remoteSession ? resolveHumanActor(remoteSession) : null;
+  const gitState = props.gitState ?? "unknown";
+  const hasKnownGitState = gitState === "clean" || gitState === "dirty";
+  const gitStateLabel =
+    gitState === "clean" ? "Git propre" : gitState === "dirty" ? "Git modifié" : "État Git inconnu";
+  const technicalDetailEntries: TechnicalDetailEntry[] = [];
+  if (resolvedActor?.technicalId) {
+    technicalDetailEntries.push({
+      label: "Identifiant de session",
+      value: resolvedActor.technicalId,
+      copyable: true,
+    });
+  }
+  if (workspace || projectId) {
+    technicalDetailEntries.push({
+      label: "État Git",
+      value: gitStateLabel,
+      mono: false,
+    });
+    if (props.gitBranch) {
+      technicalDetailEntries.push({
+        label: "Branche Git",
+        value: props.gitBranch,
+      });
+    }
+  }
 
   return (
     <header ref={bar} className="top-header project-topbar">
@@ -241,18 +266,14 @@ export function TopBar(props: Props) {
             </button>
           )}
         </div>
-        {(workspace || projectId) && (
+        {(workspace || projectId) && hasKnownGitState && (
           <span
             className="shell-git-status"
-            data-state={props.gitState ?? "unknown"}
+            data-state={gitState}
             title={props.gitBranch ?? undefined}
           >
             <Icon name="dot" />
-            {props.gitState === "clean"
-              ? "Git propre"
-              : props.gitState === "dirty"
-                ? "Git modifié"
-                : "État Git inconnu"}
+            {gitStateLabel}
           </span>
         )}
       </div>
@@ -312,17 +333,8 @@ export function TopBar(props: Props) {
                 </ul>
               </div>
             ) : null}
-            {resolvedActor?.technicalId ? (
-              <TechnicalDetails
-                title="Détails techniques"
-                entries={[
-                  {
-                    label: "Identifiant de session",
-                    value: resolvedActor.technicalId,
-                    copyable: true,
-                  },
-                ]}
-              />
+            {technicalDetailEntries.length > 0 ? (
+              <TechnicalDetails title="Détails techniques" entries={technicalDetailEntries} />
             ) : null}
             <details className="space-muted">
               <summary>Protocole</summary>

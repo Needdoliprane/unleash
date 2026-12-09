@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Agrégation des résultats des règles de clôture d'un contrat.
 
 /// Effet d'une règle sur la clôture.

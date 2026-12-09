@@ -18,6 +18,22 @@ function formatUsd(amount: number): string {
   }).format(amount);
 }
 
+type CategoryTickProps = {
+  readonly x?: string | number;
+  readonly y?: string | number;
+  readonly payload?: { readonly value?: string | number };
+};
+
+function SingleLineYAxisTick({ x = 0, y = 0, payload }: CategoryTickProps) {
+  return (
+    <g transform={`translate(${String(x)},${String(y)})`}>
+      <text x={-6} y={0} dy={4} textAnchor="end" fill="var(--color-text-secondary)" fontSize={12}>
+        {payload?.value ?? ""}
+      </text>
+    </g>
+  );
+}
+
 export function BudgetAllocationChart({
   previewLimitUsd,
   modelPolicyCount,
@@ -78,7 +94,7 @@ export function BudgetAllocationChart({
             height={height}
             data={data}
             layout="vertical"
-            margin={{ top: 4, right: 16, left: 4, bottom: 0 }}
+            margin={{ top: 4, right: 16, left: 0, bottom: 0 }}
           >
             <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="var(--color-border)" />
             <XAxis
@@ -91,8 +107,9 @@ export function BudgetAllocationChart({
             <YAxis
               type="category"
               dataKey="label"
-              width={108}
-              tick={{ fill: "var(--color-text-secondary)", fontSize: 12 }}
+              width={120}
+              interval={0}
+              tick={<SingleLineYAxisTick />}
               axisLine={false}
               tickLine={false}
             />

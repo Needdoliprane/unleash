@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F005-001 / AC-F005-001 / REQ-WF-001 : forme wire de `ListRuns`.
 //!
 //! Le payload fermé, la page de runs et les fixtures du dossier sont confrontés aux schémas

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Store-only factual disposition of a sealed historical terminal release.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

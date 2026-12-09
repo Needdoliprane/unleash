@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Règles pures d'orchestration hiérarchique (`F004`, `ADR-12`, `INV-015`).
 //!
 //! Exporte les quatre vérificateurs purs sans E/S :

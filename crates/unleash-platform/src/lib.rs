@@ -44,6 +44,7 @@ pub mod errors;
 pub mod fs_qualify;
 pub mod isolation;
 pub mod keyring;
+pub mod logging;
 pub mod paths;
 pub mod peer_cred;
 pub mod process_identity;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Historical V012 facts. This closed internal seam grants no control and
 //! never turns an old rotation into a current broker success.
 

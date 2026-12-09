@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-001 / REQ-TERM-001, REQ-TERM-003: an expired owner's control can be
 //! explicitly reacquired in the same daemon incarnation, without another PTY.
 //! Only the product writes the ledger, publishes proofs, or rotates native control.

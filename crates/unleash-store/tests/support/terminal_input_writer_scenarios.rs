@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-005 writer only. The observed allocation is the existing `SQLite`
 //! fixture with synthetic OS facts; no native write is performed here.
 use super::*;

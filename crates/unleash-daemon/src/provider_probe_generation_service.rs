@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Start the independently authorized probe and continue only a verified placement: a
 //! managed local process or an approved remote destination (REQ-MODEL-015).
 

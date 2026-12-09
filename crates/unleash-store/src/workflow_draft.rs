@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Manual workflow drafts: exact text, its digest and its revision (REQ-COMP-010).
 //!
 //! A draft belongs to one project and is never executable. Its text is retained as the UTF-8

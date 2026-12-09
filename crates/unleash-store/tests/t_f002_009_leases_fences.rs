@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-009 / AC-F002-009 / REQ-PERSIST-009
 //! Clôtures monotones de ressources et rejet des anciens propriétaires (`StaleFence`).
 

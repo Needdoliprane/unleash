@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-002: closed chat preference edits and exact configured identity.
 #![allow(
     clippy::unwrap_used,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bind a current local listener observation to the recorded service launch.
 
 use std::{net::SocketAddr, sync::atomic::Ordering};

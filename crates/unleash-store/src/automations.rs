@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle F019 : automatisations réutilisables, révisions de données
 //! immuables adressées par contenu et points de contrôle de supervision bornée.
 //!

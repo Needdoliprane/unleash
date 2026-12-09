@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-002 / REQ-PERSIST-010 : sauvegarde IPC authentifiée et journalisée.
 //! REQ-SEC-007 : une politique standard posée ne refuse pas la sauvegarde interne.
 #![allow(

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F003-005 / REQ-AGENT-005 — politique sur snapshots et échéances contrôlées.
 
 use std::collections::BTreeMap;

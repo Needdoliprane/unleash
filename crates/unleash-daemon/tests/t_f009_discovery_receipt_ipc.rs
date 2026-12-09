@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Déclaration d’intention et observation du registre projet (T-F009-005).
 
 use std::os::unix::fs::PermissionsExt;

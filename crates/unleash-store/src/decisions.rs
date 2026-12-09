@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance append-only des décisions métier F004/F017 (`domain_decisions`).
 //!
 //! Couvre les 5 opérations : `RecordGoalDecision`, `RecordMissionDecision`,

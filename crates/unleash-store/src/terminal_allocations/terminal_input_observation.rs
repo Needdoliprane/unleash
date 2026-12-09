@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Commit a real native receipt as a fact independently of permission to renew
 //! control. This path never sends input, resolves a permit or changes the broker
 //! state machine. A previously Unknown ledger requires separate reconciliation.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # unleash-store
 //!
 //! Responsabilité exclusive : Persistance locale `SQLite` en mode WAL qualifié,

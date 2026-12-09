@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Restricted HTTP/1 response framing. No decompression, redirect or retry.
 
 use tokio::io::{AsyncRead, AsyncReadExt};

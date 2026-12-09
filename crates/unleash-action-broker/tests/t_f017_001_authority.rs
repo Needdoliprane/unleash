@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-001 / AC-F017-001 / REQ-SEC-001
 //! Tests d'intersection stricte d'autorité et refus d'auto-élévation des skills/rôles.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-015 et T-F012-016 : transport Ollama et délais de génération.
 //!
 //! L'échange HTTP est exercé sur un canal établi, substitué au socket loopback

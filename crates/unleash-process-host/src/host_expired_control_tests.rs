@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003: expiry cannot cross uncertain input or an unowned child.
 //! The host is served in this process and owns the real PTY child.
 use super::*;

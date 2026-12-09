@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Points d'injection de pannes nommés (`C0`–`C12`, `C10a`–`C10d`, `C11a`–`C11d`) et contrôleur associé.
 //!
 //! Modélise exactement la matrice de cutpoints de `.claude/testing/crash-recovery-tests.md`

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-007 / AC-F017-007 / REQ-SEC-007
 //! Tests de revalidation mandat/politique/fence juste avant engagement, cache borné (<=300s et <=expiry),
 //! invalidation instantanée sur révocation/suspension/politique, non-résurrection d'ancien receipt et course multi-thread.

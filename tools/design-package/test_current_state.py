@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Liens de la vue des travaux, rebasés depuis les fiches recopiées."""
 
 from unittest import TestCase

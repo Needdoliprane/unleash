@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use sqlx::MySqlConnection;
 use sqlx::error::DatabaseError;
 use unleash_domain::{ClockPort, TimestampMs};

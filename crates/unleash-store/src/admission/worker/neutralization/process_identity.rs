@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Authenticate the native start through its immutable, attempt-bound journal chain.
 
 use rusqlite::{Connection, OptionalExtension, params};

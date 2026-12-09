@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Projection du fait natif d'une génération déjà engagée par le writer (REQ-MODEL-015) :
 //! placement managé ou distant approuvé.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-002/011/013 : configuration immuable ; banc `SQLite` sans réseau/coffre.
 #![expect(
     clippy::unwrap_used,

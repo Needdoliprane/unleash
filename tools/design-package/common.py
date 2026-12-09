@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Shared helpers for the OVPT Unleash design-package tools (standard library only)."""
 import json
 import os

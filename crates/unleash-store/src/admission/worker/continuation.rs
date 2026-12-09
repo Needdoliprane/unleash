@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Journal the loss of the exact worker continuation without disposing its resources.
 
 use rusqlite::{OptionalExtension, Transaction, named_params, params};

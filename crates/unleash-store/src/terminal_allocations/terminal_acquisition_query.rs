@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Causal inspection of an observed acquisition. This module never contacts a
 //! host, renews a lease, dispatches an action or infers a native input receipt.
 

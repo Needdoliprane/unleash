@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F002-005 / REQ-PERSIST-005 — création et réouverture du catalogue courant.
 //! REQ-PERSIST-005 : un schéma incompatible est refusé à l'ouverture.
 

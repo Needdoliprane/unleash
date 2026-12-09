@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Profils fermés des définitions de workflow et bornes du décodeur.
 
 use serde::Deserialize;

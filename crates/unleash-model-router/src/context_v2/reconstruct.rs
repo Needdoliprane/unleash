@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Explicit Context v2 reconstruction from durable Unleash session history.
 //!
 //! Handles crash recovery (ignoring stale remote correlation IDs), provider/dialect

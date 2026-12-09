@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F008-006 / AC-F008-006 / REQ-CONTRACT-006 — verdict et conséquence de clôture.
 
 use serde_json::json;

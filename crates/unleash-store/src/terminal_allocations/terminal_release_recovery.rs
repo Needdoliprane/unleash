@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Disposition of an earlier incarnation's unstarted release intentions.
 use super::terminal_release::read_conn_release;
 use super::terminal_release_types::{TerminalReleaseRecord, TerminalReleaseState};

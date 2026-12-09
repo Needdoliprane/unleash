@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! F006 validation arguments and report projections use the closed IPC shapes.
 
 #![allow(

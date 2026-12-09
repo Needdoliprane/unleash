@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { list, number, record, text } from "./projections";
 
 export type ProviderDataLocality = "local_only" | "approved_remote";

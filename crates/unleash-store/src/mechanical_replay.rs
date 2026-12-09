@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exécution et persistance transactionnelle du replay mécanique sans modèle (`AUTO-01`).
 //!
 //! Raccorde les runs `model_policy=forbidden` (`WorkflowVersion` mécanique et

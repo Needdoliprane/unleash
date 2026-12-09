@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resolve immutable chat inputs from the authenticated conversation and exact profile.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};

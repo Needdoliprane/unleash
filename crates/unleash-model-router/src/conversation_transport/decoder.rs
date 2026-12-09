@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::{ConversationDialect, ConversationOutcome, ConversationTerminal, ConversationUsage};
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
 use crate::gemini::{GeminiOutcome, GeminiStream};

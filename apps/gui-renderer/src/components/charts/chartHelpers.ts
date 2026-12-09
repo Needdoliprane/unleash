@@ -8,8 +8,8 @@ export function prefersReducedMotion(): boolean {
 }
 
 export const CHART_TOOLTIP_STYLE = {
-  backgroundColor: "var(--color-surface)",
-  border: "1px solid var(--color-border)",
+  backgroundColor: "var(--surface-elevated)",
+  border: "1px solid var(--color-control-border)",
   borderRadius: "10px",
   color: "var(--color-text-primary)",
   boxShadow: "var(--shadow-overlay)",
@@ -24,6 +24,6 @@ export const CHART_TOOLTIP_LABEL_STYLE = {
 } as const;
 
 export const CHART_TOOLTIP_ITEM_STYLE = {
-  color: "var(--color-text-secondary)",
+  color: "var(--color-text-primary)",
   padding: 0,
 } as const;

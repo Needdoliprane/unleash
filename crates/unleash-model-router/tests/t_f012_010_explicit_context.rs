@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-010 / AC-F012-010 / REQ-MODEL-010: Context v2 (`unleash.context.v2`),
 //! pre-network remote-continuation rejection, lineage/opaque block validation,
 //! compaction re-serialization invalidation, and explicit history reconstruction.

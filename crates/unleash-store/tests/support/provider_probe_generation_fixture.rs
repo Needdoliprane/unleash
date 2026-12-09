@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared synthetic `SQLite` fixtures for managed generation.
 //! Includée par `#[path]` à plusieurs profondeurs de module et dans deux crates :
 //! ses éléments sont `pub(crate)` dans chaque cible de test qui les compile.

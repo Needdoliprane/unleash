@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! F012/F017 : une configuration n'est pas un mandat d'effet réseau.
 //! Listener loopback synthétique uniquement ; aucun fournisseur ni coffre réel.
 #![expect(

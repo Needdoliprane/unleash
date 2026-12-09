@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-002 / AC-F012-002 / REQ-MODEL-002 : politique de modèle versionnée par les réglages.
 //!
 //! Banc `SQLite` local, sans réseau ni coffre : le vrai writer publie et relit l'historique du

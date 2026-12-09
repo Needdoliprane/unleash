@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Worker d'invocation empaqueté et réveil automatique du tour d'ordonnancement.
 //!
 //! Le daemon conduit lui-même le tour (`REQ-AGENT-005`) : il prépare les comptes du

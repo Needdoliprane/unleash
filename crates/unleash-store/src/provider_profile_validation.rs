@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Validation locale F012 : aucun appel fournisseur ni qualification implicite.
 //! Les octets sont vérifiés hors du writer ; celui-ci revalide la causalité,
 //! l'autorité et les liaisons avant l'engagement indivisible du résultat.

@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+// SPDX-License-Identifier: Apache-2.0
 
 declare module "virtual:tokens-css" {
   const css: string;

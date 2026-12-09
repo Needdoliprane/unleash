@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle des projets (`ReviseProject`/`ListProjects`/`GetProject`)
 //! et des paramètres (`ReadSettings`/`SetSettings` : réserve Q-15 et politique de rétention Q-12).
 

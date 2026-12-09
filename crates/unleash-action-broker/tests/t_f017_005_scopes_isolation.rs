@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-005 / AC-F017-005 / REQ-SEC-005
 //! Tests de scopes fichiers (symlink, traversal, TOCTOU), isolation stricte fail-closed
 //! et application des obligations R6 (`none_accepted`, inconnue, non imposable, contradictoire, perte de capacité).

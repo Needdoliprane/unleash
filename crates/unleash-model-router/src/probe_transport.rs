@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One generation probe to an approved remote destination, through the caller's broker.
 //! The caller owns admission, placement evidence, budget and final resource disposition.
 //! REQ-MODEL-015 : la destination est celle de la preuve de placement ; le transport n'ajoute
@@ -312,6 +313,10 @@ impl ProbeTlsRoots {
     #[must_use]
     pub fn is_pinned(&self) -> bool {
         !self.pinned.is_empty()
+    }
+
+    pub(crate) fn pinned_certs(&self) -> &[reqwest::Certificate] {
+        &self.pinned
     }
 
     fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {

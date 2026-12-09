@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Experimental `MySQL` store on a dedicated fixture schema.
 //!
 //! One server session owns the writer epoch for principal initialization, project

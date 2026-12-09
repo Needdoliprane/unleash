@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests TDD pour FUN-013 (F008 / REQ-CONTRACT-005 & REQ-CONTRACT-007) :
 //! - Validation de définition/profil de contrat (`definition.rs`)
 //! - Parseurs bornés `JUnit` XML & Go Test JSON (`parsers`)

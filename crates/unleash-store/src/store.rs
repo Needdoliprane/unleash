@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Façade principale `UnleashStore` coordonnant writer unique, lecteurs, objets, sauvegardes et restauration.
 
 use std::collections::HashSet;

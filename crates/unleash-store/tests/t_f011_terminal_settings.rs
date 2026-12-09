@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-001: actual Settings CAS, objects and auxiliary pools; no OS process fixture.
 #![expect(clippy::unwrap_used, reason = "Local Store fixtures and assertions")]
 

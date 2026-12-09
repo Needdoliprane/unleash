@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Source authority is read from the role retained by a real dormant bootstrap, without a fake invocation.
 #![allow(
     clippy::unwrap_used,

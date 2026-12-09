@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local daemon/profile/mandate fixture; all mutations use authenticated IPC.
 
 use rusqlite::{Connection, OpenFlags};

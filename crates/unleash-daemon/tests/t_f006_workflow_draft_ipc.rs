@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-010 : conservation d’un brouillon texte par le parcours IPC public.
 //! T-F006-007 : relecture du rapport de validation et du digest normalisé retenu.
 //! T-F006-002/007 : validation d’un brouillon invalide avec réutilisation du catalogue.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Distinguish an authenticated native start, unknown history, and no launch preparation.
 
 use super::*;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Q10 / REQ-MODEL-011 / REQ-MODEL-016 : expiration durable des sondes expirées (queued ET
 //! admitted sans dispatch), conservation stricte des sondes déjà dispatchées, et projection
 //! `GetProviderProfile.latest_probe_outcome` (observations reste réservé aux faits positifs).

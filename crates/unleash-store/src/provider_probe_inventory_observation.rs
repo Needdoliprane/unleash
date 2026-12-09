@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Attribution of the two native inventory objects to one durable dispatch.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -199,6 +200,8 @@ pub(crate) struct InventoryProjection {
     list: Sha256Digest,
     observed_at: TimestampMs,
     profile_ref: String,
+    locality: unleash_domain::DataLocality,
+    destination: String,
 }
 
 pub(crate) fn read_projection(
@@ -242,7 +245,8 @@ pub(crate) fn read_projection(
     }
     let mut statement = conn.prepare(
         "SELECT c.action_id,d.dispatch_id,json_extract(c.context_json,'$.request_digest'),
-                f.evidence_id,f.object_hash,l.object_hash,f.observed_at_ms
+                f.evidence_id,f.object_hash,l.object_hash,f.observed_at_ms,
+                json_extract(c.context_json,'$.locality'),json_extract(c.context_json,'$.destination')
          FROM provider_probe_transport_contexts c
          JOIN actions a ON a.action_id=c.action_id AND a.state='observed_success'
          JOIN action_dispatches d ON d.action_id=a.action_id AND d.transport_state='observed_success'
@@ -273,6 +277,13 @@ pub(crate) fn read_projection(
         .next()?
         .ok_or_else(|| unavailable("preuve du dernier inventaire indisponible"))?;
     let string = |index| -> Result<String, StoreError> { Ok(row.get(index)?) };
+    let locality_raw = string(7)?;
+    let locality = match locality_raw.as_str() {
+        "local_only" => unleash_domain::DataLocality::LocalOnly,
+        "approved_remote" => unleash_domain::DataLocality::ApprovedRemote,
+        _ => return Err(unavailable("localité de preuve inventory illisible")),
+    };
+    let destination = string(8)?;
     let projection = InventoryProjection {
         probe,
         action: string(0)?.parse()?,
@@ -285,6 +296,8 @@ pub(crate) fn read_projection(
         list: string(5)?.parse()?,
         observed_at: TimestampMs::new(row.get(6)?),
         profile_ref: profile_ref.to_owned(),
+        locality,
+        destination,
     };
     if rows.next()?.is_some() {
         return Err(unavailable("preuve du dernier inventaire ambiguë"));
@@ -306,6 +319,14 @@ pub(crate) fn finish_projection(
         proof.fact,
         proof.list,
         |conn, fact, list| {
+            let peer_ok = if proof.locality == unleash_domain::DataLocality::LocalOnly
+                || proof.destination.starts_with("http://")
+            {
+                fact.peer.ip().is_loopback()
+            } else {
+                !unleash_protocol::is_forbidden_remote_ip(fact.peer.ip())
+                    && fact.certificate_validation != ConnectCertificateValidation::NotTls
+            };
             if read_projection(conn, &proof.profile_ref)?.as_ref() != Some(proof)
                 || fact.schema_version != 1
                 || fact.action_id != proof.action
@@ -314,7 +335,7 @@ pub(crate) fn finish_projection(
                 || fact.observed_at_ms != proof.observed_at
                 || fact.status_code != 200
                 || fact.revocation_checked
-                || !fact.peer.ip().is_loopback()
+                || !peer_ok
             {
                 return Err(unavailable("preuve d'inventaire projetée divergente"));
             }

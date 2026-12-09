@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Transfer an existing PTY's control; never invoke a process launcher.
 use crate::ipc::DaemonRuntimeState;
 use std::{

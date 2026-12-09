@@ -102,7 +102,7 @@ export function CapacityGaugeChart({
             >
               <PolarAngleAxis type="number" domain={[0, 100]} angleAxisId={0} tick={false} />
               <RadialBar
-                background={{ fill: "var(--color-surface-subtle)" }}
+                background={{ fill: "var(--chart-track)" }}
                 dataKey="value"
                 cornerRadius={8}
                 isAnimationActive={animate}
