@@ -24,7 +24,9 @@ use crate::wire::{
     encode_bounded_utf8_request_with_limit, parse_canonical_uuid, parse_prefixed_sha256,
     prefixed_sha256, validate_workflow_name,
 };
-use crate::wire_v2::{deserialize_pod_uid, require_canonical_uuid, validate_pod_uid};
+use crate::wire_v2::{
+    deserialize_pod_uid, require_canonical_uuid, require_non_nil_canonical_uuid, validate_pod_uid,
+};
 
 /// Schéma d'un shard d'exécution `worker-missions.v2` (`ADR-26`).
 pub const SCHEMA_BATCH_SHARD_V2: &str = "aifm.worker-batch-shard.v2";
@@ -909,6 +911,7 @@ pub fn decode_shard_context_strict(
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&resp.correlation_id, "correlation_id")?;
     resp.shard.validate()?;
     if let Some(idx) = resp.resume_after_index
         && idx >= MAX_BATCH_SHARD_ITEMS
@@ -940,6 +943,7 @@ pub fn decode_item_commit_receipt_strict(
             ),
         });
     }
+    let _ = require_non_nil_canonical_uuid(&receipt.correlation_id, "correlation_id")?;
     if receipt.item_index >= MAX_BATCH_SHARD_ITEMS
         || receipt.last_committed_index >= MAX_BATCH_SHARD_ITEMS
     {
@@ -967,6 +971,16 @@ pub fn decode_batch_report_receipt_strict(
             reason: format!(
                 "schema_version inattendue pour batch-report : '{}'",
                 receipt.schema_version
+            ),
+        });
+    }
+    if receipt.dlq_routed_count > MAX_BATCH_SHARD_ITEMS
+        || receipt.requeued_count > MAX_BATCH_SHARD_ITEMS
+        || receipt.recorded_at_unix_secs < 0
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "compteurs ou horodatage du reçu /batch-report hors bornes OpenAPI v2",
             ),
         });
     }
@@ -1216,5 +1230,62 @@ mod tests {
         .expect("serialize item-commit");
         let ic = decode_item_commit_receipt_strict(&ic_bytes).expect("decode item-commit");
         assert_eq!(ic.last_committed_index, 1);
+
+        // Nil correlation_id must be rejected fail-closed on both ADR 0012 decoders.
+        let nil_shard_ctx = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_SHARD_CONTEXT_V2,
+            "correlation_id": "00000000-0000-0000-0000-000000000000",
+            "shard": shard,
+            "resume_after_index": null
+        }))
+        .expect("serialize nil shard-context");
+        assert!(matches!(
+            decode_shard_context_strict(&nil_shard_ctx),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+
+        let nil_item_commit = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": "00000000-0000-0000-0000-000000000000",
+            "shard_id": TEST_SHARD_ID,
+            "item_index": 0,
+            "last_committed_index": 0
+        }))
+        .expect("serialize nil item-commit");
+        assert!(matches!(
+            decode_item_commit_receipt_strict(&nil_item_commit),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+
+        // OpenAPI bounds on WorkerBatchReportReceipt (dlq/requeued <= 1000, recorded_at >= 0).
+        let bad_br_dlq = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+            "shard_id": TEST_SHARD_ID,
+            "report_sha256": prefixed_sha256(b"r"),
+            "queue_paused": false,
+            "dlq_routed_count": 1001,
+            "requeued_count": 0,
+            "recorded_at_unix_secs": 1_796_600_000
+        }))
+        .expect("serialize bad br dlq");
+        assert!(matches!(
+            decode_batch_report_receipt_strict(&bad_br_dlq),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
+
+        let bad_br_ts = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_BATCH_REPORT_RECEIPT_V2,
+            "shard_id": TEST_SHARD_ID,
+            "report_sha256": prefixed_sha256(b"r"),
+            "queue_paused": false,
+            "dlq_routed_count": 0,
+            "requeued_count": 0,
+            "recorded_at_unix_secs": -1
+        }))
+        .expect("serialize bad br ts");
+        assert!(matches!(
+            decode_batch_report_receipt_strict(&bad_br_ts),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
     }
 }

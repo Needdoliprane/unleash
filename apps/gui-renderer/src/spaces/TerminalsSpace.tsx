@@ -210,7 +210,8 @@ export function TerminalsSpace({
   });
 
   const recoveryItems = useMemo(() => {
-    const raw = recoveryRead.state === "ready" ? recoveryRead.data : [];
+    const raw =
+      recoveryRead.state === "ready" ? recoveryRead.data : (recoveryRead.previousData ?? []);
     const needle = recoveryFilter.trim().toLowerCase();
     if (!needle) {
       return raw;
@@ -259,7 +260,8 @@ export function TerminalsSpace({
         : liveTerminal;
   const hasTerminalTarget = Boolean(
     activeProject &&
-    processesRead.state === "ready" &&
+    (processesRead.state === "ready" ||
+      (processesRead.state === "loading" && processesRead.previousData !== undefined)) &&
     selectedProcess?.terminalId &&
     isValidUuid(selectedProcess.processRunUuid),
   );

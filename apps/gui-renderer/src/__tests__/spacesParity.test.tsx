@@ -1202,6 +1202,111 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(screen.getByRole("button", { name: "Enregistrer la décision" })).toBeDisabled();
   });
 
+  it("TerminalsSpace : préserve les actions à réconcilier et le contrôle terminal pendant un rafraîchissement en vol", async () => {
+    const user = userEvent.setup();
+    let deferRefresh = false;
+    const pendingResolvers: Array<() => void> = [];
+    const processesPayload = [
+      {
+        terminal_id: TERMINAL_ID,
+        process_run_uuid: PROCESS_RUN_UUID,
+        worktree: ".claude/worktrees/g0006",
+        lease_id: LEASE_ID,
+        fence: 7,
+        control_revision: 3,
+        state: "running",
+      },
+    ];
+    const recoveryPayload = {
+      daemon_mode: "ready",
+      storage_corrupt: false,
+      items: [
+        {
+          action_id: ACTION_ID,
+          run_id: null,
+          invocation_id: null,
+          project_id: PROJECT_ID,
+          scope_key: "terminal",
+          state: "outcome_unknown",
+          classification: "unknown",
+          reconcile_strategy: "observe_then_decide",
+          reconciliation_status: null,
+          disposition: null,
+          disposition_reason: null,
+          approval_scope: null,
+          payload_hash: NORMALIZED_DIGEST,
+          last_dispatch_id: DISPATCH_ID,
+          last_receipt_hash: null,
+          reason: "Coupure transport après dispatch",
+          allowed_operations: ["ReconcileAction", "ResolveActionOutcome"],
+          revision: 4,
+        },
+      ],
+    };
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
+        ListProcesses: () =>
+          deferRefresh
+            ? new Promise((resolve) => {
+                pendingResolvers.push(() => {
+                  resolve(okQuery(processesPayload));
+                });
+              })
+            : okQuery(processesPayload),
+        ReadTerminalLog: okQuery({
+          terminal_id: TERMINAL_ID,
+          process_run_uuid: PROCESS_RUN_UUID,
+          pid: 4242,
+          text: "[pty] prêt",
+          durable_log_seq: 10,
+          log: { durable_watermark_seq: 10, segments: [] },
+        }),
+        InspectRecovery: () =>
+          deferRefresh
+            ? new Promise((resolve) => {
+                pendingResolvers.push(() => {
+                  resolve(okQuery(recoveryPayload));
+                });
+              })
+            : okQuery(recoveryPayload),
+      },
+      commands: {
+        ReconcileAction: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 5),
+      },
+    });
+
+    render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
+    await user.click(screen.getByText(/^Actions à réconcilier/u, { selector: "summary" }));
+    expect(await screen.findByText("Coupure transport après dispatch")).toBeVisible();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Issue constatée" }),
+      "confirmed_failure_no_effect",
+    );
+
+    // Simule un rafraîchissement en vol (identique au poll 1s de TerminalsSpace)
+    deferRefresh = true;
+    await user.click(screen.getByRole("button", { name: "Actualiser les sessions" }));
+
+    const reconcile = screen.getByRole("button", { name: "Enregistrer le constat" });
+    expect(reconcile).toBeEnabled();
+    expect(screen.getByTestId("terminals-pty-input")).toBeEnabled();
+    await user.click(reconcile);
+    expect(transport.commands("ReconcileAction")[0]?.request).toMatchObject({
+      aggregate_id: ACTION_ID,
+      expected_revision: 4,
+      payload: {
+        action_id: ACTION_ID,
+        outcome: "confirmed_failure_no_effect",
+      },
+    });
+
+    for (const resolve of pendingResolvers) {
+      resolve();
+    }
+  });
+
   it("ConnectorsSpace : Google Drive / OneDrive / Notion, OAuth PKCE, portées et sync delta", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({

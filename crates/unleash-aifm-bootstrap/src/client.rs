@@ -1456,6 +1456,11 @@ fn verify_v2_response_headers(
     expected_correlation_id: &str,
 ) -> Result<(), BootstrapError> {
     let ct_vals = collect_header_values(headers, CONTENT_TYPE.as_str())?;
+    if ct_vals.len() != 1 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("en-tête Content-Type unique obligatoire sur réponse v2"),
+        });
+    }
     let Some(ct_first) = ct_vals.first() else {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("en-tête Content-Type manquant sur réponse v2"),
@@ -1839,6 +1844,20 @@ mod tests {
                 retry_after_secs: Some(2),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn v2_response_headers_reject_duplicate_content_type() {
+        let corr = "11111111-1111-4111-8111-111111111111";
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(HEADER_CORRELATION_ID, HeaderValue::from_static(corr));
+        assert!(matches!(
+            verify_v2_response_headers(&headers, corr),
+            Err(BootstrapError::IntegrityViolation { .. })
         ));
     }
 }

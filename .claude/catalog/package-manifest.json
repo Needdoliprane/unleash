@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "86a8cabe29ce4414676c54672f8024f25ecfd37bcdad5be9ddca92e1a663517b",
+  "source_tree_digest": "ca21028886e9ade8c7b0522913150352b83ecce1603d7ce01a695fa052623ae1",
   "files": [
     {
       "path": "INDEX.md",
@@ -2418,8 +2418,8 @@
     },
     {
       "path": "rules/rust.md",
-      "sha256": "00a786c704b62f9cca84f4997f6d61f1732a1130b4d1931577e4f4fa921ecf51",
-      "bytes": 10510,
+      "sha256": "32a1d5505125ff3abbd6422e363dcd1757bc26f1efba04403d70d111ac658ce6",
+      "bytes": 10513,
       "media_type": "text/markdown"
     },
     {
