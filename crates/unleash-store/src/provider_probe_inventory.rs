@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exact, nongenerative inventory preparation and original-owner capabilities.
 //! The existing transport context and V008 ledger remain the only authorities.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use unleash_domain::{LineageFence, ProviderProbeId, ReceiptId, Revision, Sha256Digest};
+use unleash_domain::{
+    DataLocality, LineageFence, ProviderProbeId, ReceiptId, Revision, Sha256Digest,
+};
+use unleash_protocol::provider_inventory::{
+    ExtendedInventoryAuthBinding, ExtendedInventoryDialect, ExtendedInventoryDigestInput,
+    extended_inventory_request_digest, normalize_and_validate_inventory_url,
+};
 use unleash_protocol::{
-    CommandEnvelope, ProviderAuthentication, ProviderDialectKind, ProviderKind,
+    CommandEnvelope, PlacementClass, ProviderAuthentication, ProviderDialectKind, ProviderKind,
     TestProviderProfilePayload,
 };
 
@@ -70,22 +77,26 @@ pub(crate) fn bounds(
     Ok(limits)
 }
 
-/// Derives one explicit native route; a configured path is never silently lost.
-pub(crate) fn request_endpoint(
-    profile: &crate::ConfiguredProviderProfile,
-) -> Result<String, StoreError> {
-    let payload = &profile.configuration.payload;
-    if payload.provider_kind() != ProviderKind::Ollama
-        || payload.dialect().kind != ProviderDialectKind::OllamaChat
-        || !matches!(payload.auth(), ProviderAuthentication::None)
-    {
+enum InventoryRoute {
+    OllamaLoopback {
+        endpoint: String,
+    },
+    Extended {
+        dialect: ExtendedInventoryDialect,
+        endpoint: String,
+        placement: PlacementClass,
+    },
+}
+
+fn classify_ollama_loopback_route(
+    payload: &unleash_protocol::SetProviderProfilePayload,
+    destination: &unleash_protocol::provider_profile::ProviderEndpointDestination,
+) -> Result<InventoryRoute, StoreError> {
+    if !matches!(payload.auth(), ProviderAuthentication::None) {
         return Err(StoreError::EvidenceUnavailable(
             "adaptateur inventory de ce profil non qualifié".to_owned(),
         ));
     }
-    let destination = payload
-        .endpoint_destination()
-        .map_err(|_| invalid("destination inventory invalide"))?;
     if !destination.is_loopback_literal() {
         return Err(StoreError::EvidenceUnavailable(
             "inventory sans destination loopback littérale qualifiée".to_owned(),
@@ -111,7 +122,101 @@ pub(crate) fn request_endpoint(
             "inventory Ollama exige une origine exacte, sans chemin réinterprété",
         ));
     }
-    Ok(format!("{origin}api/tags"))
+    Ok(InventoryRoute::OllamaLoopback {
+        endpoint: format!("{origin}api/tags"),
+    })
+}
+
+fn classify_inventory_route(
+    profile: &crate::ConfiguredProviderProfile,
+) -> Result<InventoryRoute, StoreError> {
+    let payload = &profile.configuration.payload;
+    let destination = payload
+        .endpoint_destination()
+        .map_err(|_| invalid("destination inventory invalide"))?;
+
+    // 1. Chemin natif Ollama loopback `/api/tags` préservé à l'identique (`REQ-MODEL-013`).
+    if payload.provider_kind() == ProviderKind::Ollama
+        && payload.dialect().kind == ProviderDialectKind::OllamaChat
+    {
+        return classify_ollama_loopback_route(payload, &destination);
+    }
+
+    // 2. Chemins étendus `F-FUNC-04a` : OpenAI-compatible (`.../models`) et Google Gemini (`/v1beta/models`).
+    if matches!(
+        payload.provider_kind(),
+        ProviderKind::Anthropic | ProviderKind::AnthropicCompatible | ProviderKind::AifmRelay
+    ) {
+        return Err(StoreError::EvidenceUnavailable(
+            "adaptateur inventory de ce profil non qualifié".to_owned(),
+        ));
+    }
+    let placement = payload.effective_placement_class();
+    let is_loopback = destination.is_loopback_literal() || destination.host() == "localhost";
+    if (payload.locality() == DataLocality::LocalOnly || placement == PlacementClass::LocalLoopback)
+        && !is_loopback
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "inventory local_only interdit tout hôte non loopback".to_owned(),
+        ));
+    }
+    if placement != PlacementClass::LocalLoopback && destination.scheme() != "https" {
+        return Err(StoreError::EvidenceUnavailable(
+            "inventory distant exige HTTPS".to_owned(),
+        ));
+    }
+    if matches!(payload.auth(), ProviderAuthentication::None)
+        && (placement == PlacementClass::ExternalCloud
+            || payload.provider_kind().is_external_cloud_provider())
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "inventory cloud exige une authentification explicite".to_owned(),
+        ));
+    }
+
+    let (dialect, endpoint) = match payload.dialect().kind {
+        ProviderDialectKind::OpenaiChatCompletions | ProviderDialectKind::OpenaiResponses => {
+            let endpoint = destination
+                .openai_models_inventory_endpoint()
+                .ok_or_else(|| invalid("destination inventory OpenAI-compatible invalide"))?;
+            (ExtendedInventoryDialect::OpenAiModels, endpoint)
+        }
+        ProviderDialectKind::GoogleGeminiNative => {
+            if destination.scheme() != "https" {
+                return Err(StoreError::EvidenceUnavailable(
+                    "inventory Google Gemini exige HTTPS strict".to_owned(),
+                ));
+            }
+            let endpoint = destination
+                .gemini_models_inventory_endpoint()
+                .ok_or_else(|| invalid("destination inventory Google Gemini invalide"))?;
+            (ExtendedInventoryDialect::GoogleGeminiModels, endpoint)
+        }
+        _ => {
+            return Err(StoreError::EvidenceUnavailable(
+                "adaptateur inventory de ce profil non qualifié".to_owned(),
+            ));
+        }
+    };
+    let normalized = normalize_and_validate_inventory_url(&endpoint, dialect)
+        .ok_or_else(|| invalid("route inventory non qualifiée ou interdite"))?;
+
+    Ok(InventoryRoute::Extended {
+        dialect,
+        endpoint: normalized,
+        placement,
+    })
+}
+
+/// Derives one explicit native route; a configured path is never silently lost.
+pub(crate) fn request_endpoint(
+    profile: &crate::ConfiguredProviderProfile,
+) -> Result<String, StoreError> {
+    match classify_inventory_route(profile)? {
+        InventoryRoute::OllamaLoopback { endpoint } | InventoryRoute::Extended { endpoint, .. } => {
+            Ok(endpoint)
+        }
+    }
 }
 
 pub(crate) fn request_digest(
@@ -126,15 +231,74 @@ fn request_digest_for(
 ) -> Result<Sha256Digest, StoreError> {
     let limits = bounds(profile, wire)?;
     let configuration = &profile.configuration;
-    Ok(unleash_protocol::canonical_sha256(&serde_json::json!({
-        "schema":"unleash.ollama_inventory.v2", "method":"GET",
-        "endpoint":request_endpoint(profile)?,
-        "profile_id":configuration.profile_id,"profile_version":configuration.profile_version,
-        "profile_digest":profile.configuration_digest,
-        "connect_timeout_ms":limits.connect_timeout_ms,"timeout_ms":limits.timeout_ms,
-        "max_response_bytes":limits.max_response_bytes,
-        "request_body_bytes":0,"redirects":false,"retries":0,
-    }))?)
+    match classify_inventory_route(profile)? {
+        InventoryRoute::OllamaLoopback { endpoint } => {
+            Ok(unleash_protocol::canonical_sha256(&serde_json::json!({
+                "schema":"unleash.ollama_inventory.v2", "method":"GET",
+                "endpoint":endpoint,
+                "profile_id":configuration.profile_id,"profile_version":configuration.profile_version,
+                "profile_digest":profile.configuration_digest,
+                "connect_timeout_ms":limits.connect_timeout_ms,"timeout_ms":limits.timeout_ms,
+                "max_response_bytes":limits.max_response_bytes,
+                "request_body_bytes":0,"redirects":false,"retries":0,
+            }))?)
+        }
+        InventoryRoute::Extended {
+            dialect,
+            endpoint,
+            placement,
+        } => {
+            let payload = &configuration.payload;
+            if wire.locality() == DataLocality::LocalOnly
+                && placement != PlacementClass::LocalLoopback
+            {
+                return Err(StoreError::EvidenceUnavailable(
+                    "inventory local_only refuse un placement non loopback".to_owned(),
+                ));
+            }
+            let auth = match payload.auth() {
+                ProviderAuthentication::None => ExtendedInventoryAuthBinding::None,
+                ProviderAuthentication::SecretRef { secret_ref } => match dialect {
+                    ExtendedInventoryDialect::GoogleGeminiModels
+                        if payload.provider_kind() != ProviderKind::GoogleVertex =>
+                    {
+                        ExtendedInventoryAuthBinding::GoogleApiKey(secret_ref)
+                    }
+                    _ => ExtendedInventoryAuthBinding::Bearer(secret_ref),
+                },
+                ProviderAuthentication::CustomHeader {
+                    header_name,
+                    secret_ref,
+                } => ExtendedInventoryAuthBinding::CustomHeader {
+                    header_name: header_name.as_str(),
+                    secret_ref,
+                },
+                _ => {
+                    return Err(StoreError::EvidenceUnavailable(
+                        "authentification inventory non qualifiée".to_owned(),
+                    ));
+                }
+            };
+            let profile_id = configuration.profile_id.to_string();
+            Ok(extended_inventory_request_digest(
+                &ExtendedInventoryDigestInput {
+                    dialect,
+                    endpoint: &endpoint,
+                    placement,
+                    locality: wire.locality(),
+                    profile_id: &profile_id,
+                    profile_version: configuration.profile_version,
+                    profile_digest: profile.configuration_digest,
+                    auth,
+                    tls: payload.tls(),
+                    extra_headers: payload.extra_headers(),
+                    connect_timeout_ms: limits.connect_timeout_ms,
+                    timeout_ms: limits.timeout_ms,
+                    max_response_bytes: limits.max_response_bytes,
+                },
+            )?)
+        }
+    }
 }
 
 pub(crate) fn validate_context_profile(
@@ -266,6 +430,11 @@ impl ProviderProbeInventoryClaim {
         &self,
     ) -> &unleash_protocol::provider_profile::ProviderEndpointDestination {
         self.inner.destination()
+    }
+    /// Exact frozen configured profile validated when this original inventory claim was issued.
+    #[must_use]
+    pub fn profile(&self) -> &crate::ConfiguredProviderProfile {
+        self.inner.profile()
     }
 
     pub(crate) fn permission(&self) -> InventoryPhasePermission {

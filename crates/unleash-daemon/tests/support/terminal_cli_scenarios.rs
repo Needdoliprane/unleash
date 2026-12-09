@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Binaire CLI réel, daemon réel et contrôle d'une même génération PTY.
 
 use super::*;

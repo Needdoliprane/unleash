@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-007/008: transport accepts only explicitly pinned HTTPS targets.
 
 use crate::openai::OpenAiOutcome;
@@ -128,6 +129,7 @@ pub(crate) struct TlsFixture {
     _dir: tempfile::TempDir,
     pub(crate) ca: reqwest::Certificate,
     pub(crate) ca_der: Vec<u8>,
+    pub(crate) ca_pem_path: std::path::PathBuf,
     pub(crate) server: Arc<ServerConfig>,
 }
 
@@ -204,7 +206,7 @@ impl TlsFixture {
                 .args(["-outform", "DER", "-out"])
                 .arg(&ca_der),
         )?;
-        let ca = reqwest::Certificate::from_pem(&fs::read(ca_pem)?)?;
+        let ca = reqwest::Certificate::from_pem(&fs::read(&ca_pem)?)?;
         let cert = CertificateDer::from(fs::read(cert_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fs::read(key_der)?));
         let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -215,6 +217,7 @@ impl TlsFixture {
             _dir: dir,
             ca,
             ca_der: fs::read(ca_der)?,
+            ca_pem_path: ca_pem,
             server: Arc::new(server),
         })
     }

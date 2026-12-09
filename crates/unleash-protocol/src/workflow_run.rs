@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Wire coordinates for preparing, reading and listing workflow runs.
 
 use serde::{Deserialize, Deserializer, Serialize};

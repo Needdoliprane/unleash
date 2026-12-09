@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Actual common scheduler decisions for chat, without starting an HTTP exchange.
 use crate::admission_fixture::probe_bench::generation as profile;
 use unleash_domain::{CommandId, RequestId};

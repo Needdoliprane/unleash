@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Parseur borné et sûr (zéro `unsafe`, zéro XXE/DOCTYPE) pour les rapports `parser.junit-xml` v1.
 
 use unleash_domain::Sha256Digest;

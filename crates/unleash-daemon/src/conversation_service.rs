@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Text-only conversation executor. All model effects use the shared queue and action broker.
 #[cfg(test)]
 #[path = "conversation_service_tests.rs"]

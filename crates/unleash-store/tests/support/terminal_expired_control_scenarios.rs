@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-003 / REQ-TERM-003: expiration creates a new control intent, never a renewal.
 //! This exercises the real Store port with synthetic OS facts; native rotation is tested separately.
 use super::*;

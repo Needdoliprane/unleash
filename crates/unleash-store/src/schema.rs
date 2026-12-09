@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Schéma courant et qualification des ouvertures `SQLite` (REQ-PERSIST-005).
 
 use rusqlite::{Connection, OptionalExtension, Transaction};

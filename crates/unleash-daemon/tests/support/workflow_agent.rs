@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end creation of a dormant worker from a task produced on IPC.
 
 use std::time::Duration;

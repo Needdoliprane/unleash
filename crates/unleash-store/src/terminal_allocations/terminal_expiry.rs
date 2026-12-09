@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Reacquisition after an exactly attributed held lease expires in the same incarnation.
 //! Expiration is certified by the daemon writer; it is not a native retirement.
 use super::{

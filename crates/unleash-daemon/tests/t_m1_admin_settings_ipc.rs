@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-003/004/005 et REQ-SEC-009 : paramètres et politique par IPC.
 #![allow(
     clippy::unwrap_used,

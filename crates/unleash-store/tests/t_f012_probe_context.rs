@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-009/014/018 : rattachement des manifestes et contexte de probe sans session.
 #![expect(
     clippy::unwrap_used,

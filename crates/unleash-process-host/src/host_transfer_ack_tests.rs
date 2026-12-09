@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native component only: real Unix frames and owned PTY, host in the test
 //! process. No Store observation, lease activation or daemon recovery is claimed.
 use super::*;

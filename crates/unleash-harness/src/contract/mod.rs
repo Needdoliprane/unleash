@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Moteur de contrats (F008), sans juge modèle.
 //!
 //! - [`catalog`], [`definition`], [`verdict`] : noyau, validation des définitions et agrégation (REQ-CONTRACT-001, 002, 006, 009).

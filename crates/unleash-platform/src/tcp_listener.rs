@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only ownership observations of exact TCP loopback sockets.
 //!
 //! An observation grants no process control, exclusive peer ownership,

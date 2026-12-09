@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests d'intégration du harnais de crash par processus enfant et de l'oracle externe.
 // T-F002-001 / REQ-PERSIST-001
 // T-F001-008 / REQ-CORE-008

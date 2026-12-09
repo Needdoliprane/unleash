@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-001 / AC-F001-001 / REQ-CORE-001
 //! Témoin du démarrage réel de `unleashd` sans `--rendezvous-dir` sous macOS : le candidat canonique
 //! par défaut (répertoire temporaire Darwin par utilisateur) est inchangé, le daemon y publie son

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-010 / AC-F002-010 / REQ-PERSIST-010 / REQ-REC-007
 //! Exclusive backup destinations, before and after the durable C11a barrier.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machine d'état des actions auprès du broker (`failure-recovery.md` et `sqlite-design.md`).
 //!
 //! Spécifie les 12 états exacts d'action, les origines d'action (XOR strict),

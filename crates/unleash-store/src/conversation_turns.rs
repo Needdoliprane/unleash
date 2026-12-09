@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable conversation assistant work, admitted in the shared invocation queue.
 pub(crate) mod admission;
 pub(crate) mod broker;

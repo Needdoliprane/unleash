@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-D — `progress::Policy` : borne des décisions sans progression, coalescence et réarmement (`REQ-ORCH-006`, `ADR-12`, `T-F004-006`).
 
 use std::collections::BTreeSet;

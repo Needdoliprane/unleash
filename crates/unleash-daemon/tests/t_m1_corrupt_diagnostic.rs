@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-001 : autorité de diagnostic sans fausse lignée.
 #![allow(
     clippy::unwrap_used,

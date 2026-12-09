@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local ledger witness for the managed generation start job.
 
 use super::decision::GenerationDecisionError;

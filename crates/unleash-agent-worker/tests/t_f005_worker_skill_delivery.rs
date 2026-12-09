@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F005-001: deliver an exact entry skill through the private worker channel.
 #![expect(clippy::unwrap_used, reason = "In-memory worker transcript assertions")]
 

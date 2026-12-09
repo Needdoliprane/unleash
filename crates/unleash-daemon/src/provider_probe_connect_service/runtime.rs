@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One original claim, one broker and one native execution; never restart I/O.
 
 use super::owner::TransportOwner;
@@ -10,13 +11,19 @@ use unleash_action_broker::{
     EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode, IsolationRequirements,
     NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
-use unleash_domain::{Fence, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy};
+use unleash_domain::{Fence, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy, SecretRef};
 use unleash_model_router::{
     connect_transport::{self, FrozenConnectRequest},
-    inventory_transport::{self, FrozenOllamaInventoryRequest},
+    inventory_transport::{
+        self, ExtendedInventoryAuth, ExtendedInventoryDialect, ExtendedInventorySpec,
+        FrozenExtendedInventoryRequest, FrozenOllamaInventoryRequest,
+    },
     transport::{BrokerDispatch, ProfileRef},
 };
-use unleash_protocol::CommandEnvelope;
+use unleash_platform::KeyringPort;
+use unleash_protocol::{
+    CommandEnvelope, ProviderAuthentication, ProviderDialectKind, ProviderKind,
+};
 use unleash_store::CallerAuthority;
 
 pub(super) fn start(
@@ -158,7 +165,7 @@ async fn run(
     ));
     let outcome = async {
         let c = claim.context();
-        let frozen = freeze_request(&claim)?;
+        let frozen = freeze_request(&claim, state)?;
         let policy = read_policy_with_backpressure_retry(state, &claim).await?;
         validate_connect_policy_snapshot(c, &policy)?;
         let authority = claim_authority(&claim);
@@ -197,27 +204,17 @@ async fn run(
             fact: Arc::clone(&journal.fact),
             activity,
         });
-        let secrets = PlatformKeyringSecretStore::new(Arc::new(
-            unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour connect"),
-        ));
-        let dispatch = BrokerDispatch {
-            broker: &broker,
-            action: c.action_id,
-            decision: &decision.decision_ref,
-            fence: control_fence,
-            authority: &authority,
-            clock: state.store.config().clock.clone(),
-            secrets: &secrets,
-        };
-        let receipt = match frozen {
-            FrozenTransport::Connect(frozen) => connect_transport::execute(frozen, dispatch, observation)
-                .await.map_err(|_| ())?.receipt,
-            FrozenTransport::Inventory(frozen) => inventory_transport::execute_ollama_inventory_with_observation(
-                frozen, dispatch, observation,
-            ).await.map_err(|_| ())?.receipt,
-        };
-        receipt.map_err(|_| ())?;
-        Ok(())
+        execute_frozen_transport(
+            frozen,
+            state,
+            &claim,
+            &broker,
+            &decision,
+            control_fence,
+            &authority,
+            observation,
+        )
+        .await
     }.await;
     if outcome.is_err() {
         journal.dispose_known_refusal(state).await;
@@ -225,12 +222,88 @@ async fn run(
     outcome
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Contexte d'exécution brokerisé transmis explicitement sans état global"
+)]
+async fn execute_frozen_transport(
+    frozen: FrozenTransport,
+    state: &Arc<DaemonRuntimeState>,
+    claim: &Arc<TransportOwner>,
+    broker: &unleash_action_broker::ActionBroker,
+    decision: &unleash_action_broker::AuthorizationDecision,
+    control_fence: LineageFence,
+    authority: &EffectiveAuthority,
+    observation: Arc<super::observation::ObservationAdapter>,
+) -> Result<(), ()> {
+    let keyring: Arc<dyn KeyringPort> = if claim_secret_ref(claim).is_some() {
+        Arc::clone(&state.provider_transport.keyring)
+    } else {
+        Arc::new(unleash_platform::UnavailableOsKeyring::new(
+            "Secrets interdits pour connect",
+        ))
+    };
+    let secrets = PlatformKeyringSecretStore::new(keyring);
+    let dispatch = BrokerDispatch {
+        broker,
+        action: claim.context().action_id,
+        decision: &decision.decision_ref,
+        fence: control_fence,
+        authority,
+        clock: state.store.config().clock.clone(),
+        secrets: &secrets,
+    };
+    let receipt = match frozen {
+        FrozenTransport::Connect(frozen) => {
+            connect_transport::execute(frozen, dispatch, observation)
+                .await
+                .map_err(|_| ())?
+                .receipt
+        }
+        FrozenTransport::Inventory(frozen) => {
+            inventory_transport::execute_ollama_inventory_with_observation(
+                frozen,
+                dispatch,
+                observation,
+            )
+            .await
+            .map_err(|_| ())?
+            .receipt
+        }
+        FrozenTransport::ExtendedInventory(frozen) => {
+            inventory_transport::execute_extended_inventory_with_observation(
+                *frozen,
+                dispatch,
+                observation,
+            )
+            .await
+            .map_err(|_| ())?
+            .receipt
+        }
+    };
+    receipt.map_err(|_| ())?;
+    Ok(())
+}
+
 enum FrozenTransport {
     Connect(FrozenConnectRequest),
     Inventory(FrozenOllamaInventoryRequest),
+    ExtendedInventory(Box<FrozenExtendedInventoryRequest>),
 }
 
-fn freeze_request(claim: &TransportOwner) -> Result<FrozenTransport, ()> {
+fn claim_secret_ref(claim: &TransportOwner) -> Option<&SecretRef> {
+    let profile = claim.inventory_profile()?;
+    match profile.configuration.payload.auth() {
+        ProviderAuthentication::SecretRef { secret_ref }
+        | ProviderAuthentication::CustomHeader { secret_ref, .. } => Some(secret_ref),
+        _ => None,
+    }
+}
+
+fn freeze_request(
+    claim: &TransportOwner,
+    state: &Arc<DaemonRuntimeState>,
+) -> Result<FrozenTransport, ()> {
     let context = claim.context();
     let profile = ProfileRef::new(
         &context.profile_id.to_string(),
@@ -251,22 +324,38 @@ fn freeze_request(claim: &TransportOwner) -> Result<FrozenTransport, ()> {
                 .map_err(|_| failed("frozen_digest"))?;
             (FrozenTransport::Connect(request), digest)
         }
-        TransportOwner::Inventory(_) => {
+        TransportOwner::Inventory(inv) => {
             let limits = context
                 .inventory_limits
                 .as_ref()
                 .ok_or_else(|| failed("inventory_bounds"))?;
-            let request = FrozenOllamaInventoryRequest::new_loopback_with_limits(
-                &format!("{}api/tags", context.destination),
-                profile,
-                limits.connect_timeout_ms,
-                limits.timeout_ms,
-                usize::try_from(limits.max_response_bytes)
-                    .map_err(|_| failed("inventory_body_bound"))?,
-            )
-            .map_err(|_| failed("frozen_inventory_request"))?;
-            let digest = request.payload_digest();
-            (FrozenTransport::Inventory(request), digest)
+            let max_response_bytes = usize::try_from(limits.max_response_bytes)
+                .map_err(|_| failed("inventory_body_bound"))?;
+            let payload = &inv.profile().configuration.payload;
+            if payload.provider_kind() == ProviderKind::Ollama
+                && payload.dialect().kind == ProviderDialectKind::OllamaChat
+            {
+                let request = FrozenOllamaInventoryRequest::new_loopback_with_limits(
+                    &format!("{}api/tags", context.destination),
+                    profile,
+                    limits.connect_timeout_ms,
+                    limits.timeout_ms,
+                    max_response_bytes,
+                )
+                .map_err(|_| failed("frozen_inventory_request"))?;
+                let digest = request.payload_digest();
+                (FrozenTransport::Inventory(request), digest)
+            } else {
+                freeze_extended_inventory_request(
+                    claim,
+                    state,
+                    payload,
+                    profile,
+                    limits.connect_timeout_ms,
+                    limits.timeout_ms,
+                    max_response_bytes,
+                )?
+            }
         }
     };
     if digest != context.request_digest {
@@ -276,8 +365,89 @@ fn freeze_request(claim: &TransportOwner) -> Result<FrozenTransport, ()> {
     Ok(frozen)
 }
 
+fn freeze_extended_inventory_request(
+    claim: &TransportOwner,
+    state: &Arc<DaemonRuntimeState>,
+    payload: &unleash_protocol::SetProviderProfilePayload,
+    profile: ProfileRef,
+    connect_timeout_ms: u64,
+    timeout_ms: u64,
+    max_response_bytes: usize,
+) -> Result<(FrozenTransport, unleash_domain::Sha256Digest), ()> {
+    let destination = claim.destination();
+    let (dialect, endpoint) = match payload.dialect().kind {
+        ProviderDialectKind::OpenaiChatCompletions | ProviderDialectKind::OpenaiResponses => (
+            ExtendedInventoryDialect::OpenAiModels,
+            destination
+                .openai_models_inventory_endpoint()
+                .ok_or_else(|| failed("extended_inventory_endpoint"))?,
+        ),
+        ProviderDialectKind::GoogleGeminiNative => (
+            ExtendedInventoryDialect::GoogleGeminiModels,
+            destination
+                .gemini_models_inventory_endpoint()
+                .ok_or_else(|| failed("extended_inventory_endpoint"))?,
+        ),
+        _ => {
+            failed("extended_inventory_dialect");
+            return Err(());
+        }
+    };
+    let auth = match payload.auth() {
+        ProviderAuthentication::None => ExtendedInventoryAuth::None,
+        ProviderAuthentication::SecretRef { secret_ref } => match dialect {
+            ExtendedInventoryDialect::GoogleGeminiModels
+                if payload.provider_kind() != ProviderKind::GoogleVertex =>
+            {
+                ExtendedInventoryAuth::GoogleApiKey {
+                    secret_ref: secret_ref.clone(),
+                }
+            }
+            _ => ExtendedInventoryAuth::Bearer {
+                secret_ref: secret_ref.clone(),
+            },
+        },
+        ProviderAuthentication::CustomHeader {
+            header_name,
+            secret_ref,
+        } => ExtendedInventoryAuth::CustomHeader {
+            header_name: header_name.clone(),
+            secret_ref: secret_ref.clone(),
+        },
+        _ => {
+            failed("extended_inventory_auth");
+            return Err(());
+        }
+    };
+    let request = FrozenExtendedInventoryRequest::new(ExtendedInventorySpec {
+        endpoint,
+        dialect,
+        placement: payload.effective_placement_class(),
+        locality: claim.context().locality,
+        model_policy: ModelPolicy::AllowedBounded,
+        profile,
+        auth,
+        tls: payload.tls().cloned(),
+        extra_headers: payload.extra_headers().clone(),
+        connect_timeout_ms,
+        timeout_ms,
+        max_response_bytes,
+    })
+    .map_err(|_| failed("frozen_extended_inventory_request"))?
+    .with_fixture_tls_roots(state.provider_transport.tls_roots.clone());
+    let digest = request.payload_digest();
+    Ok((
+        FrozenTransport::ExtendedInventory(Box::new(request)),
+        digest,
+    ))
+}
+
 pub(super) fn claim_authority(claim: &TransportOwner) -> EffectiveAuthority {
     let context = claim.context();
+    let allowed_secret_refs: BTreeSet<String> = claim_secret_ref(claim)
+        .into_iter()
+        .map(|s| s.as_opaque_str().to_owned())
+        .collect();
     compute_effective_authority(
         context.project_id,
         context.policy_revision,
@@ -294,7 +464,7 @@ pub(super) fn claim_authority(claim: &TransportOwner) -> EffectiveAuthority {
             denied_verbs: BTreeSet::new(),
             allowed_roots: Some(vec![]),
             allowed_network_hosts: Some(BTreeSet::from([claim.destination().host().to_owned()])),
-            allowed_secret_refs: Some(BTreeSet::new()),
+            allowed_secret_refs: Some(allowed_secret_refs),
             model_policy: ModelPolicy::Forbidden,
             data_locality: context.locality,
             isolation_mode: IsolationMode::Standard,
@@ -317,6 +487,8 @@ pub(super) fn claim_intent(
 ) -> Result<ActionIntent, ()> {
     let context = claim.context();
     let endpoint = claim.destination();
+    let is_private_or_loopback = endpoint.host() == "localhost" || endpoint.is_loopback_literal();
+    let secret_refs: Vec<SecretRef> = claim_secret_ref(claim).into_iter().cloned().collect();
     Ok(ActionIntent {
         action_id: context.action_id,
         subject: ActionSubject::new_control_plane(
@@ -329,7 +501,7 @@ pub(super) fn claim_intent(
         resource_refs: vec![NormalizedResourceRef::NetworkEndpoint {
             host: endpoint.host().into(),
             port: Some(endpoint.port()),
-            is_private_or_loopback: true,
+            is_private_or_loopback,
         }],
         payload_digest: context.request_digest,
         reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
@@ -339,7 +511,7 @@ pub(super) fn claim_intent(
         lineage_fence: control_fence,
         action_deadline: context.deadline,
         isolation_requirements: IsolationRequirements::from_authority(authority),
-        secret_refs: vec![],
+        secret_refs,
         provenance: ActionProvenance::EngineInternal,
     })
 }

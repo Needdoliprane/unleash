@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Publication of a resolved, immutable initial session context (REQ-AGENT-002).
 
 use std::sync::Arc;

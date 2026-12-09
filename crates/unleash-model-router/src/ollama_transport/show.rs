@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Vérification passive et bornée de `POST /api/show` sur un pair Ollama loopback déjà vérifié.
 //! Aucun proxy implicite, aucune redirection suivie, aucune nouvelle tentative ; tout champ
 //! `remote_host` ou `remote_model` déclare un offload cloud et échoue de manière fermée.

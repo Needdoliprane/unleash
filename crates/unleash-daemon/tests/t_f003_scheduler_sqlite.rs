@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exercise the daemon scheduler against the real `SQLite` writer with synthetic executors.
 #![expect(
     clippy::unwrap_used,

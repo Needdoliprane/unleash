@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Test d'intégration vérifiant la bijection exacte 1-à-1 entre `OperationName`
 //! et les 204 opérations du catalogue de conception (`operations.json` et `operation-name.schema.json`).
 

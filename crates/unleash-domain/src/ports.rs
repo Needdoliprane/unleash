@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Ports et traits abstraits pour l'injection de dépendances (horloge, générateurs d'identifiants).
 //!
 //! Permet à `unleash-domain` de demeurer une bibliothèque pure sans I/O :

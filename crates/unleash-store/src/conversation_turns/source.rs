@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Source-role authority is pinned by relationship; unrelated named policies are never consulted.
 use super::invalid;
 use crate::{

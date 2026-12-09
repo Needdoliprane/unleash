@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Frontière typée interne de journalisation du broker, sans dépendance vers le broker.
 //! Les manifestes complets sont durables et adressés par leur digest ; ils ne vont jamais dans les logs.
 

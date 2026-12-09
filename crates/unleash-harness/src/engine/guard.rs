@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Évaluation pure des gardes structurées du DSL (REQ-WF-003).
 
 use serde_json::Value;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-002/012, REQ-UI-010: exact chat defaults through the real socket.
 #![allow(
     clippy::unwrap_used,

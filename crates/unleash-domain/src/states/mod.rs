@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machines d'état et types du cycle de vie opérationnel d'Unleash.
 //!
 //! Expose l'ensemble des états et fonctions pures de transition :

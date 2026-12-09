@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-013 / REQ-MODEL-013: passive inventory through the actual UDS service.
 //! Synthetic loopback endpoint only; no live provider, vault or model execution.
 

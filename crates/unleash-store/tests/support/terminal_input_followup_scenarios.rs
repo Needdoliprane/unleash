@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A qualified first native receipt must permit reading the actual confirmed
 //! sequence and preparing the next input. `SQLite` fixture, no PTY write claimed.
 use super::*;

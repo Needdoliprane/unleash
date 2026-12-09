@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exercises `SQLite` attribution using synthetic native bytes, without a socket.
 
 use super::*;

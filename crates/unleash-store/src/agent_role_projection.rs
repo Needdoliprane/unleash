@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Lecture du rôle exact durablement attaché à un agent.
 
 use crate::StoreError;

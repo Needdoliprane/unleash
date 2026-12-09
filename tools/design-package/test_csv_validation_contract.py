@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """T-F019-005/016: closed retained CSV validation projection, not runtime proof."""
 
 import copy

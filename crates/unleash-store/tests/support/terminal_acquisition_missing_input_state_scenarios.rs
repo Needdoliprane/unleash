@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Fail-closed negative oracle (`F011/interfaces.md`): a launch observation without native
 //! `input_state` is refused (`EvidenceUnavailable`), never decoded as zero. Synthetic `SQLite` facts.
 use super::*;

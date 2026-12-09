@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-001 : le diagnostic ne fabrique aucune identité durable.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use unleash_protocol::{

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! IPC qualification of the first task's published context and assignment.
 
 use std::{

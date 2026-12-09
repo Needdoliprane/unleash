@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Passive Ollama inventory boundary. No admission, provider qualification or
 //! product route is owned here. Only the caller's broker can dispatch the GET.
 
@@ -17,10 +18,10 @@ use unleash_action_broker::{
     NormalizedResourceRef, ResolvedSecret,
 };
 use unleash_domain::{ActionId, ActionState, ClockPort, DispatchId, Sha256Digest, TimestampMs};
-use unleash_protocol::provider_inventory::{MAX_INVENTORY_FACT_BYTES, MAX_INVENTORY_LIST_BYTES};
 pub use unleash_protocol::provider_inventory::{
-    OllamaInventory, OllamaListedModel, OllamaModelDetails,
+    ExtendedInventoryDialect, OllamaInventory, OllamaListedModel, OllamaModelDetails,
 };
+use unleash_protocol::provider_inventory::{MAX_INVENTORY_FACT_BYTES, MAX_INVENTORY_LIST_BYTES};
 use unleash_protocol::{canonical_sha256, canonicalize_to_vec};
 
 use crate::connect_transport::{
@@ -29,8 +30,15 @@ use crate::connect_transport::{
 };
 use crate::transport::{BrokerDispatch, ProfileRef};
 
+mod extended;
 pub(crate) mod http;
 mod native;
+
+pub use extended::{
+    ExtendedInventoryAuth, ExtendedInventorySpec, FrozenExtendedInventoryRequest,
+    execute_extended_inventory, execute_extended_inventory_with_observation,
+    validate_inventory_sovereignty,
+};
 
 /// This is metadata retrieval, not model generation or a connection-only proof.
 pub const INVENTORY_VERB: &str = "model.provider.inventory";

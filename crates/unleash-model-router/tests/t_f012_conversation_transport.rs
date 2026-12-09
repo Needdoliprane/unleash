@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Explicit conversation history, bounds and native request contract.
 use unleash_domain::{DataLocality, Sha256Digest};
 use unleash_model_router::conversation_transport::{

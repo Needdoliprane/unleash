@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Synthetic inputs shared by the daemon worker lifecycle tests.
 
 use std::path::PathBuf;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-WF-001: prepare and find the same workflow run through the local socket.
 
 #![expect(

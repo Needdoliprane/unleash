@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Résolution du périmètre canonique publié par `AssignMission`.
 
 use super::DirectDelegationCoordinates;

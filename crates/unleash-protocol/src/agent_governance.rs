@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Gouvernance d'un agent lue avec la révision propre du sujet.
 
 use crate::dto::ScopeKind;

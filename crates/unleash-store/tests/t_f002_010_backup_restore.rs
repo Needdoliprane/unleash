@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-010 / AC-F002-010 / REQ-PERSIST-010
 //! Sauvegarde Online Backup API, rotation 7+4, restore offline hostile et propriétés.
 

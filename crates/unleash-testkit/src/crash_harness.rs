@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Oracle d'effets externes sur disque local et harnais de crash par processus enfant.
 //!
 //! Fournit :

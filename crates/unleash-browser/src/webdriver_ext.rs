@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Commandes `WebDriver` W3C complémentaires absentes du jeu standard de `fantoccini`.
 //!
 //! Couvre notamment les endpoints W3C `WebDriver` 2 `Get Computed Role` et

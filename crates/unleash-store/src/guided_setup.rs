@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance F004/Q-20 de la préparation guidée (`guided_setup_drafts`, `guided_setup_validations`,
 //! `guided_setup_applications`) et catalogue déterministe des six templates intégrés.
 //!

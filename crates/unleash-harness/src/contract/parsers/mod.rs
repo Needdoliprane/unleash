@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-C2 — parseurs bornés des observations de test (`JUnit` XML, Go Test JSON).
 
 mod go_test_json;

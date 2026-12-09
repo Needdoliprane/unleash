@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Création explicite du premier responsable stratégique d'un projet.
 
 use super::{resolve_delegation_caller_tx, resolve_delegation_role_binding_tx};

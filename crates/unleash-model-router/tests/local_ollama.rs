@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Opt-in smoke tests for the native Ollama decoder with a real, small local model.
 //! Set `UNLEASH_TEST_OLLAMA_PORT` for a loopback-only forwarding fixture on an offline bench.
 use serde_json::{Value, json};

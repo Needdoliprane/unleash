@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-002 / AC-F017-002 / REQ-SEC-002
 //! Tests que chaque effet passe par `ActionBroker` avec intent, décision, `action_id` et receipt,
 //! et qu'un appel direct non autorisé est refusé.

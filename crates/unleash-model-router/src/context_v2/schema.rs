@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed DTOs and structural validation for `ContextManifest` (`unleash.context.v2`).
 
 use std::collections::{BTreeMap, BTreeSet};

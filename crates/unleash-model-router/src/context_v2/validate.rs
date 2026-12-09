@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pre-network anti-continuation guard, policy intersection, `provider_opaque`
 //! verification, and deterministic explicit payload serialization for Context v2.
 

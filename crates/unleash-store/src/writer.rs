@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Connexion writer unique sur thread dédié, file bornée à 8 demandes, pression WAL et lecteurs bornés.
 
 use std::collections::{BTreeMap, VecDeque};

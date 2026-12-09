@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Vérification OS du pair loopback et contrôle passif `/api/show` pour un profil Ollama
 //! `user_managed + local_only` (`Q09` / `REQ-MODEL-015`).
 

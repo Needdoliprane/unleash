@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F018-010: aucun unlink avant commit et reprise durable des purges Q12.
 use std::sync::{
     Arc,

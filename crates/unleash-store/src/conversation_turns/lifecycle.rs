@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Terminal transitions never infer absence of an external effect from a disconnect.
 use super::{ConversationResponseObservation, ConversationTurnContext, invalid, read_context};
 use crate::{StoreConfig, StoreError, UnleashStore, WriteCriticality};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003: authenticated expiry reacquires one existing native PTY.
 //! The daemon's durable deadline assertion is synthetic here; the binary,
 //! socket, anchored child, capability rotation and refusals are real.

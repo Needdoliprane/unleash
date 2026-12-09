@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Primitives sûres de persistance fichier, synchronisation durable et permissions POSIX.
 
 use std::fs::{self, File, OpenOptions};

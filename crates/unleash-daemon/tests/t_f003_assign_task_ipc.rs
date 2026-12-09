@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-AGENT-002 : remise IPC de l'affectation et reçu durable après redémarrage.
 
 #![allow(

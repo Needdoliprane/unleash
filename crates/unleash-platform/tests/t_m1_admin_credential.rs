@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-004 : lecture sûre du credential local.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::os::unix::fs::{PermissionsExt, symlink};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-006 / AC-F001-006 / REQ-CORE-006
 //! Barrière de démarrage : verrou OS, vérification `sqlite_source_id()`,
 //! classification des ressources avant toute admission métier, et inspection `GetDaemonStatus`

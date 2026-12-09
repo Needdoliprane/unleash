@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-003, REQ-KNOW-001: workspace paths are explicit and canonical.
 #![allow(clippy::unwrap_used)]
 use super::*;

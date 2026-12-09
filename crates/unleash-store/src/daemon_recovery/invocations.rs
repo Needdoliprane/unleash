@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Reconcile prior-epoch invocation attempts while retaining their resources.
 
 use rusqlite::{Transaction, named_params, params};

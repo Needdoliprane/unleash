@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F003-005 / AC-F003-005 / REQ-AGENT-005 — réveil automatique par le vrai binaire `unleashd`.
 //!
 //! Le daemon est le binaire `unleashd` de la révision, possédé par `OwnedChild` ; son worker

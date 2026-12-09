@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Component regression: actual Unix control socket and owned PTY child.
 //! The host runs in this test process; this is not the daemon crash E2E proof.
 use super::*;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Run an opt-in inventory probe through the real CLI and daemon, against local Ollama.
 //! `UNLEASH_TEST_CLI_BIN` must be a same-source CLI. An offline bench may forward
 //! the local service to `UNLEASH_TEST_OLLAMA_PORT` on its own loopback interface.

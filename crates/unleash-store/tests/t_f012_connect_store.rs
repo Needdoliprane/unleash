@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-013 : préparation réseau authentifiée, sans effet OS/fournisseur.
 //! Les profils et mandats de ce banc passent par le vrai `CommitCommand`.
 #![expect(clippy::unwrap_used, reason = "Fixtures SQLite locales et assertions")]

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Context and overview share the OVPT surfaces and semantic colour tokens. */
 .project-topbar:has(.shell-context-v2) {
   grid-template-columns: minmax(150px, 185px) minmax(0, 1fr) auto;

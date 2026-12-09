@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Invocations durables et tentatives d'exécution (`session-model.md`).
 //!
 //! Spécifie la machine d'état de l'invocation, la règle stricte de possession de slot

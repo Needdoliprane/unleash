@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003 process-host address validation precedes all child effects.
 use super::*;
 use crate::{EnvironmentMode, OsIsolationBackendProbe, OsProcessInspector};

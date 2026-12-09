@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A scoped chat preference pins configuration without granting model authority.
 
 use rusqlite::Connection;

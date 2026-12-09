@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Commit a definitive pre-dispatch refusal for managed or remote generation probes.
 
 use std::sync::{Arc, atomic::Ordering};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Broker evaluation for a prepared managed provider service.
 
 #[cfg(all(test, target_os = "macos"))]

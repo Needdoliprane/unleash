@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Phase-specific capabilities retained by the shared transport orchestrator.
 
 use unleash_domain::{Fence, LineageFence, ProviderProbeId, ReceiptId, Sha256Digest};
@@ -108,6 +109,13 @@ impl TransportOwner {
         match self {
             Self::Connect(owner) => owner.destination(),
             Self::Inventory(owner) => owner.destination(),
+        }
+    }
+
+    pub(super) fn inventory_profile(&self) -> Option<&unleash_store::ConfiguredProviderProfile> {
+        match self {
+            Self::Connect(_) => None,
+            Self::Inventory(owner) => Some(owner.profile()),
         }
     }
 

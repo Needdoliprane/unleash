@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Frontière de l'échange HTTP+SSE d'une sonde de génération : une requête, une réponse
 //! complète, jamais de reprise (REQ-MODEL-007, REQ-MODEL-015).
 //!

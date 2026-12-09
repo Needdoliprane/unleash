@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only attribution of a consumed Release before native inspection.
 
 use rusqlite::{Connection, params};

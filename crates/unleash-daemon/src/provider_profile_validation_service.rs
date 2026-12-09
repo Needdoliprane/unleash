@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Validation F012 locale ; aucun transport fournisseur ni accès au coffre.
 
 use crate::auth::{AuthenticatedSession, Capability};

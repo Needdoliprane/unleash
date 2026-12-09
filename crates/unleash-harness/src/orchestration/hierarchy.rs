@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-D — `hierarchy::check` : trois niveaux (`N+2`, `N+1`, `N`), owner unique, ni cycle ni quatrième niveau (`INV-015`, `ADR-12`, `REQ-ORCH-001`, `REQ-ORCH-002`).
 
 use std::collections::BTreeSet;

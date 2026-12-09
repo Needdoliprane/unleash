@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Physical resource retirement after a completely observed `StopProcess`.
 //! This is an internal observation port, never a public command or control grant.
 

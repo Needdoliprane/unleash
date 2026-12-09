@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-005/007 / AC-F018-005/007 / REQ-REC-005/007
 //! Vrais binaires daemon/CLI et IPC : restauration offline, lignée épinglée et reçu historique.
 //! Les seules mutations sont des projets locaux ; aucun exécuteur ni secret fournisseur.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Conservation des lexèmes numériques et conversion décimale des entiers sûrs.
 
 use std::borrow::Cow;

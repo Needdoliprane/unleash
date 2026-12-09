@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Atomic, scoped readback of a retained CSV validation observation.
 use super::{
     AutomationDataRevisionRecord, EvaluationReportRecord, MAX_AUTOMATION_DATA_BYTES,

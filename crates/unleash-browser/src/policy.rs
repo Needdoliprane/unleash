@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Politiques d'exécution (`mediated` vs `project_script`), niveau d'isolation et
 //! garde anti-modèle sous `model_policy = forbidden`.
 //!

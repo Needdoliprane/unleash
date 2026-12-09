@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-008 / AC-F002-008 / REQ-PERSIST-008
 //! Réservations atomiques budgets multi-comptes, coûts inconnus et pool de capacité 5/50.
 

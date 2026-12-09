@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Liaison tardive explicite d'un slot `late` vierge d'un run de workflow (`REQ-AGENT-008`).
 //!
 //! Un run actif conserve de façon immuable sa définition engagée et ses liaisons fixes.

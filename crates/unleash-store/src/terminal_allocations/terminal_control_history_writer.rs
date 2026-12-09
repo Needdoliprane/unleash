@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Append-only historical evidence, separate from the execution state machine.
 use std::sync::atomic::Ordering;
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 .workflow-run-entry-actions {
   display: grid;
   gap: var(--space-3);

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Explicit native controller retirement. It never stops the host, child or PTY.
 use crate::ipc::DaemonRuntimeState;
 use std::{

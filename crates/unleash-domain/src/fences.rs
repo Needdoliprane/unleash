@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Types et compteurs ordonnés de fences, générations et époques.
 //!
 //! Garantit qu'aucun ordre direct n'est établi entre des lignées d'autorité distinctes (`AuthorityGeneration`),

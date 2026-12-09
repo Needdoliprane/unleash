@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Parseur borné NDJSON pour `parser.go-test-json` v1 (`go test -json`).
 
 use std::collections::BTreeMap;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::*;
 use unleash_domain::{
     ActionId, ActionOrigin, ActionState, AuthorizationEvaluationId, DispatchId, ReconcileStrategy,

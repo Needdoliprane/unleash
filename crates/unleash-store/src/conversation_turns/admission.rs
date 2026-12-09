@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Chat-specific authority and budget checks around the common scheduling policy.
 use super::{ConversationTurnContext, invalid, read_context, turn_for_invocation};
 use crate::{

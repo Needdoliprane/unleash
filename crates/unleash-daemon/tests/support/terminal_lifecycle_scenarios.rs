@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003/010: exited ephemeral hosts release physical capacity, retain history.
 use super::*;
 

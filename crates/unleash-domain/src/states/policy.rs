@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Politiques d'exécution, de modèles et états de publication.
 
 use core::fmt;

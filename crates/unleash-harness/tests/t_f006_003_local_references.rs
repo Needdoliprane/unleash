@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-003 / AC-F006-003 / REQ-COMP-003 — références internes au workflow.
 
 #![allow(

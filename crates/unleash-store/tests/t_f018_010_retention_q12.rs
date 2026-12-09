@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-010 / AC-F018-010 / REQ-REC-010
 //! Rétention Q-12 (`unleash.retention.default.v1`), préavis >= 24 h lors de raccourcissement,
 //! préservation stricte des objets/preuves/runs actifs ou `outcome_unknown`,

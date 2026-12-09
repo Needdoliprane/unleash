@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read the exact authenticated service observation for a committed dispatch.
 
 use rusqlite::{Connection, OptionalExtension as _};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle F008 des scellements pré-effet, lecture des preuves
 //! d'exécution et enregistrement causal des jugements de vérité du harness.
 

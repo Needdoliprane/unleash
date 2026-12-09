@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Contrôle des références internes à une définition (REQ-COMP-003).
 
 use std::collections::BTreeSet;

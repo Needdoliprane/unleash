@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Types explicites des résultats lus par la garde de fin du sous-ensemble v1 (REQ-COMP-004).
 
 use std::collections::BTreeMap;

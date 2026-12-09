@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-010 / AC-F017-010 / REQ-SEC-010
 //! Tests de traçabilité causale, issue inconnue (`OutcomeUnknown`), journal distant indisponible
 //! et déduplication/rejet de receipt dupliqué ou obsolète.

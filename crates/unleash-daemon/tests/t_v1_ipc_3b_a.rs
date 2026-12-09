@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Wave 3B-A : couverture d'intégration IPC complète sur UDS réel des 33 opérations
 //! (`core_admin` 19 ops + `security_recovery` 14 ops), avec contrôles de périmètre non-oracle,
 //! lignée en premier (`E1`), rejeu idempotent filaire complet (`E2`), champs inconnus refusés

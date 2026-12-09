@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Regression for loss of the C5 barrier owner. The sink is an independently
 //! inspected, fsynced file, not a PTY. This isolates the EOF bug; it does not
 //! qualify daemon recovery or the end-to-end T-F011-005 scenario.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! In-memory worker channels for durably started invocations.
 
 #[path = "../../tests/support/workflow_sequence.rs"]

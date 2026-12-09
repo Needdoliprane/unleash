@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Single-attempt Responses executor, callable through the existing broker port.
 //!
 //! The caller owns admission, durable intent/dispatch and result persistence.

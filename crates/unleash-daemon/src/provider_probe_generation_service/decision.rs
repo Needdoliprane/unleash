@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Continue a staged generation probe under the existing broker and Store authority.
 //! REQ-MODEL-015 : un placement managé s'exécute sur son processus possédé ; un placement
 //! distant approuvé s'exécute sur le transport de son dialecte, jamais sur un autre.

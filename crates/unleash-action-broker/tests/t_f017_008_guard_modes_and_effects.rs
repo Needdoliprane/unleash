@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-008 / AC-F017-008 / REQ-SEC-008
 //! Tests complets des modes `GuardMode` (`BrokerOnly`, `GuardOptional`, `GuardRequired`), timeouts,
 //! réponses malformées/incompatibles, `RequireApproval` (`ResolveActionApproval`), `LocalRead`,

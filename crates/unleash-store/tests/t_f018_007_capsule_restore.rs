@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-007 / AC-F018-007 / REQ-REC-007
 //! Restauration F018 complète : neutre obligatoire (`RestorationBlocked` sans `restore_imports`),
 //! passage `read_only_recovery` étapes 1..5, capsule delta (`actions`, `action_dispatches`, `receipts`,

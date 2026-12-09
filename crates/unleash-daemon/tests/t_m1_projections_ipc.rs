@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-003/004/010 et REQ-REC-009 : projections IPC et watermark cohérent.
 #![allow(
     clippy::unwrap_used,

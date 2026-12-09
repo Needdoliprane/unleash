@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-002 / AC-F018-002 / REQ-REC-002
 //! Recovery d'actions en vol, approbation humaine stricte (`ResolveActionApproval`)
 //! et suspension/révocation locale de sujet (`SuspendSubject`/`ResumeSubject`/`RevokeSubject`).

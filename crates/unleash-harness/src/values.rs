@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Valeurs bornées utilisées dans les définitions de workflow.
 
 use std::str::FromStr;

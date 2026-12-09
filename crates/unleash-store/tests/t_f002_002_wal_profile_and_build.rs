@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-002 / AC-F002-002 / REQ-PERSIST-002
 //! Qualification build `SQLite`, profil PRAGMA, file bornée, pression WAL 16/32 MiB et export 8 MiB.
 

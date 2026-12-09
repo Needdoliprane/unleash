@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed projection of broker phases to the durable Store writer.
 //!
 //! This adapter does not start an executor. Human decisions and observations
@@ -150,7 +151,9 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
             intent.verb.as_str(),
             "model.ollama.chat" | "model.conversation.remote"
         );
-    let probe_secret = intent.verb == unleash_store::PROVIDER_PROBE_VERB || conversation;
+    let probe_secret = intent.verb == unleash_store::PROVIDER_PROBE_VERB
+        || intent.verb == "model.provider.inventory"
+        || conversation;
     if (intent.subject.kind() != SubjectKind::ControlPlane && !conversation)
         || !matches!(intent.provenance, ActionProvenance::EngineInternal)
         || (!intent.secret_refs.is_empty() && !probe_secret)

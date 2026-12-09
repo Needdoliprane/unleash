@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Lecture bornée du JSON avant contrôle de la forme du workflow.
 
 mod number;

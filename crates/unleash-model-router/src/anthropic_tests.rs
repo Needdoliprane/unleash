@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Partial T-F012-004/005/011: synthetic Anthropic Messages fixtures.
 use crate::StreamError;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage, StopReason};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Real `SQLite` chat transactions, pinned profiles and durable cancellation.
 #![expect(
     clippy::unwrap_used,

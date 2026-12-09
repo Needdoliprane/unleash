@@ -141,6 +141,20 @@ describe("Certification UI/UX 2026 — Human-first, Dataviz & Console Zéro Erre
     expect(screen.getByTestId("provider-fleet-chart")).toBeInTheDocument();
     expect(screen.getByTestId("workflow-run-flow-chart")).toBeInTheDocument();
     expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(5);
+
+    // P3-UI-01: BudgetAllocationChart Y-axis labels stay on a single line (no tspan wrap)
+    const budgetChart = screen.getByTestId("budget-allocation-chart");
+    const yTickTexts = Array.from(budgetChart.querySelectorAll("text")).map(
+      (node) => node.textContent,
+    );
+    expect(yTickTexts).toContain("Alerte (70 %)");
+    expect(yTickTexts).toContain("Critique (90 %)");
+    expect(yTickTexts).toContain("Plafond");
+    for (const node of budgetChart.querySelectorAll("text")) {
+      if (node.textContent === "Critique (90 %)") {
+        expect(node.querySelectorAll("tspan")).toHaveLength(0);
+      }
+    }
   });
 
   it("P1-UI-04 : KnowledgeSpace ne déclenche pas BrowseResources au montage (zéro 403 prématuré) mais seulement à l’ouverture", async () => {
@@ -202,6 +216,8 @@ describe("Certification UI/UX 2026 — Human-first, Dataviz & Console Zéro Erre
 
     const summary = screen.getByText("Détails techniques").closest("summary");
     expect(summary?.closest("details")?.open).toBe(false);
+    // P3-UI-02: single crisp chevron icon (no duplicate "> >_" icons)
+    expect(summary?.querySelectorAll("svg")).toHaveLength(1);
     if (summary) await user.click(summary);
     await user.click(screen.getByRole("button", { name: "Copier Identifiant" }));
     expect(writeText).toHaveBeenCalledWith("abc-123-tech-id");

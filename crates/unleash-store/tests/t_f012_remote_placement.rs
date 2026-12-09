@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-006/015 / AC-F012-006 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 :
 //! placement distant approuvé d'une sonde de génération, réservation de budget avant réseau,
 //! dispatch, observation et libération, au point d'entrée qui tranche : le writer du `Store`.

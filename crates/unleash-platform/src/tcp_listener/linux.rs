@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only Linux `/proc` inspection for owned loopback TCP listeners and connections.
 //!
 //! Zero `unsafe` code: reads `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/<pid>/fd`,

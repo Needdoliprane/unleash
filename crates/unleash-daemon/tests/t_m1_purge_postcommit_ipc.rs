@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-PERSIST-001 : diffusion du commit même si la finalisation retourne une issue incertaine.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use serde_json::{Map, json};

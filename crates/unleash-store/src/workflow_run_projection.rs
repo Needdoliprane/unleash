@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read model for a prepared or retained workflow run, and the pages that list the runs.
 
 use std::collections::HashSet;

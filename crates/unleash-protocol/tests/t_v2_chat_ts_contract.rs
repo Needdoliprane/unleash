@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Deterministic exports of the existing Chat, preference and governance wire DTOs.
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

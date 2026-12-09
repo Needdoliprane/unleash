@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Provider wire data is projected into the closed canonical inventory.
 //! Additional native metadata is discarded, never qualified or retained.
 

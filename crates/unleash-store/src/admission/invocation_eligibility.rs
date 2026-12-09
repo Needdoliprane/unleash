@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Observe the durable inputs of an assignment with a zero-call local model policy.
 
 use std::{collections::BTreeMap, io::ErrorKind, sync::atomic::Ordering};

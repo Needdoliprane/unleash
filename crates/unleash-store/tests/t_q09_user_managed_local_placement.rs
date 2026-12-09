@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Q09 / REQ-MODEL-015 : preuve de placement locale `user_managed + local_only + ollama_chat`
 //! dans `UnleashStore`, refus des exécutables non autorisés ou UID étrangers, et parité de digest
 //! de requête admise (littéral loopback et `localhost`).

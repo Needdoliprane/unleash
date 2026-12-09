@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle F005/F006 : décisions d'étapes (`AcceptStep`,
 //! `RequestCorrection`), contrôle de run (`PauseRun`, `ResumeRun`, `CancelRun`),
 //! brouillons depuis intention, normalisation canonique et simulations de workflows.

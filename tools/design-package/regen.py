@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Regenerate .claude/catalog/package-manifest.json and CHECKSUMS.sha256.
 
 Usage: python3 tools/design-package/regen.py <package_root>

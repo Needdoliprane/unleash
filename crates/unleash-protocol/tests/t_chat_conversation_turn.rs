@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Conversation answer wire regressions (REQ-UI-010, REQ-MODEL-006, REQ-MODEL-018).
 use serde_json::json;
 use unleash_protocol::dto::SendHumanMessagePayload;

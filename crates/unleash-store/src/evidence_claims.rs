@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Enregistrement durable et séparation stricte entre `claim`, `observation` et `judgment` (`REQ-AGENT-007`).
 //!
 //! Un `claim` produit par un worker ne vaut jamais preuve d'effet ou d'état ; une

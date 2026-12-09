@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native receipt projection only: the response values are synthetic `SQLite`
 //! fixture data. This file never claims an actual host write or PTY effect.
 use super::*;

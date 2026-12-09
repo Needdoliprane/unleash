@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pinned entry skill receipt and native execution on the private worker channel.
 
 use std::{fmt, io::Write, marker::PhantomData};

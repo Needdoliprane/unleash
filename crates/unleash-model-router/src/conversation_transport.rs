@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded conversational requests. Admission and placement authority belong to the caller.
 //! No tools, continuation identifiers, model retry or provider fallback are supported.
 mod decoder;

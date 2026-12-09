@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F003-001/003/004/005/006/009: admission `SQLite`, sans réseau ni modèle.
 #![expect(
     clippy::unwrap_used,

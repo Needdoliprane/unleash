@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Q10 / REQ-MODEL-011 / REQ-MODEL-016 : témoin d'intégration IPC vérifiant qu'aucun probe
 //! expiré ne reste bloqué `queued` après échéance et que `GetProviderProfile.latest_probe_outcome`
 //! projette l'issue sans polluer `observations`.

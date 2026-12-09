@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Keep the direct process-host handle before recording its result.
 
 use std::{

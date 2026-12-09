@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance F016 des rapports scellés, exports d'artefacts, synthèse d'activité,
 //! lecture typée des preuves et recherche d'événements.
 //!

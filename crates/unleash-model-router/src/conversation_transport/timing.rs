@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Client-observable Chat phases. The server does not expose a reliable load-complete event.
 //! Internal server queue, model load, prompt evaluation and time to first text therefore share
 //! an opaque startup interval, bounded conservatively by both configured startup ceilings.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One-shot claim of the exact admitted worker launch, before native startup.
 
 mod continuation;

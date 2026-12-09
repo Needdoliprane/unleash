@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F005-003 / AC-F005-003 / REQ-WF-003 — sélection ordonnée du nœud choice.
 
 use std::cell::RefCell;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Explicit Context v2 (`unleash.context.v2`) validation, lineage enforcement,
 //! pre-network remote-continuation rejection, and deterministic serialization.
 //!

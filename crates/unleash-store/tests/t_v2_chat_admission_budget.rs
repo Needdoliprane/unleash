@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Chat invocations share the global pool and reserve their bounded cost atomically.
 //! Synthetic `SQLite` evidence only: no provider, socket, credential or billable dispatch.
 #![allow(

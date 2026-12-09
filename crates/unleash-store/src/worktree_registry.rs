@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Registre des allocations de worktrees (`worktrees`) : lectures de l'inventaire Git.
 //!
 //! Une ligne rattache un worktree alloué par Unleash à son projet, son dépôt et son chemin

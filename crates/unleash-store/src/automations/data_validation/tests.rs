@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Synthetic unit records exercise readback integrity only; the public IPC test
 //! obtains its report exclusively from the real `ValidateAutomationData` producer.
 use super::*;

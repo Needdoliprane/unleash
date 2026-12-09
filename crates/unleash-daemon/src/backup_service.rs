@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Internal `RequestBackup` producer; no client supplies an action or destination.
 
 use std::collections::BTreeSet;

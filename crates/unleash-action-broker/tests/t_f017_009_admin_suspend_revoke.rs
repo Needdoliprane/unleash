@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-009 / AC-F017-009 / REQ-SEC-009
 //! Tests d'administration AI-Guard, santé/capacités, suspension/reprise locale vs propagation négociée,
 //! distinction d'avec la révocation définitive et panne pendant révocation.

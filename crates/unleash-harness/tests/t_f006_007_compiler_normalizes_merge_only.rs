@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-007 / AC-F006-007 / REQ-COMP-007 — normalisation déterministe de Dev → Merge.
 
 #![expect(

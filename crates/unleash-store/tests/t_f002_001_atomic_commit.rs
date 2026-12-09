@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-001 / AC-F002-001 / REQ-PERSIST-001
 //! Atomicité transactionnelle et injection des cutpoints C0/C1/C2.
 

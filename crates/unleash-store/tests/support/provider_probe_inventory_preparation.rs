@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Real configuration/mandate receipts; no action or model parent is fabricated.
 
 #[path = "provider_probe_inventory_admission.rs"]

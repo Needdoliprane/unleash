@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F010-001 — inventaire IPC en lecture seule et pagination d’une même collecte.
 
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};

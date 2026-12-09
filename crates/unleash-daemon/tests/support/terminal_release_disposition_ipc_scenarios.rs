@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end IPC witness for post-attestation `dispose_terminal_release` (`REQ-TERM-010`).
 use super::*;
 use unleash_protocol::TERMINAL_RELEASE_DISPOSITION_EVENT;

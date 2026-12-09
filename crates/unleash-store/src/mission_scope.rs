@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Publish the initial mission scope manifest with the mission and receipt.
 
 use std::collections::BTreeMap;

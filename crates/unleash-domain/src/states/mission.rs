@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machines d'état pour les objectifs (`Goal`) et les missions (`Mission`).
 //!
 //! Spécifie les états d'engagement métier, les politiques de complétion et leurs règles de transition.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests du double déterministe `GuardPort` et de ses espions d'exécution/secrets (`F017`).
 // T-F017-005 / AC-F017-005 / REQ-SEC-005
 

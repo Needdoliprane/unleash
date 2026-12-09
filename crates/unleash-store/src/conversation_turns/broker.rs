@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Narrow broker producer for admitted text-only conversation invocations.
 use super::{invalid, read_context};
 use crate::{BrokerCause, BrokerIntent, DaemonStateRow, StoreError};

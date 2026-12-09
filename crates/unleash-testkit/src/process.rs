@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Possession d'un processus lancé par un test : aucun orphelin après un échec.
 //!
 //! Un `Child` détruit pendant le déroulement d'une panique (délai dépassé, assertion fausse)

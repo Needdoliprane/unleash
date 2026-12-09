@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Closed V2 IPC contracts for conversation, workspace adoption and run observations."""
 import copy
 import json

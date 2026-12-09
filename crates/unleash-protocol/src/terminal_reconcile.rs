@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed wire payloads for `ReconcileProcess` and terminal release disposition events.
 
 use serde::{Deserialize, Deserializer, Serialize, de};

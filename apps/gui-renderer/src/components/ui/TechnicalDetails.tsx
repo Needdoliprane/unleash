@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { ReactNode } from "react";
-import { ChevronRight, Terminal } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { CopyIdButton } from "./CopyIdButton";
 
 export type TechnicalDetailEntry = {
@@ -39,7 +39,6 @@ export function TechnicalDetails({
     >
       <summary className="ui-tech-details-summary">
         <ChevronRight size={14} strokeWidth={2} className="ui-tech-chevron" aria-hidden="true" />
-        <Terminal size={13} strokeWidth={1.85} aria-hidden="true" />
         {title}
       </summary>
       <div className="ui-tech-details-body">

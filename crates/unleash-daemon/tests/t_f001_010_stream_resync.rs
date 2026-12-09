@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-010 / AC-F001-010 / REQ-CORE-010
 //! Reprise `SubscribeEvents` par `(stream_id, sequence)` ou rechargement atomique
 //! `GetStateSnapshot` + watermark sur `ResyncRequired` après purge ou restauration vers un nouveau stream.

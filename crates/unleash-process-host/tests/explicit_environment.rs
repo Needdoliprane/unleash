@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-003: real host and child, explicit environment; allocation digest is synthetic here.
 #![expect(clippy::unwrap_used, reason = "Local owned host fixture assertions")]
 use std::collections::BTreeMap;

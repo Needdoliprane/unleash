@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Erreurs typées de persistance et projection vers le catalogue d'erreurs IPC.
 
 use thiserror::Error;

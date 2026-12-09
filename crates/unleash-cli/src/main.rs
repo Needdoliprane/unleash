@@ -376,10 +376,28 @@ fn error_json(error: &CliError) -> Value {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut arguments = op::with_subcommand(Cli::command()).get_matches();
-    if let Some(code) = op::delegate(&mut arguments).await {
-        return code;
+    if arguments.subcommand_name() == Some("op") {
+        unleash_platform::logging::init_stderr_tracing(unleash_platform::logging::LogLevel::Warn);
+        if let Some(code) = op::delegate(&mut arguments).await {
+            return code;
+        }
     }
     let cli = Cli::from_arg_matches_mut(&mut arguments).unwrap_or_else(|error| error.exit());
+    match &cli.command {
+        Commands::Web { .. } => {
+            unleash_platform::logging::init_stderr_tracing(
+                unleash_platform::logging::LogLevel::Info,
+            );
+        }
+        Commands::Tui { .. } => {
+            unleash_platform::logging::init_stderr_tracing_if_env_set();
+        }
+        _ => {
+            unleash_platform::logging::init_stderr_tracing(
+                unleash_platform::logging::LogLevel::Warn,
+            );
+        }
+    }
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {

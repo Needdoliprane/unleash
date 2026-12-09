@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003 byte-exact process-host address qualification through authenticated IPC.
 use super::*;
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! F012 : validation locale par UDS, sans qualification de connexion ou génération.
 #![expect(
     clippy::unwrap_used,

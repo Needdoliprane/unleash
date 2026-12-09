@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # DTOs et enveloppes normatives du protocole IPC (`unleash.ipc.v2`)
 //!
 //! Responsabilité exclusive : Définition des structures de données (DTOs) de commandes,

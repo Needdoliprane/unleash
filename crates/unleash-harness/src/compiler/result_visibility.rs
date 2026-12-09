@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Visibilité des résultats et des données d'itération du workflow (REQ-COMP-004).
 
 use std::collections::BTreeMap;

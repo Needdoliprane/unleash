@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance F007 du Studio Skills & Rôles (`registry_entries`, `registry_drafts`,
 //! `registry_versions`, `registry_aliases`, `registry_bindings`, `evaluation_reports`).
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Moteurs purs du harness : workflow et automatisations, sans I/O ni horloge.
 //!
 //! - [`workflow`] : rempli par la tranche TR-A (reducer de workflow, F005).

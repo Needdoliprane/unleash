@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tranche TR-C2 — attente scellée (`ExpectedTestExecution`, `SealedExecutionBinding`),
 //! projection d'observation (`TestExecutionObservation`) et évaluation de
 //! `test_execution_matches` (REQ-CONTRACT-005).

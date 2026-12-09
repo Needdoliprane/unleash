@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Atomic persistence of an assignment of a ready workflow task (REQ-AGENT-002).
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};

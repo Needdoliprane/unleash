@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed, bounded wire summary and deterministic official TypeScript generation.
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;

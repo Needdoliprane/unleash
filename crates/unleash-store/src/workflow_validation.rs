@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Rapports immuables de validation des brouillons et catalogues figés (REQ-COMP-002).
 
 use std::collections::HashSet;

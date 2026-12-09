@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F006-004 / AC-F006-004 / REQ-COMP-004 — domination et portées des résultats.
 
 #![allow(

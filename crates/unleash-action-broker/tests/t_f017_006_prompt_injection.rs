@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-006 / AC-F017-006 / REQ-SEC-006
 //! Tests contre l'élévation d'autorité ou exfiltration initiée par une source externe non fiable
 //! (README, sortie MCP, résultat de test, skill importé).

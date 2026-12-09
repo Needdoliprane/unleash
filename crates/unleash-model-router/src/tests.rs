@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use crate::{Assembler, ModelOutcome, SseDecoder, StreamError, Usage};
 use serde_json::json;
 

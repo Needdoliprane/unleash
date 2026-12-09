@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pricing and account coverage of an authenticated generation preparation.
 //! T-F012-006 / AC-F012-006 / REQ-MODEL-006, sur le writer du `Store`.
 

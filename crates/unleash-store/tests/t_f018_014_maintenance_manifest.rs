@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-005 : lecture privée, sans symlink et bornée du diagnostic hors base.
 #![cfg(unix)]
 #![expect(

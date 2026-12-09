@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Literal inputs and entry skill retained for an admitted workflow task.
 
 use std::fmt;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `SQLite` control-port oracles only. The OS identity below is synthetic;
 //! no running host, PTY or actual capability rotation is claimed by this fixture.
 use super::*;

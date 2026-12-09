@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pure bounded `SQLite` projection in the existing daemon snapshot.
 use std::collections::HashSet;
 use unleash_domain::{ActorId, ProjectId};

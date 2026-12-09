@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native prerequisite of historical Release reconciliation, with no proposed wire.
 //! The observed historical ACK grants no current terminal capability.
 use super::*;
