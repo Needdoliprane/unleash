@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  replicas: 1
+  strategy:
+    # INV-032 + NFS single-writer SQLite: never overlap two unleashd instances on the same ledger.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unleash
+      app.kubernetes.io/component: remote-web-ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: unleash
+        app.kubernetes.io/component: remote-web-ui
+    spec:
+      serviceAccountName: unleash
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-unleashd-dirs
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # Least privilege: only touches unleash-data (NFS PVC) and private UDS rendezvous dir.
+          # Create UID-1000 subdirs inside the emptyDir mountpoint (/run/unleash-rdv) and strip any
+          # fsGroup-inherited S_ISGID bit (`a-s,u=rwx,go=` -> exact 0700) for validate_rendezvous_dir().
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+              chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: unleash-data
+              mountPath: /var/lib/unleash
+            - name: unleash-rdv
+              mountPath: /run/unleash-rdv
+        - name: init-unleash-web-secrets
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # INV-052: stages OIDC client secret in private tmpfs (0400, UID 1000) without ever touching unleash-data.
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              cp /var/run/oidc-secret-src/OIDC_CLIENT_SECRET /run/unleash/secrets/unleash_oidc_client_secret
+              chmod 0400 /run/unleash/secrets/unleash_oidc_client_secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: oidc-secret-src
+              mountPath: /var/run/oidc-secret-src
+              readOnly: true
+            - name: unleash-web-secret-ram
+              mountPath: /run/unleash/secrets
+      containers:
+        - name: unleashd
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # INV-032: zero TCP port exposed by unleashd; Unix socket 0600 only inside /run/unleash-rdv/rdv.
+          command:
+            - /usr/local/bin/unleashd
+            - --data-root
+            - /var/lib/unleash/data
+            - --rendezvous-dir
+            - /run/unleash-rdv/rdv
+            - --foreground
+          env:
+            - name: HOME
+              value: /var/lib/unleash/home
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/unleash/config
+            - name: XDG_DATA_HOME
+              value: /var/lib/unleash/data
+            - name: XDG_STATE_HOME
+              value: /var/lib/unleash/state
+            - name: XDG_CACHE_HOME
+              value: /tmp/unleash-cache
+            - name: SSL_CERT_FILE
+              value: /etc/ovtp-pki/ca.crt
+            - name: UNLEASH_LIVE_TESTS
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -S /run/unleash-rdv/rdv/daemon.sock
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -S /run/unleash-rdv/rdv/daemon.sock
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -S /run/unleash-rdv/rdv/daemon.sock
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: unleash-data
+              mountPath: /var/lib/unleash
+            - name: unleash-rdv
+              mountPath: /run/unleash-rdv
+            - name: tmp-unleashd
+              mountPath: /tmp
+            - name: ovtp-ca
+              mountPath: /etc/ovtp-pki
+              readOnly: true
+        - name: unleash-web
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              i=0
+              while [ ! -S /run/unleash-rdv/rdv/daemon.sock ] && [ "$i" -lt 250 ]; do
+                sleep 0.2
+                i=$((i + 1))
+              done
+              test -S /run/unleash-rdv/rdv/daemon.sock
+              exec /usr/local/bin/unleash --socket /run/unleash-rdv/rdv/daemon.sock web serve --config /etc/unleash-web/unleash-web.toml
+          ports:
+            - name: http
+              containerPort: 7432
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: UNLEASH_SOCKET_PATH
+              value: /run/unleash-rdv/rdv/daemon.sock
+            - name: SSL_CERT_FILE
+              value: /etc/ovtp-pki/ca.crt
+            - name: UNLEASH_LIVE_TESTS
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            httpGet:
+              path: /api/v1/auth/status
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.base.k8s.home.arpa
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/auth/status
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.base.k8s.home.arpa
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/auth/status
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.base.k8s.home.arpa
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            # unleash-web NEVER mounts unleash-data (SQLite); only the private UDS directory.
+            - name: unleash-rdv
+              mountPath: /run/unleash-rdv
+            - name: unleash-web-config
+              mountPath: /etc/unleash-web
+              readOnly: true
+            - name: unleash-web-secret-ram
+              mountPath: /run/unleash/secrets
+              readOnly: true
+            - name: ovtp-ca
+              mountPath: /etc/ovtp-pki
+              readOnly: true
+            - name: tmp-unleash-web
+              mountPath: /tmp
+      volumes:
+        - name: unleash-data
+          persistentVolumeClaim:
+            claimName: unleash-data
+        - name: unleash-rdv
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: unleash-web-secret-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp-unleashd
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp-unleash-web
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: unleash-web-config
+          configMap:
+            name: unleash-web-config
+            defaultMode: 292
+        - name: oidc-secret-src
+          secret:
+            secretName: ovtp-identity-oidc-secret
+            # 0440 octal: Secret volumes are owned by root:<fsGroup(1000)>, so UID 1000 needs group-read.
+            defaultMode: 288
+            items:
+              - key: OIDC_CLIENT_SECRET
+                path: OIDC_CLIENT_SECRET
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-identity-config
+            defaultMode: 292
+            items:
+              - key: ca.crt
+                path: ca.crt

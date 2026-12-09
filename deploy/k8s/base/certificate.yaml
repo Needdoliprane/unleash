@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: unleash-web-tls
+  namespace: unleash
+spec:
+  secretName: unleash-web-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  commonName: unleash.base.k8s.home.arpa
+  dnsNames:
+    - unleash.base.k8s.home.arpa
+  usages:
+    - server auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: homelab-ca
+    kind: ClusterIssuer

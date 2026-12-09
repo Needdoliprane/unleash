@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unleash-data
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleashd
+    app.kubernetes.io/component: ledger-storage
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: truenas-nfs-dev
+  resources:
+    requests:
+      storage: 10Gi

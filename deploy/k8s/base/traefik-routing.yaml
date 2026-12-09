@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: unleash-web-sse
+  namespace: unleash
+spec:
+  forwardingTimeouts:
+    dialTimeout: 5s
+    responseHeaderTimeout: 0s
+    idleConnTimeout: 3600s
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: unleash-web-headers
+  namespace: unleash
+spec:
+  headers:
+    # HSTS, CSP, nosniff, DENY, Referrer-Policy and COOP/CORP are emitted natively (single occurrence)
+    # by `unleash-web` (`crates/unleash-web/src/security.rs`). Traefik only strips spoofing/server headers.
+    customRequestHeaders:
+      Forwarded: ""
+      X-Forwarded-User: ""
+      X-Forwarded-Groups: ""
+      X-Forwarded-Email: ""
+    customResponseHeaders:
+      X-Powered-By: ""
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: unleash-web
+  namespace: unleash
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`unleash.base.k8s.home.arpa`)
+      kind: Rule
+      middlewares:
+        - name: unleash-web-headers
+      services:
+        - name: unleash-web
+          port: 7432
+          serversTransport: unleash-web-sse
+          responseForwarding:
+            flushInterval: 1ms
+  tls:
+    secretName: unleash-web-tls
