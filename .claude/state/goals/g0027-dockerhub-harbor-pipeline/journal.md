@@ -41,3 +41,17 @@
   - Déploiement réel K8s DEV (`kubectl --context dev apply -k deploy/k8s/overlays/dev`) → rollout réussi en 8s, `pod/unleash-85974bfbb8-stzv4` `2/2 Running`, `imageID=registry.k8s.home.arpa/dev/unleash@sha256:83570a83c5500a9b2aadfb63a88a3ded80840622d0cb51610d7dbcb80672973a`.
   - Qualification E2E live `python3 -B tools/e2e/verify_k8s_unleash.py --env dev` → **10/10 PASS** (TLS strict, 301, en-têtes sécurité, SPA V1 UI 2026, OIDC PKCE S256, RBAC viewer 403, API/CSRF/SQLite XFS+NFS, SSE 84ms + `live_event=True`, logout + révocation, zéro fuite logs).
   - Pod K8s QA live (`pod/unleash-6f5dfcc97c-9w7c9`) volontairement préservé sans `apply` tant que `docker.io/ovpt/unleash` n'est pas créé par Louis.
+
+## 2026-12-09T22:22:44+01:00 — Revue critique indépendante & durcissement `goal/g0027-review-fixes`
+
+- Re-vérification live API Docker Hub (`needoliprane11`) : org `ovpt` toujours absente (`GET /v2/user/orgs/` = `['dolicorp']`, `GET /v2/orgs/ovpt/` = `404`, `GET /v2/repositories/ovpt/unleash/` = `404`) → blocage externe Phase 1b/2b confirmé.
+- Correctifs appliqués dans `.claude/worktrees/g0027-review-fixes` (`3f39cfa3`) :
+  - `.github/workflows/container-image.yml` : ajout `.claude/schemas/skill.schema.json` dans `on.push.paths`, validation stricte de la grammaire OCI (`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`, échec immédiat sur `.rc1`/`-rc1`/`!!!`/`   `/`rc/1`/>128 chars au lieu d'un strip silencieux ou d'un échec tardif après build), `::warning::` si un seul des deux secrets Docker Hub est configuré, garde `pull_request`, et vérification `^sha256:[0-9a-f]{64}$` sur `steps.build.outputs.digest` (**26 assertions PASS**).
+  - `.dockerignore` : exclusion complémentaire de `.agents`, `.codex`, `.github`, `.ruff_cache`, `tools`, `.envrc`, `**/screenshots`, `**/.vitest*`, `**/coverage`, `**/*.sqlite3`, `**/*.der`, `**/*.csr`, `**/*.jks`, `**/kubeconfig*`, `**/*.secret*`, `**/*.log`.
+  - `deploy/k8s/Dockerfile` : `${BUILDARCH:-}`/`${TARGETARCH:-}` sûrs sous `set -u` et permissions strictes `0755` répertoires / `0644` fichiers statiques sous `/usr/share/unleash-web/dist` (suppression du bit `+x` résiduel SMB sur `favicon.{ico,svg}`).
+  - `deploy/k8s/README.md` : ajout de la promotion sans reconstruction `docker buildx imagetools create` Harbor DEV → `docker.io/ovpt/unleash` garantissant la parité exacte `@sha256:…`.
+- Reconstruction `linux/amd64` post-`g0026` (`3f39cfa3`) et push Harbor DEV :
+  - **`registry.k8s.home.arpa/dev/unleash:sha-3f39cfa3@sha256:19d3d78c4d9d37de7afda60098452a2d7a66e7852cf0ad1e99125ef5ab675eca`** (`Arch=amd64`, `OS=linux`, `User=1000:1000`, 0 fichier exécutable dans `dist/`, 0 fichier/chaîne sensible, `unleash 1.0.0`/`unleashd 1.0.0` OK).
+- Déploiement live K8s DEV (`pod/unleash-7dd9f6687d-zvl6w` `2/2 Running`), logs structurés `unleashd` UTC ISO-8601 (`F-FUNC-04b`, `daemon_epoch=3->4` confirmant la persistance NFS) vérifiés, `verify_k8s_unleash.py --env dev` **10/10 PASS** (SSE 147ms + `live_event=True`).
+- `deploy/k8s/overlays/{dev,qa}/kustomization.yaml` alignés sur `sha-3f39cfa3@sha256:19d3d78c…`, `kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa` **9/9 PASS** + rejet négatif `:latest` confirmé, pod QA live `unleash-6f5dfcc97c-9w7c9` préservé intact.
+- Vérifications CI & outils : GitHub Actions `container-image` run `48404452754` sur `dev@1b27462f` **SUCCESS** (native `ubuntu-latest` + skip propre Docker Hub) ; `python3 -B -m unittest discover -s tools -v` **37 tests OK (skipped=1)**.

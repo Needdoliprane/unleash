@@ -26,9 +26,9 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Exact immutable linux/amd64 digest qualified on K8s DEV (dev@4e319f8c, Mandat 16 / g0027).
+    # Exact immutable linux/amd64 digest qualified on K8s DEV (post-g0026 3f39cfa3, Mandat 16 / g0027).
     # Public Docker Hub repo `docker.io/ovpt/unleash` (zero imagePullSecret required).
     # Satisfies ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.
     newName: docker.io/ovpt/unleash
-    newTag: sha-4e319f8c
-    digest: sha256:83570a83c5500a9b2aadfb63a88a3ded80840622d0cb51610d7dbcb80672973a
+    newTag: sha-3f39cfa3
+    digest: sha256:19d3d78c4d9d37de7afda60098452a2d7a66e7852cf0ad1e99125ef5ab675eca

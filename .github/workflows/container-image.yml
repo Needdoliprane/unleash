@@ -10,6 +10,7 @@ on:
     paths:
       - "deploy/k8s/Dockerfile"
       - ".dockerignore"
+      - ".claude/schemas/skill.schema.json"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -58,9 +59,15 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "Pull request event; skipping Docker Hub publishing."
+          elif [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
             echo "enabled=true" >> "${GITHUB_OUTPUT}"
             echo "Docker Hub dual-publishing enabled (docker.io/ovpt/unleash)."
+          elif [ -n "${DOCKERHUB_USERNAME}" ] || [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Only one of DOCKERHUB_USERNAME / DOCKERHUB_TOKEN is configured; both are required for docker.io/ovpt/unleash. Publishing to GHCR only."
           else
             echo "enabled=false" >> "${GITHUB_OUTPUT}"
             echo "Docker Hub secrets not configured; publishing to GHCR only."
@@ -105,34 +112,44 @@ jobs:
             RAW_RELEASE_TAG="${GITHUB_REF_NAME}"
           fi
 
-          if [ -n "${RAW_RELEASE_TAG}" ]; then
-            SAFE_VER="$(printf '%s' "${RAW_RELEASE_TAG}" | tr -cd 'A-Za-z0-9._-')"
-            LOWER_VER="$(printf '%s' "${SAFE_VER}" | tr '[:upper:]' '[:lower:]')"
-            if [ -z "${SAFE_VER}" ] || [ "${LOWER_VER}" = "latest" ]; then
-              echo "Invalid or forbidden release tag: ${RAW_RELEASE_TAG}" >&2
+          validate_oci_tag() {
+            local label="$1"
+            local value="$2"
+            local lower
+            lower="$(printf '%s' "${value}" | tr '[:upper:]' '[:lower:]')"
+            if [ "${lower}" = "latest" ]; then
+              echo "Refusing mutable ':latest' ${label} (immutable-images policy)." >&2
               exit 1
             fi
-            TAG_NAMES+=("${SAFE_VER}")
-            if [[ "${SAFE_VER}" =~ ^v[0-9] ]]; then
-              TAG_NAMES+=("${SAFE_VER#v}")
+            if [ "${#value}" -gt 128 ] || ! [[ "${value}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "Invalid OCI ${label}: '${value}' (must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$)." >&2
+              exit 1
             fi
-            PRIMARY_TAG="${SAFE_VER}"
-            IMAGE_VERSION="${SAFE_VER}"
+          }
+
+          if [ -n "${RAW_RELEASE_TAG}" ]; then
+            validate_oci_tag "release tag" "${RAW_RELEASE_TAG}"
+            TAG_NAMES+=("${RAW_RELEASE_TAG}")
+            if [[ "${RAW_RELEASE_TAG}" =~ ^v[0-9] ]]; then
+              STRIPPED_VER="${RAW_RELEASE_TAG#v}"
+              validate_oci_tag "release version" "${STRIPPED_VER}"
+              TAG_NAMES+=("${STRIPPED_VER}")
+            fi
+            PRIMARY_TAG="${RAW_RELEASE_TAG}"
+            IMAGE_VERSION="${RAW_RELEASE_TAG}"
           else
             # Keep existing GHCR dev-<short-sha> convention alongside sha-<short-sha>.
             TAG_NAMES+=("dev-${SHORT_SHA}")
           fi
 
           if [ -n "${TAG_SUFFIX}" ]; then
-            SAFE_SUFFIX="$(printf '%s' "${TAG_SUFFIX}" | tr -cd 'A-Za-z0-9._-')"
-            LOWER_SUFFIX="$(printf '%s' "${SAFE_SUFFIX}" | tr '[:upper:]' '[:lower:]')"
-            if [ "${LOWER_SUFFIX}" = "latest" ]; then
-              echo "Refusing mutable ':latest' tag suffix (immutable-images policy)." >&2
+            TRIMMED_SUFFIX="$(printf '%s' "${TAG_SUFFIX}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            if [ -z "${TRIMMED_SUFFIX}" ]; then
+              echo "Invalid whitespace-only tag_suffix input." >&2
               exit 1
             fi
-            if [ -n "${SAFE_SUFFIX}" ]; then
-              TAG_NAMES+=("${SAFE_SUFFIX}")
-            fi
+            validate_oci_tag "tag_suffix" "${TRIMMED_SUFFIX}"
+            TAG_NAMES+=("${TRIMMED_SUFFIX}")
           fi
 
           # Deduplicate while preserving order
@@ -212,6 +229,10 @@ jobs:
           DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
           set -euo pipefail
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected image digest output from build-push-action: '${DIGEST}'" >&2
+            exit 1
+          fi
           GHCR_REF="${GHCR_IMAGE}:${PRIMARY_TAG}@${DIGEST}"
           DOCKERHUB_REF=""
           if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
