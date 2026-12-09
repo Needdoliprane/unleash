@@ -24,7 +24,7 @@ spec:
     spec:
       serviceAccountName: unleash
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -36,15 +36,20 @@ spec:
         - name: init-unleashd-dirs
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # Least privilege: only touches unleash-data (NFS PVC) and private UDS rendezvous dir.
-          # Create UID-1000 subdirs inside the emptyDir mountpoint (/run/unleash-rdv) and strip any
-          # fsGroup-inherited S_ISGID bit (`a-s,u=rwx,go=` -> exact 0700) for validate_rendezvous_dir().
+          # Least privilege + REQ-CORE-001: prepares local disk-backed emptyDir (/var/lib/unleash,
+          # Talos XFS for SQLite WAL), hydrates from TrueNAS NFS PVC (/var/lib/unleash-persist/data)
+          # if present, and creates UID-1000 rendezvous dir stripping S_ISGID (exact 0700).
+          # Never chmods mountpoints (/var/lib/unleash, /var/lib/unleash-persist, /run/unleash-rdv).
           command:
             - /bin/sh
             - -eu
             - -c
             - |
               mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+              if [ -d /var/lib/unleash-persist/data ] && [ -n "$(ls -A /var/lib/unleash-persist/data 2>/dev/null)" ]; then
+                cp -R /var/lib/unleash-persist/data/. /var/lib/unleash/data/
+              fi
+              mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
               chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
           securityContext:
             allowPrivilegeEscalation: false
@@ -60,8 +65,10 @@ spec:
               cpu: 200m
               memory: 128Mi
           volumeMounts:
-            - name: unleash-data
+            - name: unleash-local
               mountPath: /var/lib/unleash
+            - name: unleash-data
+              mountPath: /var/lib/unleash-persist
             - name: unleash-rdv
               mountPath: /run/unleash-rdv
         - name: init-unleash-web-secrets
@@ -99,14 +106,59 @@ spec:
         - name: unleashd
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-032: zero TCP port exposed by unleashd; Unix socket 0600 only inside /run/unleash-rdv/rdv.
+          # INV-032 + REQ-CORE-001: zero TCP port exposed by unleashd; Unix socket 0600 only inside
+          # /run/unleash-rdv/rdv; SQLite WAL runs on local XFS (/var/lib/unleash/data) and syncs
+          # atomically to TrueNAS NFS (/var/lib/unleash-persist/data) after clean SIGTERM WAL checkpoint.
           command:
-            - /usr/local/bin/unleashd
-            - --data-root
-            - /var/lib/unleash/data
-            - --rendezvous-dir
-            - /run/unleash-rdv/rdv
-            - --foreground
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              DAEMON_PID=""
+              SHUTDOWN_REQUESTED=0
+              sync_to_persist() {
+                if [ -d /var/lib/unleash/data ]; then
+                  STAGE="/var/lib/unleash-persist/data.next.$$"
+                  OLD="/var/lib/unleash-persist/data.old.$$"
+                  rm -rf "$STAGE" "$OLD"
+                  mkdir -p "$STAGE"
+                  cp -R /var/lib/unleash/data/. "$STAGE/"
+                  if [ -d /var/lib/unleash-persist/data ]; then
+                    mv /var/lib/unleash-persist/data "$OLD"
+                  fi
+                  mv "$STAGE" /var/lib/unleash-persist/data
+                  rm -rf "$OLD"
+                fi
+              }
+              on_term() {
+                SHUTDOWN_REQUESTED=1
+                if [ -n "$DAEMON_PID" ]; then
+                  kill -TERM "$DAEMON_PID" 2>/dev/null || true
+                fi
+              }
+              trap on_term TERM INT
+              /usr/local/bin/unleashd \
+                --data-root /var/lib/unleash/data \
+                --rendezvous-dir /run/unleash-rdv/rdv \
+                --foreground &
+              DAEMON_PID=$!
+              RC=0
+              while true; do
+                if wait "$DAEMON_PID"; then
+                  RC=0
+                  break
+                else
+                  RC=$?
+                  if kill -0 "$DAEMON_PID" 2>/dev/null; then
+                    continue
+                  fi
+                  break
+                fi
+              done
+              if [ "$SHUTDOWN_REQUESTED" -eq 1 ] || [ "$RC" -eq 0 ]; then
+                sync_to_persist
+              fi
+              exit "$RC"
           env:
             - name: HOME
               value: /var/lib/unleash/home
@@ -164,8 +216,10 @@ spec:
               cpu: "1"
               memory: 1Gi
           volumeMounts:
-            - name: unleash-data
+            - name: unleash-local
               mountPath: /var/lib/unleash
+            - name: unleash-data
+              mountPath: /var/lib/unleash-persist
             - name: unleash-rdv
               mountPath: /run/unleash-rdv
             - name: tmp-unleashd
@@ -261,6 +315,9 @@ spec:
             - name: tmp-unleash-web
               mountPath: /tmp
       volumes:
+        - name: unleash-local
+          emptyDir:
+            sizeLimit: 4Gi
         - name: unleash-data
           persistentVolumeClaim:
             claimName: unleash-data

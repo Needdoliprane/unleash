@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-09T15:58:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-09T16:45:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `goal/g0024-k8s-dev-qa` (Phase 1 DONE / Gate 1 PASS ; Phase 2 EN COURS : build & publication image immuable `linux/amd64` sur GHCR)
+- **Branche active** : `dev` (clôture finale `g0024-k8s-dev-qa` : image immuable `linux/amd64` GHCR, K8s DEV 10/10 PASS, K8s QA 11/11 PASS `--compare-dev`, Gate 1 & Gate 2 PASS)
 - **SHA Git de départ** : `f21b14dd` (`dev@f21b14dd`)
-- **SHA Git courant** : `goal/g0024-k8s-dev-qa` (en cours de commit Phase 1 et intégration `dev` pour déclencher `container-image.yml`)
-- **État `git status`** : Phase 1 prête à committer (`.dockerignore`, `.github/workflows/container-image.yml`, `deploy/k8s/`, `tools/e2e/verify_k8s_unleash.py`, `.claude/state/goals/g0024-k8s-dev-qa/`, `HANDOFF.md`)
+- **SHA Git courant** : `dev` (intégration finale `g0024-k8s-dev-qa` ; image qualifiée `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`)
+- **État `git status`** : propre après intégration (worktree `.claude/worktrees/g0024-k8s-dev-qa` & branche `goal/g0024-k8s-dev-qa` retirés)
 
 ## 2. Journal chronologique des actions
 
@@ -51,13 +51,26 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
    - **Binaires Linux ARM64 release reconstruits** (`unleash`, `unleashd`, `unleash-process-host`) avec empreintes SHA-256 à jour.
 10. **`2026-12-09T15:58:00+01:00` — Goal `g0024-k8s-dev-qa` Phase 1 DONE (Gate 1 PASS) & démarrage Phase 2** :
     - Création du worktree isolé `.claude/worktrees/g0024-k8s-dev-qa` (`goal/g0024-k8s-dev-qa`, base `dev@f21b14dd`).
-    - Livraison Phase 1 vérifiée en audit statique indépendant (Gate 1 PASS) : `.dockerignore` (excluant `.claude`, `.env`, `.git`, `target`), `deploy/k8s/Dockerfile` (multi-stage `linux/amd64` non-root `1000:1000`), `.github/workflows/container-image.yml` (actions épinglées par SHA, publication GHCR `ghcr.io/needdoliprane/unleash:dev-<shortsha>@sha256:...`), manifestes Kustomize `deploy/k8s/{base,overlays/dev,overlays/qa}` (PSS `restricted`, `INV-032`/`INV-046`/`INV-052`, RACI `unleash` uniquement, `unleash-rdv` monté sur `/run/unleash-rdv` avec `chmod a-s,u=rwx,go=`, `oidc-secret-src` `defaultMode: 288`, `unleash-web-headers` sans double HSTS), `deploy/k8s/README.md`, et `tools/e2e/verify_k8s_unleash.py` (TLS strict, 10+1 vérifications E2E DEV/QA & `--compare-dev`).
-    - Démarrage Phase 2 (`EN COURS`) : commit Phase 1, merge `--no-ff` sur `dev` et push `origin/dev` pour déclencher la construction GHCR native `linux/amd64`.
+    - Livraison Phase 1 vérifiée en audit statique indépendant (Gate 1 PASS) : `.dockerignore`, `deploy/k8s/Dockerfile`, `.github/workflows/container-image.yml`, manifestes Kustomize `deploy/k8s/{base,overlays/dev,overlays/qa}`, `deploy/k8s/README.md`, et `tools/e2e/verify_k8s_unleash.py`.
+11. **`2026-12-09T16:27:32+01:00` — Phase 2 DONE : publication image immuable `linux/amd64` GHCR (`run 48333831566`)** :
+    - Après 2 correctifs ciblés sur `deploy/k8s/Dockerfile` / `.dockerignore` (`WORKDIR /src/apps/gui-renderer` pour `pnpm@10.34.9` + allowlist compile-time `.claude/schemas/skill.schema.json` uniquement dans `rust-builder`, 0 `.claude/` dans `runtime`), build natif `linux/amd64` réussi sur `dev@307c3350` : `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af` (`public`, pull anonyme `HTTP 200`).
+12. **`2026-12-09T16:35:57+01:00` — Phase 3 DONE : déploiement & qualification K8s DEV (`kubectl --context dev -n unleash`)** :
+    - Constat runtime `REQ-CORE-001` (`unleashd` refuse légitimement SQLite WAL sur `nfs4`) résolu sans affaiblir `REQ-CORE-001` via `emptyDir` local XFS `/var/lib/unleash` + PVC TrueNAS NFS `/var/lib/unleash-persist` (hydratation au démarrage + checkpoint WAL & sync atomique sur `SIGTERM`).
+    - Rollout DEV 2/2 Ready (`Certificate/unleash-web-tls` Ready, `PVC/unleash-data` Bound `truenas-nfs-dev`), `verify_k8s_unleash.py --env dev` **10/10 PASS**, et `rollout restart` vérifié (`unleash-authority.db` 2 072 576 octets persistée proprement sur NFS et réhydratée sur `unleash-778d8b77f9-g658g`).
+13. **`2026-12-09T16:36:53+01:00` — Phase 4 DONE : promotion digest DEV → K8s QA (`kubectl --context qa -n unleash`)** :
+    - Promotion du digest exact DEV (`sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`) dans `deploy/k8s/overlays/qa/kustomization.yaml`, validation `--dry-run=server` (`qa-immutable-images` + PSS `restricted`), rollout QA 2/2 Ready (`pod/unleash-6f5dfcc97c-9w7c9`, `PVC/unleash-data` Bound `truenas-nfs-qa` `Retain`, `Certificate/unleash-web-tls` Ready), et `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**.
+14. **`2026-12-09T16:45:00+01:00` — Gate 2 PASS & Phase 5 clôture finale `g0024-k8s-dev-qa`** :
+    - Audit indépendant Gate 2 PASS (`INV-032`/`INV-046`/`INV-052`, parité `imageID` DEV=QA, `verify_k8s_unleash.py` DEV 10/10 & QA `--compare-dev` 11/11, `ovtp-ops/scripts/verify-k8s-keycloak.py` DEV & QA ALL PASS, Docker local `ovtp-ops/scripts/verify.py` 8/8 HTTPS PASS avec 2 checks `docker run` CLI bloqués par un hang du socket Docker Desktop hôte, 0 écriture dans `/Volumes/personal_folder/ovtp-ops`).
+    - Finalisation `.claude/` (`goal.md` `done`, `journal.md`, `sync`/`current_state`/`regen`/`validate` `0 errors`), intégration `--no-ff` sur `dev`, retrait du worktree `.claude/worktrees/g0024-k8s-dev-qa` et de la branche `goal/g0024-k8s-dev-qa`, push `origin/dev` et vérification CI.
 
 ## 3. Preuves vérifiées
 
 | Phase | Commande exacte | Statut | Résultat |
 | --- | --- | --- | --- |
+| `g0024` Gate 2 — Audit indépendant live & non-régression `ovtp-ops` | `verify_k8s_unleash.py --env dev`, `verify_k8s_unleash.py --env qa --compare-dev`, `ovtp-ops/scripts/verify-k8s-keycloak.py --env dev` & `--env qa --compare-dev`, `ovtp-ops/scripts/verify.py`, contrôle `find / -maxdepth 3 -name '.claude'` dans DEV & QA | **PASS** | Unleash DEV **10/10 PASS** (SSE 76 ms), QA **11/11 PASS** (SSE 82 ms), `ovtp-ops` K8s DEV & QA **ALL PASS**, `ovtp-ops` Docker local **8/8 HTTPS PASS** (2/2 `docker run` CLI bloqués par hang du socket Docker Desktop hôte), 0 `.claude/` en conteneur, 0 écriture dans `ovtp-ops` |
+| `g0024` Phase 2 — Build & pull GHCR `linux/amd64` | `gh run watch 48333831566` + `gh api /users/Needdoliprane/packages/container/unleash` + OCI anonymous pull check | **PASS** | `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`, `visibility=public`, `HTTP 200` |
+| `g0024` Phase 3 — K8s DEV deploy & E2E | `source ~/homelab-k8s/env.sh && kubectl --context dev apply --dry-run=server -k deploy/k8s/overlays/dev && kubectl --context dev apply -k deploy/k8s/overlays/dev && python3 -B tools/e2e/verify_k8s_unleash.py --env dev` + `rollout restart` NFS persist check | **PASS** | **10/10 PASS** (TLS strict, 301, headers, SPA, OIDC PKCE S256, viewer 403, CSRF/API/SQLite XFS, SSE 79 ms, logout + révocation, 0 secret logs) + `unleash-authority.db` 2 072 576 B persistée & réhydratée |
+| `g0024` Phase 4 — K8s QA promotion & E2E | `source ~/homelab-k8s/env.sh && kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa && kubectl --context qa apply -k deploy/k8s/overlays/qa && python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev` | **PASS** | **11/11 PASS** (`qa-immutable-images` + PSS `restricted`, parité exacte `imageID` DEV=QA `sha256:5dcc4168…`, isolation CA/TLS/secrets/sessions DEV ≠ QA) |
 | `g0024` Phase 1 — Kustomize DEV & QA | `source ~/homelab-k8s/env.sh && kubectl kustomize deploy/k8s/overlays/dev >/dev/null && kubectl kustomize deploy/k8s/overlays/qa >/dev/null` | **PASS** | 9 ressources rendues par overlay, 0 warning, 0 placeholder `base`, PSS `restricted`, `INV-032`/`INV-052` |
 | `g0024` Phase 1 — Script E2E & outils | `python3 -B -m py_compile tools/e2e/verify_k8s_unleash.py && python3 -B -m unittest discover -s tools` | **PASS** | `py_compile` OK, 37 tests outils PASS (SHA-pinning CI, SPDX, SBOM, bundle) |
 | Live mTLS E2E 9/9 routes contre vrai `ovpt-aifm/worker_missions_v2.py` (`WorkerMissionsV2Dispatcher`) | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/Volumes/personal_folder/ovpt-aifm` : `AifmC14RelayTransport` + `AifmHttpClient` sur les **9/9 routes** (23 appels mTLS, rejeux cross-processus, flottants CPython + UTF-8 `café éàü 🚀`, `403 BUDGET_EXCEEDED`, `503 provider_unavailable_no_external_fallback`) + `unleash` CLI + 3 `unleashd` éphémères | **PASS** | **PASS (9/9 routes validées, 23 appels v2 + 10 appels CLI E2E, 0 écriture dans `ovpt-aifm`)** |
@@ -71,22 +84,23 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 ## 4. État des tâches
 
 - **`[DONE]`** :
+  - **Goal `g0024-k8s-dev-qa` (clôturé)** : packaging conteneur `linux/amd64` GHCR (`ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`, `public`), manifestes Kustomize `deploy/k8s/{base,overlays/dev,overlays/qa}` (`REQ-CORE-001` local XFS WAL + NFS hydrate/graceful-sync, PSS `restricted`, `INV-032`/`INV-046`/`INV-052`, RACI `unleash`), `deploy/k8s/README.md`, `tools/e2e/verify_k8s_unleash.py`, déploiement & E2E K8s DEV (10/10 PASS + persistance `rollout restart`), promotion même digest & E2E K8s QA (11/11 PASS `--compare-dev`), Gate 1 & Gate 2 PASS.
   - Alignement filaire canonique OpenAPI 3.1 des 9 routes `worker-missions.v2` (`ADR 0011` + `ADR 0012` / `AIFM-033`), incluant la compatibilité complète des rejeux idempotents cross-processus C12 (`_lookup_idempotency`).
   - Unification `/llm-relay` entre `unleash-model-router` et `unleash-aifm-bootstrap` (zéro duplication divergente).
   - Suppression de la duplication `wire_v2.rs` / `v2.rs` et de `/artifacts/read`.
   - Préservation 100 % de l'autonomie Apache-2.0 et de la souveraineté `Hector Local Pro` (`allow_external=false`).
   - Correctif CI GUI Renderer (`ChatSpace` `useLayoutEffect` focus commit) : 63/63 suites (508/508 tests).
   - Qualification complète Linux ARM64 (2 345 tests) + macOS + live mTLS E2E contre le vrai `ovpt-aifm/worker_missions_v2.py` (`WorkerMissionsV2Dispatcher`) + binaires Linux ARM64 release.
-- **`[EN COURS]`** : Goal `g0024-k8s-dev-qa` — Phase 2 (build & publication image immuable `linux/amd64` sur GHCR `ghcr.io/needdoliprane/unleash:dev-<shortsha>@sha256:...`).
+- **`[EN COURS]`** : Aucune tâche active ; OVPT Unleash est déployé et qualifié sur K8s DEV (`https://unleash.dev.k8s.home.arpa`) et K8s QA (`https://unleash.qa.k8s.home.arpa`).
 - **`[TODO]`** :
-  - `g0024` Phase 3 : déploiement & qualification E2E K8s DEV (`kubectl --context dev -n unleash`, `https://unleash.dev.k8s.home.arpa`).
-  - `g0024` Phase 4 : promotion digest immuable DEV → QA & qualification E2E K8s QA (`kubectl --context qa -n unleash`, `https://unleash.qa.k8s.home.arpa`, `--compare-dev`).
-  - `g0024` Phase 5 : Gate 2 audit indépendant, clôture `.claude/` + `HANDOFF.md`, merge `dev`, retrait worktree, push `origin/dev` & CI verte.
+  - Optionnel sur le Mac de Louis (non modifié automatiquement) : ajout `/etc/hosts` (`192.168.1.215 unleash.dev.k8s.home.arpa sso.dev.k8s.home.arpa` et `192.168.1.230 unleash.qa.k8s.home.arpa sso.qa.k8s.home.arpa`) et confiance CA `homelab-dev-ca.crt` / `homelab-qa-ca.crt` (voir `deploy/k8s/README.md`).
   - Exécution triple-pile live `test_aifm031_triple_stack_live.py` dans `ovpt-aifm` : hors périmètre d'écriture de ce dépôt (`ovpt-aifm` strictement en lecture seule).
 
 ## 5. Ressources actives
 
-- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` (branche `dev`) + `.claude/worktrees/g0024-k8s-dev-qa` (branche `goal/g0024-k8s-dev-qa`).
+- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` uniquement (branche `dev`, worktree `.claude/worktrees/g0024-k8s-dev-qa` & branche `goal/g0024-k8s-dev-qa` retirés après intégration).
+- **K8s DEV (`kubectl --context dev -n unleash`)** : `deploy/unleash` 2/2 Ready (`pod/unleash-778d8b77f9-g658g`), `https://unleash.dev.k8s.home.arpa` (`192.168.1.215`), `PVC/unleash-data` Bound (`truenas-nfs-dev`), `Certificate/unleash-web-tls` Ready, image `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`.
+- **K8s QA (`kubectl --context qa -n unleash`)** : `deploy/unleash` 2/2 Ready (`pod/unleash-6f5dfcc97c-9w7c9`), `https://unleash.qa.k8s.home.arpa` (`192.168.1.230`), `PVC/unleash-data` Bound (`truenas-nfs-qa`, `Retain`), `Certificate/unleash-web-tls` Ready, image identique `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`.
 - **Stack locale Unleash (`unleash-ovtp-ops`, inchangée)** : `unleash-ovtp-ops-{unleashd,unleash-web,unleash-proxy}-1`.
 - **Keycloak mutualisé `ovtp-ops` (inchangé)** : `ovtp-ops-{postgres,keycloak,sso-proxy,sso-admin}-1`.
 - **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (`/cargo-target/shared`, répertoire temporaire `/work/g0023` supprimé).

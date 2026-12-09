@@ -1,8 +1,9 @@
 # g0024-k8s-dev-qa — Déploiement OVPT Unleash sur Kubernetes DEV & QA (`homelab-k8s` + Keycloak mutualisé `ovtp-ops`)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-09T15:14:32+01:00 par l'utilisateur (« go pour lé deploiement dev et qualif ») ; outil : Antigravity
-- Branche : `goal/g0024-k8s-dev-qa` ; base : `dev@f21b14dd`
+- Clôturé : 2026-12-09T16:45:00+01:00
+- Branche : `goal/g0024-k8s-dev-qa` ; base : `dev@f21b14dd` ; intégré sur `dev` (worktree & branche retirés)
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
@@ -21,11 +22,17 @@ Jalon : Post-M7 Exploitation K8s DEV & QA (`ADR-27`, `homelab-k8s`, `ovtp-ops-pl
 | Périmètre | Prochain résultat observable | Statut |
 | --- | --- | --- |
 | Phase 1 — Dockerfile, `.dockerignore`, workflow GHCR, Kustomize `deploy/k8s/`, `verify_k8s_unleash.py` | Fichiers validés (`kustomize build`, `py_compile`, Gate 1 audit statique PASS) | DONE |
-| Phase 2 — Publication image immuable `linux/amd64` (`ghcr.io/needdoliprane/unleash@sha256:…`) | Digest vérifié et pullable par Talos DEV/QA | EN COURS |
-| Phase 3 — Déploiement & E2E K8s DEV (`unleash.dev.k8s.home.arpa`) | Pod Ready + Certificate Ready + `verify_k8s_unleash.py --env dev` PASS | TODO |
-| Phase 4 — Promotion & E2E K8s QA (`unleash.qa.k8s.home.arpa`) | Même `imageID` digest que DEV + `verify_k8s_unleash.py --env qa` PASS | TODO |
-| Phase 5 — `.claude/`, `HANDOFF.md`, merge `dev`, push `origin/dev` & CI 5/5 | CI verte + worktree retiré | TODO |
+| Phase 2 — Publication image immuable `linux/amd64` (`ghcr.io/needdoliprane/unleash@sha256:…`) | Digest vérifié (`sha256:5dcc4168…`) et pullable anonymement (`200`) | DONE |
+| Phase 3 — Déploiement & E2E K8s DEV (`unleash.dev.k8s.home.arpa`) | Pod 2/2 Ready + Certificate Ready + `verify_k8s_unleash.py --env dev` 10/10 PASS + persistance NFS vérifiée sur `rollout restart` | DONE |
+| Phase 4 — Promotion & E2E K8s QA (`unleash.qa.k8s.home.arpa`) | Même `imageID` digest que DEV (`sha256:5dcc4168…`) + `verify_k8s_unleash.py --env qa --compare-dev` 11/11 PASS | DONE |
+| Phase 5 — `.claude/`, `HANDOFF.md`, merge `dev`, push `origin/dev` & CI 5/5 | Gate 2 PASS + `.claude/` `0 errors` + CI verte + worktree retiré | DONE |
 
 ## Résultat
 
-En cours d'exécution ; voir [`HANDOFF.md`](../../../HANDOFF.md) et le [journal](journal.md).
+Objectif atteint et vérifié indépendamment (Gate 1 PASS + Gate 2 PASS) :
+- **Image immuable `linux/amd64` publiée sur GHCR** (`run 48333831566`, `dev@307c3350`, visibilité `public`, pull anonyme `HTTP 200`) : `ghcr.io/needdoliprane/unleash:dev-307c3350@sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`.
+- **K8s DEV (`kubectl --context dev -n unleash`)** : `https://unleash.dev.k8s.home.arpa` (`192.168.1.215`), `deploy/unleash` 2/2 Ready (`pod/unleash-778d8b77f9-g658g`), `Certificate/unleash-web-tls` Ready (`homelab-ca`), `PVC/unleash-data` Bound (`truenas-nfs-dev`), `REQ-CORE-001` (SQLite WAL sur `emptyDir` local XFS `/var/lib/unleash` + hydratation/synchronisation atomique `SIGTERM` vers TrueNAS NFS `/var/lib/unleash-persist`, vérifiée par `rollout restart`), `INV-032`/`INV-046`/`INV-052`, `verify_k8s_unleash.py --env dev` **10/10 PASS**.
+- **K8s QA (`kubectl --context qa -n unleash`)** : `https://unleash.qa.k8s.home.arpa` (`192.168.1.230`), promotion du **même digest** (`sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af`), `--dry-run=server` validé (`qa-immutable-images` + PSS `restricted`), `deploy/unleash` 2/2 Ready (`pod/unleash-6f5dfcc97c-9w7c9`), `Certificate/unleash-web-tls` Ready (`homelab-ca`), `PVC/unleash-data` Bound (`truenas-nfs-qa`, `Retain`), `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS** (parité `imageID` exacte, isolation CA/TLS/secrets/sessions DEV ≠ QA).
+- **Non-régression `ovtp-ops`** : `verify-k8s-keycloak.py --env dev` & `--env qa --compare-dev` **ALL PASS** ; Docker local `ovtp-ops/scripts/verify.py` **8/8 HTTPS PASS** (2 checks `docker run` CLI bloqués par un hang du socket Docker Desktop de l'hôte, non lié à Unleash) ; zéro écriture dans `/Volumes/personal_folder/ovtp-ops`.
+
+Voir [`HANDOFF.md`](../../../HANDOFF.md) et le [journal](journal.md).

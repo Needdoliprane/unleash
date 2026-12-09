@@ -6,10 +6,13 @@ Déploiement Kustomize d'OVPT Unleash (`unleashd` + `unleash-web` BFF OIDC) sur 
 
 Le pod unique `Deployment/unleash` (`replicas: 1`, `strategy: Recreate`) respecte les invariants suivants :
 
-- **`INV-032` (isolation daemon / BFF)** :
+- **`INV-032` (isolation daemon / BFF) & `REQ-CORE-001` (SQLite WAL local)** :
   - `unleashd` n'ouvre **aucun port TCP** et expose uniquement un socket Unix `0600` dans un `emptyDir` RAM privé (`/run/unleash-rdv/rdv/daemon.sock`).
-  - `unleashd` est l'unique écrivain SQLite sur le PVC TrueNAS NFS (`unleash-data`, `ReadWriteOnce`, `strategy: Recreate`).
-  - `unleash-web` (port TCP interne `7432`) ne monte **jamais** `unleash-data` et ne sert que les routes fermées `/api/v1/*` + les assets statiques `/usr/share/unleash-web/dist`.
+  - `REQ-CORE-001` interdit l'ouverture directe de SQLite WAL sur `nfs4`. Comme la plateforme homelab ne fournit actuellement que des volumes NFS (`truenas-nfs-dev` / `truenas-nfs-qa`, sans CSI bloc), `unleashd` exécute son ledger SQLite WAL sur un volume local XFS (`emptyDir` `unleash-local` 4 GiB monté sur `/var/lib/unleash`) et synchronise avec le PVC TrueNAS NFS (`unleash-data`, `ReadWriteOnce`, `strategy: Recreate`, monté sur `/var/lib/unleash-persist`) :
+    - au démarrage, `init-unleashd-dirs` hydrate `/var/lib/unleash/data` depuis `/var/lib/unleash-persist/data` s'il existe ;
+    - à l'arrêt propre (`SIGTERM`/`SIGINT`, `terminationGracePeriodSeconds: 60`), le wrapper attend le checkpoint WAL complet et la sortie d'`unleashd`, puis bascule atomiquement la copie vers `/var/lib/unleash-persist/data` (`data.next.$$` → échange → suppression de `data.old.$$`).
+    - *Compromis de reprise après crash* : toute mise à jour ou redémarrage propre préserve 100 % du ledger sur TrueNAS NFS ; en cas de panne matérielle brutale d'un nœud sans `SIGTERM`, le redémarrage repart du dernier instantané NFS synchronisé (jusqu'à l'ajout éventuel d'un CSI bloc).
+  - `unleash-web` (port TCP interne `7432`) ne monte **jamais** `unleash-local` ni `unleash-data` et ne sert que les routes fermées `/api/v1/*` + les assets statiques `/usr/share/unleash-web/dist`.
 - **`INV-052` (confinement des secrets)** :
   - Zéro secret dans Git, les ConfigMaps ou les variables d'environnement.
   - Un initContainer dédié (`init-unleash-web-secrets`, sans accès à `unleash-data`) copie `OIDC_CLIENT_SECRET` depuis le Secret pré-provisionné `ovtp-identity-oidc-secret` vers un `emptyDir` RAM privé (`/run/unleash/secrets/unleash_oidc_client_secret`, mode `0400`). `unleashd` ne monte jamais ce volume ni le Secret OIDC.
