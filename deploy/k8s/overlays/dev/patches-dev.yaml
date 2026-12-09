@@ -15,6 +15,10 @@ metadata:
 spec:
   template:
     spec:
+      # Secret pré-provisionné par ovtp-ops dans namespace unleash (robot$dev+k8s-pull sur Harbor DEV).
+      # Nécessaire ici car Deployment/unleash utilise ServiceAccount/unleash (pas default).
+      imagePullSecrets:
+        - name: ovtp-registry-pull
       containers:
         - name: unleash-web
           startupProbe:

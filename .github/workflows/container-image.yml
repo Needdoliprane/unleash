@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Builds and publishes the immutable linux/amd64 container image for OVPT Unleash to GHCR
-# for deployment on homelab Kubernetes DEV and QA clusters (Talos linux/amd64, immutable-images).
+# and (when Docker Hub secrets are configured) to public Docker Hub `docker.io/ovpt/unleash`
+# for homelab Kubernetes QA (Talos linux/amd64, qa-immutable-images, PSS restricted).
 name: container-image
 
 on:
@@ -15,10 +16,12 @@ on:
       - "crates/**"
       - "apps/gui-renderer/**"
       - ".github/workflows/container-image.yml"
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag_suffix:
-        description: "Optional extra tag suffix (e.g. rc1)"
+        description: "Optional extra immutable tag suffix (e.g. rc1; 'latest' is forbidden)"
         required: false
         default: ""
 
@@ -32,17 +35,36 @@ concurrency:
 
 jobs:
   build-and-push:
-    name: Container Image (linux/amd64 -> GHCR)
+    name: Container Image (linux/amd64 -> GHCR + Docker Hub)
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       image_ref: ${{ steps.ref.outputs.image_ref }}
+      ghcr_ref: ${{ steps.ref.outputs.ghcr_ref }}
+      dockerhub_ref: ${{ steps.ref.outputs.dockerhub_ref }}
+      dockerhub_enabled: ${{ steps.dockerhub.outputs.enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
+
+      - name: Check optional Docker Hub publishing configuration
+        id: dockerhub
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+            echo "Docker Hub dual-publishing enabled (docker.io/ovpt/unleash)."
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "Docker Hub secrets not configured; publishing to GHCR only."
+          fi
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
@@ -51,24 +73,106 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute immutable tags
-        id: tags
+      - name: Login to Docker Hub (optional)
+        if: steps.dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute immutable tags and OCI metadata
+        id: meta
         shell: bash
         env:
           TAG_SUFFIX: ${{ github.event.inputs.tag_suffix }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
+          set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::8}"
-          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          TAGS="${IMAGE}:dev-${SHORT_SHA}"
+          GHCR_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          DOCKERHUB_IMAGE="docker.io/ovpt/unleash"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          TAG_NAMES=("sha-${SHORT_SHA}")
+          PRIMARY_TAG="sha-${SHORT_SHA}"
+          IMAGE_VERSION="sha-${SHORT_SHA}"
+
+          RAW_RELEASE_TAG=""
+          if [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
+            RAW_RELEASE_TAG="${RELEASE_TAG}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+            RAW_RELEASE_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if [ -n "${RAW_RELEASE_TAG}" ]; then
+            SAFE_VER="$(printf '%s' "${RAW_RELEASE_TAG}" | tr -cd 'A-Za-z0-9._-')"
+            LOWER_VER="$(printf '%s' "${SAFE_VER}" | tr '[:upper:]' '[:lower:]')"
+            if [ -z "${SAFE_VER}" ] || [ "${LOWER_VER}" = "latest" ]; then
+              echo "Invalid or forbidden release tag: ${RAW_RELEASE_TAG}" >&2
+              exit 1
+            fi
+            TAG_NAMES+=("${SAFE_VER}")
+            if [[ "${SAFE_VER}" =~ ^v[0-9] ]]; then
+              TAG_NAMES+=("${SAFE_VER#v}")
+            fi
+            PRIMARY_TAG="${SAFE_VER}"
+            IMAGE_VERSION="${SAFE_VER}"
+          else
+            # Keep existing GHCR dev-<short-sha> convention alongside sha-<short-sha>.
+            TAG_NAMES+=("dev-${SHORT_SHA}")
+          fi
+
           if [ -n "${TAG_SUFFIX}" ]; then
             SAFE_SUFFIX="$(printf '%s' "${TAG_SUFFIX}" | tr -cd 'A-Za-z0-9._-')"
+            LOWER_SUFFIX="$(printf '%s' "${SAFE_SUFFIX}" | tr '[:upper:]' '[:lower:]')"
+            if [ "${LOWER_SUFFIX}" = "latest" ]; then
+              echo "Refusing mutable ':latest' tag suffix (immutable-images policy)." >&2
+              exit 1
+            fi
             if [ -n "${SAFE_SUFFIX}" ]; then
-              TAGS="${TAGS},${IMAGE}:${SAFE_SUFFIX}"
+              TAG_NAMES+=("${SAFE_SUFFIX}")
             fi
           fi
-          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
-          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
-          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
+
+          # Deduplicate while preserving order
+          UNIQUE_TAGS=()
+          for t in "${TAG_NAMES[@]}"; do
+            seen=0
+            for existing in "${UNIQUE_TAGS[@]+"${UNIQUE_TAGS[@]}"}"; do
+              if [ "${existing}" = "${t}" ]; then
+                seen=1
+                break
+              fi
+            done
+            if [ "${seen}" -eq 0 ]; then
+              UNIQUE_TAGS+=("${t}")
+            fi
+          done
+
+          ALL_REFS=()
+          for t in "${UNIQUE_TAGS[@]}"; do
+            ALL_REFS+=("${GHCR_IMAGE}:${t}")
+          done
+          if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
+            for t in "${UNIQUE_TAGS[@]}"; do
+              ALL_REFS+=("${DOCKERHUB_IMAGE}:${t}")
+            done
+          fi
+
+          TAGS_CSV="$(IFS=,; echo "${ALL_REFS[*]}")"
+          TAG_NAMES_CSV="$(IFS=,; echo "${UNIQUE_TAGS[*]}")"
+
+          {
+            echo "ghcr_image=${GHCR_IMAGE}"
+            echo "dockerhub_image=${DOCKERHUB_IMAGE}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "image_version=${IMAGE_VERSION}"
+            echo "build_date=${BUILD_DATE}"
+            echo "tag_names=${TAG_NAMES_CSV}"
+            echo "tags=${TAGS_CSV}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Build and push linux/amd64 runtime image
         id: build
@@ -78,21 +182,66 @@ jobs:
           file: deploy/k8s/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          labels: |
+            org.opencontainers.image.title=OVPT Unleash Runtime
+            org.opencontainers.image.description=OVPT Unleash — Open-source AI agent host (linux/amd64)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
+            org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
+          sbom: false
 
-      - name: Record immutable digest reference
+      - name: Record immutable digest references
         id: ref
         shell: bash
+        env:
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+          DOCKERHUB_IMAGE: ${{ steps.meta.outputs.dockerhub_image }}
+          PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
+          TAG_NAMES: ${{ steps.meta.outputs.tag_names }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
-          IMAGE_REF="${{ steps.tags.outputs.image }}:dev-${{ steps.tags.outputs.short_sha }}@${{ steps.build.outputs.digest }}"
-          echo "image_ref=${IMAGE_REF}" >> "${GITHUB_OUTPUT}"
-          echo "IMAGE_REF=${IMAGE_REF}"
+          set -euo pipefail
+          GHCR_REF="${GHCR_IMAGE}:${PRIMARY_TAG}@${DIGEST}"
+          DOCKERHUB_REF=""
+          if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
+            DOCKERHUB_REF="${DOCKERHUB_IMAGE}:${PRIMARY_TAG}@${DIGEST}"
+          fi
+
+          {
+            echo "image_ref=${GHCR_REF}"
+            echo "ghcr_ref=${GHCR_REF}"
+            echo "dockerhub_ref=${DOCKERHUB_REF}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "GHCR_REF=${GHCR_REF}"
+          if [ -n "${DOCKERHUB_REF}" ]; then
+            echo "DOCKERHUB_REF=${DOCKERHUB_REF}"
+          fi
+
           {
             echo "### OVPT Unleash Container Image (\`linux/amd64\`)"
-            echo "- Tag: \`${{ steps.tags.outputs.image }}:dev-${{ steps.tags.outputs.short_sha }}\`"
-            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
-            echo "- Immutable ref: \`${IMAGE_REF}\`"
+            echo ""
+            echo "| Champ | Valeur |"
+            echo "| --- | --- |"
+            echo "| Architecture | \`linux/amd64\` |"
+            echo "| Revision | \`${GITHUB_SHA}\` |"
+            echo "| Tags immuables | \`${TAG_NAMES}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| GHCR (immuable) | \`${GHCR_REF}\` |"
+            if [ -n "${DOCKERHUB_REF}" ]; then
+              echo "| Docker Hub public (immuable) | \`${DOCKERHUB_REF}\` |"
+            else
+              echo "| Docker Hub public | _ignoré (\`DOCKERHUB_USERNAME\` / \`DOCKERHUB_TOKEN\` non configurés)_ |"
+            fi
           } >> "${GITHUB_STEP_SUMMARY}"
