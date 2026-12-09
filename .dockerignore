@@ -4,7 +4,10 @@
 .env
 .env.*
 !.env.example
-.claude
+.claude/*
+!.claude/schemas
+.claude/schemas/*
+!.claude/schemas/skill.schema.json
 target
 spikes
 qualification

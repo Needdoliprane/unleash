@@ -18,6 +18,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Compile-time JSON schema embedded via include_str! in unleash-store (never copied into runtime stage; INV-046).
+COPY .claude/schemas/skill.schema.json .claude/schemas/skill.schema.json
 COPY crates crates
 COPY --from=gui-builder /src/apps/gui-renderer/dist apps/gui-renderer/dist
 RUN cargo build --release --locked \
