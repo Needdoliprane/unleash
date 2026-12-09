@@ -446,15 +446,22 @@ export function BackupsPanel({
           data-testid="restore-backup-confirmation"
         >
           <div>
-            <strong>Confirmation requise — restauration {restoreConfirmTarget}</strong>
+            <strong>Confirmation requise — restauration de la sauvegarde sélectionnée</strong>
             <p className="space-muted backup-confirm-note">
               État :{" "}
               {backupManifestRead.state === "ready"
-                ? `${formatEnumLabel(backupManifestRead.data.state)} (${backupManifestRead.data.manifestDigest ?? "sans digest"})`
+                ? formatEnumLabel(backupManifestRead.data.state)
                 : "validation recommandée avant restauration"}{" "}
               · Impact : passage exclusif en mode reprise en lecture seule puis bascule manuelle
               requise vers la lignée restaurée.
             </p>
+            <details className="local-disclosure space-mt-1">
+              <summary>Détails techniques</summary>
+              <p className="mono">Sauvegarde : {restoreConfirmTarget}</p>
+              {backupManifestRead.state === "ready" && backupManifestRead.data.manifestDigest ? (
+                <p className="mono">Empreinte : {backupManifestRead.data.manifestDigest}</p>
+              ) : null}
+            </details>
           </div>
           <div className="header-meta">
             <Button

@@ -694,9 +694,13 @@ pub(crate) async fn resume_approved(
     }
     let Ok((broker, authority, intent)) = prepare_backup_broker(&state, &record, &activity).await
     else {
+        tracing::warn!(
+            backup_id = %backup_id,
+            "Préparation du courtier de sauvegarde approuvée échouée"
+        );
         return;
     };
-    let Ok(decision) = broker.resume_human_approved_action(
+    let decision = match broker.resume_human_approved_action(
         AuthorizationEvaluation {
             evaluation_id: correlation.evaluation,
             previous_evaluation_id: correlation.previous_evaluation,
@@ -704,8 +708,24 @@ pub(crate) async fn resume_approved(
         intent,
         &authority,
         &correlation.resolution_id,
-    ) else {
-        return;
+    ) {
+        Ok(decision) => decision,
+        Err(error) => {
+            tracing::warn!(
+                backup_id = %backup_id,
+                %error,
+                "Reprise d'autorisation humaine de sauvegarde refusée par le courtier"
+            );
+            return;
+        }
     };
-    let _ = execute_backup_authorized(state, record, activity, broker, authority, decision).await;
+    if execute_backup_authorized(state, record, activity, broker, authority, decision)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            backup_id = %backup_id,
+            "Exécution de la sauvegarde approuvée interrompue"
+        );
+    }
 }

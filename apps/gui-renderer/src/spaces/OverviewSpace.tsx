@@ -7,6 +7,8 @@ import { Icon } from "../components/Icons";
 import { ShellIcon } from "../components/ShellIcon";
 import { Skeleton } from "../components/Skeleton";
 import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
+import { CapacityGaugeChart } from "../components/charts/CapacityGaugeChart";
+import { OverviewActivityChart } from "../components/charts/OverviewActivityChart";
 import type { GuidedResumeTarget } from "../components/workflows/guidedSetupViews";
 import { navigationTargetFromEvent, type NavigationTarget } from "../ipc/navigationTarget";
 import { decodeDaemonOverview } from "../ipc/connectedProjections";
@@ -154,6 +156,24 @@ export function OverviewSpace({
     internalFocusReq && (!focusRequest || internalFocusReq.nonce >= focusRequest.nonce)
       ? internalFocusReq
       : focusRequest;
+  const effectiveDaemon = daemonStatus ?? internalDaemonRead;
+  const effectiveDaemonData =
+    effectiveDaemon.state === "ready"
+      ? effectiveDaemon.data
+      : (effectiveDaemon.previousData ?? null);
+  const qualifiedModelsCount =
+    profilesData !== null
+      ? profilesData.filter((p) => p.qualification === "qualified" || p.qualification === "ready")
+          .length
+      : 0;
+  const totalModelsCount = profilesData?.length ?? 0;
+  const configuredPoolLimit =
+    displayedOverview?.configuredLimit ?? effectiveDaemonData?.configuredLimit ?? 5;
+  const hardPoolLimit = displayedOverview?.hardMaxLimit ?? effectiveDaemonData?.hardMaxLimit ?? 50;
+  const activePoolSlots =
+    displayedOverview?.activeSlots ?? effectiveDaemonData?.activeSlots ?? null;
+  const controlReserveSlots = effectiveDaemonData?.controlReserve ?? null;
+
   const stats = displayedOverview
     ? [
         {
@@ -389,6 +409,37 @@ export function OverviewSpace({
                   Derniers compteurs lus · périmés
                 </p>
               ) : null}
+              <div className="ui-analytics-grid" aria-label="Visualisations d’activité et capacité">
+                <OverviewActivityChart
+                  data={[
+                    { label: "Projets", count: displayedOverview.projectsCount, tone: "primary" },
+                    {
+                      label: "Objectifs",
+                      count: displayedOverview.activeGoalsCount,
+                      tone: "indigo",
+                    },
+                    {
+                      label: "Missions",
+                      count: displayedOverview.activeMissionsCount,
+                      tone: "success",
+                    },
+                    {
+                      label: "Exécutions",
+                      count: displayedOverview.activeRunsCount,
+                      tone: "amber",
+                    },
+                  ]}
+                  qualifiedModels={qualifiedModelsCount}
+                  totalModels={totalModelsCount}
+                />
+                <CapacityGaugeChart
+                  activeSlots={activePoolSlots}
+                  configuredLimit={configuredPoolLimit}
+                  hardMaxLimit={hardPoolLimit}
+                  controlReservedUnits={controlReserveSlots}
+                  compact
+                />
+              </div>
             </section>
           ) : !counterError ? (
             <Skeleton variant="inline" label="Chargement des indicateurs…" />

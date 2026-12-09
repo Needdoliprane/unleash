@@ -24,7 +24,9 @@ use crate::anthropic_transport::ANTHROPIC_VERSION;
 use crate::gemini::{GeminiOutcome, GeminiStream};
 use crate::openai::{OpenAiOutcome, OpenAiStream};
 use crate::provider_answer::{ProviderAnswer, ProviderRefusal, classify_provider_answer};
-use crate::transport::{RetryAfter, https_client_builder, parse_retry_after};
+use crate::transport::{
+    RetryAfter, https_client_builder, is_allowed_gemini_query, parse_retry_after,
+};
 
 use super::ProbeTlsRoots;
 
@@ -69,6 +71,8 @@ pub(super) struct FrozenExchange<'a> {
     pub(super) body: &'a [u8],
     /// En-tête d'authentification du dialecte, marqué sensible.
     pub(super) credential: HeaderValue,
+    /// En-tête d'authentification personnalisé optionnel (`ProviderAuthentication::CustomHeader`).
+    pub(super) custom_auth_header: Option<&'a str>,
     /// Délai d'établissement de la connexion, en millisecondes.
     pub(super) connect_ms: u64,
     /// Délai de l'échange entier, en millisecondes.
@@ -87,6 +91,7 @@ pub(super) async fn exchange(
         dialect,
         body,
         credential,
+        custom_auth_header,
         connect_ms,
         total_ms,
     } = frozen;
@@ -101,18 +106,32 @@ pub(super) async fn exchange(
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
-    let request = match dialect {
-        RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
-            request.header(reqwest::header::AUTHORIZATION, credential)
+    let request = if let Some(header_name) = custom_auth_header {
+        if dialect == RemoteProbeDialect::GoogleGeminiNative && !is_allowed_gemini_query(url) {
+            return Err(ExchangeFailure::Unknown);
         }
-        RemoteProbeDialect::AnthropicMessages => request
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("x-api-key", credential),
-        RemoteProbeDialect::GoogleGeminiNative => {
-            if url.query().is_some_and(|q| q.contains("key=")) {
-                return Err(ExchangeFailure::Unknown);
+        let name = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| ExchangeFailure::Unknown)?;
+        let req = if dialect == RemoteProbeDialect::AnthropicMessages {
+            request.header("anthropic-version", ANTHROPIC_VERSION)
+        } else {
+            request
+        };
+        req.header(name, credential)
+    } else {
+        match dialect {
+            RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
+                request.header(reqwest::header::AUTHORIZATION, credential)
             }
-            request.header("x-goog-api-key", credential)
+            RemoteProbeDialect::AnthropicMessages => request
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("x-api-key", credential),
+            RemoteProbeDialect::GoogleGeminiNative => {
+                if !is_allowed_gemini_query(url) {
+                    return Err(ExchangeFailure::Unknown);
+                }
+                request.header("x-goog-api-key", credential)
+            }
         }
     };
     // Une redirection n'est jamais suivie : le client la refuse et son issue reste inconnue.

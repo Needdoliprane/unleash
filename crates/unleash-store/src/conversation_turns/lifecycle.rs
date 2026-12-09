@@ -325,11 +325,18 @@ pub(crate) fn finish_tx(
     } else {
         "failed"
     };
-    let reason = if terminal == "failed"
-        && transport_success
-        && observed.as_ref().is_some_and(|o| o.terminal == "truncated")
-    {
-        "conversation_output_truncated"
+    let reason = if terminal == "failed" && transport_success {
+        match observed.as_ref().map(|o| o.terminal.as_str()) {
+            Some("truncated") => "conversation_output_truncated",
+            Some("refusal") => "conversation_model_refusal",
+            Some("invalid_contract") => "conversation_invalid_contract",
+            _ if reason == "conversation_finished" => "conversation_execution_failed",
+            _ => reason,
+        }
+    } else if terminal == "outcome_unknown" && reason == "conversation_finished" {
+        "conversation_outcome_unknown"
+    } else if terminal == "failed" && reason == "conversation_finished" {
+        "conversation_execution_failed"
     } else {
         reason
     };

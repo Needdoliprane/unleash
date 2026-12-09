@@ -149,8 +149,15 @@ def test_e2e_10_cli_and_dev_seed() -> None:
         stderr=subprocess.PIPE,
     )
     seed_json = json.loads(seed_out)
-    assert seed_json.get("status") in ("seeded", "already_seeded", "ok") or "steps" in seed_json or "projects" in seed_json or seed_json, seed_out[:300]
-    print(f"[PASS] E2E-10: Live CLI (status/health/project list) on UDS 0600 (network_mode=none) + `unleash dev seed` OK")
+    assert seed_json.get("dataset") == "unleash-dev-seed-v1", seed_out[:300]
+    assert seed_json.get("mode") in ("seeded", "replayed", "resumed"), seed_out[:300]
+    assert isinstance(seed_json.get("steps"), list) and len(seed_json["steps"]) >= 1, seed_out[:300]
+    fixture = seed_json.get("fixture")
+    assert isinstance(fixture, dict) and bool(fixture.get("commit")), seed_out[:300]
+    print(
+        f"[PASS] E2E-10: Live CLI (status/health/project list) on UDS 0600 (network_mode=none) + "
+        f"`unleash dev seed` OK (dataset={seed_json['dataset']}, mode={seed_json['mode']}, steps={len(seed_json['steps'])})"
+    )
 
 
 def test_e2e_11_business_workflow_and_sse_resume(ssl_ctx: ssl.SSLContext, users: dict[str, str]) -> None:
@@ -307,9 +314,16 @@ def test_e2e_11_business_workflow_and_sse_resume(ssl_ctx: ssl.SSLContext, users:
                     first_event_id = line[4:].strip()
                     break
         assert first_event_id and ":" in first_event_id, f"Missing SSE id cursor: {first_event_id!r}"
+        first_stream_id, first_seq_raw = first_event_id.rsplit(":", 1)
+        first_seq = int(first_seq_raw)
 
+        p2 = str(uuid.uuid4())
+        p2_name = f"e2e-resume-proj-{p2[:8]}"
         resumed_chunks: list[str] = []
+        resumed_frames: list[dict] = []
         resumed_ready = threading.Event()
+        resumed_event_seen = threading.Event()
+        resumed_stop = threading.Event()
 
         def resume_reader():
             req2 = urllib.request.Request(
@@ -322,39 +336,57 @@ def test_e2e_11_business_workflow_and_sse_resume(ssl_ctx: ssl.SSLContext, users:
                 },
                 method="GET",
             )
-            with opener.open(req2, timeout=10) as resp2:
+            with opener.open(req2, timeout=15) as resp2:
                 assert resp2.status == 200
                 resumed_ready.set()
-                for _ in range(30):
-                    line = resp2.readline().decode("utf-8", errors="replace")
-                    if not line:
+                while not resumed_stop.is_set():
+                    raw_line = resp2.readline()
+                    if not raw_line:
                         break
+                    line = raw_line.decode("utf-8", errors="replace")
                     resumed_chunks.append(line)
-                    if "e2e-resume-proj-" in "".join(resumed_chunks) or '"kind":"events"' in "".join(resumed_chunks) or '"kind":"resync_required"' in "".join(resumed_chunks) or '"kind":"snapshot_loaded"' in "".join(resumed_chunks):
-                        if len(resumed_chunks) >= 3:
-                            break
+                    if line.startswith("data: "):
+                        frame = json.loads(line[6:].strip())
+                        resumed_frames.append(frame)
+                        if frame.get("kind") == "events":
+                            encoded = json.dumps(frame)
+                            if p2 in encoded or p2_name in encoded:
+                                resumed_event_seen.set()
+                                break
 
         t_res = threading.Thread(target=resume_reader, daemon=True)
         t_res.start()
         assert resumed_ready.wait(timeout=10), "SSE Last-Event-ID stream did not open"
 
         # Trigger a mutation so incremental event is pushed on the resumed stream
-        p2 = str(uuid.uuid4())
         st2, _, b2 = command_op(
             opener,
             csrf,
             "CreateProject",
             aggregate_id=p2,
             expected_revision=0,
-            payload={"name": f"e2e-resume-proj-{p2[:8]}", "weight": 1},
+            payload={"name": p2_name, "weight": 1},
         )
         assert st2 == 200, (st2, b2[:200])
-        t_res.join(timeout=6)
-        joined_res = "".join(resumed_chunks)
-        assert "data: " in joined_res, f"No SSE data on resumed stream: {joined_res[:300]!r}"
+        assert resumed_event_seen.wait(timeout=8), (
+            f"Incremental SSE event for {p2} not received on resumed stream! frames={resumed_frames!r}"
+        )
+        resumed_stop.set()
+        t_res.join(timeout=5)
+        assert not any(f.get("kind") == "snapshot_loaded" for f in resumed_frames), (
+            f"Last-Event-ID unexpectedly fell back to snapshot_loaded: {resumed_frames!r}"
+        )
+        matching_events = [
+            f for f in resumed_frames
+            if f.get("kind") == "events" and (p2 in json.dumps(f) or p2_name in json.dumps(f))
+        ]
+        assert matching_events, f"Missing incremental events frame on resumed SSE: {resumed_frames!r}"
+        resumed_cursor = matching_events[0]["cursor"]
+        assert resumed_cursor["stream_id"] == first_stream_id, (first_stream_id, resumed_cursor)
+        assert int(resumed_cursor["sequence"]) > first_seq, (first_seq, resumed_cursor)
         print(
             f"[PASS] E2E-11: Live Workflow v1.1 (draft->validate->publish {wf_id[:8]}) + "
-            f"ListWorkflows/Runs/Automations/GuardHealth + SSE Last-Event-ID ({first_event_id}) resume OK"
+            f"ListWorkflows/Runs/Automations/GuardHealth + SSE Last-Event-ID ({first_event_id} -> seq {resumed_cursor['sequence']}) resume OK"
         )
     finally:
         # Clean logout so session table stays tidy

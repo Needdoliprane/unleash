@@ -1380,6 +1380,7 @@ export function App({
                               refreshSignal={connectedAttempt}
                             />
                             <AgentTreePanel
+                              compact
                               agents={effectiveAgents}
                               pool={effectivePool}
                               loading={

@@ -203,6 +203,17 @@ impl IpcConnection {
         self.effective_max_frame_bytes
     }
 
+    /// Vérifie sans bloquer si la connexion Unix mise en cache a déjà été fermée par le pair
+    /// (ou présente des octets résiduels inattendus sur un canal requête/réponse au repos).
+    #[must_use]
+    pub fn is_peer_closed(&self) -> bool {
+        let mut probe = [0_u8; 1];
+        match self.stream.try_read(&mut probe) {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
+            Ok(_) | Err(_) => true,
+        }
+    }
+
     /// Envoie une trame JSON typée sur le socket avec vérification stricte de taille `<= 8 MiB`.
     ///
     /// # Sûreté à l'annulation

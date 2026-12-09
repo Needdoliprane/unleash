@@ -27,7 +27,10 @@ use unleash_protocol::provider_probe::{
 use zeroize::Zeroizing;
 
 use crate::provider_answer::{ModelDivergence, RefusedByProvider};
-use crate::transport::{BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError};
+use crate::transport::{
+    BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError, is_allowed_gemini_query,
+    is_safe_gemini_stream_path, is_safe_prefixed_route,
+};
 
 use exchange::{ExchangeFailure, Exchanged, FrozenExchange, exchange};
 
@@ -84,6 +87,7 @@ pub struct FrozenProbeRequest {
     body_digest: Sha256Digest,
     dialect: RemoteProbeDialect,
     secret_ref: SecretRef,
+    custom_auth_header: Option<String>,
     connect_ms: u64,
     total_ms: u64,
     digest: Sha256Digest,
@@ -115,14 +119,23 @@ impl FrozenProbeRequest {
         } = admitted;
         let url =
             reqwest::Url::parse(&placement.endpoint).map_err(|_| TransportError::InvalidRequest)?;
+        let route_ok = match dialect {
+            RemoteProbeDialect::GoogleGeminiNative => {
+                is_safe_gemini_stream_path(url.path()) && is_allowed_gemini_query(&url)
+            }
+            RemoteProbeDialect::OpenaiResponses
+            | RemoteProbeDialect::AnthropicMessages
+            | RemoteProbeDialect::OpenaiChatCompletions => {
+                is_safe_prefixed_route(url.path(), dialect.route()) && url.query().is_none()
+            }
+        };
         if url.scheme() != "https"
             || url.host_str() != Some(host)
             || host != placement.host
             || url.port_or_known_default() != Some(placement.port)
-            || url.path() != dialect.route()
+            || !route_ok
             || !url.username().is_empty()
             || url.password().is_some()
-            || url.query().is_some()
             || url.fragment().is_some()
             || provider.trim().is_empty()
             || model.trim().is_empty()
@@ -158,10 +171,32 @@ impl FrozenProbeRequest {
             body_digest,
             dialect,
             secret_ref,
+            custom_auth_header: None,
             connect_ms: limits.connect_ms,
             total_ms: limits.total_ms,
             digest,
         })
+    }
+
+    /// Configure an explicit custom HTTP header name (`ProviderAuthentication::CustomHeader`)
+    /// so the secret is transmitted verbatim in that header instead of `Authorization: Bearer`.
+    ///
+    /// # Errors
+    /// Rejects empty, oversized, or syntactically invalid HTTP header names.
+    pub fn with_custom_auth_header(
+        mut self,
+        header_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let name = header_name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || reqwest::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err()
+        {
+            return Err(TransportError::InvalidRequest);
+        }
+        self.custom_auth_header = Some(trimmed.to_owned());
+        Ok(self)
     }
 
     /// Digest binding the native request, the placement and the durable admission.
@@ -511,12 +546,16 @@ impl ProbeExecutor<'_> {
 
     /// En-tête d'authentification du dialecte, marqué sensible ; jamais journalisé.
     fn credential(&self, secret: &ResolvedSecret) -> Option<reqwest::header::HeaderValue> {
-        let value = Zeroizing::new(match self.request.dialect {
-            RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
-                format!("Bearer {}", secret.expose_for_transport())
-            }
-            RemoteProbeDialect::AnthropicMessages | RemoteProbeDialect::GoogleGeminiNative => {
-                secret.expose_for_transport().to_owned()
+        let value = Zeroizing::new(if self.request.custom_auth_header.is_some() {
+            secret.expose_for_transport().to_owned()
+        } else {
+            match self.request.dialect {
+                RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
+                    format!("Bearer {}", secret.expose_for_transport())
+                }
+                RemoteProbeDialect::AnthropicMessages | RemoteProbeDialect::GoogleGeminiNative => {
+                    secret.expose_for_transport().to_owned()
+                }
             }
         });
         let mut credential = reqwest::header::HeaderValue::from_str(value.as_str()).ok()?;
@@ -624,6 +663,7 @@ impl ProbeExecutor<'_> {
                     dialect: self.request.dialect,
                     body: &self.request.body,
                     credential,
+                    custom_auth_header: self.request.custom_auth_header.as_deref(),
                     connect_ms: self.request.connect_ms,
                     total_ms: self.request.total_ms,
                 },

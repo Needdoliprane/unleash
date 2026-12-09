@@ -497,6 +497,18 @@ pub struct GuardApprovalResolution {
     pub approval_digest: Sha256Digest,
 }
 
+/// Corrélation cryptographique `approval_v1` renvoyée par AI-Guard lors de la Phase 1 (`RequireApproval`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardApprovalCorrelation {
+    /// Identifiant déterministe de demande d'approbation (`unleash.approval_v1.request`).
+    pub approval_request_id: String,
+    /// Empreinte canonique (`sha256:...`) calculée par AI-Guard et exigée en Phase 2.
+    pub approval_digest: Sha256Digest,
+    /// Date d'expiration UTC de la corrélation d'approbation.
+    pub expires_at_ms: TimestampMs,
+}
+
 /// Requête complète d'évaluation d'une action transmise à [`GuardPort::evaluate_action`] (`ai-guard.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -799,5 +811,13 @@ pub trait GuardPort: Send + Sync {
                 protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
             })
         })
+    }
+
+    /// Retourne la corrélation `approval_v1` renvoyée par AI-Guard pour une décision `RequireApproval` donnée.
+    fn lookup_approval_correlation(
+        &self,
+        _decision_ref: &GuardDecisionRef,
+    ) -> Option<GuardApprovalCorrelation> {
+        None
     }
 }

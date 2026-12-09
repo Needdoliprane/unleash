@@ -2,11 +2,13 @@
 //! Configuration validée et client HTTP durci de l'adaptateur AI-Guard (`REQ-SEC-003`, `REQ-SEC-008`).
 
 use core::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 use unleash_action_broker::{DEFAULT_EVALUATE_TIMEOUT_MS, GuardMappingProfile};
+use unleash_protocol::is_forbidden_remote_ip;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -591,12 +593,17 @@ impl GuardAdapterConfig {
 
     pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, GuardAdapterError> {
         self.validate()?;
+        let is_https = self.endpoint.scheme() == "https";
         let mut builder = reqwest::Client::builder()
             .tls_backend_rustls()
-            .https_only(self.endpoint.scheme() == "https")
+            .https_only(is_https)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .dns_resolver(Arc::new(GuardDnsResolver {
+                require_loopback: !is_https,
+            }))
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.timeout)
             .timeout(self.timeout);
@@ -624,6 +631,57 @@ impl GuardAdapterConfig {
             .map_err(|_| GuardAdapterError::InvalidConfig {
                 reason: String::from("échec de construction du client HTTP TLS rustls"),
             })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GuardDnsResolver {
+    require_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for GuardDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let require_loopback = self.require_loopback;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<SocketAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((trimmed, 0)).await?.collect()
+            };
+            if candidates.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "AI-Guard endpoint DNS resolution returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if require_loopback
+                && candidates
+                    .iter()
+                    .any(|addr| !addr.ip().to_canonical().is_loopback())
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "HTTP loopback AI-Guard endpoint resolved to a non-loopback address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let allowed: Vec<SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| !is_forbidden_remote_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AI-Guard endpoint resolved to a forbidden IMDS/link-local/unspecified IP",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
     }
 }
 
@@ -705,6 +763,16 @@ fn validate_parsed_url(url: &Url, allow_loopback_http: bool) -> Result<(), Guard
             reason: String::from("port TCP 0 interdit dans l'endpoint AI-Guard"),
         });
     }
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<IpAddr>()
+        && is_forbidden_remote_ip(ip)
+    {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from(
+                "adresse IP link-local/IMDS, non spécifiée ou multicast interdite dans l'endpoint AI-Guard",
+            ),
+        });
+    }
 
     match url.scheme() {
         "https" => Ok(()),
@@ -740,6 +808,13 @@ mod tests {
         assert!(GuardAdapterConfig::new("https://guard.internal?a=1").is_err());
         assert!(GuardAdapterConfig::new("https://guard.internal:0").is_err());
         assert!(GuardAdapterConfig::new("unix:///tmp/guard.sock").is_err());
+        // SSRF / IMDS / link-local / unspecified / multicast literal IPs MUST be rejected fail-closed.
+        assert!(GuardAdapterConfig::new("https://169.254.169.254:443").is_err());
+        assert!(GuardAdapterConfig::new("https://[fe80::1]:443").is_err());
+        assert!(GuardAdapterConfig::new("https://[::ffff:169.254.169.254]:443").is_err());
+        assert!(GuardAdapterConfig::new("https://0.0.0.0:443").is_err());
+        assert!(GuardAdapterConfig::new("https://[::]:443").is_err());
+        assert!(GuardAdapterConfig::new("https://224.0.0.1:443").is_err());
     }
 
     #[test]

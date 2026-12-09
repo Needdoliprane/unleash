@@ -291,13 +291,17 @@ pub fn validate_endpoint_url_for_placement(
             reason: String::from("userinfo ou fragment interdit dans l'endpoint"),
         });
     }
-    if url
-        .query_pairs()
-        .any(|(k, _)| k.eq_ignore_ascii_case("key") || k.eq_ignore_ascii_case("api_key"))
-    {
+    if url.query_pairs().any(|(k, _)| {
+        k.eq_ignore_ascii_case("key")
+            || k.eq_ignore_ascii_case("api_key")
+            || k.eq_ignore_ascii_case("access_token")
+            || k.eq_ignore_ascii_case("token")
+            || k.eq_ignore_ascii_case("secret")
+            || k.eq_ignore_ascii_case("x-goog-api-key")
+    }) {
         return Err(TlsTransportError::InvalidUrl {
             reason: String::from(
-                "paramètre secret (?key= / ?api_key=) interdit dans l'URL (INV-052)",
+                "paramètre secret (?key= / ?api_key= / ?token= / ?access_token=) interdit dans l'URL (INV-052)",
             ),
         });
     }
@@ -341,6 +345,7 @@ pub fn build_provider_http_client(
     let mut builder = Client::builder()
         .tls_backend_rustls()
         .https_only(https_only)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -352,50 +357,7 @@ pub fn build_provider_http_client(
         .timeout(security.request_timeout);
 
     if let Some(tls) = &security.tls {
-        if let Some(ca_path) = &tls.ca_cert_file {
-            let ca_pem = read_bounded_pem_file(ca_path, "ca_cert_file", false)?;
-            let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|_| {
-                TlsTransportError::InvalidPemFile {
-                    role: "ca_cert_file",
-                    reason: String::from("bundle PEM de certificats invalide"),
-                }
-            })?;
-            if certs.is_empty() {
-                return Err(TlsTransportError::InvalidPemFile {
-                    role: "ca_cert_file",
-                    reason: String::from("aucun certificat trouvé dans le bundle PEM"),
-                });
-            }
-            builder = builder.tls_certs_only(certs);
-        }
-        match (&tls.client_cert_file, &tls.client_key_file) {
-            (Some(cert_path), Some(key_path)) => {
-                let cert_pem = read_bounded_pem_file(cert_path, "client_cert_file", false)?;
-                let key_pem = read_bounded_pem_file(key_path, "client_key_file", true)?;
-                let mut combined = Zeroizing::new(Vec::with_capacity(
-                    cert_pem
-                        .len()
-                        .saturating_add(key_pem.len())
-                        .saturating_add(2),
-                ));
-                combined.extend_from_slice(&cert_pem);
-                if !combined.ends_with(b"\n") {
-                    combined.push(b'\n');
-                }
-                combined.extend_from_slice(&key_pem);
-                let identity = Identity::from_pem(&combined).map_err(|_| {
-                    TlsTransportError::InvalidPemFile {
-                        role: "client_cert_file+client_key_file",
-                        reason: String::from("paire PEM certificat/clé mTLS invalide"),
-                    }
-                })?;
-                builder = builder.identity(identity);
-            }
-            (None, None) => {}
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(TlsTransportError::IncompleteMtlsPair);
-            }
-        }
+        builder = apply_provider_tls_to_builder(builder, tls)?;
     }
 
     if !security.extra_headers.is_empty() {
@@ -427,6 +389,58 @@ pub fn build_provider_http_client(
     builder
         .build()
         .map_err(|_| TlsTransportError::ClientBuildFailed)
+}
+
+/// Applique la configuration PEM (AC privée épinglée + identité mTLS `0600`/`0400`) à un
+/// [`reqwest::ClientBuilder`] sans jamais désactiver la vérification TLS.
+pub(crate) fn apply_provider_tls_to_builder(
+    mut builder: reqwest::ClientBuilder,
+    tls: &ProviderTlsConfig,
+) -> Result<reqwest::ClientBuilder, TlsTransportError> {
+    if let Some(ca_path) = &tls.ca_cert_file {
+        let ca_pem = read_bounded_pem_file(ca_path, "ca_cert_file", false)?;
+        let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|_| {
+            TlsTransportError::InvalidPemFile {
+                role: "ca_cert_file",
+                reason: String::from("bundle PEM de certificats invalide"),
+            }
+        })?;
+        if certs.is_empty() {
+            return Err(TlsTransportError::InvalidPemFile {
+                role: "ca_cert_file",
+                reason: String::from("aucun certificat trouvé dans le bundle PEM"),
+            });
+        }
+        builder = builder.tls_certs_only(certs);
+    }
+    match (&tls.client_cert_file, &tls.client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = read_bounded_pem_file(cert_path, "client_cert_file", false)?;
+            let key_pem = read_bounded_pem_file(key_path, "client_key_file", true)?;
+            let mut combined = Zeroizing::new(Vec::with_capacity(
+                cert_pem
+                    .len()
+                    .saturating_add(key_pem.len())
+                    .saturating_add(2),
+            ));
+            combined.extend_from_slice(&cert_pem);
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(&key_pem);
+            let identity =
+                Identity::from_pem(&combined).map_err(|_| TlsTransportError::InvalidPemFile {
+                    role: "client_cert_file+client_key_file",
+                    reason: String::from("paire PEM certificat/clé mTLS invalide"),
+                })?;
+            builder = builder.identity(identity);
+        }
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(TlsTransportError::IncompleteMtlsPair);
+        }
+    }
+    Ok(builder)
 }
 
 async fn read_bounded_body(
@@ -469,7 +483,8 @@ pub async fn discover_openai_models(
     let client = build_provider_http_client(security)?;
     let mut req = client.get(url).header(ACCEPT, "application/json");
     if let Some(token) = bearer_token {
-        let mut hv = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+        let bearer = Zeroizing::new(format!("Bearer {token}"));
+        let mut hv = HeaderValue::from_str(bearer.as_str()).map_err(|_| {
             TlsTransportError::InvalidHeader {
                 reason: String::from("jeton Bearer invalide"),
             }
@@ -508,6 +523,13 @@ pub async fn discover_gemini_models(
     auth: GeminiInventoryAuth<'_>,
 ) -> Result<GeminiModelsInventory, TlsTransportError> {
     let url = validate_endpoint_url_for_placement(models_url, security.placement)?;
+    if url.query().is_some() {
+        return Err(TlsTransportError::InvalidUrl {
+            reason: String::from(
+                "chaîne de requête interdite sur l'inventaire Google Gemini (INV-052)",
+            ),
+        });
+    }
     let client = build_provider_http_client(security)?;
     let mut req = client.get(url).header(ACCEPT, "application/json");
     match auth {
@@ -520,7 +542,8 @@ pub async fn discover_gemini_models(
             req = req.header("x-goog-api-key", hv);
         }
         GeminiInventoryAuth::VertexBearer(token) => {
-            let mut hv = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            let bearer = Zeroizing::new(format!("Bearer {token}"));
+            let mut hv = HeaderValue::from_str(bearer.as_str()).map_err(|_| {
                 TlsTransportError::InvalidHeader {
                     reason: String::from("jeton Bearer Vertex invalide"),
                 }
@@ -539,4 +562,27 @@ pub async fn discover_gemini_models(
     }
     let bytes = read_bounded_body(resp, MAX_INVENTORY_LIST_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(|_| TlsTransportError::InventoryRejected { status: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_endpoint_url_blocks_all_secret_query_parameters_case_insensitively() {
+        for bad in [
+            "https://generativelanguage.googleapis.com/v1beta/models?key=AIzaFake",
+            "https://generativelanguage.googleapis.com/v1beta/models?KEY=AIzaFake",
+            "https://api.example.com/v1/models?api_key=sk-test",
+            "https://api.example.com/v1/models?access_token=ya29.fake",
+            "https://api.example.com/v1/models?TOKEN=secret",
+            "https://api.example.com/v1/models?secret=topsecret",
+            "https://generativelanguage.googleapis.com/v1beta/models?x-goog-api-key=AIzaFake",
+        ] {
+            assert!(
+                validate_endpoint_url_for_placement(bad, PlacementClass::ExternalCloud).is_err(),
+                "secret-bearing query URL MUST be rejected: {bad}"
+            );
+        }
+    }
 }

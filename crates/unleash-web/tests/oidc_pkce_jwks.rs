@@ -28,6 +28,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -92,6 +93,8 @@ struct TokenBehavior {
     override_exp: Option<i64>,
     override_iat: ClaimOverride,
     sub: String,
+    name: Option<String>,
+    preferred_username: Option<String>,
     email: Option<String>,
     email_verified: Option<Value>,
     id_roles: Vec<String>,
@@ -113,6 +116,8 @@ impl Default for TokenBehavior {
             override_exp: None,
             override_iat: ClaimOverride::Default,
             sub: String::from("user-42"),
+            name: None,
+            preferred_username: None,
             email: Some(String::from("operator@example.com")),
             email_verified: Some(json!(true)),
             id_roles: Vec::new(),
@@ -144,6 +149,8 @@ struct OidcIdpState {
     behavior: Mutex<TokenBehavior>,
     last_id_token: Mutex<Option<String>>,
     last_access_token: Mutex<Option<String>>,
+    token_exchange_calls: AtomicUsize,
+    advertise_iss_param_supported: AtomicBool,
 }
 
 struct LocalHttpsIdp {
@@ -249,6 +256,8 @@ impl LocalHttpsIdp {
             behavior: Mutex::new(TokenBehavior::default()),
             last_id_token: Mutex::new(None),
             last_access_token: Mutex::new(None),
+            token_exchange_calls: AtomicUsize::new(0),
+            advertise_iss_param_supported: AtomicBool::new(false),
         });
 
         let bg = Arc::clone(&state);
@@ -439,21 +448,23 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
     match (method, path.as_str()) {
         (Method::GET, "/realms/test/.well-known/openid-configuration") => {
             let base = &state.issuer;
-            idp_json(
-                StatusCode::OK,
-                &json!({
-                    "issuer": base,
-                    "authorization_endpoint": format!("{base}/protocol/openid-connect/auth"),
-                    "token_endpoint": format!("{base}/protocol/openid-connect/token"),
-                    "jwks_uri": format!("{base}/protocol/openid-connect/certs"),
-                    "end_session_endpoint": format!("{base}/protocol/openid-connect/logout")
-                }),
-            )
+            let mut doc = json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/protocol/openid-connect/auth"),
+                "token_endpoint": format!("{base}/protocol/openid-connect/token"),
+                "jwks_uri": format!("{base}/protocol/openid-connect/certs"),
+                "end_session_endpoint": format!("{base}/protocol/openid-connect/logout")
+            });
+            if state.advertise_iss_param_supported.load(Ordering::Relaxed) {
+                doc["authorization_response_iss_parameter_supported"] = json!(true);
+            }
+            idp_json(StatusCode::OK, &doc)
         }
         (Method::GET, "/realms/test/protocol/openid-connect/certs") => {
             idp_json(StatusCode::OK, &state.jwks_json)
         }
         (Method::POST, "/realms/test/protocol/openid-connect/token") => {
+            state.token_exchange_calls.fetch_add(1, Ordering::Relaxed);
             let bytes = req
                 .into_body()
                 .collect()
@@ -550,6 +561,12 @@ async fn handle_idp(req: Request<Incoming>, state: Arc<OidcIdpState>) -> Respons
                     id_claims["iat"] = val.clone();
                 }
                 ClaimOverride::Omit => {}
+            }
+            if let Some(ref full_name) = behavior.name {
+                id_claims["name"] = json!(full_name);
+            }
+            if let Some(ref pref) = behavior.preferred_username {
+                id_claims["preferred_username"] = json!(pref);
             }
             if let Some(ref em) = behavior.email {
                 id_claims["email"] = json!(em);
@@ -1263,6 +1280,283 @@ async fn t_adr27_m3_oidc_login_flood_rate_limited_per_ip_without_blocking_other_
         .expect("legit callback");
     assert_eq!(legit_cb.status(), 302);
     assert!(extract_set_cookie_pair(&legit_cb, SECURE_SESSION_COOKIE_NAME).is_some());
+
+    let _ = idp.addr;
+    server.shutdown().await;
+}
+
+// F-SEC-03 (RFC 9207 `iss` avant échange de jeton) & P0-UI-02 (page HTML OVPT sur 403/401 navigateur)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_sec03_and_ui02_oidc_rfc9207_iss_and_browser_html_error_page() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4004));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-sec03";
+    let client_secret = "secret-sec03-test";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+    idp.state
+        .advertise_iss_param_supported
+        .store(true, Ordering::Relaxed);
+
+    let secret_dir = local_test_dir("oidc-sec03-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                allowed_subjects: Vec::new(),
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // 1. Callback avec `iss` discordant -> 401 AVANT tout appel à token_endpoint (0 échange).
+    let login1 = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("login1");
+    assert_eq!(login1.status(), 302);
+    let (tx1, _) =
+        extract_set_cookie_pair(&login1, SECURE_OIDC_TX_COOKIE_NAME).expect("tx1 cookie");
+    let loc1 = login1
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("loc1")
+        .to_owned();
+    let (code1, state1) = idp.mint_authorization_code(&loc1);
+    let before_calls = idp.state.token_exchange_calls.load(Ordering::Relaxed);
+    let bad_iss = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code1}&state={state1}&iss=https%3A%2F%2Fevil.example%2Frealms%2Faifm"
+        ))
+        .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx1}"))
+        .send()
+        .await
+        .expect("bad iss callback");
+    assert_eq!(bad_iss.status(), 401);
+    assert_eq!(
+        idp.state.token_exchange_calls.load(Ordering::Relaxed),
+        before_calls,
+        "RFC 9207: mismatched `iss` MUST fail before calling token_endpoint!"
+    );
+
+    // 2. Discovery annonce authorization_response_iss_parameter_supported=true -> callback SANS `iss` refusé 401 (0 échange).
+    let login2 = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("login2");
+    let (tx2, _) =
+        extract_set_cookie_pair(&login2, SECURE_OIDC_TX_COOKIE_NAME).expect("tx2 cookie");
+    let loc2 = login2
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("loc2")
+        .to_owned();
+    let (code2, state2) = idp.mint_authorization_code(&loc2);
+    let missing_iss = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code2}&state={state2}"
+        ))
+        .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx2}"))
+        .send()
+        .await
+        .expect("missing iss callback");
+    assert_eq!(missing_iss.status(), 401);
+    assert_eq!(
+        idp.state.token_exchange_calls.load(Ordering::Relaxed),
+        before_calls,
+        "RFC 9207: missing `iss` when discovery advertises iss support MUST fail before token_endpoint!"
+    );
+
+    // 3. P0-UI-02: RBAC 403 avec Accept navigateur `text/html` -> HTML OVPT (status 403, CSP stricte, zéro <script>, lien /).
+    idp.set_behavior(TokenBehavior {
+        sub: String::from("viewer-no-role"),
+        access_realm_roles: vec![String::from("viewer")],
+        ..TokenBehavior::default()
+    });
+    let login3 = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("login3");
+    let (tx3, _) =
+        extract_set_cookie_pair(&login3, SECURE_OIDC_TX_COOKIE_NAME).expect("tx3 cookie");
+    let loc3 = login3
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("loc3")
+        .to_owned();
+    let (code3, state3) = idp.mint_authorization_code(&loc3);
+    let encoded_iss: String = url::form_urlencoded::byte_serialize(idp.issuer.as_bytes()).collect();
+    let html_403 = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code3}&state={state3}&iss={encoded_iss}"
+        ))
+        .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx3}"))
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .expect("html 403 callback");
+    assert_eq!(html_403.status(), 403);
+    let ct = html_403
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.starts_with("text/html"),
+        "browser Accept: text/html on callback 403 MUST return text/html, got {ct}"
+    );
+    let csp = html_403
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"),
+        "HTML error page CSP MUST remain strict: {csp}"
+    );
+    let html_body = html_403.text().await.expect("html body");
+    assert!(
+        html_body.contains("href=\"/\"") && !html_body.contains("<script"),
+        "HTML error page MUST provide link back to / and zero inline scripts: {html_body}"
+    );
+
+    // 4. Même 403 sans Accept: text/html (API / E2E) -> JSON conservé.
+    let login4 = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("login4");
+    let (tx4, _) =
+        extract_set_cookie_pair(&login4, SECURE_OIDC_TX_COOKIE_NAME).expect("tx4 cookie");
+    let loc4 = login4
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("loc4")
+        .to_owned();
+    let (code4, state4) = idp.mint_authorization_code(&loc4);
+    let json_403 = client
+        .get(format!(
+            "{web_base}/api/v1/auth/oidc/callback?code={code4}&state={state4}&iss={encoded_iss}"
+        ))
+        .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx4}"))
+        .header("accept", "*/*")
+        .send()
+        .await
+        .expect("json 403 callback");
+    assert_eq!(json_403.status(), 403);
+    let json_ct = json_403
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        json_ct.starts_with("application/json"),
+        "API client Accept: */* on callback 403 MUST preserve JSON, got {json_ct}"
+    );
+
+    // 5. P0-UI-01: OIDC `display_name` extraction priority (`name` -> `preferred_username` -> `email`)
+    //    while preserving `actor_label = oidc:<sub>` untouched.
+    for (name_claim, pref_claim, email_claim, expected_display) in [
+        (
+            Some("Louis Martin"),
+            Some("lmartin"),
+            Some("louis@ovpt.test"),
+            Some("Louis Martin"),
+        ),
+        (
+            None,
+            Some("unleash-operator"),
+            Some("operator@ovpt.test"),
+            Some("unleash-operator"),
+        ),
+        (
+            None,
+            None,
+            Some("operator@ovpt.test"),
+            Some("operator@ovpt.test"),
+        ),
+    ] {
+        idp.set_behavior(TokenBehavior {
+            sub: String::from("21eacd29-6fbf-4a76-b5fd-2bc000000001"),
+            name: name_claim.map(str::to_owned),
+            preferred_username: pref_claim.map(str::to_owned),
+            email: email_claim.map(str::to_owned),
+            access_realm_roles: vec![String::from("unleash-operator")],
+            ..TokenBehavior::default()
+        });
+        let login_dn = client
+            .get(format!("{web_base}/api/v1/auth/oidc/login"))
+            .send()
+            .await
+            .expect("login dn");
+        let (tx_dn, _) =
+            extract_set_cookie_pair(&login_dn, SECURE_OIDC_TX_COOKIE_NAME).expect("tx dn");
+        let loc_dn = login_dn
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .expect("loc dn")
+            .to_owned();
+        let (code_dn, state_dn) = idp.mint_authorization_code(&loc_dn);
+        let cb_dn = client
+            .get(format!(
+                "{web_base}/api/v1/auth/oidc/callback?code={code_dn}&state={state_dn}&iss={encoded_iss}"
+            ))
+            .header("cookie", format!("{SECURE_OIDC_TX_COOKIE_NAME}={tx_dn}"))
+            .send()
+            .await
+            .expect("cb dn");
+        assert_eq!(cb_dn.status(), 302);
+        let (sess_dn, _) =
+            extract_set_cookie_pair(&cb_dn, SECURE_SESSION_COOKIE_NAME).expect("sess dn");
+        let status_dn = client
+            .get(format!("{web_base}/api/v1/auth/status"))
+            .header("cookie", format!("{SECURE_SESSION_COOKIE_NAME}={sess_dn}"))
+            .send()
+            .await
+            .expect("status dn");
+        assert_eq!(status_dn.status(), 200);
+        let st: WebAuthStatus = recv_json(status_dn).await;
+        assert!(st.authenticated);
+        assert_eq!(
+            st.actor_label.as_deref(),
+            Some("oidc:21eacd29-6fbf-4a76-b5fd-2bc000000001")
+        );
+        assert_eq!(st.display_name.as_deref(), expected_display);
+    }
 
     let _ = idp.addr;
     server.shutdown().await;

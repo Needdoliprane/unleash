@@ -39,9 +39,19 @@
 }
 
 .chat-history-toggle {
-  inline-size: 44px;
-  flex: 0 0 44px;
+  inline-size: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 6px 12px;
+  border-radius: var(--radius-control);
   color: var(--color-text-secondary);
+}
+
+.chat-history-toggle svg {
+  flex-shrink: 0;
 }
 
 .chat-main {

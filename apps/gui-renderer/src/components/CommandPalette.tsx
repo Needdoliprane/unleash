@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCallback, useMemo, useState } from "react";
 import { Button, Dialog, Modal, ModalOverlay } from "react-aria-components";
+import { ArrowRight, Search } from "lucide-react";
 import { type Destination, destinations, destinationLabel } from "./ShellNavigation";
 import { ShellIcon } from "./ShellIcon";
+import { TechnicalDetails } from "./ui/TechnicalDetails";
 import { getSpaceDefinition, PARITY_GROUPS } from "../spaces/registry";
 import type { ThemeMode } from "../ipc/types";
 
@@ -21,6 +23,8 @@ export function CommandPalette({
     input?.focus();
   }, []);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
   const filteredPaletteGroups = useMemo(() => {
     const needle = paletteQuery.trim().toLowerCase().replace(/[éèê]/g, "e");
     if (!needle) {
@@ -36,20 +40,29 @@ export function CommandPalette({
         (group.id === "PAR-OVERVIEW-01" &&
           (needle.includes("creer projet") || needle.includes("nouveau projet")))
       );
-    }).slice(0, 15);
+    }).slice(0, 12);
   }, [paletteQuery]);
-  const visibleDestinations = destinations.filter((id) => {
-    if (id === "chat" || id === "automations" || id === "connectors")
-      return destinationLabel(id).toLowerCase().includes(paletteQuery.trim().toLowerCase());
-    const s = getSpaceDefinition(id);
-    const q = paletteQuery.trim().toLowerCase();
-    return (
-      !q ||
-      destinationLabel(id).toLowerCase().includes(q) ||
-      s.description.toLowerCase().includes(q) ||
-      s.parityGroupIds.some((id) => id.toLowerCase().includes(q))
-    );
-  });
+
+  const visibleDestinations = useMemo(
+    () =>
+      destinations.filter((id) => {
+        if (id === "chat" || id === "automations" || id === "connectors")
+          return destinationLabel(id).toLowerCase().includes(paletteQuery.trim().toLowerCase());
+        const s = getSpaceDefinition(id);
+        const q = paletteQuery.trim().toLowerCase();
+        return (
+          !q ||
+          destinationLabel(id).toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          s.parityGroupIds.some((pid) => pid.toLowerCase().includes(q))
+        );
+      }),
+    [paletteQuery],
+  );
+
+  const clampedIndex =
+    visibleDestinations.length > 0 ? Math.min(selectedIndex, visibleDestinations.length - 1) : 0;
+
   return (
     <ModalOverlay
       className="palette-backdrop"
@@ -64,88 +77,139 @@ export function CommandPalette({
     >
       <Modal className="palette-modal" data-theme={theme}>
         <Dialog aria-label="Palette de commandes OVPT Unleash">
-          <div data-theme={theme} className="palette-dialog panel-card">
-            <div className="panel-header">
-              <h2 className="panel-title">Palette de commandes et espaces</h2>
-              <Button className="control-button" onPress={closePalette}>
-                Fermer (Échap)
-              </Button>
-            </div>
-            <label className="space-field">
-              <span>Filtrer un espace ou une action</span>
+          <div data-theme={theme} className="palette-dialog panel-card ui-palette-2026">
+            <div className="ui-palette-search-bar">
+              <Search
+                size={18}
+                strokeWidth={1.85}
+                className="ui-palette-search-icon"
+                aria-hidden="true"
+              />
+              <label className="sr-only" htmlFor="palette-search-input">
+                Filtrer un espace ou une action
+              </label>
               <input
+                id="palette-search-input"
                 ref={focusSearch}
                 type="search"
-                className="control-input"
-                placeholder="Rechercher une destination ou une commande…"
+                className="ui-palette-input"
+                placeholder="Aller à un espace ou lancer une action…"
                 value={paletteQuery}
                 onKeyDown={(event) => {
-                  if (
-                    event.key === "Enter" &&
-                    !event.nativeEvent.isComposing &&
-                    visibleDestinations[0]
-                  ) {
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === "ArrowDown" && visibleDestinations.length > 0) {
                     event.preventDefault();
-                    selectSpace(visibleDestinations[0]);
-                    closePalette();
+                    setSelectedIndex((prev) => (prev + 1) % visibleDestinations.length);
+                  } else if (event.key === "ArrowUp" && visibleDestinations.length > 0) {
+                    event.preventDefault();
+                    setSelectedIndex(
+                      (prev) =>
+                        (prev - 1 + visibleDestinations.length) % visibleDestinations.length,
+                    );
+                  } else if (event.key === "Enter") {
+                    const target = visibleDestinations[clampedIndex] ?? visibleDestinations[0];
+                    if (target) {
+                      event.preventDefault();
+                      selectSpace(target);
+                      closePalette();
+                    }
                   }
                 }}
                 onChange={(e) => {
                   setPaletteQuery(e.currentTarget.value);
+                  setSelectedIndex(0);
                 }}
               />
-            </label>
-            <div className="palette-section">
-              {visibleDestinations.length > 0 && <h3>Destinations</h3>}
-              <div className="space-shortcuts">
-                {visibleDestinations.map((id) => (
-                  <Button
-                    key={id}
-                    className="control-button"
-                    onPress={() => {
-                      selectSpace(id);
-                      closePalette();
-                    }}
-                  >
-                    <ShellIcon name={id} />
-                    {destinationLabel(id)}
-                  </Button>
-                ))}
-              </div>
+              <Button className="ui-palette-esc" onPress={closePalette}>
+                <span>Fermer</span>
+                <kbd>Échap</kbd>
+              </Button>
             </div>
-            <div className="palette-section">
-              {filteredPaletteGroups.length > 0 && <h3>Actions et commandes disponibles</h3>}
-              {!filteredPaletteGroups.length && !visibleDestinations.length && (
-                <p role="status">Aucune commande correspondante.</p>
-              )}
-              <ul className="space-list">
-                {filteredPaletteGroups.map((group) => (
-                  <li key={group.id} className="space-list-row">
-                    <div>
-                      <span>{group.title}</span>
-                      <details className="space-muted">
-                        <summary>Détails techniques</summary>
-                        <span className="mono">
-                          {group.id} · {group.operations.map((op) => op.operation).join(", ")}
-                        </span>
-                      </details>
-                    </div>
+
+            <div className="ui-palette-body">
+              <h2 className="sr-only">Palette de commandes et espaces</h2>
+              <div className="palette-section">
+                {visibleDestinations.length > 0 && (
+                  <h3 className="ui-palette-section-title">Destinations</h3>
+                )}
+                <div className="space-shortcuts">
+                  {visibleDestinations.map((id, idx) => (
                     <Button
-                      className="control-button"
+                      key={id}
+                      className={
+                        idx === clampedIndex
+                          ? "control-button ui-palette-dest ui-palette-dest-active"
+                          : "control-button ui-palette-dest"
+                      }
                       onPress={() => {
-                        selectSpace(group.spaceId);
-                        if (group.id === "PAR-OVERVIEW-01") {
-                          onCreate();
-                        }
+                        selectSpace(id);
                         closePalette();
                       }}
                     >
-                      Aller à {getSpaceDefinition(group.spaceId).label}
+                      <ShellIcon name={id} />
+                      <span>{destinationLabel(id)}</span>
                     </Button>
-                  </li>
-                ))}
-              </ul>
+                  ))}
+                </div>
+              </div>
+
+              <div className="palette-section">
+                {filteredPaletteGroups.length > 0 && (
+                  <h3 className="ui-palette-section-title">Actions et commandes disponibles</h3>
+                )}
+                {!filteredPaletteGroups.length && !visibleDestinations.length && (
+                  <p role="status" className="ui-palette-empty">
+                    Aucune commande correspondante.
+                  </p>
+                )}
+                {filteredPaletteGroups.length > 0 ? (
+                  <ul className="space-list">
+                    {filteredPaletteGroups.map((group) => (
+                      <li key={group.id} className="space-list-row ui-palette-command-row">
+                        <div className="ui-palette-command-info">
+                          <strong>{group.title}</strong>
+                          <TechnicalDetails
+                            title="Détails techniques"
+                            entries={[
+                              { label: "Groupe", value: group.id, copyable: true },
+                              {
+                                label: "Opérations",
+                                value: group.operations.map((op) => op.operation).join(", "),
+                              },
+                            ]}
+                          />
+                        </div>
+                        <Button
+                          className="control-button"
+                          onPress={() => {
+                            selectSpace(group.spaceId);
+                            if (group.id === "PAR-OVERVIEW-01") {
+                              onCreate();
+                            }
+                            closePalette();
+                          }}
+                        >
+                          <span>Aller à {getSpaceDefinition(group.spaceId).label}</span>
+                          <ArrowRight size={14} strokeWidth={1.85} aria-hidden="true" />
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
             </div>
+
+            <footer className="ui-palette-footer" aria-hidden="true">
+              <span>
+                <kbd>↑</kbd> <kbd>↓</kbd> naviguer
+              </span>
+              <span>
+                <kbd>↵</kbd> ouvrir
+              </span>
+              <span>
+                <kbd>Échap</kbd> fermer
+              </span>
+            </footer>
           </div>
         </Dialog>
       </Modal>

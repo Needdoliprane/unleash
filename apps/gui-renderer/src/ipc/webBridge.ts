@@ -27,6 +27,7 @@ export type WebAuthStatus = {
   readonly auth_mode: WebAuthMode;
   readonly authenticated: boolean;
   readonly actor_label: string | null;
+  readonly display_name?: string | null;
   readonly csrf_token: string | null;
   readonly unauthenticated_remote_warning: boolean;
   readonly remote_mode: boolean;
@@ -126,6 +127,13 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   if (rec.actor_label !== null && typeof rec.actor_label !== "string") {
     return null;
   }
+  if (
+    rec.display_name !== undefined &&
+    rec.display_name !== null &&
+    typeof rec.display_name !== "string"
+  ) {
+    return null;
+  }
   if (rec.csrf_token !== null && typeof rec.csrf_token !== "string") {
     return null;
   }
@@ -152,10 +160,15 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
   ) {
     return null;
   }
+  const displayName =
+    typeof rec.display_name === "string" && rec.display_name.trim().length > 0
+      ? rec.display_name.trim()
+      : null;
   return {
     auth_mode: authMode as WebAuthMode,
     authenticated: rec.authenticated,
     actor_label: rec.actor_label,
+    ...(rec.display_name !== undefined ? { display_name: displayName } : {}),
     csrf_token: rec.csrf_token,
     unauthenticated_remote_warning: rec.unauthenticated_remote_warning ?? false,
     remote_mode: rec.remote_mode ?? false,

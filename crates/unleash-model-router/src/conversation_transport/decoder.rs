@@ -1,5 +1,6 @@
 use super::{ConversationDialect, ConversationOutcome, ConversationTerminal, ConversationUsage};
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
+use crate::gemini::{GeminiOutcome, GeminiStream};
 use crate::openai::{OpenAiOutcome, OpenAiStream};
 use crate::{SseDecoder, StreamError, is_valid_reported_model};
 use serde::Deserialize;
@@ -100,6 +101,95 @@ pub(super) fn decode(
             (terminal, text, model, usage, false)
         }
         ConversationDialect::OpenaiChatCompletions => return completions(bytes),
+        ConversationDialect::GoogleGeminiNative => {
+            let mut parser = GeminiStream::new(BTreeMap::new())?;
+            let _ = parser.push(bytes)?;
+            let native = parser.finish()?.ok_or(StreamError::Interrupted)?;
+            let (terminal, text, reported_model, usage) = match native {
+                GeminiOutcome::Complete {
+                    text,
+                    tool_calls,
+                    usage,
+                    model_version,
+                    ..
+                } if tool_calls.is_empty() => {
+                    (ConversationTerminal::Complete, text, model_version, usage)
+                }
+                GeminiOutcome::Truncated {
+                    text,
+                    tool_calls,
+                    usage,
+                    model_version,
+                    ..
+                } if tool_calls.is_empty() => {
+                    (ConversationTerminal::Truncated, text, model_version, usage)
+                }
+                GeminiOutcome::Complete {
+                    usage,
+                    model_version,
+                    ..
+                }
+                | GeminiOutcome::Truncated {
+                    usage,
+                    model_version,
+                    ..
+                }
+                | GeminiOutcome::InvalidSchema {
+                    usage,
+                    model_version,
+                    ..
+                } => (
+                    ConversationTerminal::InvalidContract,
+                    String::new(),
+                    model_version,
+                    usage,
+                ),
+                GeminiOutcome::Refusal {
+                    reason,
+                    usage,
+                    model_version,
+                } => (
+                    ConversationTerminal::Refusal,
+                    format!("{reason:?}"),
+                    model_version,
+                    usage,
+                ),
+            };
+            let (usage_opt, incoherent) = if usage.prompt_tokens.is_none()
+                && usage.candidates_tokens.is_none()
+                && usage.cached_content_tokens.is_none()
+                && usage.thoughts_tokens.is_none()
+            {
+                (None, false)
+            } else {
+                match (usage.prompt_tokens, usage.cached_content_tokens) {
+                    (Some(prompt), Some(cached)) => match prompt.checked_sub(cached) {
+                        Some(uncached) => (
+                            Some(ConversationUsage {
+                                input: Some(uncached),
+                                cached_input: Some(cached),
+                                cache_write: None,
+                                output: usage.candidates_tokens,
+                                reasoning: usage.thoughts_tokens,
+                            }),
+                            false,
+                        ),
+                        None => (None, true),
+                    },
+                    (prompt, cached) => (
+                        Some(ConversationUsage {
+                            input: prompt,
+                            cached_input: cached,
+                            cache_write: None,
+                            output: usage.candidates_tokens,
+                            reasoning: usage.thoughts_tokens,
+                        }),
+                        false,
+                    ),
+                }
+            };
+            (terminal, text, reported_model, usage_opt, incoherent)
+        }
     };
     Ok(ConversationOutcome {
         terminal,
@@ -192,6 +282,7 @@ enum ProgressKind {
     Responses(OpenAiStream),
     Messages(AnthropicStream),
     Completions(CompletionStream),
+    Gemini(GeminiStream),
 }
 impl ProgressDecoder {
     pub(super) fn new(dialect: ConversationDialect) -> Result<Self, StreamError> {
@@ -206,6 +297,9 @@ impl ProgressDecoder {
                 ConversationDialect::OpenaiChatCompletions => {
                     ProgressKind::Completions(CompletionStream::new())
                 }
+                ConversationDialect::GoogleGeminiNative => {
+                    ProgressKind::Gemini(GeminiStream::new(BTreeMap::new())?)
+                }
             },
         })
     }
@@ -214,6 +308,7 @@ impl ProgressDecoder {
             ProgressKind::Responses(v) => v.push(bytes),
             ProgressKind::Messages(v) => v.push(bytes),
             ProgressKind::Completions(v) => v.push(bytes),
+            ProgressKind::Gemini(v) => v.push(bytes).map(|_| ()),
         }
     }
     pub(super) fn observed_content(&self) -> bool {
@@ -221,6 +316,7 @@ impl ProgressDecoder {
             ProgressKind::Responses(v) => v.observed_content(),
             ProgressKind::Messages(v) => v.observed_content(),
             ProgressKind::Completions(v) => v.observed_content(),
+            ProgressKind::Gemini(v) => v.observed_content(),
         }
     }
 }

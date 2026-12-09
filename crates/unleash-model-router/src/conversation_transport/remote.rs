@@ -7,7 +7,8 @@ use super::{
 };
 use crate::provider_answer::{ProviderAnswer, RefusedByProvider, classify_provider_answer};
 use crate::transport::{
-    BrokerDispatch, RateLimited, https_client_builder_without_read_timeout, parse_retry_after,
+    BrokerDispatch, RateLimited, https_client_builder_without_read_timeout,
+    is_allowed_gemini_query, parse_retry_after,
 };
 use std::sync::{
     Arc, Mutex,
@@ -198,18 +199,41 @@ impl RemoteExecutor<'_> {
             if secret.expose_for_transport().is_empty() {
                 return Err(denied());
             }
-            let value = Zeroizing::new(match self.request.dialect {
-                ConversationDialect::AnthropicMessages => secret.expose_for_transport().to_owned(),
-                _ => format!("Bearer {}", secret.expose_for_transport()),
+            let raw_secret = secret.expose_for_transport();
+            let value = Zeroizing::new(if self.request.custom_auth_header.is_some() {
+                raw_secret.to_owned()
+            } else {
+                match self.request.dialect {
+                    ConversationDialect::AnthropicMessages => raw_secret.to_owned(),
+                    ConversationDialect::GoogleGeminiNative => {
+                        if self.request.use_bearer_auth == Some(true) {
+                            format!("Bearer {raw_secret}")
+                        } else {
+                            raw_secret.to_owned()
+                        }
+                    }
+                    ConversationDialect::OpenaiResponses
+                    | ConversationDialect::OpenaiChatCompletions => {
+                        if self.request.use_bearer_auth == Some(false) {
+                            raw_secret.to_owned()
+                        } else {
+                            format!("Bearer {raw_secret}")
+                        }
+                    }
+                }
             });
             let mut header =
                 reqwest::header::HeaderValue::from_str(value.as_str()).map_err(|_| denied())?;
             header.set_sensitive(true);
             credential = Some(header);
         }
-        let builder = https_client_builder_without_read_timeout(budget).connect_timeout(
+        let mut builder = https_client_builder_without_read_timeout(budget).connect_timeout(
             Duration::from_millis(self.request.limits.connect_ms.min(budget)),
         );
+        if let Some(ref tls) = self.request.tls {
+            builder =
+                crate::tls::apply_provider_tls_to_builder(builder, tls).map_err(|_| denied())?;
+        }
         #[cfg(test)]
         let builder = if let Some(ca) = &self.ca {
             builder.tls_certs_only([ca.clone()])
@@ -263,6 +287,14 @@ impl RemoteExecutor<'_> {
             dispatch_id,
             reason: "conversation_transport_outcome_unknown".into(),
         };
+        if self.request.dialect == ConversationDialect::GoogleGeminiNative
+            && !is_allowed_gemini_query(&self.request.endpoint)
+        {
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: "gemini_secret_query_forbidden".into(),
+            });
+        }
         let mut request = client
             .post(self.request.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -272,11 +304,30 @@ impl RemoteExecutor<'_> {
                 "anthropic-version",
                 crate::anthropic_transport::ANTHROPIC_VERSION,
             );
-            if let Some(credential) = credential {
-                request = request.header("x-api-key", credential);
+        }
+        if let Some(credential) = credential {
+            if let Some(ref custom_header) = self.request.custom_auth_header {
+                let name = reqwest::header::HeaderName::from_bytes(custom_header.as_bytes())
+                    .map_err(|_| unknown())?;
+                request = request.header(name, credential);
+            } else {
+                match self.request.dialect {
+                    ConversationDialect::AnthropicMessages => {
+                        request = request.header("x-api-key", credential);
+                    }
+                    ConversationDialect::GoogleGeminiNative => {
+                        if self.request.use_bearer_auth == Some(true) {
+                            request = request.header(reqwest::header::AUTHORIZATION, credential);
+                        } else {
+                            request = request.header("x-goog-api-key", credential);
+                        }
+                    }
+                    ConversationDialect::OpenaiResponses
+                    | ConversationDialect::OpenaiChatCompletions => {
+                        request = request.header(reqwest::header::AUTHORIZATION, credential);
+                    }
+                }
             }
-        } else if let Some(credential) = credential {
-            request = request.header(reqwest::header::AUTHORIZATION, credential);
         }
         let mut response = request.send().await.map_err(|_| unknown())?;
         let status = response.status().as_u16();

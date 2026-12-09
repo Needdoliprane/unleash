@@ -90,6 +90,8 @@ struct CoreFixtureState {
     snapshot_calls: usize,
     stall_next_query_ms: u64,
     stall_next_command_ms: u64,
+    close_after_next_query: bool,
+    drop_next_command_without_reply: bool,
     command_count: u64,
     received_upload_segments: Vec<ClientUploadSegment>,
     received_commands: Vec<CommandEnvelope>,
@@ -126,6 +128,8 @@ impl CoreFixtureDaemon {
             snapshot_calls: 0,
             stall_next_query_ms: 0,
             stall_next_command_ms: 0,
+            close_after_next_query: false,
+            drop_next_command_without_reply: false,
             command_count: 0,
             received_upload_segments: Vec::new(),
             received_commands: Vec::new(),
@@ -243,14 +247,16 @@ async fn handle_conn(
 
     while let Some(raw) = read_frame(&mut stream).await? {
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
-            let (cur_stream, snap_seq, stall_ms) = {
+            let (cur_stream, snap_seq, stall_ms, close_after) = {
                 let mut st = state.lock().expect("lock");
                 if query.query_type == "GetStateSnapshot" {
                     st.snapshot_calls += 1;
                 }
                 let stall = st.stall_next_query_ms;
                 st.stall_next_query_ms = 0;
-                (st.active_stream, st.snapshot_seq, stall)
+                let close = st.close_after_next_query;
+                st.close_after_next_query = false;
+                (st.active_stream, st.snapshot_seq, stall, close)
             };
             if stall_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(stall_ms)).await;
@@ -265,6 +271,9 @@ async fn handle_conn(
                 }),
             };
             write_json(&mut stream, &resp).await?;
+            if close_after {
+                break;
+            }
         } else if let Ok(sub_req) = from_json_str_strict::<SubscribeEventsRequest>(&raw) {
             let (cur_stream, snap_seq, conn_num) = {
                 let mut st = state.lock().expect("lock");
@@ -345,16 +354,21 @@ async fn handle_conn(
                 .received_upload_segments
                 .push(seg);
         } else if let Ok(cmd) = from_json_str_strict::<CommandEnvelope>(&raw) {
-            let (stall_ms, count, cur_stream) = {
+            let (stall_ms, drop_reply, count, cur_stream) = {
                 let mut st = state.lock().expect("lock");
                 st.received_commands.push(cmd.clone());
                 st.command_count += 1;
                 let stall = st.stall_next_command_ms;
                 st.stall_next_command_ms = 0;
-                (stall, st.command_count, st.active_stream)
+                let drop_r = st.drop_next_command_without_reply;
+                st.drop_next_command_without_reply = false;
+                (stall, drop_r, st.command_count, st.active_stream)
             };
             if stall_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+            }
+            if drop_reply {
+                break;
             }
             let receipt = CommandReceipt {
                 receipt_id: ReceiptId::from_u128(0x9027_0000 + u128::from(count)),
@@ -1119,4 +1133,100 @@ async fn t_adr27_async_cancel_resets_uds_and_lazy_resync_avoids_extra_socket() {
         "un abonnement sain ne doit ouvrir qu'une seule socket UDS (pas de resync_conn avant ResyncRequired)"
     );
     drop(lease);
+}
+
+// T-RES-02 : une socket UDS mise en cache fermée par un redémarrage du daemon ne doit provoquer
+// ni 503 évitable sur la lecture pure suivante, ni faux CommandOutcomeUnknown sur la commande
+// suivante (pré-dispatch), tout en préservant strictement INV-026 en cas de coupure en vol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_resilience_f_res_02_stale_uds_query_and_command_recover_while_midflight_stays_unknown() {
+    let stream_id = StreamId::from_u128(0x2740);
+    let daemon = CoreFixtureDaemon::start(stream_id);
+    let core = PresentationCore::new(
+        Some(daemon.client_config(Duration::from_secs(3))),
+        CommandCorrelationQueue::in_memory(),
+        StreamLimits::default(),
+    );
+
+    // 1. Chauffer la connexion UDS puis fermer côté daemon (simule un redémarrage unleashd).
+    daemon.state.lock().expect("lock").close_after_next_query = true;
+    let first = core
+        .execute_query(
+            OperationName::GetDaemonStatus,
+            GuiQueryInput {
+                project_id: None,
+                payload: Map::new(),
+            },
+        )
+        .await
+        .expect("lecture initiale");
+    assert_eq!(first.result["query_type"], "GetDaemonStatus");
+    // Laisser le noyau livrer le FIN/EOF sur la socket en cache.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 2. La lecture pure suivante doit se reconnecter de manière transparente sans erreur 503.
+    daemon.state.lock().expect("lock").close_after_next_query = true;
+    let recovered_query = core
+        .execute_query(
+            OperationName::GetHealth,
+            GuiQueryInput {
+                project_id: None,
+                payload: Map::new(),
+            },
+        )
+        .await
+        .expect(
+            "F-RES-02 : lecture pure sur socket fermée doit se reconnecter de manière transparente",
+        );
+    assert_eq!(recovered_query.result["query_type"], "GetHealth");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 3. Une commande mutante après fermeture côté daemon (avant tout envoi) doit détecter l'EOF
+    //    avant l'enveloppe, se reconnecter et réussir sans faux CommandOutcomeUnknown.
+    let cmd_after_restart = CommandId::from_u128(0xF040_0001);
+    let (receipt, _) = core
+        .submit_command(
+            OperationName::CreateProject,
+            GuiCommandInput {
+                command_id: cmd_after_restart,
+                project_id: Some(ProjectId::from_u128(0xF040_0001)),
+                aggregate_id: Uuid::from_u128(0xF040_0001),
+                expected_revision: 0,
+                payload: Map::from_iter([(String::from("name"), json!("recovered-project"))]),
+            },
+        )
+        .await
+        .expect("F-RES-02 : commande pré-dispatch sur socket déjà fermée doit se reconnecter proprement");
+    assert_eq!(receipt.command_id, cmd_after_restart);
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+
+    // 4. Une vraie coupure EN VOL (après réception de la commande par le daemon) DOIT toujours
+    //    remonter PresentationError::CommandOutcomeUnknown (INV-026 intact).
+    daemon
+        .state
+        .lock()
+        .expect("lock")
+        .drop_next_command_without_reply = true;
+    let midflight_cmd = CommandId::from_u128(0xF040_0002);
+    let err = core
+        .submit_command(
+            OperationName::CreateProject,
+            GuiCommandInput {
+                command_id: midflight_cmd,
+                project_id: Some(ProjectId::from_u128(0xF040_0002)),
+                aggregate_id: Uuid::from_u128(0xF040_0002),
+                expected_revision: 0,
+                payload: Map::from_iter([(String::from("name"), json!("midflight-drop"))]),
+            },
+        )
+        .await
+        .expect_err("INV-026 : coupure en vol après dispatch doit rester CommandOutcomeUnknown");
+    assert!(
+        matches!(
+            err,
+            PresentationError::CommandOutcomeUnknown { command_id, .. }
+                if command_id == midflight_cmd
+        ),
+        "attendu CommandOutcomeUnknown pour {midflight_cmd}, obtenu {err:?}"
+    );
 }

@@ -153,7 +153,7 @@ impl LocalProInferencePolicy {
     /// Returns [`LocalProError::LocalOnlyViolation`] for any non-loopback, wildcard, link-local,
     /// public cloud, userinfo-bearing, or malformed endpoint.
     pub fn validate_loopback_url(&self, raw_endpoint: &str) -> Result<Url, LocalProError> {
-        let _ = self.validate();
+        self.validate()?;
         let trimmed = raw_endpoint.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
             return Err(LocalProError::LocalOnlyViolation {
@@ -399,18 +399,19 @@ impl reqwest::dns::Resolve for StrictLoopbackDnsResolver {
             } else {
                 Vec::new()
             };
-            let allowed: Vec<SocketAddr> = candidates
-                .into_iter()
-                .filter(|addr| is_strict_loopback_ip(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
+            // Fail closed if DNS returns empty or ANY non-loopback address (anti DNS-poisoning).
+            if candidates.is_empty()
+                || candidates
+                    .iter()
+                    .any(|addr| !is_strict_loopback_ip(addr.ip()))
+            {
                 let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "resolved address rejected by Hector Local Pro loopback-only guardrail",
                 ));
                 return Err(err);
             }
-            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            let addrs: reqwest::dns::Addrs = Box::new(candidates.into_iter());
             Ok(addrs)
         })
     }
@@ -943,5 +944,28 @@ mod tests {
             "http://127.0.0.1:8080/api/chat"
         );
         Ok(())
+    }
+
+    #[test]
+    fn validate_loopback_url_propagates_invalid_policy_errors() {
+        let mut bad_policy = LocalProInferencePolicy::strict_local_pro();
+        bad_policy.allow_cloud_fallback = true;
+        assert!(
+            matches!(
+                bad_policy.validate_loopback_url("http://127.0.0.1:11434"),
+                Err(LocalProError::CloudFallbackForbidden)
+            ),
+            "validate_loopback_url MUST propagate self.validate() error when allow_cloud_fallback=true"
+        );
+
+        let mut bad_bounds = LocalProInferencePolicy::strict_local_pro();
+        bad_bounds.max_response_bytes = 0;
+        assert!(
+            matches!(
+                bad_bounds.validate_loopback_url("http://127.0.0.1:11434"),
+                Err(LocalProError::InvalidConfig { .. })
+            ),
+            "validate_loopback_url MUST propagate self.validate() error on invalid bounds"
+        );
     }
 }

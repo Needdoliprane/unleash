@@ -746,7 +746,6 @@ function OutcomeUnknownReceiptCard({
       <div className="header-meta">
         <span className="badge badge-unknown">Issue inconnue — réconciliation requise</span>
         <span className="badge badge-danger">aucune réémission automatique</span>
-        <span className="mono">command_id={commandId}</span>
       </div>
       <p className="space-receipt-note">
         La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la

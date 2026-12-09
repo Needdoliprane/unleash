@@ -587,6 +587,34 @@ fn resolve_client_identity_pem(
     }
 }
 
+fn build_guard_adapter_config_builder(
+    endpoint: &str,
+    allow_loopback_http: bool,
+    is_mtls: bool,
+    evaluate_timeout_ms: u32,
+    mapping_profile: &GuardMappingProfile,
+) -> unleash_guard_adapter::GuardAdapterConfigBuilder {
+    let timeout_ms = u64::from(evaluate_timeout_ms).clamp(100, 60_000);
+    let mut builder = GuardAdapterConfig::builder(endpoint)
+        .allow_loopback_http(allow_loopback_http)
+        .require_mtls(is_mtls)
+        .mapping_profile(mapping_profile.clone())
+        .timeout(Duration::from_millis(timeout_ms));
+    if matches!(
+        mapping_profile,
+        GuardMappingProfile::Qualified {
+            profile_id,
+            supports_remote_approval: true,
+            ..
+        } if profile_id == APPROVAL_V1_PROFILE_ID
+    ) {
+        builder = builder
+            .allow_approval_v1(true)
+            .preferred_contract_version(unleash_guard_adapter::CONTRACT_VERSION_V1_1);
+    }
+    builder
+}
+
 async fn build_guard_port(
     store: &Arc<UnleashStore>,
     keyring: Option<&Arc<dyn KeyringPort>>,
@@ -620,12 +648,13 @@ async fn build_guard_port(
         }
     };
 
-    let timeout_ms = u64::from(cfg.evaluate_timeout_ms).clamp(100, 60_000);
-    let mut builder = GuardAdapterConfig::builder(endpoint)
-        .allow_loopback_http(allow_loopback_http)
-        .require_mtls(is_mtls)
-        .mapping_profile(mapping_profile.clone())
-        .timeout(Duration::from_millis(timeout_ms));
+    let mut builder = build_guard_adapter_config_builder(
+        endpoint,
+        allow_loopback_http,
+        is_mtls,
+        cfg.evaluate_timeout_ms,
+        mapping_profile,
+    );
 
     if let Some(ref sref_id) = cfg.secret_ref_id {
         let kr = keyring.ok_or_else(|| ActionBrokerError::GuardUnavailable {
@@ -1239,5 +1268,58 @@ mod tests {
         }
 
         cleanup_daemon_state(daemon_id);
+    }
+
+    #[test]
+    fn t_sec01_guard_runtime_enables_v1_1_and_approval_v1_only_for_async_approval_profile() {
+        let approval_enabled = parse_mapping_profile(APPROVAL_V1_PROFILE_ID).unwrap();
+        let cfg_v1_1 = build_guard_adapter_config_builder(
+            "https://ai-guard.internal.test",
+            false,
+            false,
+            2_500,
+            &approval_enabled,
+        )
+        .build()
+        .expect("valid v1.1 config");
+        assert!(
+            cfg_v1_1.allow_approval_v1(),
+            "F-SEC-01: approval_v1 profile with supports_remote_approval=true must enable allow_approval_v1"
+        );
+        assert_eq!(
+            cfg_v1_1.preferred_contract_version(),
+            Some(unleash_guard_adapter::CONTRACT_VERSION_V1_1),
+            "F-SEC-01: approval_v1 profile must negotiate GuardPort v1.1"
+        );
+
+        let approval_sync_only = GuardMappingProfile::Qualified {
+            profile_id: APPROVAL_V1_PROFILE_ID.to_owned(),
+            version: 1,
+            supported_obligations: BTreeSet::new(),
+            supports_remote_approval: false,
+        };
+        let cfg_sync = build_guard_adapter_config_builder(
+            "https://ai-guard.internal.test",
+            false,
+            false,
+            2_500,
+            &approval_sync_only,
+        )
+        .build()
+        .expect("valid sync config");
+        assert!(!cfg_sync.allow_approval_v1());
+        assert_eq!(cfg_sync.preferred_contract_version(), None);
+
+        let cfg_none = build_guard_adapter_config_builder(
+            "https://ai-guard.internal.test",
+            false,
+            false,
+            2_500,
+            &GuardMappingProfile::NoneAccepted,
+        )
+        .build()
+        .expect("valid none_accepted config");
+        assert!(!cfg_none.allow_approval_v1());
+        assert_eq!(cfg_none.preferred_contract_version(), None);
     }
 }

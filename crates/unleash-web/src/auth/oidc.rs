@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::net::IpAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -57,6 +57,8 @@ struct OidcDiscovery {
     jwks_uri: String,
     #[serde(default)]
     end_session_endpoint: Option<String>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +146,8 @@ impl fmt::Debug for OidcLoginRedirect {
 pub struct OidcAuthenticatedUser {
     /// Étiquette d'acteur auditée (`oidc:<sub>`).
     pub actor_label: String,
+    /// Nom d'affichage humain extrait des claims vérifiés (`name` -> `preferred_username` -> `email`).
+    pub display_name: Option<String>,
     /// Endpoint `end_session_endpoint` découvert (si présent et strictement HTTPS).
     pub end_session_endpoint: Option<String>,
 }
@@ -152,6 +156,7 @@ impl fmt::Debug for OidcAuthenticatedUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcAuthenticatedUser")
             .field("actor_label", &self.actor_label)
+            .field("display_name", &self.display_name)
             .field("end_session_endpoint", &self.end_session_endpoint)
             .finish()
     }
@@ -188,11 +193,21 @@ impl OidcAuthenticator {
         client_secret: Option<Zeroizing<String>>,
         ca_cert_pem: Option<&[u8]>,
     ) -> Result<Self, WebError> {
+        let allowed_issuer_link_local_ip = Url::parse(&config.issuer_url)
+            .ok()
+            .and_then(|u| extract_url_ip(&u))
+            .filter(|ip| is_link_local_ip(*ip))
+            .map(|ip| ip.to_canonical());
         let mut builder = reqwest::Client::builder()
             .tls_backend_rustls()
             .https_only(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .dns_resolver(Arc::new(OidcDnsResolver {
+                allowed_issuer_link_local_ip,
+            }))
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10));
 
@@ -358,6 +373,21 @@ impl OidcAuthenticator {
         }
 
         let discovery = self.get_discovery().await?;
+
+        // RFC 9207 : valider le paramètre `iss` de la réponse d'autorisation AVANT tout appel à
+        // `token_endpoint` (empêche la fuite du code/client_secret lors d'une attaque mix-up).
+        if let Some(callback_iss) = params.get("iss") {
+            if callback_iss != &discovery.issuer {
+                tracing::warn!("Callback OIDC rejeté : paramètre iss discordant (RFC 9207)");
+                return Err(HttpApiError::unauthorized("Paramètre iss OIDC discordant."));
+            }
+        } else if discovery.authorization_response_iss_parameter_supported == Some(true) {
+            tracing::warn!(
+                "Callback OIDC rejeté : paramètre iss manquant alors que l'IdP le déclare supporté (RFC 9207)"
+            );
+            return Err(HttpApiError::unauthorized("Paramètre iss OIDC manquant."));
+        }
+
         let token_resp = self
             .exchange_code_for_tokens(&discovery, code, &tx.code_verifier, &tx.redirect_uri)
             .await?;
@@ -374,14 +404,16 @@ impl OidcAuthenticator {
             tx.nonce.as_str(),
             now_unix,
         )?;
+        let mut display_name = extract_human_display_name(&id_claims);
 
         let mut roles = extract_roles_from_claims(&id_claims, &self.config.client_id);
-        self.merge_verified_access_token_roles(
+        self.merge_verified_access_token_claims(
             access_token.as_deref().map(String::as_str),
             &discovery.issuer,
             &sub,
             now_unix,
             &mut roles,
+            &mut display_name,
         )
         .await;
         drop(id_token);
@@ -390,17 +422,19 @@ impl OidcAuthenticator {
 
         Ok(OidcAuthenticatedUser {
             actor_label: format!("oidc:{sub}"),
+            display_name,
             end_session_endpoint: discovery.end_session_endpoint,
         })
     }
 
-    async fn merge_verified_access_token_roles(
+    async fn merge_verified_access_token_claims(
         &self,
         access_token: Option<&str>,
         expected_issuer: &str,
         expected_sub: &str,
         now_unix: i64,
         roles: &mut BTreeSet<String>,
+        display_name: &mut Option<String>,
     ) {
         let Some(at) = access_token else {
             return;
@@ -422,6 +456,9 @@ impl OidcAuthenticator {
                     &at_claims,
                     &self.config.client_id,
                 ));
+                if display_name.is_none() {
+                    *display_name = extract_human_display_name(&at_claims);
+                }
             }
             _ => {
                 tracing::debug!(
@@ -1102,6 +1139,61 @@ fn insert_bounded_oidc_transaction(
     map.insert(state, tx);
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OidcDnsResolver {
+    allowed_issuer_link_local_ip: Option<IpAddr>,
+}
+
+impl reqwest::dns::Resolve for OidcDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allowed_ll = self.allowed_issuer_link_local_ip;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<SocketAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((trimmed, 0)).await?.collect()
+            };
+            let allowed: Vec<SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| {
+                    let ip = addr.ip().to_canonical();
+                    if unleash_protocol::is_forbidden_remote_ip(ip) {
+                        is_link_local_ip(ip) && allowed_ll == Some(ip)
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "OIDC endpoint resolved to a forbidden IMDS/link-local/unspecified IP",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn extract_human_display_name(claims: &Value) -> Option<String> {
+    for key in ["name", "preferred_username", "email"] {
+        if let Some(raw) = claims.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed.chars().count() <= 128
+                && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn validate_strict_https_url(raw: &str, issuer_url: Option<&str>) -> Result<(), WebError> {
     let parsed =
         Url::parse(raw).map_err(|err| WebError::Auth(format!("URL OIDC invalide : {err}")))?;
@@ -1116,15 +1208,16 @@ fn validate_strict_https_url(raw: &str, issuer_url: Option<&str>) -> Result<(), 
         )));
     }
     if let Some(ip) = extract_url_ip(&parsed)
-        && is_link_local_ip(ip)
+        && unleash_protocol::is_forbidden_remote_ip(ip)
     {
-        let issuer_same_ip = issuer_url
-            .and_then(|iss| Url::parse(iss).ok())
-            .and_then(|u| extract_url_ip(&u))
-            .is_some_and(|iss_ip| iss_ip.to_canonical() == ip.to_canonical());
-        if !issuer_same_ip {
+        let issuer_same_link_local = is_link_local_ip(ip)
+            && issuer_url
+                .and_then(|iss| Url::parse(iss).ok())
+                .and_then(|u| extract_url_ip(&u))
+                .is_some_and(|iss_ip| iss_ip.to_canonical() == ip.to_canonical());
+        if !issuer_same_link_local {
             return Err(WebError::Auth(String::from(
-                "endpoint OIDC vers adresse IP link-local refusé",
+                "endpoint OIDC vers adresse IP link-local/IMDS, non spécifiée ou multicast refusé",
             )));
         }
     }
@@ -1179,7 +1272,7 @@ fn parse_query_params(query: &str) -> Result<HashMap<String, String>, HttpApiErr
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         let key = k.into_owned();
         let val = v.into_owned();
-        if matches!(key.as_str(), "code" | "state" | "error") && map.contains_key(&key) {
+        if matches!(key.as_str(), "code" | "state" | "error" | "iss") && map.contains_key(&key) {
             return Err(HttpApiError::unauthorized(
                 "Paramètre OIDC dupliqué dans la requête de callback.",
             ));
@@ -1229,6 +1322,18 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            validate_strict_https_url("https://0.0.0.0/jwks", Some("https://idp.example.com"))
+                .is_err()
+        );
+        assert!(
+            validate_strict_https_url("https://[::]/jwks", Some("https://idp.example.com"))
+                .is_err()
+        );
+        assert!(
+            validate_strict_https_url("https://224.0.0.1/jwks", Some("https://idp.example.com"))
+                .is_err()
+        );
         // Autorisé si l'issuer lui-même porte cette IP link-local explicite.
         assert!(
             validate_strict_https_url(
@@ -1251,6 +1356,7 @@ mod tests {
         assert!(parse_query_params("code=a&code=b&state=s").is_err());
         assert!(parse_query_params("code=a&state=s1&state=s2").is_err());
         assert!(parse_query_params("error=denied&error=other").is_err());
+        assert!(parse_query_params("code=a&state=s&iss=https://a&iss=https://b").is_err());
         let ok = parse_query_params("code=abc&state=xyz").expect("unique params");
         assert_eq!(ok.get("code").map(String::as_str), Some("abc"));
         assert_eq!(ok.get("state").map(String::as_str), Some("xyz"));

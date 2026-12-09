@@ -890,3 +890,52 @@ async fn t_q09_verify_local_ollama_show_rejects_remote_offload_redirects_and_ove
     let _ = srv.await;
     Ok(())
 }
+
+// F-RES-01 : HTTP 404/500 et erreur NDJSON explicite d'Ollama DOIVENT remonter en
+// ConfirmedFailureNoEffect (`ActionState::ObservedFailure`) et JAMAIS en OutcomeUnknown (anti-deadlock).
+#[tokio::test]
+async fn t_f_res_01_ollama_http_404_500_and_failed_ndjson_confirm_no_effect() -> TestResult {
+    let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 38\r\nConnection: close\r\n\r\n{\"error\":\"model 'missing' not found\"}".to_vec();
+    let run_404 = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(1, not_found),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(
+        run_404.state,
+        ActionState::ObservedFailure,
+        "HTTP 404 Ollama must fail cleanly as ConfirmedFailureNoEffect (ObservedFailure), never OutcomeUnknown"
+    );
+    assert!(run_404.execution.result.is_none());
+
+    let oom_500 = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"error\":\"out of memory\"}".to_vec();
+    let run_500 = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(1, oom_500),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(
+        run_500.state,
+        ActionState::ObservedFailure,
+        "HTTP 500 Ollama must fail cleanly as ConfirmedFailureNoEffect (ObservedFailure), never OutcomeUnknown"
+    );
+
+    let failed_ndjson = ok("{\"error\":\"model runner crashed\"}\n");
+    let run_ndjson = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(1, failed_ndjson),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(
+        run_ndjson.state,
+        ActionState::ObservedFailure,
+        "OllamaOutcome::Failed must map to ConfirmedFailureNoEffect (ObservedFailure), never OutcomeUnknown"
+    );
+    Ok(())
+}

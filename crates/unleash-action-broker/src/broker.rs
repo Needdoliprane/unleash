@@ -707,6 +707,7 @@ struct ActionRecord {
     decision: Option<AuthorizationDecision>,
     pending_approval_scope: Option<ApprovalScopeId>,
     pending_approval_decision_ref: Option<GuardDecisionRef>,
+    pending_approval_digest: Option<Sha256Digest>,
     verified_paths: Vec<(PathBuf, PathBuf)>,
     dispatches: Vec<(DispatchId, LineageFence)>,
     enforcement_refs: Vec<String>,
@@ -1117,6 +1118,7 @@ impl ActionBroker {
                 decision: Some(decision.clone()),
                 pending_approval_scope: None,
                 pending_approval_decision_ref: None,
+                pending_approval_digest: None,
                 verified_paths,
                 dispatches: Vec::new(),
                 enforcement_refs: Vec::new(),
@@ -2193,6 +2195,7 @@ impl ActionBroker {
             intent: rec.intent.clone(),
             phase1_eval_id: rec.evaluation.evaluation_id,
             phase1_decision_ref: rec.pending_approval_decision_ref.clone(),
+            phase1_approval_digest: rec.pending_approval_digest,
             guard_port: st.guard_port.clone(),
             mapping_profile: st.mapping_profile.clone(),
             active_executor: st.active_executor,
@@ -2226,6 +2229,7 @@ impl ActionBroker {
             rec.revision = rec.revision.next();
             rec.pending_approval_scope = None;
             rec.pending_approval_decision_ref = None;
+            rec.pending_approval_digest = None;
             rec.journal_authorization_pending = true;
             (rec.evaluation.clone(), rec.intent.clone())
         };
@@ -2356,7 +2360,10 @@ impl ActionBroker {
                 terminal_immutable: false,
             });
         };
-        let approval_digest = build_approval_digest(cmd, caller, phase1_dref.as_str())?;
+        let approval_digest = match snapshot.phase1_approval_digest {
+            Some(digest) => digest,
+            None => build_approval_digest(cmd, caller, phase1_dref.as_str())?,
+        };
         let decided_at_ms = TimestampMs::new(self.clock.now_ms().as_i64().max(1));
         let sanitized_note = (!cmd.reason.trim().is_empty()).then(|| self.sanitize(&cmd.reason));
 
@@ -2461,6 +2468,7 @@ impl ActionBroker {
                     rec.revision = rec.revision.next();
                     rec.pending_approval_scope = None;
                     rec.pending_approval_decision_ref = None;
+                    rec.pending_approval_digest = None;
                     rec.journal_authorization_pending = true;
                     rec.decision = Some(decision.clone());
                     rec.mapping_profile_id = active_profile;
@@ -2802,6 +2810,7 @@ impl ActionBroker {
                                 decision: None,
                                 pending_approval_scope: None,
                                 pending_approval_decision_ref: None,
+                                pending_approval_digest: None,
                                 verified_paths: Vec::new(),
                                 dispatches: Vec::new(),
                                 enforcement_refs: Vec::new(),
@@ -3076,6 +3085,7 @@ impl ActionBroker {
                     decision: None,
                     pending_approval_scope: None,
                     pending_approval_decision_ref: None,
+                    pending_approval_digest: None,
                     verified_paths: Vec::new(),
                     dispatches: Vec::new(),
                     enforcement_refs: Vec::new(),
@@ -3221,12 +3231,13 @@ impl ActionBroker {
         }
 
         // 3. Appel externe GuardPort HORS VERROU, borné par evaluate_timeout sans retry immédiat.
-        let guard_result: Result<GuardEvaluationResponse, GuardPortError> = match guard_port_opt {
-            None => Err(GuardPortError::Unavailable {
-                reason: String::from("Aucun adaptateur GuardPort connecté"),
-            }),
-            Some(port) => self.call_guard(port.evaluate_action(&eval_req)).await,
-        };
+        let guard_result: Result<GuardEvaluationResponse, GuardPortError> =
+            match guard_port_opt.as_ref() {
+                None => Err(GuardPortError::Unavailable {
+                    reason: String::from("Aucun adaptateur GuardPort connecté"),
+                }),
+                Some(port) => self.call_guard(port.evaluate_action(&eval_req)).await,
+            };
 
         // Sensitive decision identifiers/constraints cannot be rewritten and reused safely.
         // Refuse them locally; never turn a Deny into an optional-mode fallback.
@@ -3252,6 +3263,12 @@ impl ActionBroker {
                 }
             }
             other => other,
+        };
+        let phase1_approval_digest = match (&guard_result, guard_port_opt.as_ref()) {
+            (Ok(GuardEvaluationResponse::RequireApproval { decision_ref, .. }), Some(port)) => port
+                .lookup_approval_correlation(decision_ref)
+                .map(|corr| corr.approval_digest),
+            _ => None,
         };
 
         // 4. Interprétation stricte et atomique de la réponse du garde.
@@ -3394,6 +3411,7 @@ impl ActionBroker {
                     rec.revision = rec.revision.next();
                     rec.pending_approval_scope = Some(approval_scope);
                     rec.pending_approval_decision_ref = Some(decision_ref.clone());
+                    rec.pending_approval_digest = phase1_approval_digest;
                     rec.denial_or_unknown_reason = Some(self.sanitize(&reason));
                     rec.revision
                 };
@@ -4503,6 +4521,7 @@ struct ApprovalSnapshot {
     intent: ActionIntent,
     phase1_eval_id: AuthorizationEvaluationId,
     phase1_decision_ref: Option<GuardDecisionRef>,
+    phase1_approval_digest: Option<Sha256Digest>,
     guard_port: Option<Arc<dyn GuardPort>>,
     mapping_profile: GuardMappingProfile,
     active_executor: ExecutorKind,
@@ -4595,6 +4614,7 @@ fn mark_approval_denied_locked(st: &mut BrokerState, action_id: ActionId, reason
         }
         rec.pending_approval_scope = None;
         rec.pending_approval_decision_ref = None;
+        rec.pending_approval_digest = None;
         rec.denial_or_unknown_reason = Some(reason.to_owned());
     }
     st.events.push(BrokerAuditEvent::ActionDenied {

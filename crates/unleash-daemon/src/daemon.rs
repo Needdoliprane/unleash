@@ -1544,6 +1544,7 @@ impl ShutdownResources {
         // This bounds waiting, never establishes completion of a blocking job.
         let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
         if let Some(state) = &self.state {
+            let _ = crate::terminal_service::reap_exited_terminal_children(state);
             state.set_mode(DaemonMode::Stopped);
             state.subscriptions.close_all();
             state.stop_accepting();
@@ -1988,18 +1989,45 @@ fn spawn_wal_maintenance_scheduler(
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut wal_due = tokio::time::Instant::now() + WAL_MAINTENANCE_INTERVAL;
+        let mut reap_interval = tokio::time::interval(Duration::from_millis(500));
+        reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        #[cfg(unix)]
+        let mut sigchld =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
         loop {
             if *stop_rx.borrow() {
                 return;
             }
-            tokio::select! {
+            #[cfg(unix)]
+            let do_wal = tokio::select! {
                 biased;
                 _ = stop_rx.changed() => return,
-                () = tokio::time::sleep(WAL_MAINTENANCE_INTERVAL) => {}
-            }
+                _ = async {
+                    if let Some(sig) = sigchld.as_mut() {
+                        sig.recv().await
+                    } else {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => false,
+                _ = reap_interval.tick() => false,
+                () = tokio::time::sleep_until(wal_due) => true,
+            };
+            #[cfg(not(unix))]
+            let do_wal = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return,
+                _ = reap_interval.tick() => false,
+                () = tokio::time::sleep_until(wal_due) => true,
+            };
             let Some(strong) = state.upgrade() else {
                 return;
             };
+            let _ = crate::terminal_service::reap_exited_terminal_children(&strong);
+            if !do_wal {
+                continue;
+            }
+            wal_due = tokio::time::Instant::now() + WAL_MAINTENANCE_INTERVAL;
             let store = Arc::clone(&strong.store);
             let telem = store.wal_telemetry();
             if telem.wal_bytes > 0 || telem.active_readers > 0 {

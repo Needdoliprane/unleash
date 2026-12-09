@@ -1002,8 +1002,9 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     await user.type(screen.getByLabelText("Mot de passe"), "secret-mot-de-passe");
     await user.click(screen.getByTestId("remote-auth-submit"));
 
-    // 3. Shell affiché avec indicateur d'acteur et bouton de déconnexion
-    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("password:louis");
+    // 3. Shell affiché avec indicateur d'acteur humain (sans préfixe technique) et bouton de déconnexion
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("louis");
+    expect(screen.getByTestId("remote-actor-badge")).not.toHaveTextContent("password:");
     expect(screen.getByTestId("remote-logout-button")).toBeInTheDocument();
     expect(screen.queryByTestId("remote-unauthenticated-banner")).not.toBeInTheDocument();
 
@@ -1230,7 +1231,7 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     const { unmount } = render(<App />);
 
     // 1er cas : /api/v1/auth/status échoue au montage -> GetDaemonStatus reçoit 403 -> relance coalescée de /api/v1/auth/status -> connexion réussie
-    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("password:louis");
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("louis");
     await waitFor(() => {
       expect(
         within(screen.getByRole("banner")).getByTestId("connection-status-badge"),
@@ -1251,7 +1252,7 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
 
     authAvailable = true;
     await user.click(retryButton);
-    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("password:louis");
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("louis");
     expect(authStatusCalls).toBe(2);
   });
 
@@ -1293,7 +1294,8 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     const user = userEvent.setup();
     render(<App />);
 
-    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("proxy:alice");
+    expect(await screen.findByTestId("remote-actor-badge")).toHaveTextContent("alice");
+    expect(screen.getByTestId("remote-actor-badge")).not.toHaveTextContent("proxy:");
     expect(screen.queryByTestId("remote-logout-button")).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-proxy-session-note")).toHaveTextContent(
       /Session gérée par le proxy frontal/i,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Prepare the reproducible local Unleash Docker stack connected to ovtp-ops.
 
 - Builds `ovpt/unleash-runtime:local` from Linux ARM64 binaries built in the
@@ -32,9 +33,20 @@ NGINX_IMAGE = (
 )
 ALPINE_IMAGE = "alpine:latest"
 DEFAULT_OVTP_OPS_ROOT = Path("/Volumes/personal_folder/ovtp-ops")
-DEFAULT_DIST_DIR = Path(
-    "/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer/dist"
+SSD_GUI_DIST_CANDIDATES = (
+    Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/dist"),
+    Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer/dist"),
 )
+
+
+def resolve_dist_dir(explicit: Path | None, repo: Path) -> Path:
+    if explicit is not None:
+        return explicit
+    candidates = [repo / "apps" / "gui-renderer" / "dist", *SSD_GUI_DIST_CANDIDATES]
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate
+    return candidates[0]
 
 
 def run(cmd: list[str], *, input_bytes: bytes | None = None, capture: bool = False) -> subprocess.CompletedProcess:
@@ -103,16 +115,25 @@ def stage_volume_files(
     )
 
 
-def build_runtime_image(dist_dir: Path) -> None:
+def build_runtime_image(dist_dir: Path, profile: str = "debug") -> None:
     if not (dist_dir / "index.html").is_file():
         raise SystemExit(f"dist_dir introuvable ou incomplet : {dist_dir}")
+    if profile not in ("debug", "release"):
+        raise SystemExit(f"profil Cargo invalide : {profile!r} (attendu 'debug' ou 'release')")
 
     with tempfile.TemporaryDirectory(prefix="unleash-runtime-ctx.") as tmp:
         ctx = Path(tmp)
         bins_dir = ctx / "bin"
         bins_dir.mkdir(parents=True)
         for binary in ("unleashd", "unleash", "unleash-process-host", "unleash-agent-worker"):
-            run(["docker", "cp", f"{BENCH_CONTAINER}:/cargo-target/shared/debug/{binary}", str(bins_dir / binary)])
+            run(
+                [
+                    "docker",
+                    "cp",
+                    f"{BENCH_CONTAINER}:/cargo-target/shared/{profile}/{binary}",
+                    str(bins_dir / binary),
+                ]
+            )
             (bins_dir / binary).chmod(0o755)
 
         shutil.copytree(dist_dir, ctx / "dist")
@@ -139,19 +160,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--ovtp-ops", type=Path, default=DEFAULT_OVTP_OPS_ROOT)
-    parser.add_argument("--dist-dir", type=Path, default=DEFAULT_DIST_DIR)
+    parser.add_argument("--dist-dir", type=Path, default=None)
+    parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     parser.add_argument("--export-proxy-cert", type=Path, default=None)
     parser.add_argument("--skip-image-build", action="store_true")
     args = parser.parse_args()
 
     repo = args.repo_root.resolve()
+    dist_dir = resolve_dist_dir(args.dist_dir, repo)
     secret_src = args.ovtp_ops / ".state" / "clients" / "unleash" / "unleash_oidc_client_secret"
     if not secret_src.is_file():
         raise SystemExit(f"Secret client OIDC introuvable : {secret_src}")
 
     if not args.skip_image_build:
-        print(f"[stage] Building {RUNTIME_IMAGE} from {BENCH_CONTAINER}:/cargo-target/shared/debug ...")
-        build_runtime_image(args.dist_dir)
+        print(
+            f"[stage] Building {RUNTIME_IMAGE} from {BENCH_CONTAINER}:/cargo-target/shared/{args.profile} "
+            f"+ dist_dir={dist_dir} ..."
+        )
+        build_runtime_image(dist_dir, profile=args.profile)
 
     # 1. Stage empty data & private rendezvous volumes (0700, uid 1000, zero S_ISGID)
     stage_volume_files(

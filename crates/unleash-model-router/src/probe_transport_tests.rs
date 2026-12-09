@@ -1051,3 +1051,95 @@ async fn bug_p1_4_anthropic_missing_usage_returns_none_not_zero_default() -> Tes
     assert_eq!(obs.usage, None);
     Ok(())
 }
+
+#[test]
+fn t_f_func_01_probe_accepts_gemini_alt_sse_and_openrouter_prefix_and_rejects_secret_query()
+-> TestResult {
+    let make_profile = || ProfileRef::new("prof-func01", 1, Sha256Digest::from_bytes(b"p"));
+    let limits = ProbeLimits {
+        connect_ms: 1_000,
+        total_ms: 5_000,
+    };
+    let secret_ref = SecretRef::new("provider/test")?;
+
+    // 1. Gemini native `:streamGenerateContent?alt=sse` MUST freeze cleanly.
+    let gem_placement = RemoteProbePlacement {
+        endpoint: String::from(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        host: String::from("generativelanguage.googleapis.com"),
+        port: 443,
+        evidence_digest: Sha256Digest::from_bytes(b"ev-gem"),
+        admission_digest: Sha256Digest::from_bytes(b"adm-gem"),
+        valid_until_ms: DEADLINE,
+    };
+    assert!(
+        FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+            placement: &gem_placement,
+            dialect: RemoteProbeDialect::GoogleGeminiNative,
+            host: &gem_placement.host,
+            provider: "google",
+            model: "gemini-2.5-pro",
+            profile: make_profile()?,
+            limits,
+            body: br#"{"contents":[]}"#.to_vec(),
+            secret_ref: secret_ref.clone(),
+        })
+        .is_ok(),
+        "Gemini :streamGenerateContent?alt=sse probe MUST be accepted"
+    );
+
+    // 2. Gemini `?key=` or `?KEY=` MUST still be rejected pre-network (`INV-052`).
+    for bad_ep in [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=AIzaFake",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&KEY=AIzaFake",
+    ] {
+        let bad_placement = RemoteProbePlacement {
+            endpoint: String::from(bad_ep),
+            host: String::from("generativelanguage.googleapis.com"),
+            port: 443,
+            evidence_digest: Sha256Digest::from_bytes(b"ev-bad"),
+            admission_digest: Sha256Digest::from_bytes(b"adm-bad"),
+            valid_until_ms: DEADLINE,
+        };
+        assert!(
+            FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+                placement: &bad_placement,
+                dialect: RemoteProbeDialect::GoogleGeminiNative,
+                host: &bad_placement.host,
+                provider: "google",
+                model: "gemini-2.5-pro",
+                profile: make_profile()?,
+                limits,
+                body: br#"{"contents":[]}"#.to_vec(),
+                secret_ref: secret_ref.clone(),
+            })
+            .is_err(),
+            "Gemini secret query MUST be rejected: {bad_ep}"
+        );
+    }
+
+    // 3. OpenRouter `/api/v1/chat/completions` + `with_custom_auth_header` MUST freeze cleanly.
+    let or_placement = RemoteProbePlacement {
+        endpoint: String::from("https://openrouter.ai/api/v1/chat/completions"),
+        host: String::from("openrouter.ai"),
+        port: 443,
+        evidence_digest: Sha256Digest::from_bytes(b"ev-or"),
+        admission_digest: Sha256Digest::from_bytes(b"adm-or"),
+        valid_until_ms: DEADLINE,
+    };
+    let frozen_or = FrozenProbeRequest::from_admitted_body(AdmittedProbe {
+        placement: &or_placement,
+        dialect: RemoteProbeDialect::OpenaiChatCompletions,
+        host: &or_placement.host,
+        provider: "openrouter",
+        model: "openai/gpt-4o-mini",
+        profile: make_profile()?,
+        limits,
+        body: br#"{"model":"openai/gpt-4o-mini","messages":[]}"#.to_vec(),
+        secret_ref,
+    })?
+    .with_custom_auth_header("x-api-key")?;
+    assert_eq!(frozen_or.payload_digest().as_raw_bytes().len(), 32);
+    Ok(())
+}

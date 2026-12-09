@@ -18,6 +18,8 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
+import { ScrollText } from "lucide-react";
+import { EmptyState } from "./ui/EmptyState";
 import { eventLabel as sharedEventLabel } from "./hierarchyData";
 import "./VirtualRows.css";
 
@@ -724,15 +726,31 @@ function ConnectedTimelinePanel({
           </Button>
         </div>
       ) : items.length === 0 ? (
-        <p className="space-empty-note" role="status" data-testid="timeline-empty">
-          {committedFilter.trim().length > 0
-            ? `Aucun événement ne correspond au filtre « ${committedFilter.trim()} ».`
-            : "Aucun événement enregistré par le daemon."}
-        </p>
+        <div role="status" data-testid="timeline-empty">
+          <EmptyState
+            compact
+            icon={<ScrollText size={18} strokeWidth={1.75} />}
+            title={
+              committedFilter.trim().length > 0
+                ? `Aucun événement ne correspond au filtre « ${committedFilter.trim()} ».`
+                : "Aucun événement enregistré par le daemon."
+            }
+            description={
+              committedFilter.trim().length > 0
+                ? "Essayez un autre mot-clé ou effacez le filtre."
+                : "Les actions et exécutions du projet apparaîtront ici en temps réel."
+            }
+          />
+        </div>
       ) : (
         <div
           ref={scrollContainerRef}
-          className="virtual-scroll"
+          className={items.length <= 5 ? "virtual-scroll virtual-scroll-compact" : "virtual-scroll"}
+          style={
+            items.length <= 5
+              ? { height: `${String(Math.max(54, virtualizer.getTotalSize() + 8))}px` }
+              : undefined
+          }
           role="list"
           aria-label="Journal d'événements paginé"
           data-testid="timeline-scroll"

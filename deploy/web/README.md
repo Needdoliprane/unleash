@@ -13,6 +13,25 @@ Ce répertoire regroupe les modèles opérationnels pour exposer l'interface Web
 
 ---
 
+## 0. Démarrage Day-0 local en 3 commandes (sans Docker, sans IdP)
+
+Pour démarrer Unleash de zéro sur un poste local (daemon SQLite sur socket Unix `0600` + interface Web locale en boucle `127.0.0.1:7432`, zéro port TCP ouvert dans `unleashd`, zéro secret en clair) :
+
+```sh
+# 1. Amorcer une base locale de démonstration déterministe (projets, workflow v1.1, profils locaux)
+unleash dev seed --data-root "$HOME/unleash-local"
+
+# 2. Démarrer le daemon durable (terminal 1 — socket Unix privé 0600 uniquement, INV-032)
+unleashd --data-root "$HOME/unleash-local" --foreground --ready-json
+
+# 3. Exposer le renderer Web en boucle locale (terminal 2 — accès http://127.0.0.1:7432)
+unleash web serve --listen 127.0.0.1:7432 --auth-mode none --dist-dir apps/gui-renderer/dist
+```
+
+> Sous Linux sans répertoire runtime utilisateur (`/run/user/<uid>`), passer `--rendezvous-dir "$HOME/.unleash-rdv"` (`chmod 0700`) à `unleash dev seed`, `unleashd` et `unleash --socket "$HOME/.unleash-rdv/daemon.sock" web serve`. Sur poste macOS de développement (dépôt SMB), charger d'abord `source tools/bench/env.sh`.
+
+---
+
 ## 1. Profils d'authentification et démarrage
 
 Copier d'abord le modèle hors du dépôt :
@@ -300,3 +319,16 @@ docker compose -f deploy/web/compose.ovtp-ops.yaml down
 ```
 
 > **Accès depuis un navigateur interactif sur l'hôte macOS :** `unleash.ovpt.localhost` se résout nativement vers `127.0.0.1`, tandis que `sso.ovpt.test` nécessite une entrée opérateur `/etc/hosts` (`127.0.0.1 sso.ovpt.test`) et la confiance envers la CA publique `/Volumes/personal_folder/ovtp-ops/.state/public/ca.crt` (ainsi que le certificat local de `unleash-proxy` exporté dans `/tmp/unleash-e2e-certs/proxy.crt`). Les scripts E2E Python n'exigent aucune modification de `/etc/hosts` ni du magasin de certificats système.
+
+---
+
+## 5. Exploitation Day-2, diagnostic et reprise après incident
+
+| Symptôme / besoin | Cause probable | Action opérateur recommandée |
+| --- | --- | --- |
+| `HTTP 403` sur `/api/v1/auth/oidc/callback` après connexion SSO | Compte authentifié dépourvu d'un rôle autorisé (`allowed_roles`, ex. `unleash-operator`) ou `allowed_subjects` | Attribuer le rôle client/realm `unleash-operator` dans Keycloak (le refus est volontairement fail-closed, zéro cookie émis) ; vérifier le mapper `roles` dans l'ID token et l'access token. |
+| `HTTP 401` ou échec découverte OIDC au démarrage | `ca_cert_file` manquant/invalide pour une PKI privée, ou `issuer_url` différent entre navigateur et serveur | Vérifier que `ca_cert_file` contient la chaîne publique exacte de l'AC IdP (jamais de clé privée) et que `KC_HOSTNAME_STRICT=true` retourne un `issuer` identique à `issuer_url`. |
+| `unleash-web` refuse de démarrer en mode `none` | Bind hors loopback (`0.0.0.0` ou IP non-loopback) sans opt-in explicite, ou en-têtes proxy distants non autorisés | Garder `listen_addr = "127.0.0.1:7432"` en local, ou passer en `oidc` / `password` / `one_time_code` pour tout accès distant. |
+| Avertissements Nginx `an upstream response is buffered to a temporary file` | Tampons proxy par défaut (`32 KiB`) inférieurs à la taille des bundles JS ou snapshots JSON | Configurer `proxy_buffer_size 64k; proxy_buffers 16 64k;` sur `location /` tout en conservant strictement `proxy_buffering off;` sur `location = /api/v1/events`. |
+| Redémarrage brutal d'`unleashd` ou d'`unleash-web` | Reprise après `SIGKILL` / maintenance conteneur | `unleashd` réconcilie automatiquement son journal SQLite et son socket Unix `0600` au redémarrage ; le navigateur reprend le flux SSE via `Last-Event-ID` sans perte d'état persisté. |
+| Audit de non-fuite de secrets (`INV-052`) | Contrôle périodique Day-2 | Vérifier les journaux `unleashd`, `unleash-web` et reverse proxy : aucun secret fournisseur, `client_secret`, mot de passe, `code=` OAuth ou jeton `eyJ...` ne doit apparaître. |

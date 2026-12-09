@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { LogOut } from "lucide-react";
 import type { ThemeMode } from "../ipc/types";
 import type { WebAuthMode, WebAuthStatus } from "../ipc/webBridge";
 import type { WorkspaceChoice } from "../ipc/projectContext";
@@ -7,6 +8,9 @@ import type { ProjectSummaryItem } from "../spaces/shared";
 import { SmartField } from "./SmartField";
 import { ShellIcon } from "./ShellIcon";
 import { Icon } from "./Icons";
+import { HumanUserChip } from "./ui/HumanUserChip";
+import { resolveHumanActor } from "./ui/humanIdentity";
+import { TechnicalDetails } from "./ui/TechnicalDetails";
 import "./dashboard.css";
 
 function formatWebAuthModeLabel(mode: WebAuthMode): string {
@@ -159,9 +163,7 @@ export function TopBar(props: Props) {
   const remoteLimits = remoteSession ? listRemoteModeLimits(remoteSession) : [];
   const showRemoteActorControls =
     remoteSession !== null && remoteSession.authenticated && remoteSession.auth_mode !== "none";
-  const actorBadgeText = showRemoteActorControls
-    ? (remoteSession.actor_label ?? formatWebAuthModeLabel(remoteSession.auth_mode))
-    : null;
+  const resolvedActor = remoteSession ? resolveHumanActor(remoteSession) : null;
 
   return (
     <header ref={bar} className="top-header project-topbar">
@@ -259,10 +261,13 @@ export function TopBar(props: Props) {
           type="button"
           aria-label={`Palette de commandes (${paletteShortcut})`}
           title={`Palette de commandes (${paletteShortcut})`}
-          className="shell-icon-button"
+          className="shell-icon-button shell-palette-trigger"
           onClick={props.onPalette}
         >
           <ShellIcon name="palette" />
+          <kbd className="shell-kbd-hint" aria-hidden="true">
+            {paletteShortcut}
+          </kbd>
         </button>
         <details ref={connection} className="connection-popover">
           <summary
@@ -283,7 +288,7 @@ export function TopBar(props: Props) {
             {remoteSession ? (
               <span>Authentification · {formatWebAuthModeLabel(remoteSession.auth_mode)}</span>
             ) : null}
-            {remoteSession?.actor_label ? <span>Acteur · {remoteSession.actor_label}</span> : null}
+            {resolvedActor ? <span>Opérateur · {resolvedActor.displayName}</span> : null}
             {remoteSession?.auth_mode === "trusted_proxy" ? (
               <span>Session gérée par le proxy frontal</span>
             ) : null}
@@ -307,6 +312,18 @@ export function TopBar(props: Props) {
                 </ul>
               </div>
             ) : null}
+            {resolvedActor?.technicalId ? (
+              <TechnicalDetails
+                title="Détails techniques"
+                entries={[
+                  {
+                    label: "Identifiant de session",
+                    value: resolvedActor.technicalId,
+                    copyable: true,
+                  },
+                ]}
+              />
+            ) : null}
             <details className="space-muted">
               <summary>Protocole</summary>
               <code className="mono">unleash.ipc.v2</code>
@@ -315,15 +332,7 @@ export function TopBar(props: Props) {
         </details>
         {showRemoteActorControls ? (
           <div className="remote-session-controls" data-testid="remote-session-controls">
-            {actorBadgeText !== null ? (
-              <span
-                className="badge remote-actor-badge"
-                data-testid="remote-actor-badge"
-                title={`Acteur authentifié · ${actorBadgeText}`}
-              >
-                {actorBadgeText}
-              </span>
-            ) : null}
+            <HumanUserChip session={remoteSession} />
             {remoteSession.auth_mode === "trusted_proxy" ? (
               <span className="remote-proxy-session-note" data-testid="remote-proxy-session-note">
                 Session gérée par le proxy frontal
@@ -333,10 +342,15 @@ export function TopBar(props: Props) {
                 type="button"
                 className="control-button remote-logout-button"
                 data-testid="remote-logout-button"
+                aria-label={props.loggingOut === true ? "Déconnexion en cours" : "Se déconnecter"}
+                title="Se déconnecter"
                 disabled={props.loggingOut === true}
                 onClick={props.onLogout}
               >
-                {props.loggingOut === true ? "Déconnexion…" : "Se déconnecter"}
+                <LogOut size={15} strokeWidth={1.85} aria-hidden="true" />
+                <span className="remote-logout-label">
+                  {props.loggingOut === true ? "Déconnexion…" : "Se déconnecter"}
+                </span>
               </button>
             ) : null}
           </div>

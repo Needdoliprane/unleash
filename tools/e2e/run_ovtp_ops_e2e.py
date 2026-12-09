@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """End-to-end verification suite for the live Unleash stack connected to ovtp-ops.
 
 Tests against the live stack (`https://unleash.ovpt.localhost:17432`) and the live
@@ -385,8 +386,12 @@ def main() -> int:
         assert st_ds == 200 and "result" in json.loads(body_ds), (st_ds, body_ds[:200])
 
         # Open real-time SSE stream in background thread while we mutate daemon via CreateProject
+        proj_id = str(uuid.uuid4())
+        proj_name = f"e2e-ovtp-project-{proj_id[:8]}"
         sse_events: list[str] = []
+        sse_frames: list[dict] = []
         sse_ready = threading.Event()
+        sse_project_seen = threading.Event()
         sse_stop = threading.Event()
 
         def sse_reader():
@@ -398,24 +403,29 @@ def main() -> int:
             with opener.open(req_s, timeout=15) as resp_s:
                 assert resp_s.status == 200
                 assert "text/event-stream" in (resp_s.headers.get("Content-Type") or "")
-                buf = ""
                 while not sse_stop.is_set():
-                    chunk = resp_s.read1(2048).decode("utf-8", errors="replace")
-                    if not chunk:
+                    raw_line = resp_s.readline()
+                    if not raw_line:
                         break
-                    buf += chunk
-                    sse_events.append(chunk)
-                    if "snapshot_loaded" in buf.lower() or "snapshotloaded" in buf.lower():
-                        sse_ready.set()
-                    if "e2e-ovtp-project" in buf or '"events"' in buf.lower():
-                        break
+                    line = raw_line.decode("utf-8", errors="replace")
+                    sse_events.append(line)
+                    if line.startswith("data: "):
+                        frame = json.loads(line[6:].strip())
+                        sse_frames.append(frame)
+                        kind = frame.get("kind")
+                        if kind == "snapshot_loaded":
+                            sse_ready.set()
+                        elif kind == "events":
+                            encoded = json.dumps(frame)
+                            if proj_id in encoded or proj_name in encoded:
+                                sse_project_seen.set()
+                                break
 
         t_sse = threading.Thread(target=sse_reader, daemon=True)
         t_sse.start()
         assert sse_ready.wait(timeout=10), f"SSE snapshot_loaded not received: {''.join(sse_events)[:300]}"
 
         # Create real project through unleash-web -> unleashd SQLite ledger
-        proj_id = str(uuid.uuid4())
         cmd_id = str(uuid.uuid4())
         create_payload = json.dumps(
             {
@@ -423,7 +433,7 @@ def main() -> int:
                 "project_id": None,
                 "aggregate_id": proj_id,
                 "expected_revision": 0,
-                "payload": {"name": f"e2e-ovtp-project-{proj_id[:8]}", "weight": 1},
+                "payload": {"name": proj_name, "weight": 1},
             }
         ).encode("utf-8")
         st_cp, _, body_cp = req_raw(
@@ -439,13 +449,24 @@ def main() -> int:
             headers={"Origin": WEB_BASE, "X-Unleash-CSRF": csrf, "Content-Type": "application/json"},
             body=b'{"project_id":null,"payload":{}}',
         )
-        assert st_lp == 200 and f"e2e-ovtp-project-{proj_id[:8]}" in body_lp.decode("utf-8"), (st_lp, body_lp[:300])
+        assert st_lp == 200 and proj_name in body_lp.decode("utf-8"), (st_lp, body_lp[:300])
 
-        t_sse.join(timeout=5)
+        assert sse_project_seen.wait(timeout=8), (
+            f"CreateProject incremental SSE event for {proj_id} not delivered! frames={sse_frames!r}"
+        )
         sse_stop.set()
+        t_sse.join(timeout=5)
         joined_sse = "".join(sse_events)
-        assert "snapshot_loaded" in joined_sse.lower() or "snapshotloaded" in joined_sse.lower()
         assert "id: " in joined_sse and "data: " in joined_sse, joined_sse[:400]
+        snap_frame = next((f for f in sse_frames if f.get("kind") == "snapshot_loaded"), None)
+        assert snap_frame is not None, sse_frames
+        init_seq = int(snap_frame["watermark"]["sequence"])
+        ev_frames = [
+            f for f in sse_frames
+            if f.get("kind") == "events" and (proj_id in json.dumps(f) or proj_name in json.dumps(f))
+        ]
+        assert ev_frames, f"Missing incremental events frame for {proj_id}: {sse_frames!r}"
+        assert int(ev_frames[0]["cursor"]["sequence"]) > init_seq, (init_seq, ev_frames[0]["cursor"])
 
         # SSE concurrency cap check (max_concurrent_sse_per_session = 8 -> 9th gets 429)
         open_streams = []
@@ -503,12 +524,16 @@ def main() -> int:
         assert st_post == 401, f"post-logout query expected 401, got {st_post}"
         print(f"[PASS] E2E-08: Real ovtp-ops OIDC logout OK (zero id_token_hint, Keycloak HTTP {st_kc_lo}, session revoked 401)")
 
-        # E2E-09: Zero secret leakage in container logs
-        for cname in ("unleash-ovtp-ops-unleash-web-1", "unleash-ovtp-ops-unleash-proxy-1"):
+        # E2E-09: Zero secret leakage in container logs (unleashd, unleash-web, unleash-proxy)
+        for cname in (
+            "unleash-ovtp-ops-unleashd-1",
+            "unleash-ovtp-ops-unleash-web-1",
+            "unleash-ovtp-ops-unleash-proxy-1",
+        ):
             logs = subprocess.check_output(["docker", "logs", cname], stderr=subprocess.STDOUT, text=True)
             for forbidden in (client_secret, users["unleash-operator"], users["unleash-viewer"], "code="):
                 assert forbidden not in logs, f"Secret/OAuth leak detected in {cname} logs!"
-        print("[PASS] E2E-09: Zero secrets or OAuth codes in unleash-web / unleash-proxy logs")
+        print("[PASS] E2E-09: Zero secrets or OAuth codes in unleashd / unleash-web / unleash-proxy logs")
 
         print("=== ALL 9 LIVE E2E CHECKS ON ovtp-ops STACK PASSED ===")
         return 0

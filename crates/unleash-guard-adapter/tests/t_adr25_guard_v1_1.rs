@@ -910,3 +910,354 @@ async fn t_adr25_lot2_4_5_6_conflict_409_revoked_and_bad_hmac_or_schema_rejected
 
     Ok(())
 }
+
+#[tokio::test]
+async fn t_adr25_sec01_approval_v1_header_and_signed_correlation_constraint() -> TestResult {
+    let server = LoopbackGuardV11Server::start().await?;
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(70_001));
+    let probe = DeterministicIdGenerator::new(70_001);
+    let _caps_rid = probe.new_uuid();
+    let p1_rid = probe.new_uuid().to_string();
+    let bad_constraint_rid = probe.new_uuid().to_string();
+
+    let cfg = GuardAdapterConfig::builder(server.base_url())
+        .allow_loopback_http(true)
+        .preferred_contract_version(CONTRACT_VERSION_V1_1)
+        .allow_approval_v1(true)
+        .mapping_profile(approval_v1_profile())
+        .bearer_token(SecretString::from(TEST_BEARER_TOKEN.to_owned()))
+        .hmac_key(SecretString::from(TEST_HMAC_KEY.to_owned()))
+        .build()?;
+    let adapter = HttpGuardAdapter::new(cfg)?
+        .with_clock(clock)
+        .with_id_generator(ids);
+
+    server.push_ok(signed_capabilities_v1_1(true));
+    let _ = adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: approval_v1_profile(),
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await?;
+
+    // Phase 1: real AI-Guard `approval_v1` RequireApproval carries signed `unleash.approval_v1.request`.
+    let req = sample_invocation_broker_request(700);
+    let eval_id = req.evaluation_id.to_string();
+    let expected_digest = format!("sha256:{}", "b".repeat(64));
+    let approval_request_id = String::from("apr_0123456789abcdef0123456789abcdef");
+    let mut corr_params = std::collections::BTreeMap::new();
+    corr_params.insert(
+        String::from("profile"),
+        String::from(APPROVAL_V1_PROFILE_ID),
+    );
+    corr_params.insert(
+        String::from("approval_request_id"),
+        approval_request_id.clone(),
+    );
+    corr_params.insert(String::from("approval_digest"), expected_digest.clone());
+    corr_params.insert(String::from("evaluation_id"), eval_id.clone());
+    corr_params.insert(String::from("tenant_id"), String::from("tenant-demo"));
+    corr_params.insert(
+        String::from("subject_key"),
+        format!("invocation:{}", req.subject.invocation_id.unwrap()),
+    );
+    corr_params.insert(String::from("expires_at_ms"), String::from("1767225900000"));
+    let mut resp_with_corr = GuardEvaluateResponseV1_1 {
+        schema_version: String::from(CONTRACT_VERSION_V1_1),
+        request_id: p1_rid,
+        authorization_evaluation_id: eval_id.clone(),
+        decision: WireGuardDecision::RequireApproval,
+        evaluation_id: eval_id.clone(),
+        policy_version: String::from("12"),
+        policy_revision: 12,
+        reason_code: String::from("POLICY_APPROVAL_REQUIRED"),
+        reason_message: String::from("Approbation opérateur requise"),
+        reasons: vec![ReasonEntryV1_1 {
+            code: String::from("POLICY_APPROVAL_REQUIRED"),
+            message: String::from("Approbation opérateur requise"),
+            source: String::from("policy"),
+        }],
+        expires_at_ms: Some(1_767_225_900_000),
+        constraints: vec![unleash_action_broker::GuardConstraint {
+            constraint_id: approval_request_id,
+            kind: String::from("unleash.approval_v1.request"),
+            parameters: corr_params,
+            contradiction_group: None,
+            continuous: false,
+        }],
+        audit_ref: String::from("audit:tenant-demo:seq:70"),
+        request_hash: format!("sha256:{}", "a".repeat(64)),
+        signature_sha256: None,
+    };
+    resp_with_corr.sign_hmac(TEST_HMAC_KEY.as_bytes())?;
+    server.push_ok(serde_json::to_string(&resp_with_corr)?);
+
+    let outcome = adapter.evaluate_action(&req).await?;
+    assert!(
+        matches!(outcome, GuardEvaluationResponse::RequireApproval { .. }),
+        "RequireApproval with valid unleash.approval_v1.request constraint must succeed, got {outcome:?}"
+    );
+    let corr = adapter
+        .lookup_approval_correlation(&eval_id)
+        .expect("HttpGuardAdapter MUST cache canonical approval_v1 correlation from Phase 1");
+    assert_eq!(corr.approval_digest.as_prefixed_str(), expected_digest);
+    assert_eq!(
+        corr.approval_request_id,
+        "apr_0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(corr.expires_at_ms, TimestampMs::new(1_767_225_900_000));
+
+    // Wire request MUST explicitly transmit `x-unleash-guard-mapping-profile: unleash.guard_mapping.approval_v1`.
+    let captured = server.last_captured();
+    assert_eq!(
+        captured
+            .headers
+            .get("x-unleash-guard-mapping-profile")
+            .map(String::as_str),
+        Some(APPROVAL_V1_PROFILE_ID),
+        "HttpGuardAdapter MUST send x-unleash-guard-mapping-profile header to prevent silent NoneAccepted downgrade"
+    );
+
+    // Any unknown/tampered constraint on RequireApproval MUST still be rejected fail-closed!
+    let mut bad_resp = resp_with_corr;
+    bad_resp.request_id = bad_constraint_rid;
+    bad_resp.constraints[0].kind = String::from("unleash.unknown.constraint");
+    bad_resp.sign_hmac(TEST_HMAC_KEY.as_bytes())?;
+    server.push_ok(serde_json::to_string(&bad_resp)?);
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(
+        matches!(err, GuardPortError::MalformedResponse { .. }),
+        "unknown constraint on RequireApproval must fail closed as MalformedResponse, got {err:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_adr25_sec01_broker_propagates_ai_guard_canonical_approval_digest_in_phase2() -> TestResult
+{
+    let server = LoopbackGuardV11Server::start().await?;
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(80_001));
+    let dir = local_test_dir("adr25-sec01-broker")?;
+    let fence = LineageFence::new(
+        AuthorityGeneration::from_u128(1),
+        DaemonEpoch::INITIAL,
+        Fence::new(1),
+    );
+    let project_id = ProjectId::from_u128(199);
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("project"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([String::from("fs.write")])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![dir.path().to_path_buf()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let broker = ActionBroker::new_for_test_memory(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        BrokerConfig::for_test(fence),
+    );
+
+    let adapter_ids = Arc::new(DeterministicIdGenerator::new(85_001));
+    let adapter = Arc::new(
+        HttpGuardAdapter::new(
+            GuardAdapterConfig::builder(server.base_url())
+                .allow_loopback_http(true)
+                .preferred_contract_version(CONTRACT_VERSION_V1_1)
+                .allow_approval_v1(true)
+                .mapping_profile(approval_v1_profile())
+                .bearer_token(SecretString::from(TEST_BEARER_TOKEN.to_owned()))
+                .hmac_key(SecretString::from(TEST_HMAC_KEY.to_owned()))
+                .build()?,
+        )?
+        .with_clock(clock.clone())
+        .with_id_generator(adapter_ids),
+    );
+
+    let id_probe = DeterministicIdGenerator::new(85_001);
+    let _caps_rid = id_probe.new_uuid();
+    let _health_rid = id_probe.new_uuid();
+    let p1_rid = id_probe.new_uuid().to_string();
+    let p2_rid = id_probe.new_uuid().to_string();
+
+    let broker_probe = DeterministicIdGenerator::new(80_001);
+    let p1_broker_eval_id = broker_probe.new_uuid();
+
+    server.push_ok(signed_capabilities_v1_1(true));
+    server.push_ok(signed_health_v1());
+
+    let admin = CallerIdentity::admin(ActorId::new("admin")?);
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(format!("https://127.0.0.1:{}", server.addr.port())),
+                guard_mode: Some(GuardMode::GuardRequired),
+                mapping_profile: Some(approval_v1_profile()),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(adapter.clone()),
+        )
+        .await?;
+
+    let target = dir.path().join("approved.txt");
+    let action_id = ActionId::from_u128(80_010);
+    let payload_digest =
+        ActionIntent::compute_payload_digest(&serde_json::json!({"path": "approved.txt"}))?;
+    let intent = ActionIntent {
+        action_id,
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("alice")?,
+            String::from("cmd:sec01"),
+        )?,
+        project_id: Some(project_id),
+        verb: String::from("fs.write"),
+        resource_refs: vec![NormalizedResourceRef::Path(target)],
+        payload_digest,
+        reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+        effects_class: EffectsClass::LocalWrite,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: fence,
+        action_deadline: TimestampMs::new(1_767_225_900_000),
+        isolation_requirements: IsolationRequirements::standard_unconfined(),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+
+    // Predict the exact broker Phase 1 & Phase 2 evaluation UUIDs using a fresh probe matching `ids`.
+    let canonical_ai_guard_digest = format!("sha256:{}", "e".repeat(64));
+    let p1_eval_id_str = p1_broker_eval_id.to_string();
+    let mut corr_params = std::collections::BTreeMap::new();
+    corr_params.insert(
+        String::from("profile"),
+        String::from(APPROVAL_V1_PROFILE_ID),
+    );
+    corr_params.insert(
+        String::from("approval_request_id"),
+        String::from("apr_sec01_broker"),
+    );
+    corr_params.insert(
+        String::from("approval_digest"),
+        canonical_ai_guard_digest.clone(),
+    );
+    corr_params.insert(String::from("evaluation_id"), p1_eval_id_str.clone());
+    corr_params.insert(String::from("tenant_id"), String::from("tenant-demo"));
+    corr_params.insert(
+        String::from("subject_key"),
+        String::from("control_plane:alice"),
+    );
+    corr_params.insert(String::from("expires_at_ms"), String::from("1767225900000"));
+    let mut p1_resp = GuardEvaluateResponseV1_1 {
+        schema_version: String::from(CONTRACT_VERSION_V1_1),
+        request_id: p1_rid,
+        authorization_evaluation_id: p1_eval_id_str.clone(),
+        decision: WireGuardDecision::RequireApproval,
+        evaluation_id: String::from("aig-eval-sec01-p1"),
+        policy_version: String::from("12"),
+        policy_revision: 12,
+        reason_code: String::from("POLICY_APPROVAL_REQUIRED"),
+        reason_message: String::from("Approbation opérateur requise"),
+        reasons: vec![ReasonEntryV1_1 {
+            code: String::from("POLICY_APPROVAL_REQUIRED"),
+            message: String::from("Approbation opérateur requise"),
+            source: String::from("policy"),
+        }],
+        expires_at_ms: Some(1_767_225_900_000),
+        constraints: vec![unleash_action_broker::GuardConstraint {
+            constraint_id: String::from("apr_sec01_broker"),
+            kind: String::from("unleash.approval_v1.request"),
+            parameters: corr_params,
+            contradiction_group: None,
+            continuous: false,
+        }],
+        audit_ref: String::from("audit:tenant-demo:seq:81"),
+        request_hash: format!("sha256:{}", "a".repeat(64)),
+        signature_sha256: None,
+    };
+    p1_resp.sign_hmac(TEST_HMAC_KEY.as_bytes())?;
+    server.push_ok(serde_json::to_string(&p1_resp)?);
+
+    let auth_outcome = broker.authorize_action(intent, &authority).await?;
+    let unleash_action_broker::AuthorizationOutcome::ApprovalRequired {
+        approval_scope,
+        revision,
+        ..
+    } = auth_outcome
+    else {
+        panic!("expected ApprovalRequired in Phase 1");
+    };
+
+    let p2_broker_eval_id = broker_probe.new_uuid().to_string();
+    server.push_ok(signed_eval_v1_1(
+        &p2_rid,
+        &p2_broker_eval_id,
+        WireGuardDecision::Allow,
+        "aig-eval-sec01-p2-allow",
+        "APPROVAL_GRANTED",
+        "Approbation validée",
+        "audit:tenant-demo:seq:82",
+        Some(1_767_225_800_000),
+    ));
+
+    let _resolved = broker
+        .resolve_action_approval(
+            &admin,
+            unleash_action_broker::ResolveActionApprovalCommand {
+                decision_receipt_id: unleash_domain::ReceiptId::from_u128(80_099),
+                decision_command_digest: Sha256Digest::from_bytes(b"sec01-approve-cmd"),
+                action_id,
+                approval_scope,
+                payload_digest,
+                decision: unleash_action_broker::ApprovalDecision::Approve,
+                expected_revision: revision,
+                reason: String::from("Validé par opérateur"),
+            },
+        )
+        .await?;
+
+    // Inspect Phase 2 wire JSON: approval_resolution.approval_digest MUST equal AI-Guard's Phase 1 digest!
+    let p2_captured = server.last_captured();
+    assert_eq!(
+        p2_captured
+            .headers
+            .get("x-unleash-guard-mapping-profile")
+            .map(String::as_str),
+        Some(APPROVAL_V1_PROFILE_ID)
+    );
+    let parsed_p2: GuardEvaluateRequestV1_1 =
+        unleash_protocol::from_json_str_strict(std::str::from_utf8(&p2_captured.body)?)?;
+    let res = parsed_p2
+        .approval_resolution
+        .expect("Phase 2 MUST send approval_resolution");
+    assert_eq!(
+        res.approval_digest, canonical_ai_guard_digest,
+        "Phase 2 MUST propagate AI-Guard's canonical approval_digest from Phase 1 verbatim!"
+    );
+
+    Ok(())
+}

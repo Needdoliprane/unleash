@@ -183,6 +183,8 @@ pub struct RemoteProbeTransport {
     pub dialect: RemoteProbeDialect,
     /// Référence opaque du secret, résolue par le courtier au seul dispatch autorisé.
     pub secret_ref: SecretRef,
+    /// Nom d'en-tête personnalisé si `ProviderAuthentication::CustomHeader` est configuré.
+    pub custom_auth_header: Option<String>,
 }
 
 /// Entrées validées d'une sonde distante admise, portées par la place d'exécution.
@@ -249,6 +251,8 @@ pub(crate) struct RemoteQualification {
     pub(crate) route: String,
     /// Référence opaque du secret du profil.
     pub(crate) secret_ref: SecretRef,
+    /// Nom d'en-tête HTTP d'authentification personnalisé si déclaré.
+    pub(crate) custom_auth_header: Option<String>,
 }
 
 /// Transport distant qualifié d'un profil pour une localité demandée, s'il en existe un.
@@ -268,10 +272,13 @@ pub(crate) fn qualification(
         return None;
     }
     let dialect = RemoteProbeDialect::qualified(payload.dialect())?;
-    let (ProviderAuthentication::SecretRef { secret_ref }
-    | ProviderAuthentication::CustomHeader { secret_ref, .. }) = payload.auth()
-    else {
-        return None;
+    let (secret_ref, custom_auth_header) = match payload.auth() {
+        ProviderAuthentication::SecretRef { secret_ref } => (secret_ref, None),
+        ProviderAuthentication::CustomHeader {
+            header_name,
+            secret_ref,
+        } => (secret_ref, Some(header_name.clone())),
+        _ => return None,
     };
     let destination = payload.endpoint_destination().ok()?;
     let route = destination.remote_dialect_endpoint_for_model(dialect, payload.model())?;
@@ -280,6 +287,7 @@ pub(crate) fn qualification(
         destination,
         route,
         secret_ref: secret_ref.clone(),
+        custom_auth_header,
     })
 }
 
@@ -698,6 +706,7 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         route: qualification.route.clone(),
         dialect: qualification.dialect,
         secret_ref: qualification.secret_ref.clone(),
+        custom_auth_header: qualification.custom_auth_header,
     };
     Ok(AdmittedRemoteProbeInputs {
         probe,
