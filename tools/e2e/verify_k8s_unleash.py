@@ -12,8 +12,9 @@ Verifies live traffic (zero mocks, strict TLS against the cluster CA only) for
      - `Certificate/unleash-web-tls` Ready with exact DNS SAN.
      - `PVC/unleash-data` Bound on `truenas-nfs-<env>`.
      - `unleashd`: 0 listening TCP/TCP6 sockets owned by its processes, private UDS
-       `/run/unleash-rdv/rdv/daemon.sock` mode `0600`, zero OIDC secret mounts/env, NFS mount active.
-     - `unleash-web`: zero access/mount to `unleash-data` (`/var/lib/unleash`).
+       `/run/unleash-rdv/rdv/daemon.sock` mode `0600`, zero OIDC secret mounts/env,
+       local non-NFS FS on `/var/lib/unleash` (`REQ-CORE-001`) + TrueNAS NFS on `/var/lib/unleash-persist`.
+     - `unleash-web`: zero access/mount to `unleash-data`/`unleash-local` (`/var/lib/unleash*`).
   2. HTTP -> HTTPS 301 permanent redirect on port 80.
   3. Security headers on `GET /api/v1/auth/status` (single occurrence each:
      `Strict-Transport-Security`, strict `Content-Security-Policy`,
@@ -371,15 +372,18 @@ def verify_k8s_resources_and_isolation(homelab_dir: Path, env: str) -> tuple[str
     assert not unleashd_spec.get("envFrom"), f"[{env}] INV-052: unleashd must not use envFrom"
 
     for vm in web_spec.get("volumeMounts", []):
-        assert vm.get("name") != "unleash-data", (
-            f"[{env}] unleash-web must NEVER mount unleash-data"
+        vname = vm.get("name") or ""
+        mpath = vm.get("mountPath") or ""
+        assert vname not in ("unleash-data", "unleash-local"), (
+            f"[{env}] unleash-web must NEVER mount {vname}"
         )
-        assert not (vm.get("mountPath") or "").startswith("/var/lib/unleash"), (
-            f"[{env}] unleash-web must NEVER mount /var/lib/unleash"
+        assert not mpath.startswith("/var/lib/unleash"), (
+            f"[{env}] unleash-web must NEVER mount {mpath}"
         )
 
     # Runtime verification inside unleashd: UDS 0600, 0 listening TCP sockets owned by unleashd,
-    # zero OIDC secret paths, NFS mount active on /var/lib/unleash.
+    # zero OIDC secret paths, local non-NFS FS on /var/lib/unleash (REQ-CORE-001),
+    # and TrueNAS NFS mount on /var/lib/unleash-persist.
     probe_sh = r"""
 set -eu
 printf '===SOCK===\n'
@@ -390,8 +394,10 @@ if [ -e /run/unleash/secrets ] || [ -e /var/run/oidc-secret-src ]; then
 else
   echo SECRET_ABSENT
 fi
-printf '===NFS===\n'
+printf '===LOCAL_FS===\n'
 grep ' /var/lib/unleash ' /proc/mounts || true
+printf '===PERSIST_NFS===\n'
+grep ' /var/lib/unleash-persist ' /proc/mounts || true
 printf '===FDS===\n'
 for p in /proc/[0-9]*; do
   [ -r "$p/comm" ] || continue
@@ -433,9 +439,21 @@ cat /proc/net/tcp6 2>/dev/null || true
     assert sections.get("NO_SECRET", "").strip() == "SECRET_ABSENT", (
         f"[{env}] INV-052: OIDC secret path unexpectedly visible inside unleashd"
     )
-    nfs_line = sections.get("NFS", "").strip()
-    assert "nfs" in nfs_line.lower(), (
-        f"[{env}] Expected NFS mount on /var/lib/unleash, got {nfs_line!r}"
+
+    local_mount_lines = [ln.strip() for ln in sections.get("LOCAL_FS", "").splitlines() if ln.strip()]
+    assert local_mount_lines, f"[{env}] REQ-CORE-001: missing local volume mount on /var/lib/unleash"
+    local_parts = local_mount_lines[-1].split()
+    assert len(local_parts) >= 3, f"[{env}] Unexpected /proc/mounts line for /var/lib/unleash: {local_mount_lines[-1]!r}"
+    local_fstype = local_parts[2].lower()
+    assert not any(bad in local_fstype for bad in ("nfs", "fuse", "cifs", "smb", "9p")), (
+        f"[{env}] REQ-CORE-001: /var/lib/unleash must be a local non-NFS FS, got {local_fstype!r}"
+    )
+
+    persist_mount_lines = [ln.strip() for ln in sections.get("PERSIST_NFS", "").splitlines() if ln.strip()]
+    assert persist_mount_lines, f"[{env}] Missing TrueNAS NFS PVC mount on /var/lib/unleash-persist"
+    persist_parts = persist_mount_lines[-1].split()
+    assert len(persist_parts) >= 3 and "nfs" in persist_parts[2].lower(), (
+        f"[{env}] Expected NFS mount on /var/lib/unleash-persist, got {persist_mount_lines[-1]!r}"
     )
 
     unleashd_inodes: dict[str, str] = {}
@@ -457,7 +475,7 @@ cat /proc/net/tcp6 2>/dev/null || true
         f"[{env}] INV-032 VIOLATION: unleashd owns listening TCP sockets: {unleashd_tcp_listeners}"
     )
 
-    # Runtime verification inside unleash-web: /var/lib/unleash must not exist
+    # Runtime verification inside unleash-web: neither /var/lib/unleash nor /var/lib/unleash-persist may exist
     exec_w = kubectl(
         homelab_dir,
         env,
@@ -470,16 +488,17 @@ cat /proc/net/tcp6 2>/dev/null || true
         "--",
         "/bin/sh",
         "-c",
-        "if [ -e /var/lib/unleash ]; then echo DATA_FOUND; else echo DATA_ABSENT; fi",
+        "if [ -e /var/lib/unleash ] || [ -e /var/lib/unleash-persist ]; then echo DATA_FOUND; else echo DATA_ABSENT; fi",
     )
     assert exec_w.stdout.strip() == "DATA_ABSENT", (
-        f"[{env}] unleash-web must not have /var/lib/unleash mounted"
+        f"[{env}] unleash-web must not have /var/lib/unleash or /var/lib/unleash-persist mounted"
     )
 
     print(
         f"  [PASS] Check 01 (K8s): pod={pod_name} 2/2 Ready 0 restarts, Cert Ready, PVC Bound "
-        f"({cfg['storage_class']}), INV-032 (unleashd 0 TCP sockets, UDS 0600), "
-        f"INV-052 (secret/data isolation)"
+        f"({cfg['storage_class']}), REQ-CORE-001 (local {local_fstype} /var/lib/unleash + "
+        f"{persist_parts[2]} /var/lib/unleash-persist), INV-032 (unleashd 0 TCP sockets, UDS 0600), "
+        "INV-052 (secret/data isolation)"
     )
     return pod_name, digests
 
@@ -876,7 +895,7 @@ def verify_api_csrf_and_persistence(
         f"ListProjects did not include created project {proj_name}"
     )
 
-    # Confirm non-empty SQLite database file on NFS PVC inside unleashd
+    # Confirm non-empty SQLite database file on local FS (/var/lib/unleash/data) inside unleashd
     db_probe = kubectl(
         homelab_dir,
         env,
@@ -895,8 +914,8 @@ def verify_api_csrf_and_persistence(
     assert db_files, f"[{env}] No non-empty SQLite DB file found under /var/lib/unleash/data"
 
     print(
-        f"  [PASS] Check 07 (API/CSRF/NFS): CSRF/Origin/SFS rejections (403), "
-        f"ListProjects->CreateProject({proj_name})->GetProject OK, SQLite on NFS ({db_files[0]})"
+        f"  [PASS] Check 07 (API/CSRF/SQLite): CSRF/Origin/SFS rejections (403), "
+        f"ListProjects->CreateProject({proj_name})->GetProject OK, SQLite DB active ({db_files[0]})"
     )
     return proj_id
 

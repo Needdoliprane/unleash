@@ -26,6 +26,7 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Must be pinned by exact immutable digest promoted from DEV (`digest: sha256:<hex>`)
-    # to satisfy ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.
-    newTag: PLACEHOLDER
+    # Exact immutable digest qualified on K8s DEV (dev@307c3350, GH Actions run 48333831566).
+    # Satisfies ValidatingAdmissionPolicy `qa-immutable-images` and DEV->QA artifact parity.
+    newTag: dev-307c3350
+    digest: sha256:5dcc4168532e13d73ca4a173e526707c35a3a3cb4ad45349450dd1785d7032af
