@@ -559,10 +559,10 @@ SOFTWARE.
   - selectors 0.38.0 | pkg:cargo/selectors@0.38.0 | sha256:8adfa1c298912827b8a28b223b3b874357397ae706e6190acd9bf28cee99114d
   - selectors 0.41.0 | pkg:cargo/selectors@0.41.0 | sha256:8322aebea94a6cc288ff884e8a49bdbceef60206c400c6c46d22e62fc4fd91a6
   - semver 1.0.28 | pkg:cargo/semver@1.0.28 | sha256:8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd
-  - serde 1.0.229 | pkg:cargo/serde@1.0.229 | sha256:4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba
+  - serde 1.0.230 | pkg:cargo/serde@1.0.230 | sha256:8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9
   - serde-untagged 0.1.9 | pkg:cargo/serde-untagged@0.1.9 | sha256:f9faf48a4a2d2693be24c6289dbe26552776eb7737074e6722891fadbe6c5058
-  - serde_core 1.0.229 | pkg:cargo/serde_core@1.0.229 | sha256:67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48
-  - serde_derive 1.0.229 | pkg:cargo/serde_derive@1.0.229 | sha256:e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348
+  - serde_core 1.0.230 | pkg:cargo/serde_core@1.0.230 | sha256:10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28
+  - serde_derive 1.0.230 | pkg:cargo/serde_derive@1.0.230 | sha256:b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e
   - serde_derive_internals 0.29.1 | pkg:cargo/serde_derive_internals@0.29.1 | sha256:18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711
   - serde_jcs 0.2.0 | pkg:cargo/serde_jcs@0.2.0 | sha256:d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa
   - serde_json 1.0.157 | pkg:cargo/serde_json@1.0.157 | sha256:debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc
