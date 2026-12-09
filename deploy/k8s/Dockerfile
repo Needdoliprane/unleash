@@ -19,9 +19,9 @@ ARG TARGETARCH
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
-    && if [ "${BUILDARCH}" != "${TARGETARCH}" ] && [ "${TARGETARCH}" = "amd64" ]; then \
+    && if [ "${BUILDARCH:-}" != "${TARGETARCH:-}" ] && [ "${TARGETARCH:-}" = "amd64" ]; then \
          apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu g++-x86-64-linux-gnu; \
-       elif [ "${BUILDARCH}" != "${TARGETARCH}" ] && [ "${TARGETARCH}" = "arm64" ]; then \
+       elif [ "${BUILDARCH:-}" != "${TARGETARCH:-}" ] && [ "${TARGETARCH:-}" = "arm64" ]; then \
          apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu; \
        fi \
     && rm -rf /var/lib/apt/lists/*
@@ -32,14 +32,14 @@ COPY crates crates
 COPY --from=gui-builder /src/apps/gui-renderer/dist apps/gui-renderer/dist
 RUN set -eu; \
     install -d /out; \
-    if [ "${BUILDARCH}" = "${TARGETARCH}" ]; then \
+    if [ "${BUILDARCH:-}" = "${TARGETARCH:-}" ]; then \
       cargo build --release --locked \
         --bin unleash \
         --bin unleashd \
         --bin unleash-process-host \
         --bin unleash-agent-worker; \
       OUT_DIR="target/release"; \
-    elif [ "${TARGETARCH}" = "amd64" ]; then \
+    elif [ "${TARGETARCH:-}" = "amd64" ]; then \
       rustup target add x86_64-unknown-linux-gnu; \
       CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
       CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
@@ -51,7 +51,7 @@ RUN set -eu; \
         --bin unleash-process-host \
         --bin unleash-agent-worker; \
       OUT_DIR="target/x86_64-unknown-linux-gnu/release"; \
-    elif [ "${TARGETARCH}" = "arm64" ]; then \
+    elif [ "${TARGETARCH:-}" = "arm64" ]; then \
       rustup target add aarch64-unknown-linux-gnu; \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
@@ -64,7 +64,7 @@ RUN set -eu; \
         --bin unleash-agent-worker; \
       OUT_DIR="target/aarch64-unknown-linux-gnu/release"; \
     else \
-      echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; \
+      echo "Unsupported TARGETARCH=${TARGETARCH:-<empty>}" >&2; \
       exit 1; \
     fi; \
     cp "${OUT_DIR}/unleashd" \
@@ -103,7 +103,8 @@ RUN chmod 0755 \
       /usr/local/bin/unleash \
       /usr/local/bin/unleash-process-host \
       /usr/local/bin/unleash-agent-worker \
-    && chmod -R a+rX /usr/share/unleash-web/dist
+    && find /usr/share/unleash-web/dist -type d -exec chmod 0755 {} + \
+    && find /usr/share/unleash-web/dist -type f -exec chmod 0644 {} +
 
 USER 1000:1000
 WORKDIR /tmp

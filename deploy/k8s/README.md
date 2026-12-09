@@ -55,6 +55,12 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
     -t "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}" \
     -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
     --push .
+
+  # 3. Promotion sans reconstruction Harbor DEV -> Docker Hub public (parité @sha256:… garantie)
+  # (une fois le dépôt public docker.io/ovpt/unleash créé)
+  docker buildx imagetools create \
+    -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
+    "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}@sha256:<digest-linux-amd64>"
   ```
 
 ## 3. Séparation des responsabilités (RACI avec `ovtp-ops`)
