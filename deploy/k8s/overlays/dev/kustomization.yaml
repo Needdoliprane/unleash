@@ -26,7 +26,7 @@ patches:
 
 images:
   - name: ghcr.io/needdoliprane/unleash
-    # Qualified immutable linux/amd64 image built from dev@4e319f8c and pushed to Harbor DEV (Mandat 16 / g0027).
+    # Qualified immutable linux/amd64 image built from post-g0026 dev (3f39cfa3) and pushed to Harbor DEV (Mandat 16 / g0027).
     newName: registry.k8s.home.arpa/dev/unleash
-    newTag: sha-4e319f8c
-    digest: sha256:83570a83c5500a9b2aadfb63a88a3ded80840622d0cb51610d7dbcb80672973a
+    newTag: sha-3f39cfa3
+    digest: sha256:19d3d78c4d9d37de7afda60098452a2d7a66e7852cf0ad1e99125ef5ab675eca
