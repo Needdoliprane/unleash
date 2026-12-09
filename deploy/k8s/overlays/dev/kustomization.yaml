@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - ../../base
+
+labels:
+  - pairs:
+      app.kubernetes.io/environment: dev
+    includeSelectors: false
+    includeTemplates: true
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: unleash-web-config
+    files:
+      - unleash-web.toml
+
+patches:
+  - path: patches-dev.yaml
+
+images:
+  - name: ghcr.io/needdoliprane/unleash
+    # Pin immutable @sha256:... digest here via `digest: sha256:<hex>` before applying.
+    newTag: PLACEHOLDER

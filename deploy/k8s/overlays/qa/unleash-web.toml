@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Configuration `unleash-web` pour Kubernetes QA (`unleash.qa.k8s.home.arpa`, ADR-27 / INV-032 / INV-052).
+# Zéro secret dans ce fichier : le secret client OIDC est lu depuis le tmpfs privé `0400`
+# alimenté par `init-unleash-web-secrets` depuis le Secret pré-provisionné `ovtp-identity-oidc-secret`.
+
+[web]
+listen_addr = "0.0.0.0:7432"
+public_origin = "https://unleash.qa.k8s.home.arpa"
+dist_dir = "/usr/share/unleash-web/dist"
+auth_mode = "oidc"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+# CIDR pods QA (Traefik) + loopback uniquement.
+trusted_proxies = ["10.120.0.0/16", "127.0.0.1/32", "::1/128"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64
+
+[web.auth.oidc]
+# Parité stricte d'issuer entre navigateur et pod K8s QA.
+issuer_url = "https://sso.qa.k8s.home.arpa/realms/unleash"
+client_id = "unleash-web"
+client_secret_file = "/run/unleash/secrets/unleash_oidc_client_secret"
+ca_cert_file = "/etc/ovtp-pki/ca.crt"
+scopes = ["openid", "profile", "email"]
+# Fail-closed : seuls les comptes porteurs du rôle client `unleash-operator` sont admis.
+allowed_roles = ["unleash-operator"]
+allowed_subjects = []

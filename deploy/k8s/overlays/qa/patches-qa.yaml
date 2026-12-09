@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unleash-data
+  namespace: unleash
+spec:
+  storageClassName: truenas-nfs-qa
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash
+  namespace: unleash
+spec:
+  template:
+    spec:
+      containers:
+        - name: unleash-web
+          startupProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.qa.k8s.home.arpa
+          readinessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.qa.k8s.home.arpa
+          livenessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: unleash.qa.k8s.home.arpa
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: unleash-web-tls
+  namespace: unleash
+spec:
+  commonName: unleash.qa.k8s.home.arpa
+  dnsNames:
+    - unleash.qa.k8s.home.arpa
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: unleash-web
+  namespace: unleash
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`unleash.qa.k8s.home.arpa`)
+      kind: Rule
+      middlewares:
+        - name: unleash-web-headers
+      services:
+        - name: unleash-web
+          port: 7432
+          serversTransport: unleash-web-sse
+          responseForwarding:
+            flushInterval: 1ms
+  tls:
+    secretName: unleash-web-tls

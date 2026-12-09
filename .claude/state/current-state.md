@@ -132,4 +132,16 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
+### g0024-k8s-dev-qa — Déploiement OVPT Unleash sur Kubernetes DEV & QA (`homelab-k8s` + Keycloak mutualisé `ovtp-ops`) — En cours
+
+[Fiche](goals/g0024-k8s-dev-qa/goal.md) · [Journal](goals/g0024-k8s-dev-qa/journal.md)
+
+| Périmètre | Prochain résultat observable | Statut |
+| --- | --- | --- |
+| Phase 1 — Dockerfile, `.dockerignore`, workflow GHCR, Kustomize `deploy/k8s/`, `verify_k8s_unleash.py` | Fichiers validés (`kustomize build`, `py_compile`, Gate 1 audit statique PASS) | DONE |
+| Phase 2 — Publication image immuable `linux/amd64` (`ghcr.io/needdoliprane/unleash@sha256:…`) | Digest vérifié et pullable par Talos DEV/QA | EN COURS |
+| Phase 3 — Déploiement & E2E K8s DEV (`unleash.dev.k8s.home.arpa`) | Pod Ready + Certificate Ready + `verify_k8s_unleash.py --env dev` PASS | TODO |
+| Phase 4 — Promotion & E2E K8s QA (`unleash.qa.k8s.home.arpa`) | Même `imageID` digest que DEV + `verify_k8s_unleash.py --env qa` PASS | TODO |
+| Phase 5 — `.claude/`, `HANDOFF.md`, merge `dev`, push `origin/dev` & CI 5/5 | CI verte + worktree retiré | TODO |
+
 ## Travaux à venir

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Service
+metadata:
+  name: unleash-web
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash
+    app.kubernetes.io/component: remote-web-ui
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: unleash
+    app.kubernetes.io/component: remote-web-ui
+  ports:
+    - name: http
+      port: 7432
+      targetPort: http
+      protocol: TCP

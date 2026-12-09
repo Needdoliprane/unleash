@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Strict Docker build context exclusions (INV-052: never copy .env, secrets, git history, or build caches).
+.git
+.env
+.env.*
+!.env.example
+.claude
+target
+spikes
+qualification
+apps/gui-renderer/node_modules
+apps/gui-renderer/dist
+deploy/web/*.pem
+deploy/web/*.key
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+.DS_Store
+._*

@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-09T02:47:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-09T15:58:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (clôture finale `g0023` après revue critique #2 : correctif course de rafraîchissement `TerminalsSpace` CI `spacesParity.test.tsx:1157`, durcissement décodeurs `ADR 0012` / `Content-Type` unique, preuve live mTLS 9/9 routes contre le vrai `WorkerMissionsV2Dispatcher` d'`ovpt-aifm`, binaires Linux ARM64 reconstruits)
-- **SHA Git de départ** : `d07bba72` (`dev@d07bba72`)
-- **SHA Git courant** : `dev` (en attente du SHA final après commit & push CI vert)
-- **État `git status`** : propre après intégration (0 fichier non suivi ou modifié hors `.gitignore`)
+- **Branche active** : `goal/g0024-k8s-dev-qa` (Phase 1 DONE / Gate 1 PASS ; Phase 2 EN COURS : build & publication image immuable `linux/amd64` sur GHCR)
+- **SHA Git de départ** : `f21b14dd` (`dev@f21b14dd`)
+- **SHA Git courant** : `goal/g0024-k8s-dev-qa` (en cours de commit Phase 1 et intégration `dev` pour déclencher `container-image.yml`)
+- **État `git status`** : Phase 1 prête à committer (`.dockerignore`, `.github/workflows/container-image.yml`, `deploy/k8s/`, `tools/e2e/verify_k8s_unleash.py`, `.claude/state/goals/g0024-k8s-dev-qa/`, `HANDOFF.md`)
 
 ## 2. Journal chronologique des actions
 
@@ -49,11 +49,17 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
    - **Durcissement décodeurs v2 (`v2.rs` & `client.rs`)** : rejet UUID nil sur `correlation_id` dans `decode_shard_context_strict` et `decode_item_commit_receipt_strict`, bornes `OpenAPI` sur `decode_batch_report_receipt_strict` (`dlq_routed_count <= 1000`, `requeued_count <= 1000`, `recorded_at_unix_secs >= 0`), et rejet des en-têtes `Content-Type` dupliqués dans `verify_v2_response_headers` (`.claude/rules/rust.md` aligné sur `flock -o`).
    - **Preuve live mTLS complète 9/9 routes (lecture seule, 0 écriture dans `ovpt-aifm`)** : clients Rust compilés (`AifmC14RelayTransport` + `AifmHttpClient`) exécutés en mTLS direct contre le vrai `WorkerMissionsV2Dispatcher` + `worker_missions_v2_schema.py` sur les **9/9 routes** (23 appels HTTP : `/llm-relay` x4 capacités + rejeu cross-processus + `403 BUDGET_EXCEEDED` + `503 provider_unavailable_no_external_fallback`, `/artifacts` `201`+`200` replay UTF-8, `/events` + replay, `/checkpoint` `WAITING_HUMAN_APPROVAL`+`PAUSED_RETRYABLE` + replay, `/resume-context` + replay, `/tool-proxy/execute` `replayed=false/true`, `/shard-context` avec flottants CPython + UTF-8, `/item-commit` UTF-8, `/batch-report` `ensure_ascii=True` + `ensure_ascii=False` simultanés) : **PASS 9/9**.
    - **Binaires Linux ARM64 release reconstruits** (`unleash`, `unleashd`, `unleash-process-host`) avec empreintes SHA-256 à jour.
+10. **`2026-12-09T15:58:00+01:00` — Goal `g0024-k8s-dev-qa` Phase 1 DONE (Gate 1 PASS) & démarrage Phase 2** :
+    - Création du worktree isolé `.claude/worktrees/g0024-k8s-dev-qa` (`goal/g0024-k8s-dev-qa`, base `dev@f21b14dd`).
+    - Livraison Phase 1 vérifiée en audit statique indépendant (Gate 1 PASS) : `.dockerignore` (excluant `.claude`, `.env`, `.git`, `target`), `deploy/k8s/Dockerfile` (multi-stage `linux/amd64` non-root `1000:1000`), `.github/workflows/container-image.yml` (actions épinglées par SHA, publication GHCR `ghcr.io/needdoliprane/unleash:dev-<shortsha>@sha256:...`), manifestes Kustomize `deploy/k8s/{base,overlays/dev,overlays/qa}` (PSS `restricted`, `INV-032`/`INV-046`/`INV-052`, RACI `unleash` uniquement, `unleash-rdv` monté sur `/run/unleash-rdv` avec `chmod a-s,u=rwx,go=`, `oidc-secret-src` `defaultMode: 288`, `unleash-web-headers` sans double HSTS), `deploy/k8s/README.md`, et `tools/e2e/verify_k8s_unleash.py` (TLS strict, 10+1 vérifications E2E DEV/QA & `--compare-dev`).
+    - Démarrage Phase 2 (`EN COURS`) : commit Phase 1, merge `--no-ff` sur `dev` et push `origin/dev` pour déclencher la construction GHCR native `linux/amd64`.
 
 ## 3. Preuves vérifiées
 
 | Phase | Commande exacte | Statut | Résultat |
 | --- | --- | --- | --- |
+| `g0024` Phase 1 — Kustomize DEV & QA | `source ~/homelab-k8s/env.sh && kubectl kustomize deploy/k8s/overlays/dev >/dev/null && kubectl kustomize deploy/k8s/overlays/qa >/dev/null` | **PASS** | 9 ressources rendues par overlay, 0 warning, 0 placeholder `base`, PSS `restricted`, `INV-032`/`INV-052` |
+| `g0024` Phase 1 — Script E2E & outils | `python3 -B -m py_compile tools/e2e/verify_k8s_unleash.py && python3 -B -m unittest discover -s tools` | **PASS** | `py_compile` OK, 37 tests outils PASS (SHA-pinning CI, SPDX, SBOM, bundle) |
 | Live mTLS E2E 9/9 routes contre vrai `ovpt-aifm/worker_missions_v2.py` (`WorkerMissionsV2Dispatcher`) | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/Volumes/personal_folder/ovpt-aifm` : `AifmC14RelayTransport` + `AifmHttpClient` sur les **9/9 routes** (23 appels mTLS, rejeux cross-processus, flottants CPython + UTF-8 `café éàü 🚀`, `403 BUDGET_EXCEEDED`, `503 provider_unavailable_no_external_fallback`) + `unleash` CLI + 3 `unleashd` éphémères | **PASS** | **PASS (9/9 routes validées, 23 appels v2 + 10 appels CLI E2E, 0 écriture dans `ovpt-aifm`)** |
 | GUI Renderer (`apps/gui-renderer`) | `pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build` | **PASS** | **63/63 suites (509/509 tests incl. régression `TerminalsSpace` rafraîchissement en vol)**, 0 warning eslint, `tsc --noEmit` & `vite build` OK |
 | Host macOS (`model-router`, `aifm-bootstrap`, `cli`) | `cargo fmt --all -- --check && cargo clippy -p unleash-model-router -p unleash-aifm-bootstrap -p unleash-cli --all-targets --all-features --locked -- -D warnings && cargo test -p unleash-model-router --test t_adr25_aifm_relay --locked && cargo test -p unleash-aifm-bootstrap --locked && cargo test -p unleash-cli --test worker_v2_cli --locked` | **PASS** | 0 warning clippy, 100 % PASS (`t_adr25_aifm_relay` 4/4, `unleash-aifm-bootstrap` 54/54, `worker_v2_cli` 1/1) |
@@ -71,14 +77,16 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
   - Préservation 100 % de l'autonomie Apache-2.0 et de la souveraineté `Hector Local Pro` (`allow_external=false`).
   - Correctif CI GUI Renderer (`ChatSpace` `useLayoutEffect` focus commit) : 63/63 suites (508/508 tests).
   - Qualification complète Linux ARM64 (2 345 tests) + macOS + live mTLS E2E contre le vrai `ovpt-aifm/worker_missions_v2.py` (`WorkerMissionsV2Dispatcher`) + binaires Linux ARM64 release.
-- **`[EN COURS]`** : Aucune tâche active ; prêt pour Couture 4 triple-pile live (`AIFM C12` + `ai-guard` + `unleash-worker`).
-- **`[TODO / Hors périmètre de ce goal]`** :
-  - Cross-compilation Linux `x86_64` : `not_run` localement (`unleash-bench-m4b-20261125` n'embarque que la cible `aarch64-unknown-linux-gnu` hors ligne ; construite par la CI multi-arch).
-  - Exécution triple-pile live `test_aifm031_triple_stack_live.py` dans `ovpt-aifm` : hors périmètre d'écriture de ce dépôt (`ovpt-aifm` strictement en lecture seule ; à lancer par l'équipe `ovpt-aifm` sur le nouveau SHA `dev`).
+- **`[EN COURS]`** : Goal `g0024-k8s-dev-qa` — Phase 2 (build & publication image immuable `linux/amd64` sur GHCR `ghcr.io/needdoliprane/unleash:dev-<shortsha>@sha256:...`).
+- **`[TODO]`** :
+  - `g0024` Phase 3 : déploiement & qualification E2E K8s DEV (`kubectl --context dev -n unleash`, `https://unleash.dev.k8s.home.arpa`).
+  - `g0024` Phase 4 : promotion digest immuable DEV → QA & qualification E2E K8s QA (`kubectl --context qa -n unleash`, `https://unleash.qa.k8s.home.arpa`, `--compare-dev`).
+  - `g0024` Phase 5 : Gate 2 audit indépendant, clôture `.claude/` + `HANDOFF.md`, merge `dev`, retrait worktree, push `origin/dev` & CI verte.
+  - Exécution triple-pile live `test_aifm031_triple_stack_live.py` dans `ovpt-aifm` : hors périmètre d'écriture de ce dépôt (`ovpt-aifm` strictement en lecture seule).
 
 ## 5. Ressources actives
 
-- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` uniquement (branche `dev`, worktree `g0023-worker-missions-v2-wire-alignment` retiré après intégration).
+- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` (branche `dev`) + `.claude/worktrees/g0024-k8s-dev-qa` (branche `goal/g0024-k8s-dev-qa`).
 - **Stack locale Unleash (`unleash-ovtp-ops`, inchangée)** : `unleash-ovtp-ops-{unleashd,unleash-web,unleash-proxy}-1`.
 - **Keycloak mutualisé `ovtp-ops` (inchangé)** : `ovtp-ops-{postgres,keycloak,sso-proxy,sso-admin}-1`.
 - **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (`/cargo-target/shared`, répertoire temporaire `/work/g0023` supprimé).
