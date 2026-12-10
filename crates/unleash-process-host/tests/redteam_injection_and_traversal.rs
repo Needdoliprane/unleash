@@ -76,6 +76,9 @@ fn rt_sec_process_host_args_are_strictly_argv_never_shell_interpolated() {
     let workspace = root.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     unleash_platform::ensure_private_rendezvous_dir(&runtime).unwrap();
+    // macOS symlinke `/var` → `/private/var` : `ExplicitV1` exige des chemins canoniques.
+    let runtime = runtime.canonicalize().unwrap();
+    let workspace = workspace.canonicalize().unwrap();
     let marker = root.path().join("PWNED_MARKER");
 
     let evil_args = vec![
@@ -171,10 +174,12 @@ fn rt_sec_process_host_rejects_claude_and_traversal_cwd() {
     let root = local_test_dir("rt-proc-cwd").unwrap();
     let claude_dir = root.path().join(".claude").join("secret");
     std::fs::create_dir_all(&claude_dir).unwrap();
+    let claude_dir = claude_dir.canonicalize().unwrap();
 
     // 1. Rejet absolu `.claude/` (`INV-046`)
     let runtime1 = root.path().join("rt1");
     unleash_platform::ensure_private_rendezvous_dir(&runtime1).unwrap();
+    let runtime1 = runtime1.canonicalize().unwrap();
     let spec1 = build_spec(&runtime1, &claude_dir, "/bin/echo", vec!["hi".into()]);
     let err1 = ProcessHostServer::start(
         &spec1,
@@ -184,29 +189,28 @@ fn rt_sec_process_host_rejects_claude_and_traversal_cwd() {
     )
     .expect_err("cwd sous .claude/ doit être refusé (INV-046)");
     assert!(
-        matches!(
-            err1,
-            ProcessHostError::Platform(_) | ProcessHostError::InvalidArgument { .. }
-        ),
-        "erreur inattendue pour .claude/ cwd : {err1:?}"
+        matches!(err1, ProcessHostError::Platform(_)),
+        "erreur inattendue pour .claude/ cwd (attendu PlatformError::ForbiddenDocumentationPath) : {err1:?}"
     );
 
     // 2. Rejet traversée vers chemin inexistant
     let runtime2 = root.path().join("rt2");
     unleash_platform::ensure_private_rendezvous_dir(&runtime2).unwrap();
+    let runtime2 = runtime2.canonicalize().unwrap();
     let bad_cwd = root
         .path()
         .join("ws")
         .join("../../definitely-missing-redteam-escape");
     let spec2 = build_spec(&runtime2, &bad_cwd, "/bin/echo", vec!["hi".into()]);
+    let err2 = ProcessHostServer::start(
+        &spec2,
+        &OsIsolationBackendProbe::new(),
+        Box::new(OsProcessInspector),
+        None,
+    )
+    .expect_err("traversée cwd invalide doit échouer");
     assert!(
-        ProcessHostServer::start(
-            &spec2,
-            &OsIsolationBackendProbe::new(),
-            Box::new(OsProcessInspector),
-            None,
-        )
-        .is_err(),
-        "traversée cwd invalide doit échouer"
+        matches!(err2, ProcessHostError::InvalidArgument { .. }),
+        "erreur inattendue pour traversée cwd : {err2:?}"
     );
 }
