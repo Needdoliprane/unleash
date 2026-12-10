@@ -90,13 +90,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to Docker Hub (optional)
-        if: steps.dockerhub.outputs.enabled == 'true'
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Compute immutable tags and OCI metadata
         id: meta
         shell: bash
@@ -177,16 +170,22 @@ jobs:
             fi
           done
 
+          GHCR_REFS=()
+          DOCKERHUB_REFS=()
           ALL_REFS=()
           for t in "${UNIQUE_TAGS[@]}"; do
+            GHCR_REFS+=("${GHCR_IMAGE}:${t}")
             ALL_REFS+=("${GHCR_IMAGE}:${t}")
           done
           if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
             for t in "${UNIQUE_TAGS[@]}"; do
+              DOCKERHUB_REFS+=("${DOCKERHUB_IMAGE}:${t}")
               ALL_REFS+=("${DOCKERHUB_IMAGE}:${t}")
             done
           fi
 
+          GHCR_TAGS_CSV="$(IFS=,; echo "${GHCR_REFS[*]}")"
+          DOCKERHUB_TAGS_CSV="$(IFS=,; echo "${DOCKERHUB_REFS[*]+"${DOCKERHUB_REFS[*]}"}")"
           TAGS_CSV="$(IFS=,; echo "${ALL_REFS[*]}")"
           TAG_NAMES_CSV="$(IFS=,; echo "${UNIQUE_TAGS[*]}")"
 
@@ -198,6 +197,8 @@ jobs:
             echo "image_version=${IMAGE_VERSION}"
             echo "build_date=${BUILD_DATE}"
             echo "tag_names=${TAG_NAMES_CSV}"
+            echo "ghcr_tags=${GHCR_TAGS_CSV}"
+            echo "dockerhub_tags=${DOCKERHUB_TAGS_CSV}"
             echo "tags=${TAGS_CSV}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -228,6 +229,13 @@ jobs:
           # the pushed OCI index step below generates full SLSA mode=max + SPDX SBOM attestations.
           provenance: false
           sbom: false
+
+      - name: Login to Docker Hub (optional, after anonymous library/* base pulls)
+        if: steps.dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Install pinned Docker Scout CLI (v1.30.0)
         if: steps.dockerhub.outputs.enabled == 'true'
@@ -277,6 +285,13 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
 
+      - name: Logout Docker Hub before GHCR push (prevent OAT 401 on library/* base pulls)
+        if: steps.dockerhub.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker logout >/dev/null 2>&1 || true
+
       - name: Build and push linux/amd64 runtime image with SBOM and SLSA provenance
         id: build
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
@@ -285,7 +300,7 @@ jobs:
           file: deploy/k8s/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
           build-args: |
             VCS_REF=${{ github.sha }}
             IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
@@ -333,6 +348,34 @@ jobs:
           if [ -n "${DOCKERHUB_REF}" ]; then
             echo "DOCKERHUB_REF=${DOCKERHUB_REF}"
           fi
+
+      - name: Login to Docker Hub for immutable OCI promotion
+        if: steps.dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Promote immutable OCI index from GHCR to Docker Hub (dolicorp/unleash)
+        if: steps.dockerhub.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GHCR_REF: ${{ steps.ref.outputs.ghcr_ref }}
+          DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
+          DOCKERHUB_TAGS: ${{ steps.meta.outputs.dockerhub_tags }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GHCR_REF}" ] || [ -z "${DOCKERHUB_REF}" ] || [ -z "${DOCKERHUB_TAGS}" ]; then
+            echo "::error::Missing GHCR_REF, DOCKERHUB_REF, or DOCKERHUB_TAGS for Docker Hub promotion." >&2
+            exit 1
+          fi
+          IFS=',' read -r -a HUB_REFS <<< "${DOCKERHUB_TAGS}"
+          IMAGETOOLS_ARGS=()
+          for ref in "${HUB_REFS[@]}"; do
+            IMAGETOOLS_ARGS+=(-t "${ref}")
+          done
+          docker buildx imagetools create "${IMAGETOOLS_ARGS[@]}" "${GHCR_REF}"
+          docker buildx imagetools inspect "${DOCKERHUB_REF}"
 
       - name: Verify pushed Docker Hub immutable image with Docker Scout
         if: steps.dockerhub.outputs.enabled == 'true'
