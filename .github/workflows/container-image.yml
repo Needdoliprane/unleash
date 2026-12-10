@@ -218,6 +218,7 @@ jobs:
           sbom: false
 
       - name: Install pinned Docker Scout CLI (v1.30.0)
+        if: steps.dockerhub.outputs.enabled == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -236,6 +237,7 @@ jobs:
           docker scout version
 
       - name: Gate Docker Scout CVEs (0 Critical / 0 High fixable before publish)
+        if: steps.dockerhub.outputs.enabled == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -246,6 +248,22 @@ jobs:
             --only-fixed \
             --exit-code \
             local://unleash-ci-scan:local
+
+      - name: Notice unauthenticated CVE gate fallback (Docker Hub secrets absent)
+        if: steps.dockerhub.outputs.enabled != 'true'
+        shell: bash
+        run: |
+          echo "::notice::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not configured; docker scout requires Docker Hub authentication on GitHub-hosted runners. Enforcing blocking Trivy CVE gate (0 Critical / 0 High fixable) before GHCR publish; Docker Scout gate activates automatically once Docker Hub secrets are set."
+
+      - name: Gate Trivy CVEs fallback (0 Critical / 0 High fixable before GHCR publish)
+        if: steps.dockerhub.outputs.enabled != 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: unleash-ci-scan:local
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
 
       - name: Build and push linux/amd64 runtime image with SBOM and SLSA provenance
         id: build
@@ -315,7 +333,11 @@ jobs:
             echo "| Tags immuables | \`${TAG_NAMES}\` |"
             echo "| Digest | \`${DIGEST}\` |"
             echo "| Attestations Supply Chain | \`SLSA Provenance (mode=max) + SPDX SBOM\` |"
-            echo "| Gate Docker Scout | \`0 Critical / 0 High fixable (PASS)\` |"
+            if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
+              echo "| Gate CVE pré-publication | \`Docker Scout: 0 Critical / 0 High fixable (PASS)\` |"
+            else
+              echo "| Gate CVE pré-publication | \`Trivy fallback: 0 Critical / 0 High fixable (PASS) — Docker Scout actif dès configuration DOCKERHUB_USERNAME/DOCKERHUB_TOKEN\` |"
+            fi
             echo "| GHCR (immuable) | \`${GHCR_REF}\` |"
             if [ -n "${DOCKERHUB_REF}" ]; then
               echo "| Docker Hub public (immuable) | \`${DOCKERHUB_REF}\` |"
