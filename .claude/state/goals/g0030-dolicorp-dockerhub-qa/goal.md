@@ -1,0 +1,54 @@
+# g0030-dolicorp-dockerhub-qa — CI/CD & Push vers Docker Hub public `docker.io/dolicorp/unleash` (SBOM/SLSA, Docker Scout & Bascule K8s DEV/QA)
+
+- Statut : in_progress
+- Demandé : 2026-12-10T20:19:12Z par l'utilisateur (Mandat 25) ; outil : Antigravity
+- Branche : `goal/g0030-dolicorp-dockerhub-qa` ; base : `dev@9dc8d922`
+- Worktree isolé : `.claude/worktrees/g0030-dolicorp-dockerhub-qa`
+- Options : merge=oui, dry-run=non
+
+## Objectif reformulé
+
+1. **Phase 1 — CI/CD (`docker.io/dolicorp/unleash`, OAT `dckr_oat_*` -> `dolicorp`, `ubuntu-24.04`, `branches: [main, dev]`, Docker Scout pré-push + post-push + `$GITHUB_STEP_SUMMARY`), `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml` & `tools/test_container_hardening.py`** :
+   - Migrer toute référence `docker.io/ovpt/unleash` / `ovpt/unleash` vers `docker.io/dolicorp/unleash` (`dolicorp/unleash` public, zéro `imagePullSecret` en QA).
+   - Ajouter la validation OAT (`dckr_oat_*` => `DOCKERHUB_USERNAME == dolicorp`, fail-fast `exit 1` sans fuite de secret), épingler `runs-on: ubuntu-24.04`, étendre `on.push.branches` à `[main, dev]`, conserver `provenance: mode=max` + `sbom: true` + gate pré-push Docker Scout (repli Trivy), ajouter la vérification post-push Docker Scout sur `DOCKERHUB_REF`, puis écrire `$GITHUB_STEP_SUMMARY`.
+   - Étendre `tools/test_container_hardening.py`, vérifier `.dockerignore` et `deploy/k8s/Dockerfile`, valider tests bash/YAML + `unittest discover -s tools` + `generate_sbom.py --check-spdx`, intégrer sur `dev` et pousser `origin/dev`.
+2. **Phase 2 — Vérification du push réel `docker.io/dolicorp/unleash` (CI `ubuntu-24.04`), lecture anonyme, Docker Scout & miroir digest identique sur Harbor DEV** :
+   - Suivre `container-image.yml` jusqu'au vert (`GHCR_REF` + `DOCKERHUB_REF` + SBOM/SLSA `mode=max` + Docker Scout pré-push & post-push PASS).
+   - Vérifier en lecture anonyme (`DOCKER_CONFIG` vide éphémère) via `docker buildx imagetools inspect` et `docker scout quickview`/`cves`.
+   - Miroiter l'index OCI `@sha256:<digest>` exact sans reconstruction vers `registry.k8s.home.arpa/dev/unleash:sha-<short>`, confirmer l'identité bit-à-bit et `docker scout cves` (`exit 0`).
+3. **Phase 3 — Alignement K8s DEV & QA + Déploiement réel + Qualification E2E (`dev` & `qa --compare-dev`) + Clôture** :
+   - Aligner `deploy/k8s/overlays/{dev,qa}/kustomization.yaml` sur `sha-<short>@sha256:<digest>`.
+   - Valider et appliquer DEV & QA (`--dry-run=server`, rollout `2/2 Running`, parité `imageID`, zéro `imagePullSecret` en QA).
+   - Exécuter `verify_k8s_unleash.py --env dev` (10/10 PASS) et `verify_k8s_unleash.py --env qa --compare-dev` (11/11 PASS).
+   - Clôturer `goal.md` (`done`), lever `[BLOQUÉ]` dans `HANDOFF.md`, valider dossier `.claude/` (`0 errors`), SBOM & `tools`, intégrer `--no-ff` sur `dev`, nettoyer worktree/branche et pousser `origin/dev`.
+
+## Rattachement
+
+Jalon : Post-M7 Pipeline Registres & Exploitation K8s DEV/QA (`ADR-27`, Mandat 25) — Features : F001, F014, F015, F017 — Invariants : INV-032, INV-046, INV-052.
+
+## Critères de terminé
+
+- [x] Phase 1 : `.github/workflows/container-image.yml`, `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml` et `tools/test_container_hardening.py` validés (tests bash OAT/YAML + `unittest discover -s tools` + `generate_sbom.py --check-spdx`), fusionnés sur `dev` et poussés sur `origin/dev`.
+- [ ] Phase 2 : Run CI `container-image.yml` vert (`ubuntu-24.04`), lecture anonyme `docker.io/dolicorp/unleash:sha-<short>@sha256:<digest>` (index OCI + attestations SBOM/SLSA), Docker Scout `0C / 0H fixable`, et miroir digest identique sur `registry.k8s.home.arpa/dev/unleash:sha-<short>@sha256:<digest>`.
+- [ ] Phase 3 : Overlays K8s DEV & QA alignés, rollouts `2/2 Running` sur même `imageID`, `verify_k8s_unleash.py --env dev` 10/10 PASS, `verify_k8s_unleash.py --env qa --compare-dev` 11/11 PASS, dossier `.claude/` `0 errors`, `HANDOFF.md` à jour, merge `dev` + push `origin/dev` + worktree retiré.
+
+## Hors périmètre
+
+- Dépôts et namespaces hors `Unleash` et `namespace: unleash` (`ovpt-aifm`, `ovpt-hector`, `ai-guard`, `ovtp-ops`, `ovtp-identity`, `~/homelab-k8s`).
+- `main`, force-push, tag `:latest`, `unleash-qualif-v1-nativegui`, exposition de secret (`INV-052`).
+
+## Plan
+
+| Tâche | Objectif | Écriture exclusive | Dépend de | Rôle | Niveau / modèle | Vérification | Statut |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Phase 1 | CI/CD `dolicorp/unleash`, doc, tests & intégration `dev` | `.github/workflows/container-image.yml`, `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml`, `tools/test_container_hardening.py`, `HANDOFF.md`, `.claude/state/goals/g0030-dolicorp-dockerhub-qa/**` | — | `implementer` | `standard` | Tests bash OAT/YAML, `unittest discover -s tools`, `--check-spdx`, push `origin/dev` | done |
+| Phase 2 | Suivi CI réelle, vérif anonyme `dolicorp/unleash`, Scout & miroir Harbor DEV | `HANDOFF.md`, `.claude/state/goals/g0030-dolicorp-dockerhub-qa/**` | Phase 1 | `verifier` | `standard` | `gh run watch`, `imagetools inspect`, `docker scout cves`, miroir Harbor DEV | in_progress |
+| Phase 3 | Overlays K8s DEV/QA, rollouts, `verify_k8s_unleash.py` DEV+QA & clôture | `deploy/k8s/overlays/{dev,qa}/kustomization.yaml`, `HANDOFF.md`, `.claude/state/**` | Phase 2 | `integrator` | `standard` | `verify_k8s_unleash.py` 10/10 & 11/11, `validate.py` `0 errors`, merge `dev` | pending |
+
+### Actions de clôture ouvertes
+
+| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
+| --- | --- | --- |
+| Phase 1 — CI/CD `dolicorp/unleash`, README, tests | Workflow/doc/tests verts et poussés sur `origin/dev` pour déclencher `container-image.yml` | Édition + validations Phase 1 dans `.claude/worktrees/g0030-dolicorp-dockerhub-qa` |
+| Phase 2 — CI réelle, lecture anonyme, Docker Scout & miroir Harbor DEV | Digest immuable `sha-<short>@sha256:...` vérifié sur Docker Hub et miroité bit-à-bit sur Harbor DEV | Run CI déclenché par Phase 1 |
+| Phase 3 — Déploiement DEV & QA + E2E + clôture | `verify_k8s_unleash.py --env dev` (10/10) et `--env qa --compare-dev` (11/11) PASS, `goal.md` `done`, merge `dev` | Digest vérifié en Phase 2 |

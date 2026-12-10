@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Builds and publishes the immutable linux/amd64 container image for OVPT Unleash to GHCR
-# and (when Docker Hub secrets are configured) to public Docker Hub `docker.io/ovpt/unleash`
+# and (when Docker Hub secrets are configured) to public Docker Hub `docker.io/dolicorp/unleash`
 # for homelab Kubernetes QA (Talos linux/amd64, qa-immutable-images, PSS restricted).
 name: container-image
 
 on:
   push:
-    branches: [dev]
+    branches: [main, dev]
     paths:
       - "deploy/k8s/Dockerfile"
       - ".dockerignore"
@@ -37,7 +37,7 @@ concurrency:
 jobs:
   build-and-push:
     name: Container Image (linux/amd64 -> GHCR + Docker Hub)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       image_ref: ${{ steps.ref.outputs.image_ref }}
@@ -62,15 +62,25 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             echo "enabled=false" >> "${GITHUB_OUTPUT}"
             echo "Pull request event; skipping Docker Hub publishing."
-          elif [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
-            echo "enabled=true" >> "${GITHUB_OUTPUT}"
-            echo "Docker Hub dual-publishing enabled (docker.io/ovpt/unleash)."
-          elif [ -n "${DOCKERHUB_USERNAME}" ] || [ -n "${DOCKERHUB_TOKEN}" ]; then
-            echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "::warning::Only one of DOCKERHUB_USERNAME / DOCKERHUB_TOKEN is configured; both are required for docker.io/ovpt/unleash. Publishing to GHCR only."
           else
-            echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "Docker Hub secrets not configured; publishing to GHCR only."
+            case "${DOCKERHUB_TOKEN:-}" in
+              dckr_oat_*)
+                if [ "${DOCKERHUB_USERNAME:-}" != "dolicorp" ]; then
+                  echo "::error::Docker Hub organization access tokens (dckr_oat_*) require DOCKERHUB_USERNAME to be exactly 'dolicorp'." >&2
+                  exit 1
+                fi
+                ;;
+            esac
+            if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+              echo "enabled=true" >> "${GITHUB_OUTPUT}"
+              echo "Docker Hub dual-publishing enabled (docker.io/dolicorp/unleash)."
+            elif [ -n "${DOCKERHUB_USERNAME:-}" ] || [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+              echo "enabled=false" >> "${GITHUB_OUTPUT}"
+              echo "::warning::Only one of DOCKERHUB_USERNAME / DOCKERHUB_TOKEN is configured; both are required for docker.io/dolicorp/unleash. Publishing to GHCR only."
+            else
+              echo "enabled=false" >> "${GITHUB_OUTPUT}"
+              echo "Docker Hub secrets not configured; publishing to GHCR only."
+            fi
           fi
 
       - name: Login to GitHub Container Registry
@@ -98,7 +108,7 @@ jobs:
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::8}"
           GHCR_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          DOCKERHUB_IMAGE="docker.io/ovpt/unleash"
+          DOCKERHUB_IMAGE="docker.io/dolicorp/unleash"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           TAG_NAMES=("sha-${SHORT_SHA}")
@@ -214,6 +224,8 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # Local `load: true` single-image tarballs cannot carry OCI attestation manifests;
+          # the pushed OCI index step below generates full SLSA mode=max + SPDX SBOM attestations.
           provenance: false
           sbom: false
 
@@ -297,7 +309,6 @@ jobs:
           GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
           DOCKERHUB_IMAGE: ${{ steps.meta.outputs.dockerhub_image }}
           PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
-          TAG_NAMES: ${{ steps.meta.outputs.tag_names }}
           DIGEST: ${{ steps.build.outputs.digest }}
           DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
         run: |
@@ -323,25 +334,55 @@ jobs:
             echo "DOCKERHUB_REF=${DOCKERHUB_REF}"
           fi
 
+      - name: Verify pushed Docker Hub immutable image with Docker Scout
+        if: steps.dockerhub.outputs.enabled == 'true'
+        shell: bash
+        env:
+          DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_REF}" ]; then
+            echo "::error::DOCKERHUB_REF is empty despite Docker Hub publishing being enabled." >&2
+            exit 1
+          fi
+          docker scout quickview "${DOCKERHUB_REF}" || true
+          docker scout cves \
+            --platform linux/amd64 \
+            --only-severity critical,high \
+            --only-fixed \
+            --exit-code \
+            "${DOCKERHUB_REF}"
+
+      - name: Write workflow summary
+        shell: bash
+        env:
+          GHCR_REF: ${{ steps.ref.outputs.ghcr_ref }}
+          DOCKERHUB_REF: ${{ steps.ref.outputs.dockerhub_ref }}
+          TAG_NAMES: ${{ steps.meta.outputs.tag_names }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DOCKERHUB_ENABLED: ${{ steps.dockerhub.outputs.enabled }}
+        run: |
+          set -euo pipefail
           {
             echo "### OVPT Unleash Container Image (\`linux/amd64\`)"
             echo ""
             echo "| Champ | Valeur |"
             echo "| --- | --- |"
             echo "| Architecture | \`linux/amd64\` |"
+            echo "| Runner | \`ubuntu-24.04\` |"
             echo "| Revision | \`${GITHUB_SHA}\` |"
             echo "| Tags immuables | \`${TAG_NAMES}\` |"
             echo "| Digest | \`${DIGEST}\` |"
             echo "| Attestations Supply Chain | \`SLSA Provenance (mode=max) + SPDX SBOM\` |"
             if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
-              echo "| Gate CVE pré-publication | \`Docker Scout: 0 Critical / 0 High fixable (PASS)\` |"
+              echo "| Docker Scout | \`pre-publish + post-push immutable ref: PASS (0 Critical / 0 High fixable)\` |"
             else
               echo "| Gate CVE pré-publication | \`Trivy fallback: 0 Critical / 0 High fixable (PASS) — Docker Scout actif dès configuration DOCKERHUB_USERNAME/DOCKERHUB_TOKEN\` |"
             fi
-            echo "| GHCR (immuable) | \`${GHCR_REF}\` |"
+            echo "| \`GHCR_REF\` (immuable) | \`${GHCR_REF}\` |"
             if [ -n "${DOCKERHUB_REF}" ]; then
-              echo "| Docker Hub public (immuable) | \`${DOCKERHUB_REF}\` |"
+              echo "| \`DOCKERHUB_REF\` (public immuable) | \`${DOCKERHUB_REF}\` |"
             else
-              echo "| Docker Hub public | _ignoré (\`DOCKERHUB_USERNAME\` / \`DOCKERHUB_TOKEN\` non configurés)_ |"
+              echo "| \`DOCKERHUB_REF\` | _ignoré (\`DOCKERHUB_USERNAME\` / \`DOCKERHUB_TOKEN\` non configurés)_ |"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"

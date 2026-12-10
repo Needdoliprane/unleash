@@ -33,15 +33,15 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
 | Environnement | Registre & image | Visibilité | Pull secret K8s | Politique d'immuabilité |
 | :--- | :--- | :--- | :--- | :--- |
 | **K8s DEV** (`--context dev`) | `registry.k8s.home.arpa/dev/unleash:sha-<short-sha>@sha256:…` (Harbor LAN `192.168.1.201`, scan Trivy auto, rétention des 5 derniers tags) | Privé LAN | `ovtp-registry-pull` (déjà provisionné dans `unleash` par `ovtp-ops`, référencé via `imagePullSecrets` dans `overlays/dev/patches-dev.yaml` car `Deployment/unleash` utilise `ServiceAccount/unleash`) | Tag traçable `sha-<short-sha>` + digest `@sha256:…` |
-| **K8s QA** (`--context qa`) | `docker.io/ovpt/unleash:sha-<short-sha>@sha256:…` (Docker Hub public ; miroir CI identique sur `ghcr.io/needdoliprane/unleash`) | **Public** (`is_private: false`, open source Apache-2.0) | **Aucun** (`imagePullSecrets` non requis en QA) | Tag immuable (jamais `:latest`) + digest `@sha256:…` obligatoire (`ValidatingAdmissionPolicy qa-immutable-images`) |
+| **K8s QA** (`--context qa`) | `docker.io/dolicorp/unleash:sha-<short-sha>@sha256:…` (Docker Hub public `dolicorp/unleash` ; miroir CI identique sur `ghcr.io/needdoliprane/unleash`) | **Public** (`is_private: false`, open source Apache-2.0) | **Aucun** (`imagePullSecrets` non requis en QA) | Tag immuable (jamais `:latest`) + digest `@sha256:…` obligatoire (`ValidatingAdmissionPolicy qa-immutable-images`) |
 
-- **Parité binaire DEV ↔ QA** : le même index OCI `linux/amd64` (même digest `@sha256:…`, avec attestations `--provenance=mode=max --sbom=true`) est poussé vers Harbor DEV et promu sans reconstruction vers Docker Hub public `docker.io/ovpt/unleash` via `docker buildx imagetools create`, afin que `verify_k8s_unleash.py --env qa --compare-dev` prouve l'identité exacte de `imageID` entre DEV et QA sans coupler QA au réseau Harbor DEV.
-- **Double publication CI/CD (`.github/workflows/container-image.yml`)** :
+- **Parité binaire DEV ↔ QA** : le même index OCI `linux/amd64` (même digest `@sha256:…`, avec attestations `--provenance=mode=max --sbom=true`) est publié vers Docker Hub public `docker.io/dolicorp/unleash` (via CI `ubuntu-24.04`) et miroité sans reconstruction vers Harbor DEV (`registry.k8s.home.arpa/dev/unleash`) via `docker buildx imagetools create` (ou inversement Harbor DEV → Docker Hub), afin que `verify_k8s_unleash.py --env qa --compare-dev` prouve l'identité exacte de `imageID` entre DEV et QA sans coupler QA au réseau Harbor DEV.
+- **Double publication CI/CD (`.github/workflows/container-image.yml`, runner `ubuntu-24.04`, branches `[main, dev]`)** :
   - Construit un candidat local `linux/amd64` puis bloque la publication sur `0 Critical / 0 High fixable` via **Docker Scout** (`docker-scout v1.30.0` SHA-256 vérifié, `docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code`) dès que `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` sont configurés (Docker Scout exige une authentification Docker Hub sur les runners GitHub), et bascule sinon sur un gate bloquant **Trivy** (`aquasecurity/trivy-action`, `CRITICAL,HIGH --ignore-unfixed --exit-code 1`) sans jamais désactiver le contrôle CVE pré-publication.
   - Publie systématiquement sur `ghcr.io/needdoliprane/unleash` avec `provenance: mode=max` et `sbom: true` (via `GITHUB_TOKEN`, compatible PR/forks).
-  - Active automatiquement la double publication vers `docker.io/ovpt/unleash` (mêmes tags immuables `sha-<short-sha>`, `<version>` sur GitHub Release, labels OCI `org.opencontainers.image.{source,revision,licenses=Apache-2.0}`, attestations SBOM + SLSA et même digest `@sha256:…` publié dans `$GITHUB_STEP_SUMMARY`) dès que les deux secrets GitHub Repository suivants sont configurés :
-    - `DOCKERHUB_USERNAME` : identifiant Docker Hub autorisé sur l'organisation `ovpt`.
-    - `DOCKERHUB_TOKEN` : Personal Access Token Docker Hub scopé **Read & Write** sur l'organisation `ovpt` (jamais committé ni journalisé).
+  - Active automatiquement la double publication vers `docker.io/dolicorp/unleash` (mêmes tags immuables `sha-<short-sha>`, `<version>` sur GitHub Release, labels OCI `org.opencontainers.image.{source,revision,licenses=Apache-2.0}`, attestations SBOM + SLSA `mode=max`, vérification post-push Docker Scout sur la référence immuable `DOCKERHUB_REF` et résumé publié dans `$GITHUB_STEP_SUMMARY`) dès que les deux secrets GitHub Repository suivants sont configurés :
+    - `DOCKERHUB_USERNAME` : doit valoir exactement `dolicorp` si `DOCKERHUB_TOKEN` est un OAT (`dckr_oat_*` — validé en fail-fast par le workflow).
+    - `DOCKERHUB_TOKEN` : OAT (`dckr_oat_*`) ou PAT Docker Hub **Read & Write** scopé `dolicorp` (jamais committé ni journalisé).
 - **Build & push local depuis le Mac (`--platform linux/amd64`)** :
 
   ```bash
@@ -66,10 +66,9 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
   docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code \
     "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}"
 
-  # 4. Promotion sans reconstruction Harbor DEV -> Docker Hub public (parité @sha256:… & attestations garanties)
-  # (une fois le dépôt public docker.io/ovpt/unleash créé)
+  # 4. Promotion sans reconstruction Harbor DEV <-> Docker Hub public (parité @sha256:… & attestations garanties)
   docker buildx imagetools create \
-    -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
+    -t "docker.io/dolicorp/unleash:sha-${SHORT_SHA}" \
     "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}@sha256:<digest-oci-index>"
   ```
 
@@ -119,9 +118,9 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
    python3 -B tools/e2e/verify_k8s_unleash.py --env dev
    ```
 
-## 5. Promotion par digest immuable DEV → QA (`--context qa`, Docker Hub public `ovpt/unleash`)
+## 5. Promotion par digest immuable DEV → QA (`--context qa`, Docker Hub public `dolicorp/unleash`)
 
-On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni la configuration, ni les données (le PVC QA utilise `truenas-nfs-qa` avec reclaim `Retain` ; ne jamais supprimer le PVC ou le namespace QA sans accord explicite de Louis). QA ne dépend jamais de Harbor DEV et tire depuis le dépôt public `docker.io/ovpt/unleash` sans `imagePullSecret`.
+On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni la configuration, ni les données (le PVC QA utilise `truenas-nfs-qa` avec reclaim `Retain` ; ne jamais supprimer le PVC ou le namespace QA sans accord explicite de Louis). QA ne dépend jamais de Harbor DEV et tire depuis le dépôt public `docker.io/dolicorp/unleash` (`is_private: false`) sans `imagePullSecret`.
 
 1. Relever le digest exact exécuté en DEV :
 
@@ -131,12 +130,12 @@ On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni
        -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\n"}'
    ```
 
-2. Reporter ce **même** tag immuable et ce **même** digest `sha256:...` sur `docker.io/ovpt/unleash` dans `deploy/k8s/overlays/qa/kustomization.yaml` (requis par `ValidatingAdmissionPolicy qa-immutable-images` et la parité DEV ↔ QA) :
+2. Reporter ce **même** tag immuable et ce **même** digest `sha256:...` sur `docker.io/dolicorp/unleash` dans `deploy/k8s/overlays/qa/kustomization.yaml` (requis par `ValidatingAdmissionPolicy qa-immutable-images` et la parité DEV ↔ QA) :
 
    ```yaml
    images:
      - name: ghcr.io/needdoliprane/unleash
-       newName: docker.io/ovpt/unleash
+       newName: docker.io/dolicorp/unleash
        newTag: sha-<short-sha>
        digest: sha256:<digest-linux-amd64>
    ```

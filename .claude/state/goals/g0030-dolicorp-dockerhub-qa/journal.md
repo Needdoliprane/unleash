@@ -1,0 +1,4 @@
+# Journal g0030-dolicorp-dockerhub-qa
+
+- 2026-12-10T20:24:56Z | cadrage | Worktree `.claude/worktrees/g0030-dolicorp-dockerhub-qa` créé sur `goal/g0030-dolicorp-dockerhub-qa` depuis `dev@9dc8d922` (`core.fileMode = false`). Vérification préalable confirmée : dépôt public `docker.io/dolicorp/unleash` actif (`is_private: False`), clusters K8s `dev` et `qa` accessibles (`pods` 2/2 Running), Docker Scout v1.28.0 & `gh` disponibles. Phase 1 démarrée (`EN COURS`).
+- 2026-12-10T20:29:53Z | phase-1-done | `.github/workflows/container-image.yml`, `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml`, `tools/test_container_hardening.py`, `HANDOFF.md` & `current-state.md` mis à jour et validés (`YAML_PARSE_OK`, `unittest discover -s tools` 46 OK skipped=1, `--check-spdx` 1234/1234, `HYGIENE_LS_FILES_CLEAN`). Passage en Phase 2 (`EN COURS`) pour déclencher la CI réelle sur `origin/dev`.

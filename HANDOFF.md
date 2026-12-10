@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-10T20:52:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-10T21:29:53+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (Mandat 21 `g0029-docker-scout-cve-remediation` + revue critique indépendante `g0029-review-fixes` **CLÔTURÉS & INTÉGRÉS** sur `dev` depuis `dev@7b6535e4`)
-- **SHA Git de départ (`g0029-docker-scout-cve-remediation`)** : `7b6535e4` (`dev@7b6535e4`)
-- **SHA Git courant** : `goal/g0029-review-fixes` intégré `--no-ff` sur `dev` (`main` intouché)
-- **État `git status`** : propre après intégration et retrait du worktree `.claude/worktrees/g0029-review-fixes` ; `core.fileMode = false` conservé
+- **Branche active** : `goal/g0030-dolicorp-dockerhub-qa` (Mandat 25 `g0030-dolicorp-dockerhub-qa` — **Phase 1 DONE, Phase 2 EN COURS** depuis `dev@9dc8d922`)
+- **SHA Git de départ (`g0030-dolicorp-dockerhub-qa`)** : `9dc8d922` (`dev@9dc8d922`)
+- **SHA Git courant** : commit Phase 1 prêt pour fusion `--no-ff` sur `dev` et push `origin/dev`
+- **État `git status`** : worktree `.claude/worktrees/g0030-dolicorp-dockerhub-qa` prêt à committer (`core.fileMode = false`) ; racine `dev@9dc8d922` propre
 
 ## 2. Journal chronologique des actions
 
@@ -181,6 +181,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
       - Durcissement `tools/e2e/stage_ovtp_ops_stack.py` (`_assert_allowed_dockerfile` inspectant `FROM`/`ARG` hors commentaires, passage des `VCS_REF`/`IMAGE_VERSION`/`BUILD_DATE` OCI sur `k8s-dockerfile`, `DEBIAN_FRONTEND=noninteractive` + `--provenance=mode=max` sur `--build-mode bench`).
       - Ajout de la suite permanente `tools/test_container_hardening.py` (5 tests : digests Trixie multi-arch, gate CVE + SBOM/SLSA avant push, parité digests, garde `nativegui`/`webkit2gtk`).
     - **Re-vérification complète (0 régression)** : `run_business_and_modes_e2e.py` **4/4 PASS** (`E2E-10..13`), `run_redteam_v2_e2e.py` **6/6 PASS** (`RT-01..06`, `ZERO_HARNESS_IMAGES` vérifié), Playwright live `UNLEASH_LIVE_TESTS=0 pnpm test:e2e` **15/15 PASS (42.2s)** (`prettier`/`tsc`/`eslint` 0 erreur), `run_ovtp_ops_e2e.py` **9/9 PASS**, `stage_ovtp_ops_stack.py --build-mode bench --profile release` **PASS** (`BENCH_MODE_TRIXIE_OK`), `stage_ovtp_ops_stack.py` défaut `k8s-dockerfile` reconstruit avec labels OCI `revision`/`version`/`created` (3/3 Healthy, `run_ovtp_ops_e2e.py` 9/9 PASS), `verify_k8s_unleash.py --env dev` **10/10 PASS**, `kubectl --context qa apply --dry-run=server` **9/9 PASS**, `docker scout cves` **0C/0H fixable**, SPDX **`1234/1234` (0 manquant)**, `unittest discover -s tools` **42 tests OK**.
+48. **`2026-12-10T21:29:53+01:00` — Mandat 25 (`g0030-dolicorp-dockerhub-qa`) Phase 1 DONE : CI/CD `docker.io/dolicorp/unleash`, OAT `dckr_oat_*`, `ubuntu-24.04`, Docker Scout pré-push + post-push & tests** :
+    - Création du worktree isolé `.claude/worktrees/g0030-dolicorp-dockerhub-qa` (`goal/g0030-dolicorp-dockerhub-qa` depuis `dev@9dc8d922`, `core.fileMode = false`) et de `.claude/state/goals/g0030-dolicorp-dockerhub-qa/{goal.md,journal.md}`.
+    - `.github/workflows/container-image.yml` : remplacement `docker.io/ovpt/unleash` → `docker.io/dolicorp/unleash`, validation OAT `dckr_oat_*` exigeant `DOCKERHUB_USERNAME == dolicorp` (fail-fast `exit 1` sans jamais imprimer le jeton), `runs-on: ubuntu-24.04`, `on.push.branches: [main, dev]`, 7/7 `uses:` épinglés par SHA-40, `provenance: mode=max` + `sbom: true` + explication `--load`, vérification post-push `docker scout quickview` + `docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code "${DOCKERHUB_REF}"`, et écriture de `$GITHUB_STEP_SUMMARY` après le contrôle post-push.
+    - `deploy/k8s/README.md` & `deploy/k8s/overlays/qa/kustomization.yaml` : migration `ovpt/unleash` → `dolicorp/unleash` (`is_private: false`, zéro `imagePullSecret`), documentation des secrets `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` (OAT `dckr_oat_*`).
+    - `tools/test_container_hardening.py` : ajout de 4 tests couvrant `dolicorp/unleash`, absence de `ovpt/unleash`, `ubuntu-24.04`, `[main, dev]`, exécution bash réelle des 7 scénarios OAT, validation tags/`:latest`, vérification post-push Docker Scout + `$GITHUB_STEP_SUMMARY`, et hygiène `.dockerignore`.
+    - Validations Phase 1 PASS : parsing YAML (`15` steps), `python3 -B -m unittest discover -s tools -v` (**46 tests OK, skipped=1**), `generate_sbom.py --check-spdx` (**`1234/1234`**), hygiène `git ls-files` propre. Fusion `--no-ff` sur `dev` et push `origin/dev` pour déclencher la CI réelle (`Phase 2 EN COURS`).
 
 ### Tableau comparatif `docker scout quickview` — Avant / Après (Mandat 21 / `g0029`)
 
@@ -198,6 +204,7 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 | Phase | Commande exacte | Statut | Résultat |
 | --- | --- | --- | --- |
+| `g0030` Phase 1 — CI/CD `dolicorp/unleash`, doc, tests & hygiène | `yaml.safe_load(.github/workflows/container-image.yml)` + `python3 -B -m unittest discover -s tools -v` + `python3 -B tools/generate_sbom.py --check-spdx` + contrôle `git ls-files` | **PASS** | `YAML_PARSE_OK` (15 steps) ; **`tools` 46 tests OK (skipped=1)** (incl. 9 tests `test_container_hardening.py` + 7 scénarios bash OAT) ; **SPDX `1234/1234` (0 manquant)** ; `HYGIENE_LS_FILES_CLEAN` |
 | `g0029-review` Réparation E2E/Playwright/Red-Team + `--build-mode bench` + tests unitaires | `run_business_and_modes_e2e.py` + `run_redteam_v2_e2e.py` + `pnpm test:e2e` (15 tests live) + `run_ovtp_ops_e2e.py` + `stage_ovtp_ops_stack.py --build-mode bench` + `stage_ovtp_ops_stack.py` (`k8s-dockerfile`) + `unittest discover -s tools` + `generate_sbom.py --check-spdx` | **PASS** | `E2E-10..13` **4/4 PASS** ; `RT-01..06` **6/6 PASS** (`ZERO_HARNESS_IMAGES`) ; Playwright **15/15 PASS (42.2s)** (sidecar `nginx:stable-alpine` 100 % hors-ligne, `prettier`/`tsc`/`eslint` 0 erreur) ; `E2E-01..09` **9/9 PASS** ; `--build-mode bench` **PASS** (`BENCH_MODE_TRIXIE_OK`) ; `tools` **42 tests OK (skipped=1)** (incl. `test_container_hardening` 5/5) ; SPDX **`1234/1234`** |
 | `g0029` CI GitHub `container-image` (`48626486351`) + Docker Scout GHCR live | `gh run watch 48626486351` + `docker buildx imagetools inspect ghcr.io/needdoliprane/unleash:sha-dae86e31` + `docker scout quickview/cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code ghcr.io/needdoliprane/unleash:sha-dae86e31` | **PASS** | Run `48626486351` **SUCCESS (2m46s)** (`Trivy fallback` PASS + `provenance: mode=max` + `sbom: true`) ; `sha256:58765353…` : **Score `A (94 %)` (6/7 policies)**, **`0C / 1H / 1M / 27L`**, **`0C / 0H fixable` (`GHCR_GATE_EXIT=0`)**, **`✓ Supply chain attestations (0 deviations)`** (SBOM 80 pkgs + SLSA), 73 Mo |
 | `g0029` Build Harbor DEV `linux/amd64` + SBOM/SLSA & Docker Scout | `docker buildx build --platform linux/amd64 --provenance=mode=max --sbom=true -f deploy/k8s/Dockerfile -t registry.k8s.home.arpa/dev/unleash:sha-77101259 --push` + `imagetools inspect` + `docker scout quickview` + `docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code` + contrôle runtime/hygiène | **PASS** | `sha256:72a882fdffa6579013c67fa85e2f2a0ebc4f2dc3974a3f143ad3a7ba1a309228` (index OCI `linux/amd64` + `attestation-manifest` SBOM 81 pkgs + SLSA `mode=max`) ; **`0C / 1H / 1M / 27L`** (`B 83 %`, 5/7 policies dont `✓ Supply chain attestations`), **`0C / 0H fixable` (`GATE_EXIT=0`)**, 73 Mo, `IMAGE_HYGIENE_AND_EXEC_OK` (`git` absent, `uid=1000`, 0 `.claude`) |
@@ -272,7 +279,8 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
     2. Créer le dépôt **public** (`is_private: false`) `ovpt/unleash` : `https://hub.docker.com/orgs/ovpt/repositories`
     3. Configurer les secrets GitHub Repository `DOCKERHUB_USERNAME` et `DOCKERHUB_TOKEN` (PAT Read & Write scopé `ovpt`) pour activer la double publication automatique dans `.github/workflows/container-image.yml`.
     4. Déblocage en 3 commandes dès création de `ovpt/unleash` (promeut sans reconstruction l'index OCI Debian 13 Trixie + SBOM + SLSA `sha256:72a882fd…` via `docker buildx imagetools create -t docker.io/ovpt/unleash:sha-77101259 registry.k8s.home.arpa/dev/unleash:sha-77101259@sha256:72a882fdffa6579013c67fa85e2f2a0ebc4f2dc3974a3f143ad3a7ba1a309228`, vérifie le manifest anonyme `linux/amd64`, puis applique `kubectl --context qa apply -k deploy/k8s/overlays/qa` et lance `verify_k8s_unleash.py --env qa --compare-dev`).
-- **`[EN COURS]`** : *(aucun goal actif ; Mandat 21 `g0029-docker-scout-cve-remediation` clôturé et intégré sur `dev`)*
+- **`[EN COURS]`** :
+  - **Mandat 25 (`g0030-dolicorp-dockerhub-qa`) — Phase 1 `[DONE]` · Phase 2 `[EN COURS]`** : suivi du run CI réel `.github/workflows/container-image.yml` (`ubuntu-24.04`) sur `origin/dev`, vérification anonyme `docker.io/dolicorp/unleash:sha-<short>@sha256:<digest>`, contrôle Docker Scout local & miroir bit-à-bit sur Harbor DEV (`registry.k8s.home.arpa/dev/unleash`).
 - **`[TODO]`** :
   - **Recette rapide 15 min par Louis** : suivre la section 6 (« Guide de recette — Louis en 15 minutes ») de [`.claude/audits/V1_AUDIT_CERTIFICATION.md`](.claude/audits/V1_AUDIT_CERTIFICATION.md) sur la stack locale active `https://unleash.ovpt.localhost:17432`.
   - Optionnel sur le Mac de Louis (non modifié automatiquement) : ajout `/etc/hosts` (`192.168.1.215 unleash.dev.k8s.home.arpa sso.dev.k8s.home.arpa` et `192.168.1.230 unleash.qa.k8s.home.arpa sso.qa.k8s.home.arpa`) et confiance CA `homelab-dev-ca.crt` / `homelab-qa-ca.crt` (voir `deploy/k8s/README.md`).
@@ -280,7 +288,7 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 5. Ressources actives
 
-- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` (`dev`, `core.fileMode = false`, 0 worktree actif après retrait de `.claude/worktrees/g0029-docker-scout-cve-remediation`). Résidu SMB-oplocked gitignored `.claude/worktrees/g0025-v1-audit-ui-cert/.claude/examples/skill.json` (non bloquant, hors Git).
+- **Worktrees Unleash** : `/Volumes/personal_folder/Unleash` (`dev@9dc8d922`, propre) + worktree actif `/Volumes/personal_folder/Unleash/.claude/worktrees/g0030-dolicorp-dockerhub-qa` (`goal/g0030-dolicorp-dockerhub-qa`, `core.fileMode = false`). Résidu SMB-oplocked gitignored `.claude/worktrees/g0025-v1-audit-ui-cert/.claude/examples/skill.json` (non bloquant, hors Git).
 - **Harbor DEV (`registry.k8s.home.arpa`, `192.168.1.201`)** : index OCI `linux/amd64` Debian 13 Trixie (sans `git`, SBOM + SLSA `mode=max`, `0C/1H`, `0` fixable, `B 83 %`) poussé et actif : `registry.k8s.home.arpa/dev/unleash:sha-77101259@sha256:72a882fdffa6579013c67fa85e2f2a0ebc4f2dc3974a3f143ad3a7ba1a309228`.
 - **Stack locale Unleash (`unleash-ovtp-ops`, reconstruite depuis `deploy/k8s/Dockerfile` Debian 13 Trixie — `ovpt/unleash-runtime:local` `d236c051ae93`, 73 Mo comp. / 298 Mo local, `0C/1H`, `0` fixable, `B 78 %`)** : `unleash-ovtp-ops-unleashd-1` (Up, healthy, `network_mode=none`, 0 port TCP, 0 zombie), `unleash-ovtp-ops-unleash-web-1` (Up, healthy), `unleash-ovtp-ops-unleash-proxy-1` (Up, healthy, `127.0.0.1:17432->17432/tcp`, cert feuille public `/tmp/unleash-e2e-certs/proxy.crt`).
 - **Keycloak mutualisé `ovtp-ops` (actif, lecture seule)** : `ovtp-ops-{postgres,keycloak,sso-proxy,sso-admin}-1` (`https://sso.ovpt.test:18440`, 10/10 PASS).
