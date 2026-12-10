@@ -15,11 +15,17 @@ import textwrap
 import unittest
 from pathlib import Path
 
+try:
+    import yaml  # type: ignore[import-untyped]
+except ModuleNotFoundError:
+    yaml = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE_PATH = REPO_ROOT / "deploy" / "k8s" / "Dockerfile"
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "container-image.yml"
 K8S_README_PATH = REPO_ROOT / "deploy" / "k8s" / "README.md"
+DEV_KUSTOMIZATION_PATH = REPO_ROOT / "deploy" / "k8s" / "overlays" / "dev" / "kustomization.yaml"
 QA_KUSTOMIZATION_PATH = REPO_ROOT / "deploy" / "k8s" / "overlays" / "qa" / "kustomization.yaml"
 STAGE_SCRIPT_PATH = REPO_ROOT / "tools" / "e2e" / "stage_ovtp_ops_stack.py"
 HARNESS_SCRIPT_PATH = REPO_ROOT / "tools" / "e2e" / "e2e_harness.py"
@@ -343,6 +349,7 @@ class ContainerHardeningTests(unittest.TestCase):
         def run_meta(
             *,
             event_name: str = "push",
+            ref_name: str = "dev",
             tag_suffix: str = "",
             release_tag: str = "",
             dockerhub_enabled: str = "true",
@@ -355,6 +362,7 @@ class ContainerHardeningTests(unittest.TestCase):
                     "GITHUB_SHA": "1234567890abcdef1234567890abcdef12345678",
                     "GITHUB_REPOSITORY": "Needdoliprane/unleash",
                     "GITHUB_EVENT_NAME": event_name,
+                    "GITHUB_REF_NAME": ref_name,
                     "TAG_SUFFIX": tag_suffix,
                     "RELEASE_TAG": release_tag,
                     "DOCKERHUB_ENABLED": dockerhub_enabled,
@@ -374,7 +382,7 @@ class ContainerHardeningTests(unittest.TestCase):
                         kv[k] = v
                 return proc, kv
 
-        proc, kv = run_meta()
+        proc, kv = run_meta(ref_name="dev")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(kv["dockerhub_image"], "docker.io/dolicorp/unleash")
         self.assertEqual(kv["primary_tag"], "sha-12345678")
@@ -389,9 +397,187 @@ class ContainerHardeningTests(unittest.TestCase):
             "docker.io/dolicorp/unleash:sha-12345678,docker.io/dolicorp/unleash:dev-12345678",
         )
 
-        for bad_suffix in ("latest", "LATEST", "bad/tag"):
+        # Pushing to `main` must not label the release branch image as `dev-<short-sha>`.
+        proc_main, kv_main = run_meta(ref_name="main")
+        self.assertEqual(proc_main.returncode, 0, proc_main.stderr)
+        self.assertEqual(
+            kv_main["ghcr_tags"],
+            "ghcr.io/needdoliprane/unleash:sha-12345678,ghcr.io/needdoliprane/unleash:main-12345678",
+        )
+        self.assertEqual(
+            kv_main["dockerhub_tags"],
+            "docker.io/dolicorp/unleash:sha-12345678,docker.io/dolicorp/unleash:main-12345678",
+        )
+
+        # Release event produces sha-<short>, vX.Y.Z, X.Y.Z with primary_tag=vX.Y.Z.
+        proc_rel, kv_rel = run_meta(event_name="release", ref_name="v1.2.3", release_tag="v1.2.3")
+        self.assertEqual(proc_rel.returncode, 0, proc_rel.stderr)
+        self.assertEqual(kv_rel["primary_tag"], "v1.2.3")
+        self.assertEqual(kv_rel["tag_names"], "sha-12345678,v1.2.3,1.2.3")
+        self.assertEqual(
+            kv_rel["dockerhub_tags"],
+            "docker.io/dolicorp/unleash:sha-12345678,docker.io/dolicorp/unleash:v1.2.3,docker.io/dolicorp/unleash:1.2.3",
+        )
+
+        # Docker Hub disabled -> dockerhub_tags empty and tags contains only GHCR.
+        proc_ghcr, kv_ghcr = run_meta(dockerhub_enabled="false")
+        self.assertEqual(proc_ghcr.returncode, 0, proc_ghcr.stderr)
+        self.assertEqual(kv_ghcr["dockerhub_tags"], "")
+        self.assertEqual(kv_ghcr["tags"], kv_ghcr["ghcr_tags"])
+        self.assertNotIn("dolicorp/unleash", kv_ghcr["tags"])
+
+        for bad_suffix in ("latest", "LATEST", "bad/tag", "   "):
             proc_bad, _ = run_meta(event_name="workflow_dispatch", tag_suffix=bad_suffix)
             self.assertNotEqual(proc_bad.returncode, 0, f"Expected refusal for {bad_suffix!r}")
+
+        proc_bad_rel, _ = run_meta(event_name="release", release_tag="latest")
+        self.assertNotEqual(proc_bad_rel.returncode, 0)
+
+    def test_container_workflow_yaml_outputs_ref_and_summary_scripts(self) -> None:
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # Job-level outputs must never expose `dockerhub_ref` because `dolicorp` matches the
+        # DOCKERHUB_USERNAME secret and causes GitHub Actions to drop the output with a warning.
+        outputs_block = workflow_text.split("    outputs:", 1)[1].split("    steps:", 1)[0]
+        self.assertNotIn("dockerhub_ref:", outputs_block)
+        self.assertIn("primary_tag:", outputs_block)
+        self.assertIn("digest:", outputs_block)
+        self.assertIn("ghcr_ref:", outputs_block)
+        self.assertIn("dockerhub_enabled:", outputs_block)
+
+        if yaml is not None:
+            parsed = yaml.safe_load(workflow_text)
+            on_cfg = parsed.get("on", parsed.get(True))
+            self.assertEqual(on_cfg["push"]["branches"], ["main", "dev"])
+            self.assertIn("release", on_cfg)
+            self.assertIn("workflow_dispatch", on_cfg)
+            job = parsed["jobs"]["build-and-push"]
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            self.assertNotIn("dockerhub_ref", job["outputs"])
+            self.assertIn("primary_tag", job["outputs"])
+            self.assertGreaterEqual(len(job["steps"]), 15)
+
+        ref_script = _extract_workflow_step_run(workflow_text, "Record immutable digest references")
+        summary_script = _extract_workflow_step_run(workflow_text, "Write workflow summary")
+        valid_digest = "sha256:" + ("a" * 64)
+
+        for hub_enabled in ("true", "false"):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "github_output"
+                summary_path = Path(tmp) / "step_summary"
+                out_path.write_text("", encoding="utf-8")
+                summary_path.write_text("", encoding="utf-8")
+                ref_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GHCR_IMAGE": "ghcr.io/needdoliprane/unleash",
+                    "DOCKERHUB_IMAGE": "docker.io/dolicorp/unleash",
+                    "PRIMARY_TAG": "sha-12345678",
+                    "DIGEST": valid_digest,
+                    "DOCKERHUB_ENABLED": hub_enabled,
+                    "GITHUB_OUTPUT": str(out_path),
+                }
+                proc_ref = subprocess.run(
+                    ["bash", "-c", ref_script],
+                    env=ref_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_ref.returncode, 0, proc_ref.stderr)
+                ref_kv = dict(
+                    line.split("=", 1)
+                    for line in out_path.read_text(encoding="utf-8").splitlines()
+                    if "=" in line
+                )
+                self.assertEqual(
+                    ref_kv["ghcr_ref"], f"ghcr.io/needdoliprane/unleash:sha-12345678@{valid_digest}"
+                )
+                expected_hub_ref = (
+                    f"docker.io/dolicorp/unleash:sha-12345678@{valid_digest}"
+                    if hub_enabled == "true"
+                    else ""
+                )
+                self.assertEqual(ref_kv["dockerhub_ref"], expected_hub_ref)
+
+                sum_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GITHUB_SHA": "1234567890abcdef1234567890abcdef12345678",
+                    "GHCR_REF": ref_kv["ghcr_ref"],
+                    "DOCKERHUB_REF": ref_kv["dockerhub_ref"],
+                    "TAG_NAMES": "sha-12345678,dev-12345678",
+                    "DIGEST": valid_digest,
+                    "DOCKERHUB_ENABLED": hub_enabled,
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
+                }
+                proc_sum = subprocess.run(
+                    ["bash", "-c", summary_script],
+                    env=sum_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_sum.returncode, 0, proc_sum.stderr)
+                summary_text = summary_path.read_text(encoding="utf-8")
+                self.assertIn(ref_kv["ghcr_ref"], summary_text)
+                self.assertIn("SLSA Provenance (mode=max) + SPDX SBOM", summary_text)
+                if hub_enabled == "true":
+                    self.assertIn(expected_hub_ref, summary_text)
+                    self.assertIn("pre-publish + post-push immutable ref: PASS", summary_text)
+                else:
+                    self.assertIn("Trivy fallback", summary_text)
+
+        # Invalid digest must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output"
+            out_path.write_text("", encoding="utf-8")
+            proc_bad_digest = subprocess.run(
+                ["bash", "-c", ref_script],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GHCR_IMAGE": "ghcr.io/needdoliprane/unleash",
+                    "DOCKERHUB_IMAGE": "docker.io/dolicorp/unleash",
+                    "PRIMARY_TAG": "sha-12345678",
+                    "DIGEST": "sha256:not-a-valid-digest",
+                    "DOCKERHUB_ENABLED": "true",
+                    "GITHUB_OUTPUT": str(out_path),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_bad_digest.returncode, 0)
+
+    def test_k8s_overlays_parity_and_zero_qa_pull_secrets(self) -> None:
+        for k8s_file in (REPO_ROOT / "deploy" / "k8s").rglob("*"):
+            if k8s_file.is_file():
+                content = k8s_file.read_text(encoding="utf-8", errors="ignore")
+                self.assertIsNone(
+                    LEGACY_OVPT_REPO_RE.search(content),
+                    f"Legacy ovpt/unleash reference found in {k8s_file}",
+                )
+
+        dev_text = DEV_KUSTOMIZATION_PATH.read_text(encoding="utf-8")
+        qa_text = QA_KUSTOMIZATION_PATH.read_text(encoding="utf-8")
+        self.assertIn("newName: registry.k8s.home.arpa/dev/unleash", dev_text)
+        self.assertIn("newName: docker.io/dolicorp/unleash", qa_text)
+        dev_tag = re.search(r"newTag:\s*(\S+)", dev_text)
+        qa_tag = re.search(r"newTag:\s*(\S+)", qa_text)
+        dev_dig = re.search(r"digest:\s*(sha256:[0-9a-f]{64})", dev_text)
+        qa_dig = re.search(r"digest:\s*(sha256:[0-9a-f]{64})", qa_text)
+        self.assertIsNotNone(dev_tag)
+        self.assertIsNotNone(qa_tag)
+        self.assertIsNotNone(dev_dig)
+        self.assertIsNotNone(qa_dig)
+        self.assertEqual(dev_tag.group(1), qa_tag.group(1))
+        self.assertEqual(dev_dig.group(1), qa_dig.group(1))
+
+        for qa_related in (
+            REPO_ROOT / "deploy" / "k8s" / "base" / "deployment.yaml",
+            REPO_ROOT / "deploy" / "k8s" / "base" / "serviceaccount.yaml",
+            QA_KUSTOMIZATION_PATH,
+            REPO_ROOT / "deploy" / "k8s" / "overlays" / "qa" / "patches-qa.yaml",
+        ):
+            self.assertNotIn("imagePullSecrets", qa_related.read_text(encoding="utf-8"))
 
     def test_dockerignore_hygiene(self) -> None:
         text = DOCKERIGNORE_PATH.read_text(encoding="utf-8")
