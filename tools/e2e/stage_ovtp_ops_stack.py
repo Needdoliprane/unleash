@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare the reproducible local Unleash Docker stack connected to ovtp-ops.
 
-- Builds `ovpt/unleash-runtime:local` from Linux ARM64 binaries built in the
-  shared Docker bench (`/cargo-target/shared/debug`) and the compiled
-  `apps/gui-renderer/dist` bundle (non-root uid/gid 1000, zero secrets baked in).
+- Builds `ovpt/unleash-runtime:local` from the hardened multi-stage
+  `deploy/k8s/Dockerfile` (default `--build-mode k8s-dockerfile`, Debian 13
+  Trixie slim pinned by digest, non-root uid/gid 1000, zero secrets baked in,
+  zero `git`/WebKit2GTK) or from pre-built Linux ARM64 binaries in the shared
+  Docker bench (`--build-mode bench`) onto the same hardened Debian 13 Trixie
+  slim base. Never uses `unleash-qualif-v1-nativegui` as a runtime base.
 - Stages strict POSIX Docker volumes (`0400` secrets, `0700` rendezvous/data,
   zero SMB bind-mounts in runtime containers).
 - Validates `docker compose config --quiet` and native `nginx -t`.
@@ -25,13 +28,18 @@ from pathlib import Path
 
 PROJECT_NAME = "unleash-ovtp-ops"
 BENCH_CONTAINER = os.environ.get("UNLEASH_DOCKER_BENCH", "unleash-bench-m4b-20261125")
-RUNTIME_BASE_IMAGE = "unleash-qualif-v1-nativegui:1.94.1"
+# Pinned Debian 13 (Trixie) slim multi-arch digest shared with deploy/k8s/Dockerfile.
+# Strictly forbids GUI/WebKit2GTK test images (e.g. unleash-qualif-v1-nativegui).
+RUNTIME_BASE_IMAGE = (
+    "debian:trixie-slim@sha256:"
+    "8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+)
+FORBIDDEN_BASE_IMAGE_TOKENS = ("nativegui", "webkit2gtk")
 RUNTIME_IMAGE = "ovpt/unleash-runtime:local"
 NGINX_IMAGE = (
     "nginx:stable-alpine@sha256:"
     "caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
 )
-ALPINE_IMAGE = "alpine:latest"
 DEFAULT_OVTP_OPS_ROOT = Path("/Volumes/personal_folder/ovtp-ops")
 SSD_GUI_DIST_CANDIDATES = (
     Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/dist"),
@@ -106,8 +114,11 @@ def stage_volume_files(
             "none",
             "-v",
             f"{volume}:/target",
-            ALPINE_IMAGE,
-            "sh",
+            "--user",
+            "0:0",
+            "--entrypoint",
+            "/bin/sh",
+            RUNTIME_IMAGE,
             "-c",
             "\n".join(script_lines),
         ],
@@ -115,7 +126,40 @@ def stage_volume_files(
     )
 
 
-def build_runtime_image(dist_dir: Path, profile: str = "debug") -> None:
+def _assert_allowed_base_image(image: str) -> None:
+    lowered = image.lower()
+    for token in FORBIDDEN_BASE_IMAGE_TOKENS:
+        if token in lowered:
+            raise SystemExit(
+                f"Refus fail-closed : l'image de base {image!r} contient le jeton interdit "
+                f"{token!r}. Utiliser deploy/k8s/Dockerfile (debian:trixie-slim)."
+            )
+
+
+def build_runtime_image_from_k8s_dockerfile(repo: Path) -> None:
+    dockerfile = repo / "deploy" / "k8s" / "Dockerfile"
+    if not dockerfile.is_file():
+        raise SystemExit(f"Dockerfile K8s introuvable : {dockerfile}")
+    dockerfile_text = dockerfile.read_text(encoding="utf-8")
+    _assert_allowed_base_image(dockerfile_text)
+    run(
+        [
+            "docker",
+            "buildx",
+            "build",
+            "--provenance=mode=max",
+            "-f",
+            str(dockerfile),
+            "-t",
+            RUNTIME_IMAGE,
+            "--load",
+            str(repo),
+        ]
+    )
+
+
+def build_runtime_image_from_bench(dist_dir: Path, profile: str = "debug") -> None:
+    _assert_allowed_base_image(RUNTIME_BASE_IMAGE)
     if not (dist_dir / "index.html").is_file():
         raise SystemExit(f"dist_dir introuvable ou incomplet : {dist_dir}")
     if profile not in ("debug", "release"):
@@ -139,7 +183,11 @@ def build_runtime_image(dist_dir: Path, profile: str = "debug") -> None:
         shutil.copytree(dist_dir, ctx / "dist")
         (ctx / "Dockerfile").write_text(
             f"""FROM {RUNTIME_BASE_IMAGE}
-RUN groupadd -g 1000 unleash 2>/dev/null || true \\
+RUN apt-get update \\
+ && apt-get upgrade -y \\
+ && apt-get install -y --no-install-recommends ca-certificates \\
+ && rm -rf /var/lib/apt/lists/* \\
+ && groupadd -g 1000 unleash 2>/dev/null || true \\
  && id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin unleash \\
  && install -d -m 0755 /usr/local/bin /usr/share/unleash-web
 COPY bin/unleashd /usr/local/bin/unleashd
@@ -148,12 +196,16 @@ COPY bin/unleash-process-host /usr/local/bin/unleash-process-host
 COPY bin/unleash-agent-worker /usr/local/bin/unleash-agent-worker
 COPY dist /usr/share/unleash-web/dist
 RUN chmod 0755 /usr/local/bin/unleashd /usr/local/bin/unleash /usr/local/bin/unleash-process-host /usr/local/bin/unleash-agent-worker \\
- && chmod -R a+rX /usr/share/unleash-web/dist
+ && find /usr/share/unleash-web/dist -type d -exec chmod 0755 {{}} + \\
+ && find /usr/share/unleash-web/dist -type f -exec chmod 0644 {{}} +
 USER 1000:1000
+WORKDIR /tmp
+ENTRYPOINT ["/usr/local/bin/unleash"]
+CMD ["--help"]
 """,
             encoding="utf-8",
         )
-        run(["docker", "build", "--pull=false", "-t", RUNTIME_IMAGE, str(ctx)])
+        run(["docker", "buildx", "build", "-t", RUNTIME_IMAGE, "--load", str(ctx)])
 
 
 def main() -> int:
@@ -161,23 +213,33 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--ovtp-ops", type=Path, default=DEFAULT_OVTP_OPS_ROOT)
     parser.add_argument("--dist-dir", type=Path, default=None)
+    parser.add_argument(
+        "--build-mode",
+        choices=("k8s-dockerfile", "bench"),
+        default="k8s-dockerfile",
+        help="Image build source: 'k8s-dockerfile' (default, deploy/k8s/Dockerfile) or 'bench' (Debian 13 Trixie slim + binaries from shared Docker bench).",
+    )
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     parser.add_argument("--export-proxy-cert", type=Path, default=None)
     parser.add_argument("--skip-image-build", action="store_true")
     args = parser.parse_args()
 
     repo = args.repo_root.resolve()
-    dist_dir = resolve_dist_dir(args.dist_dir, repo)
     secret_src = args.ovtp_ops / ".state" / "clients" / "unleash" / "unleash_oidc_client_secret"
     if not secret_src.is_file():
         raise SystemExit(f"Secret client OIDC introuvable : {secret_src}")
 
     if not args.skip_image_build:
-        print(
-            f"[stage] Building {RUNTIME_IMAGE} from {BENCH_CONTAINER}:/cargo-target/shared/{args.profile} "
-            f"+ dist_dir={dist_dir} ..."
-        )
-        build_runtime_image(dist_dir, profile=args.profile)
+        if args.build_mode == "k8s-dockerfile":
+            print(f"[stage] Building {RUNTIME_IMAGE} from {repo / 'deploy' / 'k8s' / 'Dockerfile'} ...")
+            build_runtime_image_from_k8s_dockerfile(repo)
+        else:
+            dist_dir = resolve_dist_dir(args.dist_dir, repo)
+            print(
+                f"[stage] Building {RUNTIME_IMAGE} from {RUNTIME_BASE_IMAGE} + "
+                f"{BENCH_CONTAINER}:/cargo-target/shared/{args.profile} + dist_dir={dist_dir} ..."
+            )
+            build_runtime_image_from_bench(dist_dir, profile=args.profile)
 
     # 1. Stage empty data & private rendezvous volumes (0700, uid 1000, zero S_ISGID)
     stage_volume_files(

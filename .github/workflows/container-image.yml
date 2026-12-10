@@ -191,7 +191,63 @@ jobs:
             echo "tags=${TAGS_CSV}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Build and push linux/amd64 runtime image
+      - name: Build local linux/amd64 candidate for Docker Scout CVE gate
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
+        with:
+          context: .
+          file: deploy/k8s/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: unleash-ci-scan:local
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            IMAGE_VERSION=${{ steps.meta.outputs.image_version }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          labels: |
+            org.opencontainers.image.title=OVPT Unleash Runtime
+            org.opencontainers.image.description=OVPT Unleash — Open-source AI agent host (linux/amd64)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.image_version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+      - name: Install pinned Docker Scout CLI (v1.30.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCOUT_VERSION="1.30.0"
+          SCOUT_TARBALL="docker-scout_${SCOUT_VERSION}_linux_amd64.tar.gz"
+          SCOUT_SHA256="bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          curl -fsSL \
+            "https://github.com/docker/scout-cli/releases/download/v${SCOUT_VERSION}/${SCOUT_TARBALL}" \
+            -o "${TMP_DIR}/${SCOUT_TARBALL}"
+          echo "${SCOUT_SHA256}  ${TMP_DIR}/${SCOUT_TARBALL}" | sha256sum -c -
+          install -d -m 0755 "${HOME}/.docker/cli-plugins"
+          tar -xzf "${TMP_DIR}/${SCOUT_TARBALL}" -C "${HOME}/.docker/cli-plugins" docker-scout
+          chmod 0755 "${HOME}/.docker/cli-plugins/docker-scout"
+          docker scout version
+
+      - name: Gate Docker Scout CVEs (0 Critical / 0 High fixable before publish)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker scout quickview local://unleash-ci-scan:local || true
+          docker scout cves \
+            --platform linux/amd64 \
+            --only-severity critical,high \
+            --only-fixed \
+            --exit-code \
+            local://unleash-ci-scan:local
+
+      - name: Build and push linux/amd64 runtime image with SBOM and SLSA provenance
         id: build
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
         with:
@@ -213,9 +269,8 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: false
-          sbom: false
+          provenance: mode=max
+          sbom: true
 
       - name: Record immutable digest references
         id: ref
@@ -259,6 +314,8 @@ jobs:
             echo "| Revision | \`${GITHUB_SHA}\` |"
             echo "| Tags immuables | \`${TAG_NAMES}\` |"
             echo "| Digest | \`${DIGEST}\` |"
+            echo "| Attestations Supply Chain | \`SLSA Provenance (mode=max) + SPDX SBOM\` |"
+            echo "| Gate Docker Scout | \`0 Critical / 0 High fixable (PASS)\` |"
             echo "| GHCR (immuable) | \`${GHCR_REF}\` |"
             if [ -n "${DOCKERHUB_REF}" ]; then
               echo "| Docker Hub public (immuable) | \`${DOCKERHUB_REF}\` |"
