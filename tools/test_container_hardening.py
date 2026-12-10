@@ -217,16 +217,32 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertIn("provenance: mode=max", workflow_text)
         self.assertIn("sbom: true", workflow_text)
 
+        candidate_idx = workflow_text.index(
+            "Build local linux/amd64 candidate for Docker Scout CVE gate"
+        )
+        login_hub_pre_idx = workflow_text.index(
+            "Login to Docker Hub (optional, after anonymous library/* base pulls)"
+        )
+        logout_hub_idx = workflow_text.index(
+            "Logout Docker Hub before GHCR push (prevent OAT 401 on library/* base pulls)"
+        )
         push_idx = workflow_text.index(
             "Build and push linux/amd64 runtime image with SBOM and SLSA provenance"
         )
         ref_idx = workflow_text.index("Record immutable digest references")
+        promote_idx = workflow_text.index(
+            "Promote immutable OCI index from GHCR to Docker Hub (dolicorp/unleash)"
+        )
         post_scout_idx = workflow_text.index(
             "Verify pushed Docker Hub immutable image with Docker Scout"
         )
         summary_idx = workflow_text.index("Write workflow summary")
+        self.assertLess(candidate_idx, login_hub_pre_idx)
+        self.assertLess(login_hub_pre_idx, logout_hub_idx)
+        self.assertLess(logout_hub_idx, push_idx)
         self.assertLess(push_idx, ref_idx)
-        self.assertLess(ref_idx, post_scout_idx)
+        self.assertLess(ref_idx, promote_idx)
+        self.assertLess(promote_idx, post_scout_idx)
         self.assertLess(post_scout_idx, summary_idx)
 
         post_scout_script = _extract_workflow_step_run(
@@ -364,6 +380,14 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertEqual(kv["primary_tag"], "sha-12345678")
         self.assertIn("docker.io/dolicorp/unleash:sha-12345678", kv["tags"])
         self.assertIn("ghcr.io/needdoliprane/unleash:sha-12345678", kv["tags"])
+        self.assertEqual(
+            kv["ghcr_tags"],
+            "ghcr.io/needdoliprane/unleash:sha-12345678,ghcr.io/needdoliprane/unleash:dev-12345678",
+        )
+        self.assertEqual(
+            kv["dockerhub_tags"],
+            "docker.io/dolicorp/unleash:sha-12345678,docker.io/dolicorp/unleash:dev-12345678",
+        )
 
         for bad_suffix in ("latest", "LATEST", "bad/tag"):
             proc_bad, _ = run_meta(event_name="workflow_dispatch", tag_suffix=bad_suffix)
