@@ -40,9 +40,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      primary_tag: ${{ steps.meta.outputs.primary_tag }}
       image_ref: ${{ steps.ref.outputs.image_ref }}
       ghcr_ref: ${{ steps.ref.outputs.ghcr_ref }}
-      dockerhub_ref: ${{ steps.ref.outputs.dockerhub_ref }}
       dockerhub_enabled: ${{ steps.dockerhub.outputs.enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -140,6 +140,8 @@ jobs:
             fi
             PRIMARY_TAG="${RAW_RELEASE_TAG}"
             IMAGE_VERSION="${RAW_RELEASE_TAG}"
+          elif [ "${GITHUB_REF_NAME:-}" = "main" ]; then
+            TAG_NAMES+=("main-${SHORT_SHA}")
           else
             # Keep existing GHCR dev-<short-sha> convention alongside sha-<short-sha>.
             TAG_NAMES+=("dev-${SHORT_SHA}")
@@ -290,7 +292,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker logout >/dev/null 2>&1 || true
+          docker logout https://index.docker.io/v1/ >/dev/null 2>&1 || docker logout >/dev/null 2>&1 || true
 
       - name: Build and push linux/amd64 runtime image with SBOM and SLSA provenance
         id: build
