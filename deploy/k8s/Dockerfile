@@ -4,7 +4,7 @@
 # INV-032 (unleashd Unix socket 0600 only, no TCP port), INV-046 (no `.claude/` copied), and INV-052 (zero secrets).
 # Supports both native linux/amd64 builds (GitHub Actions) and native-host cross-compilation from Apple Silicon.
 
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS gui-builder
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS gui-builder
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 WORKDIR /src/apps/gui-renderer
 RUN corepack enable
@@ -13,7 +13,7 @@ RUN pnpm install --frozen-lockfile
 COPY apps/gui-renderer ./
 RUN pnpm run build
 
-FROM --platform=$BUILDPLATFORM rust:1.94.1-bookworm AS rust-builder
+FROM --platform=$BUILDPLATFORM rust:1.94.1-trixie@sha256:652612f07bfbbdfa3af34761c1e435094c00dde4a98036132fca28c7bb2b165c AS rust-builder
 ARG BUILDARCH
 ARG TARGETARCH
 WORKDIR /src
@@ -73,7 +73,7 @@ RUN set -eu; \
        "${OUT_DIR}/unleash-agent-worker" \
        /out/
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 ARG VCS_REF="unknown"
 ARG IMAGE_VERSION="dev"
 ARG BUILD_DATE=""
@@ -85,8 +85,14 @@ LABEL org.opencontainers.image.title="OVPT Unleash Runtime" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
+# Hardened Debian 13 (Trixie) minimal runtime:
+# - `apt-get upgrade -y` applies latest security patches (glibc, openssl) on top of pinned base digest.
+# - `git` is intentionally omitted from the K8s runtime (no local Git workspaces mounted in K8s pods;
+#   eliminates git, expat, krb5, libcurl, and transitive Perl packages). Optional host-local Git IPCs
+#   return typed errors cleanly if invoked without a host `git` binary.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 unleash \
     && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin unleash \

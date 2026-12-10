@@ -32,6 +32,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    entrypoint: []
     command:
       - /usr/local/bin/unleashd
       - --data-root
@@ -73,6 +74,7 @@ services:
     depends_on:
       unleashd:
         condition: service_healthy
+    entrypoint: []
     command:
       - /usr/local/bin/unleash
       - --socket

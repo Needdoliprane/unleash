@@ -163,20 +163,27 @@ printf '%s' "$TOML_B64" | base64 -d > /tmp/priv/bad.toml
 /usr/local/bin/unleash --socket /run/unleash/rdv/daemon.sock web serve --config /tmp/priv/bad.toml >/tmp/web.log 2>&1 &
 WPID=$!
 trap 'kill -TERM "$WPID" 2>/dev/null || true' EXIT
-sleep 1
-python3 - <<'PY'
-import urllib.error, urllib.request
-req = urllib.request.Request(
-    "http://127.0.0.1:17499/api/v1/auth/oidc/login",
-    headers={"Host": "unleash.ovpt.localhost:17432", "X-Forwarded-Proto": "https"},
-)
-try:
-    resp = urllib.request.urlopen(req, timeout=10)
-    raise SystemExit(f"UNEXPECTED SUCCESS with wrong CA: {resp.status}")
-except urllib.error.HTTPError as e:
-    assert e.code in (401, 500, 502, 503), f"unexpected status {e.code}"
-    print(f"INVALID_CA_REJECTED_HTTP={e.code}")
-PY
+i=0
+while [ "$i" -lt 40 ]; do
+  if exec 3<>/dev/tcp/127.0.0.1/17499 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+printf 'GET /api/v1/auth/oidc/login HTTP/1.1\r\nHost: unleash.ovpt.localhost:17432\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n' >&3
+read -r status_line <&3 || status_line=""
+exec 3<&- 3>&-
+status_code="$(printf '%s' "$status_line" | awk '{print $2}')"
+case "$status_code" in
+  401|500|502|503)
+    echo "INVALID_CA_REJECTED_HTTP=${status_code}"
+    ;;
+  *)
+    echo "UNEXPECTED_STATUS=${status_code} (${status_line})" >&2
+    exit 1
+    ;;
+esac
 """
     import base64
 
@@ -198,8 +205,9 @@ PY
             f"CA_B64={base64.b64encode(wrong_ca).decode()}",
             "-e",
             f"TOML_B64={base64.b64encode(bad_toml.encode()).decode()}",
+            "--entrypoint",
+            "/bin/bash",
             "ovpt/unleash-runtime:local",
-            "sh",
             "-c",
             script,
         ],

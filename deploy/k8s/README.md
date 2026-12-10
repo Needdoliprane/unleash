@@ -18,6 +18,11 @@ Le pod unique `Deployment/unleash` (`replicas: 1`, `strategy: Recreate`) respect
   - Un initContainer dédié (`init-unleash-web-secrets`, sans accès à `unleash-data`) copie `OIDC_CLIENT_SECRET` depuis le Secret pré-provisionné `ovtp-identity-oidc-secret` vers un `emptyDir` RAM privé (`/run/unleash/secrets/unleash_oidc_client_secret`, mode `0400`). `unleashd` ne monte jamais ce volume ni le Secret OIDC.
   - Les cookies de session sont opaques (`__Host-unleash_session`, `HttpOnly; Secure; SameSite=Strict`) ; aucun jeton OIDC n'est exposé au navigateur.
 - **`INV-046`** : l'image runtime (`deploy/k8s/Dockerfile`, `linux/amd64`) ne copie jamais `.claude/`.
+- **Surface runtime minimale Debian 13 (Trixie) & Supply Chain (Mandat 21)** :
+  - Les 3 stages de `deploy/k8s/Dockerfile` sont épinglés par digest multi-arch sur Debian 13 Trixie (`node:22-trixie-slim@sha256:…`, `rust:1.94.1-trixie@sha256:…`, `debian:trixie-slim@sha256:…`) avec `apt-get upgrade -y` et uniquement `ca-certificates`.
+  - **Suppression intentionnelle de `git` dans le runtime K8s** : aucun dépôt Git local n'est monté dans le pod Kubernetes (`readOnlyRootFilesystem: true`, PVC dédié au ledger SQLite WAL). Les quatre binaires Rust (`unleashd`, `unleash`, `unleash-process-host`, `unleash-agent-worker`) ne lient aucune bibliothèque externe au-delà de `glibc`/`libgcc_s`/`libm` et les IPC Git optionnels (`ListWorktrees`, `GetWorkspaceDiff`, `RetireWorktree`, `git_ref_adoption`, `integration_publish`) renvoient une erreur typée propre si invoqués sans binaire `git` hôte. Retirer `git` élimine d'un coup `git`, `expat`, `krb5`, `libcurl` et les modules Perl transitifs (réduction de `25H` sur Bookworm à `1H` non fixée `perl-base` sur Trixie, `0 Critical / 0 High fixable`).
+  - **Interdiction stricte des images GUI locales (`unleash-qualif-v1-nativegui`)** : l'image WebKit2GTK locale est strictement réservée aux tests locaux isolés hors réseau et ne doit jamais servir de base à `ovpt/unleash-runtime:local` ni à aucun déploiement K8s / GHCR / Docker Hub (`tools/e2e/stage_ovtp_ops_stack.py` construit par défaut depuis `deploy/k8s/Dockerfile` et échoue fermé sur tout jeton `nativegui`/`webkit2gtk`).
+  - **Attestations SBOM + SLSA & Gate Docker Scout** : les builds publiés embarquent `--provenance=mode=max --sbom=true` (index OCI incluant le manifeste `linux/amd64` + les attestations SPDX SBOM & SLSA v1) et passent le contrôle bloquant `docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code` avant publication.
 - **Durcissement PodSecurity `restricted`** : `runAsNonRoot: true`, `UID/GID 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false` sur le `ServiceAccount` et le pod.
 - **Routage Traefik & SSE** : `Certificate/unleash-web-tls` (`ClusterIssuer homelab-ca`), `IngressRoute` sur `websecure` (HTTP → HTTPS 301 global), `ServersTransport` sans timeout d'en-tête et `flushInterval: 1ms` pour `/api/v1/events`, `Middleware` anti-spoofing (`Forwarded`, `X-Forwarded-User/Groups/Email` vidés, `X-Powered-By` supprimé ; HSTS/CSP/COOP émis en occurrence unique par `unleash-web`).
 
@@ -30,10 +35,11 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
 | **K8s DEV** (`--context dev`) | `registry.k8s.home.arpa/dev/unleash:sha-<short-sha>@sha256:…` (Harbor LAN `192.168.1.201`, scan Trivy auto, rétention des 5 derniers tags) | Privé LAN | `ovtp-registry-pull` (déjà provisionné dans `unleash` par `ovtp-ops`, référencé via `imagePullSecrets` dans `overlays/dev/patches-dev.yaml` car `Deployment/unleash` utilise `ServiceAccount/unleash`) | Tag traçable `sha-<short-sha>` + digest `@sha256:…` |
 | **K8s QA** (`--context qa`) | `docker.io/ovpt/unleash:sha-<short-sha>@sha256:…` (Docker Hub public ; miroir CI identique sur `ghcr.io/needdoliprane/unleash`) | **Public** (`is_private: false`, open source Apache-2.0) | **Aucun** (`imagePullSecrets` non requis en QA) | Tag immuable (jamais `:latest`) + digest `@sha256:…` obligatoire (`ValidatingAdmissionPolicy qa-immutable-images`) |
 
-- **Parité binaire DEV ↔ QA** : le même manifeste `linux/amd64` (même digest `@sha256:…`, `--provenance=false --sbom=false`) est poussé vers Harbor DEV et vers Docker Hub public `docker.io/ovpt/unleash`, afin que `verify_k8s_unleash.py --env qa --compare-dev` prouve l'identité exacte de `imageID` entre DEV et QA sans coupler QA au réseau Harbor DEV.
+- **Parité binaire DEV ↔ QA** : le même index OCI `linux/amd64` (même digest `@sha256:…`, avec attestations `--provenance=mode=max --sbom=true`) est poussé vers Harbor DEV et promu sans reconstruction vers Docker Hub public `docker.io/ovpt/unleash` via `docker buildx imagetools create`, afin que `verify_k8s_unleash.py --env qa --compare-dev` prouve l'identité exacte de `imageID` entre DEV et QA sans coupler QA au réseau Harbor DEV.
 - **Double publication CI/CD (`.github/workflows/container-image.yml`)** :
-  - Publie systématiquement sur `ghcr.io/needdoliprane/unleash` (via `GITHUB_TOKEN`, compatible PR/forks).
-  - Active automatiquement la double publication vers `docker.io/ovpt/unleash` (mêmes tags immuables `sha-<short-sha>`, `<version>` sur GitHub Release, labels OCI `org.opencontainers.image.{source,revision,licenses=Apache-2.0}`, même digest `@sha256:…` publié dans `$GITHUB_STEP_SUMMARY`) dès que les deux secrets GitHub Repository suivants sont configurés :
+  - Construit un candidat local `linux/amd64`, installe `docker-scout` `v1.30.0` (vérifié par SHA-256) et bloque la publication via `docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code`.
+  - Publie systématiquement sur `ghcr.io/needdoliprane/unleash` avec `provenance: mode=max` et `sbom: true` (via `GITHUB_TOKEN`, compatible PR/forks).
+  - Active automatiquement la double publication vers `docker.io/ovpt/unleash` (mêmes tags immuables `sha-<short-sha>`, `<version>` sur GitHub Release, labels OCI `org.opencontainers.image.{source,revision,licenses=Apache-2.0}`, attestations SBOM + SLSA et même digest `@sha256:…` publié dans `$GITHUB_STEP_SUMMARY`) dès que les deux secrets GitHub Repository suivants sont configurés :
     - `DOCKERHUB_USERNAME` : identifiant Docker Hub autorisé sur l'organisation `ovpt`.
     - `DOCKERHUB_TOKEN` : Personal Access Token Docker Hub scopé **Read & Write** sur l'organisation `ovpt` (jamais committé ni journalisé).
 - **Build & push local depuis le Mac (`--platform linux/amd64`)** :
@@ -43,24 +49,28 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
   security find-generic-password -s homelab-harbor-dev-push -a 'robot$dev+mac-push' -w \
     | docker login registry.k8s.home.arpa -u 'robot$dev+mac-push' --password-stdin
 
-  # 2. Build linux/amd64 immuable + push Harbor DEV (et Docker Hub public ovpt/unleash)
+  # 2. Build linux/amd64 immuable avec attestations SBOM + SLSA + push Harbor DEV
   SHORT_SHA="$(git rev-parse --short=8 HEAD)"
   FULL_SHA="$(git rev-parse HEAD)"
   BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+  docker buildx build --platform linux/amd64 --provenance=mode=max --sbom=true \
     -f deploy/k8s/Dockerfile \
     --build-arg VCS_REF="${FULL_SHA}" \
     --build-arg IMAGE_VERSION="sha-${SHORT_SHA}" \
     --build-arg BUILD_DATE="${BUILD_DATE}" \
     -t "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}" \
-    -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
     --push .
 
-  # 3. Promotion sans reconstruction Harbor DEV -> Docker Hub public (parité @sha256:… garantie)
+  # 3. Contrôle Docker Scout sur l'image publiée (0 Critical / 0 High fixable + attestations)
+  docker scout quickview "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}"
+  docker scout cves --platform linux/amd64 --only-severity critical,high --only-fixed --exit-code \
+    "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}"
+
+  # 4. Promotion sans reconstruction Harbor DEV -> Docker Hub public (parité @sha256:… & attestations garanties)
   # (une fois le dépôt public docker.io/ovpt/unleash créé)
   docker buildx imagetools create \
     -t "docker.io/ovpt/unleash:sha-${SHORT_SHA}" \
-    "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}@sha256:<digest-linux-amd64>"
+    "registry.k8s.home.arpa/dev/unleash:sha-${SHORT_SHA}@sha256:<digest-oci-index>"
   ```
 
 ## 3. Séparation des responsabilités (RACI avec `ovtp-ops`)
