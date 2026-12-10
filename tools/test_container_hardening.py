@@ -7,13 +7,20 @@ supply-chain attestations, and pre-publish CVE gates (Mandat 21 / g0029).
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE_PATH = REPO_ROOT / "deploy" / "k8s" / "Dockerfile"
+DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "container-image.yml"
+K8S_README_PATH = REPO_ROOT / "deploy" / "k8s" / "README.md"
+QA_KUSTOMIZATION_PATH = REPO_ROOT / "deploy" / "k8s" / "overlays" / "qa" / "kustomization.yaml"
 STAGE_SCRIPT_PATH = REPO_ROOT / "tools" / "e2e" / "stage_ovtp_ops_stack.py"
 HARNESS_SCRIPT_PATH = REPO_ROOT / "tools" / "e2e" / "e2e_harness.py"
 FIXTURE_SERVER_TS_PATH = (
@@ -22,6 +29,44 @@ FIXTURE_SERVER_TS_PATH = (
 
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}\b")
 SHA40_USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^@\s]+)@([0-9a-f]{40})\b")
+LEGACY_OVPT_REPO_RE = re.compile(r"ovpt/unleash(?![-\w])")
+
+
+def _extract_workflow_step_run(workflow_text: str, step_name: str) -> str:
+    """Extract the `run: |` bash script of a named step without external YAML deps."""
+    lines = workflow_text.splitlines()
+    step_header = f"- name: {step_name}"
+    start_idx = next(
+        (idx for idx, line in enumerate(lines) if line.strip() == step_header),
+        None,
+    )
+    if start_idx is None:
+        raise AssertionError(f"Step {step_name!r} not found in container-image.yml")
+
+    run_idx = None
+    run_indent = 0
+    for idx in range(start_idx + 1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped.startswith("- name:") or stripped.startswith("- uses:"):
+            break
+        if stripped == "run: |":
+            run_idx = idx
+            run_indent = len(lines[idx]) - len(lines[idx].lstrip(" "))
+            break
+    if run_idx is None:
+        raise AssertionError(f"`run: |` block not found for step {step_name!r}")
+
+    block: list[str] = []
+    for idx in range(run_idx + 1, len(lines)):
+        line = lines[idx]
+        if not line.strip():
+            block.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= run_indent:
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block))
 
 
 def _load_module(name: str, path: Path):
@@ -148,6 +193,202 @@ class ContainerHardeningTests(unittest.TestCase):
                 content,
                 f"Forbidden nativegui reference in pipeline/deploy file: {path}",
             )
+
+    def test_container_workflow_dolicorp_dockerhub_and_post_push_scout_gate(self) -> None:
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        qa_kustomize_text = QA_KUSTOMIZATION_PATH.read_text(encoding="utf-8")
+        readme_text = K8S_README_PATH.read_text(encoding="utf-8")
+
+        for label, content in (
+            ("container-image.yml", workflow_text),
+            ("overlays/qa/kustomization.yaml", qa_kustomize_text),
+            ("deploy/k8s/README.md", readme_text),
+        ):
+            self.assertIn("docker.io/dolicorp/unleash", content, f"Missing dolicorp repo in {label}")
+            self.assertIsNone(
+                LEGACY_OVPT_REPO_RE.search(content),
+                f"Legacy ovpt/unleash reference still present in {label}",
+            )
+
+        self.assertIn("runs-on: ubuntu-24.04", workflow_text)
+        self.assertIn("branches: [main, dev]", workflow_text)
+        self.assertIn("dckr_oat_*", workflow_text)
+        self.assertIn("load: true", workflow_text)
+        self.assertIn("provenance: mode=max", workflow_text)
+        self.assertIn("sbom: true", workflow_text)
+
+        push_idx = workflow_text.index(
+            "Build and push linux/amd64 runtime image with SBOM and SLSA provenance"
+        )
+        ref_idx = workflow_text.index("Record immutable digest references")
+        post_scout_idx = workflow_text.index(
+            "Verify pushed Docker Hub immutable image with Docker Scout"
+        )
+        summary_idx = workflow_text.index("Write workflow summary")
+        self.assertLess(push_idx, ref_idx)
+        self.assertLess(ref_idx, post_scout_idx)
+        self.assertLess(post_scout_idx, summary_idx)
+
+        post_scout_script = _extract_workflow_step_run(
+            workflow_text, "Verify pushed Docker Hub immutable image with Docker Scout"
+        )
+        self.assertIn('docker scout quickview "${DOCKERHUB_REF}"', post_scout_script)
+        self.assertIn("--platform linux/amd64", post_scout_script)
+        self.assertIn("--only-severity critical,high", post_scout_script)
+        self.assertIn("--only-fixed", post_scout_script)
+        self.assertIn("--exit-code", post_scout_script)
+        self.assertIn('"${DOCKERHUB_REF}"', post_scout_script)
+
+        summary_script = _extract_workflow_step_run(workflow_text, "Write workflow summary")
+        self.assertIn("DOCKERHUB_REF", summary_script)
+        self.assertIn("GHCR_REF", summary_script)
+        self.assertIn("mode=max", summary_script)
+        self.assertIn("pre-publish + post-push immutable ref: PASS", summary_script)
+
+    def test_container_workflow_oat_validation_behavior(self) -> None:
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        script = _extract_workflow_step_run(
+            workflow_text, "Check optional Docker Hub publishing configuration"
+        )
+
+        def run_step(
+            *, event_name: str, username: str | None, token: str | None
+        ) -> tuple[subprocess.CompletedProcess[str], str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "github_output"
+                out_path.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GITHUB_EVENT_NAME": event_name,
+                    "GITHUB_OUTPUT": str(out_path),
+                }
+                if username is not None:
+                    env["DOCKERHUB_USERNAME"] = username
+                if token is not None:
+                    env["DOCKERHUB_TOKEN"] = token
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc, out_path.read_text(encoding="utf-8")
+
+        # 1. Valid OAT with exact username `dolicorp` -> enabled=true, secret never printed.
+        oat_secret = "dckr_oat_DO_NOT_LEAK_TOKEN_VALUE"
+        proc, out = run_step(event_name="push", username="dolicorp", token=oat_secret)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("enabled=true", out)
+        self.assertIn("docker.io/dolicorp/unleash", proc.stdout)
+        self.assertNotIn(oat_secret, proc.stdout + proc.stderr + out)
+
+        # 2. OAT with wrong username -> immediate fail (exit 1), secret never printed.
+        proc, out = run_step(event_name="push", username="needoliprane11", token=oat_secret)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("dolicorp", proc.stderr)
+        self.assertNotIn(oat_secret, proc.stdout + proc.stderr + out)
+
+        # 3. OAT with empty username -> immediate fail (exit 1), secret never printed.
+        proc, out = run_step(event_name="push", username="", token=oat_secret)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(oat_secret, proc.stdout + proc.stderr + out)
+
+        # 4. Non-OAT PAT with valid username -> enabled=true.
+        pat_secret = "dckr_pat_NON_OAT_SECRET_VALUE"
+        proc, out = run_step(event_name="push", username="someuser", token=pat_secret)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("enabled=true", out)
+        self.assertNotIn(pat_secret, proc.stdout + proc.stderr + out)
+
+        # 5. Partial secret (username only) -> warning + enabled=false.
+        proc, out = run_step(event_name="push", username="dolicorp", token="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("enabled=false", out)
+        self.assertIn("::warning::", proc.stdout)
+
+        # 6. Missing secrets -> enabled=false.
+        proc, out = run_step(event_name="push", username="", token="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("enabled=false", out)
+
+        # 7. Pull request -> skipped even if secrets set.
+        proc, out = run_step(event_name="pull_request", username="needoliprane11", token=oat_secret)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("enabled=false", out)
+        self.assertNotIn(oat_secret, proc.stdout + proc.stderr + out)
+
+    def test_container_workflow_meta_tags_and_latest_refusal(self) -> None:
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        script = _extract_workflow_step_run(
+            workflow_text, "Compute immutable tags and OCI metadata"
+        )
+
+        def run_meta(
+            *,
+            event_name: str = "push",
+            tag_suffix: str = "",
+            release_tag: str = "",
+            dockerhub_enabled: str = "true",
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "github_output"
+                out_path.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GITHUB_SHA": "1234567890abcdef1234567890abcdef12345678",
+                    "GITHUB_REPOSITORY": "Needdoliprane/unleash",
+                    "GITHUB_EVENT_NAME": event_name,
+                    "TAG_SUFFIX": tag_suffix,
+                    "RELEASE_TAG": release_tag,
+                    "DOCKERHUB_ENABLED": dockerhub_enabled,
+                    "GITHUB_OUTPUT": str(out_path),
+                }
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                kv = {}
+                for line in out_path.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        kv[k] = v
+                return proc, kv
+
+        proc, kv = run_meta()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(kv["dockerhub_image"], "docker.io/dolicorp/unleash")
+        self.assertEqual(kv["primary_tag"], "sha-12345678")
+        self.assertIn("docker.io/dolicorp/unleash:sha-12345678", kv["tags"])
+        self.assertIn("ghcr.io/needdoliprane/unleash:sha-12345678", kv["tags"])
+
+        for bad_suffix in ("latest", "LATEST", "bad/tag"):
+            proc_bad, _ = run_meta(event_name="workflow_dispatch", tag_suffix=bad_suffix)
+            self.assertNotEqual(proc_bad.returncode, 0, f"Expected refusal for {bad_suffix!r}")
+
+    def test_dockerignore_hygiene(self) -> None:
+        text = DOCKERIGNORE_PATH.read_text(encoding="utf-8")
+        lines = {line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")}
+        for required in (
+            ".git",
+            ".env",
+            ".env.*",
+            "**/.env.*",
+            ".state",
+            ".state/**",
+            ".claude/*",
+            "!.claude/schemas/skill.schema.json",
+            "deploy/*",
+            "!deploy/k8s/Dockerfile",
+            "**/*.pem",
+            "**/*.key",
+            "**/*.crt",
+            "**/*.db",
+        ):
+            self.assertIn(required, lines, f".dockerignore missing hygiene rule: {required}")
 
 
 if __name__ == "__main__":

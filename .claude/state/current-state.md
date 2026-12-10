@@ -145,4 +145,14 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | Phase 3 — Extension `.github/workflows/container-image.yml` + `deploy/k8s/README.md` | Double publication GHCR + Docker Hub conditionnelle (warning secrets partiels, garde `pull_request`, validation stricte grammaire OCI tags & `sha256:` digest, `.claude/schemas/skill.schema.json` dans `push.paths`), labels OCI, `$GITHUB_STEP_SUMMARY`, doc 2 registres (26 assertions bash/YAML PASS + run CI `48404452754` SUCCESS) | DONE |
 | Phase 4 — Alignement `deploy/k8s/overlays/{dev,qa}` & qualification DEV + dry-run QA | DEV déployé depuis Harbor post-`g0026` (`pod/unleash-7dd9f6687d-zvl6w`, logs `unleashd` UTC ISO-8601 `F-FUNC-04b` vérifiés zéro-secret, `verify_k8s_unleash.py --env dev` **10/10 PASS**) ; QA `--dry-run=server` **PASS** (et rejet `:latest` confirmé par `qa-immutable-images`) ; pod QA live préservé sain | DONE (rollout live QA en attente Phase 2b) |
 
+### g0030-dolicorp-dockerhub-qa — CI/CD & Push vers Docker Hub public `docker.io/dolicorp/unleash` (SBOM/SLSA, Docker Scout & Bascule K8s DEV/QA) — En cours
+
+[Fiche](goals/g0030-dolicorp-dockerhub-qa/goal.md) · [Journal](goals/g0030-dolicorp-dockerhub-qa/journal.md)
+
+| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
+| --- | --- | --- |
+| Phase 1 — CI/CD `dolicorp/unleash`, README, tests | Workflow/doc/tests verts et poussés sur `origin/dev` pour déclencher `container-image.yml` | Édition + validations Phase 1 dans `.claude/worktrees/g0030-dolicorp-dockerhub-qa` |
+| Phase 2 — CI réelle, lecture anonyme, Docker Scout & miroir Harbor DEV | Digest immuable `sha-<short>@sha256:...` vérifié sur Docker Hub et miroité bit-à-bit sur Harbor DEV | Run CI déclenché par Phase 1 |
+| Phase 3 — Déploiement DEV & QA + E2E + clôture | `verify_k8s_unleash.py --env dev` (10/10) et `--env qa --compare-dev` (11/11) PASS, `goal.md` `done`, merge `dev` | Digest vérifié en Phase 2 |
+
 ## Travaux à venir
