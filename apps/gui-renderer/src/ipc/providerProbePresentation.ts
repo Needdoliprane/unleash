@@ -16,7 +16,7 @@ const OUTCOMES: Readonly<Record<string, string>> = {
 };
 const REASONS: Readonly<Record<string, string>> = {
   authorization_denied: "L’autorisation de lancer la sonde a été refusée.",
-  daemon_draining: "La sonde a été interrompue pendant l’arrêt du daemon.",
+  daemon_draining: "La sonde a été interrompue pendant l’arrêt du service local.",
   deadline_expired: "Le délai autorisé pour la sonde est dépassé.",
   policy_changed: "La politique a changé avant l’envoi de la sonde.",
   pre_dispatch_aborted: "La sonde a été interrompue avant de contacter le serveur.",

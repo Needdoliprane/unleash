@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useContext, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
 import { Button } from "react-aria-components";
 import {
+  PROFILE_LABEL_HEADER,
   currentProviderInventory,
   profileDetail,
+  profileDisplayName,
   profilePage,
   providerLabel,
+  sanitizeProfileLabelHeader,
   tlsBadgeLabel,
   transportProbeMandates,
   type InventoryModel,
@@ -31,12 +34,17 @@ import { CloudProviderProfileForm } from "./CloudProviderProfileForm";
 import { LocalProviderProfileForm } from "./LocalProviderProfileForm";
 import { SmartField } from "./SmartField";
 import { ProviderProbeOutcome } from "./ProviderProbeOutcome";
+import { ModelCostComparisonChart } from "./charts/ModelCostComparisonChart";
 import { ProviderFleetChart } from "./charts/ProviderFleetChart";
 import { EmptyState } from "./ui/EmptyState";
 import { HumanTime } from "./ui/HumanTime";
 import { PlacementBadge, TlsSecurityBadge } from "./ui/PlacementBadge";
+import { StructuredDetailModal } from "./ui/StructuredDetailModal";
 import { TechnicalDetails } from "./ui/TechnicalDetails";
-import { Cpu } from "lucide-react";
+import { ProviderSetupWizard } from "./wizards/ProviderSetupWizard";
+import { DEFAULT_PROVIDER_LIMITS } from "./profileCreation";
+import { findPresetByIdOrKind } from "./ui/modelCatalog";
+import { CopyPlus, Cpu, FileText, PlusCircle, Trash2 } from "lucide-react";
 import "./providerProfilesV2.css";
 
 const PHASE_LABELS = new Map([
@@ -591,7 +599,7 @@ function ProfileObservations({ profile }: { profile: ProfileDetail }) {
           { label: "Référence de version", value: profile.reference, copyable: true },
           { label: "Classe de placement", value: profile.placementClass },
           { label: "Sécurité TLS / mTLS", value: tlsBadgeLabel(profile.tls), mono: false },
-          { label: "Concurrence maximale (max_inflight)", value: profile.maxInflight },
+          { label: "Exécutions simultanées", value: profile.maxInflight },
           {
             label: "Capacités déclarées",
             value:
@@ -630,6 +638,9 @@ function ProfileRow({
   isDefault,
   canSetDefault,
   onSetDefault,
+  onDuplicate,
+  onDelete,
+  mutating,
 }: {
   profile: ProviderProfileRow;
   scope: string | null;
@@ -639,9 +650,13 @@ function ProfileRow({
   isDefault: boolean;
   canSetDefault: boolean;
   onSetDefault: () => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+  mutating: boolean;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [loadingMandate, setLoadingMandate] = useState(false);
+  const [inspectOpen, setInspectOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const pending = useRef(false);
   const request = useMemo(
@@ -716,12 +731,16 @@ function ProfileRow({
     (read.state === "ready" ? read.data.dataLocality : null) ?? profile.dataLocality;
   const effectiveTls = (read.state === "ready" ? read.data.tls : null) ?? profile.tls;
   const isQualified = profile.qualification === "qualified" || profile.qualification === "ready";
+  const displayName = profileDisplayName(profile);
   return (
     <li className="provider-profile-item">
       <Button className="provider-row" aria-pressed={selected} onPress={onSelect}>
         <span className="provider-row-name">
-          <strong>{profile.model}</strong>
-          <span>{providerCaption(profile.provider, profile.dataLocality)}</span>
+          <strong>{displayName}</strong>
+          <span>
+            {displayName !== profile.model ? `${profile.model} · ` : ""}
+            {providerCaption(profile.provider, profile.dataLocality)}
+          </span>
         </span>
         <span className="provider-badges">
           <PlacementBadge placementClass={effectivePlacement} dataLocality={effectiveLocality} />
@@ -744,7 +763,7 @@ function ProfileRow({
       <div className="provider-row-actions">
         <Button
           className="control-button"
-          aria-label={`${probe.needsRead ? "Relire le résultat du test de" : probe.state === "retryable" ? "Reprendre le test de" : "Tester"} ${profile.model}`}
+          aria-label={`${probe.needsRead ? "Relire le résultat du test de" : probe.state === "retryable" ? "Reprendre le test de" : "Tester"} ${displayName}`}
           isDisabled={read.state !== "ready" || probe.checking || loadingMandate}
           onPress={() => {
             void test();
@@ -760,18 +779,49 @@ function ProfileRow({
         </Button>
         <Button
           className="control-button"
-          aria-label={`Détails de ${profile.model}`}
+          aria-label={`Détails de ${displayName}`}
           onPress={onSelect}
         >
           Détails
         </Button>
         <Button
           className="control-button"
-          aria-label={`Définir ${profile.model} par défaut`}
+          aria-label={`Fiche structurée de ${displayName}`}
+          data-testid={`structured-detail-open-provider-${profile.id}`}
+          onPress={() => {
+            setInspectOpen(true);
+          }}
+        >
+          <FileText size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>Fiche complète</span>
+        </Button>
+        <Button
+          className="control-button"
+          aria-label={`Définir ${displayName} par défaut`}
           isDisabled={!canSetDefault || isDefault}
           onPress={onSetDefault}
         >
           Définir par défaut
+        </Button>
+        <Button
+          className="control-button"
+          aria-label={`Dupliquer ${displayName}`}
+          data-testid={`provider-profile-duplicate-${profile.id}`}
+          isDisabled={mutating}
+          onPress={onDuplicate}
+        >
+          <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>Dupliquer</span>
+        </Button>
+        <Button
+          className="control-button"
+          aria-label={`Retirer ${displayName}`}
+          data-testid={`provider-profile-delete-${profile.id}`}
+          isDisabled={mutating}
+          onPress={onDelete}
+        >
+          <Trash2 size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>Retirer</span>
         </Button>
       </div>
       {notice ? <p role="status">{notice}</p> : null}
@@ -782,11 +832,64 @@ function ProfileRow({
       {probe.needsRead && !probe.checking ? (
         <p role="status">Résultat du test en attente de confirmation.</p>
       ) : null}
+      <StructuredDetailModal
+        isOpen={inspectOpen}
+        onClose={() => {
+          setInspectOpen(false);
+        }}
+        title={displayName}
+        subtitle={`${providerCaption(profile.provider, effectiveLocality)} · Modèle ${profile.model}`}
+        badges={[
+          {
+            label: qualificationLabel(profile.qualification),
+            tone: isQualified ? "success" : "attention",
+          },
+          ...(tlsBadgeLabel(effectiveTls) ? [{ label: tlsBadgeLabel(effectiveTls) ?? "" }] : []),
+        ]}
+        fields={[
+          { label: "Modèle", value: profile.model },
+          { label: "Fournisseur", value: providerLabel(profile.provider) },
+          { label: "Version", value: profile.version },
+          { label: "Exécutions simultanées", value: profile.maxInflight ?? 1 },
+          {
+            label: "Adresse serveur",
+            value:
+              read.state === "ready" ? (read.data.endpoint ?? "Non renseignée") : "Chargement…",
+            mono: true,
+          },
+        ]}
+        timeline={
+          read.state === "ready"
+            ? read.data.observations.slice(0, 6).map((obs) => ({
+                id: obs.id,
+                title: observationLabel(obs.phase, obs.generationOutcome ?? obs.status),
+                detail: obs.models
+                  ? `${String(obs.models.length)} modèle(s) détecté(s)`
+                  : (PHASE_LABELS.get(obs.phase) ?? obs.phase),
+                timestamp: obs.observedAt,
+                tone:
+                  obs.status === "inventory_observed" ||
+                  obs.status === "connected" ||
+                  obs.status === "validated" ||
+                  obs.status === "generation_observed"
+                    ? "success"
+                    : "default",
+              }))
+            : undefined
+        }
+        rawData={read.state === "ready" ? read.data : profile}
+      />
     </li>
   );
 }
 
-export function ProviderProfilesPanel({ transport }: { transport: TransportAdapter }) {
+export function ProviderProfilesPanel({
+  transport,
+  openWizardRequest,
+}: {
+  transport: TransportAdapter;
+  openWizardRequest?: number;
+}) {
   const target = useContext(NavigationTargetContext);
   const [scopeOverride, setScopeOverride] = useState<{
     project: boolean;
@@ -846,6 +949,7 @@ export function ProviderProfilesPanel({ transport }: { transport: TransportAdapt
         key={scope ?? USER_SCOPE}
         transport={transport}
         scope={scope}
+        {...(openWizardRequest !== undefined ? { openWizardRequest } : {})}
         refreshProjects={() => {
           setProjectAttempt((value) => value + 1);
         }}
@@ -873,10 +977,12 @@ function defaultProfileSettings(value: unknown) {
 function ScopedProfiles({
   transport,
   scope,
+  openWizardRequest,
   refreshProjects,
 }: {
   transport: TransportAdapter;
   scope: string | null;
+  openWizardRequest?: number;
   refreshProjects: () => void;
 }) {
   const target = useContext(NavigationTargetContext);
@@ -885,6 +991,22 @@ function ScopedProfiles({
   const [selected, setSelected] = useState<ProviderProfileRow | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [creating, setCreating] = useState<ProfileKind | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [mutatingRow, setMutatingRow] = useState(false);
+  const [rowActionMessage, setRowActionMessage] = useState<string | null>(null);
+  const [optimisticRevokedIds, setOptimisticRevokedIds] = useState<Set<string>>(() => new Set());
+  const handledWizardReqRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (
+      openWizardRequest !== undefined &&
+      openWizardRequest > 0 &&
+      openWizardRequest !== handledWizardReqRef.current
+    ) {
+      handledWizardReqRef.current = openWizardRequest;
+      setWizardOpen(true);
+    }
+  }, [openWizardRequest]);
   const listRequest = useMemo(
     () => ({ project_id: scope, payload: { limit: 50, after_profile_id: cursor } }),
     [scope, cursor],
@@ -961,11 +1083,148 @@ function ScopedProfiles({
     setAttempt((value) => value + 1);
   }
 
+  const allProfiles = useMemo(
+    () => (profiles.state === "ready" ? profiles.data.profiles : (knownProfiles ?? [])),
+    [profiles, knownProfiles],
+  );
+  const activeProfiles = useMemo(
+    () =>
+      allProfiles.filter(
+        (profile) => profile.subjectStatus !== "revoked" && !optimisticRevokedIds.has(profile.id),
+      ),
+    [allProfiles, optimisticRevokedIds],
+  );
+  const revokedProfiles = useMemo(
+    () =>
+      allProfiles.filter(
+        (profile) => profile.subjectStatus === "revoked" || optimisticRevokedIds.has(profile.id),
+      ),
+    [allProfiles, optimisticRevokedIds],
+  );
+
+  async function duplicateProfile(profile: ProviderProfileRow) {
+    if (mutatingRow) return;
+    setMutatingRow(true);
+    setRowActionMessage(null);
+    try {
+      const detailRes = await transport.executeQuery("GetProviderProfile", {
+        project_id: scope,
+        payload: { profile_id: profile.id, profile_version: profile.version },
+      });
+      const detail = profileDetail(detailRes.result);
+      const preset = findPresetByIdOrKind(profile.provider);
+      const endpoint =
+        detail.endpoint ??
+        preset?.defaultEndpoint ??
+        (profile.dataLocality === "local_only"
+          ? "http://127.0.0.1:11434"
+          : "https://api.openai.com/v1");
+      const baseName = profileDisplayName(profile);
+      const copyLabel = sanitizeProfileLabelHeader(`${baseName} (copie)`);
+      const nextHeaders: Record<string, string> = { ...detail.extraHeaders };
+      if (copyLabel.length > 0) {
+        nextHeaders[PROFILE_LABEL_HEADER] = copyLabel;
+      }
+      const isLocal =
+        (detail.placementClass ?? profile.placementClass) === "local_loopback" ||
+        (detail.dataLocality ?? profile.dataLocality) === "local_only";
+      const payload: Record<string, unknown> = {
+        provider_kind: profile.provider,
+        dialect: {
+          kind:
+            preset?.dialect ??
+            (profile.provider === "ollama" ? "ollama_chat" : "openai_chat_completions"),
+          version: 1,
+        },
+        endpoint,
+        model: profile.model,
+        locality: isLocal ? "local_only" : "approved_remote",
+        placement_class:
+          detail.placementClass ??
+          profile.placementClass ??
+          (isLocal ? "local_loopback" : "self_hosted_private"),
+        server_management: "user_managed",
+        auth: { kind: "none" },
+        limits: {
+          ...DEFAULT_PROVIDER_LIMITS,
+          max_inflight: detail.maxInflight ?? profile.maxInflight ?? 2,
+        },
+        declared_capabilities: [...detail.declaredCapabilities],
+        pricing: { kind: "none_local" },
+      };
+      if (Object.keys(nextHeaders).length > 0) {
+        payload.extra_headers = nextHeaders;
+      }
+      const receipt = await transport.submitCommand("SetProviderProfile", {
+        project_id: scope,
+        aggregate_id: newUuid(),
+        command_id: newUuid(),
+        expected_revision: 0,
+        payload,
+      });
+      if (receipt.state === "blocked" || receipt.state === "rejected") {
+        setRowActionMessage("Impossible de dupliquer automatiquement ce profil.");
+        return;
+      }
+      setRowActionMessage(`Profil « ${copyLabel || profile.model} » dupliqué.`);
+      reload();
+    } catch {
+      setRowActionMessage("Échec de la duplication du profil.");
+    } finally {
+      setMutatingRow(false);
+    }
+  }
+
+  async function deleteProfile(profile: ProviderProfileRow) {
+    if (mutatingRow) return;
+    setMutatingRow(true);
+    setRowActionMessage(null);
+    try {
+      const receipt = await transport.submitCommand("RevokeSubject", {
+        project_id: scope,
+        aggregate_id: profile.id,
+        command_id: newUuid(),
+        expected_revision: 0,
+        payload: {
+          subject_kind: "provider_profile",
+          subject_id: profile.id,
+          scope_kind: scope ? "project" : "global",
+          scope_id: scope ?? "global",
+          reason: "Profil retiré par l’opérateur",
+        },
+      });
+      if (receipt.state === "blocked" || receipt.state === "rejected") {
+        setRowActionMessage("Le retrait du profil a été refusé par la politique active.");
+        return;
+      }
+      setOptimisticRevokedIds((prev) => new Set(prev).add(profile.id));
+      if (selected?.id === profile.id) {
+        setSelected(null);
+      }
+      setRowActionMessage(`Profil « ${profileDisplayName(profile)} » retiré.`);
+      reload();
+    } catch {
+      setRowActionMessage("Impossible de retirer ce profil pour le moment.");
+    } finally {
+      setMutatingRow(false);
+    }
+  }
+
   return (
     <>
       <div className="provider-settings-actions">
         <Button
-          className={creating === null ? "control-button control-button-primary" : "control-button"}
+          className="control-button control-button-primary"
+          data-testid="provider-wizard-open"
+          onPress={() => {
+            setWizardOpen(true);
+          }}
+        >
+          <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
+          <span>Ajouter un fournisseur IA</span>
+        </Button>
+        <Button
+          className="control-button"
           aria-expanded={creating === "local"}
           onPress={() => {
             setCreating(creating === "local" ? null : "local");
@@ -986,12 +1245,27 @@ function ScopedProfiles({
           Actualiser les profils
         </Button>
       </div>
+      {rowActionMessage ? (
+        <p className="space-muted" role="status">
+          {rowActionMessage}
+        </p>
+      ) : null}
+      <ProviderSetupWizard
+        isOpen={wizardOpen}
+        onClose={() => {
+          setWizardOpen(false);
+        }}
+        transport={transport}
+        scope={scope}
+        onSaved={reload}
+        existingProfiles={activeProfiles}
+      />
       {creating === "local" ? (
         <LocalProviderProfileForm
           transport={transport}
           scope={scope}
           onSaved={reload}
-          profiles={knownProfiles ?? []}
+          profiles={activeProfiles}
         />
       ) : null}
       {creating === "cloud" ? (
@@ -999,30 +1273,31 @@ function ScopedProfiles({
           transport={transport}
           scope={scope}
           onSaved={reload}
-          suggestedModels={knownProfiles ?? []}
+          suggestedModels={activeProfiles}
         />
       ) : null}
 
-      {knownProfiles && knownProfiles.length > 0 ? (
-        <ProviderFleetChart profiles={knownProfiles} />
-      ) : null}
+      <div className="ui-analytics-grid">
+        {activeProfiles.length > 0 ? <ProviderFleetChart profiles={activeProfiles} /> : null}
+        <ModelCostComparisonChart profiles={activeProfiles} />
+      </div>
 
       <div className="provider-layout">
         <div className="provider-list-region">
           {profiles.state === "loading" ? <p role="status">Lecture des profils…</p> : null}
           {profiles.state === "error" ? <p role="alert">Impossible de lire les profils.</p> : null}
           {profiles.state === "ready" ? (
-            profiles.data.profiles.length === 0 ? (
+            activeProfiles.length === 0 ? (
               <div className="provider-empty">
                 <EmptyState
                   icon={<Cpu size={20} strokeWidth={1.75} />}
                   title="Aucun profil dans cette portée."
-                  description="Ajoutez un modèle local souverain (Ollama, LM Studio, llama.cpp, MLX), auto-hébergé (vLLM, LiteLLM, Relais AIFM) ou cloud (Google Gemini, OpenAI, Anthropic, Mistral)."
+                  description="Ajoutez un modèle local (Ollama, LM Studio, llama.cpp, MLX), auto-hébergé privé (vLLM, LiteLLM) ou cloud chiffré (Google Gemini, OpenAI, Anthropic, Mistral)."
                 />
               </div>
             ) : (
               <ul className="provider-list" aria-label="Profils configurés">
-                {profiles.data.profiles.map((profile) => (
+                {activeProfiles.map((profile) => (
                   <ProfileRow
                     key={profile.reference}
                     profile={profile}
@@ -1034,16 +1309,38 @@ function ScopedProfiles({
                       settings.profileVersion === profile.version
                     }
                     canSetDefault={canSetDefault}
+                    mutating={mutatingRow}
                     onSetDefault={() => {
                       setDefault(profile);
                     }}
                     onSelect={() => {
                       selectProfile(profile);
                     }}
+                    onDuplicate={() => {
+                      void duplicateProfile(profile);
+                    }}
+                    onDelete={() => {
+                      void deleteProfile(profile);
+                    }}
                   />
                 ))}
               </ul>
             )
+          ) : null}
+          {revokedProfiles.length > 0 ? (
+            <details className="local-disclosure space-mt-2">
+              <summary>Profils retirés ({String(revokedProfiles.length)})</summary>
+              <ul className="space-list space-mt-1">
+                {revokedProfiles.map((p) => (
+                  <li key={p.reference} className="space-list-row">
+                    <span>
+                      {profileDisplayName(p)} · {providerLabel(p.provider)}
+                    </span>
+                    <span className="badge">Retiré</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
           ) : null}
           <div className="provider-pagination">
             {cursor !== null ? (

@@ -20,6 +20,7 @@ import type {
 import { useIpcRead } from "../ipc/useIpcRead";
 import { ScrollText } from "lucide-react";
 import { EmptyState } from "./ui/EmptyState";
+import { StructuredDetailModal } from "./ui/StructuredDetailModal";
 import { eventLabel as sharedEventLabel } from "./hierarchyData";
 import "./VirtualRows.css";
 
@@ -597,9 +598,16 @@ function ConnectedTimelinePanel({
     },
   });
 
+  const [inspectedItem, setInspectedItem] = useState<TimelineEventItem | null>(null);
+
   const handleRetry = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
+
+  const activeInspectableItem = useMemo(
+    () => items.find((entry) => entry.envelope.event_id === selectedEventId) ?? items[0] ?? null,
+    [items, selectedEventId],
+  );
 
   const watermarkSeq =
     activeWatermark?.sequence ??
@@ -649,7 +657,7 @@ function ConnectedTimelinePanel({
             {connectionStatus === "disconnected" || activeStreamStatus === "disconnected" ? (
               <span className="badge badge-danger" role="status">
                 Flux interrompu
-                {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (daemon déconnecté)"}
+                {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (service déconnecté)"}
               </span>
             ) : laggingCount !== null && laggingCount > 0 ? (
               <span className="badge badge-attention" role="status">
@@ -657,13 +665,11 @@ function ConnectedTimelinePanel({
               </span>
             ) : connectionStatus === "connected" ? (
               <span className="badge badge-success">
-                {activeStreamStatus === "live"
-                  ? "Flux temps réel actif"
-                  : "Lecture IPC synchronisée"}
+                {activeStreamStatus === "live" ? "Flux temps réel actif" : "Lecture synchronisée"}
               </span>
             ) : (
               <span className="badge">
-                {connectionStatus === "connecting" ? "Connexion…" : connectionStatus}
+                {connectionStatus === "connecting" ? "Connexion…" : "Service en démarrage"}
               </span>
             )}
           </div>
@@ -703,24 +709,35 @@ function ConnectedTimelinePanel({
               Actualiser
             </Button>
           ) : null}
+          {activeInspectableItem ? (
+            <Button
+              className="control-button"
+              data-testid="structured-detail-open-event"
+              onPress={() => {
+                setInspectedItem(activeInspectableItem);
+              }}
+            >
+              Inspecter
+            </Button>
+          ) : null}
         </div>
       </div>
 
       {connectionStatus === "disconnected" ? (
         <div className="space-error-box" role="alert" data-testid="timeline-disconnected">
-          <span>Timeline indisponible : daemon déconnecté.</span>
+          <span>Journal indisponible : service local déconnecté.</span>
         </div>
       ) : connectionStatus !== "connected" ? (
         <p className="space-empty-note" role="status" data-testid="timeline-waiting">
           {connectionStatus === "connecting"
-            ? "Connexion au daemon IPC en cours pour charger les événements…"
-            : "Daemon non prêt — lecture des événements en attente."}
+            ? "Connexion au service local en cours pour charger les événements…"
+            : "Service local en cours de préparation — lecture des événements en attente."}
         </p>
       ) : isLoading ? (
-        <Skeleton variant="list" label="Chargement des événements IPC…" testId="timeline-loading" />
+        <Skeleton variant="list" label="Chargement des événements…" testId="timeline-loading" />
       ) : hasError ? (
         <div className="space-error-box" role="alert" data-testid="timeline-error">
-          <span>Timeline indisponible : impossible de lire les événements du daemon.</span>
+          <span>Journal indisponible : impossible de lire les événements.</span>
           <Button className="control-button" onPress={handleRetry}>
             Réessayer la lecture
           </Button>
@@ -733,7 +750,7 @@ function ConnectedTimelinePanel({
             title={
               committedFilter.trim().length > 0
                 ? `Aucun événement ne correspond au filtre « ${committedFilter.trim()} ».`
-                : "Aucun événement enregistré par le daemon."
+                : "Aucun événement enregistré pour le moment."
             }
             description={
               committedFilter.trim().length > 0
@@ -831,6 +848,42 @@ function ConnectedTimelinePanel({
           </span>
         )}
       </div>
+      {inspectedItem ? (
+        <StructuredDetailModal
+          isOpen
+          onClose={() => {
+            setInspectedItem(null);
+          }}
+          title={
+            eventLabel.get(inspectedItem.envelope.event_type) ?? sharedEventLabel(inspectedItem)
+          }
+          subtitle={inspectedItem.summary}
+          badges={[
+            {
+              label:
+                inspectedItem.severity === "danger"
+                  ? "Critique"
+                  : inspectedItem.severity === "attention"
+                    ? "Attention"
+                    : "Information",
+              tone:
+                inspectedItem.severity === "danger"
+                  ? "danger"
+                  : inspectedItem.severity === "attention"
+                    ? "attention"
+                    : "info",
+            },
+            { label: `Sensibilité : ${inspectedItem.envelope.sensitivity}`, tone: "default" },
+          ]}
+          fields={[
+            { label: "Séquence", value: `#${String(inspectedItem.envelope.sequence)}` },
+            { label: "Horodatage", value: null, timestamp: inspectedItem.envelope.occurred_at },
+            { label: "Résumé", value: inspectedItem.summary },
+            { label: "Type d’événement", value: inspectedItem.envelope.event_type },
+          ]}
+          rawData={inspectedItem.envelope}
+        />
+      ) : null}
     </section>
   );
 }

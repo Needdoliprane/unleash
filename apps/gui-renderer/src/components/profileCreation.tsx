@@ -176,7 +176,7 @@ export function ProfileCreationFeedback({
       ) : null}
       {submission.state === "stale" ? (
         <p ref={feedback} role="alert" tabIndex={-1}>
-          Le daemon a changé de lignée. Vérifiez la portée et les profils avant de reprendre.
+          Le service local a redémarré. Vérifiez la portée et les profils avant de reprendre.
         </p>
       ) : null}
       {submission.state === "unconfirmed" ? (

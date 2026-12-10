@@ -691,8 +691,8 @@ describe("REQ-UI-007 éditeur visuel de workflow", () => {
     expect(await screen.findByRole("textbox", { name: "Titre du workflow" })).toHaveValue(
       "Factures",
     );
-    await user.click(screen.getByText("Mes modifications avant le conflit"));
-    expect(screen.getByText(/Mes factures locales/, { selector: "pre" })).toBeVisible();
+    expect(screen.getByText("Mes modifications avant le conflit")).toBeVisible();
+    expect(screen.getAllByText(/Mes factures locales/)[0]).toBeVisible();
     expect(transport.commands("SaveWorkflowDraft")).toHaveLength(1);
   });
 });

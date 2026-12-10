@@ -152,7 +152,7 @@ export function WorkspaceAddForm({
         </Button>
       </div>
       <p className="catalog-caption">
-        Choisissez un dossier existant accessible au daemon. Son chemin et ses droits seront
+        Choisissez un dossier existant accessible au service local. Son chemin et ses droits seront
         vérifiés avant l’enregistrement.
       </p>
       <QueryStateView

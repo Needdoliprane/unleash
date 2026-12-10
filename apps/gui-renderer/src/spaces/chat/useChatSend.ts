@@ -71,7 +71,11 @@ export function useChatSend(
       } else if (details.retryClass === "after_backoff") {
         setState({ kind: "retryable", command, details: details.message });
       } else {
-        setState({ kind: "refused", code: details.code ?? "Refus IPC", details: details.message });
+        setState({
+          kind: "refused",
+          code: details.code ?? "Refus du service",
+          details: details.message,
+        });
         if (details.code === "RevisionConflict") onRefresh();
       }
     } finally {

@@ -882,6 +882,21 @@ pub fn normalize_strict_https_origin(
         .ok_or_else(|| BootstrapError::ConfigValidation {
             reason: format!("{field_name} sans hôte valide ({redacted})"),
         })?;
+    if host.is_empty() || parsed.port() == Some(0) {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} avec hôte vide ou port 0 interdit ({redacted})"),
+        });
+    }
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>()
+        && unleash_protocol::is_forbidden_remote_ip(ip)
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "{field_name} interdit les adresses IP IMDS/link-local, non spécifiées, broadcast ou multicast ({redacted})"
+            ),
+        });
+    }
     let origin = match parsed.port() {
         Some(port) => format!("https://{host}:{port}"),
         None => format!("https://{host}"),

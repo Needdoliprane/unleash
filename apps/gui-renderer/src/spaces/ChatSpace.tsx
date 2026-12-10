@@ -10,10 +10,15 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Button } from "react-aria-components";
-import { PanelLeft } from "lucide-react";
+import { Download, PanelLeft } from "lucide-react";
 import { Icon } from "../components/Icons";
 import type { TransportAdapter } from "../ipc/types";
 import { newUuid } from "../ipc/uuid";
+import {
+  buildChatMarkdown,
+  downloadMarkdownFile,
+  sanitizeFilenameSegment,
+} from "../utils/markdownExport";
 import { QueryStateView } from "./shared";
 import { ChatHistory } from "./chat/ChatHistory";
 import { ChatMessageView } from "./chat/ChatMessageView";
@@ -44,6 +49,7 @@ type ChatSpaceProps = {
     source?: { intent: string; sourceMessageId: string },
   ) => void;
   composeRequest?: number;
+  modelSwitchRequest?: number;
   active?: boolean;
   daemonReady?: boolean;
   demoMode?: boolean;
@@ -143,6 +149,7 @@ function ScopedChat({
   onConfigureModel,
   onOpenJourney,
   composeRequest,
+  modelSwitchRequest,
   active = true,
   daemonReady = true,
   demoMode = false,
@@ -406,11 +413,38 @@ function ScopedChat({
     selectedModel === null
       ? "Choisissez un modèle pour recevoir une réponse."
       : "Entrée pour envoyer · Maj + Entrée pour une nouvelle ligne";
-  if (demoMode) notice = "Aperçu démo. Connectez le daemon pour envoyer un message.";
-  else if (!enabled) notice = "Connectez le daemon pour envoyer un message.";
+  if (demoMode) notice = "Aperçu démo. Connectez le service local pour envoyer un message.";
+  else if (!enabled) notice = "Connectez le service local pour envoyer un message.";
   else if (conversation?.missionId) notice = "Poursuivez ce fil depuis Missions.";
   else if (readOnlyThread) notice = "Cette conversation est archivée.";
   const pinnedProfile = detail?.turns.at(-1);
+
+  function exportCurrentChatMarkdown() {
+    const title = conversation ? conversationLabel(conversation) : "Nouvelle question";
+    const messages = (detail?.messages ?? []).map((msg) => {
+      const relatedTurn = detail?.turns.find((t) => t.responseMessageId === msg.id);
+      return {
+        role: msg.author === "agent" || msg.author === "assistant" ? "assistant" : msg.author,
+        body: msg.body,
+        createdAt: msg.createdAt,
+        model: relatedTurn?.model ?? null,
+      };
+    });
+    if (messages.length === 0 && draft.body.trim().length > 0) {
+      messages.push({
+        role: "human",
+        body: draft.body.trim(),
+        createdAt: Date.now(),
+        model: null,
+      });
+    }
+    const md = buildChatMarkdown({
+      title,
+      modelLabel: pinnedProfile?.model ?? null,
+      messages,
+    });
+    downloadMarkdownFile(`unleash-chat-${sanitizeFilenameSegment(title, "session")}.md`, md);
+  }
 
   return (
     <section
@@ -443,6 +477,15 @@ function ScopedChat({
             <Icon name="plus" /> Nouvelle question
           </Button>
         ) : null}
+        <Button
+          className="chat-text-button"
+          data-testid="chat-export-markdown"
+          aria-label="Exporter la conversation en Markdown"
+          onPress={exportCurrentChatMarkdown}
+        >
+          <Download size={15} strokeWidth={1.85} aria-hidden="true" />
+          <span>Exporter .md</span>
+        </Button>
       </header>
       {historyOpen ? (
         <ChatHistory
@@ -616,6 +659,7 @@ function ScopedChat({
             </label>
             <textarea
               id={titleId + "-question"}
+              data-testid="chat-composer-input"
               aria-describedby={noticeId}
               ref={textbox}
               placeholder="Écrivez votre question…"
@@ -663,6 +707,9 @@ function ScopedChat({
                     writeLocked={sender.locked || generating}
                     onSelection={setSelectedModel}
                     newConversation={threadId === null}
+                    {...(modelSwitchRequest !== undefined
+                      ? { openRequest: modelSwitchRequest }
+                      : {})}
                     {...(pinnedProfile ? { conversationProfile: pinnedProfile } : {})}
                   />
                 </div>
@@ -680,6 +727,7 @@ function ScopedChat({
               <Button
                 type="submit"
                 className="control-button control-button-primary"
+                data-testid="chat-composer-send"
                 isDisabled={!canSend}
               >
                 Envoyer <Icon name="arrow-up" />

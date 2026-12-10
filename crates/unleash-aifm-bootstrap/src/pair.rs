@@ -13,6 +13,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -757,9 +758,11 @@ fn build_outbound_pairing_client(ca_pem_path: Option<&Path>) -> Result<Client, B
     let mut builder = Client::builder()
         .tls_backend_rustls()
         .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(crate::client::AifmBootstrapDnsResolver))
         .connect_timeout(PAIRING_CONNECT_TIMEOUT)
         .timeout(PAIRING_REQUEST_TIMEOUT);
 

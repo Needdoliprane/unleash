@@ -150,7 +150,7 @@ export function ChatTurnStatus({
         <>
           <p>
             {TURN_REASONS.get(turn.reason) ??
-              "Le daemon n’a pas terminé cette génération. Consultez le motif technique."}
+              "Le service local n’a pas terminé cette génération. Consultez le motif technique."}
           </p>
           <details className="chat-technical">
             <summary>Motif technique</summary>
@@ -159,7 +159,7 @@ export function ChatTurnStatus({
         </>
       ) : null}
       {requested && active ? (
-        <p role="status">Arrêt demandé. En attente de confirmation du daemon.</p>
+        <p role="status">Arrêt demandé. En attente de confirmation du service local.</p>
       ) : null}
       {turn.state === "outcome_unknown" ? (
         <p>Vérifiez le résultat avant tout nouvel envoi.</p>

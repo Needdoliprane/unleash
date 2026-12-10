@@ -6,6 +6,7 @@ import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
 import { Skeleton } from "../components/Skeleton";
 import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
+import { RemoteAccessWizard } from "../components/wizards/RemoteAccessWizard";
 import type { TransportAdapter } from "../ipc/types";
 import { ConnectorsSpace } from "./lazySpaces";
 import { BackupsPanel } from "./terminals/BackupsPanel";
@@ -45,10 +46,12 @@ type SettingsView =
 export function SettingsSpace({
   transport,
   initialSubView = "profiles",
+  providerWizardRequest,
   onMutation,
 }: {
   transport: TransportAdapter;
   initialSubView?: SettingsView;
+  providerWizardRequest?: number;
   onMutation?: () => void;
 }) {
   const titleId = useId();
@@ -93,7 +96,12 @@ export function SettingsSpace({
         </TabList>
 
         <TabPanel id="models" className="settings-tabpanel">
-          <ProviderProfilesPanel transport={transport} />
+          <ProviderProfilesPanel
+            transport={transport}
+            {...(providerWizardRequest !== undefined
+              ? { openWizardRequest: providerWizardRequest }
+              : {})}
+          />
         </TabPanel>
 
         <TabPanel id="security" className="settings-tabpanel">
@@ -124,7 +132,8 @@ export function SettingsSpace({
           <BudgetSettings transport={transport} />
         </TabPanel>
 
-        <TabPanel id="system" className="settings-tabpanel">
+        <TabPanel id="system" className="settings-tabpanel space-stack">
+          <RemoteAccessWizard />
           <SpaceSubNav
             label="Réglages du système"
             items={systemSections}

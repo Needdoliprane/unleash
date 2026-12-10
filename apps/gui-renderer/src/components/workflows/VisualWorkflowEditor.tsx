@@ -367,7 +367,7 @@ export function VisualWorkflowEditor({
                     selectedOperation?.description ??
                     "Choisissez une version du catalogue ou saisissez sa référence exacte."
                   }
-                  emptyMessage="Aucune opération trouvée dans le catalogue du daemon."
+                  emptyMessage="Aucune opération trouvée dans le catalogue."
                 />
                 {selectedOperation?.unavailableReason ? (
                   <p className="space-muted">{selectedOperation.unavailableReason}</p>

@@ -226,6 +226,15 @@ fn read_bounded_pem_file(
     require_private_key_mode: bool,
 ) -> Result<Zeroizing<Vec<u8>>, TlsTransportError> {
     let path = Path::new(path_str);
+    if path.components().any(|comp| {
+        matches!(comp, std::path::Component::ParentDir)
+            || matches!(comp, std::path::Component::Normal(seg) if seg == ".claude")
+    }) {
+        return Err(TlsTransportError::InvalidPemFile {
+            role,
+            reason: String::from("chemin PEM avec traversée '..' ou '.claude' interdit"),
+        });
+    }
     let meta = fs::metadata(path).map_err(|_| TlsTransportError::InvalidPemFile {
         role,
         reason: String::from("fichier introuvable ou inaccessible"),
@@ -305,6 +314,23 @@ pub fn validate_endpoint_url_for_placement(
             ),
         });
     }
+    if url.port() == Some(0) || url.port_or_known_default().is_none_or(|p| p == 0) {
+        return Err(TlsTransportError::InvalidUrl {
+            reason: String::from("port 0 interdit dans l'endpoint"),
+        });
+    }
+    if let Some(host) = url.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>()
+            && is_forbidden_remote_ip(ip)
+        {
+            return Err(TlsTransportError::InvalidUrl {
+                reason: String::from(
+                    "adresse IP IMDS, link-local, non spécifiée, broadcast ou multicast interdite",
+                ),
+            });
+        }
+    }
     match url.scheme() {
         "https" => {
             if placement == PlacementClass::LocalLoopback && !is_url_host_loopback(&url) {
@@ -378,13 +404,11 @@ pub(crate) fn build_provider_http_client_with_fixture_roots(
     if !security.extra_headers.is_empty() {
         let mut headers = reqwest::header::HeaderMap::new();
         for (raw_name, raw_val) in &security.extra_headers {
-            let lower = raw_name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "authorization" | "x-api-key" | "x-goog-api-key" | "cookie" | "proxy-authorization"
-            ) {
+            if unleash_protocol::is_forbidden_extra_header_name(raw_name) {
                 return Err(TlsTransportError::InvalidHeader {
-                    reason: String::from("en-tête secret interdit dans extra_headers"),
+                    reason: String::from(
+                        "en-tête interdit (secret, framing, hop-by-hop ou spoofing proxy) dans extra_headers",
+                    ),
                 });
             }
             let name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| {
@@ -495,6 +519,14 @@ pub async fn discover_openai_models(
     bearer_token: Option<&str>,
 ) -> Result<OpenAiModelsInventory, TlsTransportError> {
     let url = validate_endpoint_url_for_placement(models_url, security.placement)?;
+    if security.placement != PlacementClass::LocalLoopback
+        && !security.allow_loopback_for_tests
+        && is_url_host_loopback(&url)
+    {
+        return Err(TlsTransportError::InvalidUrl {
+            reason: String::from("hôte loopback littéral interdit pour cette classe de placement"),
+        });
+    }
     let client = build_provider_http_client(security)?;
     let mut req = client.get(url).header(ACCEPT, "application/json");
     if let Some(token) = bearer_token {
@@ -538,6 +570,14 @@ pub async fn discover_gemini_models(
     auth: GeminiInventoryAuth<'_>,
 ) -> Result<GeminiModelsInventory, TlsTransportError> {
     let url = validate_endpoint_url_for_placement(models_url, security.placement)?;
+    if security.placement != PlacementClass::LocalLoopback
+        && !security.allow_loopback_for_tests
+        && is_url_host_loopback(&url)
+    {
+        return Err(TlsTransportError::InvalidUrl {
+            reason: String::from("hôte loopback littéral interdit pour cette classe de placement"),
+        });
+    }
     if url.query().is_some() {
         return Err(TlsTransportError::InvalidUrl {
             reason: String::from(

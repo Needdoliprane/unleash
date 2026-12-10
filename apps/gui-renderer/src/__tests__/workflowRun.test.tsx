@@ -441,7 +441,7 @@ it("T-F005-001 (renderer) — lit la version engagée et l’état du run demand
   const detail = await openTechnicalRunDetails(user);
   expect(detail.getByText(runId)).toBeVisible();
   expect(detail.getByText("Préparé")).toBeVisible();
-  expect(detail.getByText("workflow.feature@1")).toBeVisible();
+  expect(detail.getAllByText("workflow.feature@1")[0]).toBeVisible();
   expect(detail.getByText(definition)).toBeVisible();
   expect(detail.getByText(bundle)).toBeVisible();
   expect(detail.queryByRole("button", { name: "Démarrer le run" })).not.toBeInTheDocument();
@@ -732,6 +732,8 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
   await user.click(screen.getByText("Plan engagé relu"));
   expect(screen.getByTestId("run-committed-plan")).toBeVisible();
   await user.tab();
+  await user.tab();
+  await user.tab();
   expect(screen.getByRole("button", { name: "Démarrer le run" })).toHaveFocus();
   await user.keyboard("{Enter}");
 
@@ -739,7 +741,7 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
   await waitFor(() => {
     expect(detail.getByTestId("workflow-run-state")).toHaveTextContent("En cours");
   });
-  expect(detail.getByText("workflow.feature@1")).toBeVisible();
+  expect(detail.getAllByText("workflow.feature@1")[0]).toBeVisible();
   expect(detail.queryByRole("button", { name: "Démarrer le run" })).not.toBeInTheDocument();
   expect(invokedWorkflowCommands(invoke.mock.calls)).toEqual([
     "op_get_daemon_status",

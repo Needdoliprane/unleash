@@ -1736,6 +1736,27 @@ pub(crate) fn record_broker_subject_governance_tx(
     Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
 }
 
+pub(crate) fn read_subject_governance_status_conn(
+    conn: &Connection,
+    kind: SubjectKind,
+    subject_id: &str,
+    project_id: Option<ProjectId>,
+) -> Result<Option<String>, StoreError> {
+    let proj_str = project_id.map_or_else(String::new, |p| p.to_string());
+    conn.query_row(
+        "SELECT status FROM subject_suspensions
+         WHERE subject_kind = ?1 AND subject_id = ?2
+           AND status IN ('suspended', 'revoked')
+           AND (scope_kind = 'global' OR (scope_kind = 'project' AND scope_id = ?3))
+         ORDER BY CASE status WHEN 'revoked' THEN 0 ELSE 1 END
+         LIMIT 1",
+        rusqlite::params![kind.as_str(), subject_id, proj_str],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(StoreError::from_rusqlite)
+}
+
 pub(crate) fn ensure_subject_not_blocked_tx(
     tx: &Connection,
     kind: SubjectKind,

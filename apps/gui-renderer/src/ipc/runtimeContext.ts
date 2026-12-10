@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { createContext, useContext } from "react";
+import type { WebAuthStatus } from "./webBridge";
+
+export type AppRuntimeMode = "web" | "tauri" | "demo";
+
+export type RuntimeContextValue = {
+  readonly runtimeMode: AppRuntimeMode;
+  readonly remoteSession: WebAuthStatus | null;
+  readonly hasNativeSecretChannel: boolean;
+  readonly hasAifmConfigured: boolean;
+  readonly localOnlyEnforced: boolean;
+  readonly sseConnected: boolean;
+  readonly openProviderWizard: () => void;
+  readonly openWorkflowWizard: () => void;
+  readonly openQuickModelSwitch: () => void;
+  readonly openSecurityGuard: () => void;
+  readonly openDiffWorkspace: () => void;
+  readonly openTerminalActivity: () => void;
+};
+
+const DEFAULT_RUNTIME_CONTEXT: RuntimeContextValue = {
+  runtimeMode: "tauri",
+  remoteSession: null,
+  hasNativeSecretChannel: true,
+  hasAifmConfigured: false,
+  localOnlyEnforced: false,
+  sseConnected: true,
+  openProviderWizard: () => {},
+  openWorkflowWizard: () => {},
+  openQuickModelSwitch: () => {},
+  openSecurityGuard: () => {},
+  openDiffWorkspace: () => {},
+  openTerminalActivity: () => {},
+};
+
+export const RuntimeContext = createContext<RuntimeContextValue>(DEFAULT_RUNTIME_CONTEXT);
+
+export function useRuntimeContext(): RuntimeContextValue {
+  return useContext(RuntimeContext);
+}

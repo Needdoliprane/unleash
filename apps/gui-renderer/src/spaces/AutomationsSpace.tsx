@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObjec
 import { Button } from "react-aria-components";
 import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
 import { SmartField } from "../components/SmartField";
+import { StructuredDataView } from "../components/ui/StructuredDetailModal";
 import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
 import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
 import { setupWorkflowGraph } from "../components/workflows/workflowGraphModel";
@@ -1250,7 +1251,7 @@ export function AutomationsSpace({
       title={previewData ? "Étapes de la préparation" : "Sources et modèle choisis"}
       description={
         previewData
-          ? "Étapes annoncées par le daemon dans l’aperçu."
+          ? "Étapes annoncées par Unleash dans l’aperçu."
           : "Suivez la sélection des données à mesure que vous les ajoutez."
       }
       graph={setupWorkflowGraph(
@@ -1327,7 +1328,7 @@ export function AutomationsSpace({
 
       <div className="space-form-grid space-mt-2">
         <label className="space-field">
-          <span>Paramètres JSON</span>
+          <span>Paramètres structurés</span>
           <textarea
             className="control-input mono"
             rows={2}
@@ -1351,7 +1352,7 @@ export function AutomationsSpace({
           />
         </label>
         <label className="space-field">
-          <span>Budget maximal (micro-USD, optionnel)</span>
+          <span>Budget maximal (optionnel)</span>
           <input
             className="control-input mono"
             value={budgetMicrosText}
@@ -1366,10 +1367,7 @@ export function AutomationsSpace({
 
       {setupPreview.status === "ready" ? (
         <div className="space-receipt-card space-mt-2">
-          <strong>Aperçu GetSetupPreview (JSON)</strong>
-          <pre className="mono space-code-preview">
-            {JSON.stringify(setupPreview.data, null, 2)}
-          </pre>
+          <StructuredDataView title="Aperçu détaillé de la préparation" data={setupPreview.data} />
         </div>
       ) : null}
     </details>

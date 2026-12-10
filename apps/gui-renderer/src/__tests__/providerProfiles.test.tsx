@@ -529,6 +529,12 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
     await user.tab();
     expect(screen.getByRole("button", { name: "Détails de first-v2" })).toHaveFocus();
     await user.tab();
+    expect(screen.getByRole("button", { name: "Fiche structurée de first-v2" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Dupliquer first-v2" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Retirer first-v2" })).toHaveFocus();
+    await user.tab();
     expect(check).toHaveFocus();
     await user.keyboard("{Enter}");
     expect(await screen.findByText("Configuration validée")).toBeVisible();

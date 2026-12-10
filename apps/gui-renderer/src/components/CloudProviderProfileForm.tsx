@@ -3,6 +3,7 @@
 import { useId, useRef, useState, type SubmitEvent } from "react";
 import { Button } from "react-aria-components";
 import type { GuiCommandInput, NativeSecretImportState, TransportAdapter } from "../ipc/types";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { usdToMicros } from "../ipc/usdAmount";
 import { newUuid } from "../ipc/uuid";
 import { decodeRecordList } from "../spaces/shared";
@@ -167,13 +168,13 @@ const PROVIDERS: readonly RemoteProviderPreset[] = [
   },
   {
     kind: "aifm_relay",
-    name: "Relais AIFM C14 (Zero-Secret)",
+    name: "Relais d’entreprise managé",
     dialect: "openai_chat_completions",
-    endpoint: "https://aifm-c14.internal/internal/v1/worker-missions/llm-relay",
+    endpoint: "https://relay.internal/v1",
     defaultPlacement: "self_hosted_private",
     supportsSelfHosted: true,
     defaultMaxInflight: 2,
-    suggestedModels: ["aifm-managed"],
+    suggestedModels: ["managed-default"],
   },
 ];
 
@@ -225,7 +226,7 @@ function parseExtraHeadersInput(raw: string): { headers: Record<string, string>;
     ) {
       return {
         headers,
-        error: `En-tête refusé (« ${name} ») : aucun secret ni en-tête d’authentification dans extra_headers.`,
+        error: `En-tête refusé (« ${name} ») : les secrets et jetons d’authentification doivent passer par le coffre sécurisé.`,
       };
     }
     if (value.length === 0 || value.length > 512) {
@@ -354,7 +355,7 @@ export function CloudProviderProfileForm({
       begun.aggregate_id !== begin.aggregate_id ||
       (begun.state !== "accepted" && begun.state !== "completed")
     )
-      return "Le daemon n’a pas confirmé l’ouverture de l’import.";
+      return "Le service local n’a pas confirmé l’ouverture de l’import.";
     pendingImport.current = null;
 
     capture.current = "unconfirmed";
@@ -425,7 +426,7 @@ export function CloudProviderProfileForm({
     if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 50) {
       setSubmission({
         state: "editing",
-        error: "La concurrence maximale (max_inflight) doit être un entier entre 1 et 50.",
+        error: "Le nombre d’exécutions simultanées doit être un entier entre 1 et 50.",
       });
       return;
     }
@@ -538,6 +539,11 @@ export function CloudProviderProfileForm({
     });
   }
 
+  const runtime = useRuntimeContext();
+  const visibleProviders = runtime.hasAifmConfigured
+    ? PROVIDERS
+    : PROVIDERS.filter((item) => item.kind !== "aifm_relay");
+
   const mergedModelOptions = [
     ...new Set([
       ...provider.suggestedModels,
@@ -573,7 +579,7 @@ export function CloudProviderProfileForm({
               if (next) selectProvider(next);
             }}
           >
-            {PROVIDERS.map(({ kind, name }) => (
+            {visibleProviders.map(({ kind, name }) => (
               <option key={kind} value={kind}>
                 {name}
               </option>
@@ -719,7 +725,7 @@ export function CloudProviderProfileForm({
             </select>
           </label>
           <label>
-            Concurrence maximale (max_inflight)
+            Exécutions simultanées
             <input
               className="control-input"
               type="number"
@@ -733,7 +739,7 @@ export function CloudProviderProfileForm({
             />
           </label>
           <label>
-            Certificat CA privé (ca_cert_file)
+            Certificat d’autorité privée (PEM)
             <input
               className="control-input mono"
               type="text"
@@ -746,7 +752,7 @@ export function CloudProviderProfileForm({
             />
           </label>
           <label>
-            Certificat client mTLS (client_cert_file)
+            Certificat client (TLS mutuel)
             <input
               className="control-input mono"
               type="text"
@@ -759,7 +765,7 @@ export function CloudProviderProfileForm({
             />
           </label>
           <label>
-            Clé privée client mTLS (client_key_file, 0600)
+            Clé privée client (TLS mutuel)
             <input
               className="control-input mono"
               type="text"
@@ -772,7 +778,7 @@ export function CloudProviderProfileForm({
             />
           </label>
           <label>
-            En-têtes HTTP non-secrets (extra_headers)
+            En-têtes HTTP personnalisés (non secrets)
             <textarea
               className="control-input mono"
               rows={2}
@@ -788,9 +794,9 @@ export function CloudProviderProfileForm({
       <p className="provider-create-note">
         {requiresSecret
           ? transport.completeNativeSecretImport
-            ? "Votre clé API sera demandée dans la fenêtre sécurisée du système (jamais dans l’URL ni dans le DOM)."
-            : "Ouvrez Unleash sur le bureau pour importer la clé API."
-          : "Profil auto-hébergé privé sans clé API : HTTPS obligatoire, CA privée/mTLS vérifiés par le daemon, aucun basculement cloud silencieux."}
+            ? "Votre clé API sera demandée dans la fenêtre sécurisée du système (jamais dans l’URL ni dans le navigateur)."
+            : "En mode Web sécurisé, les clés API sont provisionnées côté hôte (jamais saisies dans le navigateur)."
+          : "Profil auto-hébergé privé sans clé API : connexion HTTPS chiffrée obligatoire, certificats vérifiés côté service local."}
       </p>
       <ProfileCreationFeedback
         creation={creation}

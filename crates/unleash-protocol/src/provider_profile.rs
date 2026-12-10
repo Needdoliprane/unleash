@@ -835,7 +835,10 @@ fn is_valid_http_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn is_forbidden_extra_header_name(name: &str) -> bool {
+/// Retourne `true` si le nom d'en-tête HTTP est interdit dans `extra_headers`
+/// (secrets, authentification, framing HTTP, en-têtes hop-by-hop ou spoofing proxy).
+#[must_use]
+pub fn is_forbidden_extra_header_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -851,7 +854,15 @@ fn is_forbidden_extra_header_name(name: &str) -> bool {
             | "content-length"
             | "transfer-encoding"
             | "connection"
-    ) || lower.contains("secret")
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "forwarded"
+            | "via"
+            | "x-real-ip"
+    ) || lower.starts_with("x-forwarded-")
+        || lower.contains("secret")
         || lower.contains("token")
         || lower.contains("api-key")
         || lower.contains("apikey")

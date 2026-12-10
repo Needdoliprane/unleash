@@ -51,7 +51,7 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
       return {
         title: "Connexion unique SSO",
         subtitle:
-          "Cette instance Unleash requiert une authentification auprès de votre fournisseur d’identité OIDC.",
+          "Cette instance Unleash requiert une authentification auprès de votre service de connexion unique (SSO).",
       };
     case "trusted_proxy":
       return {
@@ -412,7 +412,7 @@ export function RemoteAuthGate({
                 data-testid="remote-auth-oidc-button"
               >
                 <ShieldCheck size={17} strokeWidth={2} aria-hidden="true" />
-                <span>Se connecter avec SSO (OIDC / Keycloak)</span>
+                <span>Se connecter avec SSO</span>
               </button>
             </div>
           ) : (

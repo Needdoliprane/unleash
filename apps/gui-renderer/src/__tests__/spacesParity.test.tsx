@@ -437,9 +437,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // La lecture du reçu attendu confirme l'envoi initial et évite une nouvelle soumission.
     expect(screen.getByRole("button", { name: /Envoyer le message/i })).toBeDisabled();
-    await user.click(
-      screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /^Inspecter le reçu$/i }));
     await waitFor(() => {
       expect(msgInput).toHaveValue("");
     });
@@ -533,7 +531,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
     expect(await screen.findByText("Wf demo · v1")).toBeInTheDocument();
 
-    await user.click(screen.getByText("Édition JSON avancée et contrôle des exécutions"));
+    await user.click(screen.getByText("Édition avancée et contrôle des exécutions"));
     await user.click(screen.getByRole("button", { name: /Créer un brouillon workflow/i }));
     const createCmd = transport.commands("CreateWorkflowDraft")[0];
     expect(createCmd?.request.project_id).toBe(PROJECT_ID);
@@ -564,11 +562,11 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
     expect(validateCmd?.request.aggregate_id).not.toBe(createCmd?.request.aggregate_id);
 
-    const reportInput = screen.getByLabelText(/ID rapport de validation/i);
+    const reportInput = screen.getByLabelText(/Référence du rapport de validation/i);
     await waitFor(() => {
       expect(reportInput).toHaveValue(VALIDATION_REPORT_ID);
     });
-    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue(NORMALIZED_DIGEST);
+    expect(screen.getByLabelText(/Empreinte de validation/i)).toHaveValue(NORMALIZED_DIGEST);
     await user.click(screen.getByRole("button", { name: /Publier version/i }));
     expect(transport.commands("PublishWorkflowVersion")[0]?.request.payload).toMatchObject({
       draft_revision: 2,
@@ -1137,12 +1135,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     // Inspection manuelle du reçu via GetCommandReceipt
-    await user.click(
-      screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /^Inspecter le reçu$/i }));
     expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
     expect(await screen.findByTestId("terminals-command-feedback")).toHaveTextContent(
-      /"lineage_status"/,
+      /Lineage status|current_lineage/i,
     );
 
     // Réconciliation manuelle exacte

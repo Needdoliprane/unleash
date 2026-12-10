@@ -34,6 +34,7 @@ import { GitBranch } from "lucide-react";
 import { SmartField } from "./SmartField";
 import { WorkflowRunFlowChart } from "./charts/WorkflowRunFlowChart";
 import { EmptyState } from "./ui/EmptyState";
+import { StructuredDataView, StructuredDetailModal } from "./ui/StructuredDetailModal";
 import { PublishedWorkflowGraph } from "./workflows/PublishedWorkflowGraph";
 import { workflowLabel } from "./workflows/workflowGraphModel";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
@@ -250,6 +251,7 @@ function RunDetail({
   const [feedback, setFeedback] = useState<StartFeedback | null>(null);
   const [controlStatus, setControlStatus] = useState<RunControlFeedbackState | null>(null);
   const [controlling, setControlling] = useState(false);
+  const [inspectingRun, setInspectingRun] = useState(false);
   const sending = useRef(false);
   const lastConfirmedStart = useRef<number | null>(null);
   const controls = useRef<HTMLDivElement>(null);
@@ -522,9 +524,9 @@ function RunDetail({
       !Array.isArray(detail.snapshot.plan) ? (
         <details className="workflow-run-expert">
           <summary>Plan engagé relu</summary>
-          <pre data-testid="run-committed-plan">
-            {JSON.stringify(detail.snapshot.plan, null, 2)}
-          </pre>
+          <div data-testid="run-committed-plan">
+            <StructuredDataView compact includeIdentifiers data={detail.snapshot.plan} />
+          </div>
         </details>
       ) : null}
       <div
@@ -547,6 +549,17 @@ function RunDetail({
             }}
           >
             {label}
+          </Button>
+        ) : null}
+        {detail ? (
+          <Button
+            className="control-button"
+            data-testid="structured-detail-open-run"
+            onPress={() => {
+              setInspectingRun(true);
+            }}
+          >
+            Inspecter la fiche
           </Button>
         ) : null}
         {detail && (detail.rawState === "running" || detail.rawState === "paused") ? (
@@ -629,6 +642,38 @@ function RunDetail({
             }
           />
         </div>
+      ) : null}
+      {detail ? (
+        <StructuredDetailModal
+          isOpen={inspectingRun}
+          onClose={() => {
+            setInspectingRun(false);
+          }}
+          title="Détail de l’exécution"
+          subtitle={`Usage : ${detail.purpose} · Révision ${String(detail.revision)}`}
+          badges={[
+            {
+              label: detail.state,
+              tone:
+                detail.rawState === "succeeded"
+                  ? "success"
+                  : detail.rawState === "failed" || detail.rawState === "blocked"
+                    ? "danger"
+                    : detail.rawState === "running"
+                      ? "info"
+                      : "default",
+            },
+            { label: detail.purpose, tone: "default" },
+          ]}
+          fields={[
+            { label: "État", value: detail.state },
+            { label: "Usage", value: detail.purpose },
+            { label: "Révision", value: String(detail.revision) },
+            { label: "Étapes suivies", value: String(detail.forEachCursors.length) },
+            { label: "Workers de replay actifs", value: String(detail.replayWorkersCount) },
+          ]}
+          rawData={detail.snapshot}
+        />
       ) : null}
     </section>
   );

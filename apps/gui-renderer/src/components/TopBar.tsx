@@ -22,7 +22,7 @@ function formatWebAuthModeLabel(mode: WebAuthMode): string {
     case "password":
       return "Mot de passe";
     case "oidc":
-      return "SSO OIDC";
+      return "Connexion unique (SSO)";
     case "trusted_proxy":
       return "Proxy de confiance";
   }
@@ -31,18 +31,16 @@ function formatWebAuthModeLabel(mode: WebAuthMode): string {
 function listRemoteModeLimits(session: WebAuthStatus): string[] {
   const limits: string[] = [];
   if (!session.capabilities.secret_write_only) {
-    limits.push(
-      "Secrets fournisseur désactivés dans le navigateur par défaut (provisionnement côté hôte ou sandbox).",
-    );
+    limits.push("Clés API isolées côté hôte (jamais stockées dans le navigateur).");
   }
   if (!session.capabilities.remote_oauth) {
     limits.push(
-      "OAuth connecteurs Google Drive / OneDrive en loopback 127.0.0.1 réservé à un accès local.",
+      "Connexion OAuth des connecteurs Google Drive / OneDrive réservée à un poste local.",
     );
   }
   const insecureContext = typeof window !== "undefined" && !window.isSecureContext;
   if (session.secure_context_required_for_clipboard && insecureContext) {
-    limits.push("Presse-papiers (navigator.clipboard.writeText) requiert HTTPS ou localhost.");
+    limits.push("La copie dans le presse-papiers requiert une connexion chiffrée HTTPS.");
   }
   return limits;
 }
@@ -79,6 +77,7 @@ type Props = {
   projectsError: boolean;
   workspacesError: boolean;
   liveStatus: string;
+  healthPill?: ReactNode;
   remoteSession?: WebAuthStatus | null;
   onLogout?: () => void;
   loggingOut?: boolean;
@@ -159,7 +158,7 @@ export function TopBar(props: Props) {
     ? remoteSession.remote_mode
       ? "Instance Web distante"
       : "Instance Web locale"
-    : "Daemon local";
+    : "Service local";
   const remoteLimits = remoteSession ? listRemoteModeLimits(remoteSession) : [];
   const showRemoteActorControls =
     remoteSession !== null && remoteSession.authenticated && remoteSession.auth_mode !== "none";
@@ -278,6 +277,7 @@ export function TopBar(props: Props) {
         )}
       </div>
       <div className="shell-tools">
+        {props.healthPill ?? null}
         <button
           type="button"
           aria-label={`Palette de commandes (${paletteShortcut})`}

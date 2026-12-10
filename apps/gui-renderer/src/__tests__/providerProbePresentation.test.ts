@@ -17,7 +17,7 @@ describe("F-05 résultats des sondes", () => {
       "Le délai autorisé pour la sonde est dépassé.",
     );
     expect(probeReasonLabel("daemon_draining")).toBe(
-      "La sonde a été interrompue pendant l’arrêt du daemon.",
+      "La sonde a été interrompue pendant l’arrêt du service local.",
     );
     expect(probeReasonLabel("pre_dispatch_aborted")).toBe(
       "La sonde a été interrompue avant de contacter le serveur.",

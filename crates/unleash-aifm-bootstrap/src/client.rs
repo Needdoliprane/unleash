@@ -9,7 +9,9 @@
 //!   RFC 8785 UTF-8), vérification stricte de `X-AIFM-Receipt-SHA256`, `Cache-Control: no-store`,
 //!   `X-Correlation-Id` en réponse et enveloppe fermée `ErrorResponse` v2.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{
@@ -56,6 +58,41 @@ use crate::wire_v2::{
 };
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
+
+/// Résolveur DNS anti-SSRF / anti-IMDS partagé par les clients sortants `unleash-aifm-bootstrap`.
+///
+/// Filtre toutes les adresses IP interdites (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`,
+/// multicast, broadcast) tout en autorisant les IP privées LAN/Kubernetes et loopback pour les
+/// tests locaux et déploiements AIFM C12 on-prem.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AifmBootstrapDnsResolver;
+
+impl reqwest::dns::Resolve for AifmBootstrapDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let candidates: Vec<SocketAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((trimmed, 0)).await?.collect()
+            };
+            let allowed: Vec<SocketAddr> = candidates
+                .into_iter()
+                .filter(|addr| !unleash_protocol::is_forbidden_remote_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AIFM bootstrap endpoint resolved to a forbidden IMDS/link-local/unspecified IP",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
 const ACKNOWLEDGE_PATH: &str = "/internal/v1/worker-missions/acknowledge";
 const ACKNOWLEDGEMENT_READ_PATH: &str = "/internal/v1/worker-missions/acknowledgement";
 const CLAIM_START_PATH: &str = "/internal/v1/worker-missions/claim-start";
@@ -152,9 +189,11 @@ impl AifmHttpClient {
         let http = Client::builder()
             .tls_backend_rustls()
             .https_only(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .dns_resolver(Arc::new(AifmBootstrapDnsResolver))
             .tls_certs_only(ca_certs)
             .identity(identity)
             .connect_timeout(CONNECT_TIMEOUT)

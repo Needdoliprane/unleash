@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import { Button } from "react-aria-components";
+import { StructuredDataView } from "../ui/StructuredDetailModal";
 import {
   asOptionalRecord,
   decodeRecordList,
@@ -902,7 +903,16 @@ export function WorkflowGraph({
                 {selectedNode.technical ? (
                   <details className="q20-tech-details">
                     <summary>Détails techniques</summary>
-                    <pre>{JSON.stringify(selectedNode.technical, null, 2)}</pre>
+                    <StructuredDataView
+                      compact
+                      fields={[
+                        {
+                          label: "Propriétés techniques",
+                          value: String(Object.keys(selectedNode.technical).length),
+                        },
+                      ]}
+                      data={selectedNode.technical}
+                    />
                   </details>
                 ) : null}
               </>

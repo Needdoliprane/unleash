@@ -188,7 +188,8 @@ enum Frame {
 }
 
 /// Valide qu'une URL utilise exclusivement `http://` ou `https://`, un hôte non vide,
-/// aucun identifiant (`user:pass@` / `@`), et aucun caractère de contrôle.
+/// aucun identifiant (`user:pass@` / `@`), aucun antislash dans l'autorité (`\`), et aucun
+/// caractère de contrôle.
 #[must_use]
 pub fn sanitize_external_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -198,7 +199,7 @@ pub fn sanitize_external_url(raw: &str) -> Option<String> {
     let after_scheme = trimmed
         .split_once("://")
         .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))?;
-    if after_scheme.is_empty() || after_scheme.contains('@') {
+    if after_scheme.is_empty() || after_scheme.contains(['@', '\\']) {
         return None;
     }
     let url = Url::parse(trimmed).ok()?;
@@ -716,5 +717,88 @@ mod sec_p3_4_tests {
             sanitize_external_url("http://127.0.0.1:8080/ok"),
             Some(String::from("http://127.0.0.1:8080/ok"))
         );
+    }
+
+    fn assert_no_inline_links(inlines: &[super::MarkdownInlineNode]) {
+        for node in inlines {
+            match node {
+                super::MarkdownInlineNode::Link { href, .. } => {
+                    panic!("aucun lien ne doit survivre au payload XSS, trouvé : {href}");
+                }
+                super::MarkdownInlineNode::Strong { children }
+                | super::MarkdownInlineNode::Emphasis { children }
+                | super::MarkdownInlineNode::Strikethrough { children } => {
+                    assert_no_inline_links(children);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn assert_no_links(blocks: &[super::MarkdownBlockNode]) {
+        for block in blocks {
+            match block {
+                super::MarkdownBlockNode::Heading { children, .. }
+                | super::MarkdownBlockNode::Paragraph { children } => {
+                    assert_no_inline_links(children);
+                }
+                super::MarkdownBlockNode::Blockquote { children } => assert_no_links(children),
+                super::MarkdownBlockNode::List { items, .. } => {
+                    for item in items {
+                        assert_no_links(item);
+                    }
+                }
+                super::MarkdownBlockNode::Table { headers, rows } => {
+                    for h in headers {
+                        assert_no_inline_links(h);
+                    }
+                    for r in rows {
+                        for c in r {
+                            assert_no_inline_links(c);
+                        }
+                    }
+                }
+                super::MarkdownBlockNode::CodeBlock { .. }
+                | super::MarkdownBlockNode::ThematicBreak => {}
+            }
+        }
+    }
+
+    #[test]
+    fn rt_sec_05_markdown_xss_and_backslash_urls_are_strictly_neutralized() {
+        use super::parse_markdown_ast;
+
+        // Backslash in authority must be rejected to avoid WHATWG parser confusion.
+        assert_eq!(
+            sanitize_external_url("https://evil.com\\trusted.com"),
+            None,
+            "RT-SEC-05: URL avec antislash dans l'autorité doit être rejetée"
+        );
+
+        let payload = concat!(
+            "<script>alert(1)</script>\n\n",
+            "<img src=x onerror=alert(1)>\n\n",
+            "<svg onload=alert(1)><script>alert(2)</script></svg>\n\n",
+            "[js](javascript:alert(1)) ",
+            "[JS](JaVaScRiPt:alert(1)) ",
+            "[ent](&#106;avascript:alert(1)) ",
+            "[data](data:text/html,<script>alert(1)</script>) ",
+            "[vbs](vbscript:msgbox(1)) ",
+            "[file](file:///etc/passwd) ",
+            "[bs](https://evil.com\\trusted.com) ",
+            "![<img onerror=1>](https://evil.com/x.svg)\n\n",
+            "> <iframe src=\"javascript:alert(1)\"></iframe>\n"
+        );
+        let ast = parse_markdown_ast(payload).expect("parse markdown");
+        assert!(
+            ast.blocked_raw_html_count >= 4,
+            "tous les fragments HTML/SVG bruts doivent être comptés et neutralisés"
+        );
+        assert!(
+            ast.blocked_url_count >= 7,
+            "toutes les URLs non sûres (javascript/data/vbscript/file/backslash) doivent être bloquées, obtenu {}",
+            ast.blocked_url_count
+        );
+        assert_no_links(&ast.blocks);
     }
 }

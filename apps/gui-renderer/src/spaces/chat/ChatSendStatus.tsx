@@ -4,7 +4,7 @@ import { Button } from "react-aria-components";
 import type { ChatSender } from "./useChatSend";
 
 const CHECK_MESSAGES = {
-  unconfirmed: "Le daemon ne confirme pas encore cet envoi. Le brouillon est conservé.",
+  unconfirmed: "Le service local ne confirme pas encore cet envoi. Le brouillon est conservé.",
   historical: "Le reçu appartient à une lignée précédente. Le brouillon est conservé.",
   expired: "Le reçu complet a expiré. Le brouillon est conservé.",
   unavailable: "Le reçu est indisponible pour le moment. Le brouillon est conservé.",

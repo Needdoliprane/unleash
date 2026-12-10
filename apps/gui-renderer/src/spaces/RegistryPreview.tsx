@@ -10,6 +10,7 @@ import {
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { CatalogDetails, CatalogMeta } from "./catalogPresentation";
+import { StructuredDataView } from "../components/ui/StructuredDetailModal";
 import {
   CommandFeedbackBox,
   QueryStateView,
@@ -170,7 +171,11 @@ export function RegistryDocumentPreview({ document }: { document: Record<string,
         </>
       ) : null}
       <CatalogDetails title="Document complet et schémas">
-        <pre className="mono">{JSON.stringify(document, null, 2)}</pre>
+        <StructuredDataView
+          compact
+          fields={[{ label: "Sections du document", value: String(Object.keys(document).length) }]}
+          data={document}
+        />
       </CatalogDetails>
     </div>
   );
@@ -251,7 +256,7 @@ function RegistryPublishedPreview({
   return (
     <div className="exploration-contract">
       <p className="catalog-caption">
-        L’aperçu enregistre un export local de cette version, expurgé par le daemon.
+        L’aperçu enregistre un export local de cette version, filtré par le service local.
       </p>
       {!reference ? (
         <Button

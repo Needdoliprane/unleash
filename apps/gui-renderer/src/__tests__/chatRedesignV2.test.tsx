@@ -305,7 +305,7 @@ describe("T-F014-004 · conversation IA réelle projetée", () => {
     const { rerender } = render(<ChatTurnStatus {...props} />);
     await user.click(screen.getByRole("button", { name: "Arrêter" }));
     expect(
-      await screen.findByText("Arrêt demandé. En attente de confirmation du daemon."),
+      await screen.findByText("Arrêt demandé. En attente de confirmation du service local."),
     ).toBeVisible();
     expect(transport.commands("RequestInterruption")[0]?.request).toMatchObject({
       aggregate_id: invocationId,

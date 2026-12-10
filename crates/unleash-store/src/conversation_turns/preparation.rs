@@ -142,6 +142,12 @@ impl UnleashStore {
             if profile.configuration.project_id.is_some() && profile.configuration.project_id!=req.project_id {
                 return Err(StoreError::NotFound("Le profil est hors de ce projet.".into()));
             }
+            crate::policies_secrets::ensure_subject_not_blocked_tx(
+                conn,
+                crate::policies_secrets::SubjectKind::ProviderAccount,
+                &profile_id.to_string(),
+                req.project_id,
+            )?;
             let source_policy=super::source::resolve(conn,self.config(),req,&profile)?;
             let row:Option<(i64,Option<String>,Option<String>)>=conn.query_row(
                 "SELECT revision,project_id,mission_id FROM conversations WHERE conversation_id=?1",

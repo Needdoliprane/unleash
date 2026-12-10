@@ -4,7 +4,9 @@ import { useCallback, useState } from "react";
 import { Button } from "react-aria-components";
 import { BudgetAllocationChart } from "../../components/charts/BudgetAllocationChart";
 import { CapacityGaugeChart } from "../../components/charts/CapacityGaugeChart";
+import { ModelCostComparisonChart } from "../../components/charts/ModelCostComparisonChart";
 import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
+import { profilePage } from "../../ipc/providerProfileViews";
 import type { TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { usdToMicros } from "../../ipc/usdAmount";
@@ -13,6 +15,11 @@ import { decodeDaemonMeta, decodeSettings } from "./settingsReads";
 
 const STATUS_REQUEST = { project_id: null, payload: {} };
 const SETTINGS_REQUEST = { project_id: null, payload: { scope_kind: "user", scope_id: "default" } };
+const PROFILES_REQUEST = { project_id: null, payload: { limit: 50, after_profile_id: null } };
+
+function decodeProfiles(value: unknown) {
+  return profilePage(value).profiles;
+}
 
 export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
@@ -33,6 +40,13 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
     "ReadSettings",
     SETTINGS_REQUEST,
     decodeSettings,
+    attempt,
+  );
+  const profilesRead = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    PROFILES_REQUEST,
+    decodeProfiles,
     attempt,
   );
   const settings = settingsRead.state === "ready" ? settingsRead.data : null;
@@ -206,6 +220,11 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
               </p>
             ) : null}
           </div>
+        </div>
+        <div className="space-mt-3">
+          <ModelCostComparisonChart
+            profiles={profilesRead.state === "ready" ? profilesRead.data : []}
+          />
         </div>
       </section>
 

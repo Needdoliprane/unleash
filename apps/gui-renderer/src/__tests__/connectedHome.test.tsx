@@ -109,11 +109,11 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.queryByTestId("demo-mode-banner")).not.toBeInTheDocument();
     expect(screen.getByText(/Arbre hiérarchique des agents \(0 logiques\)/)).toBeInTheDocument();
     expect(screen.getByTestId("agents-empty-state")).toHaveTextContent(
-      /Aucun agent logique enregistré par le daemon/i,
+      /Aucun agent logique enregistré pour le moment/i,
     );
     expect(screen.getByText(/Timeline des événements \(0\)/)).toBeInTheDocument();
     expect(screen.getByTestId("timeline-empty")).toHaveTextContent(
-      /Aucun événement enregistré par le daemon/i,
+      /Aucun événement enregistré pour le moment/i,
     );
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(/Coût inconnu/i);
     expect(screen.getByTestId("diff-empty-state")).toBeInTheDocument();
@@ -357,12 +357,12 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     const banner = within(screen.getByRole("banner"));
     expect(await banner.findByText("Connexion locale · déconnecté")).toBeInTheDocument();
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
-      /Daemon Unleash déconnecté/i,
+      /Service Unleash déconnecté/i,
     );
     expect(screen.getByTestId("connected-home-summary")).toBeVisible();
     await openHomeDiagnostics();
     expect(await screen.findByTestId("timeline-disconnected")).toHaveTextContent(
-      /Timeline indisponible : daemon déconnecté/i,
+      /Journal indisponible : service local déconnecté/i,
     );
     expect(screen.queryByText(/Qualification M0/)).not.toBeInTheDocument();
   });

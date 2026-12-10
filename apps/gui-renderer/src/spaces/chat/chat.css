@@ -508,9 +508,9 @@
 }
 
 .chat-model-popover {
-  z-index: 20;
+  z-index: 60;
   inline-size: min(25rem, calc(100vw - 32px));
-  max-block-size: min(75dvh, 42rem);
+  max-block-size: min(440px, 68dvh);
   overflow: auto;
   border: 1px solid var(--color-control-border);
   border-radius: var(--radius-panel);
@@ -525,7 +525,7 @@
   gap: var(--space-3);
   min-inline-size: 0;
   padding: var(--space-4);
-  max-block-size: min(70dvh, 40rem, calc(var(--available-height, 70dvh) - 2px));
+  max-block-size: min(436px, 66dvh, calc(var(--available-height, 66dvh) - 2px));
   overflow-y: auto;
   scrollbar-gutter: stable;
   scrollbar-width: thin;

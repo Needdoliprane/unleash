@@ -337,6 +337,12 @@ fn issue_tx(
     if configured.configuration.project_id != target {
         return Err(hidden());
     }
+    ensure_subject_not_blocked_tx(
+        tx,
+        SubjectKind::ProviderAccount,
+        &permission.profile_id.to_string(),
+        target,
+    )?;
     provider_profiles::verify_secret(tx, &configured.configuration)?;
     let grant = Grant {
         schema_version: 1,
@@ -638,6 +644,12 @@ fn resolve_connect_binding(
     for subject in [principal.as_str(), actor_id.as_str()] {
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, target)?;
     }
+    ensure_subject_not_blocked_tx(
+        tx,
+        SubjectKind::ProviderAccount,
+        &profile.configuration.profile_id.to_string(),
+        target,
+    )?;
     provider_profiles::verify_secret(tx, &profile.configuration)?;
     Ok(ResolvedConnectGrant {
         principal_id: principal,

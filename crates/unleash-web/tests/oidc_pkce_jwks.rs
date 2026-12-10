@@ -1561,3 +1561,126 @@ async fn t_adr27_sec03_and_ui02_oidc_rfc9207_iss_and_browser_html_error_page() {
     let _ = idp.addr;
     server.shutdown().await;
 }
+
+/// Wave 2 Red-Team: vérifie que la découverte OIDC `.well-known/openid-configuration` refuse
+/// strictement une redirection HTTP `302 Found` (`redirect::Policy::none()`) et ne touche jamais
+/// la cible sentinelle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rt_sec_oidc_discovery_refuses_302_redirect_without_hitting_sentinel() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4099));
+    let pki = TestPki::generate();
+
+    // Sentinelle qui ne doit JAMAIS être atteinte.
+    let sentinel_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sentinel");
+    let sentinel_addr = sentinel_listener.local_addr().expect("sentinel addr");
+    let sentinel_hits = Arc::new(AtomicUsize::new(0));
+    let sentinel_hits_bg = Arc::clone(&sentinel_hits);
+    let sentinel_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = sentinel_listener.accept().await {
+            sentinel_hits_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Faux IdP HTTPS qui répond toujours 302 -> https://<sentinel>/hijack.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redir");
+    let redir_addr = redir_listener.local_addr().expect("redir addr");
+    let redir_hits = Arc::new(AtomicUsize::new(0));
+    let redir_hits_bg = Arc::clone(&redir_hits);
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pki.server_cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("redir cert");
+    let key = PrivateKeyDer::from_pem_slice(&pki.server_key_pem).expect("redir key");
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("tls cert");
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let location = format!("https://{sentinel_addr}/hijack");
+    let redir_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = redir_listener.accept().await {
+            let acc = acceptor.clone();
+            let loc = location.clone();
+            let hits = Arc::clone(&redir_hits_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(stream).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |_req: Request<Incoming>| {
+                            let loc_inner = loc.clone();
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header("location", loc_inner)
+                                        .body(Full::new(Bytes::from_static(b"redirect")))
+                                        .expect("302 resp"),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: format!("https://{redir_addr}/realms/test"),
+                client_id: String::from("unleash-web-test"),
+                client_secret_file: None,
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![String::from("openid")],
+                allowed_roles: vec![String::from("unleash-operator")],
+                allowed_subjects: vec![],
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let client = pki.https_client();
+    let web_base = format!("https://{}", server.addr);
+
+    let resp = client
+        .get(format!("{web_base}/api/v1/auth/oidc/login"))
+        .send()
+        .await
+        .expect("GET oidc/login");
+    assert!(
+        resp.status().is_server_error() || resp.status() == StatusCode::UNAUTHORIZED,
+        "OIDC discovery sur 302 doit échouer en fail-closed, reçu {}",
+        resp.status()
+    );
+    assert!(
+        redir_hits.load(Ordering::SeqCst) >= 1,
+        "le faux IdP 302 doit avoir reçu la requête discovery"
+    );
+    assert_eq!(
+        sentinel_hits.load(Ordering::SeqCst),
+        0,
+        "CRITIQUE: OidcAuthenticator a suivi une redirection 302 !"
+    );
+
+    redir_task.abort();
+    sentinel_task.abort();
+    server.shutdown().await;
+}

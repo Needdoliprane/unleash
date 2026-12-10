@@ -32,7 +32,7 @@ export const M0_MISSION_SUMMARY: MissionSummary = {
   mode: "supervised",
   statusLabel: "En cours — 1 intégration bloquée, 1 document périmé",
   nextDecision: "Inspecter l'issue incertaine sur integration-payments puis réconcilier",
-  staleDocumentNote: "Document périmé : ADR-09 Worktrees (index stale depuis 2h)",
+  staleDocumentNote: "Document périmé : Guide des worktrees (index obsolète depuis 2h)",
   blockedIntegrationNote: "Intégration bloquée : target checkout sur dev (blocked_target_checkout)",
   pool: {
     activeSlots: 3,
@@ -273,7 +273,7 @@ Statut : **en cours** — trois équipes suivies, une intégration bloquée et u
 
 - Équipe Core Platform : 3 slots utilisés sur 5 configurés (plafond dur 50).
 - Intégration bloquée : \`blocked_target_checkout\` sur la branche cible \`dev\`.
-- Document périmé : \`ADR-09 Worktrees\` nécessite une réobservation explicite.
+- Document périmé : \`Guide des worktrees\` nécessite une réobservation explicite.
 - Coût : estimé \`1.40 USD\`, engagé \`0.82 USD\`, confirmé \`0.61 USD\` (usage fournisseur partiellement inconnu).
 
 > Aucun effet \`OutcomeUnknown\` n'est converti en succès par les logs.

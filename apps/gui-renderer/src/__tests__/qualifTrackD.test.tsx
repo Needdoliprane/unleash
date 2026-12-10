@@ -263,7 +263,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
 
     await user.clear(budgetInput);
-    const paramsInput = screen.getByLabelText(/Paramètres JSON/i);
+    const paramsInput = screen.getByLabelText(/Paramètres structurés/i);
     await user.clear(paramsInput);
     const policyRefsInput = screen.getByLabelText(/Références de politique/i);
     await user.clear(policyRefsInput);
@@ -310,7 +310,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 2/i);
     });
     expect(reloadedBudget).toHaveValue("");
-    expect(screen.getByLabelText(/Paramètres JSON/i)).toHaveValue("{}");
+    expect(screen.getByLabelText(/Paramètres structurés/i)).toHaveValue("{}");
     expect(screen.getByLabelText(/Références de politique/i)).toHaveValue("");
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     expect(await screen.findByRole("combobox", { name: "Profil fournisseur" })).toHaveValue("");
@@ -378,7 +378,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await user.click(beginBtn);
 
     const statusBox = await screen.findByTestId("native-secret-status");
-    expect(statusBox).toHaveTextContent(/aucun canal interactif OS disponible/i);
+    expect(statusBox).toHaveTextContent(/aucun canal interactif système disponible/i);
     expect(transport.commands("SetSecretReference")).toHaveLength(0);
 
     const firstBegin = transport.commands("BeginSecretImport")[0]?.request;
@@ -455,9 +455,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     expect(feedback).toHaveTextContent(/Issue inconnue — réconciliation requise/i);
     expect(feedback).not.toHaveTextContent(/Action refusée/i);
 
-    await user.click(
-      screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /^Inspecter le reçu$/i }));
     await waitFor(() => {
       expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
     });
@@ -818,7 +816,7 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     render(<WorkflowsSpace transport={transport} />);
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
 
-    await user.click(screen.getByText("Édition JSON avancée et contrôle des exécutions"));
+    await user.click(screen.getByText("Édition avancée et contrôle des exécutions"));
     // Créer puis valider un brouillon invalide : le diagnostic doit rester visible.
     await user.click(await screen.findByRole("button", { name: /Créer un brouillon workflow/i }));
     await waitFor(() => {
@@ -849,8 +847,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
     const publishBtn = screen.getByRole("button", { name: /^Publier version$/i });
     expect(publishBtn).toBeEnabled();
-    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue(VAL_REPORT_ID);
-    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue(DIGEST_B);
+    expect(screen.getByLabelText(/Référence du rapport de validation/i)).toHaveValue(VAL_REPORT_ID);
+    expect(screen.getByLabelText(/Empreinte de validation/i)).toHaveValue(DIGEST_B);
 
     await user.click(screen.getByRole("button", { name: /Simuler \(fixtures\)/i }));
     const simBox = await screen.findByTestId("workflow-simulation-summary");
@@ -858,12 +856,12 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
     // Modifier le source réinitialise validationReportId + normalizedDigest et bloque Publier
     const sourceTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
-      name: /Source JSON du workflow/i,
+      name: /Définition du workflow/i,
     });
     const updatedSource = sourceTextarea.value.replace('"workflow sample"', '"workflow corrigé"');
     fireEvent.change(sourceTextarea, { target: { value: updatedSource } });
-    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
-    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
+    expect(screen.getByLabelText(/Référence du rapport de validation/i)).toHaveValue("");
+    expect(screen.getByLabelText(/Empreinte de validation/i)).toHaveValue("");
     expect(publishBtn).toBeDisabled();
 
     // L’édition non sauvegardée ne doit pas valider l’ancienne révision.
@@ -898,8 +896,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await user.click(saveBtn);
     await waitFor(() => {
       expect(transport.commands("SaveWorkflowDraft")[1]?.request.expected_revision).toBe(2);
-      expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
-      expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
+      expect(screen.getByLabelText(/Référence du rapport de validation/i)).toHaveValue("");
+      expect(screen.getByLabelText(/Empreinte de validation/i)).toHaveValue("");
       expect(publishBtn).toBeDisabled();
     });
 

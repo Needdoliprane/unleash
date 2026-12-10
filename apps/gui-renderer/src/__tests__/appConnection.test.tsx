@@ -61,14 +61,18 @@ it("distingue les statuts dégradés et garde le badge visible dans Workflows et
     <App transport={notReadyTransport} agentCount={12} eventTotalCount={50} diffLineCount={40} />,
   );
   const header = within(screen.getByRole("banner"));
-  const notReadyBadge = await header.findByText("Connexion locale · daemon non prêt");
+  const notReadyBadge = await header.findByText("Connexion locale · service en transition");
   expect(notReadyBadge).toHaveClass("badge", "badge-attention");
 
   await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
-  expect(header.getByText("Connexion locale · daemon non prêt")).toHaveClass("badge-attention");
+  expect(header.getByText("Connexion locale · service en transition")).toHaveClass(
+    "badge-attention",
+  );
 
   await user.click(screen.getByRole("tab", { name: /^Paramètres/u }));
-  expect(header.getByText("Connexion locale · daemon non prêt")).toHaveClass("badge-attention");
+  expect(header.getByText("Connexion locale · service en transition")).toHaveClass(
+    "badge-attention",
+  );
   unmount();
 
   const disconnectedTransport = new FixtureTransport({

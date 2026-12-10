@@ -34,7 +34,7 @@
       },
       {
         "name": "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256",
-        "value": "1e654fcc2143cc25431e3f6fb72b05f8b67e425953096c38d03940d413df0349"
+        "value": "e900876a5a2f3745ccb7686b3c67e02216084853808687c10baf0e0e8c6402ff"
       },
       {
         "name": "unleash:components:cargo:workspace",
@@ -46,7 +46,7 @@
       },
       {
         "name": "unleash:components:npm:external",
-        "value": "510"
+        "value": "515"
       },
       {
         "name": "unleash:sbom:generation_mode",
@@ -21616,6 +21616,30 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/%40playwright/test@1.65.2",
+      "name": "@playwright/test",
+      "version": "1.65.2",
+      "scope": "required",
+      "purl": "pkg:npm/%40playwright/test@1.65.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6023624c73d708bed5dd23977e3016dbb59c9b086ab489efb126f3f1bcb59d1299ee7ebf1868197d7b44c7600b2ecfb252988ca6d3c5093f55e07b244d5c3c4e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/%40react-types/shared@3.37.0",
       "name": "@react-types/shared",
       "version": "3.37.0",
@@ -23305,6 +23329,30 @@
         {
           "alg": "SHA-512",
           "content": "e7e7cff0ff0c14d0be0326420f1ac1da991914f1b3a90594ce949ebae54bbe6f1531ca2b3586af06aa057312bc6d0cf842c6e7e2850411e9b8c032df732b061c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/%40types/node@22.15.3",
+      "name": "@types/node",
+      "version": "22.15.3",
+      "scope": "required",
+      "purl": "pkg:npm/%40types/node@22.15.3",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "957ec71597877f8406fc9eed059aab0805f0cfd279443e7a63a3293f47899246bca7e2b4458ff20535bb098149e15182725c6a38b2a68863f98ee41ce8c2a073"
         }
       ],
       "properties": [
@@ -29440,6 +29488,54 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/playwright@1.65.2",
+      "name": "playwright",
+      "version": "1.65.2",
+      "scope": "required",
+      "purl": "pkg:npm/playwright@1.65.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "05f83d95f527aa49c5ce35abbf3d8631c925eb9e93598c031e247e4fc3102b557e4a9d43f8e0eec6972c9cc437d41607f8b0622acea45d13089deb2a3bc178d7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/playwright-core@1.65.2",
+      "name": "playwright-core",
+      "version": "1.65.2",
+      "scope": "required",
+      "purl": "pkg:npm/playwright-core@1.65.2",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "687bbd178e8cc7985af62881f952d931452d7b1dcf070e1a9bd307a6d734217689873fbee985ec1fde9e1324e1c02c0c90852207c4dd65cc17aa76f7c4a0f398"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/possible-typed-array-names@1.1.0",
       "name": "possible-typed-array-names",
       "version": "1.1.0",
@@ -31249,6 +31345,30 @@
         {
           "alg": "SHA-512",
           "content": "9d627dd438de3a47a3fd303ca574379b2aee2a9284620aafa70f65cf838f1e3fcd585365b98ae36f3f63d35089f322907768388c5a0e9083424d6d88e4b104cb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "npm"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "external"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/undici-types@6.21.0",
+      "name": "undici-types",
+      "version": "6.21.0",
+      "scope": "required",
+      "purl": "pkg:npm/undici-types@6.21.0",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8b00d9aa0d10006ae0f516afe47e27d0ceb87379a4479f5c27ac10a7eec2e2723482c984c5a79d6982cd3b8e1e4f802d041c236d38863cc96dd8c7744fd1fd25"
         }
       ],
       "properties": [

@@ -9,6 +9,8 @@ export default tseslint.config(
     ignores: [
       "dist/**",
       "node_modules/**",
+      "test-results/**",
+      "playwright-report/**",
       "src/generated/**",
       "src/generated-gui/**",
       "vite.config.ts",
