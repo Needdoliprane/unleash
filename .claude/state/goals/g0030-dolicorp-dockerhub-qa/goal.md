@@ -1,6 +1,6 @@
 # g0030-dolicorp-dockerhub-qa — CI/CD & Push vers Docker Hub public `docker.io/dolicorp/unleash` (SBOM/SLSA, Docker Scout & Bascule K8s DEV/QA)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-10T20:19:12Z par l'utilisateur (Mandat 25) ; outil : Antigravity
 - Branche : `goal/g0030-dolicorp-dockerhub-qa` ; base : `dev@9dc8d922`
 - Worktree isolé : `.claude/worktrees/g0030-dolicorp-dockerhub-qa`
@@ -29,8 +29,8 @@ Jalon : Post-M7 Pipeline Registres & Exploitation K8s DEV/QA (`ADR-27`, Mandat 2
 ## Critères de terminé
 
 - [x] Phase 1 : `.github/workflows/container-image.yml`, `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml` et `tools/test_container_hardening.py` validés (tests bash OAT/YAML + `unittest discover -s tools` + `generate_sbom.py --check-spdx`), fusionnés sur `dev` et poussés sur `origin/dev`.
-- [ ] Phase 2 : Run CI `container-image.yml` vert (`ubuntu-24.04`), lecture anonyme `docker.io/dolicorp/unleash:sha-<short>@sha256:<digest>` (index OCI + attestations SBOM/SLSA), Docker Scout `0C / 0H fixable`, et miroir digest identique sur `registry.k8s.home.arpa/dev/unleash:sha-<short>@sha256:<digest>`.
-- [ ] Phase 3 : Overlays K8s DEV & QA alignés, rollouts `2/2 Running` sur même `imageID`, `verify_k8s_unleash.py --env dev` 10/10 PASS, `verify_k8s_unleash.py --env qa --compare-dev` 11/11 PASS, dossier `.claude/` `0 errors`, `HANDOFF.md` à jour, merge `dev` + push `origin/dev` + worktree retiré.
+- [x] Phase 2 : Run CI `container-image.yml` vert (`ubuntu-24.04`), lecture anonyme `docker.io/dolicorp/unleash:sha-<short>@sha256:<digest>` (index OCI + attestations SBOM/SLSA), Docker Scout `0C / 0H fixable`, et miroir digest identique sur `registry.k8s.home.arpa/dev/unleash:sha-<short>@sha256:<digest>`.
+- [x] Phase 3 : Overlays K8s DEV & QA alignés, rollouts `2/2 Running` sur même `imageID`, `verify_k8s_unleash.py --env dev` 10/10 PASS, `verify_k8s_unleash.py --env qa --compare-dev` 11/11 PASS, dossier `.claude/` `0 errors`, `HANDOFF.md` à jour, merge `dev` + push `origin/dev` + worktree retiré.
 
 ## Hors périmètre
 
@@ -42,13 +42,17 @@ Jalon : Post-M7 Pipeline Registres & Exploitation K8s DEV/QA (`ADR-27`, Mandat 2
 | Tâche | Objectif | Écriture exclusive | Dépend de | Rôle | Niveau / modèle | Vérification | Statut |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Phase 1 | CI/CD `dolicorp/unleash`, doc, tests & intégration `dev` | `.github/workflows/container-image.yml`, `deploy/k8s/README.md`, `deploy/k8s/overlays/qa/kustomization.yaml`, `tools/test_container_hardening.py`, `HANDOFF.md`, `.claude/state/goals/g0030-dolicorp-dockerhub-qa/**` | — | `implementer` | `standard` | Tests bash OAT/YAML, `unittest discover -s tools`, `--check-spdx`, push `origin/dev` | done |
-| Phase 2 | Suivi CI réelle, vérif anonyme `dolicorp/unleash`, Scout & miroir Harbor DEV | `HANDOFF.md`, `.claude/state/goals/g0030-dolicorp-dockerhub-qa/**` | Phase 1 | `verifier` | `standard` | `gh run watch`, `imagetools inspect`, `docker scout cves`, miroir Harbor DEV | in_progress |
-| Phase 3 | Overlays K8s DEV/QA, rollouts, `verify_k8s_unleash.py` DEV+QA & clôture | `deploy/k8s/overlays/{dev,qa}/kustomization.yaml`, `HANDOFF.md`, `.claude/state/**` | Phase 2 | `integrator` | `standard` | `verify_k8s_unleash.py` 10/10 & 11/11, `validate.py` `0 errors`, merge `dev` | pending |
+| Phase 2 | Suivi CI réelle, vérif anonyme `dolicorp/unleash`, Scout & miroir Harbor DEV | `HANDOFF.md`, `.claude/state/goals/g0030-dolicorp-dockerhub-qa/**` | Phase 1 | `verifier` | `standard` | `gh run watch`, `imagetools inspect`, `docker scout cves`, miroir Harbor DEV | done |
+| Phase 3 | Overlays K8s DEV/QA, rollouts, `verify_k8s_unleash.py` DEV+QA & clôture | `deploy/k8s/overlays/{dev,qa}/kustomization.yaml`, `HANDOFF.md`, `.claude/state/**` | Phase 2 | `integrator` | `standard` | `verify_k8s_unleash.py` 10/10 & 11/11, `validate.py` `0 errors`, merge `dev` | done |
 
 ### Actions de clôture ouvertes
 
 | Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
 | --- | --- | --- |
-| Phase 1 — CI/CD `dolicorp/unleash`, README, tests | Workflow/doc/tests verts et poussés sur `origin/dev` pour déclencher `container-image.yml` | Édition + validations Phase 1 dans `.claude/worktrees/g0030-dolicorp-dockerhub-qa` |
-| Phase 2 — CI réelle, lecture anonyme, Docker Scout & miroir Harbor DEV | Digest immuable `sha-<short>@sha256:...` vérifié sur Docker Hub et miroité bit-à-bit sur Harbor DEV | Run CI déclenché par Phase 1 |
-| Phase 3 — Déploiement DEV & QA + E2E + clôture | `verify_k8s_unleash.py --env dev` (10/10) et `--env qa --compare-dev` (11/11) PASS, `goal.md` `done`, merge `dev` | Digest vérifié en Phase 2 |
+| Clôture `g0030` | Toutes les phases terminées et vérifiées (`done`) | — |
+
+## Résultat
+
+- **CI/CD & Registres** : `.github/workflows/container-image.yml` (`ubuntu-24.04`, `branches: [main, dev]`, validation OAT `dckr_oat_* -> dolicorp`, pull anonyme `library/*` avant login Docker Hub, `provenance: mode=max`, `sbom: true`, gates Docker Scout pré-push et post-push sur `DOCKERHUB_REF`) a réussi en live sur `dev@134ab94d` (run `48642483501`, `3m18s`) : `docker.io/dolicorp/unleash:sha-134ab94d@sha256:58c25ea12aafb19d5c8879c8fd9d508b692f2a39c6f40f2f7f498aa51c80069c` et `ghcr.io/needdoliprane/unleash:sha-134ab94d@sha256:58c25ea1…` (**Docker Scout A 94 %, 0C/0H fixable, 0 déviation supply chain**), vérifié en lecture anonyme et miroité octet-pour-octet (`857` B, `PARITY_RAW_SHA256_EXACT=58c25ea1…`) vers Harbor DEV (`registry.k8s.home.arpa/dev/unleash:sha-134ab94d`).
+- **Kubernetes DEV & QA** : `pod/unleash-56b5c9d756-cl8rm` (DEV) et `pod/unleash-77dd68b96c-f84pn` (QA, public sans `imagePullSecret`) tournent `2/2 Running` sur le même `imageID` `@sha256:58c25ea1…` ; `verify_k8s_unleash.py --env dev` **10/10 PASS** (SSE 77 ms) et `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS** (SSE 78 ms).
+- **Limite honnête** : `docker scout` local sur le Mac n'a pas pu s'exécuter faute de session `index.docker.io` active dans `docker-credential-desktop` après le test `docker logout` ; la référence exacte `@sha256:58c25ea1…` a passé `docker scout quickview` & `docker scout cves` (`exit 0`) en live dans le run CI `48642483501`.
