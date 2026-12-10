@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import io
 import os
@@ -136,12 +137,38 @@ def _assert_allowed_base_image(image: str) -> None:
             )
 
 
+def _assert_allowed_dockerfile(dockerfile_text: str) -> None:
+    for raw_line in dockerfile_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        upper = line.upper()
+        if upper.startswith("FROM ") or upper.startswith("ARG "):
+            _assert_allowed_base_image(line)
+
+
+def _git_head_sha(repo: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return "unknown"
+
+
 def build_runtime_image_from_k8s_dockerfile(repo: Path) -> None:
     dockerfile = repo / "deploy" / "k8s" / "Dockerfile"
     if not dockerfile.is_file():
         raise SystemExit(f"Dockerfile K8s introuvable : {dockerfile}")
     dockerfile_text = dockerfile.read_text(encoding="utf-8")
-    _assert_allowed_base_image(dockerfile_text)
+    _assert_allowed_dockerfile(dockerfile_text)
+    vcs_ref = _git_head_sha(repo)
+    image_version = f"local-{vcs_ref[:8]}" if vcs_ref != "unknown" else "local"
+    build_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     run(
         [
             "docker",
@@ -150,6 +177,12 @@ def build_runtime_image_from_k8s_dockerfile(repo: Path) -> None:
             "--provenance=mode=max",
             "-f",
             str(dockerfile),
+            "--build-arg",
+            f"VCS_REF={vcs_ref}",
+            "--build-arg",
+            f"IMAGE_VERSION={image_version}",
+            "--build-arg",
+            f"BUILD_DATE={build_date}",
             "-t",
             RUNTIME_IMAGE,
             "--load",
@@ -183,9 +216,9 @@ def build_runtime_image_from_bench(dist_dir: Path, profile: str = "debug") -> No
         shutil.copytree(dist_dir, ctx / "dist")
         (ctx / "Dockerfile").write_text(
             f"""FROM {RUNTIME_BASE_IMAGE}
-RUN apt-get update \\
- && apt-get upgrade -y \\
- && apt-get install -y --no-install-recommends ca-certificates \\
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \\
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \\
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \\
  && rm -rf /var/lib/apt/lists/* \\
  && groupadd -g 1000 unleash 2>/dev/null || true \\
  && id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin unleash \\
@@ -205,7 +238,18 @@ CMD ["--help"]
 """,
             encoding="utf-8",
         )
-        run(["docker", "buildx", "build", "-t", RUNTIME_IMAGE, "--load", str(ctx)])
+        run(
+            [
+                "docker",
+                "buildx",
+                "build",
+                "--provenance=mode=max",
+                "-t",
+                RUNTIME_IMAGE,
+                "--load",
+                str(ctx),
+            ]
+        )
 
 
 def main() -> int:
