@@ -40,7 +40,6 @@ NGINX_IMAGE = (
     "nginx:stable-alpine@sha256:"
     "caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
 )
-ALPINE_IMAGE = "alpine:latest"
 DEFAULT_OVTP_OPS_ROOT = Path("/Volumes/personal_folder/ovtp-ops")
 SSD_GUI_DIST_CANDIDATES = (
     Path("/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/dist"),
@@ -115,8 +114,11 @@ def stage_volume_files(
             "none",
             "-v",
             f"{volume}:/target",
-            ALPINE_IMAGE,
-            "sh",
+            "--user",
+            "0:0",
+            "--entrypoint",
+            "/bin/sh",
+            RUNTIME_IMAGE,
             "-c",
             "\n".join(script_lines),
         ],
@@ -145,6 +147,7 @@ def build_runtime_image_from_k8s_dockerfile(repo: Path) -> None:
             "docker",
             "buildx",
             "build",
+            "--provenance=mode=max",
             "-f",
             str(dockerfile),
             "-t",
