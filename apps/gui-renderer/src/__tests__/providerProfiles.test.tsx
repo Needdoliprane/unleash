@@ -77,6 +77,24 @@ function fixture(handler: Invoke) {
   return { invoke, user };
 }
 
+/**
+ * Conserve l’appel initial `op_get_daemon_status` au montage et écarte les battements périodiques
+ * (`DAEMON_HEALTH_POLL_MS`) qui peuvent s’intercaler sur des runners CI plus lents.
+ */
+function withoutBackgroundStatusPolls<T extends readonly [string, ...unknown[]]>(
+  calls: readonly T[],
+): T[] {
+  let seenInitialStatus = false;
+  return calls.filter(([command]) => {
+    if (command !== "op_get_daemon_status") return true;
+    if (!seenInitialStatus) {
+      seenInitialStatus = true;
+      return true;
+    }
+    return false;
+  });
+}
+
 function profileSettings() {
   return within(screen.getByRole("region", { name: "Profils de modèles" }));
 }
@@ -577,7 +595,7 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
         profile_version: initialProfile.profile_version,
       },
     };
-    expect(invoke.mock.calls.slice(-3)).toEqual([
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls).slice(-3)).toEqual([
       ["op_get_provider_profile", { input: detail }],
       ["op_test_provider_profile", { input: issued }],
       ["op_get_provider_profile", { input: detail }],
@@ -662,11 +680,11 @@ describe("T-F012-018 — vérification explicite de la configuration", () => {
     await user.click(screen.getByRole("button", { name: "Vérifier la configuration" }));
     expect(await screen.findByText("Vérification enregistrée.")).toBeVisible();
     expect(screen.getByText("Configuration validée")).toBeVisible();
-    expect(invoke.mock.calls.slice(-3).map(([command]) => command)).toEqual([
-      "op_get_provider_profile",
-      "op_test_provider_profile",
-      "op_get_provider_profile",
-    ]);
+    expect(
+      withoutBackgroundStatusPolls(invoke.mock.calls)
+        .slice(-3)
+        .map(([command]) => command),
+    ).toEqual(["op_get_provider_profile", "op_test_provider_profile", "op_get_provider_profile"]);
   });
 
   it("relit un résultat absent sans envoyer de nouveau contrôle", async () => {
@@ -731,7 +749,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       }
     });
 
-    expect(invoke.mock.calls).toEqual([
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls)).toEqual([
       ["op_get_daemon_status", { input: { project_id: null, payload: {} } }],
     ]);
     await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
@@ -763,7 +781,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
         payload: { limit: 50, after_profile_id: listResponse.result.next_after_profile_id },
       },
     });
-    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls).map(([command]) => command)).toEqual([
       "op_get_daemon_status",
       "op_list_provider_profiles",
       "op_list_projects",
@@ -927,23 +945,26 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
     expect(screen.getByText(first)).toBeVisible();
     expect(screen.queryByText(last)).not.toBeInTheDocument();
     expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
-    expect(invoke).toHaveBeenLastCalledWith("op_get_provider_profile", {
-      input: {
-        project_id: project.project_id,
-        payload: {
-          profile_id: ollamaProfile.profile_id,
-          profile_version: ollamaProfile.profile_version,
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls).at(-1)).toEqual([
+      "op_get_provider_profile",
+      {
+        input: {
+          project_id: project.project_id,
+          payload: {
+            profile_id: ollamaProfile.profile_id,
+            profile_version: ollamaProfile.profile_version,
+          },
         },
       },
-    });
+    ]);
     expect(invoke.mock.calls.every(([operation]) => !operation.startsWith("op_test"))).toBe(true);
-    const reads = invoke.mock.calls.length;
+    const reads = withoutBackgroundStatusPolls(invoke.mock.calls).length;
     await user.click(screen.getByRole("button", { name: "Modèles suivants" }));
     expect(screen.getByText(last)).toBeVisible();
     expect(screen.queryByText(first)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Modèles précédents" }));
     expect(screen.getByText(first)).toBeVisible();
-    expect(invoke).toHaveBeenCalledTimes(reads);
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls)).toHaveLength(reads);
   });
 
   it("présente le format et la quantification uniquement pour le modèle qui les déclare", async () => {
@@ -968,14 +989,16 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
     expect(withDetails).toHaveTextContent("Quantification Q4_K_M");
     expect(withoutDetails).toHaveTextContent(/^modèle-sans-métadonnées$/u);
     expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
-    expect(invoke.mock.calls.map(([operation]) => operation)).toEqual([
-      "op_get_daemon_status",
-      "op_list_provider_profiles",
-      "op_list_projects",
-      "op_get_provider_profile",
-      "op_read_settings",
-      "op_get_provider_profile",
-    ]);
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls).map(([operation]) => operation)).toEqual(
+      [
+        "op_get_daemon_status",
+        "op_list_provider_profiles",
+        "op_list_projects",
+        "op_get_provider_profile",
+        "op_read_settings",
+        "op_get_provider_profile",
+      ],
+    );
   });
 
   it("affiche une liste vide constatée par le daemon", async () => {
@@ -1087,9 +1110,12 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
     const choices = await openChoices(user, "Mandat d’inventaire");
     const mandateOption = await choices.findByRole("option", { name: mandate.principal_id });
     expect(choices.getAllByRole("option")).toHaveLength(1);
-    expect(invoke).toHaveBeenLastCalledWith("op_read_policy_summary", {
-      input: { project_id: project.project_id, payload: {} },
-    });
+    expect(withoutBackgroundStatusPolls(invoke.mock.calls).at(-1)).toEqual([
+      "op_read_policy_summary",
+      {
+        input: { project_id: project.project_id, payload: {} },
+      },
+    ]);
     await user.click(mandateOption);
     await user.click(inventory);
 
