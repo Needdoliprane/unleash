@@ -47,9 +47,10 @@ import uuid
 # Reuse OIDC PKCE login & SNI helpers from run_ovtp_ops_e2e.py
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import e2e_harness  # noqa: E402
 import run_ovtp_ops_e2e as base  # noqa: E402
 
-RUNTIME_IMAGE = "ovpt/unleash-runtime:local"
+RUNTIME_IMAGE = e2e_harness.RUNTIME_IMAGE
 
 
 def query_op(opener, csrf: str, op_name: str, project_id: str | None = None, payload: dict | None = None):
@@ -98,7 +99,7 @@ def command_op(
     )
 
 
-def test_e2e_10_cli_and_dev_seed() -> None:
+def test_e2e_10_cli_and_dev_seed(harness_image: str | None = None) -> None:
     # 1) Live CLI against running unleash-ovtp-ops-unleashd-1 Unix socket 0600
     for subcmd in (["status"], ["health"], ["project", "list"]):
         out = subprocess.check_output(
@@ -125,12 +126,18 @@ def test_e2e_10_cli_and_dev_seed() -> None:
     assert net_mode == "none", f"Expected network_mode=none for unleashd, got {net_mode!r}"
 
     # 2) Real `unleash dev seed` end-to-end inside isolated non-root network_mode=none container
+    #    (uses ephemeral git-enabled test harness layered on ovpt/unleash-runtime:local so the
+    #    production/local runtime image itself stays free of git/krb5/expat).
     seed_script = (
         "set -eu\n"
         "mkdir -p /tmp/seed-data /tmp/seed-run\n"
         "chmod 0700 /tmp/seed-data /tmp/seed-run\n"
         "unleash --json dev seed --data-root /tmp/seed-data --rendezvous-dir /tmp/seed-run --reset\n"
     )
+    if harness_image is None:
+        with e2e_harness.ephemeral_e2e_harness_image(RUNTIME_IMAGE, need_git=True) as img:
+            test_e2e_10_cli_and_dev_seed(harness_image=img)
+        return
     seed_out = subprocess.check_output(
         [
             "docker",
@@ -141,7 +148,7 @@ def test_e2e_10_cli_and_dev_seed() -> None:
             "1000:1000",
             "--entrypoint",
             "/bin/sh",
-            RUNTIME_IMAGE,
+            harness_image,
             "-c",
             seed_script,
         ],
@@ -420,7 +427,11 @@ def test_e2e_12_multi_realm_jwks_isolation(ssl_ctx: ssl.SSLContext) -> None:
     print(f"[PASS] E2E-12: ovtp-ops OIDC discovery parity + strict RS256 JWKS key isolation (unleash vs aifm, 0 shared kids)")
 
 
-def test_e2e_13_non_oidc_auth_modes() -> None:
+def test_e2e_13_non_oidc_auth_modes(harness_image: str | None = None) -> None:
+    if harness_image is None:
+        with e2e_harness.ephemeral_e2e_harness_image(RUNTIME_IMAGE, need_python=True) as img:
+            test_e2e_13_non_oidc_auth_modes(harness_image=img)
+        return
     # Run inside a single ephemeral container with its own private unleashd (network_mode=none!)
     # Tests:
     #  1) `none` remote without opt-in -> startup refused fail-closed (exit != 0)
@@ -635,7 +646,7 @@ echo "MODES_E2E_OK"
             "1000:1000",
             "--entrypoint",
             "/bin/sh",
-            RUNTIME_IMAGE,
+            harness_image,
             "-c",
             inner_script,
         ],
@@ -664,10 +675,13 @@ def main() -> int:
         ca_bundle_path = pathlib.Path(tf.name)
     try:
         ssl_ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
-        test_e2e_10_cli_and_dev_seed()
-        test_e2e_11_business_workflow_and_sse_resume(ssl_ctx, users)
-        test_e2e_12_multi_realm_jwks_isolation(ssl_ctx)
-        test_e2e_13_non_oidc_auth_modes()
+        with e2e_harness.ephemeral_e2e_harness_image(
+            RUNTIME_IMAGE, need_git=True, need_python=True
+        ) as harness_image:
+            test_e2e_10_cli_and_dev_seed(harness_image=harness_image)
+            test_e2e_11_business_workflow_and_sse_resume(ssl_ctx, users)
+            test_e2e_12_multi_realm_jwks_isolation(ssl_ctx)
+            test_e2e_13_non_oidc_auth_modes(harness_image=harness_image)
         print("=== ALL 4 BUSINESS & AUTH-MODES E2E CHECKS (E2E-10..E2E-13) PASSED ===")
         return 0
     finally:

@@ -53,9 +53,10 @@ import uuid
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import e2e_harness  # noqa: E402
 import run_ovtp_ops_e2e as base  # noqa: E402
 
-RUNTIME_IMAGE = "ovpt/unleash-runtime:local"
+RUNTIME_IMAGE = e2e_harness.RUNTIME_IMAGE
 
 
 def _post_json(opener, path: str, body_obj: dict, headers: dict[str, str]):
@@ -524,9 +525,13 @@ def test_rt02_adversarial_payloads(op_opener, csrf: str, session_cookie_val: str
     )
 
 
-def test_rt03_live_302_redirect_and_revoked_profile() -> None:
+def test_rt03_live_302_redirect_and_revoked_profile(harness_image: str | None = None) -> None:
     """Isolated --network=none container proving real unleashd refuses 302 redirects on local_only
     inventory probes (Ollama + OpenAI-compat) with sentinel_hits==0, AND persists/blocks revoked profiles."""
+    if harness_image is None:
+        with e2e_harness.ephemeral_e2e_harness_image(RUNTIME_IMAGE, need_python=True) as img:
+            test_rt03_live_302_redirect_and_revoked_profile(harness_image=img)
+        return
     inner_py = r"""
 import http.server, json, os, socketserver, subprocess, threading, time, urllib.request, urllib.error, uuid
 
@@ -714,7 +719,7 @@ print(f"RT03_OK redir_hits={redir_hits} sentinel_hits={sentinel_hits}")
     proc = subprocess.run(
         [
             "docker", "run", "--rm", "--network=none", "--user", "1000:1000",
-            "--entrypoint", "python3", RUNTIME_IMAGE, "-c", inner_py,
+            "--entrypoint", "python3", harness_image, "-c", inner_py,
         ],
         check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
     )
@@ -796,7 +801,13 @@ def test_rt04_sse_burst_429_and_immediate_slot_release(session_cookie_val: str, 
     print("[PASS] RT-04: Multi-tab SSE burst cap (8 -> 9th 429) & immediate slot release on close")
 
 
-def test_rt05_chaos_sigkill_wal_zombies_and_unreachable_keycloak() -> None:
+def test_rt05_chaos_sigkill_wal_zombies_and_unreachable_keycloak(
+    harness_image: str | None = None,
+) -> None:
+    if harness_image is None:
+        with e2e_harness.ephemeral_e2e_harness_image(RUNTIME_IMAGE, need_python=True) as img:
+            test_rt05_chaos_sigkill_wal_zombies_and_unreachable_keycloak(harness_image=img)
+        return
     inner_py = r"""
 import http.client, json, os, signal, sqlite3, subprocess, time, urllib.error, urllib.request, uuid
 
@@ -963,7 +974,7 @@ print(f"RT05_OK epoch={ready1['daemon_epoch']}->{ready2['daemon_epoch']} wal={in
     proc = subprocess.run(
         [
             "docker", "run", "--rm", "--network=none", "--user", "1000:1000",
-            "--entrypoint", "python3", RUNTIME_IMAGE, "-c", inner_py,
+            "--entrypoint", "python3", harness_image, "-c", inner_py,
         ],
         check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
     )
@@ -1033,12 +1044,21 @@ def main() -> int:
 
     handoff, ssl_ctx, ca_bundle_path = _load_handoff_and_ctx(args.ovtp_ops, args.proxy_cert)
     try:
-        op_opener, _op_jar, csrf, session_cookie_val = test_rt01_access_matrix_and_boundaries(handoff, ssl_ctx)
-        test_rt02_adversarial_payloads(op_opener, csrf, session_cookie_val, ssl_ctx)
-        test_rt03_live_302_redirect_and_revoked_profile()
-        test_rt04_sse_burst_429_and_immediate_slot_release(session_cookie_val, csrf, ssl_ctx)
-        test_rt05_chaos_sigkill_wal_zombies_and_unreachable_keycloak()
-        test_rt06_logout_revocation_and_log_secret_scan(op_opener, csrf, session_cookie_val, handoff)
+        with e2e_harness.ephemeral_e2e_harness_image(
+            RUNTIME_IMAGE, need_python=True
+        ) as harness_image:
+            op_opener, _op_jar, csrf, session_cookie_val = test_rt01_access_matrix_and_boundaries(
+                handoff, ssl_ctx
+            )
+            test_rt02_adversarial_payloads(op_opener, csrf, session_cookie_val, ssl_ctx)
+            test_rt03_live_302_redirect_and_revoked_profile(harness_image=harness_image)
+            test_rt04_sse_burst_429_and_immediate_slot_release(session_cookie_val, csrf, ssl_ctx)
+            test_rt05_chaos_sigkill_wal_zombies_and_unreachable_keycloak(
+                harness_image=harness_image
+            )
+            test_rt06_logout_revocation_and_log_secret_scan(
+                op_opener, csrf, session_cookie_val, handoff
+            )
         print("\nALL 6 RED-TEAM V2 LIVE SECURITY & CHAOS CHECKS PASSED (6/6).")
         return 0
     finally:

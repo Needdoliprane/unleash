@@ -94,7 +94,10 @@ const GEMINI_PAYLOAD = {
 
 const DOCKER_SIDECAR_NAME = "unleash-e2e-fixture-models";
 const DEFAULT_UNLEASHD_CONTAINER = "unleash-ovtp-ops-unleashd-1";
-const RUNTIME_IMAGE = "ovpt/unleash-runtime:local";
+// Pinned Nginx image already required locally by deploy/web/compose.ovtp-ops.yaml (pull_policy: never),
+// so the loopback fixture sidecar stays 100% offline and never requires python3 in ovpt/unleash-runtime:local.
+const FIXTURE_SIDECAR_IMAGE =
+  "nginx:stable-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3";
 
 export type FixtureModelServerHandle = {
   /** Loopback URL reachable from the host process (`http://127.0.0.1:<port>`). */
@@ -160,7 +163,7 @@ function isDockerUnleashdNetworkNone(containerName: string): boolean {
     const out = execFileSync(
       "docker",
       ["inspect", "-f", "{{.State.Running}}:{{.HostConfig.NetworkMode}}", containerName],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 },
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 },
     ).trim();
     return out === "true:none";
   } catch {
@@ -172,7 +175,7 @@ function cleanupDockerSidecar(containerName: string): void {
   try {
     execFileSync("docker", ["rm", "-f", containerName], {
       stdio: ["ignore", "ignore", "ignore"],
-      timeout: 5_000,
+      timeout: 15_000,
     });
   } catch {
     // Container did not exist or already stopped.
@@ -182,39 +185,50 @@ function cleanupDockerSidecar(containerName: string): void {
 function startDockerLoopbackFixture(unleashdContainer: string, port: number): string {
   cleanupDockerSidecar(DOCKER_SIDECAR_NAME);
 
-  const pythonScript = `
-import http.server, json, urllib.parse
-OLLAMA = ${JSON.stringify(OLLAMA_PAYLOAD)}
-OPENAI = ${JSON.stringify(OPENAI_PAYLOAD)}
-GEMINI = ${JSON.stringify(GEMINI_PAYLOAD)}
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        pass
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        qs = urllib.parse.parse_qs(parsed.query)
-        if parsed.path == "/health":
-            code, payload = 200, {"status": "ok"}
-        elif parsed.path == "/api/tags":
-            code, payload = 200, OLLAMA
-        elif parsed.path in ("/v1/models", "/api/v1/models"):
-            code, payload = 200, OPENAI
-        elif parsed.path == "/v1beta/models":
-            if "key" in qs:
-                code, payload = 400, {"error": "query key forbidden"}
-            else:
-                code, payload = 200, GEMINI
-        else:
-            code, payload = 404, {"error": "not_found"}
-        raw = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-server = http.server.ThreadingHTTPServer(("127.0.0.1", ${String(port)}), Handler)
-server.serve_forever()
+  const healthB64 = Buffer.from(JSON.stringify({ status: "ok" }), "utf8").toString("base64");
+  const ollamaB64 = Buffer.from(JSON.stringify(OLLAMA_PAYLOAD), "utf8").toString("base64");
+  const openaiB64 = Buffer.from(JSON.stringify(OPENAI_PAYLOAD), "utf8").toString("base64");
+  const geminiB64 = Buffer.from(JSON.stringify(GEMINI_PAYLOAD), "utf8").toString("base64");
+  const nginxConf = `
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /tmp/error.log warn;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path /tmp/body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+  default_type application/json;
+  charset utf-8;
+  server {
+    listen 127.0.0.1:${String(port)};
+    location = /health { alias /tmp/www/health.json; }
+    location = /api/tags { alias /tmp/www/ollama.json; }
+    location = /v1/models { alias /tmp/www/openai.json; }
+    location = /api/v1/models { alias /tmp/www/openai.json; }
+    location = /v1beta/models {
+      if ($arg_key != "") { return 400 '{"error":"query key forbidden"}'; }
+      alias /tmp/www/gemini.json;
+    }
+    location / { return 404 '{"error":"not_found"}'; }
+  }
+}
 `.trim();
+  const nginxConfB64 = Buffer.from(nginxConf, "utf8").toString("base64");
+
+  const startScript = [
+    "set -eu",
+    "mkdir -p /tmp/www /tmp/body /tmp/proxy /tmp/fastcgi /tmp/uwsgi /tmp/scgi",
+    `printf '%s' '${healthB64}' | base64 -d > /tmp/www/health.json`,
+    `printf '%s' '${ollamaB64}' | base64 -d > /tmp/www/ollama.json`,
+    `printf '%s' '${openaiB64}' | base64 -d > /tmp/www/openai.json`,
+    `printf '%s' '${geminiB64}' | base64 -d > /tmp/www/gemini.json`,
+    `printf '%s' '${nginxConfB64}' | base64 -d > /tmp/nginx.conf`,
+    'exec nginx -c /tmp/nginx.conf -g "daemon off;"',
+  ].join(" && ");
 
   execFileSync(
     "docker",
@@ -227,8 +241,10 @@ server.serve_forever()
       "--network",
       `container:${unleashdContainer}`,
       "--user",
-      "1000:1000",
+      "101:101",
       "--read-only",
+      "--tmpfs",
+      "/tmp:size=4m,mode=1777",
       "--cap-drop",
       "ALL",
       "--security-opt",
@@ -238,34 +254,29 @@ server.serve_forever()
       "--memory",
       "64m",
       "--entrypoint",
-      "/usr/bin/python3",
-      RUNTIME_IMAGE,
+      "/bin/sh",
+      FIXTURE_SIDECAR_IMAGE,
       "-c",
-      pythonScript,
+      startScript,
     ],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
   );
 
   // Wait briefly until 127.0.0.1:<port>/health responds inside the shared loopback namespace.
-  execFileSync(
-    "docker",
-    [
-      "exec",
-      DOCKER_SIDECAR_NAME,
-      "/usr/bin/python3",
-      "-c",
-      `import time, urllib.request
-for _ in range(30):
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:${String(port)}/health", timeout=1) as r:
-            if r.status == 200:
-                raise SystemExit(0)
-    except Exception:
-        time.sleep(0.1)
-raise SystemExit(1)`,
-    ],
-    { stdio: ["ignore", "ignore", "pipe"], timeout: 10_000 },
-  );
+  const probeScript = [
+    "i=0",
+    'while [ "$i" -lt 30 ]; do',
+    `  if wget -q -T 1 -O /dev/null "http://127.0.0.1:${String(port)}/health" 2>/dev/null; then exit 0; fi`,
+    "  sleep 0.1",
+    "  i=$((i + 1))",
+    "done",
+    "exit 1",
+  ].join("\n");
+
+  execFileSync("docker", ["exec", DOCKER_SIDECAR_NAME, "/bin/sh", "-c", probeScript], {
+    stdio: ["ignore", "ignore", "pipe"],
+    timeout: 30_000,
+  });
 
   return `http://127.0.0.1:${String(port)}`;
 }
