@@ -259,7 +259,7 @@ http {
       "-c",
       startScript,
     ],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 },
   );
 
   // Wait briefly until 127.0.0.1:<port>/health responds inside the shared loopback namespace.
@@ -275,7 +275,7 @@ http {
 
   execFileSync("docker", ["exec", DOCKER_SIDECAR_NAME, "/bin/sh", "-c", probeScript], {
     stdio: ["ignore", "ignore", "pipe"],
-    timeout: 30_000,
+    timeout: 120_000,
   });
 
   return `http://127.0.0.1:${String(port)}`;

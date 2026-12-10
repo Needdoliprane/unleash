@@ -1318,4 +1318,97 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     expect(limitsBox).toHaveTextContent("Limites de l'interface Web");
     expect(limitsBox).not.toHaveTextContent("Limites du mode distant");
   });
+
+  it("annule proprement les requêtes et SSE en vol au clic sur Déconnexion sans requête post-logout 401", async () => {
+    let authenticated = true;
+    const postLogoutApiCalls: string[] = [];
+    const abortedSignals: boolean[] = [];
+    let projectsFetchStarted = false;
+
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+
+      if (url === "/api/v1/auth/status") {
+        return Promise.resolve(
+          jsonResponse(
+            makeAuthStatus({
+              auth_mode: "password",
+              authenticated,
+              actor_label: authenticated ? "password:louis" : null,
+              csrf_token: authenticated ? "csrf-abort-test" : null,
+            }),
+          ),
+        );
+      }
+      if (url === "/api/v1/auth/logout") {
+        authenticated = false;
+        return Promise.resolve(
+          jsonResponse({
+            logged_out: true,
+            end_session_url: null,
+          }),
+        );
+      }
+      if (!authenticated) {
+        postLogoutApiCalls.push(url);
+        return Promise.resolve(
+          jsonResponse(
+            {
+              code: "AuthenticationFailed",
+              reason_code: null,
+              retry_class: "never",
+              message: "Authentification requise.",
+            },
+            401,
+          ),
+        );
+      }
+      if (url.startsWith("/api/v1/events")) {
+        const sse = createControlledSseResponse();
+        init?.signal?.addEventListener("abort", () => {
+          abortedSignals.push(true);
+        });
+        return Promise.resolve(sse.response);
+      }
+      if (url === "/api/v1/query/GetDaemonStatus") {
+        return Promise.resolve(
+          jsonResponse({
+            request_id: "r-status",
+            watermark: { stream_id: STREAM_ID, sequence: 1 },
+            result: { mode: "ready" },
+          }),
+        );
+      }
+      if (url === "/api/v1/query/ListProjects") {
+        projectsFetchStarted = true;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            abortedSignals.push(true);
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve(
+        jsonResponse({
+          request_id: "r-empty",
+          watermark: { stream_id: STREAM_ID, sequence: 1 },
+          result: { items: [], next_cursor: null },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const logoutBtn = await screen.findByTestId("remote-logout-button");
+    await waitFor(() => {
+      expect(projectsFetchStarted).toBe(true);
+    });
+
+    await user.click(logoutBtn);
+    expect(await screen.findByTestId("remote-auth-gate")).toBeInTheDocument();
+    expect(abortedSignals.length).toBeGreaterThanOrEqual(1);
+    expect(postLogoutApiCalls).toEqual([]);
+  });
 });

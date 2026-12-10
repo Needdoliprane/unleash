@@ -37,8 +37,8 @@ use tokio_rustls::TlsAcceptor;
 use unleash_client::{ClientConfig, CommandCorrelationQueue};
 use unleash_gui_core::{
     FORBIDDEN_GUI_OPERATIONS, GuiCommandInput, GuiMarkdownInput, GuiQueryInput,
-    MAX_GUI_PAYLOAD_BYTES, PresentationCore, StreamLimits, ensure_operation_kind,
-    exposed_gui_operations, parse_markdown_ast,
+    MAX_GUI_PAYLOAD_BYTES, PresentationCore, PresentationError, StreamLimits,
+    ensure_operation_kind, exposed_gui_operations, parse_markdown_ast,
 };
 use unleash_platform::KeyringPort;
 use unleash_platform::keyring::OsNativeKeyring;
@@ -1535,6 +1535,14 @@ async fn handle_sse_events(
         .await
     {
         Ok(res) => res,
+        Err(PresentationError::StreamCancelled) => {
+            let err = if state.sessions.contains_session_id(&session.session_id) {
+                HttpApiError::service_unavailable("Abonnement SSE interrompu avant ouverture.")
+            } else {
+                HttpApiError::unauthorized("Session révoquée ou expirée.")
+            };
+            return build_error_response(&err, peer.is_secure);
+        }
         Err(err) => {
             return build_error_response(&HttpApiError::from_presentation(&err), peer.is_secure);
         }

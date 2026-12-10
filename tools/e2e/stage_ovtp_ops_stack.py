@@ -343,7 +343,7 @@ def main() -> int:
                 "-subj",
                 "/CN=unleash.ovpt.localhost",
                 "-addext",
-                "subjectAltName=DNS:unleash.ovpt.localhost,DNS:localhost,IP:127.0.0.1",
+                "subjectAltName=DNS:unleash.ovpt.localhost,DNS:unleash-a.ovpt.localhost,DNS:unleash-b.ovpt.localhost,DNS:localhost,IP:127.0.0.1",
             ],
             capture=True,
         )

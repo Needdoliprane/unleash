@@ -226,6 +226,13 @@ function createServiceUnavailableError(): WebTransportError {
   });
 }
 
+function createCancelledError(): WebTransportError {
+  return Object.assign(new Error("Requête annulée"), {
+    code: "ClientCancelled",
+    retry_class: "never",
+  });
+}
+
 function createHttpError(
   status: number,
   payload: GuiErrorPayload | null,
@@ -509,6 +516,8 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
   let storedCsrfToken: string | null = null;
   const resolveCsrfToken = (): string | null =>
     options?.getCsrfToken ? options.getCsrfToken() : storedCsrfToken;
+  const pendingNonAuthControllers = new Set<AbortController>();
+  const activeStreamCloses = new Set<() => void>();
 
   const buildHeaders = (extra?: Record<string, string>, includeCsrf = false): Headers => {
     const headers = new Headers(extra);
@@ -543,16 +552,33 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       serializedBody = JSON.stringify(init.body);
     }
 
+    const trackAbort =
+      path !== "/api/v1/auth/logout" &&
+      path !== "/api/v1/auth/login" &&
+      path !== "/api/v1/auth/status";
+    const controller = trackAbort ? new AbortController() : null;
+    if (controller !== null) {
+      pendingNonAuthControllers.add(controller);
+    }
+
     let response: Response;
     try {
       response = await fetchFn(`${baseUrl}${path}`, {
         method: init.method,
         credentials: "same-origin",
         headers: buildHeaders(extraHeaders, init.includeCsrf ?? false),
+        ...(controller !== null ? { signal: controller.signal } : {}),
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       });
     } catch {
+      if (controller?.signal.aborted) {
+        throw createCancelledError();
+      }
       throw createServiceUnavailableError();
+    } finally {
+      if (controller !== null) {
+        pendingNonAuthControllers.delete(controller);
+      }
     }
 
     if (!response.ok) {
@@ -625,6 +651,14 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
     },
 
     async logout(): Promise<WebLogoutResult> {
+      for (const closeStream of Array.from(activeStreamCloses)) {
+        closeStream();
+      }
+      activeStreamCloses.clear();
+      for (const controller of Array.from(pendingNonAuthControllers)) {
+        controller.abort();
+      }
+      pendingNonAuthControllers.clear();
       const raw = await requestJson<unknown>("/api/v1/auth/logout", {
         method: "POST",
         includeCsrf: true,
@@ -699,7 +733,27 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       let disconnectedNotified = false;
       let pendingDisconnectReason: string | null = null;
 
+      const closeStream = (): void => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        activeStreamCloses.delete(closeStream);
+        if (reconnectTimer !== null) {
+          cancelTimer(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (activeController !== null) {
+          activeController.abort();
+          activeController = null;
+        }
+      };
+      activeStreamCloses.add(closeStream);
+
       const openSseResponse = async (isReconnect: boolean): Promise<Response> => {
+        if (isClosed()) {
+          throw createCancelledError();
+        }
         const controller = new AbortController();
         activeController = controller;
 
@@ -721,6 +775,9 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
             signal: controller.signal,
           });
         } catch {
+          if (controller.signal.aborted || isClosed()) {
+            throw createCancelledError();
+          }
           throw createServiceUnavailableError();
         }
 
@@ -910,27 +967,24 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         }
       };
 
-      const initialResponse = await openSseResponse(false);
+      let initialResponse: Response;
+      try {
+        initialResponse = await openSseResponse(false);
+      } catch (err) {
+        closeStream();
+        throw err;
+      }
+      if (isClosed()) {
+        closeStream();
+        throw createCancelledError();
+      }
       void consumeSseResponse(initialResponse);
 
       return {
         get cursor(): EventCursor {
           return lastCursor ?? ZERO_CURSOR;
         },
-        close(): void {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          if (reconnectTimer !== null) {
-            cancelTimer(reconnectTimer);
-            reconnectTimer = null;
-          }
-          if (activeController !== null) {
-            activeController.abort();
-            activeController = null;
-          }
-        },
+        close: closeStream,
       };
     },
   };

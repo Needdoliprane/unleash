@@ -97,6 +97,18 @@ services:
     networks:
       - unleash_internal
       - ovtp-identity
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: unleash.ovpt.localhost:17432\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
     restart: unless-stopped
     pids_limit: 256
     mem_limit: 512m
@@ -111,7 +123,8 @@ services:
     cap_drop:
       - ALL
     depends_on:
-      - unleash-web
+      unleash-web:
+        condition: service_healthy
     command:
       - nginx
       - -g
@@ -128,6 +141,18 @@ services:
     networks:
       - unleash_internal
       - unleash_ingress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/sh",
+          "-c",
+          "wget -qO- --no-check-certificate --header='Host: unleash.ovpt.localhost:17432' https://127.0.0.1:17432/api/v1/auth/status | grep -q '\"auth_mode\":\"oidc\"'",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
     restart: unless-stopped
     pids_limit: 128
     mem_limit: 128m
