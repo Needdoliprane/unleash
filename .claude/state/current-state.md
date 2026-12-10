@@ -132,27 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0027-dockerhub-harbor-pipeline — Dépôt Docker Hub public (`ovpt/unleash`), pipeline `linux/amd64` Harbor DEV → Docker Hub QA & CI/CD — Bloqué
-
-[Fiche](goals/g0027-dockerhub-harbor-pipeline/goal.md) · [Journal](goals/g0027-dockerhub-harbor-pipeline/journal.md)
-
-| Périmètre | Prochain résultat observable | Statut |
-| --- | --- | --- |
-| Phase 1a — Audit & durcissement `.dockerignore` / `deploy/k8s/Dockerfile` | Zéro `.env`/`.state/`/`.claude/`/clé dans le contexte et l'image runtime ; cross-compile `$BUILDPLATFORM`, assets statiques `0644`, labels OCI | DONE |
-| Phase 1b — Création dépôt public `docker.io/ovpt/unleash` (`is_private: false`) | **Action Louis** : créer l'organisation `ovpt` (`https://hub.docker.com/orgs/new`) puis le dépôt public `ovpt/unleash` (`https://hub.docker.com/orgs/ovpt/repositories`) — `POST /v2/repositories/` a renvoyé `HTTP 400 failed to retrieve the organization userOrOrgName : ovpt` (`GET /v2/user/orgs/` = `['dolicorp']`, re-vérifié en revue indépendante) | BLOQUÉ |
-| Phase 2a — Build `linux/amd64` & push Harbor DEV | `registry.k8s.home.arpa/dev/unleash:sha-3f39cfa3@sha256:19d3d78c4d9d37de7afda60098452a2d7a66e7852cf0ad1e99125ef5ab675eca` (post-`g0026`) vérifié `linux/amd64`, `uid=1000`, assets `0644` (zéro exécutable dans `dist/`), `unleash 1.0.0`/`unleashd 1.0.0`, zéro fuite | DONE |
-| Phase 2b — Push Docker Hub public `docker.io/ovpt/unleash` & pull anonyme | Promouvoir le digest exact `sha256:19d3d78c…` via `docker buildx imagetools create -t docker.io/ovpt/unleash:sha-3f39cfa3 registry.k8s.home.arpa/dev/unleash:sha-3f39cfa3@sha256:19d3d78c…`, vérifier `is_private: false` + manifest anonyme `linux/amd64`, puis appliquer QA (`kubectl --context qa apply -k deploy/k8s/overlays/qa` + `verify_k8s_unleash.py --env qa --compare-dev`) | BLOQUÉ |
-| Phase 3 — Extension `.github/workflows/container-image.yml` + `deploy/k8s/README.md` | Double publication GHCR + Docker Hub conditionnelle (warning secrets partiels, garde `pull_request`, validation stricte grammaire OCI tags & `sha256:` digest, `.claude/schemas/skill.schema.json` dans `push.paths`), labels OCI, `$GITHUB_STEP_SUMMARY`, doc 2 registres (26 assertions bash/YAML PASS + run CI `48404452754` SUCCESS) | DONE |
-| Phase 4 — Alignement `deploy/k8s/overlays/{dev,qa}` & qualification DEV + dry-run QA | DEV déployé depuis Harbor post-`g0026` (`pod/unleash-7dd9f6687d-zvl6w`, logs `unleashd` UTC ISO-8601 `F-FUNC-04b` vérifiés zéro-secret, `verify_k8s_unleash.py --env dev` **10/10 PASS**) ; QA `--dry-run=server` **PASS** (et rejet `:latest` confirmé par `qa-immutable-images`) ; pod QA live préservé sain | DONE (rollout live QA en attente Phase 2b) |
-
-### g0030-dolicorp-dockerhub-qa — CI/CD & Push vers Docker Hub public `docker.io/dolicorp/unleash` (SBOM/SLSA, Docker Scout & Bascule K8s DEV/QA) — En cours
-
-[Fiche](goals/g0030-dolicorp-dockerhub-qa/goal.md) · [Journal](goals/g0030-dolicorp-dockerhub-qa/journal.md)
-
-| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
-| --- | --- | --- |
-| Phase 1 — CI/CD `dolicorp/unleash`, README, tests | Workflow/doc/tests verts et poussés sur `origin/dev` pour déclencher `container-image.yml` | Édition + validations Phase 1 dans `.claude/worktrees/g0030-dolicorp-dockerhub-qa` |
-| Phase 2 — CI réelle, lecture anonyme, Docker Scout & miroir Harbor DEV | Digest immuable `sha-<short>@sha256:...` vérifié sur Docker Hub et miroité bit-à-bit sur Harbor DEV | Run CI déclenché par Phase 1 |
-| Phase 3 — Déploiement DEV & QA + E2E + clôture | `verify_k8s_unleash.py --env dev` (10/10) et `--env qa --compare-dev` (11/11) PASS, `goal.md` `done`, merge `dev` | Digest vérifié en Phase 2 |
-
 ## Travaux à venir

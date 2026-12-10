@@ -55,3 +55,7 @@
 - Déploiement live K8s DEV (`pod/unleash-7dd9f6687d-zvl6w` `2/2 Running`), logs structurés `unleashd` UTC ISO-8601 (`F-FUNC-04b`, `daemon_epoch=3->4` confirmant la persistance NFS) vérifiés, `verify_k8s_unleash.py --env dev` **10/10 PASS** (SSE 147ms + `live_event=True`).
 - `deploy/k8s/overlays/{dev,qa}/kustomization.yaml` alignés sur `sha-3f39cfa3@sha256:19d3d78c…`, `kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa` **9/9 PASS** + rejet négatif `:latest` confirmé, pod QA live `unleash-6f5dfcc97c-9w7c9` préservé intact.
 - Vérifications CI & outils : GitHub Actions `container-image` run `48404452754` sur `dev@1b27462f` **SUCCESS** (native `ubuntu-latest` + skip propre Docker Hub) ; `python3 -B -m unittest discover -s tools -v` **37 tests OK (skipped=1)**.
+
+## 2026-12-10T21:46:53+01:00 — Clôture par substitution (`g0030-dolicorp-dockerhub-qa`)
+
+- Le blocage `ovpt/unleash` est levé par bascule vers le dépôt public `docker.io/dolicorp/unleash` (`is_private: false`) dans `g0030-dolicorp-dockerhub-qa` (CI `48642483501`, Docker Scout A 94 %, rollout K8s DEV & QA `sha-134ab94d@sha256:58c25ea12aafb19d5c8879c8fd9d508b692f2a39c6f40f2f7f498aa51c80069c`, `verify_k8s_unleash.py` DEV 10/10 & QA `--compare-dev` 11/11 PASS).

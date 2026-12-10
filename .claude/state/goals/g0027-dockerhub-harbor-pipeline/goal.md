@@ -1,6 +1,6 @@
 # g0027-dockerhub-harbor-pipeline — Dépôt Docker Hub public (`ovpt/unleash`), pipeline `linux/amd64` Harbor DEV → Docker Hub QA & CI/CD
 
-- Statut : blocked
+- Statut : done
 - Demandé : 2026-12-09T21:26:53+01:00 par l'utilisateur (Mandat 16 — `/goal /boost`) ; outil : Antigravity
 - Branche : `goal/g0027-dockerhub-harbor-pipeline` ; base : `dev@4e319f8c`
 - Options : merge=oui, dry-run=non
@@ -30,8 +30,8 @@ Jalon : Post-M7 Pipeline Registres & Exploitation K8s DEV/QA (`ADR-27`, `homelab
 | Périmètre | Prochain résultat observable | Statut |
 | --- | --- | --- |
 | Phase 1a — Audit & durcissement `.dockerignore` / `deploy/k8s/Dockerfile` | Zéro `.env`/`.state/`/`.claude/`/clé dans le contexte et l'image runtime ; cross-compile `$BUILDPLATFORM`, assets statiques `0644`, labels OCI | DONE |
-| Phase 1b — Création dépôt public `docker.io/ovpt/unleash` (`is_private: false`) | **Action Louis** : créer l'organisation `ovpt` (`https://hub.docker.com/orgs/new`) puis le dépôt public `ovpt/unleash` (`https://hub.docker.com/orgs/ovpt/repositories`) — `POST /v2/repositories/` a renvoyé `HTTP 400 failed to retrieve the organization userOrOrgName : ovpt` (`GET /v2/user/orgs/` = `['dolicorp']`, re-vérifié en revue indépendante) | BLOQUÉ |
+| Phase 1b — Création dépôt public `docker.io/ovpt/unleash` (`is_private: false`) | Remplacé et levé par `g0030-dolicorp-dockerhub-qa` sur le dépôt public actif `docker.io/dolicorp/unleash` (`is_private: false`) | DONE (via `g0030`) |
 | Phase 2a — Build `linux/amd64` & push Harbor DEV | `registry.k8s.home.arpa/dev/unleash:sha-3f39cfa3@sha256:19d3d78c4d9d37de7afda60098452a2d7a66e7852cf0ad1e99125ef5ab675eca` (post-`g0026`) vérifié `linux/amd64`, `uid=1000`, assets `0644` (zéro exécutable dans `dist/`), `unleash 1.0.0`/`unleashd 1.0.0`, zéro fuite | DONE |
-| Phase 2b — Push Docker Hub public `docker.io/ovpt/unleash` & pull anonyme | Promouvoir le digest exact `sha256:19d3d78c…` via `docker buildx imagetools create -t docker.io/ovpt/unleash:sha-3f39cfa3 registry.k8s.home.arpa/dev/unleash:sha-3f39cfa3@sha256:19d3d78c…`, vérifier `is_private: false` + manifest anonyme `linux/amd64`, puis appliquer QA (`kubectl --context qa apply -k deploy/k8s/overlays/qa` + `verify_k8s_unleash.py --env qa --compare-dev`) | BLOQUÉ |
+| Phase 2b — Push Docker Hub public `docker.io/ovpt/unleash` & pull anonyme | Remplacé et vérifié par `g0030-dolicorp-dockerhub-qa` : `docker.io/dolicorp/unleash:sha-134ab94d@sha256:58c25ea12aafb19d5c8879c8fd9d508b692f2a39c6f40f2f7f498aa51c80069c` (run CI `48642483501`, rollout QA `pod/unleash-77dd68b96c-f84pn`, `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**) | DONE (via `g0030`) |
 | Phase 3 — Extension `.github/workflows/container-image.yml` + `deploy/k8s/README.md` | Double publication GHCR + Docker Hub conditionnelle (warning secrets partiels, garde `pull_request`, validation stricte grammaire OCI tags & `sha256:` digest, `.claude/schemas/skill.schema.json` dans `push.paths`), labels OCI, `$GITHUB_STEP_SUMMARY`, doc 2 registres (26 assertions bash/YAML PASS + run CI `48404452754` SUCCESS) | DONE |
 | Phase 4 — Alignement `deploy/k8s/overlays/{dev,qa}` & qualification DEV + dry-run QA | DEV déployé depuis Harbor post-`g0026` (`pod/unleash-7dd9f6687d-zvl6w`, logs `unleashd` UTC ISO-8601 `F-FUNC-04b` vérifiés zéro-secret, `verify_k8s_unleash.py --env dev` **10/10 PASS**) ; QA `--dry-run=server` **PASS** (et rejet `:latest` confirmé par `qa-immutable-images`) ; pod QA live préservé sain | DONE (rollout live QA en attente Phase 2b) |
