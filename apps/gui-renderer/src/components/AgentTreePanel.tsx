@@ -248,7 +248,7 @@ export function AgentTreePanel({
           <EmptyState
             compact
             icon={<Network size={18} strokeWidth={1.75} />}
-            title="Aucun agent logique enregistré par le daemon."
+            title="Aucun agent logique enregistré pour le moment."
             description="Créez un agent stratégique (N+2), de pilotage (N+1) ou d’exécution (N) depuis l’espace Agents."
           />
         </div>

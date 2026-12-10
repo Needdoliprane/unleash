@@ -302,6 +302,22 @@ export function OverviewSpace({
                 >
                   {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
                 </Button>
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    onNavigateSpace("workspaces");
+                  }}
+                >
+                  Diff Git
+                </Button>
+                <Button
+                  className="control-button"
+                  onPress={() => {
+                    onNavigateSpace("activity");
+                  }}
+                >
+                  Terminal
+                </Button>
               </div>
             </li>
           </ol>
@@ -326,6 +342,22 @@ export function OverviewSpace({
               }}
             >
               {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
+            </Button>
+            <Button
+              className="control-button"
+              onPress={() => {
+                onNavigateSpace("workspaces");
+              }}
+            >
+              Diff Git
+            </Button>
+            <Button
+              className="control-button"
+              onPress={() => {
+                onNavigateSpace("activity");
+              }}
+            >
+              Terminal
             </Button>
           </div>
         </div>

@@ -448,7 +448,7 @@ export const PARITY_GROUPS: readonly ParityGroupDefinition[] = [
     id: "PAR-AUTOMATION-01",
     spaceId: "workflows",
     component: "AutomationsSpace",
-    title: "Catalogue des procédures réutilisables F019 et usages",
+    title: "Catalogue des procédures réutilisables et usages",
     operations: mapOps([
       ["GetAutomationVersion", "query"],
       ["GetVersionDiff", "query"],
@@ -664,7 +664,7 @@ export const PARITY_GROUPS: readonly ParityGroupDefinition[] = [
     id: "PAR-ACTIVITY-04",
     spaceId: "activity",
     component: "TerminalsSpace",
-    title: "Contrôle PTY sous lease/fence et réconciliation de processus",
+    title: "Contrôle des terminaux et réconciliation de processus",
     operations: mapOps([
       ["AcquireTerminal", "command"],
       ["ReadTerminalLog", "query"],
@@ -848,7 +848,7 @@ export const PARITY_GROUPS: readonly ParityGroupDefinition[] = [
     id: "PAR-SETTINGS-05",
     spaceId: "settings",
     component: "SettingsSpace",
-    title: "Rétention, sauvegardes, restauration, réconciliation, santé et arrêt daemon",
+    title: "Rétention, sauvegardes, restauration, réconciliation, santé et arrêt du service",
     operations: mapOps([
       ["AcquireTerminal", "command"],
       ["GetBackupManifest", "query"],
@@ -896,7 +896,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     label: "Vue d'ensemble",
     groupCountLabel: "6 PAR",
     description:
-      "État daemon, pool global 5/50, approbations, alertes, démarrage guidé et accès rapide",
+      "État du service, capacité 5/50, approbations, alertes, démarrage guidé et accès rapide",
     shortcut: "1",
     primaryComponent: "OverviewSpace",
     parityGroupIds: [
@@ -1018,7 +1018,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     label: "Activité",
     groupCountLabel: "6 PAR",
     description:
-      "Chronologie, pool de terminaux/processus, journal PTY paginé, sauvegardes et réconciliation d'issue inconnue",
+      "Chronologie, terminaux et processus, journal paginé, sauvegardes et réconciliation d'issue inconnue",
     shortcut: "8",
     primaryComponent: "TerminalsSpace",
     parityGroupIds: [

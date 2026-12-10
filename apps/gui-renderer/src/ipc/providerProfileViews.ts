@@ -51,9 +51,9 @@ export const PROVIDER_LABELS: ReadonlyMap<string, string> = new Map<string, stri
   ["sglang", "SGLang"],
   ["tgi", "Hugging Face TGI"],
   ["litellm", "LiteLLM Proxy"],
-  ["openai_compatible", "Compatible OpenAI"],
-  ["anthropic_compatible", "Compatible Anthropic"],
-  ["aifm_relay", "Relais AIFM C14"],
+  ["openai_compatible", "Passerelle compatible OpenAI"],
+  ["anthropic_compatible", "Passerelle compatible Anthropic"],
+  ["aifm_relay", "Relais d’entreprise managé"],
 ]);
 
 export const PROVIDER_DEFAULT_PLACEMENTS: ReadonlyMap<string, ProviderPlacementClass> = new Map([
@@ -78,6 +78,27 @@ export const PROVIDER_DEFAULT_PLACEMENTS: ReadonlyMap<string, ProviderPlacementC
   ["anthropic_compatible", "self_hosted_private"],
   ["aifm_relay", "self_hosted_private"],
 ]);
+
+export const PROFILE_LABEL_HEADER = "X-Unleash-Profile-Label";
+
+export function sanitizeProfileLabelHeader(raw: string): string {
+  return raw
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+export function profileDisplayName(profile: {
+  readonly model: string;
+  readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
+}): string {
+  const custom = profile.extraHeaders?.[PROFILE_LABEL_HEADER]?.trim();
+  return custom && custom.length > 0 ? custom : profile.model;
+}
 
 export function providerLabel(provider: string): string {
   return PROVIDER_LABELS.get(provider) ?? provider;
@@ -164,10 +185,14 @@ function parseMaxInflight(fields: Record<string, unknown>): number | null {
   return optionalPositiveInteger(fields.max_inflight);
 }
 
+function parseSubjectStatus(value: unknown): "revoked" | "suspended" | null {
+  return value === "revoked" || value === "suspended" ? value : null;
+}
+
 function profileIdentity(fields: Record<string, unknown>) {
   const version = number(fields.profile_version);
   if (version === 0) {
-    throw new Error("Version de profil IPC illisible");
+    throw new Error("Version de profil illisible");
   }
   return {
     id: text(fields.profile_id),
@@ -192,6 +217,7 @@ export function profilePage(value: unknown) {
         extraHeaders: parseExtraHeaders(profile.extra_headers),
         declaredCapabilities: parseDeclaredCapabilities(profile.declared_capabilities),
         qualification: text(profile.qualification),
+        subjectStatus: parseSubjectStatus(profile.subject_status),
       };
     }),
     next: fields.next_after_profile_id === null ? null : text(fields.next_after_profile_id),
@@ -322,6 +348,7 @@ export function profileDetail(value: unknown) {
     extraHeaders: parseExtraHeaders(fields.extra_headers),
     declaredCapabilities: parseDeclaredCapabilities(fields.declared_capabilities),
     qualification: text(fields.qualification),
+    subjectStatus: parseSubjectStatus(fields.subject_status),
     observations: list(fields.observations).map((item) => {
       const observation = record(item);
       const phase = text(observation.phase);

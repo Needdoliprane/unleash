@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Suspense, useContext, useEffect, useId, useState } from "react";
+import { Suspense, useContext, useEffect, useId, useRef, useState } from "react";
+import { Button } from "react-aria-components";
+import { Sparkles } from "lucide-react";
 import { Skeleton } from "../components/Skeleton";
 import { SpaceErrorBoundary } from "../components/SpaceErrorBoundary";
 import { TimelinePanel } from "../components/TimelinePanel";
 import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
+import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWizard";
 import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
 import { ProjectContext } from "../ipc/projectContext";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
@@ -31,6 +34,7 @@ export function WorkflowsSpace({
   initialIntent,
   intentRequest,
   sourceRef,
+  wizardRequest,
 }: {
   transport: TransportAdapter;
   initialView?: WorkflowView;
@@ -47,12 +51,30 @@ export function WorkflowsSpace({
   initialIntent?: string;
   intentRequest?: number;
   sourceRef?: string;
+  wizardRequest?: number;
 }) {
   const headingId = useId();
   const [subView, setSubView] = useState<WorkflowView>(initialIntent ? "drafts" : initialView);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [createdDraft, setCreatedDraft] = useState<{
+    id: string;
+    source: string;
+    nonce: number;
+  } | null>(null);
+  const handledWizardReq = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (intentRequest) setSubView("drafts");
   }, [intentRequest]);
+  useEffect(() => {
+    if (
+      wizardRequest !== undefined &&
+      wizardRequest > 0 &&
+      wizardRequest !== handledWizardReq.current
+    ) {
+      handledWizardReq.current = wizardRequest;
+      setWizardOpen(true);
+    }
+  }, [wizardRequest]);
   const [attempt, setAttempt] = useState(0);
   const localCatalogue = useContext(ProjectContext) === null;
   const navigationTarget = useContext(NavigationTargetContext);
@@ -83,15 +105,56 @@ export function WorkflowsSpace({
     <section className="space-stack workflow-space" aria-labelledby={headingId}>
       {subView === "runs" ? (
         <div className="workflow-space-intro">
-          <h2 id={headingId}>Workflows</h2>
-          <p>Créez une procédure réutilisable ou suivez son exécution.</p>
+          <div className="panel-header">
+            <div>
+              <h2 id={headingId}>Workflows</h2>
+              <p>Créez une procédure réutilisable ou suivez son exécution.</p>
+            </div>
+            <Button
+              className="control-button control-button-primary"
+              data-testid="workflow-wizard-open"
+              onPress={() => {
+                setWizardOpen(true);
+              }}
+            >
+              <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
+              <span>Nouveau workflow guidé</span>
+            </Button>
+          </div>
           <WorkflowStartChoices onIntent={describe} onTemplate={templates} />
         </div>
       ) : (
-        <h2 id={headingId} className="sr-only">
-          Workflows et procédures
-        </h2>
+        <div className="panel-header">
+          <h2 id={headingId} className="sr-only">
+            Workflows et procédures
+          </h2>
+          <Button
+            className="control-button control-button-primary"
+            data-testid="workflow-wizard-open"
+            onPress={() => {
+              setWizardOpen(true);
+            }}
+          >
+            <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
+            <span>Nouveau workflow guidé</span>
+          </Button>
+        </div>
       )}
+
+      <WorkflowCreationWizard
+        isOpen={wizardOpen}
+        onClose={() => {
+          setWizardOpen(false);
+        }}
+        transport={transport}
+        initialProjectId={selectedProjectId}
+        onCreated={(id, source) => {
+          setCreatedDraft({ id, source, nonce: Date.now() });
+          setSubView("drafts");
+          setAttempt((n) => n + 1);
+          onMutation?.();
+        }}
+      />
 
       <div className="workflow-space-nav">
         <SpaceSubNav
@@ -124,6 +187,7 @@ export function WorkflowsSpace({
           {...(initialIntent !== undefined ? { initialIntent } : {})}
           {...(intentRequest !== undefined ? { intentRequest } : {})}
           {...(sourceRef !== undefined ? { sourceRef } : {})}
+          {...(createdDraft !== null ? { createdDraft } : {})}
           key={selectedProjectId ?? "none"}
           transport={transport}
           projectId={selectedProjectId}

@@ -125,7 +125,7 @@ export function LocalProviderProfileForm({
     if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 50) {
       setSubmission({
         state: "editing",
-        error: "La concurrence maximale (max_inflight) doit être un entier entre 1 et 50.",
+        error: "Le nombre d’exécutions simultanées doit être un entier entre 1 et 50.",
       });
       return;
     }
@@ -232,7 +232,7 @@ export function LocalProviderProfileForm({
           onValueChange={setModel}
         />
         <label>
-          Concurrence maximale (max_inflight)
+          Exécutions simultanées
           <input
             className="control-input"
             type="number"
@@ -248,8 +248,8 @@ export function LocalProviderProfileForm({
       </fieldset>
       <p className="provider-create-note" id={`${id}-hint`}>
         {provider.kind === "ollama"
-          ? "Indiquez l’adresse loopback (127.0.0.1, ::1 ou localhost) du serveur Ollama sans /api/chat. Politique local_only vérifiée (anti-faux-local, aucun repli cloud)."
-          : "Indiquez l’adresse loopback (127.0.0.1, ::1 ou localhost) avec le chemin /v1 compatible OpenAI. Politique local_only vérifiée (anti-faux-local, aucun repli cloud)."}
+          ? "Indiquez l’adresse locale sur votre poste (ex. http://127.0.0.1:11434, sans /api/chat). Exécution strictement locale, sans aucun envoi externe."
+          : "Indiquez l’adresse locale sur votre poste avec le chemin /v1. Exécution strictement locale, sans aucun envoi externe."}
       </p>
       <ProfileCreationFeedback creation={creation} />
     </form>

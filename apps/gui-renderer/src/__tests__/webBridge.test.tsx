@@ -368,7 +368,7 @@ describe("Lot 4 — webBridge.ts (HTTP JSON, CSRF, opérations interdites, erreu
       return scheduled.length;
     };
     const cancelReconnect = (handle: ReconnectTimerHandle): void => {
-      const idx = handle - 1;
+      const idx = Number(handle) - 1;
       const entry = scheduled[idx];
       if (entry) {
         entry.cancelled = true;
@@ -1017,7 +1017,7 @@ describe("Lot 4 — Intégration App.tsx & TopBar.tsx (sélection auto, auth gat
     }
     await user.click(summary);
     const limitsBox = screen.getByTestId("remote-mode-limits");
-    expect(limitsBox).toHaveTextContent(/Secrets fournisseur désactivés/i);
+    expect(limitsBox).toHaveTextContent(/Clés API isolées côté hôte/i);
     expect(limitsBox).toHaveTextContent(/Google Drive \/ OneDrive/i);
     expect(limitsBox).toHaveTextContent(/Presse-papiers/i);
 

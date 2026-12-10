@@ -694,7 +694,7 @@ describe("Qualification concurrence Q20", () => {
     await user.click(
       within(screen.getByTestId("guided-technical-details")).getByText(/Détails techniques/i),
     );
-    const paramsField = screen.getByLabelText(/Paramètres JSON/i);
+    const paramsField = screen.getByLabelText(/Paramètres structurés/i);
     expect(paramsField).toBeDisabled();
 
     // La sauvegarde échoue, puis l’utilisateur corrige le formulaire avant de reprendre.

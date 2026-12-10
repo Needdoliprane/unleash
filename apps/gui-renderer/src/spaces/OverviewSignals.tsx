@@ -31,7 +31,7 @@ export type DaemonStatusSummary = {
 export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
   const record = asRecord(value);
   const mode = readString(record, "mode");
-  if (!mode) throw new Error("Mode du service absent de la réponse IPC");
+  if (!mode) throw new Error("Mode du service absent de la réponse");
   const pool = asOptionalRecord(record.pool) ?? record;
   return {
     mode,

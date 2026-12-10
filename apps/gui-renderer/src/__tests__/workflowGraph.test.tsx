@@ -760,7 +760,7 @@ describe("T-F014-004 — graphe de workflow et inspecteur", () => {
     expect(
       screen.queryByRole("button", { name: "Créer un export local et afficher les étapes" }),
     ).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Inspecter le reçu (GetCommandReceipt)" }));
+    await user.click(screen.getByRole("button", { name: "Inspecter le reçu" }));
     expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
     expect(transport.commands("ExportBundle")).toHaveLength(1);
     expect(transport.queries("GetCommandReceipt")).toHaveLength(1);

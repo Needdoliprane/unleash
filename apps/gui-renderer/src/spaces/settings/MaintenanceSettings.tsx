@@ -50,7 +50,10 @@ export function MaintenanceSettings({
   );
 
   return (
-    <section className="panel-card space-panel" aria-label="Maintenance, rétention et daemon">
+    <section
+      className="panel-card space-panel"
+      aria-label="Maintenance, rétention et service local"
+    >
       <div className="panel-header">
         <div>
           <h3 className="panel-title">Maintenance</h3>

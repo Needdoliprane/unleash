@@ -191,7 +191,7 @@ type TerminalPanelProps = {
 export function TerminalPanel({
   terminal,
   transport,
-  emptyLabel = "Aucun terminal PTY actif rattaché au daemon.",
+  emptyLabel = "Aucun terminal actif rattaché au service local.",
   showInput = true,
   onInputSent,
   historyKey = "live",

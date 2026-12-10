@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCallback, useMemo, useState } from "react";
 import { Button, Dialog, Modal, ModalOverlay } from "react-aria-components";
-import { ArrowRight, Search } from "lucide-react";
+import {
+  ArrowRight,
+  Cpu,
+  GitCompare,
+  PlusCircle,
+  Search,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
 import { type Destination, destinations, destinationLabel } from "./ShellNavigation";
 import { ShellIcon } from "./ShellIcon";
 import { TechnicalDetails } from "./ui/TechnicalDetails";
@@ -13,11 +21,21 @@ export function CommandPalette({
   selectSpace,
   closePalette,
   onCreate,
+  onSwitchModel,
+  onAddProvider,
+  onCreateWorkflow,
+  onOpenSecurityGuard,
+  onOpenDiffTerminal,
 }: {
   theme: ThemeMode;
   selectSpace: (id: Destination) => void;
   closePalette: () => void;
   onCreate: () => void;
+  onSwitchModel?: () => void;
+  onAddProvider?: () => void;
+  onCreateWorkflow?: () => void;
+  onOpenSecurityGuard?: () => void;
+  onOpenDiffTerminal?: () => void;
 }) {
   const focusSearch = useCallback((input: HTMLInputElement | null) => {
     input?.focus();
@@ -77,7 +95,11 @@ export function CommandPalette({
     >
       <Modal className="palette-modal" data-theme={theme}>
         <Dialog aria-label="Palette de commandes OVPT Unleash">
-          <div data-theme={theme} className="palette-dialog panel-card ui-palette-2026">
+          <div
+            data-theme={theme}
+            className="palette-dialog panel-card ui-palette-2026"
+            data-testid="command-palette-dialog"
+          >
             <div className="ui-palette-search-bar">
               <Search
                 size={18}
@@ -128,6 +150,74 @@ export function CommandPalette({
 
             <div className="ui-palette-body">
               <h2 className="sr-only">Palette de commandes et espaces</h2>
+              <div className="palette-section">
+                <h3 className="ui-palette-section-title">Actions rapides</h3>
+                <div className="space-shortcuts">
+                  <Button
+                    className="control-button ui-palette-dest"
+                    data-testid="command-palette-model-switch"
+                    onPress={() => {
+                      if (onSwitchModel) {
+                        onSwitchModel();
+                      } else {
+                        selectSpace("chat");
+                      }
+                      closePalette();
+                    }}
+                  >
+                    <Cpu size={15} strokeWidth={1.85} aria-hidden="true" />
+                    <span>Changer de modèle…</span>
+                  </Button>
+                  {onAddProvider ? (
+                    <Button
+                      className="control-button ui-palette-dest"
+                      onPress={() => {
+                        onAddProvider();
+                        closePalette();
+                      }}
+                    >
+                      <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
+                      <span>Ajouter un fournisseur IA</span>
+                    </Button>
+                  ) : null}
+                  {onCreateWorkflow ? (
+                    <Button
+                      className="control-button ui-palette-dest"
+                      onPress={() => {
+                        onCreateWorkflow();
+                        closePalette();
+                      }}
+                    >
+                      <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
+                      <span>Nouveau workflow guidé</span>
+                    </Button>
+                  ) : null}
+                  {onOpenDiffTerminal ? (
+                    <Button
+                      className="control-button ui-palette-dest"
+                      onPress={() => {
+                        onOpenDiffTerminal();
+                        closePalette();
+                      }}
+                    >
+                      <GitCompare size={15} strokeWidth={1.85} aria-hidden="true" />
+                      <span>Ouvrir Diff &amp; Terminal</span>
+                    </Button>
+                  ) : null}
+                  {onOpenSecurityGuard ? (
+                    <Button
+                      className="control-button ui-palette-dest"
+                      onPress={() => {
+                        onOpenSecurityGuard();
+                        closePalette();
+                      }}
+                    >
+                      <ShieldCheck size={15} strokeWidth={1.85} aria-hidden="true" />
+                      <span>Sécurité &amp; approbations</span>
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
               <div className="palette-section">
                 {visibleDestinations.length > 0 && (
                   <h3 className="ui-palette-section-title">Destinations</h3>

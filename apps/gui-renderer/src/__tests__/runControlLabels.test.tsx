@@ -127,7 +127,7 @@ it.each(controls)(
         onNavigateRuns={() => undefined}
       />,
     );
-    await user.click(screen.getByText("Édition JSON avancée et contrôle des exécutions"));
+    await user.click(screen.getByText("Édition avancée et contrôle des exécutions"));
     const picker = await screen.findByRole("combobox", { name: "Exécution à contrôler" });
     await user.clear(picker);
     await user.type(picker, "Exécution 2");

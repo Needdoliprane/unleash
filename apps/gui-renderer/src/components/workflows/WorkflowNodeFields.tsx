@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useState } from "react";
 import { Button } from "react-aria-components";
+import { StructuredDataView } from "../ui/StructuredDetailModal";
 import { SmartField, type SmartFieldOption } from "../SmartField";
 import { asOptionalRecord, readString } from "../../spaces/shared";
 import type { WorkflowDocument } from "./visualWorkflowEditorModel";
@@ -157,7 +158,7 @@ function WorkflowScalarField({
     return (
       <details className="q20-tech-details">
         <summary>{label} · donnée structurée conservée</summary>
-        <pre>{JSON.stringify(value, null, 2)}</pre>
+        <StructuredDataView compact data={value} />
       </details>
     );
   return (

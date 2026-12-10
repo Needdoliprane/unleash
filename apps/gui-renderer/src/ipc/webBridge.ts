@@ -62,7 +62,7 @@ export type SseParser = {
   flush(): void;
 };
 
-export type ReconnectTimerHandle = ReturnType<typeof setTimeout>;
+export type ReconnectTimerHandle = number | ReturnType<typeof setTimeout>;
 
 export type WebTransportOptions = {
   readonly baseUrl?: string;
@@ -503,7 +503,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
   const cancelTimer =
     options?.cancelReconnect ??
     ((handle: ReconnectTimerHandle): void => {
-      globalThis.clearTimeout(handle);
+      globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
     });
 
   let storedCsrfToken: string | null = null;

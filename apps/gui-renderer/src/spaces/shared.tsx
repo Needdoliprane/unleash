@@ -12,6 +12,7 @@ import {
 } from "react";
 import { Button } from "react-aria-components";
 import { Skeleton } from "../components/Skeleton";
+import { StructuredDataView } from "../components/ui/StructuredDetailModal";
 import { ProjectContext } from "../ipc/projectContext";
 import { PROJECTS_REQUEST } from "../ipc/projections";
 import type {
@@ -400,14 +401,19 @@ export function extractErrorDetails(error: unknown): {
       reasonCode: typeof obj.reason_code === "string" ? obj.reason_code : null,
       retryClass: typeof obj.retry_class === "string" ? obj.retry_class : null,
       message:
-        typeof obj.message === "string" ? sanitizeDaemonErrorText(obj.message) : "Erreur IPC",
+        typeof obj.message === "string"
+          ? sanitizeDaemonErrorText(obj.message)
+          : "Erreur de communication locale",
     };
   }
   return {
     code: null,
     reasonCode: null,
     retryClass: null,
-    message: typeof error === "string" ? sanitizeDaemonErrorText(error) : "Erreur IPC inconnue",
+    message:
+      typeof error === "string"
+        ? sanitizeDaemonErrorText(error)
+        : "Erreur de communication locale inconnue",
   };
 }
 
@@ -748,13 +754,13 @@ function OutcomeUnknownReceiptCard({
         <span className="badge badge-danger">aucune réémission automatique</span>
       </div>
       <p className="space-receipt-note">
-        La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la
-        commande a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
+        La communication avec le service local a été interrompue ou a expiré après l&apos;envoi :
+        l&apos;action a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
         action.
       </p>
       {onInspectReceipt ? (
         <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
-          Inspecter le reçu (GetCommandReceipt)
+          Inspecter le reçu
         </Button>
       ) : null}
       <details className="space-muted space-mt-1">
@@ -768,7 +774,7 @@ function OutcomeUnknownReceiptCard({
         </div>
       </details>
       {inspectedReceipt !== null ? (
-        <pre className="mono space-code-preview">{JSON.stringify(inspectedReceipt, null, 2)}</pre>
+        <StructuredDataView title="Reçu relu" compact data={inspectedReceipt} />
       ) : null}
     </div>
   );
@@ -876,7 +882,7 @@ export function CommandFeedbackBox({
       ) : null}
       {state.kind === "stale_lineage" ? (
         <p className="badge badge-danger" role="alert">
-          Session daemon obsolète : actualisez l&apos;état avant de réessayer ({state.message}).
+          Session du service obsolète : actualisez l&apos;état avant de réessayer ({state.message}).
         </p>
       ) : null}
       {state.kind === "retryable" ? (
@@ -1088,7 +1094,7 @@ export function ParityOperationDrawer({
   const [payloadText, setPayloadText] = useState("{}");
   const [destructiveConfirmed, setDestructiveConfirmed] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [queryPreview, setQueryPreview] = useState<string | null>(null);
+  const [queryPreview, setQueryPreview] = useState<unknown>(null);
 
   const [streamState, setStreamState] = useState<{
     sub: StreamSubscription;
@@ -1214,7 +1220,7 @@ export function ParityOperationDrawer({
     const query: GuiQueryInput = { project_id: effectiveProject, payload: parsedPayload };
     try {
       const response = await transport.executeQuery(selectedOp.operation, query);
-      setQueryPreview(JSON.stringify(response.result, null, 2));
+      setQueryPreview(response.result);
     } catch (error) {
       const details = extractErrorDetails(error);
       setValidationError(`${selectedOp.operation} → erreur : ${details.message}`);
@@ -1369,16 +1375,30 @@ export function ParityOperationDrawer({
         </p>
       ) : null}
 
-      {queryPreview ? (
-        <pre className="mono space-code-preview" role="status" aria-live="polite">
-          {queryPreview}
-        </pre>
+      {queryPreview !== null ? (
+        <div className="space-mt-2" role="status" aria-live="polite">
+          {typeof queryPreview === "string" ? (
+            <p className="space-muted">{queryPreview}</p>
+          ) : (
+            <StructuredDataView
+              title="Résultat de la requête"
+              compact
+              includeIdentifiers
+              data={queryPreview}
+            />
+          )}
+        </div>
       ) : null}
 
       {streamEvents.length > 0 ? (
-        <pre className="mono space-code-preview" role="status" aria-live="polite">
-          {JSON.stringify(streamEvents, null, 2)}
-        </pre>
+        <div className="space-mt-2" role="status" aria-live="polite">
+          <StructuredDataView
+            title="Événements du flux"
+            compact
+            includeIdentifiers
+            data={streamEvents}
+          />
+        </div>
       ) : null}
 
       <CommandFeedbackBox

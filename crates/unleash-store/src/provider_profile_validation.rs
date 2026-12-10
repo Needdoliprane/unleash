@@ -197,6 +197,9 @@ pub struct ProviderProfileView {
     /// Issue de la dernière sonde connue, y compris en cas de refus ou d'expiration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_probe_outcome: Option<LatestProviderProbeOutcome>,
+    /// État de gouvernance du sujet profil (`"suspended"` ou `"revoked"` ; omis lorsqu'actif).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_status: Option<String>,
 }
 
 fn invalid(message: &'static str) -> StoreError {
@@ -500,6 +503,7 @@ pub(crate) struct ProfileProjection {
     inventory: Option<crate::provider_probe_inventory_observation::InventoryProjection>,
     generation: Option<ProviderValidationSummary>,
     latest_probe: Option<LatestProbeRow>,
+    subject_status: Option<String>,
 }
 
 struct LatestProbeRow {
@@ -566,6 +570,12 @@ pub(crate) fn read_projection(
         generation::read_projection(conn, &profile.profile_version_ref, project)?,
         read_latest_probe_row(conn, &profile.profile_version_ref)?,
     );
+    let subject_status = crate::policies_secrets::read_subject_governance_status_conn(
+        conn,
+        crate::policies_secrets::SubjectKind::ProviderAccount,
+        &profile_id.to_string(),
+        project,
+    )?;
     Ok(Some(ProfileProjection {
         profile,
         latest,
@@ -573,6 +583,7 @@ pub(crate) fn read_projection(
         inventory,
         generation,
         latest_probe,
+        subject_status,
     }))
 }
 
@@ -797,6 +808,7 @@ pub(crate) fn finish_view(
         inventory,
         generation,
         latest_probe,
+        subject_status,
     } = projection;
     let mut observations = Vec::new();
     if let Some(latest) = latest {
@@ -834,6 +846,7 @@ pub(crate) fn finish_view(
         qualification: profile.qualification,
         observations,
         latest_probe_outcome,
+        subject_status,
     })
 }
 

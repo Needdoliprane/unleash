@@ -292,8 +292,8 @@ describe("Lot 3 — Correctifs architecture & modernisation UI 2026", () => {
     );
 
     const summary = screen.getByTestId("connected-home-summary");
-    expect(summary).toHaveTextContent(/socket local du daemon est absent/i);
-    expect(summary).toHaveTextContent(/unleashd/);
+    expect(summary).toHaveTextContent(/canal local du service est absent/i);
+    expect(summary).toHaveTextContent(/Démarrez le service local Unleash/i);
     expect(summary).toHaveTextContent(/No such file or directory/);
   });
 

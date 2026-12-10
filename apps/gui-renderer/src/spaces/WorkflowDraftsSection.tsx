@@ -2,8 +2,16 @@
 
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
+import { CopyPlus, Download } from "lucide-react";
 import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
 import { SmartField } from "../components/SmartField";
+import { AiLogicAssistButton } from "../components/ui/AiLogicAssistModal";
+import { StructuredDataView } from "../components/ui/StructuredDetailModal";
+import {
+  buildWorkflowMarkdown,
+  downloadMarkdownFile,
+  sanitizeFilenameSegment,
+} from "../utils/markdownExport";
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
 import { decodeWorkflowActionCatalogue } from "../components/workflows/visualWorkflowEditorModel";
@@ -211,6 +219,7 @@ export function WorkflowDraftsSection({
   initialIntent,
   intentRequest,
   sourceRef,
+  createdDraft,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
@@ -219,6 +228,7 @@ export function WorkflowDraftsSection({
   initialIntent?: string;
   intentRequest?: number;
   sourceRef?: string;
+  createdDraft?: { readonly id: string; readonly source: string; readonly nonce: number };
 }) {
   const navigationTarget = useContext(NavigationTargetContext);
   const library = useRef<HTMLElement>(null);
@@ -579,6 +589,83 @@ export function WorkflowDraftsSection({
     clearValidation();
   };
 
+  const handledCreatedNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (createdDraft && createdDraft.nonce !== handledCreatedNonceRef.current) {
+      handledCreatedNonceRef.current = createdDraft.nonce;
+      setDraftId(createdDraft.id);
+      setDraftSource(createdDraft.source);
+      setDraftRevision(1);
+      setDirty(false);
+      setStage("graph");
+      setAttempt((n) => n + 1);
+    }
+  }, [createdDraft]);
+
+  function exportDraftMarkdown() {
+    const title = readString(definition ?? {}, "name", workflowLabel(workflowId));
+    const description = readOptionalString(definition ?? {}, "description");
+    const policy = readOptionalString(definition ?? {}, "model_policy");
+    const body = asOptionalRecord(definition?.body);
+    const steps: { id: string; label: string; kind: string; detail?: string | null }[] = [];
+    if (body) {
+      steps.push({
+        id: readString(body, "id", "root"),
+        label: readString(body, "label", readString(body, "id", "Étape principale")),
+        kind: readString(body, "kind", "action"),
+        detail: readOptionalString(body, "message"),
+      });
+    }
+    const md = buildWorkflowMarkdown({
+      name: title,
+      description,
+      modelPolicy: policy,
+      steps,
+      sourceJson: draftSource,
+    });
+    downloadMarkdownFile(`unleash-workflow-${sanitizeFilenameSegment(title, "brouillon")}.md`, md);
+  }
+
+  function duplicateCurrentDraft() {
+    if (!activeProject || blockingCommand || draftReadBusy) return;
+    let nextSource = draftSource;
+    if (definition) {
+      const baseName = readString(definition, "name", "Workflow");
+      const copyName = `${baseName} (copie)`;
+      const slug = sanitizeFilenameSegment(copyName, "copie").replace(/-/g, ".");
+      nextSource = JSON.stringify(
+        {
+          ...definition,
+          workflow_id: `wf.${slug}`,
+          name: copyName,
+        },
+        null,
+        2,
+      );
+    }
+    const cloneId = newUuid();
+    setDraftId(cloneId);
+    setDraftSource(nextSource);
+    setDraftRevision(0);
+    setDirty(false);
+    clearValidation();
+    void cmd.submit("CreateWorkflowDraft", {
+      projectId: activeProject,
+      aggregateId: cloneId,
+      expectedRevision: 0,
+      payload: { source: { kind: "text", text: nextSource } },
+    });
+  }
+
+  const currentModelPolicy = readOptionalString(definition ?? {}, "model_policy") ?? "forbidden";
+  const assistErrorSummary =
+    validationReport && validationReport.diagnostics.length > 0
+      ? validationReport.diagnostics.map((d) => d.message).join(" · ")
+      : (draftReadError ??
+        (definition === null
+          ? "La définition JSON du workflow contient une erreur de syntaxe."
+          : "Vérifiez la cohérence des étapes, de la politique IA et du budget borné."));
+
   function openEditor(nodeId?: string) {
     if (!expert.current) return;
     expert.current.open = true;
@@ -604,15 +691,47 @@ export function WorkflowDraftsSection({
             </p>
           ) : null}
         </div>
-        {draftRevision > 0 || draftReadError ? (
+        <div className="header-meta">
           <Button
             className="control-button"
-            isDisabled={draftReadBusy || blockingCommand}
-            onPress={resetDraft}
+            data-testid={`workflow-draft-duplicate-${draftId}`}
+            isDisabled={!activeProject || draftReadBusy || blockingCommand}
+            onPress={duplicateCurrentDraft}
           >
-            Nouveau brouillon
+            <CopyPlus size={14} strokeWidth={1.85} aria-hidden="true" />
+            <span>Dupliquer</span>
           </Button>
-        ) : null}
+          <Button
+            className="control-button"
+            data-testid="workflow-export-markdown"
+            onPress={exportDraftMarkdown}
+          >
+            <Download size={14} strokeWidth={1.85} aria-hidden="true" />
+            <span>Exporter .md</span>
+          </Button>
+          <AiLogicAssistButton
+            transport={transport}
+            projectId={activeProject}
+            domain="workflow"
+            errorSummary={assistErrorSummary}
+            currentValue={draftSource}
+            modelPolicy={currentModelPolicy}
+            compact
+            onApplyProposal={(nextValue) => {
+              updateSource(nextValue);
+              setStage("graph");
+            }}
+          />
+          {draftRevision > 0 || draftReadError ? (
+            <Button
+              className="control-button"
+              isDisabled={draftReadBusy || blockingCommand}
+              onPress={resetDraft}
+            >
+              Nouveau brouillon
+            </Button>
+          ) : null}
+        </div>
       </div>
       <ol className="workflow-stages" aria-label="Étapes de création">
         {(
@@ -817,10 +936,18 @@ export function WorkflowDraftsSection({
           >
             Relire la version enregistrée
           </Button>
-          <details className="q20-tech-details">
-            <summary>Mes modifications avant le conflit</summary>
-            <pre>{conflictedSource}</pre>
-          </details>
+          <StructuredDataView
+            title="Mes modifications avant le conflit"
+            diff={{
+              before: draftSource,
+              after: conflictedSource,
+              beforeLabel: "Version enregistrée",
+              afterLabel: "Modifications locales",
+            }}
+            data={conflictedSource}
+            rawLabel="Source technique"
+            compact
+          />
           {!dirty ? (
             <Button
               className="control-button"
@@ -1012,7 +1139,7 @@ export function WorkflowDraftsSection({
       ) : null}
 
       <details className="q20-tech-details workflow-editor" ref={expert}>
-        <summary>Édition JSON avancée et contrôle des exécutions</summary>
+        <summary>Édition avancée et contrôle des exécutions</summary>
         {runs.length > 0 ? (
           <SmartField
             label="Exécution à contrôler"
@@ -1027,10 +1154,7 @@ export function WorkflowDraftsSection({
           />
         ) : null}
         <label className="space-field space-mt-3">
-          <span>
-            Source JSON du workflow (<code>unleash.workflow.v1.2</code> · brouillon{" "}
-            <code className="mono">{draftId}</code> · rév {String(draftRevision)})
-          </span>
+          <span>Définition du workflow (révision {String(draftRevision)})</span>
           <textarea
             className="control-input mono"
             ref={sourceEditor}
@@ -1052,22 +1176,22 @@ export function WorkflowDraftsSection({
             allowCustomValue
           />
           <label className="space-field">
-            <span>ID rapport de validation (UUID)</span>
+            <span>Référence du rapport de validation</span>
             <input
               className="control-input mono"
               value={validationReportId}
-              placeholder="00000000-0000-4000-8000-..."
+              placeholder="Rempli automatiquement après validation"
               onChange={(e) => {
                 setValidationReportId(e.currentTarget.value);
               }}
             />
           </label>
           <label className="space-field">
-            <span>Digest normalisé (sha256:…)</span>
+            <span>Empreinte de validation</span>
             <input
               className="control-input mono"
               value={normalizedDigest}
-              placeholder="sha256:..."
+              placeholder="Remplie automatiquement après validation"
               onChange={(e) => {
                 setNormalizedDigest(e.currentTarget.value);
               }}

@@ -181,13 +181,13 @@ export function HomeDiagnosticsContents({
           connected && diffOutcome?.kind === "empty"
             ? diffOutcome.emptyLabel
             : !demo && !connected
-              ? "Diff indisponible tant que le daemon n’est pas connecté."
+              ? "Diff indisponible tant que le service local n’est pas connecté."
               : "Aucun dépôt ou espace de travail Git sélectionné."
         }
         reportEmptyLabel={
           !demo && !connected
-            ? "Rapport indisponible tant que le daemon n’est pas connecté."
-            : "Aucun rapport généré par le daemon."
+            ? "Rapport indisponible tant que le service local n’est pas connecté."
+            : "Aucun rapport généré pour le moment."
         }
       />
       <TerminalPanel
@@ -195,7 +195,7 @@ export function HomeDiagnosticsContents({
         transport={transport}
         emptyLabel={
           !demo && !connected
-            ? "Terminal indisponible tant que le daemon n’est pas connecté."
+            ? "Terminal indisponible tant que le service local n’est pas connecté."
             : "Aucun terminal actif."
         }
       />

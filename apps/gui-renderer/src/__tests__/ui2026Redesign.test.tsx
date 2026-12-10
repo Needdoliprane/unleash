@@ -108,6 +108,7 @@ describe("Certification UI/UX 2026 — Human-first, Dataviz & Console Zéro Erre
               extraHeaders: {},
               declaredCapabilities: [],
               qualification: "qualified",
+              subjectStatus: null,
             },
             {
               id: "p2",
@@ -122,6 +123,7 @@ describe("Certification UI/UX 2026 — Human-first, Dataviz & Console Zéro Erre
               extraHeaders: {},
               declaredCapabilities: [],
               qualification: "required",
+              subjectStatus: null,
             },
           ]}
         />

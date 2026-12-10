@@ -19,6 +19,7 @@ import {
   currentProviderInventory,
   placementBadgeLabel,
   profileDetail,
+  profileDisplayName,
   profilePage,
   providerLabel,
   tlsBadgeLabel,
@@ -26,6 +27,8 @@ import {
   type ProviderDataLocality,
   type ProviderProfileRow,
 } from "../../ipc/providerProfileViews";
+import { PlacementBadge } from "../../components/ui/PlacementBadge";
+import { modelOptionSlug } from "../../components/ui/modelCatalog";
 import { record } from "../../ipc/projections";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
@@ -70,6 +73,7 @@ export function ChatModelPicker({
   onSelection,
   conversationProfile,
   newConversation,
+  openRequest,
 }: {
   transport: TransportAdapter;
   projectId: string | null;
@@ -79,12 +83,15 @@ export function ChatModelPicker({
   onSelection: (request: AssistantRequest | null) => void;
   conversationProfile?: AssistantTurn;
   newConversation: boolean;
+  openRequest?: number;
 }) {
   const [cursor, setCursor] = useState({
     personal: null as string | null,
     project: null as string | null,
   });
   const [chosen, setChosen] = useState<ScopedProfile | null>(null);
+  const [quickFilter, setQuickFilter] = useState("");
+  const handledOpenReq = useRef<number | undefined>(undefined);
   const preference = useChatProfilePreference(
     transport,
     projectId,
@@ -92,6 +99,13 @@ export function ChatModelPicker({
   );
   const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (openRequest !== undefined && openRequest > 0 && openRequest !== handledOpenReq.current) {
+      handledOpenReq.current = openRequest;
+      setOpen(true);
+    }
+  }, [openRequest]);
   const [configuring, setConfiguring] = useState(false);
   const [probeStatus, setProbeStatus] = useState<string | null>(null);
   const [probeId, setProbeId] = useState<string | null>(null);
@@ -117,11 +131,15 @@ export function ChatModelPicker({
   );
   const projectProfiles: ScopedProfile[] =
     forProject.state === "ready"
-      ? forProject.data.profiles.map((profile) => ({ ...profile, projectId }))
+      ? forProject.data.profiles
+          .filter((profile) => profile.subjectStatus !== "revoked")
+          .map((profile) => ({ ...profile, projectId }))
       : [];
   const personalProfiles: ScopedProfile[] =
     personal.state === "ready"
-      ? personal.data.profiles.map((profile) => ({ ...profile, projectId: null }))
+      ? personal.data.profiles
+          .filter((profile) => profile.subjectStatus !== "revoked")
+          .map((profile) => ({ ...profile, projectId: null }))
       : [];
   const profiles = [...projectProfiles, ...personalProfiles];
   const preferred =
@@ -158,6 +176,7 @@ export function ChatModelPicker({
         maxInflight: null,
         extraHeaders: {},
         declaredCapabilities: [],
+        subjectStatus: null,
         projectId: currentPinnedRow === undefined ? projectId : currentPinnedRow.projectId,
       })
     : null;
@@ -366,6 +385,7 @@ export function ChatModelPicker({
       <DialogTrigger isOpen={open} onOpenChange={setOpen}>
         <Button
           className="chat-model-pill"
+          data-testid="chat-quick-model-trigger"
           isDisabled={writeLocked}
           aria-label={selected ? `Choisir un modèle, ${selected.model}` : "Choisir un modèle"}
         >
@@ -380,7 +400,12 @@ export function ChatModelPicker({
           ) : null}
           <Icon name="chevron-down" />
         </Button>
-        <Popover className="chat-model-popover" placement="top start" offset={8}>
+        <Popover
+          className="chat-model-popover"
+          placement="top start"
+          offset={8}
+          containerPadding={72}
+        >
           <Dialog className="chat-model-dialog" aria-label="Choisir un modèle">
             <Heading slot="title">Votre modèle</Heading>
             {preference.error ? (
@@ -397,33 +422,95 @@ export function ChatModelPicker({
               </p>
             ) : null}
             {choices.length > 0 ? (
-              <SmartField
-                label="Profil de modèle"
-                options={choices.map((profile) => {
-                  const placement = placementBadgeLabel(
-                    profile.placementClass,
-                    profile.dataLocality,
-                  );
-                  const tls = tlsBadgeLabel(profile.tls);
-                  const extras = [placement, tls].filter((item): item is string => item !== null);
-                  const extraSuffix = extras.length > 0 ? ` · ${extras.join(" · ")}` : "";
-                  return {
-                    value: profile.reference,
-                    label: profile.model,
-                    description: `${chatProviderLabel(profile.provider)} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}${extraSuffix}`,
-                  };
-                })}
-                value={selected?.reference ?? ""}
-                onValueChange={(reference) => {
-                  const profile = choices.find((item) => item.reference === reference);
-                  if (profile) {
-                    setChosen(profile);
-                    setProbeId(null);
-                    setMandateReference("");
-                  }
-                }}
-                placeholder="Choisir un profil…"
-              />
+              <div className="chat-quick-switch-block">
+                <label className="sr-only" htmlFor="chat-quick-model-filter">
+                  Filtrer un modèle
+                </label>
+                <input
+                  id="chat-quick-model-filter"
+                  type="search"
+                  className="control-input"
+                  placeholder="Filtrer un modèle configuré…"
+                  value={quickFilter}
+                  onChange={(event) => {
+                    setQuickFilter(event.currentTarget.value);
+                  }}
+                />
+                <ul className="chat-quick-model-list" aria-label="Changer de modèle en un clic">
+                  {choices
+                    .filter((profile) => {
+                      const needle = quickFilter.trim().toLowerCase();
+                      if (!needle) return true;
+                      return (
+                        profile.model.toLowerCase().includes(needle) ||
+                        profileDisplayName(profile).toLowerCase().includes(needle) ||
+                        providerLabel(profile.provider).toLowerCase().includes(needle)
+                      );
+                    })
+                    .slice(0, 8)
+                    .map((profile) => {
+                      const isCurrent = selected?.reference === profile.reference;
+                      const label = profileDisplayName(profile);
+                      return (
+                        <li key={profile.reference}>
+                          <button
+                            type="button"
+                            className={
+                              isCurrent
+                                ? "chat-quick-model-item chat-quick-model-item-active"
+                                : "chat-quick-model-item"
+                            }
+                            data-testid={`model-combobox-option-${modelOptionSlug(profile.model)}`}
+                            aria-pressed={isCurrent}
+                            onClick={() => {
+                              setChosen(profile);
+                              setProbeId(null);
+                              setMandateReference("");
+                              setQuickFilter("");
+                              setOpen(false);
+                            }}
+                          >
+                            <span className="chat-quick-model-title">
+                              <strong>{label}</strong>
+                              <small>{chatProviderLabel(profile.provider)}</small>
+                            </span>
+                            <PlacementBadge
+                              placementClass={profile.placementClass}
+                              dataLocality={profile.dataLocality}
+                            />
+                          </button>
+                        </li>
+                      );
+                    })}
+                </ul>
+                <SmartField
+                  label="Profil de modèle"
+                  options={choices.map((profile) => {
+                    const placement = placementBadgeLabel(
+                      profile.placementClass,
+                      profile.dataLocality,
+                    );
+                    const tls = tlsBadgeLabel(profile.tls);
+                    const extras = [placement, tls].filter((item): item is string => item !== null);
+                    const extraSuffix = extras.length > 0 ? ` · ${extras.join(" · ")}` : "";
+                    return {
+                      value: profile.reference,
+                      label: profile.model,
+                      description: `${chatProviderLabel(profile.provider)} · ${(profile === selected ? selectedScope : profile.projectId) === null ? "Personnel" : "Projet"} · ${localityLabel(profile.dataLocality)}${extraSuffix}`,
+                    };
+                  })}
+                  value={selected?.reference ?? ""}
+                  onValueChange={(reference) => {
+                    const profile = choices.find((item) => item.reference === reference);
+                    if (profile) {
+                      setChosen(profile);
+                      setProbeId(null);
+                      setMandateReference("");
+                    }
+                  }}
+                  placeholder="Choisir un profil…"
+                />
+              </div>
             ) : (
               <p className="chat-muted">
                 {loading
@@ -494,7 +581,7 @@ export function ChatModelPicker({
                 ) : null}
                 {probeId && !observed ? (
                   <p role="status" className="chat-muted">
-                    Test demandé. En attente du résultat du daemon.
+                    Test demandé. En attente du résultat du service local.
                   </p>
                 ) : null}
                 <ProviderProbeOutcome outcome={exact.latestProbeOutcome} />
@@ -583,7 +670,7 @@ export function ChatModelPicker({
                   }}
                 />
               </label>
-              <p>Entre 1 et 4 096 jetons. Le daemon applique aussi les limites du profil.</p>
+              <p>Entre 1 et 4 096 jetons. Le service local applique aussi les limites du profil.</p>
               {!validOutputLimit ? (
                 <p role="alert">Choisissez une valeur entière entre 1 et 4 096.</p>
               ) : null}

@@ -511,8 +511,12 @@ pub fn format_clear_oidc_tx_cookie(is_secure: bool) -> String {
 }
 
 /// Extrait la valeur d'un cookie nommé depuis les en-têtes `Cookie` d'une requête.
+///
+/// Fail-closed contre le cookie-tossing : si plusieurs paires portent le même nom `name` avec des
+/// valeurs divergentes (ou une valeur vide), retourne `None`.
 #[must_use]
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut matched: Option<&str> = None;
     for hdr in headers.get_all(http::header::COOKIE) {
         let Ok(raw) = hdr.to_str() else {
             continue;
@@ -523,13 +527,20 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
                 && k.trim() == name
             {
                 let val = v.trim();
-                if !val.is_empty() {
-                    return Some(val.to_owned());
+                if val.is_empty() {
+                    return None;
+                }
+                if let Some(prev) = matched {
+                    if prev != val {
+                        return None;
+                    }
+                } else {
+                    matched = Some(val);
                 }
             }
         }
     }
-    None
+    matched.map(str::to_owned)
 }
 
 /// Extrait la valeur unique de l'en-tête `X-Unleash-CSRF`.
@@ -924,5 +935,46 @@ mod tests {
         assert!(limiter.check_and_record(ip_a_mapped).is_ok());
         assert!(limiter.check_and_record(ip_a).is_err());
         assert!(limiter.check_and_record(ip_b).is_ok());
+    }
+
+    #[test]
+    fn rt_sec_05_extract_cookie_rejects_conflicting_duplicate_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static(
+                "__Host-unleash_session=attacker; __Host-unleash_session=victim",
+            ),
+        );
+        assert_eq!(
+            extract_cookie(&headers, "__Host-unleash_session"),
+            None,
+            "RT-SEC-05: cookies dupliqués conflictuels doivent être rejetés fail-closed"
+        );
+
+        let mut split_headers = HeaderMap::new();
+        split_headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("__Host-unleash_session=first"),
+        );
+        split_headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("__Host-unleash_session=second"),
+        );
+        assert_eq!(
+            extract_cookie(&split_headers, "__Host-unleash_session"),
+            None,
+            "RT-SEC-05: en-têtes Cookie multiples conflictuels doivent être rejetés"
+        );
+
+        let mut identical = HeaderMap::new();
+        identical.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("__Host-unleash_session=same; other=1"),
+        );
+        assert_eq!(
+            extract_cookie(&identical, "__Host-unleash_session").as_deref(),
+            Some("same")
+        );
     }
 }

@@ -245,23 +245,23 @@ describe("ADR-28 — formulaires Cloud / Auto-hébergé et Local", () => {
     await user.tab();
 
     await user.click(screen.getByText(/Sécurité réseau & TLS privé/));
-    const inflight = screen.getByLabelText("Concurrence maximale (max_inflight)");
+    const inflight = screen.getByLabelText("Exécutions simultanées");
     await user.clear(inflight);
     await user.type(inflight, "8");
     await user.type(
-      screen.getByLabelText("Certificat CA privé (ca_cert_file)"),
+      screen.getByLabelText("Certificat d’autorité privée (PEM)"),
       "/etc/ssl/certs/ovpt-ca.pem",
     );
     await user.type(
-      screen.getByLabelText("Certificat client mTLS (client_cert_file)"),
+      screen.getByLabelText("Certificat client (TLS mutuel)"),
       "/etc/ssl/certs/client.pem",
     );
     await user.type(
-      screen.getByLabelText("Clé privée client mTLS (client_key_file, 0600)"),
+      screen.getByLabelText("Clé privée client (TLS mutuel)"),
       "/etc/ssl/private/client.key",
     );
     await user.type(
-      screen.getByLabelText("En-têtes HTTP non-secrets (extra_headers)"),
+      screen.getByLabelText("En-têtes HTTP personnalisés (non secrets)"),
       "X-Title: Unleash-SelfHosted",
     );
 
@@ -316,7 +316,7 @@ describe("ADR-28 — formulaires Cloud / Auto-hébergé et Local", () => {
       "mlx-community/Qwen3-8B-4bit",
     );
     await user.tab();
-    const inflight = screen.getByLabelText("Concurrence maximale (max_inflight)");
+    const inflight = screen.getByLabelText("Exécutions simultanées");
     await user.clear(inflight);
     await user.type(inflight, "2");
     await user.click(screen.getByRole("button", { name: "Enregistrer le profil" }));
@@ -407,7 +407,7 @@ describe("ADR-28 — badges de placement, TLS et sondes dans ProviderProfilesPan
       await screen.findByRole("button", { name: "Choisir un modèle, Qwen/Qwen3-32B" }),
     );
     const dialog = within(screen.getByRole("dialog", { name: "Choisir un modèle" }));
-    expect(await dialog.findByText("Auto-hébergé")).toBeVisible();
+    expect((await dialog.findAllByText("Auto-hébergé"))[0]).toBeVisible();
     expect(dialog.getByText("CA privée + mTLS")).toBeVisible();
   });
 });

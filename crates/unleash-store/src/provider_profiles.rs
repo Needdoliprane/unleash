@@ -3,6 +3,8 @@
 //! Le service authentifié valide la normalisation et les sémantiques du catalogue.
 //! Le Store recoupe les objets publiés, l'autorité F017 et la portée dans le writer.
 
+use std::collections::BTreeMap;
+
 use crate::commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, DaemonStateRow, EventAppendSpec,
     ensure_scope_not_frozen_tx,
@@ -162,6 +164,10 @@ struct ProviderProfileListEntry {
     model: String,
     data_locality: DataLocality,
     qualification: ProviderProfileQualification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject_status: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    extra_headers: BTreeMap<String, String>,
 }
 
 /// Page de profils dans une seule portée.
@@ -213,6 +219,12 @@ impl UnleashStore {
                     )
                 })?;
                 let payload = profile.configuration.payload;
+                let subject_status = crate::policies_secrets::read_subject_governance_status_conn(
+                    conn,
+                    crate::policies_secrets::SubjectKind::ProviderAccount,
+                    &profile_id.to_string(),
+                    project,
+                )?;
                 profiles.push(ProviderProfileListEntry {
                     profile_id,
                     profile_version,
@@ -221,6 +233,8 @@ impl UnleashStore {
                     model: payload.model().to_owned(),
                     data_locality: payload.locality(),
                     qualification: profile.qualification,
+                    subject_status,
+                    extra_headers: payload.extra_headers().clone(),
                 });
             }
             Ok(ProviderProfilePage {

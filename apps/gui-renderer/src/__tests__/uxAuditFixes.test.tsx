@@ -1359,7 +1359,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.keyboard("{ArrowDown}");
     await user.click(await screen.findByRole("option", { name: "Repli local préautorisé" }));
 
-    await user.click(screen.getByRole("button", { name: "Enregistrer AI-Guard" }));
+    await user.click(screen.getByRole("button", { name: "Enregistrer la configuration de garde" }));
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(1);
     });
@@ -1386,7 +1386,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       screen.getByRole("combobox", { name: "Traitement des approbations AI-Guard" }),
       "unleash.guard_mapping.approval_v1",
     );
-    await user.click(screen.getByRole("button", { name: "Enregistrer AI-Guard" }));
+    await user.click(screen.getByRole("button", { name: "Enregistrer la configuration de garde" }));
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(2);
     });
@@ -1529,7 +1529,10 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     render(<SettingsSpace transport={transport} />);
     await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
     await user.click(screen.getByRole("button", { name: "Coffre de secrets" }));
-    await user.selectOptions(screen.getByRole("combobox", { name: "Type de secret" }), "connector");
+    const secretTypeCombo = screen.getByRole("combobox", { name: "Type de secret" });
+    await user.clear(secretTypeCombo);
+    await user.type(secretTypeCombo, "Connecteur");
+    await user.click(await screen.findByRole("option", { name: /Connecteur/i }));
     await user.click(screen.getByText("Paramètres avancés de l’import", { selector: "summary" }));
     const targetInput = screen.getByRole("textbox", { name: "Identifiant du compte" });
     await user.clear(targetInput);

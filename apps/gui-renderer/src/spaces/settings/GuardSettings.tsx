@@ -3,6 +3,8 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { HumanTime } from "../../components/ui/HumanTime";
+import { AiLogicAssistButton } from "../../components/ui/AiLogicAssistModal";
+import { StructuredDetailModal } from "../../components/ui/StructuredDetailModal";
 import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
 import { SmartField } from "../../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
@@ -179,6 +181,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
   } | null>(null);
   const [subjectId, setSubjectId] = useState("");
   const [examinedApprovalId, setExaminedApprovalId] = useState<string | null>(null);
+  const [inspectGuardOpen, setInspectGuardOpen] = useState(false);
   const lastSubmittedApprovalIdRef = useRef<string | null>(null);
   const [approvalReason, setApprovalReason] = useState("");
   const [approvalResolutionNotice, setApprovalResolutionNotice] = useState<string | null>(null);
@@ -448,7 +451,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
               entries={[
                 { label: "Action", value: examinedApproval.actionId, copyable: true },
                 {
-                  label: "Empreinte (payload_digest)",
+                  label: "Empreinte de vérification",
                   value: examinedApproval.payloadHash,
                   copyable: true,
                 },
@@ -515,12 +518,23 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
       </section>
 
       <div className="space-grid">
-        <section className="space-subcard" aria-label="Santé AI-Guard">
-          <h4>AI-Guard</h4>
+        <section className="space-subcard" aria-label="Santé de la garde de sécurité">
+          <div className="panel-header">
+            <h4>Garde de sécurité</h4>
+            <Button
+              className="control-button"
+              data-testid="structured-detail-open-guard"
+              onPress={() => {
+                setInspectGuardOpen(true);
+              }}
+            >
+              Inspecter
+            </Button>
+          </div>
           <QueryStateView
             reading={guardRead}
             emptyCheck={() => false}
-            emptyLabel="Aucune configuration Guard."
+            emptyLabel="Aucune configuration de garde."
             onRetry={refresh}
           >
             {(guard) => (
@@ -725,17 +739,17 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
             <span>Transport AI-Guard</span>
             <select
               aria-label="Transport AI-Guard"
-              className="control-input mono"
+              className="control-input"
               value={effectiveGuardMode === "broker_only" ? "none" : effectiveGuardTransport}
               disabled={effectiveGuardMode === "broker_only"}
               onChange={(e) => {
                 setGuardTransportEdit(normalizeGuardTransport(e.currentTarget.value));
               }}
             >
-              <option value="none">none</option>
-              <option value="https_tls">https_tls</option>
-              <option value="https_mtls">https_mtls</option>
-              <option value="http">http</option>
+              <option value="none">Aucun transport externe</option>
+              <option value="https_tls">HTTPS chiffré (TLS)</option>
+              <option value="https_mtls">HTTPS authentifié mutuellement (mTLS)</option>
+              <option value="http">HTTP local uniquement</option>
             </select>
           </label>
           <label className="space-field">
@@ -859,10 +873,83 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
               });
             }}
           >
-            Enregistrer AI-Guard
+            Enregistrer la configuration de garde
           </Button>
+          {effectiveGuardMode === "guard_optional" &&
+          effectiveGuardFallback !== LOCAL_FALLBACK_POLICY ? (
+            <AiLogicAssistButton
+              transport={transport}
+              projectId={activeProject}
+              domain="guard"
+              errorSummary="Le mode garde facultative nécessite une politique de repli local préautorisée."
+              currentValue={`mode=${effectiveGuardMode}, fallback=${effectiveGuardFallback || "aucun"}`}
+              compact
+              onApplyProposal={() => {
+                setGuardFallbackEdit(LOCAL_FALLBACK_POLICY);
+              }}
+            />
+          ) : null}
         </div>
       </details>
+
+      <StructuredDetailModal
+        isOpen={inspectGuardOpen}
+        onClose={() => {
+          setInspectGuardOpen(false);
+        }}
+        title="Détail de la garde de sécurité"
+        subtitle="État temps réel des protections, de l’isolation et des validations humaines."
+        badges={[
+          {
+            label:
+              guardRead.state === "ready"
+                ? formatEnumLabel(guardRead.data.guardMode)
+                : "Lecture en cours",
+            tone: "info",
+          },
+          {
+            label:
+              approvals.length > 0
+                ? `${String(approvals.length)} validations en attente`
+                : "Aucune validation en attente",
+            tone: approvals.length > 0 ? "attention" : "success",
+          },
+        ]}
+        fields={[
+          {
+            label: "Mode de garde",
+            value:
+              guardRead.state === "ready" ? formatEnumLabel(guardRead.data.guardMode) : "Inconnu",
+          },
+          {
+            label: "Santé",
+            value:
+              guardRead.state === "ready"
+                ? formatEnumLabel(guardRead.data.healthStatus)
+                : "Inconnue",
+          },
+          {
+            label: "Isolation active",
+            value:
+              policySummary?.effectiveIsolationMode === "strict"
+                ? "Strict · confinement système"
+                : "Standard",
+          },
+          {
+            label: "Suspensions actives",
+            value: policySummary?.activeSuspensionsCount ?? 0,
+          },
+          {
+            label: "Révocations actives",
+            value: policySummary?.activeRevocationsCount ?? 0,
+          },
+        ]}
+        rawData={{
+          guard: guardRead.state === "ready" ? guardRead.data : null,
+          policy: policySummary,
+          pendingApprovalsCount: approvals.length,
+        }}
+      />
 
       <details className="space-subcard local-disclosure space-mt-3">
         <summary>Suspension d’un sujet ou d’une action</summary>

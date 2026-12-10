@@ -83,6 +83,7 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
+    exclude: ["**/node_modules/**", "**/dist/**", "e2e/**"],
     css: { include: [/\/src\/spaces\/chat\/chat\.css\?raw$/] },
     testTimeout: 20_000,
   },

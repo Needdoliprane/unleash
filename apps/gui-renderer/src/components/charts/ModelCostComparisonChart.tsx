@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
+import type { ProviderProfileRow } from "../../ipc/providerProfileViews";
+import { estimateModelUsdPerMillion } from "../ui/modelCatalog";
+import { resolveSovereigntyTier } from "../ui/PlacementBadge";
+import { ChartFrame } from "./ChartFrame";
+import {
+  CHART_TOOLTIP_ITEM_STYLE,
+  CHART_TOOLTIP_LABEL_STYLE,
+  CHART_TOOLTIP_STYLE,
+  prefersReducedMotion,
+} from "./chartHelpers";
+
+type CostRow = {
+  readonly model: string;
+  readonly inputUsd: number;
+  readonly outputUsd: number;
+  readonly tier: "local" | "self_hosted" | "cloud";
+};
+
+const CLOUD_REFERENCE_BARS: readonly CostRow[] = [
+  { model: "Gemini Flash (réf.)", inputUsd: 0.15, outputUsd: 0.6, tier: "cloud" },
+  { model: "GPT-6 Luna (réf.)", inputUsd: 0.4, outputUsd: 1.6, tier: "cloud" },
+  { model: "Claude Haiku (réf.)", inputUsd: 0.8, outputUsd: 4.0, tier: "cloud" },
+];
+
+const REFERENCE_COMPARISON: readonly CostRow[] = [
+  { model: "Modèle local", inputUsd: 0, outputUsd: 0, tier: "local" },
+  ...CLOUD_REFERENCE_BARS,
+];
+
+export function ModelCostComparisonChart({
+  profiles = [],
+}: {
+  readonly profiles?: readonly ProviderProfileRow[];
+}) {
+  const animate = !prefersReducedMotion();
+
+  const activeProfiles = profiles.filter((p) => p.subjectStatus !== "revoked");
+  const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
+    const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
+    const est = estimateModelUsdPerMillion(profile.model, tier);
+    const shortName = profile.model.length > 18 ? `${profile.model.slice(0, 16)}…` : profile.model;
+    return {
+      model: shortName,
+      inputUsd: est.input,
+      outputUsd: est.output,
+      tier,
+    };
+  });
+
+  const allLocalZero =
+    profileRows.length > 0 && profileRows.every((r) => r.inputUsd === 0 && r.outputUsd === 0);
+  const rows: CostRow[] =
+    profileRows.length === 0
+      ? [...REFERENCE_COMPARISON]
+      : allLocalZero
+        ? [...profileRows.slice(0, 3), ...CLOUD_REFERENCE_BARS]
+        : profileRows;
+
+  const freeCount = profileRows.filter((r) => r.inputUsd === 0 && r.outputUsd === 0).length;
+
+  return (
+    <figure
+      className="ui-chart-card ui-chart-card-compact"
+      data-testid="model-cost-chart"
+      aria-label="Comparatif des coûts indicatifs par million de jetons selon les modèles"
+    >
+      <div className="ui-chart-header">
+        <div>
+          <span className="ui-chart-kicker">Comparatif coût / consommation (USD / 1M jetons)</span>
+          <div className="ui-chart-metric-row">
+            <strong className="ui-chart-metric-value">
+              {profileRows.length === 0 || allLocalZero
+                ? "0,00 $"
+                : `${String(freeCount)} / ${String(profileRows.length)}`}
+            </strong>
+            <span className="ui-chart-metric-unit">
+              {allLocalZero
+                ? "en local vs modèles cloud de référence"
+                : profileRows.length > 0
+                  ? "modèles locaux ou internes sans frais API"
+                  : "en local (références cloud affichées)"}
+            </span>
+          </div>
+        </div>
+        <span className="ui-chart-pill">Entrée vs Sortie</span>
+      </div>
+
+      <ChartFrame height={176} defaultWidth={360}>
+        {({ width, height }) => (
+          <BarChart
+            width={width}
+            height={height}
+            data={rows}
+            margin={{ top: 10, right: 12, left: -12, bottom: 2 }}
+          >
+            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-border)" />
+            <XAxis
+              dataKey="model"
+              tick={{ fill: "var(--color-text-secondary)", fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+            />
+            <YAxis
+              tick={{ fill: "var(--color-text-secondary)", fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              unit="$"
+              width={40}
+            />
+            <Tooltip
+              cursor={{ fill: "var(--color-surface-subtle)", opacity: 0.6 }}
+              contentStyle={CHART_TOOLTIP_STYLE}
+              labelStyle={CHART_TOOLTIP_LABEL_STYLE}
+              itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+            />
+            <Bar
+              dataKey="inputUsd"
+              name="Entrée (USD/1M)"
+              fill="var(--chart-series-indigo)"
+              radius={[4, 4, 0, 0]}
+              maxBarSize={26}
+              isAnimationActive={animate}
+            />
+            <Bar
+              dataKey="outputUsd"
+              name="Sortie (USD/1M)"
+              fill="var(--chart-series-primary)"
+              radius={[4, 4, 0, 0]}
+              maxBarSize={26}
+              isAnimationActive={animate}
+            />
+          </BarChart>
+        )}
+      </ChartFrame>
+
+      <figcaption className="ui-chart-legend">
+        <span className="ui-chart-legend-item">
+          <span className="ui-chart-dot ui-chart-dot-indigo" aria-hidden="true" />
+          Jetons d’entrée
+        </span>
+        <span className="ui-chart-legend-item">
+          <span className="ui-chart-dot ui-chart-dot-primary" aria-hidden="true" />
+          Jetons de sortie
+        </span>
+      </figcaption>
+    </figure>
+  );
+}

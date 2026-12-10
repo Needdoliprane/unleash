@@ -54,18 +54,18 @@ type NoticeProps = {
 
 function describeDisconnectHint(reason: string | null | undefined): string {
   if (!reason) {
-    return "Impossible de joindre le daemon local. Vérifiez qu’un processus unleashd est actif pour votre session.";
+    return "Impossible de joindre le service local. Vérifiez qu’Unleash est démarré sur votre session.";
   }
   if (/no such file or directory|non démarré|client daemon non initialisé/i.test(reason)) {
-    return "Le socket local du daemon est absent : unleashd ne semble pas démarré sur cette session.";
+    return "Le canal local du service est absent : Unleash ne semble pas démarré sur cette session.";
   }
   if (/connection refused|econnrefused|epipe|broken pipe|socket[_ ]closed/i.test(reason)) {
-    return "La connexion au socket local a été refusée ou interrompue : redémarrez unleashd puis réessayez.";
+    return "La connexion au service local a été refusée ou interrompue : redémarrez le service puis réessayez.";
   }
   if (/service indisponible/i.test(reason)) {
-    return "Le pont applicatif local ou le daemon est actuellement indisponible.";
+    return "Le service local Unleash est actuellement indisponible.";
   }
-  return "Impossible de joindre le daemon local. Les données et les actions sont temporairement indisponibles.";
+  return "Impossible de joindre le service local. Les données et les actions sont temporairement indisponibles.";
 }
 
 export function HomeConnectionNotice({
@@ -108,14 +108,14 @@ export function HomeConnectionNotice({
         <div className="space-stack">
           <div role="alert">
             <h2 id={headingId} className="mission-title">
-              Daemon Unleash déconnecté
+              Service Unleash déconnecté
             </h2>
             <p className="mission-objective">{describeDisconnectHint(disconnectReason)}</p>
           </div>
           <div className="home-connection-guide">
             <p>
-              Pour démarrer le daemon local dans un terminal, lancez{" "}
-              <code className="home-connection-cmd">unleashd</code> puis actualisez.
+              Démarrez le service local Unleash sur votre poste puis cliquez sur « Réessayer la
+              connexion ».
             </p>
             {disconnectReason ? (
               <details className="space-muted">
@@ -133,17 +133,17 @@ export function HomeConnectionNotice({
       ) : (
         <div role="status">
           <h2 id={headingId} className="mission-title">
-            {status === "connecting" ? "Connexion au daemon Unleash…" : "Daemon en transition"}
+            {status === "connecting" ? "Connexion au service Unleash…" : "Service en transition"}
           </h2>
           <p className="mission-objective">
             {status === "connecting"
               ? "Connexion à votre espace de travail en cours."
-              : "Les données seront chargées dès que le daemon sera prêt."}
+              : "Les données seront chargées dès que le service sera prêt."}
           </p>
           {status === "daemon non prêt" && mode ? (
             <details className="space-muted">
               <summary>Détails techniques</summary>
-              <p>Mode daemon · {formatEnumLabel(mode)}</p>
+              <p>Mode du service · {formatEnumLabel(mode)}</p>
             </details>
           ) : null}
         </div>

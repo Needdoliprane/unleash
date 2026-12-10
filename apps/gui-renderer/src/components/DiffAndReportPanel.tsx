@@ -144,7 +144,7 @@ export function DiffAndReportPanel({
   reportAst,
   mode = "both",
   diffEmptyLabel = "Aucun diff d'espace de travail disponible.",
-  reportEmptyLabel = "Aucun rapport généré par le daemon.",
+  reportEmptyLabel = "Aucun rapport généré pour le moment.",
   diffBadgeLabel,
   diffSubtitle,
   diffErrorLabel = null,
