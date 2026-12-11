@@ -1,0 +1,36 @@
+{
+  "provider_kind": "google_gemini",
+  "dialect": { "kind": "google_gemini_native", "version": 1 },
+  "endpoint": "https://generativelanguage.googleapis.com",
+  "model": "gemini-2.5-flash",
+  "locality": "approved_remote",
+  "placement_class": "external_cloud",
+  "server_management": "user_managed",
+  "auth": {
+    "kind": "secret_ref",
+    "secret_ref": "os-secret:unleash/google-gemini"
+  },
+  "limits": {
+    "max_inflight": 4,
+    "connect_timeout_ms": 5000,
+    "queue_timeout_ms": 2000,
+    "load_timeout_ms": 10000,
+    "first_token_timeout_ms": 30000,
+    "generation_timeout_ms": 60000
+  },
+  "declared_capabilities": ["text", "tools", "structured_output"],
+  "pricing": {
+    "kind": "user_declared",
+    "entry": {
+      "currency": "USD",
+      "input_micros_per_million": 150000,
+      "cached_input_micros_per_million": null,
+      "cache_write_micros_per_million": null,
+      "output_micros_per_million": 600000,
+      "observed_at_ms": 1700000000000,
+      "valid_until_ms": 4102444800000,
+      "source_url": null
+    },
+    "stale_policy": "block"
+  }
+}

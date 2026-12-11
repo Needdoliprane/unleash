@@ -1,0 +1,15 @@
+{
+  "config": {
+    "config_id": "default",
+    "guard_mode": "guard_required",
+    "endpoint": "https://127.0.0.1:8444",
+    "transport": "https_mtls",
+    "secret_ref_id": "ai-guard-mtls-default",
+    "evaluate_timeout_ms": 5000,
+    "health_check_interval_s": 30,
+    "decision_cache_max_age_s": 0,
+    "fallback_policy_ref": null,
+    "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+    "reason": "Supervision GuardPort v1.1 mTLS obligatoire"
+  }
+}

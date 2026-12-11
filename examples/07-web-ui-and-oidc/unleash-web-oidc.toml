@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Configuration OIDC Keycloak (Authorization Code + PKCE S256) pour `unleash-web`.
+# S'appuie sur le reverse proxy TLS frontal (`ovtp-ops` ou équivalent).
+
+[web]
+listen_addr = "127.0.0.1:7432"
+public_origin = "https://unleash.ovpt.localhost:17432"
+dist_dir = "/usr/share/unleash-web/dist"
+auth_mode = "oidc"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+trusted_proxies = ["127.0.0.1/32", "::1/128", "172.16.0.0/12"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64
+
+[web.auth.oidc]
+issuer_url = "https://sso.ovpt.test:18440/realms/unleash"
+client_id = "unleash-web"
+# Optionnel : client_secret_file = "/run/secrets/unleash-web/oidc_client_secret"
+# ca_cert_file = "/etc/unleash-web/pki/ca.crt"
+scopes = ["openid", "profile", "email"]
+# Ajouter "unleash-viewer" si vous souhaitez autoriser des comptes en lecture seule.
+allowed_roles = ["unleash-operator"]
+allowed_subjects = []

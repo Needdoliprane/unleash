@@ -1,0 +1,16 @@
+{
+  "project_name": "Exemple 01 - Premier Projet Unleash",
+  "project_weight": 2,
+  "mission": {
+    "completion_policy": "mechanical",
+    "state": "active",
+    "scopes": {
+      "implementation": { "kind": "project", "revision": 1 },
+      "selected.exports": { "kind": "project", "revision": 1 },
+      "integration": { "kind": "project", "revision": 1 },
+      "browser.target": { "kind": "project", "revision": 1 },
+      "browser.design": { "kind": "project", "revision": 1 },
+      "mission": { "kind": "project", "revision": 1 }
+    }
+  }
+}

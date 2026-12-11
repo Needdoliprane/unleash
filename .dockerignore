@@ -32,6 +32,10 @@ spikes
 qualification
 apps/gui-renderer/node_modules
 apps/gui-renderer/dist
+docs
+examples
+Makefile
+QUICK_TEST.local.md
 **/screenshots
 **/.vitest*
 **/coverage

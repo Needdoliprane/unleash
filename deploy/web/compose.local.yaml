@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stack Docker Compose autonome locale SQLite pour OVPT Unleash (`make up-web-docker`).
+# Sans Keycloak ni dépendance externe ; écoute exclusivement sur 127.0.0.1:${DOCKER_WEB_PORT:-17433}.
+
+services:
+  init-volumes:
+    image: ${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}
+    build:
+      context: ../..
+      dockerfile: deploy/k8s/Dockerfile
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        chown 1000:1000 /var/lib/unleash /run/unleash/rdv
+        chmod 0700 /var/lib/unleash /run/unleash/rdv
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    volumes:
+      - unleash_local_data:/var/lib/unleash
+      - unleash_local_rdv:/run/unleash/rdv
+
+  unleashd:
+    image: ${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}
+    depends_on:
+      init-volumes:
+        condition: service_completed_successfully
+    entrypoint: []
+    command:
+      - unleashd
+      - --data-root
+      - /var/lib/unleash
+      - --rendezvous-dir
+      - /run/unleash/rdv
+      - --foreground
+    network_mode: none
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      HOME: /tmp
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - unleash_local_data:/var/lib/unleash
+      - unleash_local_rdv:/run/unleash/rdv
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/unleash/rdv/daemon.sock"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  unleash-web:
+    image: ${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}
+    depends_on:
+      unleashd:
+        condition: service_healthy
+    entrypoint: []
+    command:
+      - unleash
+      - --socket
+      - /run/unleash/rdv/daemon.sock
+      - web
+      - serve
+      - --listen
+      - 0.0.0.0:7432
+      - --auth-mode
+      - none
+      - --allow-unauthenticated-remote
+      - --dist-dir
+      - /usr/share/unleash-web/dist
+    ports:
+      - "127.0.0.1:${DOCKER_WEB_PORT:-17433}:7432"
+    environment:
+      HOME: /tmp
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - unleash_local_rdv:/run/unleash/rdv
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: 127.0.0.1:7432\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+volumes:
+  unleash_local_data:
+  unleash_local_rdv:

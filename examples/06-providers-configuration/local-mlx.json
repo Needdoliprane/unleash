@@ -1,0 +1,20 @@
+{
+  "provider_kind": "mlx",
+  "dialect": { "kind": "openai_chat_completions", "version": 1 },
+  "endpoint": "http://127.0.0.1:8080/v1",
+  "model": "mlx-community/Qwen3-8B-4bit",
+  "locality": "local_only",
+  "placement_class": "local_loopback",
+  "server_management": "user_managed",
+  "auth": { "kind": "none" },
+  "limits": {
+    "max_inflight": 2,
+    "connect_timeout_ms": 2000,
+    "queue_timeout_ms": 2000,
+    "load_timeout_ms": 180000,
+    "first_token_timeout_ms": 60000,
+    "generation_timeout_ms": 300000
+  },
+  "declared_capabilities": ["text"],
+  "pricing": { "kind": "none_local" }
+}

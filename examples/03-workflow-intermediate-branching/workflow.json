@@ -1,0 +1,92 @@
+{
+  "schema_version": "unleash.workflow.v1.2",
+  "workflow_id": "ex03_intermediate_choice",
+  "version": 1,
+  "name": "Exemple 03 - Branchement Conditionnel Choice",
+  "description": "Branchement conditionnel deterministe et politique retry_policy read_only.",
+  "model_policy": "forbidden",
+  "bindings": {},
+  "budget": {
+    "max_duration_seconds": 90,
+    "max_step_activations": 16,
+    "max_llm_calls": 0,
+    "max_output_tokens": 0,
+    "max_cost_microusd": 0,
+    "max_agent_executions": 0,
+    "max_concurrent_action_executions": 2
+  },
+  "body": {
+    "id": "seq_root",
+    "kind": "sequence",
+    "steps": [
+      {
+        "id": "ingest",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": {
+          "label": { "source": "literal", "value": "Collecte des métriques d'entrée" },
+          "channel": { "source": "literal", "value": "audit" }
+        },
+        "timeout_seconds": 30,
+        "max_attempts": 2,
+        "retry_policy": "read_only"
+      },
+      {
+        "id": "branch_on_ingest",
+        "kind": "choice",
+        "cases": [
+          {
+            "when": { "op": "eq", "path": "/results/ingest/status", "value": "succeeded" },
+            "then": {
+              "id": "branch_audit_deep",
+              "kind": "action",
+              "operation": { "id": "demo.data.observe", "version": 1 },
+              "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+              "scope_key": "implementation",
+              "inputs": {
+                "label": { "source": "literal", "value": "Branche nominale : contrôle approfondi" },
+                "previous_status": { "source": "path", "path": "/results/ingest/status" }
+              },
+              "timeout_seconds": 30,
+              "max_attempts": 2,
+              "retry_policy": "read_only"
+            }
+          }
+        ],
+        "otherwise": {
+          "id": "branch_fallback_notice",
+          "kind": "action",
+          "operation": { "id": "demo.data.observe", "version": 1 },
+          "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+          "scope_key": "implementation",
+          "inputs": {
+            "label": { "source": "literal", "value": "Branche de repli : journalisation d'écart" }
+          },
+          "timeout_seconds": 30,
+          "max_attempts": 1,
+          "retry_policy": "never"
+        }
+      },
+      {
+        "id": "seal_receipt",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Clôture du run avec reçu" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      }
+    ]
+  },
+  "completion": {
+    "success_when": {
+      "op": "eq",
+      "path": "/results/seq_root/status",
+      "value": "succeeded"
+    }
+  }
+}
