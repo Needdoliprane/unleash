@@ -328,13 +328,38 @@ export async function startFixtureModelServer(): Promise<FixtureModelServerHandl
   }
 
   const fixtureMode = process.env.UNLEASH_E2E_FIXTURE_MODE?.trim() ?? "auto";
-  const unleashdContainer =
-    process.env.UNLEASH_E2E_UNLEASHD_CONTAINER?.trim() || DEFAULT_UNLEASHD_CONTAINER;
+  const targetBaseUrl =
+    process.env.UNLEASH_E2E_BASE_URL?.trim() || "https://unleash.ovpt.localhost:17432";
+  let targetHostname = "unleash.ovpt.localhost";
+  let targetPort = "";
+  try {
+    const parsed = new URL(targetBaseUrl);
+    targetHostname = parsed.hostname.toLowerCase();
+    targetPort = parsed.port;
+  } catch {
+    targetHostname = "unleash.ovpt.localhost";
+  }
+  const explicitContainer = process.env.UNLEASH_E2E_UNLEASHD_CONTAINER?.trim();
+  const inferredContainer =
+    targetHostname === "unleash-a.ovpt.localhost" || targetPort === "17434"
+      ? "unleash-ovtp-ops-tenants-unleashd-a-1"
+      : targetHostname === "unleash-b.ovpt.localhost" || targetPort === "17435"
+        ? "unleash-ovtp-ops-tenants-unleashd-b-1"
+        : DEFAULT_UNLEASHD_CONTAINER;
+  const unleashdContainer = explicitContainer || inferredContainer;
+  const isOvptDockerTarget =
+    Boolean(explicitContainer) ||
+    targetHostname.endsWith(".ovpt.localhost") ||
+    ((targetHostname === "localhost" || targetHostname === "127.0.0.1") &&
+      (targetPort === "17432" || targetPort === "17434" || targetPort === "17435"));
   let daemonReachableBaseUrl = hostBaseUrl;
   let mode: FixtureModelServerHandle["mode"] = "host-loopback";
   let sidecarStarted = false;
 
-  if (fixtureMode !== "host" && isDockerUnleashdNetworkNone(unleashdContainer)) {
+  if (
+    (fixtureMode === "docker" || (fixtureMode !== "host" && isOvptDockerTarget)) &&
+    isDockerUnleashdNetworkNone(unleashdContainer)
+  ) {
     // Choose a deterministic high loopback port inside unleashd's isolated network_mode=none netns.
     const dockerPort = 18_434;
     daemonReachableBaseUrl = startDockerLoopbackFixture(unleashdContainer, dockerPort);
