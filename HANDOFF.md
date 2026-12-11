@@ -4,14 +4,18 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-11T20:31:26+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-11T21:20:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (après intégration `--no-ff` de `goal/g0035-claude-audit-vague-0-1` depuis `dev@56949026` et retrait du worktree `.claude/worktrees/g0035-claude-audit-vague-0-1`, `main` intouché)
+- **Branche active** : `dev` (après intégration `--no-ff` de `goal/g0035-claude-audit-vague-0-1` et `goal/g0035-linux-ci-fix`, `main` intouché)
 - **SHA Git de départ (`g0035-claude-audit-vague-0-1`)** : `56949026`
-- **SHA Git courant** : `56949026` + commit/fusion Phase A (`g0035-claude-audit-remediation`, Vague 0 + Vague 1 `[DONE]`)
+- **SHA Git courant** : `f21f8db4` + correctif CI Linux (`use_native_security_framework` sous `#[cfg(target_os = "macos")]`)
 - **État `git status`** : propre hors résidus gitignored préexistants (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0u. **`2026-12-11T21:20:00+01:00` — `[DONE]` Correctif CI Linux `Rust (ubuntu-latest)` post-push `dev@f21f8db4` (`goal/g0035-linux-ci-fix`)** :
+    - Le contrôle CI `dev` (`48860738859`, job `Rust (ubuntu-latest)`) a signalé `error: field use_native_security_framework is never read` (`-D dead-code`) dans `crates/unleash-platform/src/keyring.rs:483` (`AUD-UNL-015`). Les jobs `Dossier de conception`, `GUI Renderer (React/TypeScript)` et `Dépendances (cargo-deny)` sont passés `success`.
+    - Placement du champ `use_native_security_framework` et de ses affectations sous `#[cfg(target_os = "macos")]` dans `crates/unleash-platform/src/keyring.rs`, vérifié par `cargo fmt --all -- --check`, `cargo clippy -p unleash-platform --all-targets --all-features --locked -- -D warnings`, `cargo test -p unleash-platform --all-features --locked -- --test-threads=4` et `design-package/validate.py .` (`0 errors`), puis fusion `--no-ff` sur `dev` et push `origin/dev`.
 
 0t. **`2026-12-11T20:31:26+01:00` — `[DONE]` Vague 1 & clôture Phase A (`g0035-claude-audit-remediation` — Vague 0 + Vague 1)** :
     - **Vague 1 (8/8 terminés et testés en RED → GREEN)** :
