@@ -1073,3 +1073,464 @@ async fn completed_backup_is_distinguished_from_unknown_broker_observation() {
     assert!(result.result["manifest"].is_object());
     restarted.shutdown_graceful("test").await.unwrap();
 }
+
+#[tokio::test]
+async fn request_backup_guardport_require_approval_resolves_after_approval() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use unleash_action_broker::{GUARD_PORT_PROTOCOL_VERSION, GuardConstraint};
+    use unleash_guard_adapter::wire::{
+        GuardEvaluateResponse, GuardEvaluateResponseV1_1, GuardHealthResponse, ReasonEntryV1_1,
+        WireCapabilitiesResponse, WireGuardDecision, WireHealthStatus,
+    };
+    use unleash_guard_adapter::{
+        APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, DEFAULT_CONTRACT_VERSION,
+    };
+
+    let require_approval_mode = Arc::new(AtomicBool::new(true));
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guard_addr = listener.local_addr().unwrap();
+
+    let mode_srv = Arc::clone(&require_approval_mode);
+    let shut_srv = Arc::clone(&shutdown);
+    tokio::spawn(async move {
+        let mut seq_counter: u64 = 0;
+        loop {
+            tokio::select! {
+                () = shut_srv.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    seq_counter = seq_counter.saturating_add(1);
+                    let seq = seq_counter;
+                    let mode_conn = Arc::clone(&mode_srv);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buf = [0_u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0_usize;
+                        loop {
+                            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                                Ok(Ok(n)) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if header_end.is_none()
+                                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                        let head = String::from_utf8_lossy(&raw[..pos]);
+                                        content_len = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                    }
+                                    if let Some(end) = header_end
+                                        && raw.len() >= end + content_len
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let Some(end) = header_end else { return; };
+                        let head_str = String::from_utf8_lossy(&raw[..end - 4]);
+                        let req_line = head_str.lines().next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let body_end = (end + content_len).min(raw.len());
+                        let body_bytes = &raw[end..body_end];
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+
+                        let (status, resp_json) = match (method, path) {
+                            ("GET", "/v1/capabilities") => {
+                                let caps = WireCapabilitiesResponse {
+                                    schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
+                                    contract_versions: vec![
+                                        String::from(DEFAULT_CONTRACT_VERSION),
+                                        String::from(CONTRACT_VERSION_V1_1),
+                                    ],
+                                    mapping_profiles: vec![String::from(APPROVAL_V1_PROFILE_ID)],
+                                    default_mapping_profile: String::from(APPROVAL_V1_PROFILE_ID),
+                                    supports_revocation: true,
+                                    supports_suspend_resume: false,
+                                    supports_execute_authorized_action: false,
+                                    supports_remote_approval: true,
+                                    supports_remote_policy_write: false,
+                                    supports_policy_summary: true,
+                                    supports_audit_reference: true,
+                                    supported_obligations: Vec::new(),
+                                    supported_effect_classes: vec![
+                                        String::from("local_write"),
+                                        String::from("process_exec"),
+                                        String::from("network_egress"),
+                                    ],
+                                    max_timeout_ms: 60_000,
+                                    recommended_timeout_ms: 5_000,
+                                    checked_at_ms: now_ms,
+                                    signature_sha256: None,
+                                };
+                                ("200 OK", serde_json::to_string(&caps).unwrap())
+                            }
+                            ("GET", "/v1/health") => {
+                                let health = GuardHealthResponse {
+                                    schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    status: WireHealthStatus::Healthy,
+                                    contract_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    policy_version: String::from("1"),
+                                    checked_at_ms: now_ms,
+                                    signature_sha256: None,
+                                };
+                                ("200 OK", serde_json::to_string(&health).unwrap())
+                            }
+                            ("POST", "/v1/evaluate") => {
+                                let req_val: serde_json::Value =
+                                    serde_json::from_slice(body_bytes).unwrap();
+                                let schema_ver = req_val["schema_version"]
+                                    .as_str()
+                                    .unwrap_or(DEFAULT_CONTRACT_VERSION);
+                                let req_id = req_val["request_id"].as_str().unwrap().to_owned();
+                                let intent_digest =
+                                    req_val["intent_digest"].as_str().unwrap().to_owned();
+                                let tenant_id = req_val["tenant_id"]
+                                    .as_str()
+                                    .unwrap_or("local")
+                                    .to_owned();
+                                let subject_key = req_val["subject"]["principal_id"]
+                                    .as_str()
+                                    .unwrap_or("local-user")
+                                    .to_owned();
+                                let guard_eval_id = format!("guard-eval-{seq}");
+                                let require_approval = mode_conn.load(Ordering::SeqCst);
+                                let constraints = if require_approval {
+                                    let approval_request_id = format!("apr_backup_{seq}");
+                                    let mut params = BTreeMap::new();
+                                    params.insert(
+                                        String::from("profile"),
+                                        String::from(APPROVAL_V1_PROFILE_ID),
+                                    );
+                                    params.insert(
+                                        String::from("approval_request_id"),
+                                        approval_request_id.clone(),
+                                    );
+                                    params.insert(String::from("approval_digest"), intent_digest);
+                                    params.insert(
+                                        String::from("evaluation_id"),
+                                        guard_eval_id.clone(),
+                                    );
+                                    params.insert(String::from("tenant_id"), tenant_id);
+                                    params.insert(String::from("subject_key"), subject_key);
+                                    params.insert(
+                                        String::from("expires_at_ms"),
+                                        (now_ms + 300_000).to_string(),
+                                    );
+                                    vec![GuardConstraint {
+                                        constraint_id: approval_request_id,
+                                        kind: String::from("unleash.approval_v1.request"),
+                                        parameters: params,
+                                        contradiction_group: None,
+                                        continuous: false,
+                                    }]
+                                } else {
+                                    Vec::new()
+                                };
+                                let (decision, reason_code, reason_message) = if require_approval {
+                                    (
+                                        WireGuardDecision::RequireApproval,
+                                        String::from("POLICY_APPROVAL_REQUIRED"),
+                                        String::from(
+                                            "Approbation humaine requise pour sauvegarde",
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        WireGuardDecision::Allow,
+                                        String::from("ALLOW"),
+                                        String::from("Sauvegarde approuvée"),
+                                    )
+                                };
+                                let payload_str = if schema_ver == CONTRACT_VERSION_V1_1 {
+                                    let auth_eval_id = req_val["authorization_evaluation_id"]
+                                        .as_str()
+                                        .unwrap_or(&guard_eval_id)
+                                        .to_owned();
+                                    let resp = GuardEvaluateResponseV1_1 {
+                                        schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                        request_id: req_id,
+                                        authorization_evaluation_id: auth_eval_id,
+                                        decision,
+                                        evaluation_id: guard_eval_id,
+                                        policy_version: String::from("1"),
+                                        policy_revision: 1,
+                                        reason_code: reason_code.clone(),
+                                        reason_message: reason_message.clone(),
+                                        reasons: vec![ReasonEntryV1_1 {
+                                            code: reason_code,
+                                            message: reason_message,
+                                            source: String::from("policy"),
+                                        }],
+                                        expires_at_ms: Some(now_ms + 300_000),
+                                        constraints,
+                                        audit_ref: format!("audit:backup:{seq}"),
+                                        request_hash: format!("sha256:{}", "a".repeat(64)),
+                                        signature_sha256: None,
+                                    };
+                                    serde_json::to_string(&resp).unwrap()
+                                } else {
+                                    let resp = GuardEvaluateResponse {
+                                        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                        request_id: req_id,
+                                        decision,
+                                        evaluation_id: guard_eval_id,
+                                        policy_version: String::from("1"),
+                                        reason_code,
+                                        reason_message,
+                                        expires_at_ms: Some(now_ms + 300_000),
+                                        constraints,
+                                        signature_sha256: None,
+                                    };
+                                    serde_json::to_string(&resp).unwrap()
+                                };
+                                ("200 OK", payload_str)
+                            }
+                            _ => ("404 Not Found", String::from("{}")),
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                            resp_json.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let rdv = local_test_dir("m1-backup-approval-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("m1-backup-approval-data").unwrap();
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        allow_loopback_http_guard: true,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu");
+    };
+
+    let mut admin = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "backup-guard-approval-test",
+    ))
+    .await
+    .unwrap();
+    let auth_gen = admin.hello().authority_generation;
+
+    let guard_cfg_rcpt = admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xD101),
+            command_id: CommandId::from_u128(0xD101),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth_gen.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ConfigureGuard".into(),
+            payload: json!({
+                "config": {
+                    "config_id": "default",
+                    "guard_mode": "guard_required",
+                    "endpoint": format!("http://{guard_addr}"),
+                    "transport": "https_tls",
+                    "secret_ref_id": null,
+                    "evaluate_timeout_ms": 5000,
+                    "health_check_interval_s": 30,
+                    "decision_cache_max_age_s": 0,
+                    "fallback_policy_ref": null,
+                    "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+                    "reason": "require approval for RequestBackup regression"
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard_cfg_rcpt.state,
+        ReceiptState::Accepted | ReceiptState::Completed
+    ));
+
+    let health_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let h = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xD102),
+                query_type: "ReadGuardHealth".into(),
+                project_id: None,
+                payload: Map::new(),
+            })
+            .await
+            .unwrap();
+        if h.result["health_status"] == "healthy" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < health_deadline,
+            "ReadGuardHealth non healthy: {:?}",
+            h.result
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let backup_id = uuid::Uuid::from_u128(0xD200);
+    let req_rcpt = admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xD201),
+            command_id: CommandId::from_u128(0xD201),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: backup_id,
+            expected_revision: Revision::INITIAL,
+            command_type: "RequestBackup".into(),
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(req_rcpt.state, ReceiptState::Accepted);
+
+    // Phase 1: GuardPort returns RequireApproval -> backup stays Claimed with action_state = approval_required.
+    let phase1_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (action_id, approval_scope, payload_hash, action_rev) = loop {
+        let manifest = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xD202),
+                query_type: "GetBackupManifest".into(),
+                project_id: None,
+                payload: json!({ "backup_id": backup_id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .unwrap();
+        let rec = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xD203),
+                query_type: "InspectRecovery".into(),
+                project_id: None,
+                payload: Map::new(),
+            })
+            .await
+            .unwrap();
+        if manifest.result["state"] == "claimed"
+            && manifest.result["action_state"] == "approval_required"
+            && let Some(items) = rec.result["items"]
+                .as_array()
+                .or_else(|| rec.result["pending_unknown_actions"].as_array())
+            && let Some(item) = items
+                .iter()
+                .find(|entry| entry["state"] == "approval_required")
+        {
+            break (
+                item["action_id"].as_str().unwrap().to_owned(),
+                item["approval_scope"]
+                    .as_str()
+                    .or_else(|| item["scope_key"].as_str())
+                    .unwrap()
+                    .to_owned(),
+                item["payload_hash"].as_str().unwrap().to_owned(),
+                u64::try_from(item["revision"].as_i64().unwrap()).unwrap(),
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < phase1_deadline,
+            "RequestBackup did not reach approval_required: manifest={:?} recovery={:?}",
+            manifest.result,
+            rec.result
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Phase 2: Switch GuardPort to Allow, approve via ResolveActionApproval, verify backup completes cleanly!
+    require_approval_mode.store(false, Ordering::SeqCst);
+    let aid_parsed: unleash_domain::ActionId = action_id.parse().unwrap();
+    let approve_rcpt = admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xD204),
+            command_id: CommandId::from_u128(0xD204),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: aid_parsed.as_uuid(),
+            expected_revision: Revision::new(action_rev),
+            command_type: "ResolveActionApproval".into(),
+            payload: json!({
+                "action_id": aid_parsed,
+                "approval_scope": approval_scope,
+                "payload_digest": payload_hash,
+                "decision": "approve",
+                "reason": "opérateur approuve la sauvegarde GuardPort"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(approve_rcpt.state, ReceiptState::Completed);
+
+    let phase2_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let manifest = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xD205),
+                query_type: "GetBackupManifest".into(),
+                project_id: None,
+                payload: json!({ "backup_id": backup_id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .unwrap();
+        if manifest.result["state"] == "completed"
+            && manifest.result["action_state"] == "observed_success"
+        {
+            assert_eq!(manifest.result["lineage_status"], "current");
+            assert!(manifest.result["manifest"].is_object());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < phase2_deadline,
+            "approved backup did not complete: {:?}",
+            manifest.result
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    shutdown.notify_waiters();
+    drop(admin);
+    handle.shutdown_graceful("test").await.unwrap();
+}

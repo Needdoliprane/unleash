@@ -160,6 +160,20 @@ export function DiffAndReportPanel({
       return;
     }
 
+    const supportsConstructableShadow =
+      typeof container.attachShadow === "function" &&
+      typeof CSSStyleSheet !== "undefined" &&
+      "adoptedStyleSheets" in Document.prototype;
+    let hostRoot: ShadowRoot | null = null;
+    let mountParent: HTMLElement = container;
+    if (supportsConstructableShadow) {
+      const shadow = container.shadowRoot ?? container.attachShadow({ mode: "open" });
+      const inner = document.createElement("div");
+      shadow.replaceChildren(inner);
+      hostRoot = shadow;
+      mountParent = inner;
+    }
+
     const view = new MergeView({
       a: {
         doc: diff.originalText,
@@ -177,11 +191,15 @@ export function DiffAndReportPanel({
           EditorView.contentAttributes.of({ "aria-label": "Révision cible du diff" }),
         ],
       },
-      parent: container,
+      parent: mountParent,
+      ...(hostRoot ? { root: hostRoot } : {}),
     });
 
     return () => {
       view.destroy();
+      if (hostRoot) {
+        hostRoot.replaceChildren();
+      }
     };
   }, [diff, mode]);
 

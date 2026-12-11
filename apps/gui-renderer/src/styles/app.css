@@ -2166,3 +2166,46 @@ time,
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
 }
+
+.unleash-demo-cursor-dot {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.85);
+  border: 2px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    0 0 0 3px rgba(37, 99, 235, 0.25),
+    0 4px 10px rgba(15, 23, 42, 0.25);
+  pointer-events: none;
+  z-index: 2147483647;
+  transform: translate3d(-100px, -100px, 0);
+  transition: transform 90ms ease-out;
+}
+
+.unleash-demo-click-ring {
+  position: fixed;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  border-radius: 999px;
+  border: 2px solid rgba(37, 99, 235, 0.9);
+  background: rgba(37, 99, 235, 0.14);
+  pointer-events: none;
+  z-index: 2147483646;
+  animation: unleash-demo-ripple 480ms ease-out forwards;
+}
+
+@keyframes unleash-demo-ripple {
+  from {
+    transform: scale(0.5);
+    opacity: 0.95;
+  }
+  to {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}

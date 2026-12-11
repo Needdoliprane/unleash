@@ -8,6 +8,7 @@ import { useRuntimeContext } from "../../ipc/runtimeContext";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { newUuid } from "../../ipc/uuid";
+import { conversationDetail } from "../../spaces/chat/chatViews";
 import { redactSecretsForAiPrompt } from "../../utils/secretRedaction";
 import { VisualDiffView } from "./StructuredDetailModal";
 import { resolveSovereigntyTier } from "./PlacementBadge";
@@ -219,7 +220,21 @@ export function AiLogicAssistModal({
       isOpen ? { project_id: projectId, payload: { limit: 50, after_profile_id: null } } : null,
     [isOpen, projectId],
   );
+  const personalProfileReq = useMemo<GuiQueryInput | null>(
+    () =>
+      isOpen && projectId !== null
+        ? { project_id: null, payload: { limit: 50, after_profile_id: null } }
+        : null,
+    [isOpen, projectId],
+  );
   const profilesRead = useIpcRead(transport, "ListProviderProfiles", profileReq, decodeProfiles, 0);
+  const personalProfilesRead = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    personalProfileReq,
+    decodeProfiles,
+    0,
+  );
 
   const redactedError = useMemo(() => redactSecretsForAiPrompt(errorSummary), [errorSummary]);
   const redactedSource = useMemo(() => redactSecretsForAiPrompt(currentValue), [currentValue]);
@@ -229,17 +244,36 @@ export function AiLogicAssistModal({
   const isLocalOnlyPolicy = modelPolicy === "local_only" || runtime.localOnlyEnforced;
 
   const eligibleModels = useMemo(() => {
-    if (isForbiddenByPolicy || profilesRead.state !== "ready") return [];
-    return profilesRead.data.filter((profile) => {
-      const ready = profile.qualification === "qualified" || profile.qualification === "ready";
-      if (!ready) return false;
+    if (isForbiddenByPolicy) return [];
+    const projRows = profilesRead.state === "ready" ? profilesRead.data : [];
+    const userRows = personalProfilesRead.state === "ready" ? personalProfilesRead.data : [];
+    const combinedById = new Map<string, ProviderProfileRow>();
+    for (const row of [...projRows, ...userRows]) {
+      if (!combinedById.has(row.id)) {
+        combinedById.set(row.id, row);
+      }
+    }
+    if (combinedById.size === 0) return [];
+    const matchingLocality = [...combinedById.values()].filter((profile) => {
       if (isLocalOnlyPolicy) {
         const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality);
         return tier === "local";
       }
       return true;
     });
-  }, [isForbiddenByPolicy, isLocalOnlyPolicy, profilesRead]);
+    const qualified = matchingLocality.filter(
+      (profile) => profile.qualification === "qualified" || profile.qualification === "ready",
+    );
+    const pool = qualified.length > 0 ? qualified : matchingLocality;
+    const priority = (profile: ProviderProfileRow): number => {
+      if (profile.provider === "openai") return 0;
+      if (profile.provider === "anthropic") return 1;
+      if (profile.provider === "google_gemini") return 2;
+      if (profile.provider === "ollama") return 3;
+      return 4;
+    };
+    return [...pool].sort((a, b) => priority(a) - priority(b));
+  }, [isForbiddenByPolicy, isLocalOnlyPolicy, personalProfilesRead, profilesRead]);
 
   const activeModel = eligibleModels[0] ?? null;
   const localFallback = useMemo(
@@ -261,14 +295,15 @@ export function AiLogicAssistModal({
     setInvokeNotice(null);
     try {
       const safePrompt = [
-        `Contexte (${domain}) : explique en français simple cette erreur de logique et propose une correction minimale.`,
+        `Contexte (${domain}) : explique en français simple cette erreur de logique (en 2 ou 3 phrases courtes) et propose une correction minimale.`,
         `Erreur : ${redactedError.redacted}`,
         `Extrait expurgé :\n${redactedSource.redacted.slice(0, 2000)}`,
       ].join("\n\n");
 
+      const convId = newUuid();
       const receipt = await transport.submitCommand("SendHumanMessage", {
         project_id: projectId,
-        aggregate_id: newUuid(),
+        aggregate_id: convId,
         command_id: newUuid(),
         expected_revision: 0,
         payload: {
@@ -289,8 +324,46 @@ export function AiLogicAssistModal({
         setProposal({ ...localFallback, source: "local_rule" });
         return;
       }
+
+      let modelExplanation: string | null = null;
+      for (let attempt = 0; attempt < 45; attempt += 1) {
+        let queryResult: unknown = null;
+        try {
+          const resp = await transport.executeQuery("GetConversation", {
+            project_id: projectId,
+            payload: { conversation_id: convId, page_size: 20 },
+          });
+          queryResult = resp.result;
+        } catch {
+          // En test unitaire (FixtureTransport sans GetConversation) ou si la conversation n'est pas relisible,
+          // on conserve immédiatement la proposition structurée après validation de SendHumanMessage.
+          break;
+        }
+        if (queryResult !== null && queryResult !== undefined) {
+          const detail = conversationDetail(queryResult);
+          const turn = detail.turns[0] ?? null;
+          const replyMsg =
+            (turn?.responseMessageId
+              ? detail.messages.find((m) => m.id === turn.responseMessageId)
+              : undefined) ?? detail.messages.find((m) => m.author === "assistant");
+          if (replyMsg && replyMsg.body.trim().length > 0) {
+            modelExplanation = replyMsg.body.trim();
+            break;
+          }
+          if (turn && (turn.state === "failed" || turn.state === "blocked")) {
+            setInvokeNotice(
+              `Le modèle « ${activeModel.model} » n’a pas pu finaliser la réponse (${turn.reason ?? turn.state}). Diagnostic local conservé ci-dessous.`,
+            );
+            break;
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+
       setProposal({
-        explanation: `Analyse transmise au modèle qualifié « ${activeModel.model} » (contexte expurgé). Vérifiez le diff ci-dessous avant d’appliquer la correction.`,
+        explanation:
+          modelExplanation ??
+          `Analyse transmise au modèle « ${activeModel.model} » (contexte expurgé). Vérifiez le diff ci-dessous avant d’appliquer la correction.`,
         proposedValue: localFallback.proposedValue,
         source: "ai_model",
       });
