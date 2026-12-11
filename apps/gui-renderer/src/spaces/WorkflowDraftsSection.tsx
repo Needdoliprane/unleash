@@ -15,6 +15,12 @@ import {
 import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
 import { VisualWorkflowEditor } from "../components/workflows/VisualWorkflowEditor";
 import { decodeWorkflowActionCatalogue } from "../components/workflows/visualWorkflowEditorModel";
+import { WorkflowScaleWorkbench } from "../components/workflows/WorkflowScaleWorkbench";
+import { WorkflowTierGallery } from "../components/workflows/WorkflowTierGallery";
+import {
+  buildWorkflowTierSource,
+  type WorkflowTierPresetSpec,
+} from "../components/workflows/workflowTierPresets";
 import {
   parseWorkflowSource,
   workflowLabel,
@@ -244,6 +250,8 @@ export function WorkflowDraftsSection({
   const handledIntent = useRef<string | null>(null);
   const [stage, setStage] = useState<DraftStage>("goal");
   const [draftId, setDraftId] = useState(() => newUuid());
+  const latestDraftIdRef = useRef(draftId);
+  latestDraftIdRef.current = draftId;
   const [draftReadBusy, setDraftReadBusy] = useState(false);
   const [draftReadError, setDraftReadError] = useState<string | null>(null);
   const [conflictedSource, setConflictedSource] = useState<string | null>(null);
@@ -256,7 +264,13 @@ export function WorkflowDraftsSection({
   const expert = useRef<HTMLDetailsElement>(null);
   const sourceEditor = useRef<HTMLTextAreaElement>(null);
   const [draftRevision, setDraftRevision] = useState<number>(0);
+  const latestRevisionRef = useRef<number>(0);
+  latestRevisionRef.current = draftRevision;
   const draftEpoch = useRef(0);
+  const pendingValidateAfterSaveRef = useRef(false);
+  const [dryRunVisible, setDryRunVisible] = useState(false);
+  const [dryRunMissingProjectError, setDryRunMissingProjectError] = useState<string | null>(null);
+  const [selectedEditorPath, setSelectedEditorPath] = useState<string | null>(null);
   const [validationReportId, setValidationReportId] = useState("");
   const [normalizedDigest, setNormalizedDigest] = useState("");
   const [workflowId, setWorkflowId] = useState("wf.sample");
@@ -343,20 +357,25 @@ export function WorkflowDraftsSection({
     setValidationReadNotice(null);
     setSimulationView(null);
     setSimulationReadError(null);
+    setDryRunVisible(false);
+    setDryRunMissingProjectError(null);
     setPublished(false);
   };
 
   function resetDraft() {
     setStage("goal");
     setDraftId(newUuid());
+    latestRevisionRef.current = 0;
     setDraftRevision(0);
     setDraftSource(DEFAULT_WORKFLOW_DRAFT_SOURCE);
     setWorkflowId("wf.sample");
     setExpectedPrevVersion(0);
     setDirty(false);
+    setSelectedEditorPath(null);
     setDraftReadError(null);
     setConflictedSource(null);
     setIntentSource(null);
+    pendingValidateAfterSaveRef.current = false;
     clearValidation();
   }
 
@@ -384,11 +403,13 @@ export function WorkflowDraftsSection({
       }
       const source = parseWorkflowSource(row.text);
       setDraftId(target);
+      latestRevisionRef.current = latestRevision;
       setDraftRevision(latestRevision);
       setDraftSource(row.text);
       setWorkflowId(readString(source ?? {}, "workflow_id"));
       setExpectedPrevVersion(Math.max(0, readNumber(source ?? {}, "version", 1) - 1));
       setDirty(false);
+      setSelectedEditorPath(null);
       clearValidation();
       setStage("graph");
     } catch (error) {
@@ -414,10 +435,15 @@ export function WorkflowDraftsSection({
         op === "NormalizeWorkflowDraft"
       ) {
         const rev = receipt.new_revision > 0 ? receipt.new_revision : 1;
+        latestRevisionRef.current = rev;
         setDraftRevision(rev);
         setDirty(false);
+        const keepDryRun = pendingValidateAfterSaveRef.current;
         clearValidation();
-        if (op === "NormalizeWorkflowDraft") void loadDraft(draftId, rev);
+        if (keepDryRun) setDryRunVisible(true);
+        if (op === "NormalizeWorkflowDraft") {
+          void loadDraft(draftId, rev);
+        }
       } else if (op === "ValidateWorkflowDraft") {
         const validationEpoch = ++draftEpoch.current;
         const refId = receipt.result_ref?.startsWith("workflow-validation:")
@@ -442,8 +468,8 @@ export function WorkflowDraftsSection({
                 const report = asRecord(resp.result);
                 if (
                   report.project_id !== activeProject ||
-                  report.draft_id !== draftId ||
-                  report.draft_revision !== draftRevision ||
+                  report.draft_id !== latestDraftIdRef.current ||
+                  report.draft_revision !== latestRevisionRef.current ||
                   report.validation_report_id !== reportId
                 ) {
                   throw new Error("Le rapport ne correspond pas à la révision du brouillon.");
@@ -598,13 +624,119 @@ export function WorkflowDraftsSection({
       setDraftSource(createdDraft.source);
       setWorkflowId(readString(source ?? {}, "workflow_id", "wf.sample"));
       setExpectedPrevVersion(Math.max(0, readNumber(source ?? {}, "version", 1) - 1));
+      latestRevisionRef.current = 1;
       setDraftRevision(1);
       setDirty(false);
+      setSelectedEditorPath(null);
       clearValidation();
       setStage("graph");
       setAttempt((n) => n + 1);
     }
   }, [createdDraft]);
+
+  function activateDraftSource(
+    nextSource: string,
+    options?: { readonly validateOnCreate?: boolean },
+  ) {
+    const parsed = parseWorkflowSource(nextSource);
+    const nextWorkflowId = readString(parsed ?? {}, "workflow_id", "wf.sample");
+    const publishedVersion = workflowRows
+      .filter((row) => row.id === nextWorkflowId)
+      .reduce((max, row) => Math.max(max, row.version), 0);
+    const freshDraftId = newUuid();
+    latestDraftIdRef.current = freshDraftId;
+    setDraftId(freshDraftId);
+    setDraftSource(nextSource);
+    setWorkflowId(nextWorkflowId);
+    setExpectedPrevVersion(publishedVersion);
+    latestRevisionRef.current = 0;
+    setDraftRevision(0);
+    setDirty(!activeProject);
+    setSelectedEditorPath(null);
+    setDraftReadError(null);
+    setConflictedSource(null);
+    clearValidation();
+    setStage("graph");
+    if (activeProject && !blockingCommand && !draftReadBusy) {
+      const validateOnCreate = Boolean(options?.validateOnCreate);
+      pendingValidateAfterSaveRef.current = validateOnCreate;
+      if (validateOnCreate) setDryRunVisible(true);
+      void cmd
+        .submit("CreateWorkflowDraft", {
+          projectId: activeProject,
+          aggregateId: freshDraftId,
+          expectedRevision: 0,
+          payload: { source: { kind: "text", text: nextSource } },
+        })
+        .then((created) => {
+          pendingValidateAfterSaveRef.current = false;
+          if (!created || !validateOnCreate) return;
+          void cmd.submit("ValidateWorkflowDraft", {
+            projectId: activeProject,
+            aggregateId: newUuid(),
+            expectedRevision: 0,
+            payload: {
+              draft_id: freshDraftId,
+              draft_revision: latestRevisionRef.current,
+              catalogue_snapshot_ref: null,
+            },
+          });
+        });
+    }
+  }
+
+  function loadTierPreset(preset: WorkflowTierPresetSpec) {
+    const nextSource = buildWorkflowTierSource(preset);
+    activateDraftSource(nextSource);
+  }
+
+  function handleImportWorkflowJson(formattedJson: string) {
+    activateDraftSource(formattedJson, { validateOnCreate: true });
+  }
+
+  async function handleDryRun() {
+    if (!activeProject) {
+      setDryRunMissingProjectError(
+        "Sélectionnez un projet pour exécuter la simulation Dry-Run côté service.",
+      );
+      return;
+    }
+    if (blockingCommand || draftReadBusy) return;
+    setDryRunMissingProjectError(null);
+    setDryRunVisible(true);
+    const targetDraftId = latestDraftIdRef.current;
+    if (latestRevisionRef.current < 1) {
+      pendingValidateAfterSaveRef.current = true;
+      const saved = await cmd.submit("CreateWorkflowDraft", {
+        projectId: activeProject,
+        aggregateId: targetDraftId,
+        expectedRevision: 0,
+        payload: { source: { kind: "text", text: draftSource } },
+      });
+      pendingValidateAfterSaveRef.current = false;
+      if (!saved) return;
+    } else if (dirty) {
+      pendingValidateAfterSaveRef.current = true;
+      const saved = await cmd.submit("SaveWorkflowDraft", {
+        projectId: activeProject,
+        aggregateId: targetDraftId,
+        expectedRevision: latestRevisionRef.current,
+        payload: { text: draftSource },
+      });
+      pendingValidateAfterSaveRef.current = false;
+      if (!saved) return;
+    }
+    await cmd.submit("ValidateWorkflowDraft", {
+      projectId: activeProject,
+      aggregateId: newUuid(),
+      expectedRevision: 0,
+      payload: {
+        draft_id: targetDraftId,
+        draft_revision: latestRevisionRef.current,
+        catalogue_snapshot_ref: null,
+      },
+    });
+  }
 
   function exportDraftMarkdown() {
     const title = readString(definition ?? {}, "name", workflowLabel(workflowId));
@@ -648,10 +780,13 @@ export function WorkflowDraftsSection({
       );
     }
     const cloneId = newUuid();
+    latestDraftIdRef.current = cloneId;
+    latestRevisionRef.current = 0;
     setDraftId(cloneId);
     setDraftSource(nextSource);
     setDraftRevision(0);
     setDirty(false);
+    setSelectedEditorPath(null);
     clearValidation();
     void cmd.submit("CreateWorkflowDraft", {
       projectId: activeProject,
@@ -779,67 +914,85 @@ export function WorkflowDraftsSection({
         </div>
       ) : null}
       {stage === "goal" ? (
-        <form
-          className="workflow-intent"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!canCreateIntent || !activeProject) return;
-            void cmd.submit("DraftWorkflowFromIntent", {
-              projectId: activeProject,
-              aggregateId: draftId,
-              payload: { intent_text: intent.trim(), target_workflow_id: `wf.intent.${draftId}` },
-            });
-          }}
-        >
-          {intentSource ? (
-            <details className="q20-tech-details">
-              <summary>Intention issue d’une réponse assistant</summary>
-              <p>
-                Message source · <code>{intentSource}</code>
-              </p>
-            </details>
-          ) : null}
-          <label className="space-field">
-            <span>Que voulez-vous automatiser ?</span>
-            <textarea
-              className="control-input"
-              rows={3}
-              value={intent}
-              placeholder="Décrivez le résultat attendu et les données de départ…"
-              onChange={(event) => {
-                setIntent(event.currentTarget.value);
-              }}
-            />
-          </label>
-          <div
-            className="workflow-intent-suggestions"
-            role="group"
-            aria-label="Exemples d’objectifs"
+        <div className="space-stack">
+          <WorkflowTierGallery
+            onLoadPreset={loadTierPreset}
+            disabled={draftReadBusy || blockingCommand}
+            activeWorkflowId={workflowId}
+          />
+          <form
+            className="workflow-intent"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!canCreateIntent || !activeProject) return;
+              void cmd.submit("DraftWorkflowFromIntent", {
+                projectId: activeProject,
+                aggregateId: draftId,
+                payload: {
+                  intent_text: intent.trim(),
+                  target_workflow_id: `wf.intent.${draftId}`,
+                },
+              });
+            }}
           >
-            {INTENT_SUGGESTIONS.map((suggestion) => (
-              <Button
-                key={suggestion}
-                className="control-button"
-                type="button"
-                onPress={() => {
-                  setIntent(suggestion);
+            {intentSource ? (
+              <details className="q20-tech-details">
+                <summary>Intention issue d’une réponse assistant</summary>
+                <p>
+                  Message source · <code>{intentSource}</code>
+                </p>
+              </details>
+            ) : null}
+            <label className="space-field">
+              <span>Que voulez-vous automatiser ?</span>
+              <textarea
+                className="control-input"
+                rows={3}
+                value={intent}
+                placeholder="Décrivez le résultat attendu et les données de départ…"
+                onChange={(event) => {
+                  setIntent(event.currentTarget.value);
                 }}
-              >
-                {suggestion}
-              </Button>
-            ))}
-          </div>
-          <Button
-            className="control-button control-button-primary"
-            type="submit"
-            isDisabled={!canCreateIntent}
-            isPending={draftReadBusy || cmd.state.kind === "submitting"}
-          >
-            Créer le brouillon
-          </Button>
-        </form>
+              />
+            </label>
+            <div
+              className="workflow-intent-suggestions"
+              role="group"
+              aria-label="Exemples d’objectifs"
+            >
+              {INTENT_SUGGESTIONS.map((suggestion) => (
+                <Button
+                  key={suggestion}
+                  className="control-button"
+                  type="button"
+                  onPress={() => {
+                    setIntent(suggestion);
+                  }}
+                >
+                  {suggestion}
+                </Button>
+              ))}
+            </div>
+            <Button
+              className="control-button control-button-primary"
+              type="submit"
+              isDisabled={!canCreateIntent}
+              isPending={draftReadBusy || cmd.state.kind === "submitting"}
+            >
+              Créer le brouillon
+            </Button>
+          </form>
+        </div>
       ) : (
         <>
+          <details className="q20-tech-details wf-tier-switcher">
+            <summary>Charger un autre modèle prêt à l’emploi (4 paliers)</summary>
+            <WorkflowTierGallery
+              onLoadPreset={loadTierPreset}
+              disabled={draftReadBusy || blockingCommand}
+              activeWorkflowId={workflowId}
+            />
+          </details>
           <VisualWorkflowEditor
             key={draftId}
             source={draftSource}
@@ -849,10 +1002,57 @@ export function WorkflowDraftsSection({
             actionCatalogue={actionCatalogue ?? []}
             disabled={draftReadBusy || blockingCommand || stage !== "graph"}
             validated={validationPassed}
+            selectedPath={selectedEditorPath}
+            onSelectedPathChange={setSelectedEditorPath}
             onOpenAdvanced={() => {
               openEditor();
             }}
           />
+          {definition ? (
+            <WorkflowScaleWorkbench
+              definition={definition}
+              sourceText={draftSource}
+              onUpdateDocument={(nextDoc) => {
+                updateSource(JSON.stringify(nextDoc, null, 2));
+              }}
+              onCloneWorkflow={duplicateCurrentDraft}
+              onImportWorkflowJson={handleImportWorkflowJson}
+              onDryRun={() => {
+                void handleDryRun();
+              }}
+              onSelectStepOnGraph={(path) => {
+                setSelectedEditorPath(path);
+              }}
+              dryRunReport={
+                validationReport
+                  ? {
+                      status: validationReport.status === "valid" ? "valid" : "invalid",
+                      validationReportId: validationReport.validationReportId,
+                      normalizedDigest: validationReport.normalizedDigest,
+                      diagnostics: validationReport.diagnostics,
+                    }
+                  : null
+              }
+              dryRunPending={blockingCommand}
+              dryRunVisible={dryRunVisible}
+              validationStatusLabel={
+                validationPassed
+                  ? "Validé"
+                  : validationFailed
+                    ? "Correctifs requis"
+                    : dirty
+                      ? "Modifié (à revalider)"
+                      : "À vérifier"
+              }
+              disabled={draftReadBusy || blockingCommand || stage !== "graph"}
+              canEditProject={Boolean(activeProject)}
+            />
+          ) : null}
+          {dryRunMissingProjectError ? (
+            <p className="space-error-box" role="alert">
+              {dryRunMissingProjectError}
+            </p>
+          ) : null}
           {stage === "graph" ? (
             <div className="space-actions">
               {typeof definition?.name === "string" ? (

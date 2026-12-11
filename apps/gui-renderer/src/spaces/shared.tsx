@@ -391,6 +391,11 @@ export function formatEnumLabel(value: string): string {
     awaiting_human: "En attente d'intervention",
     awaiting_approval: "Validation humaine requise",
     cancel_requested: "Annulation demandée",
+    external_write: "Écriture externe",
+    local_write: "Écriture locale",
+    local_read: "Lecture locale",
+    process_exec: "Exécution de processus",
+    network_egress: "Sortie réseau",
   };
   return labels[value] ?? value.replace(/_/g, " ");
 }

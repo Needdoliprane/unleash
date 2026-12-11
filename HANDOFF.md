@@ -4,17 +4,21 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-11T09:46:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-11T10:30:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
 - **Branche active** : `goal/g0033-push-further-4-tiers-ux-review-and-demos` (worktree `.claude/worktrees/g0033-push-further-4-tiers-ux-review-and-demos`, base `dev@4741affb`, `main` intouché)
 - **SHA Git de départ (`g0033`)** : `4741affb`
-- **SHA Git courant** : `4741affb` + travaux `g0033` en cours (`Mission A & B DONE`, `Mission C EN COURS`)
+- **SHA Git courant** : `2a35fbd1` + travaux `g0033` en cours (`Mission A, B, C DONE`, `Mission D EN COURS`)
 - **État `git status`** : worktree isolé `.claude/worktrees/g0033-push-further-4-tiers-ux-review-and-demos` actif (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
 
-0i. **`2026-12-11T09:46:00+01:00` — `[EN COURS]` Goal `g0033` Mission C (Galerie presets 4 paliers, outils 26 étapes, Vitest & specs Playwright `level-1..level-4`)** :
-    - Ajout galerie 1-clic 4 paliers (Débutant 2 étapes, Pro conditionnel + outil, Avancé multi-branches, Config de l'Enfer 26 étapes), barre de recherche/filtre d'étapes, synthèse compacte, plier/déplier tout/unitaire, duplication & réordonnancement d'étape, clonage workflow, import/export JSON, Dry-Run pré-exécution, tests Vitest dédiés et 4 specs Playwright live (`gpt-4o-mini` & `claude-haiku-4-5-20251001`).
+0j. **`2026-12-11T10:30:00+01:00` — `[EN COURS]` Goal `g0033` Mission D (Bibliothèque vidéo 15/15 `/Volumes/Home/MacStudioData/demo/unleash/`, Zero-Leak, gates complètes & intégration `dev`)** :
+    - Lancement de la suite complète `./tools/e2e/run-demo-suite.sh --skip-build` (`level-1..level-4` + `01..11`), vérification `ffmpeg-mac`/EBML/`1440×900`, inspection captures, audit Zero-Leak, gates complètes (`Frontend`, `Rust`, `SPDX`, `tools`, `design-package`) et intégration `--no-ff` sur `dev`.
+0i. **`2026-12-11T10:30:00+01:00` — `[DONE]` Goal `g0033` Mission C (Galerie presets 4 paliers, outils 26 étapes, Vitest & specs Playwright `level-1..level-4`)** :
+    - Galerie 1-clic 4 paliers (`Débutant` 2 étapes, `Pro` conditionnel + outil, `Avancé` multi-branches, `Config de l'Enfer` 26 étapes) dans `WorkflowsSpace` et `WorkflowCreationWizard` (`WorkflowTierGallery.tsx`, `workflowTierPresets.ts`).
+    - Outils grande échelle (`WorkflowScaleWorkbench.tsx`, `WorkflowDraftsSection.tsx`, `markdownExport.ts`, `AiLogicAssistModal.tsx`, `shared.tsx`) : synthèse compacte, recherche/filtre d'étapes, plier/déplier tout et par ligne (`React.memo` + `content-visibility: auto`), duplication d'étape en 1 clic (préservant `operation.id` et `contract_profile.id`), réordonnancement Monter/Descendre, clonage workflow, Import/Export JSON validé via `ValidateWorkflowDraft`, et Dry-Run pré-exécution.
+    - Vérifications : `pnpm format:check && pnpm exec prettier --check "e2e/demos/*.ts" && pnpm typecheck && pnpm lint && pnpm test (66/66 suites, 536/536 tests) && pnpm build` PASS ; exécution live `./tools/e2e/run-demo-suite.sh --skip-build --only level-` **PASS** (`level-1..level-4`, vrais `gpt-4o-mini` & `claude-haiku-4-5-20251001`, Zero-Leak `0/17`), captures PNG clés inspectées via `read_file`.
 0h. **`2026-12-11T09:46:00+01:00` — `[DONE]` Goal `g0033` Mission B (Critique visuelle autonome AVANT/APRÈS `1440×900` & `390×844`, `DEMO_UX_REVIEW.md`)** :
     - Captures systématiques AVANT (`40` PNG desktop/mobile) inspectées via `read_file` ; correction complète dans `apps/gui-renderer/src/` : `GuardSettings.tsx` + `shared.tsx` (`Validation humaine requise`, `Portée globale · En attente d'envoi`, `Opérationnel`, `Réussie`, zéro UUID brut en façade), `ui2026.css` (suppression du chevauchement `Inspecter la sélection`), `OverviewSpace.tsx` + `providerProfileViews.ts` + `ChatModelPicker.tsx` (`2/4 modèles prêts` aligné sur `GetProviderProfile`, repli onboarding, Chat `gpt-4o-mini Prêt`), `useRoleModelPolicy.ts` (rôles nommés), `ModelCostComparisonChart` / `modelCatalog`, `ConnectorSetup` / `ConnectorsSpace`, `WorkflowRunPanel` CTA vide, `StudioSpace`, `settings-terminals.css`.
     - Vérifications : `pnpm format:check && pnpm typecheck && pnpm lint && pnpm test (65/65, 531/531) && pnpm build` PASS ; captures APRÈS (`40/40`, `0` anomalie dans `/tmp/g0033-ux-audit/after/audit-metrics.json`) inspectées via `read_file` ; journal détaillé écrit dans `.claude/audits/DEMO_UX_REVIEW.md`.

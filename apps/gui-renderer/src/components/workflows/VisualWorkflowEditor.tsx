@@ -50,6 +50,8 @@ export function VisualWorkflowEditor({
   actionCatalogue = [],
   disabled = false,
   validated = false,
+  selectedPath: controlledSelectedPath,
+  onSelectedPathChange,
   onOpenAdvanced,
 }: {
   source: string;
@@ -59,6 +61,8 @@ export function VisualWorkflowEditor({
   actionCatalogue?: readonly WorkflowActionOption[];
   disabled?: boolean;
   validated?: boolean;
+  selectedPath?: string | null;
+  onSelectedPathChange?: (path: string | null) => void;
   onOpenAdvanced?: () => void;
 }) {
   const document = useMemo(() => parseWorkflowSource(source), [source]);
@@ -66,7 +70,16 @@ export function VisualWorkflowEditor({
     () => buildWorkflowGraph(document, validated ? "valid" : "draft"),
     [document, validated],
   );
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [uncontrolledPath, setUncontrolledPath] = useState<string | null>(null);
+  const selectedPath =
+    controlledSelectedPath !== undefined ? controlledSelectedPath : uncontrolledPath;
+  const setSelectedPath = useCallback(
+    (next: string | null) => {
+      if (onSelectedPathChange) onSelectedPathChange(next);
+      else setUncontrolledPath(next);
+    },
+    [onSelectedPathChange],
+  );
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
@@ -114,7 +127,7 @@ export function VisualWorkflowEditor({
     return () => {
       window.removeEventListener("keydown", close);
     };
-  }, [adding, closePicker, selectedPath, restoreNodeFocus]);
+  }, [adding, closePicker, selectedPath, setSelectedPath, restoreNodeFocus]);
   const query = useMemo<GuiQueryInput | null>(
     () =>
       projectId

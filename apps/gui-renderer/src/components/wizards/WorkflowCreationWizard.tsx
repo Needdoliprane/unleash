@@ -8,8 +8,12 @@ import {
   CheckCircle2,
   Code2,
   FileText,
+  Flame,
+  GitBranch,
+  Layers,
   Repeat,
   ShieldAlert,
+  Sparkles,
   X,
 } from "lucide-react";
 import type { TransportAdapter } from "../../ipc/types";
@@ -18,9 +22,15 @@ import { extractErrorDetails, useProjectDirectory } from "../../spaces/shared";
 import { AiLogicAssistButton } from "../ui/AiLogicAssistModal";
 import { FilterableSelect } from "../ui/FilterableSelect";
 import { workflowDraftPlaceholder } from "../workflows/visualWorkflowEditorModel";
+import {
+  WORKFLOW_TIER_PRESETS,
+  buildWorkflowTierSource,
+  type WorkflowTierId,
+} from "../workflows/workflowTierPresets";
 
 export type WorkflowTemplateSpec = {
-  readonly id: "code-review" | "security-audit" | "report-synthesis" | "recurring-automation";
+  readonly id:
+    WorkflowTierId | "code-review" | "security-audit" | "report-synthesis" | "recurring-automation";
   readonly title: string;
   readonly summary: string;
   readonly defaultPolicy: "forbidden" | "local_only" | "allowed_bounded";
@@ -31,6 +41,19 @@ export type WorkflowTemplateSpec = {
     readonly detail: string;
   }[];
 };
+
+const TIER_TEMPLATES: readonly WorkflowTemplateSpec[] = WORKFLOW_TIER_PRESETS.map((tier) => ({
+  id: tier.id,
+  title: `${tier.tierLabel} · ${tier.title}`,
+  summary: tier.summary,
+  defaultPolicy: tier.defaultPolicy,
+  badge: tier.badge,
+  steps: tier.highlightPoints.map((point, idx) => ({
+    id: `${tier.id}-${String(idx + 1)}`,
+    label: point,
+    detail: tier.badge,
+  })),
+}));
 
 const WORKFLOW_TEMPLATES: readonly [WorkflowTemplateSpec, ...WorkflowTemplateSpec[]] = [
   {
@@ -93,6 +116,7 @@ const WORKFLOW_TEMPLATES: readonly [WorkflowTemplateSpec, ...WorkflowTemplateSpe
       { id: "archive", label: "Archiver le résultat", detail: "Journalisation complète" },
     ],
   },
+  ...TIER_TEMPLATES,
 ];
 
 function buildWorkflowJson(
@@ -101,6 +125,10 @@ function buildWorkflowJson(
   description: string,
   policy: "forbidden" | "local_only" | "allowed_bounded",
 ): string {
+  const tierPreset = WORKFLOW_TIER_PRESETS.find((item) => item.id === template.id);
+  if (tierPreset) {
+    return buildWorkflowTierSource(tierPreset, { name, description, policy });
+  }
   const slug =
     name
       .normalize("NFD")
@@ -243,6 +271,14 @@ export function WorkflowCreationWizard({
         return <FileText size={18} strokeWidth={1.85} aria-hidden="true" />;
       case "recurring-automation":
         return <Repeat size={18} strokeWidth={1.85} aria-hidden="true" />;
+      case "tier-1-debutant":
+        return <Sparkles size={18} strokeWidth={1.85} aria-hidden="true" />;
+      case "tier-2-pro":
+        return <GitBranch size={18} strokeWidth={1.85} aria-hidden="true" />;
+      case "tier-3-avance":
+        return <Layers size={18} strokeWidth={1.85} aria-hidden="true" />;
+      case "tier-4-enfer-26":
+        return <Flame size={18} strokeWidth={1.85} aria-hidden="true" />;
     }
   }
 

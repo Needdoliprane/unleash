@@ -110,7 +110,9 @@ test.describe("Demo 03 — Workflow Complexe 22 Étapes (« Config de l'Enfer »
       await expect(analyzeAiBtn).toBeEnabled({ timeout: 15_000 });
       await analyzeAiBtn.click();
       await expect(assistModal.getByText("Proposition IA")).toBeVisible({ timeout: 55_000 });
-      await expect(assistModal).not.toContainText(/n’a pas pu finaliser|Analyse transmise au modèle/i);
+      await expect(assistModal).not.toContainText(
+        /n’a pas pu finaliser|Analyse transmise au modèle/i,
+      );
       await expect(page.getByTestId("ai-logic-assist-diff")).toBeVisible({ timeout: 15_000 });
       await humanPause(page, 1500);
       await demo.captureStep(

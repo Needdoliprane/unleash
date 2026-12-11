@@ -27,7 +27,7 @@ Jalon : Consolidation UX Grande Échelle & Parcours Démo 4 Paliers — Features
 
 - [x] Mission A : `tools/e2e/run-demo-suite.sh` (`chmod +x`, SPDX) + `run_demo_suite.py` enrichi (reset propre, `--reset-compose` sûr vis-à-vis `ovtp_ops_pg_data`, seed multi-jalons 2/pro/avancé/26 étapes, `storageState` auth).
 - [x] Mission B : Captures AVANT (`1440×900` + `390×844`) inspectées, correction `GuardSettings`/`shared.tsx`/`OverviewSpace`/`ChatModelPicker` (0 UUID brut en façade, `2/4 modèles prêts`, zéro chevauchement) + zéro bloc vide + responsive `390×844`, captures APRÈS (`40/40`, 0 anomalie DOM) inspectées, `.claude/audits/DEMO_UX_REVIEW.md` rédigé.
-- [ ] Mission C : Galerie presets 4 paliers + outils grande échelle (recherche/filtre, plier/déplier, duplication, réordonnancement, clonage, import/export, dry-run) + Vitest dédiés + `level-1..level-4` Playwright live PASS.
+- [x] Mission C : Galerie presets 4 paliers + outils grande échelle (recherche/filtre, plier/déplier, duplication, réordonnancement, clonage, import/export, dry-run) + Vitest dédiés + `level-1..level-4` Playwright live PASS.
 - [ ] Mission D : `15/15` vidéos > 50 KiB VP9 `1440×900` + `INDEX.md` mis à jour + Zero-Leak `0` fuite + gates Frontend/Rust/SPDX/`tools`/`design-package` vertes + `--no-ff` `dev` poussé & piles voisines intactes.
 
 ## Hors périmètre
@@ -41,8 +41,8 @@ Jalon : Consolidation UX Grande Échelle & Parcours Démo 4 Paliers — Features
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Mission A | Script 1-commande `run-demo-suite.sh` + reset/seed `run_demo_suite.py` | `tools/e2e/run-demo-suite.sh`, `tools/e2e/run_demo_suite.py`, `tools/test_demo_suite_safety.py` | — | `implementer` | `standard` | `test_demo_suite_safety.py` 3/3 OK, `run-demo-suite.sh --seed-only` PASS | done |
 | Mission B | Audit visuel AVANT (`1440×900` + `390×844`), correctifs UX/GuardPort, APRÈS & `DEMO_UX_REVIEW.md` | `apps/gui-renderer/src/**`, `.claude/audits/DEMO_UX_REVIEW.md` | Mission A | `ui-implementer` | `strong` | `40/40` PNG inspectées (`0` erreur DOM), `pnpm test` 531/531, `pnpm build` | done |
-| Mission C | Presets 4 paliers, outils 26 étapes, Vitest & specs `level-1..4` | `apps/gui-renderer/src/**`, `apps/gui-renderer/e2e/demos/level-*.spec.ts` | Mission B | `implementer` | `strong` | `pnpm test`, Prettier, `level-1..4` live | in_progress |
-| Mission D | Enregistrement 15/15 via `run-demo-suite.sh`, `INDEX.md`, Zero-Leak & gates | `/Volumes/Home/MacStudioData/demo/unleash/**`, `HANDOFF.md`, `.claude/**` | Mission C | `integrator` | `standard` | 15/15 WebM `ffmpeg-mac`, gates vertes, `dev` poussé | pending |
+| Mission C | Presets 4 paliers, outils 26 étapes, Vitest & specs `level-1..4` | `apps/gui-renderer/src/**`, `apps/gui-renderer/e2e/demos/level-*.spec.ts` | Mission B | `implementer` | `strong` | `pnpm test` 66/66 (536/536), Prettier, `level-1..4` live 4/4 PASS | done |
+| Mission D | Enregistrement 15/15 via `run-demo-suite.sh`, `INDEX.md`, Zero-Leak & gates | `/Volumes/Home/MacStudioData/demo/unleash/**`, `HANDOFF.md`, `.claude/**` | Mission C | `integrator` | `standard` | 15/15 WebM `ffmpeg-mac`, gates vertes, `dev` poussé | in_progress |
 
 ### Actions de clôture ouvertes
 
