@@ -235,15 +235,15 @@ async function main(): Promise<void> {
     await pageD.waitForTimeout(600);
     await capture(pageD, "desktop", "03b-workflows-drafts", "Workflows Brouillons");
 
-    const draftCombo = pageD.getByRole("combobox", { name: "Ouvrir un brouillon enregistré" });
-    if (await draftCombo.isVisible({ timeout: 4000 }).catch(() => false)) {
-      await draftCombo.click();
-      await draftCombo.fill(manifest.hell26DraftId ?? "enfer_26");
-      const opt = pageD.getByRole("option").first();
-      if (await opt.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await opt.click();
-        await pageD.waitForTimeout(700);
-      }
+    const loadTier4Btn = pageD.getByTestId("tier-preset-load-tier-4-enfer-26").first();
+    if (await loadTier4Btn.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await loadTier4Btn.click();
+      await pageD
+        .getByTestId("workflow-scale-summary")
+        .first()
+        .waitFor({ state: "visible", timeout: 15_000 })
+        .catch(() => {});
+      await pageD.waitForTimeout(600);
       const fitBtn = pageD.getByRole("button", { name: "Ajuster à la vue" }).first();
       if (await fitBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
         await fitBtn.click();
@@ -261,6 +261,19 @@ async function main(): Promise<void> {
       "03c-workflows-26steps",
       "Workflows Config de l'Enfer 26 étapes",
     );
+
+    const scaleSummaryD = pageD.getByTestId("workflow-scale-summary").first();
+    if (await scaleSummaryD.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await pageD.getByTestId("workflow-collapse-all").first().click();
+      await pageD.waitForTimeout(300);
+      await scaleSummaryD.scrollIntoViewIfNeeded().catch(() => {});
+      await capture(
+        pageD,
+        "desktop",
+        "03c2-workflows-scale-workbench",
+        "Workflows Workbench grande échelle replié",
+      );
+    }
 
     await pageD
       .getByRole("button", { name: /Automatisations/i })
@@ -373,17 +386,14 @@ async function main(): Promise<void> {
       .first()
       .click();
     await pageD.waitForTimeout(500);
-    const draftCombo2 = pageD.getByRole("combobox", { name: "Ouvrir un brouillon enregistré" });
-    if (await draftCombo2.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await draftCombo2.click();
-      await draftCombo2.fill(manifest.complexDraftId ?? "pipeline");
-      const opt2 = pageD.getByRole("option").first();
-      if (await opt2.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await opt2.click();
+    const aiAssistBtn = pageD.getByTestId("ai-logic-assist-trigger").first();
+    if (!(await aiAssistBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+      const tier4Btn2 = pageD.getByTestId("tier-preset-load-tier-4-enfer-26").first();
+      if (await tier4Btn2.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await tier4Btn2.click();
         await pageD.waitForTimeout(600);
       }
     }
-    const aiAssistBtn = pageD.getByTestId("ai-logic-assist-trigger").first();
     if (await aiAssistBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
       await aiAssistBtn.click();
       await pageD.waitForTimeout(450);
@@ -438,6 +448,26 @@ async function main(): Promise<void> {
           .first()
           .click();
         await capture(pageM, "mobile", "03b-workflows-drafts", "Mobile Workflows Brouillons");
+        const tier4Mobile = pageM.getByTestId("tier-preset-load-tier-4-enfer-26").first();
+        if (await tier4Mobile.isVisible({ timeout: 3000 }).catch(() => false)) {
+          await tier4Mobile.click();
+          await pageM
+            .getByTestId("workflow-collapse-all")
+            .first()
+            .click()
+            .catch(() => {});
+          await pageM
+            .getByTestId("workflow-scale-summary")
+            .first()
+            .scrollIntoViewIfNeeded()
+            .catch(() => {});
+          await capture(
+            pageM,
+            "mobile",
+            "03b2-workflows-scale-workbench",
+            "Mobile Workbench 26 étapes",
+          );
+        }
         await pageM
           .getByRole("button", { name: /Automatisations/i })
           .first()

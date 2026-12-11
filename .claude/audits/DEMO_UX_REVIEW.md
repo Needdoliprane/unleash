@@ -1,7 +1,7 @@
 # Critique Visuelle Autonome & Revue UX (`DEMO_UX_REVIEW` — `g0033`)
 
 - **Portée** : ensemble des espaces, onglets, modales et états (`peuplé`, `vide`, `26 étapes`, `GuardPort approval_v1`) d'OVPT Unleash (`apps/gui-renderer`).
-- **Résolutions auditées** : Desktop `1440×900` (`23` captures) + Mobile `390×844` (`17` captures), soit **`40` captures AVANT** vs **`40` captures APRÈS** produites par `apps/gui-renderer/e2e/demos/captureAuditScreens.ts` contre un daemon `unleashd` réel amorcé par `tools/e2e/run-demo-suite.sh`.
+- **Résolutions auditées** : Desktop `1440×900` (`23` captures initiales → `24` post-Mission C incluant `03c2-workflows-scale-workbench`) + Mobile `390×844` (`17` captures initiales → `18` post-Mission C incluant `03b2-workflows-scale-workbench`), soit **`42` captures APRÈS** produites par `apps/gui-renderer/e2e/demos/captureAuditScreens.ts` contre un daemon `unleashd` réel amorcé par `tools/e2e/run-demo-suite.sh`.
 - **Méthode** :
   1. Inspection visuelle directe de chaque PNG AVANT et APRÈS via `read_file`.
   2. Contrôle DOM automatisé (`audit-metrics.json`) : débordement horizontal (`overflowPx`), UUID exposés en façade (`frontUuids`), jetons techniques bruts (`state:*`, `not dispatched`, `healthy`, `succeeded`, etc.), blocs vides surdimensionnés (`largeSparseBlocks`).
@@ -13,7 +13,7 @@
 
 | Indicateur | État AVANT | État APRÈS |
 | --- | --- | --- |
-| Captures desktop `1440×900` + mobile `390×844` | `40` | `40` |
+| Captures desktop `1440×900` + mobile `390×844` | `40` | `42` |
 | Débordements horizontaux (`overflowPx > 0`) | `0` | `0` |
 | UUID bruts / empreintes hex visibles en façade | `4` écrans (`12b`, `03b/e`, `05`, `12a`) | **`0`** |
 | États/jetons anglais ou techniques bruts en façade | `5` (`state:approval_required`, `not dispatched`, `healthy`, `succeeded`, `Vérification disponible`) | **`0`** |
@@ -100,9 +100,26 @@
 - **Correctif** (`apps/gui-renderer/src/spaces/StudioSpace.tsx`) : `"Brouillon validé"`.
 - **Après (`after/desktop/09-studio.png`, `after/mobile/01..12d`)** : toutes les captures mobiles `390×844` s'empilent en 1 colonne proprement, `overflowPx: 0` sur l'ensemble des `40/40` vues testées.
 
+### 9. Revue indépendante post-Mission C — Pliage des étapes, contour `<Tabs>`, Connecteurs MCP, Connaissances & Budgets — P0/P1
+
+- **Avant (`level-4/steps/02-tier4-scale-workbench-27-steps.png`, `08/05-guardport-human-approval-modal.png`, `06-knowledge.png`, `10-connectors.png`, `12c-settings-capacity.png`)** :
+  - **Pliage cassé (`visualWorkflowEditor.css`)** : `.wf-workbench-step-body` déclarait `display: grid;`, ce qui écrasait le `display: none` navigateur de `[hidden]` (`hidden={!expanded}`) ; même après clic sur `Tout replier` (`aria-expanded="false"`), tout le corps des étapes restait affiché et le bouton `Sélectionner sur le graphe` s'étirait à 100 %, tandis que le placeholder de recherche était tronqué.
+  - **Contour bleu géant (`settings-terminals.css`)** : `react-aria-components` `<Tabs className="settings-tabs">` posait `data-focus-visible="true"` sur le conteneur de `1069 px` lors de la saisie clavier dans un champ enfant (`08/05`), déclenchant `app.css [data-focus-visible]` autour de tout l'onglet Paramètres.
+  - **Connecteurs (`ConnectorSetup.tsx`, `ConnectorsSpace.tsx`, `App.tsx`)** : `mcp` s'affichait brut (`Déconnecter mcp`) et le fil d'Ariane retombait sur `Projet actif` faute de transmission de `projectName`.
+  - **Connaissances (`KnowledgeSpace.tsx`)** : entrées `discovery_receipt` affichées `"create"` et dépôts affichés par chemin brut `/private/tmp/unleash-demos-.../repos/finops-atlas`.
+  - **Budgets & Presets exécutables (`BudgetSettings.tsx`, `SettingsSpace.tsx`, `workflowTierPresets.ts`, `run_demo_suite.py`)** : `BudgetSettings` ne lisait que `scope_kind: "user"` (`0 politique active`), et les presets Paliers 2/3/4 + workflows amorcés `workflow_intermediaire_factures` / `workflow_complet_branches` utilisaient `demo.data.reconcile` sans CSV épinglé ni champ `safe_to_continue` émis (`2` échecs visibles dans `08-reports.png`).
+- **Correctifs** :
+  - `visualWorkflowEditor.css` + `WorkflowScaleWorkbench.tsx` + `workflowSpaces.css` + `WorkflowDraftsSection.tsx` : ajout de `.wf-workbench-step-body[hidden] { display: none; }`, `justify-self: start`, placeholder court (`Filtrer par nom, ID ou opération…`), alignement `.workflow-draft-title-row`.
+  - `settings-terminals.css` : suppression de l'outline sur `.settings-tabs[data-focus-visible]` et `.settings-tabpanel` (tout en conservant `:focus-visible` sur les onglets et contrôles interactifs).
+  - `ConnectorSetup.tsx` + `ConnectorsSpace.tsx` + `App.tsx` : libellé humain `Serveur MCP` et `projectName` (`OVPT FinOps Atlas`).
+  - `KnowledgeSpace.tsx` : `"Décision de création consignée"` et `"Dépôt local · finops-atlas"` (chemin conservé dans `<CatalogDetails>`).
+  - `SettingsSpace.tsx` + `BudgetSettings.tsx` : lecture additive de `scope_kind: "project"` (`1 politique active`).
+  - `workflowTierPresets.ts` + `run_demo_suite.py` + `demoHelper.ts` + `level-1..4.spec.ts` + `03-workflow-complexe-multi-etapes-et-reprise.spec.ts` : presets/seed autonomes sur `demo.data.observe` et gardes `/results/.../status == "succeeded"`, chemins `summary.md` normalisés, timeout reprise 450 lots aligné (`90s`), `--reset-compose` ré-amorçant `1000:1000` `0700` sur les seuls volumes Unleash.
+- **Après (`after/desktop/03c2-workflows-scale-workbench.png`, `after/mobile/03b2-workflows-scale-workbench.png`, `after/desktop/{06,08,10,12b,12c}`, `level-4/steps/02`, `08/steps/05`, `03/steps/05`)** : étapes repliées effectivement masquées, `0` contour bleu parasite sur `.settings-tabs`, `Serveur MCP`, `Décision de création consignée`, `Dépôt local · finops-atlas`, `1 politique active`, et `08-reports.png` à `0` échec (`Exécutions réussies: 5 | Exécutions échouées: 0`).
+
 ---
 
 ## Vérification exécutée
 
-- **Gates Frontend** (`/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer`) : `pnpm format:check`, `pnpm typecheck`, `pnpm lint --max-warnings 0`, `pnpm test` (**65/65 suites, 531/531 tests**), `pnpm build` — tous **exit 0**.
-- **Capture DOM & visuelle APRÈS** : `./tools/e2e/run-demo-suite.sh --skip-build --audit-command "node --experimental-strip-types e2e/demos/captureAuditScreens.ts"` → `40/40` captures, `0` erreur dans `/tmp/g0033-ux-audit/after/audit-metrics.json`, inspection PNG confirmée sur desktop (`1440×900`) et mobile (`390×844`).
+- **Gates Frontend** (`/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer`) : `pnpm format:check`, `pnpm exec prettier --check "e2e/demos/*.ts"`, `pnpm typecheck`, `pnpm lint`, `pnpm test` (**66/66 suites, 538/538 tests**), `pnpm build` — tous **exit 0**.
+- **Capture DOM & visuelle APRÈS** : `./tools/e2e/run-demo-suite.sh --skip-build --audit-command "UNLEASH_AUDIT_OUT_DIR=/tmp/g0033-ux-audit/after node --experimental-strip-types e2e/demos/captureAuditScreens.ts"` → `42/42` captures, `0` anomalie dans `/tmp/g0033-ux-audit/after/audit-metrics.json`, puis re-capture et re-vérification de l'ensemble **`15/15` vidéos** (`./tools/e2e/run-demo-suite.sh`) et PNGs clés via `read_file`.

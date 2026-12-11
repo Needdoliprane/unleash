@@ -191,7 +191,7 @@ test.describe("Palier 1 — Prise en main simple (2 étapes, Dry-Run, exécution
         deploymentMode: "Binaire hôte unifié (auth_mode=none)",
         authProfile: "none",
         modelsUsed: [manifest.openaiModel],
-        specFile: "apps/gui-renderer/e2e/demos/level-1-simple-prise-en-main.spec.ts",
+        specFile: "level-1-simple-prise-en-main.spec.ts",
       });
     }
   });

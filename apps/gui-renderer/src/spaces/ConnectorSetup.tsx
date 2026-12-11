@@ -11,6 +11,15 @@ export const PROVIDER_DISPLAY: Readonly<Record<string, string>> = {
   onedrive: "OneDrive",
   notion: "Notion",
 };
+
+export const CONNECTOR_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  ...PROVIDER_DISPLAY,
+  mcp: "Serveur MCP",
+};
+
+export function connectorProviderLabel(provider: string): string {
+  return CONNECTOR_PROVIDER_LABELS[provider] ?? "Compte documentaire";
+}
 const providers = Object.entries(PROVIDER_DISPLAY).map(([value, label]) => ({ value, label }));
 const authModes = [
   { value: "secret_ref", label: "Référence de secret enregistrée" },

@@ -29,7 +29,7 @@ test.describe("Palier 2 — Usage quotidien combiné (Pro conditionnel, dual-LLM
       await setGuardMode(guardControlUrl, "allow");
       await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
 
-      // 1. Chargement preset Pro (condition choice + outil demo.data.reconcile)
+      // 1. Chargement preset Pro (condition choice + outil demo.data.observe)
       await demo.goToSpace("workflows");
       await page
         .getByRole("button", { name: /Brouillons/i })
@@ -197,7 +197,7 @@ test.describe("Palier 2 — Usage quotidien combiné (Pro conditionnel, dual-LLM
         deploymentMode: "Binaire hôte + GuardPort v1.1 actif",
         authProfile: "none",
         modelsUsed: [manifest.openaiModel, manifest.anthropicModel],
-        specFile: "apps/gui-renderer/e2e/demos/level-2-intermediaire-quotidien.spec.ts",
+        specFile: "level-2-intermediaire-quotidien.spec.ts",
       });
     }
   });

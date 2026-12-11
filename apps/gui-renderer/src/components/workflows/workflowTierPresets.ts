@@ -63,7 +63,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
       stepCountHint: 2,
       highlightPoints: ["Collecte FinOps / dépôt", "Synthèse structurée en 1 clic"],
       maxConcurrentActions: 2,
-      completionSuccessPath: "/results/step_1_collecte",
+      completionSuccessPath: "/results/step_2_synthese",
       buildBody: () => ({
         id: "palier1_seq",
         kind: "sequence",
@@ -80,11 +80,11 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
       title: "Conditionnel, outil & revue (Pro)",
       workflowIdBase: "wf.palier2.pro",
       summary:
-        "Ingestion contrôlée, branchement conditionnel choice, rapprochement outillé demo.data.reconcile et clôture.",
+        "Ingestion contrôlée, branchement conditionnel choice, rapprochement outillé déterministe et clôture.",
       badge: "Palier 2 · Conditionnel",
       defaultPolicy: "forbidden",
       stepCountHint: 4,
-      highlightPoints: ["Branchement conditionnel choice", "Outil demo.data.reconcile + revue"],
+      highlightPoints: ["Branchement conditionnel choice", "Contrôle outillé + revue"],
       maxConcurrentActions: 2,
       completionSuccessPath: "/results/step_p4_audit",
       buildBody: () => ({
@@ -103,12 +103,12 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
               {
                 when: {
                   op: "eq",
-                  path: "/results/step_p1_ingest/outputs/safe_to_continue",
-                  value: true,
+                  path: "/results/step_p1_ingest/status",
+                  value: "succeeded",
                 },
                 then: makeActionNode(
                   "step_p3_reconcile",
-                  "demo.data.reconcile",
+                  "demo.data.observe",
                   "Rapprochement comptable outillé",
                 ),
               },
@@ -136,7 +136,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
       stepCountHint: 7,
       highlightPoints: ["2 branches parallèles simultanées", "Réconciliation & verdict GuardPort"],
       maxConcurrentActions: 3,
-      completionSuccessPath: "/results/step_a1_init",
+      completionSuccessPath: "/results/step_a3_verdict",
       buildBody: () => ({
         id: "palier3_avance_root",
         kind: "sequence",
@@ -158,7 +158,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
                   makeActionNode("step_a2a_quotas", "demo.data.observe", "Contrôle quotas jetons"),
                   makeActionNode(
                     "step_a2b_plafond",
-                    "demo.data.reconcile",
+                    "demo.data.observe",
                     "Rapprochement plafond quotidien",
                   ),
                 ],
@@ -188,12 +188,12 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
               {
                 when: {
                   op: "eq",
-                  path: "/results/step_a1_init/outputs/safe_to_continue",
-                  value: true,
+                  path: "/results/step_a1_init/status",
+                  value: "succeeded",
                 },
                 then: makeActionNode(
                   "step_a4_validation",
-                  "demo.data.reconcile",
+                  "demo.data.observe",
                   "Validation finale multi-zones",
                 ),
               },
@@ -264,7 +264,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
                   ),
                   makeActionNode(
                     "step_06_derive_couts",
-                    "demo.data.reconcile",
+                    "demo.data.observe",
                     "Rapprochement dérives coûts",
                   ),
                   makeActionNode(
@@ -332,7 +332,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
                 steps: [
                   makeActionNode(
                     "step_16_outil_parse_csv",
-                    "demo.data.reconcile",
+                    "demo.data.observe",
                     "Outil réconciliation lots CSV",
                   ),
                   makeActionNode(
@@ -383,7 +383,7 @@ export const WORKFLOW_TIER_PRESETS: readonly [WorkflowTierPresetSpec, ...Workflo
                   steps: [
                     makeActionNode(
                       "step_22_agregation_croisee_v2",
-                      "demo.data.reconcile",
+                      "demo.data.observe",
                       "Agrégation croisée 4 zones",
                     ),
                     makeActionNode(

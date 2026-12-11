@@ -1294,7 +1294,11 @@ export function App({
                               }}
                             />
                           ) : !isActive ? null : id === "connectors" ? (
-                            <ConnectorsSpace transport={transport} projectId={selectedProjectId} />
+                            <ConnectorsSpace
+                              transport={transport}
+                              projectId={selectedProjectId}
+                              projectName={connectedProjectsDir.selectedProject?.name ?? null}
+                            />
                           ) : id === "overview" ? (
                             <>
                               <OverviewSpace
@@ -1544,6 +1548,7 @@ export function App({
                           ) : (
                             <SettingsSpace
                               transport={transport}
+                              activeProject={selectedProjectId}
                               initialSubView={settingsSubView}
                               {...(providerWizardRequest > 0 ? { providerWizardRequest } : {})}
                               onMutation={refreshConnectedHome}

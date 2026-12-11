@@ -63,6 +63,52 @@ class TestDemoSuiteSafety(unittest.TestCase):
         self.assertNotIn("ovtp_ops_pg_data", selected)
         self.assertEqual(run_demo_suite.filter_resettable_unleash_volumes(["ovtp_ops_pg_data"]), [])
 
+    def test_reset_unleash_compose_volumes_recreates_and_stages_only_allowlisted(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "volume", "ls"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="\n".join(
+                        [
+                            "ovtp_ops_pg_data",
+                            "aifm_pg_data",
+                            "unleash-ovtp-ops_unleash_data",
+                            "unleash-ovtp-ops-tenants_unleash_a_data",
+                        ]
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        orig_run = run_demo_suite.subprocess.run
+        run_demo_suite.subprocess.run = fake_run  # type: ignore[assignment]
+        try:
+            removed = run_demo_suite.reset_unleash_compose_volumes(timeout_s=5)
+        finally:
+            run_demo_suite.subprocess.run = orig_run
+
+        self.assertEqual(
+            removed,
+            ["unleash-ovtp-ops_unleash_data", "unleash-ovtp-ops-tenants_unleash_a_data"],
+        )
+        rm_cmds = [c for c in calls if c[:3] == ["docker", "volume", "rm"]]
+        self.assertEqual(
+            [c[3] for c in rm_cmds],
+            ["unleash-ovtp-ops_unleash_data", "unleash-ovtp-ops-tenants_unleash_a_data"],
+        )
+        create_cmds = [c for c in calls if c[:3] == ["docker", "volume", "create"]]
+        self.assertEqual(
+            [c[3] for c in create_cmds],
+            ["unleash-ovtp-ops_unleash_data", "unleash-ovtp-ops-tenants_unleash_a_data"],
+        )
+        stage_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(stage_cmds), 2)
+        self.assertTrue(all("chown -R 1000:1000 /target" in " ".join(c) for c in stage_cmds))
+
     def test_hell_26_step_workflow_valid_and_has_26_actions(self) -> None:
         doc = run_demo_suite.build_hell_26_step_workflow_doc()
         self.assertEqual(doc["schema_version"], "unleash.workflow.v1.2")
@@ -74,6 +120,32 @@ class TestDemoSuiteSafety(unittest.TestCase):
             return
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         jsonschema.validate(instance=doc, schema=schema)
+
+    def test_all_seeded_workflows_self_contained_and_schema_valid(self) -> None:
+        builders = (
+            run_demo_suite.build_simple_workflow_doc,
+            run_demo_suite.build_intermediate_workflow_doc,
+            run_demo_suite.build_complete_workflow_doc,
+            run_demo_suite.build_hell_22_step_workflow_doc,
+            run_demo_suite.build_hell_26_step_workflow_doc,
+        )
+        schema_path = ROOT / ".claude" / "schemas" / "workflow-v1.2.schema.json"
+        schema = None
+        try:
+            import jsonschema
+
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        except ImportError:
+            schema = None
+        for builder in builders:
+            doc = builder()
+            raw = json.dumps(doc)
+            self.assertNotIn("demo.data.reconcile", raw, builder.__name__)
+            self.assertNotIn("safe_to_continue", raw, builder.__name__)
+            if schema is not None:
+                import jsonschema
+
+                jsonschema.validate(instance=doc, schema=schema)
 
     def test_run_demo_suite_sh_executable_and_help(self) -> None:
         sh = ROOT / "tools" / "e2e" / "run-demo-suite.sh"

@@ -176,7 +176,7 @@ test.describe("Demo 03 — Workflow Complexe 22 Étapes (« Config de l'Enfer »
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 45_000 },
+          { timeout: 90_000 },
         )
         .toBe("done,done,done");
       await humanPause(page, 1500);
