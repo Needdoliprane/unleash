@@ -4,14 +4,18 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-11T15:22:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-11T15:42:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `goal/g0034-docs-examples-makefile-5min-quickstart` → intégrée `--no-ff` sur `dev` (worktree retiré après intégration, `main` intouché)
+- **Branche active** : `goal/g0034-ci-chmod-fix` → intégrée `--no-ff` sur `dev` (après `1a7f8311`, `main` intouché)
 - **SHA Git de départ (`g0034`)** : `372520e0`
-- **SHA Git courant** : `372520e0` (`goal/g0034-docs-examples-makefile-5min-quickstart` prête à intégrer sur `dev`)
+- **SHA Git courant** : `1a7f8311` (base du correctif CI `100755`)
 - **État `git status`** : `core.fileMode = false`, zéro secret exposé `INV-052`, `LIRE-MOI.md`/`SYNTHESE.md`/`CHECKSUMS.sha256` inchangés
 
 ## 2. Journal chronologique des actions
+
+0p. **`2026-12-11T15:42:00+01:00` — `[DONE]` Correctif CI `100755` post-push `dev@1a7f8311` (`goal/g0034-ci-chmod-fix`)** :
+    - Le contrôle CI `dev` (`48802791523`, `Dossier de conception` sur `ubuntu-latest`) a détecté que sous SMB (`core.fileMode = false`), `examples/01..08/run.sh` et `tools/make/*.{sh,py}` avaient été indexés en `100644`.
+    - Application de `git update-index --chmod=+x` (`100755`) sur les 18 scripts (`examples/**/*.sh` + `tools/make/*.{sh,py}`), ajout d'une assertion explicite `git ls-files -s` (`100755`) dans `tools/test_docs_and_examples.py` (pour déjouer le masquage SMB dès les tests locaux), re-vérification locale (`unittest discover -s tools`, `generate_sbom.py --check`/`--check-spdx`, `current_state.py --check`, `validate.py`) et intégration `--no-ff` sur `dev` + suivi CI verte.
 
 0o. **`2026-12-11T15:22:00+01:00` — `[DONE]` Goal `g0034-docs-examples-makefile-5min-quickstart` (Vérification bout en bout chronométrée, gates dépôt, non-impact `ovtp-ops`, clôture)** :
     - **Correctifs issus de l'exécution réelle (`T5`)** :
