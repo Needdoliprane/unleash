@@ -27,6 +27,18 @@ use unleash_protocol::{
     EventCursor, RetryClass, canonical_sha256, worktrees::is_worktree_branch_ref,
 };
 
+struct ApprovedPhase2Row {
+    resolution_id: String,
+    stored_scope: String,
+    stored_payload_digest: String,
+    stored_actor: String,
+    action_scope: Option<String>,
+    action_auth_ref: Option<String>,
+    cmd_type: String,
+    cmd_state: String,
+    cmd_digest: String,
+}
+
 fn invalid(message: &'static str) -> StoreError {
     StoreError::InvalidArgument {
         reason: None,
@@ -38,14 +50,6 @@ fn integer(value: u64) -> Result<i64, StoreError> {
 }
 fn phase_key(phase: &BrokerPhase) -> String {
     match phase {
-        BrokerPhase::Authorization {
-            cause:
-                BrokerAuthorizationCause::HumanApproval {
-                    decision_receipt_id,
-                    ..
-                },
-            ..
-        } => format!("authorization:approval:{decision_receipt_id}"),
         BrokerPhase::Observation {
             observation_revision,
             ..
@@ -1195,7 +1199,6 @@ fn commit_phase_tx_inner(
             let current = current
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
-            require_current_evaluation(tx, current, request.evaluation)?;
             validate_live_intent_for_phase(
                 tx,
                 &daemon,
@@ -1204,22 +1207,142 @@ fn commit_phase_tx_inner(
                 connect_authorized,
                 service_launch,
             )?;
-            require_policy_unchanged(tx, &intent, request.evaluation)?;
-            if !matches!(cause, BrokerAuthorizationCause::Evaluation) {
-                return Err(invalid(
-                    "disposition humaine non encore qualifiée par reçu dédié",
-                ));
-            }
-            let evaluation_state: String = tx
-                .query_row(
-                    "SELECT state FROM broker_evaluations WHERE evaluation_id=?1",
-                    [request.evaluation.evaluation_id.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(StoreError::from_rusqlite)?;
-            if current.state != ActionState::Authorizing || evaluation_state != "authorizing" {
-                return Err(invalid("évaluation broker déjà terminée"));
-            }
+            let human_approval_phase2 = match cause {
+                BrokerAuthorizationCause::Evaluation => {
+                    require_current_evaluation(tx, current, request.evaluation)?;
+                    require_policy_unchanged(tx, &intent, request.evaluation)?;
+                    let evaluation_state: String = tx
+                        .query_row(
+                            "SELECT state FROM broker_evaluations WHERE evaluation_id=?1",
+                            [request.evaluation.evaluation_id.to_string()],
+                            |r| r.get(0),
+                        )
+                        .map_err(StoreError::from_rusqlite)?;
+                    if current.state != ActionState::Authorizing
+                        || evaluation_state != "authorizing"
+                    {
+                        return Err(invalid("évaluation broker déjà terminée"));
+                    }
+                    false
+                }
+                BrokerAuthorizationCause::HumanApproval {
+                    actor_id,
+                    decision_receipt_id,
+                    decision_command_digest,
+                    approval_scope,
+                } => {
+                    if current.state != ActionState::Authorized {
+                        return Err(invalid(
+                            "approbation humaine requise avant autorisation Phase 2",
+                        ));
+                    }
+                    if request.evaluation.previous_evaluation_id != Some(current.evaluation_id)
+                        || request.evaluation.evaluation_id == current.evaluation_id
+                    {
+                        return Err(invalid("chaîne d'évaluation Phase 2 invalide"));
+                    }
+                    let dup_eval: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM broker_evaluations WHERE evaluation_id=?1",
+                            [request.evaluation.evaluation_id.to_string()],
+                            |r| r.get(0),
+                        )
+                        .map_err(StoreError::from_rusqlite)?;
+                    if dup_eval != 0 {
+                        return Err(invalid("évaluation Phase 2 déjà enregistrée"));
+                    }
+                    let (e1_state, e1_prev, e1_ordinal): (String, Option<String>, i64) = tx
+                        .query_row(
+                            "SELECT state, previous_evaluation_id, ordinal FROM broker_evaluations WHERE evaluation_id=?1 AND action_id=?2",
+                            params![current.evaluation_id.to_string(), action.to_string()],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .map_err(StoreError::from_rusqlite)?;
+                    if e1_state != "approval_required" {
+                        return Err(invalid(
+                            "évaluation Phase 1 n'est pas en attente d'approbation",
+                        ));
+                    }
+                    let phase1_eval = BrokerEvaluation {
+                        evaluation_id: current.evaluation_id,
+                        previous_evaluation_id: e1_prev.map(|id| id.parse()).transpose()?,
+                    };
+                    require_policy_unchanged(tx, &intent, phase1_eval)?;
+                    let approved_row: Option<ApprovedPhase2Row> = tx
+                        .query_row(
+                            "SELECT r.resolution_id, r.approval_scope, r.payload_digest, r.decided_by_actor, a.approval_scope, a.authorization_ref, c.command_type, c.state, c.command_digest
+                             FROM approval_resolutions r
+                             JOIN actions a ON a.action_id = r.action_id
+                             JOIN command_receipts c ON c.receipt_id = r.command_receipt_id
+                             WHERE r.action_id = ?1
+                               AND r.command_receipt_id = ?2
+                               AND r.decision = 'approve'
+                             ORDER BY r.action_revision_after DESC LIMIT 1",
+                            params![action.to_string(), decision_receipt_id.to_string()],
+                            |r| {
+                                Ok(ApprovedPhase2Row {
+                                    resolution_id: r.get(0)?,
+                                    stored_scope: r.get(1)?,
+                                    stored_payload_digest: r.get(2)?,
+                                    stored_actor: r.get(3)?,
+                                    action_scope: r.get(4)?,
+                                    action_auth_ref: r.get(5)?,
+                                    cmd_type: r.get(6)?,
+                                    cmd_state: r.get(7)?,
+                                    cmd_digest: r.get(8)?,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(StoreError::from_rusqlite)?;
+                    let Some(ApprovedPhase2Row {
+                        resolution_id,
+                        stored_scope,
+                        stored_payload_digest,
+                        stored_actor,
+                        action_scope,
+                        action_auth_ref,
+                        cmd_type,
+                        cmd_state,
+                        cmd_digest,
+                    }) = approved_row
+                    else {
+                        return Err(invalid(
+                            "reçu durable ResolveActionApproval absent pour résolution Phase 2",
+                        ));
+                    };
+                    if stored_scope != approval_scope.to_string()
+                        || action_scope.as_deref() != Some(stored_scope.as_str())
+                        || stored_payload_digest != intent.payload_digest.as_prefixed_str()
+                        || stored_actor != actor_id.as_str()
+                        || action_auth_ref.as_deref() != Some(resolution_id.as_str())
+                        || cmd_type != "ResolveActionApproval"
+                        || cmd_state != "completed"
+                        || cmd_digest != decision_command_digest.as_prefixed_str()
+                    {
+                        return Err(invalid(
+                            "reçu ResolveActionApproval discordant pour résolution Phase 2",
+                        ));
+                    }
+                    let next_ordinal = e1_ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("ordinal évaluation Phase 2 débordé"))?;
+                    let (snapshot, policy_hash) = policy_snapshot(tx, &intent)?;
+                    tx.execute(
+                        "INSERT INTO broker_evaluations (evaluation_id,action_id,previous_evaluation_id,ordinal,policy_snapshot_json,policy_snapshot_hash,state) VALUES (?1,?2,?3,?4,?5,?6,'authorizing')",
+                        params![
+                            request.evaluation.evaluation_id.to_string(),
+                            action.to_string(),
+                            current.evaluation_id.to_string(),
+                            next_ordinal,
+                            snapshot,
+                            policy_hash.as_prefixed_str(),
+                        ],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                    true
+                }
+            };
             let (state, eval_state, backoff, event_name) = match outcome {
                 BrokerAuthorizationOutcome::Authorized { decision } => {
                     validate_decision(&intent, request.evaluation, now, decision)?;
@@ -1241,6 +1364,11 @@ fn commit_phase_tx_inner(
                     decision_ref,
                     ..
                 } => {
+                    if human_approval_phase2 {
+                        return Err(invalid(
+                            "nouvelle attente approbation interdite après disposition humaine",
+                        ));
+                    }
                     if *action_id != action || decision_ref.is_empty() {
                         return Err(invalid("attente approbation divergente"));
                     }
@@ -1258,6 +1386,13 @@ fn commit_phase_tx_inner(
                 }
                 BrokerAuthorizationOutcome::Failed { failure } => {
                     if failure.retry_class == RetryClass::Never {
+                        if human_approval_phase2 {
+                            tx.execute(
+                                "UPDATE actions SET authorization_ref=NULL WHERE action_id=?1",
+                                [action.to_string()],
+                            )
+                            .map_err(StoreError::from_rusqlite)?;
+                        }
                         (
                             ActionState::Denied,
                             "denied",
@@ -1270,7 +1405,11 @@ fn commit_phase_tx_inner(
                             return Err(invalid("classe de reprise/backoff broker incohérents"));
                         }
                         (
-                            ActionState::Authorizing,
+                            if human_approval_phase2 {
+                                ActionState::Authorized
+                            } else {
+                                ActionState::Authorizing
+                            },
                             if retryable {
                                 "retryable"
                             } else {
@@ -1822,6 +1961,18 @@ fn verify_authorization_record_matches_decision_tx(
         return Ok(());
     }
     if persisted.pointer("/phase/outcome/outcome") == Some(&json!("approval_required")) {
+        let policy = read_policy_summary_conn(tx, intent.project_id)?;
+        let requires_guard_phase2 = intent.manifest.get("effects_class")
+            != Some(&json!("local_read"))
+            && policy
+                .guard_config
+                .as_ref()
+                .is_some_and(|g| g.guard_mode != GuardPolicyMode::BrokerOnly);
+        if requires_guard_phase2 {
+            return Err(invalid(
+                "résolution Phase 2 AI-Guard requise avant dispatch",
+            ));
+        }
         let Some(persisted_scope) = persisted
             .pointer("/phase/outcome/approval_scope")
             .and_then(Value::as_str)

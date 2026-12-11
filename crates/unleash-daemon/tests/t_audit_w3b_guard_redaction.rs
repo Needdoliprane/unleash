@@ -33,8 +33,12 @@ use unleash_domain::{
     AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision, SecretRef,
     TerminalId,
 };
+use unleash_guard_adapter::wire::{
+    GuardEvaluateResponseV1_1, ReasonEntryV1_1, WireCapabilitiesResponse,
+};
 use unleash_guard_adapter::{
-    GuardEvaluateResponse, GuardHealthResponse, WireGuardDecision, WireHealthStatus,
+    APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, GuardEvaluateResponse, GuardHealthResponse,
+    WireGuardDecision, WireHealthStatus,
 };
 use unleash_platform::keyring::{KeyringPort as _, LocalSecureKeyring};
 use unleash_platform::read_private_file_to_string;
@@ -81,6 +85,7 @@ struct MockGuardServer {
     hmac_key: Mutex<Option<Vec<u8>>>,
     seen_evals: AtomicUsize,
     seen_health: AtomicUsize,
+    deny_phase2: AtomicBool,
     online: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -111,6 +116,7 @@ impl MockGuardServer {
             hmac_key: Mutex::new(hmac_key.map(<[u8]>::to_vec)),
             seen_evals: AtomicUsize::new(0),
             seen_health: AtomicUsize::new(0),
+            deny_phase2: AtomicBool::new(false),
             online: AtomicBool::new(true),
             task: Mutex::new(None),
         });
@@ -183,6 +189,53 @@ impl MockGuardServer {
                         .cloned()
                         .unwrap_or_else(|| String::from("req-fallback"));
 
+                    if method == "GET" && path == "/v1/capabilities" {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let mut caps_dto = WireCapabilitiesResponse {
+                            schema_version: String::from("unleash.guard.v1"),
+                            protocol_version: String::from("unleash.guard_port.v1"),
+                            contract_versions: vec![
+                                String::from("unleash.guard.v1"),
+                                String::from(CONTRACT_VERSION_V1_1),
+                            ],
+                            mapping_profiles: vec![
+                                String::from("unleash.guard_mapping.none_accepted.v1"),
+                                String::from(APPROVAL_V1_PROFILE_ID),
+                            ],
+                            default_mapping_profile: String::from(
+                                "unleash.guard_mapping.none_accepted.v1",
+                            ),
+                            supports_revocation: true,
+                            supports_suspend_resume: false,
+                            supports_execute_authorized_action: false,
+                            supports_remote_approval: true,
+                            supports_remote_policy_write: false,
+                            supports_policy_summary: true,
+                            supports_audit_reference: true,
+                            supported_obligations: Vec::new(),
+                            supported_effect_classes: vec![
+                                String::from("local_write"),
+                                String::from("process_exec"),
+                            ],
+                            max_timeout_ms: 60_000,
+                            recommended_timeout_ms: 5_000,
+                            checked_at_ms: now_ms,
+                            signature_sha256: None,
+                        };
+                        let hmac_key_opt = st.hmac_key.lock().unwrap().clone();
+                        if let Some(key_bytes) = hmac_key_opt.as_deref() {
+                            caps_dto.sign_hmac(key_bytes).unwrap();
+                        }
+                        let payload = serde_json::to_vec(&caps_dto).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
+                        return;
+                    }
+
                     if method == "GET" && path == "/v1/health" {
                         st.seen_health.fetch_add(1, Ordering::SeqCst);
                         let hs = *st.health_status.lock().unwrap();
@@ -210,76 +263,180 @@ impl MockGuardServer {
                     }
 
                     if method == "POST" && path == "/v1/evaluate" {
-                        st.seen_evals.fetch_add(1, Ordering::SeqCst);
+                        let eval_idx = st.seen_evals.fetch_add(1, Ordering::SeqCst) + 1;
                         let req_json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                         let body_req_id = req_json
                             .get("request_id")
                             .and_then(Value::as_str)
                             .map_or(req_id, str::to_owned);
+                        let schema_v = req_json
+                            .get("schema_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unleash.guard.v1");
+                        let auth_eval_id = req_json
+                            .get("authorization_evaluation_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auth-eval-w3b")
+                            .to_owned();
                         let dec = st.decision.lock().unwrap().clone();
-                        let mut resp_dto = match dec {
-                            MockGuardDecision::Stall { delay } => {
-                                tokio::time::sleep(delay).await;
-                                let _ = sock.shutdown().await;
-                                return;
-                            }
-                            MockGuardDecision::Allow {
-                                constraints,
-                                expires_at_ms,
-                            } => GuardEvaluateResponse {
-                                schema_version: String::from("unleash.guard.v1"),
-                                request_id: body_req_id,
-                                decision: WireGuardDecision::Allow,
-                                evaluation_id: format!(
-                                    "eval-allow-{}",
-                                    st.seen_evals.load(Ordering::SeqCst)
-                                ),
-                                policy_version: String::from("1"),
-                                reason_code: String::from("OK"),
-                                reason_message: String::from("allowed by mock guard"),
-                                expires_at_ms,
-                                constraints,
-                                signature_sha256: None,
-                            },
-                            MockGuardDecision::Deny {
-                                reason_code,
-                                reason_message,
-                            } => GuardEvaluateResponse {
-                                schema_version: String::from("unleash.guard.v1"),
-                                request_id: body_req_id,
-                                decision: WireGuardDecision::Deny,
-                                evaluation_id: format!(
-                                    "eval-deny-{}",
-                                    st.seen_evals.load(Ordering::SeqCst)
-                                ),
-                                policy_version: String::from("1"),
-                                reason_code,
-                                reason_message,
-                                expires_at_ms: None,
-                                constraints: Vec::new(),
-                                signature_sha256: None,
-                            },
-                            MockGuardDecision::RequireApproval {
-                                approval_scope,
-                                reason_message,
-                            } => GuardEvaluateResponse {
-                                schema_version: String::from("unleash.guard.v1"),
-                                request_id: body_req_id,
-                                decision: WireGuardDecision::RequireApproval,
-                                evaluation_id: approval_scope,
-                                policy_version: String::from("1"),
-                                reason_code: String::from("APPROVAL_REQUIRED"),
-                                reason_message,
-                                expires_at_ms: None,
-                                constraints: Vec::new(),
-                                signature_sha256: None,
-                            },
-                        };
                         let hmac_key_opt = st.hmac_key.lock().unwrap().clone();
-                        if let Some(key_bytes) = hmac_key_opt.as_deref() {
-                            resp_dto.sign_hmac(key_bytes).unwrap();
-                        }
-                        let payload = serde_json::to_vec(&resp_dto).unwrap();
+                        let payload = if let MockGuardDecision::Stall { delay } = dec {
+                            tokio::time::sleep(delay).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        } else if schema_v == CONTRACT_VERSION_V1_1 {
+                            let (
+                                decision,
+                                evaluation_id,
+                                reason_code,
+                                reason_message,
+                                expires_at_ms,
+                                constraints,
+                            ) = if let Some(approval) = req_json
+                                .get("approval_resolution")
+                                .filter(|v| v.is_object())
+                            {
+                                let approved = !st.deny_phase2.load(Ordering::SeqCst)
+                                    && approval.get("decision").and_then(Value::as_str)
+                                        == Some("approved");
+                                if approved {
+                                    (
+                                        WireGuardDecision::Allow,
+                                        format!("eval-allow-p2-{eval_idx}"),
+                                        String::from("OK"),
+                                        String::from("approved phase 2 by mock guard"),
+                                        Some(chrono::Utc::now().timestamp_millis() + 60_000),
+                                        Vec::new(),
+                                    )
+                                } else {
+                                    (
+                                        WireGuardDecision::Deny,
+                                        format!("eval-deny-p2-{eval_idx}"),
+                                        String::from("APPROVAL_DENIED"),
+                                        String::from("denied phase 2 by mock guard"),
+                                        None,
+                                        Vec::new(),
+                                    )
+                                }
+                            } else {
+                                match dec {
+                                    MockGuardDecision::Allow {
+                                        constraints,
+                                        expires_at_ms,
+                                    } => (
+                                        WireGuardDecision::Allow,
+                                        format!("eval-allow-{eval_idx}"),
+                                        String::from("OK"),
+                                        String::from("allowed by mock guard"),
+                                        expires_at_ms.or_else(|| {
+                                            Some(chrono::Utc::now().timestamp_millis() + 60_000)
+                                        }),
+                                        constraints,
+                                    ),
+                                    MockGuardDecision::Deny {
+                                        reason_code,
+                                        reason_message,
+                                    } => (
+                                        WireGuardDecision::Deny,
+                                        format!("eval-deny-{eval_idx}"),
+                                        reason_code,
+                                        reason_message,
+                                        None,
+                                        Vec::new(),
+                                    ),
+                                    MockGuardDecision::RequireApproval {
+                                        approval_scope,
+                                        reason_message,
+                                    } => (
+                                        WireGuardDecision::RequireApproval,
+                                        approval_scope,
+                                        String::from("APPROVAL_REQUIRED"),
+                                        reason_message,
+                                        Some(chrono::Utc::now().timestamp_millis() + 120_000),
+                                        Vec::new(),
+                                    ),
+                                    MockGuardDecision::Stall { .. } => unreachable!(),
+                                }
+                            };
+                            let mut resp_dto = GuardEvaluateResponseV1_1 {
+                                schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                request_id: body_req_id,
+                                authorization_evaluation_id: auth_eval_id,
+                                decision,
+                                evaluation_id,
+                                policy_version: String::from("1"),
+                                policy_revision: 1,
+                                reason_code: reason_code.clone(),
+                                reason_message: reason_message.clone(),
+                                reasons: vec![ReasonEntryV1_1 {
+                                    code: reason_code,
+                                    message: reason_message,
+                                    source: String::from("policy"),
+                                }],
+                                expires_at_ms,
+                                constraints,
+                                audit_ref: format!("audit:mock-w3b:seq:{eval_idx}"),
+                                request_hash: format!("sha256:{}", "a".repeat(64)),
+                                signature_sha256: None,
+                            };
+                            if let Some(key_bytes) = hmac_key_opt.as_deref() {
+                                resp_dto.sign_hmac(key_bytes).unwrap();
+                            }
+                            serde_json::to_vec(&resp_dto).unwrap()
+                        } else {
+                            let mut resp_dto = match dec {
+                                MockGuardDecision::Stall { .. } => unreachable!(),
+                                MockGuardDecision::Allow {
+                                    constraints,
+                                    expires_at_ms,
+                                } => GuardEvaluateResponse {
+                                    schema_version: String::from("unleash.guard.v1"),
+                                    request_id: body_req_id,
+                                    decision: WireGuardDecision::Allow,
+                                    evaluation_id: format!("eval-allow-{eval_idx}"),
+                                    policy_version: String::from("1"),
+                                    reason_code: String::from("OK"),
+                                    reason_message: String::from("allowed by mock guard"),
+                                    expires_at_ms,
+                                    constraints,
+                                    signature_sha256: None,
+                                },
+                                MockGuardDecision::Deny {
+                                    reason_code,
+                                    reason_message,
+                                } => GuardEvaluateResponse {
+                                    schema_version: String::from("unleash.guard.v1"),
+                                    request_id: body_req_id,
+                                    decision: WireGuardDecision::Deny,
+                                    evaluation_id: format!("eval-deny-{eval_idx}"),
+                                    policy_version: String::from("1"),
+                                    reason_code,
+                                    reason_message,
+                                    expires_at_ms: None,
+                                    constraints: Vec::new(),
+                                    signature_sha256: None,
+                                },
+                                MockGuardDecision::RequireApproval {
+                                    approval_scope,
+                                    reason_message,
+                                } => GuardEvaluateResponse {
+                                    schema_version: String::from("unleash.guard.v1"),
+                                    request_id: body_req_id,
+                                    decision: WireGuardDecision::RequireApproval,
+                                    evaluation_id: approval_scope,
+                                    policy_version: String::from("1"),
+                                    reason_code: String::from("APPROVAL_REQUIRED"),
+                                    reason_message,
+                                    expires_at_ms: None,
+                                    constraints: Vec::new(),
+                                    signature_sha256: None,
+                                },
+                            };
+                            if let Some(key_bytes) = hmac_key_opt.as_deref() {
+                                resp_dto.sign_hmac(key_bytes).unwrap();
+                            }
+                            serde_json::to_vec(&resp_dto).unwrap()
+                        };
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             payload.len()
@@ -2090,6 +2247,394 @@ async fn t_audit_w3b_terminal_denial_cleans_volatile_secrets_and_renewal_approva
 
     handle
         .shutdown_graceful("deny test complete")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_audit_w3b_terminal_and_renewal_phase2_deny_prevents_dispatch() {
+    let rdv = local_test_dir("w3b-p2deny-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("w3b-p2deny-data").unwrap();
+    let proj_root = data.path().join("project");
+    std::fs::create_dir(&proj_root).unwrap();
+
+    let project = ProjectId::from_u128(0xA3D1);
+    let mission = MissionId::from_u128(0xA3D2);
+
+    let guard_srv = MockGuardServer::start(
+        MockGuardDecision::Allow {
+            constraints: Vec::new(),
+            expires_at_ms: None,
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let host_bin = ensure_packaged_host_executable();
+    let spawned_pids = Arc::new(Mutex::new(Vec::new()));
+    let _host_guard = HostProcessDropGuard(Arc::clone(&spawned_pids));
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        allow_loopback_http_guard: true,
+        terminal_canary_secrets: Vec::new(),
+        terminal_host_launcher: Arc::new(ExplicitHostLauncher {
+            executable: host_bin,
+            spawned_pids,
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "w3b-p2deny-test",
+    ))
+    .await
+    .unwrap();
+    let auth_gen = client.hello().authority_generation;
+
+    setup_project_and_mission(&mut client, auth_gen, project, mission, &proj_root).await;
+    client
+        .send_command(&configure_terminal_env_cmd(auth_gen, 301, 0))
+        .await
+        .unwrap();
+
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(302),
+            command_id: CommandId::from_u128(302),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth_gen.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ConfigureGuard".into(),
+            payload: obj(json!({"config": {
+                "config_id": "default",
+                "guard_mode": "guard_required",
+                "endpoint": guard_srv.addr,
+                "transport": "https_tls",
+                "secret_ref_id": null,
+                "evaluate_timeout_ms": 2000,
+                "health_check_interval_s": 30,
+                "decision_cache_max_age_s": 0,
+                "fallback_policy_ref": null,
+                "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+                "reason": "phase 2 deny test"
+            }})),
+        })
+        .await
+        .unwrap();
+
+    // 1. Live terminal acquired under Allow for ResizeTerminal Phase 2 Deny check
+    let live_tid = TerminalId::from_u128(0xA3D3);
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(303),
+            command_id: CommandId::from_u128(303),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: live_tid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "AcquireTerminal".into(),
+            payload: obj(json!({
+                "mission_id": mission,
+                "invocation_id": null,
+                "purpose_key": "live-term-p2deny",
+                "reuse_policy": "reuse_compatible",
+                "scope_id": project.to_string(),
+                "scope_revision": 2,
+                "worktree_id": null,
+                "cwd": ".",
+                "program": "/bin/sh",
+                "arguments": ["-c", "sleep 30"],
+                "environment_profile_id": "audit-term",
+                "pty": {"rows": 24, "cols": 80},
+                "readiness": {"kind": "process_started", "timeout_ms": 10000}
+            })),
+        })
+        .await
+        .unwrap();
+
+    let meta_deadline = Instant::now() + Duration::from_secs(10);
+    let (process_run_uuid, lease_id, fence, control_revision): (String, String, i64, u64) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, i64, i64)> = db
+            .query_row(
+                "SELECT t.process_run_uuid, t.lease_id, t.dispatch_id, l.fence, s.control_revision
+                 FROM terminal_allocations t
+                 JOIN terminal_sessions s ON s.terminal_id = t.terminal_id
+                 JOIN resource_leases l ON l.lease_id = s.lease_id
+                 WHERE t.terminal_id = ?1",
+                [live_tid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((pru, lid, Some(_), f, cr)) = row {
+            break (pru, lid, f, u64::try_from(cr).unwrap());
+        }
+        assert!(Instant::now() < meta_deadline, "live terminal not ready");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // 2. Switch to RequireApproval + deny_phase2 = true, reset eval counter
+    *guard_srv.decision.lock().unwrap() = MockGuardDecision::RequireApproval {
+        approval_scope: uuid::Uuid::from_u128(0xA3D0_5000).to_string(),
+        reason_message: "resize phase 1 requires approval".into(),
+    };
+    guard_srv.deny_phase2.store(true, Ordering::SeqCst);
+    guard_srv.seen_evals.store(0, Ordering::SeqCst);
+
+    let resize_cmd = CommandId::from_u128(304);
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(304),
+            command_id: resize_cmd,
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: live_tid.as_uuid(),
+            expected_revision: Revision::new(control_revision),
+            command_type: "ResizeTerminal".into(),
+            payload: obj(json!({
+                "terminal_id": live_tid,
+                "process_run_uuid": process_run_uuid,
+                "lease_id": lease_id,
+                "fence": fence,
+                "rows": 32,
+                "cols": 96
+            })),
+        })
+        .await
+        .unwrap();
+
+    let r_p1_dl = Instant::now() + Duration::from_secs(10);
+    let (resize_aid, resize_scope, resize_dig, resize_rev) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, String, i64)> = db
+            .query_row(
+                "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                 FROM terminal_renewal_intents r JOIN actions a ON a.action_id = r.action_id
+                 WHERE r.command_id = ?1",
+                [resize_cmd.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((aid, st, Some(scope), dig, rev)) = row
+            && st == "approval_required"
+        {
+            break (aid, scope, dig, u64::try_from(rev).unwrap());
+        }
+        assert!(
+            Instant::now() < r_p1_dl,
+            "ResizeTerminal did not enter approval_required"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(guard_srv.seen_evals.load(Ordering::SeqCst), 1);
+
+    let resize_action_id: unleash_domain::ActionId = resize_aid.parse().unwrap();
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(305),
+            command_id: CommandId::from_u128(305),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: resize_action_id.as_uuid(),
+            expected_revision: Revision::new(resize_rev),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": resize_action_id,
+                "approval_scope": resize_scope,
+                "payload_digest": resize_dig,
+                "decision": "approve",
+                "reason": "human approved resize; expect guard phase 2 deny"
+            })),
+        })
+        .await
+        .unwrap();
+
+    let r_p2_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (a_st, ref_ev, disp_id): (String, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT a.state, r.refusal_event_id, r.dispatch_id
+                 FROM terminal_renewal_intents r JOIN actions a ON a.action_id = r.action_id
+                 WHERE r.command_id = ?1",
+                [resize_cmd.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        if a_st == "denied" && ref_ev.is_some() {
+            assert!(disp_id.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < r_p2_dl,
+            "ResizeTerminal Phase 2 Deny did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(guard_srv.seen_evals.load(Ordering::SeqCst), 2);
+
+    // 3. AcquireTerminal under RequireApproval + deny_phase2 = true -> ResolveActionApproval(Approve) -> Phase 2 Deny -> 0 dispatch!
+    guard_srv.seen_evals.store(0, Ordering::SeqCst);
+    let p2_deny_tid = TerminalId::from_u128(0xA3D4);
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(306),
+            command_id: CommandId::from_u128(306),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: p2_deny_tid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "AcquireTerminal".into(),
+            payload: obj(json!({
+                "mission_id": mission,
+                "invocation_id": null,
+                "purpose_key": "p2deny-acquire",
+                "reuse_policy": "reuse_compatible",
+                "scope_id": project.to_string(),
+                "scope_revision": 2,
+                "worktree_id": null,
+                "cwd": ".",
+                "program": "/bin/sh",
+                "arguments": ["-c", "echo should-not-run"],
+                "environment_profile_id": "audit-term",
+                "pty": {"rows": 24, "cols": 80},
+                "readiness": {"kind": "process_started", "timeout_ms": 10000}
+            })),
+        })
+        .await
+        .unwrap();
+
+    let a_p1_dl = Instant::now() + Duration::from_secs(10);
+    let (term_aid, term_scope, term_dig, term_rev) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, String, i64)> = db
+            .query_row(
+                "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                 FROM actions a JOIN terminal_allocations t ON t.action_id = a.action_id
+                 WHERE t.terminal_id = ?1",
+                [p2_deny_tid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((aid, st, Some(scope), dig, rev)) = row
+            && st == "approval_required"
+        {
+            break (aid, scope, dig, u64::try_from(rev).unwrap());
+        }
+        assert!(
+            Instant::now() < a_p1_dl,
+            "AcquireTerminal did not enter approval_required"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(guard_srv.seen_evals.load(Ordering::SeqCst), 1);
+
+    let term_action_id: unleash_domain::ActionId = term_aid.parse().unwrap();
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(307),
+            command_id: CommandId::from_u128(307),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: term_action_id.as_uuid(),
+            expected_revision: Revision::new(term_rev),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": term_action_id,
+                "approval_scope": term_scope,
+                "payload_digest": term_dig,
+                "decision": "approve",
+                "reason": "human approved terminal; expect guard phase 2 deny"
+            })),
+        })
+        .await
+        .unwrap();
+
+    let a_p2_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (a_st, t_disp): (String, Option<String>) = db
+            .query_row(
+                "SELECT a.state, t.dispatch_id
+                 FROM terminal_allocations t JOIN actions a ON a.action_id = t.action_id
+                 WHERE t.terminal_id = ?1",
+                [p2_deny_tid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if a_st == "denied" {
+            assert!(t_disp.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < a_p2_dl,
+            "AcquireTerminal Phase 2 Deny did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(guard_srv.seen_evals.load(Ordering::SeqCst), 2);
+    {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let dispatches: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM action_dispatches WHERE action_id = ?1",
+                [term_aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dispatches, 0,
+            "AcquireTerminal Phase 2 Deny ne doit jamais dispatcher"
+        );
+    }
+
+    handle
+        .shutdown_graceful("phase2 deny terminal test complete")
         .await
         .unwrap();
 }

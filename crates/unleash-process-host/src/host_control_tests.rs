@@ -55,9 +55,14 @@ fn fixture_with_observer(
     let runtime = directory.path().join("runtime");
     unleash_platform::ensure_private_rendezvous_dir(&runtime).unwrap();
     let runtime = runtime.canonicalize().unwrap();
+    let host_id = HostId::from_u128(1);
     let environment = std::collections::BTreeMap::from([("LANG".into(), "C".into())]);
     let expected = crate::effective_environment_digest_v1(
-        &crate::explicit_environment_v1(&environment, &runtime.join("child-tmp")).unwrap(),
+        &crate::explicit_environment_v1(
+            &environment,
+            &crate::isolated_child_tmp_dir(&runtime, &host_id),
+        )
+        .unwrap(),
     )
     .unwrap();
     let spec = HostBootstrapSpec {
@@ -66,7 +71,7 @@ fn fixture_with_observer(
         expected_effective_environment_digest: expected,
         allocation_context_digest: Sha256Digest::from_bytes(b"synthetic host component context"),
         runtime_dir: runtime.clone(),
-        host_id: HostId::from_u128(1),
+        host_id,
         process_id: ProcessId::from_u128(2),
         terminal_id: Some(TerminalId::from_u128(3)),
         process_run_uuid: ProcessRunUuid::from_u128(4),

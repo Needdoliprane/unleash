@@ -707,7 +707,18 @@ fn prepare_explicit_v1_standard(
             ),
         });
     }
-    let child_tmp = runtime.join("child-tmp");
+    let child_tmp = crate::manifest::isolated_child_tmp_dir(runtime, &spec.host_id);
+    if child_tmp.starts_with(runtime) || runtime.starts_with(&child_tmp) {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: String::from(
+                "child TMPDIR must remain strictly outside private host runtime directory",
+            ),
+        });
+    }
+    if let Some(tmp_parent) = child_tmp.parent() {
+        ensure_private_rendezvous_dir(tmp_parent)?;
+        validate_rendezvous_dir(tmp_parent)?;
+    }
     let clean_env = crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
     let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
     if spec.expected_effective_environment_digest != digest {

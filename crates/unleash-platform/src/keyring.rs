@@ -480,6 +480,7 @@ pub struct OsNativeKeyring {
     driver: OsKeyringDriver,
     service: String,
     runner: Arc<dyn KeyringCommandRunner>,
+    use_native_security_framework: bool,
 }
 
 impl fmt::Debug for OsNativeKeyring {
@@ -554,7 +555,12 @@ impl OsNativeKeyring {
     /// Construit l'adaptateur macOS système (`/usr/bin/security -i`).
     #[must_use]
     pub fn macos_default() -> Self {
-        Self::for_macos_with_runner(Arc::new(SystemKeyringCommandRunner))
+        Self {
+            driver: OsKeyringDriver::MacosSecurity,
+            service: String::from(DEFAULT_OS_KEYRING_SERVICE),
+            runner: Arc::new(SystemKeyringCommandRunner),
+            use_native_security_framework: true,
+        }
     }
 
     /// Construit l'adaptateur macOS avec exécuteur injectable pour les tests.
@@ -564,6 +570,7 @@ impl OsNativeKeyring {
             driver: OsKeyringDriver::MacosSecurity,
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner,
+            use_native_security_framework: false,
         }
     }
 
@@ -588,6 +595,7 @@ impl OsNativeKeyring {
             },
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner,
+            use_native_security_framework: false,
         }
     }
 
@@ -846,6 +854,110 @@ fn require_dbus_address(raw: &str) -> Result<&str, KeyringError> {
     Ok(trimmed)
 }
 
+fn sanitize_macos_trusted_app_path(path: &std::path::Path) -> Result<String, KeyringError> {
+    let text = path.to_str().ok_or_else(|| KeyringError::Unavailable {
+        reason: String::from("chemin binaire Unleash non UTF-8 pour l'ACL Keychain macOS"),
+    })?;
+    if text.is_empty()
+        || text.bytes().any(|b| b.is_ascii_control())
+        || text.contains(['"', '\'', '\\', '$', '`'])
+    {
+        return Err(KeyringError::Unavailable {
+            reason: String::from(
+                "chemin binaire Unleash invalide pour l'ACL Keychain macOS (caractères interdits)",
+            ),
+        });
+    }
+    Ok(text.to_owned())
+}
+
+/// Construit les drapeaux `-T` macOS Keychain retirant `/usr/bin/security` de l'ACL par défaut
+/// (`-T ""`) et restreignant l'accès déchiffré au binaire courant (et éventuels binaires frères
+/// Unleash co-localisés) (`AUD-UNL-015`).
+///
+/// # Errors
+/// Retourne [`KeyringError::Unavailable`] si l'exécutable courant ne peut pas être résolu ou
+/// contient des caractères incompatibles avec le script `security -i`.
+pub fn macos_trusted_application_acl_args() -> Result<String, KeyringError> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|err| KeyringError::Unavailable {
+            reason: format!(
+                "impossible de résoudre l'exécutable courant pour l'ACL Keychain macOS : {}",
+                err.kind()
+            ),
+        })?;
+    let mut apps = BTreeSet::new();
+    apps.insert(sanitize_macos_trusted_app_path(&exe)?);
+    if let Some(parent) = exe.parent() {
+        for sibling in [
+            "unleashd",
+            "unleash",
+            "unleash-gui",
+            "unleash-tui",
+            "unleash-web",
+        ] {
+            let candidate = parent.join(sibling);
+            if candidate.is_file()
+                && let Ok(canon) = std::fs::canonicalize(&candidate)
+                && let Ok(sanitized) = sanitize_macos_trusted_app_path(&canon)
+            {
+                apps.insert(sanitized);
+            }
+        }
+    }
+    let mut out = String::from(r#"-T """#);
+    for app in apps {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, " -T \"{app}\"");
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_security_framework(
+    service: &str,
+    account: &str,
+) -> Result<SecretString, KeyringError> {
+    use security_framework::os::macos::passwords::find_generic_password;
+
+    match find_generic_password(None, service, account) {
+        Ok((password_bytes, _item)) => {
+            let mut raw = Zeroizing::new(password_bytes.as_ref().to_vec());
+            drop(password_bytes);
+            if let Some(b64_payload) = raw
+                .as_slice()
+                .strip_prefix(MACOS_KEYCHAIN_B64_PREFIX.as_bytes())
+            {
+                let decoded = base64_decode_zeroizing(b64_payload)?;
+                raw.zeroize();
+                encode_secret_from_zeroizing(decoded)
+            } else {
+                encode_secret_from_zeroizing(raw)
+            }
+        }
+        Err(err) => {
+            let code = err.code();
+            // errSecItemNotFound = -25300
+            if code == -25300 {
+                Err(KeyringError::NotFound)
+            // errSecInteractionNotAllowed = -25308
+            } else if code == -25308 {
+                Err(KeyringError::Locked)
+            // errSecAuthFailed = -25293, errSecUserCanceled = -128, errSecACLNotSimple = -25244
+            } else if matches!(code, -25293 | -128 | -25244) {
+                Err(KeyringError::AccessDenied {
+                    reason: format!("accès au trousseau macOS refusé (OSStatus {code})"),
+                })
+            } else {
+                Err(KeyringError::Unavailable {
+                    reason: format!("trousseau macOS indisponible (OSStatus {code})"),
+                })
+            }
+        }
+    }
+}
+
 impl KeyringPort for OsNativeKeyring {
     fn backend_kind(&self) -> KeyringBackendKind {
         match self.driver {
@@ -873,6 +985,7 @@ impl KeyringPort for OsNativeKeyring {
             OsKeyringDriver::MacosSecurity => {
                 // Encodage ASCII strict mono-ligne (`ovpt-b64v1:<base64>`) afin que `/usr/bin/security -w`
                 // ne bascule jamais en sortie hexadécimale ambiguë sur multi-ligne / non-ASCII / clé hex.
+                let acl_args = macos_trusted_application_acl_args()?;
                 let b64_secret = base64_encode_zeroizing(secret.expose_secret().as_bytes());
                 let wrapped = Zeroizing::new(format!(
                     "{MACOS_KEYCHAIN_B64_PREFIX}{}",
@@ -880,7 +993,7 @@ impl KeyringPort for OsNativeKeyring {
                 ));
                 let hex_secret = hex_encode_lower(wrapped.as_bytes());
                 let script = Zeroizing::new(format!(
-                    "add-generic-password -U -a {account} -s {} -X {}\n",
+                    "add-generic-password -U -a {account} -s {} {acl_args} -X {}\n",
                     self.service,
                     hex_secret.as_str(),
                 ));
@@ -935,6 +1048,10 @@ impl KeyringPort for OsNativeKeyring {
         let account = Self::validate_account(reference)?;
         match &self.driver {
             OsKeyringDriver::MacosSecurity => {
+                #[cfg(target_os = "macos")]
+                if self.use_native_security_framework {
+                    return load_macos_security_framework(&self.service, account);
+                }
                 let script = Zeroizing::new(format!(
                     "find-generic-password -a {account} -s {} -w\n",
                     self.service,

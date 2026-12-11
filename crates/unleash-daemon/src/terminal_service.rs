@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Mutex, OnceLock};
 use unleash_action_broker::{
     ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome, EffectiveAuthority,
-    EffectsClass, HostIsolationProbe, IsolationMode as BrokerIsolationMode, IsolationRequirements,
+    AuthorizationDecision, AuthorizationOutcome, EffectiveAuthority, EffectsClass,
+    HostIsolationProbe, IsolationMode as BrokerIsolationMode, IsolationRequirements,
     NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{DataLocality, Fence, LineageFence, ModelPolicy, ReconcileStrategy};
@@ -593,15 +593,16 @@ async fn prepare_approved_resume_context(
         .await;
         return None;
     };
-    let Ok(decision) = broker.resume_human_approved_action(
-        AuthorizationEvaluation {
-            evaluation_id: correlation.evaluation,
-            previous_evaluation_id: correlation.previous_evaluation,
-        },
-        intent,
+    let Ok(decision) = crate::guard_runtime::authorize_human_approved_action(
+        state,
+        &broker,
         &authority,
-        &correlation.resolution_id,
-    ) else {
+        intent,
+        &correlation,
+        policy.guard_config.as_ref(),
+    )
+    .await
+    else {
         dispose_undispatched_approved_terminal(
             state,
             action_id,
@@ -1113,9 +1114,15 @@ fn prepare_host_launch(
     };
     let base = state.store.config().data_root.join("process-hosts");
     unleash_platform::ensure_private_rendezvous_dir(&base)?;
+    let child_tmp_base = state.store.config().data_root.join("child-tmp");
+    unleash_platform::ensure_private_rendezvous_dir(&child_tmp_base)?;
     let runtime = base.join(c.host_id.to_string());
     unleash_platform::ensure_private_rendezvous_dir(&runtime)?;
     let runtime = runtime.canonicalize()?;
+    let child_tmp = unleash_process_host::isolated_child_tmp_dir(&runtime, &c.host_id);
+    if let Some(tmp_parent) = child_tmp.parent() {
+        unleash_platform::ensure_private_rendezvous_dir(tmp_parent)?;
+    }
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&secret_path, &secret)?;
     let launch_arguments =
@@ -1140,7 +1147,7 @@ fn prepare_host_launch(
         &launch_arguments,
         &profile.variables,
     )?;
-    let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
+    let effective = explicit_environment_v1(&profile.variables, &child_tmp)?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
         protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,

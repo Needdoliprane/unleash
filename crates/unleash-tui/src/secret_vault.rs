@@ -479,7 +479,15 @@ fn build_macos_keychain_script(
     service: &str,
     account: &str,
     secret_utf8: &[u8],
-) -> Zeroizing<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>, SecretVaultError> {
+    let acl_args =
+        unleash_platform::keyring::macos_trusted_application_acl_args().map_err(|_| {
+            SecretVaultError::Unavailable {
+                reason: String::from(
+                    "Impossible de résoudre les exécutables Unleash pour l'ACL Keychain macOS",
+                ),
+            }
+        })?;
     let b64 = encode_b64_bytes(secret_utf8);
     let mut wrapped = Zeroizing::new(Vec::with_capacity(
         MACOS_KEYCHAIN_B64_PREFIX.len().saturating_add(b64.len()),
@@ -488,7 +496,7 @@ fn build_macos_keychain_script(
     wrapped.extend_from_slice(&b64);
     drop(b64);
 
-    let prefix = format!("add-generic-password -U -a {account} -s {service} -X ");
+    let prefix = format!("add-generic-password -U -a {account} -s {service} {acl_args} -X ");
     let mut script = Zeroizing::new(Vec::with_capacity(
         prefix
             .len()
@@ -499,7 +507,7 @@ fn build_macos_keychain_script(
     append_hex_lower(&mut script, &wrapped);
     drop(wrapped);
     script.push(b'\n');
-    script
+    Ok(script)
 }
 
 impl SecretVaultBackend for OsSecretVault {
@@ -545,7 +553,7 @@ fn store_secret_macos(
     account: &str,
     secret_utf8: &[u8],
 ) -> Result<(), SecretVaultError> {
-    let mut script = build_macos_keychain_script(service, account, secret_utf8);
+    let mut script = build_macos_keychain_script(service, account, secret_utf8)?;
 
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
@@ -681,14 +689,16 @@ mod tests {
         let b64 = encode_b64_bytes(b"sk-test-secret");
         assert_eq!(b64.len(), b64.capacity(), "zéro réallocation base64");
 
-        let script = build_macos_keychain_script(OS_KEYRING_SERVICE, "acct-1", b"sk-test-secret");
+        let script = build_macos_keychain_script(OS_KEYRING_SERVICE, "acct-1", b"sk-test-secret")
+            .unwrap_or_else(|e| panic!("build_macos_keychain_script failed: {e}"));
         assert_eq!(
             script.len(),
             script.capacity(),
             "zéro réallocation script macOS"
         );
         let text = String::from_utf8(script.to_vec()).unwrap_or_default();
-        assert!(text.starts_with("add-generic-password -U -a acct-1 -s ovpt.unleash -X "));
+        assert!(text.starts_with(r#"add-generic-password -U -a acct-1 -s ovpt.unleash -T """#));
+        assert!(text.contains(" -X "));
         assert!(!text.contains("sk-test-secret"));
     }
 }

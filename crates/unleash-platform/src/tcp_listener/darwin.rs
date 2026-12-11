@@ -24,6 +24,7 @@ const SO_REUSEPORT: i16 = 0x0200;
 const MAX_FD_LIST_BYTES: usize = 1_048_576;
 const MAX_ATTEMPTS: usize = 3;
 const INSPECTION_BUDGET: Duration = Duration::from_secs(1);
+const LOOPBACK_OWNER_SCAN_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Descriptor {
@@ -123,6 +124,15 @@ fn list_all_pids() -> Result<Vec<u32>, TcpListenerError> {
     Ok(unique.into_iter().collect())
 }
 
+fn pid_has_loopback_candidate(
+    pid: u32,
+    endpoint: SocketAddr,
+    deadline: Instant,
+) -> Result<bool, TcpListenerError> {
+    let fds = descriptors(pid)?;
+    Ok(!candidates(pid, &fds, endpoint, deadline)?.is_empty())
+}
+
 pub(super) fn observe_loopback_owner(
     endpoint: SocketAddr,
 ) -> Result<OsProcessIdentity, TcpListenerError> {
@@ -131,7 +141,7 @@ pub(super) fn observe_loopback_owner(
     }
     let my_uid = crate::effective_uid();
     let my_boot = crate::current_boot_identity().map_err(|_| TcpListenerError::Unavailable)?;
-    let deadline = Instant::now() + INSPECTION_BUDGET;
+    let deadline = Instant::now() + LOOPBACK_OWNER_SCAN_BUDGET;
     let pids = list_all_pids()?;
     let mut matches = Vec::new();
     for pid in pids {
@@ -142,6 +152,22 @@ pub(super) fn observe_loopback_owner(
             continue;
         };
         if identity.owner_uid != my_uid || identity.boot_identity != my_boot {
+            continue;
+        }
+        let may_hold_listener = match pid_has_loopback_candidate(identity.pid, endpoint, deadline) {
+            Ok(found) => found,
+            Err(TcpListenerError::AmbiguousListener) => {
+                return Err(TcpListenerError::AmbiguousListener);
+            }
+            Err(TcpListenerError::IncompleteDescriptorList) => true,
+            Err(
+                TcpListenerError::ListenerNotFound
+                | TcpListenerError::IdentityChanged
+                | TcpListenerError::AccessDenied,
+            ) => false,
+            Err(err) => return Err(err),
+        };
+        if !may_hold_listener {
             continue;
         }
         match observe(&identity, endpoint) {

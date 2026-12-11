@@ -26,8 +26,13 @@ const SECRET: &str = "redteam-process-host-secret";
 
 fn build_spec(runtime: &Path, cwd: &Path, program: &str, args: Vec<String>) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
+    let host_id = HostId::from_u128(0x9901);
     let digest = effective_environment_digest_v1(
-        &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
+        &explicit_environment_v1(
+            &env,
+            &unleash_process_host::isolated_child_tmp_dir(runtime, &host_id),
+        )
+        .unwrap(),
     )
     .unwrap();
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
@@ -42,7 +47,7 @@ fn build_spec(runtime: &Path, cwd: &Path, program: &str, args: Vec<String>) -> H
         expected_effective_environment_digest: digest,
         allocation_context_digest: Sha256Digest::from_bytes(b"rt-process-host-allocation"),
         runtime_dir: runtime.to_path_buf(),
-        host_id: HostId::from_u128(0x9901),
+        host_id,
         process_id: ProcessId::from_u128(0x9902),
         terminal_id: None,
         process_run_uuid: ProcessRunUuid::from_u128(0x9903),

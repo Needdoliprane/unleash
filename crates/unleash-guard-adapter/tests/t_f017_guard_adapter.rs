@@ -1644,6 +1644,173 @@ async fn t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrai
     Ok(())
 }
 
+#[tokio::test]
+async fn t_guard_optional_http_never_falls_back_on_401_403_bad_hmac_or_malformed() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(33_901));
+    let dir = local_test_dir("guard-opt-http-401")?;
+    let root = dir.path().to_path_buf();
+    let fence = LineageFence::new(
+        AuthorityGeneration::from_u128(34),
+        DaemonEpoch::INITIAL,
+        Fence::new(1),
+    );
+    let project_id = ProjectId::from_u128(334);
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("project"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: None,
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![root.clone()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let fallback = Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+        "policy.local.fallback.v1",
+    ]));
+    let broker = ActionBroker::new_for_test_memory(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        spy.clone(),
+        fallback,
+        BrokerConfig::for_test(fence),
+    );
+
+    let adapter = Arc::new(
+        HttpGuardAdapter::new(
+            GuardAdapterConfig::builder(server.base_url())
+                .allow_loopback_http(true)
+                .timeout(Duration::from_secs(2))
+                .bearer_token(SecretString::from(CANARY_BEARER_TOKEN.to_owned()))
+                .hmac_key(SecretString::from(CANARY_HMAC_KEY.to_owned()))
+                .build()?,
+        )?
+        .with_clock(clock.clone())
+        .with_id_generator(Arc::new(DeterministicIdGenerator::new(45_000))),
+    );
+
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        false,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "9",
+        1_767_225_600_000,
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let admin = CallerIdentity::admin(ActorId::new("uid:501")?);
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(format!("https://127.0.0.1:{}", server.addr.port())),
+                guard_mode: Some(GuardMode::GuardOptional {
+                    fallback_policy_ref: String::from("policy.local.fallback.v1"),
+                }),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(adapter),
+        )
+        .await?;
+
+    let broker_id_cursor = DeterministicIdGenerator::new(45_000);
+    let _caps_rid = broker_id_cursor.new_uuid();
+    let _health_rid = broker_id_cursor.new_uuid();
+
+    // 401 Unauthorized, 403 Forbidden, mauvais HMAC, JSON malformé : tous refusés GuardDenied.
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "401 Unauthorized",
+        r#"{"error":{"code":"UNAUTHORIZED","message":"invalid bearer token"}}"#,
+    )));
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "403 Forbidden",
+        r#"{"error":{"code":"FORBIDDEN","message":"policy token forbidden"}}"#,
+    )));
+    let _rid_401 = broker_id_cursor.new_uuid();
+    let _rid_403 = broker_id_cursor.new_uuid();
+    let bad_hmac_rid = broker_id_cursor.new_uuid().to_string();
+    server.push_json(&sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &bad_hmac_rid,
+        WireGuardDecision::Allow,
+        "eval-bad-hmac",
+        "9",
+        "OK",
+        "tampered allow",
+        Some(1_767_225_660_000),
+        Vec::new(),
+        b"wrong-hmac-key-0123456789abcdef01",
+    ));
+    server.push_json("{invalid-json");
+
+    for (idx, label) in ["http_401", "http_403", "bad_hmac", "malformed_json"]
+        .into_iter()
+        .enumerate()
+    {
+        let intent = ActionIntent {
+            action_id: ids.new_action_id(),
+            subject: ActionSubject::new_control_plane(
+                ActorId::new("uid:501")?,
+                format!("cmd:auth:{idx}"),
+            )?,
+            project_id: Some(project_id),
+            verb: String::from("fs.write"),
+            resource_refs: vec![NormalizedResourceRef::Path(
+                root.join(format!("{label}.txt")),
+            )],
+            payload_digest: ActionIntent::compute_payload_digest(
+                &serde_json::json!({ "case": label }),
+            )?,
+            reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+            effects_class: EffectsClass::LocalWrite,
+            scope_revision: Revision::new(1),
+            policy_revision: Revision::INITIAL,
+            lineage_fence: fence,
+            action_deadline: TimestampMs::new(clock.utc_ms() + 60_000),
+            isolation_requirements: IsolationRequirements::from_authority(&authority),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        };
+        let aid = intent.action_id;
+        let err = broker
+            .authorize_action(intent, &authority)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ActionBrokerError::GuardDenied { .. }),
+            "cas `{label}` sous GuardOptional doit retourner GuardDenied, obtenu {err:?}"
+        );
+        assert_eq!(broker.action_state(aid), Some(ActionState::Denied));
+    }
+
+    spy.assert_zero_dispatches();
+    Ok(())
+}
+
 #[test]
 fn t_f017_guard_adapter_manifest_has_no_store_or_daemon_deps() -> TestResult {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");

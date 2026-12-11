@@ -154,6 +154,12 @@ pub enum BrokerAuthorizationOutcome {
         approval_scope: ApprovalScopeId,
         /// Référence de décision.
         decision_ref: String,
+        /// Digest d'approbation `approval_v1` renvoyé en Phase 1, si présent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_digest: Option<Sha256Digest>,
+        /// Échéance `expires_at_ms` renvoyée en Phase 1, si présente.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<TimestampMs>,
         /// Révision fournie par le broker, distincte du CAS `SQLite`.
         revision: Revision,
     },

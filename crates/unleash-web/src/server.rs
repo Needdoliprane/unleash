@@ -1424,6 +1424,30 @@ async fn handle_query_operation(
     }
 }
 
+fn ipc_operator_actor_for_session(actor_label: &str) -> Option<String> {
+    let trimmed = actor_label.trim();
+    let (prefix, rest) = if let Some(s) = trimmed.strip_prefix("oidc:") {
+        ("oidc:", s)
+    } else if let Some(s) = trimmed.strip_prefix("password:") {
+        ("password:", s)
+    } else if let Some(s) = trimmed.strip_prefix("otp:") {
+        ("otp:", s)
+    } else if let Some(s) = trimmed.strip_prefix("proxy:") {
+        ("proxy:", s)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 108 && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Some(trimmed.to_owned());
+    }
+    let digest = sha256_digest(trimmed.as_bytes());
+    let short_hex = hex::encode(digest.get(..16).unwrap_or(&digest));
+    Some(format!("{prefix}sha256:{short_hex}"))
+}
+
 async fn handle_command_operation(
     op_name: String,
     req: Request<Incoming>,
@@ -1452,7 +1476,12 @@ async fn handle_command_operation(
         }
     };
     let command_id = input.command_id;
-    match state.core.submit_command(op, input).await {
+    let op_actor = ipc_operator_actor_for_session(&session.actor_label);
+    match state
+        .core
+        .submit_command_as_operator(op, input, op_actor.as_deref())
+        .await
+    {
         Ok((receipt, maybe_secret_meta)) => {
             tracing::info!(
                 actor = %session.actor_label,

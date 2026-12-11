@@ -820,4 +820,12 @@ pub trait GuardPort: Send + Sync {
     ) -> Option<GuardApprovalCorrelation> {
         None
     }
+
+    /// Retourne l'échéance `expires_at_ms` renvoyée en Phase 1 pour une décision `RequireApproval`.
+    fn lookup_approval_expires_at_ms(
+        &self,
+        _decision_ref: &GuardDecisionRef,
+    ) -> Option<TimestampMs> {
+        None
+    }
 }

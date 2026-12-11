@@ -448,7 +448,7 @@ fn rendezvous(
     }
     let digest = effective_environment_digest_v1(&explicit_environment_v1(
         &profile.variables,
-        &runtime.join("child-tmp"),
+        &unleash_process_host::isolated_child_tmp_dir(&runtime, &c.host_id),
     )?)?;
     if manifest.effective_environment_digest != digest {
         return Err("terminal applied environment changed".into());

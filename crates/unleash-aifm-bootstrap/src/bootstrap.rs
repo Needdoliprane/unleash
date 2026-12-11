@@ -55,6 +55,9 @@ const DEFAULT_MAX_503_RETRIES: u32 = 3;
 /// Plafond maximal d'attente sur un seul en-tête `Retry-After` (secondes).
 const DEFAULT_MAX_RETRY_AFTER_SECS: u64 = 10;
 
+/// Délai maximal par défaut d'observation de l'état initial/terminal du run local (`unleashd`).
+pub const DEFAULT_RUN_OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Options réglables du pipeline de bootstrap (délais IPC et bornes de reprise `503`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootstrapOptions {
@@ -64,6 +67,8 @@ pub struct BootstrapOptions {
     pub max_503_retries: u32,
     /// Plafond par pause `Retry-After` (secondes).
     pub max_retry_after_secs: u64,
+    /// Délai maximal d'observation d'un état terminal du run local (`GetRun`).
+    pub run_observe_timeout: Duration,
 }
 
 impl Default for BootstrapOptions {
@@ -72,6 +77,7 @@ impl Default for BootstrapOptions {
             ipc_timeout: Duration::from_secs(30),
             max_503_retries: DEFAULT_MAX_503_RETRIES,
             max_retry_after_secs: DEFAULT_MAX_RETRY_AFTER_SECS,
+            run_observe_timeout: DEFAULT_RUN_OBSERVE_TIMEOUT,
         }
     }
 }

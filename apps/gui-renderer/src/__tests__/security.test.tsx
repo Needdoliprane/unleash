@@ -3,7 +3,11 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { App } from "../App";
+import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildSafeFallbackMarkdownAst, sanitizeHttpUrl } from "../ipc/tauriBridge";
+import type { MarkdownDocumentAst } from "../ipc/types";
+import { ChatMarkdown } from "../spaces/chat/ChatMarkdown";
+import { FixtureTransport } from "../test/fixtureTransport";
 
 describe("AC-F014-014 — Neutralisation des injections et absence de canari secret", () => {
   it("rend inertes les injections HTML, SVG, attributs onload/onerror et URLs javascript:/data:", async () => {
@@ -79,5 +83,78 @@ describe("AC-F014-014 — Neutralisation des injections et absence de canari sec
 
     inspectStorage(window.localStorage);
     inspectStorage(window.sessionStorage);
+  });
+
+  it("renders_hostile_link_nodes_inert", async () => {
+    const hostileAst: MarkdownDocumentAst = {
+      truncated: false,
+      total_nodes: 6,
+      blocked_raw_html_count: 0,
+      blocked_url_count: 0,
+      blocks: [
+        {
+          kind: "paragraph",
+          children: [
+            {
+              kind: "link",
+              href: "javascript:alert(1)",
+              title: null,
+              children: [{ kind: "text", text: "XSS-JS" }],
+            },
+            {
+              kind: "link",
+              href: "data:text/html,<script>alert(2)</script>",
+              title: null,
+              children: [{ kind: "text", text: "XSS-DATA" }],
+            },
+            {
+              kind: "link",
+              href: "vbscript:msgbox(3)",
+              title: null,
+              children: [{ kind: "text", text: "XSS-VBS" }],
+            },
+            {
+              kind: "link",
+              href: "https://user:pass@evil.example/steal",
+              title: null,
+              children: [{ kind: "text", text: "XSS-USERINFO" }],
+            },
+            {
+              kind: "link",
+              href: "https://example.org/safe",
+              title: "Sûr",
+              children: [{ kind: "text", text: "SAFE-LINK" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const transport = new FixtureTransport({
+      markdown: () => hostileAst,
+    });
+
+    const chatRender = render(<ChatMarkdown body="raw-ast-hostile" transport={transport} />);
+    await screen.findByText("SAFE-LINK");
+    const chatAnchors = Array.from(chatRender.container.querySelectorAll("a"));
+    expect(chatAnchors).toHaveLength(1);
+    expect(chatAnchors[0]?.getAttribute("href")).toBe("https://example.org/safe");
+    expect(chatAnchors[0]?.textContent).toBe("SAFE-LINK");
+    for (const label of ["XSS-JS", "XSS-DATA", "XSS-VBS", "XSS-USERINFO"]) {
+      expect(chatRender.container.textContent).toContain(label);
+    }
+    chatRender.unmount();
+
+    const reportRender = render(
+      <DiffAndReportPanel diff={null} reportAst={hostileAst} mode="report" />,
+    );
+    const reportRegion = reportRender.getByTestId("markdown-ast-report");
+    const reportAnchors = Array.from(reportRegion.querySelectorAll("a"));
+    expect(reportAnchors).toHaveLength(1);
+    expect(reportAnchors[0]?.getAttribute("href")).toBe("https://example.org/safe");
+    expect(reportAnchors[0]?.textContent).toBe("SAFE-LINK");
+    for (const label of ["XSS-JS", "XSS-DATA", "XSS-VBS", "XSS-USERINFO"]) {
+      expect(reportRegion.textContent).toContain(label);
+    }
   });
 });

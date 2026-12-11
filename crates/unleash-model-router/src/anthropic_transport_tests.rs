@@ -868,32 +868,22 @@ async fn t_f012_011_messages_absent_usage_remains_unknown() -> TestResult {
 #[tokio::test]
 async fn t_f012_007_messages_untrusted_ca_and_wrong_name_have_no_post() -> TestResult {
     for trusted_wrong_name in [false, true] {
-        let tls = TlsFixture::new()?;
+        let tls = if trusted_wrong_name {
+            TlsFixture::new_with_server_san("wrong-host.invalid")?
+        } else {
+            TlsFixture::new()?
+        };
         let server = Server::new(tls.server.clone(), Reply::Complete(TEXT.into())).await?;
         let fixture = Fixture::new(JournalMode::Accept)?;
         let request = MessagesRequest::new(
-            &format!(
-                "https://{}:{}/v1/messages",
-                if trusted_wrong_name {
-                    "127.0.0.1"
-                } else {
-                    "localhost"
-                },
-                server.port
-            ),
+            &format!("https://localhost:{}/v1/messages", server.port),
             "fixture-model",
             "hello",
             Fixture::profile(1)?,
             fixture.secret.clone(),
         )?;
         let auth = Fixture::authority(&fixture.secret);
-        let mut intent = fixture.intent(&request, server.port, &auth)?;
-        if trusted_wrong_name
-            && let Some(NormalizedResourceRef::NetworkEndpoint { host, .. }) =
-                intent.resource_refs.get_mut(1)
-        {
-            *host = "127.0.0.1".into();
-        }
+        let intent = fixture.intent(&request, server.port, &auth)?;
         let decision = fixture.authorize(intent, &auth).await?;
         let execution = execute_fixture(
             request,

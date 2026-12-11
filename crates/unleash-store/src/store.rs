@@ -3695,6 +3695,59 @@ impl UnleashStore {
         self.read_snapshot(|conn, _ctx| list_secret_references_conn(conn, namespace))
     }
 
+    /// Marque une référence révoquée comme effectivement purgée du coffre local et résout l'alerte
+    /// éventuelle `secret-purge-pending:<id>` (`AUD-UNL-016`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur SQL.
+    pub fn mark_secret_reference_purged(&self, secret_ref_id: &str) -> Result<(), StoreError> {
+        let id = secret_ref_id.to_owned();
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
+                crate::policies_secrets::tx_mark_secret_reference_purged(tx, now_ms, &id)
+            })
+    }
+
+    /// Marque une référence révoquée comme en attente de purge locale suite à un échec trousseau,
+    /// met éventuellement à jour le `result_ref` du reçu pour idempotence (`AUD-UNL-016`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur SQL.
+    pub fn mark_secret_reference_purge_failed(
+        &self,
+        secret_ref_id: &str,
+        diagnostic: &str,
+        update_receipt_for: Option<(ActorId, CommandId, Option<String>)>,
+    ) -> Result<(), StoreError> {
+        let id = secret_ref_id.to_owned();
+        let diag = diagnostic.to_owned();
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
+                let receipt_tuple = update_receipt_for
+                    .as_ref()
+                    .map(|(a, c, r)| (a, *c, r.as_deref()));
+                crate::policies_secrets::tx_mark_secret_reference_purge_failed(
+                    tx,
+                    now_ms,
+                    &id,
+                    &diag,
+                    receipt_tuple,
+                )
+            })
+    }
+
+    /// Liste les références secrètes dont la purge du coffre OS reste à rejouer au démarrage (`AUD-UNL-016`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur de lecture `SQLite`.
+    pub fn list_pending_secret_purges(
+        &self,
+    ) -> Result<Vec<(String, unleash_domain::SecretRef, Option<ProjectId>)>, StoreError> {
+        self.read_snapshot(|conn, _ctx| {
+            crate::policies_secrets::list_pending_secret_purges_conn(conn)
+        })
+    }
+
     /// Enregistre ou met à jour une alerte durable dans `alerts`.
     ///
     /// # Errors

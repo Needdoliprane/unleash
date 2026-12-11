@@ -1665,7 +1665,7 @@ fn classify_v2_error_response<T>(
     })
 }
 
-async fn read_bounded_response(
+pub(crate) async fn read_bounded_response(
     response: &mut reqwest::Response,
     max_bytes: usize,
     operation: &'static str,

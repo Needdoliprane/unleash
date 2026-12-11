@@ -23,6 +23,7 @@
     clippy::too_many_lines
 )]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
@@ -40,10 +41,20 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs};
-use unleash_domain::{DataLocality, ModelPolicy};
+use unleash_domain::{DataLocality, ModelPolicy, SecretRef, Sha256Digest};
 use unleash_model_router::aifm_relay::{
     AifmC14RelayConfig, AifmC14RelayTransport, AifmLlmRelayRequest, AifmRelayError,
     AifmRelayTokenProvider, LlmRelayCapability, SCHEMA_LLM_RELAY_REQUEST_V2,
+};
+use unleash_model_router::anthropic_transport::MessagesRequest;
+use unleash_model_router::conversation_transport::{
+    ConversationDialect, ConversationHistory, ConversationLimits, ConversationMessage,
+    ConversationRole, FrozenRemoteConversationRequest,
+};
+use unleash_model_router::gemini_transport::validate_gemini_url;
+use unleash_model_router::inventory_transport::{
+    ExtendedInventoryAuth, ExtendedInventoryDialect, ExtendedInventorySpec,
+    FrozenExtendedInventoryRequest,
 };
 use unleash_model_router::local_pro::{
     LocalProBackendKind, LocalProChatMessage, LocalProClient, LocalProError,
@@ -55,6 +66,7 @@ use unleash_model_router::tls::{
     build_provider_http_client, discover_gemini_models, discover_openai_models,
     validate_endpoint_url_for_placement, validate_fallback_sovereignty,
 };
+use unleash_model_router::transport::{FrozenRequest, ProfileRef};
 use unleash_protocol::{PlacementClass, ProviderTlsConfig, SetProviderProfilePayload};
 use unleash_testkit::local_test_dir;
 use zeroize::Zeroizing;
@@ -363,6 +375,134 @@ async fn rt_sec_01_tls_validate_rejects_imds_and_forbidden_ip_literals() -> Test
         "zéro connexion TCP autorisée vers loopback littéral en mode ExternalCloud"
     );
     sentinel_task.abort();
+    Ok(())
+}
+
+#[test]
+fn rt_sec_01_wired_remote_transports_reject_loopback_ip_literals() -> TestResult {
+    let make_profile =
+        || ProfileRef::new("prof-rt-007", 1, Sha256Digest::from_bytes(b"prof-rt-007"));
+    let secret = SecretRef::new("keychain://ovpt/test/rt-sec-01")?;
+    let history = ConversationHistory::new(vec![ConversationMessage {
+        role: ConversationRole::User,
+        content: "hello".to_owned(),
+    }])?;
+    let limits = ConversationLimits {
+        connect_ms: 1_000,
+        total_ms: 2_000,
+        output_tokens: 64,
+        load_ms: 5_000,
+        first_token_ms: 2_000,
+        generation_ms: 2_000,
+    };
+
+    for host in ["127.0.0.1", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"] {
+        // 1. tls::validate_endpoint_url_for_placement when placement != LocalLoopback
+        for placement in [
+            PlacementClass::ExternalCloud,
+            PlacementClass::SelfHostedPrivate,
+        ] {
+            let models_url = format!("https://{host}/v1/models");
+            assert!(
+                validate_endpoint_url_for_placement(&models_url, placement).is_err(),
+                "AUD-UNL-007: validate_endpoint_url_for_placement doit refuser {models_url} en {placement:?}"
+            );
+
+            // 2. FrozenExtendedInventoryRequest::new
+            let ext_spec = ExtendedInventorySpec {
+                endpoint: models_url.clone(),
+                dialect: ExtendedInventoryDialect::OpenAiModels,
+                placement,
+                locality: DataLocality::ApprovedRemote,
+                model_policy: ModelPolicy::AllowedBounded,
+                profile: make_profile()?,
+                auth: ExtendedInventoryAuth::Bearer {
+                    secret_ref: secret.clone(),
+                },
+                tls: None,
+                extra_headers: BTreeMap::new(),
+                connect_timeout_ms: 1_000,
+                timeout_ms: 2_000,
+                max_response_bytes: 65_536,
+            };
+            assert!(
+                FrozenExtendedInventoryRequest::new(ext_spec).is_err(),
+                "AUD-UNL-007: FrozenExtendedInventoryRequest::new doit refuser {models_url} en {placement:?}"
+            );
+        }
+
+        // 3. Gemini native URL validator
+        let gem_url = format!("https://{host}/v1beta/models/gemini-2.5-pro:generateContent");
+        assert!(
+            validate_gemini_url(&gem_url, false).is_err(),
+            "AUD-UNL-007: validate_gemini_url doit refuser {gem_url}"
+        );
+
+        // 4. OpenAI / Anthropic / Conversation HTTPS routes
+        let resp_url = format!("https://{host}/v1/responses");
+        assert!(
+            FrozenRequest::new(&resp_url, "gpt-6.1", "hi", make_profile()?, secret.clone())
+                .is_err(),
+            "AUD-UNL-007: FrozenRequest::new (parse_https_route) doit refuser {resp_url}"
+        );
+
+        let msg_url = format!("https://{host}/v1/messages");
+        assert!(
+            MessagesRequest::new(
+                &msg_url,
+                "claude-haiku-5-5",
+                "hi",
+                make_profile()?,
+                secret.clone()
+            )
+            .is_err(),
+            "AUD-UNL-007: MessagesRequest::new (parse_https_route) doit refuser {msg_url}"
+        );
+
+        let conv_oai = format!("https://{host}/v1/chat/completions");
+        assert!(
+            FrozenRemoteConversationRequest::new(
+                &conv_oai,
+                "openai",
+                ConversationDialect::OpenaiChatCompletions,
+                "gpt-6.1",
+                make_profile()?,
+                Some(secret.clone()),
+                DataLocality::ApprovedRemote,
+                &history,
+                limits,
+            )
+            .is_err(),
+            "AUD-UNL-007: FrozenRemoteConversationRequest(OpenAI) doit refuser {conv_oai}"
+        );
+
+        let conv_gem =
+            format!("https://{host}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+        assert!(
+            FrozenRemoteConversationRequest::new(
+                &conv_gem,
+                "google",
+                ConversationDialect::GoogleGeminiNative,
+                "gemini-2.5-pro",
+                make_profile()?,
+                Some(secret.clone()),
+                DataLocality::ApprovedRemote,
+                &history,
+                limits,
+            )
+            .is_err(),
+            "AUD-UNL-007: FrozenRemoteConversationRequest(Gemini) doit refuser {conv_gem}"
+        );
+    }
+
+    // Sanity: LocalLoopback continues to allow legitimate 127.0.0.1/localhost targets
+    assert!(
+        validate_endpoint_url_for_placement(
+            "http://127.0.0.1:11434/v1/models",
+            PlacementClass::LocalLoopback
+        )
+        .is_ok()
+    );
     Ok(())
 }
 

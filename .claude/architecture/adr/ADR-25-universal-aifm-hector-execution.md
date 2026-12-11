@@ -46,7 +46,7 @@ La présente décision étend la clause 3 de l’amendement R7 de [ADR-10](ADR-1
 
 Pour servir le compagnon desktop **`Hector Local Pro`** (`edition-cloud-b2c`, `HCT-098`..`100`), Unleash expose un profil opt-in d’appairage local :
 
-- **Appairage 1 clic** : sous-commande opt-in `unleash worker pair --hector-intent <ref>` établissant une identité mTLS locale liée au `(account, tenant, generation)`.
+- **Appairage 1 clic** : sous-commande opt-in `unleash worker pair (--hector-intent-file <chemin> | --hector-intent-stdin)` établissant une identité mTLS locale liée au `(account, tenant, generation)`.
 - **Pull sortant uniquement** : aucune écoute réseau entrante sur le poste utilisateur ; le daemon consomme `worker-missions.v2` par pull mTLS sortant.
 - **Souveraineté locale stricte (`allow_external=false`)** : l’inférence s’exécute exclusivement via les fournisseurs locaux d’[ADR-17](ADR-17-local-model-providers.md) (`Ollama`, `llama.cpp`, `LM Studio`), avec refus fermé et zéro repli vers un fournisseur cloud si le modèle local est indisponible.
 - **Confinement local `AI-Guard`** : le worker local opère sous confinement `AI-Guard` (Docker/Podman rootless ou mode `strict` OS Seatbelt/bubblewrap).

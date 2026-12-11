@@ -147,6 +147,16 @@ pub enum ScriptedGuardOutcome {
         /// Détail diagnostique sans secret.
         detail: String,
     },
+    /// Retourne `GuardPortError::Unauthorized` (HTTP 401/403 ou HMAC invalide).
+    Unauthorized {
+        /// Motif d'échec d'authentification / intégrité sans secret.
+        reason: String,
+    },
+    /// Retourne `GuardPortError::Transport` (panne réseau / coupure TCP).
+    TransportError {
+        /// Détail d'indisponibilité réseau sans secret.
+        detail: String,
+    },
 }
 
 struct DoubleState {
@@ -433,6 +443,12 @@ async fn resolve_scripted_outcome(
         }
         ScriptedGuardOutcome::Conflict { code, detail } => {
             Err(GuardPortError::Conflict { code, detail })
+        }
+        ScriptedGuardOutcome::Unauthorized { reason } => {
+            Err(GuardPortError::Unauthorized { reason })
+        }
+        ScriptedGuardOutcome::TransportError { detail } => {
+            Err(GuardPortError::Transport { detail })
         }
     }
 }

@@ -447,7 +447,7 @@ fn validate_initial_rendezvous(
     }
     let expected = effective_environment_digest_v1(&explicit_environment_v1(
         &profile.variables,
-        &runtime.join("child-tmp"),
+        &unleash_process_host::isolated_child_tmp_dir(&runtime, &c.host_id),
     )?)?;
     if before.effective_environment_digest != expected {
         return Err("terminal host applied environment differs".into());

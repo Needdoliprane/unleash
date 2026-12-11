@@ -16,20 +16,34 @@ fn payload(endpoint: &str) -> SetProviderProfilePayload {
     serde_json::from_value(wire(endpoint)).unwrap()
 }
 
+fn payload_remote(endpoint: &str) -> SetProviderProfilePayload {
+    let mut w = wire(endpoint);
+    if let Some(obj) = w.as_object_mut() {
+        obj.insert(String::from("locality"), json!("approved_remote"));
+    }
+    serde_json::from_value(w).unwrap()
+}
+
 #[test]
 fn endpoint_destination_default_and_explicit_ports() {
-    for (endpoint, scheme, host, port) in [
-        ("http://127.0.0.1/v1", "http", "127.0.0.1", 80),
-        ("https://localhost/v1", "https", "localhost", 443),
-        ("http://127.0.0.1:8080/v1", "http", "127.0.0.1", 8080),
+    for (endpoint, is_remote, scheme, host, port) in [
+        ("http://127.0.0.1/v1", false, "http", "127.0.0.1", 80),
+        ("https://localhost/v1", false, "https", "localhost", 443),
+        ("http://127.0.0.1:8080/v1", false, "http", "127.0.0.1", 8080),
         (
             "https://example.invalid:9443/v1",
+            true,
             "https",
             "example.invalid",
             9443,
         ),
     ] {
-        let derived = payload(endpoint).endpoint_destination().unwrap();
+        let p = if is_remote {
+            payload_remote(endpoint)
+        } else {
+            payload(endpoint)
+        };
+        let derived = p.endpoint_destination().unwrap();
         assert_eq!(
             (derived.scheme(), derived.host(), derived.port()),
             (scheme, host, port)
@@ -139,5 +153,54 @@ fn ollama_chat_endpoint_uses_only_the_exact_local_origin() {
     ] {
         let destination = payload(endpoint).endpoint_destination().unwrap();
         assert_eq!(destination.ollama_chat_endpoint().as_deref(), expected);
+    }
+}
+
+#[test]
+fn local_only_without_placement_rejects_remote_endpoint() {
+    for endpoint in [
+        "https://api.openai.com/v1",
+        "http://api.openai.com/v1",
+        "https://example.invalid:9443/v1",
+        "https://10.0.0.5:8443/v1",
+        "https://[::ffff:192.0.2.1]/v1",
+    ] {
+        let raw = json!({
+            "provider_kind": "lmstudio",
+            "dialect": { "kind": "openai_chat_completions", "version": 1 },
+            "endpoint": endpoint,
+            "model": "local-test-model",
+            "locality": "local_only",
+            "server_management": "user_managed",
+            "auth": { "kind": "none" },
+            "limits": {
+                "max_inflight": 1,
+                "connect_timeout_ms": 2000,
+                "queue_timeout_ms": 1000,
+                "load_timeout_ms": 180_000,
+                "first_token_timeout_ms": 60000,
+                "generation_timeout_ms": 60000
+            },
+            "declared_capabilities": ["text"],
+            "pricing": { "kind": "none_local" }
+        });
+        assert!(
+            serde_json::from_value::<SetProviderProfilePayload>(raw).is_err(),
+            "AUD-UNL-008: locality=local_only without placement_class must fail closed for remote endpoint {endpoint}"
+        );
+    }
+
+    // Valid loopback variants without explicit placement_class continue to succeed
+    for loopback in [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8080/v1",
+        "https://[::1]:8443/v1",
+    ] {
+        let mut ok_wire = wire(loopback);
+        ok_wire.as_object_mut().unwrap().remove("placement_class");
+        assert!(
+            serde_json::from_value::<SetProviderProfilePayload>(ok_wire).is_ok(),
+            "AUD-UNL-008: loopback {loopback} under local_only must remain allowed"
+        );
     }
 }

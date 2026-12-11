@@ -4,6 +4,7 @@
 //! profils provider/modèle et reçus de commande.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -6059,6 +6060,7 @@ struct ProcessTargetInfo {
     lease_fence: Option<u64>,
     host_id: Option<String>,
     pid: Option<u32>,
+    os_identity: Option<unleash_platform::OsProcessIdentity>,
     project_id: Option<ProjectId>,
     action_id: unleash_domain::ActionId,
 }
@@ -6247,6 +6249,7 @@ async fn handle_stop_process_command(
                 target.process_run_uuid,
                 target.action_id,
                 target.pid,
+                target.os_identity,
                 lease_fence,
                 wire_digest,
                 cmd_project,
@@ -6275,6 +6278,11 @@ fn resolve_stop_process_target_conn(
         os_pid_opt: Option<i64>,
         proj_opt: Option<String>,
         action_id_s: String,
+        pgid_opt: Option<i64>,
+        boot_id_opt: Option<String>,
+        start_id_opt: Option<String>,
+        backend_s: String,
+        owner_uid_i64: i64,
     }
 
     let p_str = process_id.map(|p| p.to_string());
@@ -6289,7 +6297,8 @@ fn resolve_stop_process_target_conn(
     let row = conn
         .query_row(
             "SELECT p.process_id, p.process_run_uuid, t.terminal_id, t.lease_id, l.fence,
-                    p.host_id, p.pid, COALESCE(a.project_id, m.project_id), p.action_id
+                    p.host_id, p.pid, COALESCE(a.project_id, m.project_id), p.action_id,
+                    p.pgid, p.boot_identity, p.start_identity, p.identity_backend, p.owner_uid
              FROM processes p
              JOIN actions a ON a.action_id = p.action_id
              LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
@@ -6312,6 +6321,11 @@ fn resolve_stop_process_target_conn(
                     os_pid_opt: r.get(6)?,
                     proj_opt: r.get(7)?,
                     action_id_s: r.get(8)?,
+                    pgid_opt: r.get(9)?,
+                    boot_id_opt: r.get(10)?,
+                    start_id_opt: r.get(11)?,
+                    backend_s: r.get(12)?,
+                    owner_uid_i64: r.get(13)?,
                 })
             },
         )
@@ -6320,6 +6334,15 @@ fn resolve_stop_process_target_conn(
     let Some(target) = row else {
         return Ok(None);
     };
+    let pid = target.os_pid_opt.and_then(|v| u32::try_from(v).ok());
+    let os_identity = build_stop_target_os_identity(
+        pid,
+        target.pgid_opt,
+        target.boot_id_opt.as_deref(),
+        target.start_id_opt.as_deref(),
+        &target.backend_s,
+        target.owner_uid_i64,
+    );
     Ok(Some(ProcessTargetInfo {
         process_id: target.pid_s.parse()?,
         process_run_uuid: target.pr_uuid_s.parse()?,
@@ -6327,10 +6350,41 @@ fn resolve_stop_process_target_conn(
         lease_id: target.lease_id,
         lease_fence: target.fence_opt.and_then(|v| u64::try_from(v).ok()),
         host_id: target.host_id,
-        pid: target.os_pid_opt.and_then(|v| u32::try_from(v).ok()),
+        pid,
+        os_identity,
         project_id: parse_opt_project_id(target.proj_opt.as_deref())?,
         action_id: target.action_id_s.parse()?,
     }))
+}
+
+fn build_stop_target_os_identity(
+    os_pid: Option<u32>,
+    pgid_opt: Option<i64>,
+    boot_id_opt: Option<&str>,
+    start_id_opt: Option<&str>,
+    backend_s: &str,
+    owner_uid_i64: i64,
+) -> Option<unleash_platform::OsProcessIdentity> {
+    let resolved_pid = os_pid.filter(|&p| p > 0)?;
+    let group_id = pgid_opt
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p > 0)?;
+    let owner_uid = u32::try_from(owner_uid_i64).ok()?;
+    let boot_identity = unleash_platform::BootIdentity::new(boot_id_opt?).ok()?;
+    let start_identity = unleash_platform::StartIdentity::new(start_id_opt?).ok()?;
+    let backend = match backend_s {
+        "macos_proc_pidinfo" => unleash_platform::IdentityBackend::MacosProcPidinfo,
+        "linux_procfs" => unleash_platform::IdentityBackend::LinuxProcfs,
+        _ => return None,
+    };
+    Some(unleash_platform::OsProcessIdentity {
+        pid: resolved_pid,
+        pgid: group_id,
+        owner_uid,
+        boot_identity,
+        start_identity,
+        backend,
+    })
 }
 
 fn collect_descendant_pids_from_pairs(root_pid: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
@@ -6477,6 +6531,124 @@ async fn persist_process_stop_observation(
     }
 }
 
+struct HostStopFailure {
+    auth_failed: bool,
+    detail: String,
+}
+
+struct HostStopRequest<'a> {
+    data_root: &'a Path,
+    host_id: &'a str,
+    process_run_uuid: ProcessRunUuid,
+    authority: unleash_domain::AuthorityGeneration,
+    epoch: unleash_domain::DaemonEpoch,
+    lease_fence: u64,
+    cmd_id: CommandId,
+    action_id: unleash_domain::ActionId,
+    os_pid: Option<u32>,
+    command_digest: Sha256Digest,
+    escalate_to_sigkill: bool,
+}
+
+fn call_host_stop_blocking(
+    req: &HostStopRequest<'_>,
+) -> Result<unleash_process_host::StopObservation, HostStopFailure> {
+    let runtime_dir = req.data_root.join("process-hosts").join(req.host_id);
+    let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
+    let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
+    if !socket_path.exists() || !secret_path.exists() {
+        return Err(HostStopFailure {
+            auth_failed: socket_path.exists() && !secret_path.exists(),
+            detail: format!(
+                "canal hôte absent pour '{}' ({})",
+                req.host_id,
+                socket_path.display()
+            ),
+        });
+    }
+    let secret =
+        unleash_process_host::load_control_secret(&secret_path).map_err(|e| HostStopFailure {
+            auth_failed: matches!(
+                e,
+                unleash_process_host::ProcessHostError::AuthenticationFailed { .. }
+            ),
+            detail: format!("lecture secret hôte '{}': {e}", req.host_id),
+        })?;
+    let fence = unleash_domain::Fence::new(req.lease_fence);
+    let mut client = unleash_process_host::HostClient::connect(
+        &socket_path,
+        req.process_run_uuid,
+        req.authority,
+        req.epoch,
+        fence,
+    )
+    .map_err(|e| HostStopFailure {
+        auth_failed: false,
+        detail: format!("connexion hôte '{}': {e}", req.host_id),
+    })?;
+    let known_descendant_pids = req.os_pid.map(collect_descendant_pids).unwrap_or_default();
+    let header = client.make_header(req.cmd_id, req.action_id, req.command_digest);
+    let response = client
+        .call(&unleash_process_host::HostRequest::Stop {
+            header,
+            secret: secret.expose_secret().to_owned(),
+            escalate_to_sigkill: req.escalate_to_sigkill,
+            known_descendant_pids,
+        })
+        .map_err(|e| HostStopFailure {
+            auth_failed: false,
+            detail: format!("appel Stop hôte '{}': {e}", req.host_id),
+        })?;
+    match response {
+        unleash_process_host::HostResponse::StopObserved { observation } => Ok(observation),
+        unleash_process_host::HostResponse::Error { error } => Err(HostStopFailure {
+            auth_failed: error.code == unleash_protocol::ErrorCode::AuthenticationFailed,
+            detail: format!(
+                "rejet hôte '{}' ({:?}): {}",
+                req.host_id, error.code, error.message
+            ),
+        }),
+        other => Err(HostStopFailure {
+            auth_failed: false,
+            detail: format!("réponse inattendue de l'hôte '{}' : {other:?}", req.host_id),
+        }),
+    }
+}
+
+fn attempt_verified_fallback_kill(
+    os_identity: Option<&unleash_platform::OsProcessIdentity>,
+    escalate_to_sigkill: bool,
+    failure: &mut HostStopFailure,
+) {
+    let Some(expected) = os_identity else {
+        return;
+    };
+    let sig = if escalate_to_sigkill || failure.auth_failed {
+        unleash_process_host::HostSignal::Kill
+    } else {
+        unleash_process_host::HostSignal::Term
+    };
+    match unleash_process_host::signal_verified_process_fallback(expected, sig) {
+        Ok(true) => {
+            let _ = write!(
+                failure.detail,
+                " ; kill de repli vérifié (pid={}, {:?}) exécuté",
+                expected.pid, sig
+            );
+        }
+        Ok(false) => {
+            let _ = write!(
+                failure.detail,
+                " ; processus cible (pid={}) déjà terminé lors du contrôle OS",
+                expected.pid
+            );
+        }
+        Err(err) => {
+            let _ = write!(failure.detail, " ; kill de repli vérifié refusé ({err})");
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Signalement hôte typé nécessitant identités process, bail, digest et délai d'escalade"
@@ -6488,6 +6660,7 @@ async fn signal_process_host_stop_if_present(
     process_run_uuid: ProcessRunUuid,
     action_id: unleash_domain::ActionId,
     os_pid: Option<u32>,
+    os_identity: Option<unleash_platform::OsProcessIdentity>,
     lease_fence: u64,
     command_digest: Sha256Digest,
     project_id: ProjectId,
@@ -6498,54 +6671,28 @@ async fn signal_process_host_stop_if_present(
     let epoch = state.daemon_epoch;
     let cmd_id = CommandId::from_uuid(state.store.config().id_generator.new_uuid());
     let host_for_log = host_id.clone();
-    let res = tokio::task::spawn_blocking(
-        move || -> Result<unleash_process_host::StopObservation, String> {
-            let runtime_dir = data_root.join("process-hosts").join(&host_id);
-            let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
-            let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
-            if !socket_path.exists() || !secret_path.exists() {
-                return Err(format!(
-                    "canal hôte absent pour '{}' ({})",
-                    host_id,
-                    socket_path.display()
-                ));
-            }
-            let secret = unleash_process_host::load_control_secret(&secret_path)
-                .map_err(|e| format!("lecture secret hôte '{host_id}': {e}"))?;
-            let fence = unleash_domain::Fence::new(lease_fence);
-            let mut client = unleash_process_host::HostClient::connect(
-                &socket_path,
-                process_run_uuid,
-                authority,
-                epoch,
-                fence,
-            )
-            .map_err(|e| format!("connexion hôte '{host_id}': {e}"))?;
-            let known_descendant_pids = os_pid.map(collect_descendant_pids).unwrap_or_default();
-            let header = client.make_header(cmd_id, action_id, command_digest);
-            let response = client
-                .call(&unleash_process_host::HostRequest::Stop {
-                    header,
-                    secret: secret.expose_secret().to_owned(),
-                    escalate_to_sigkill,
-                    known_descendant_pids,
-                })
-                .map_err(|e| format!("appel Stop hôte '{host_id}': {e}"))?;
-            match response {
-                unleash_process_host::HostResponse::StopObserved { observation } => Ok(observation),
-                unleash_process_host::HostResponse::Error { error } => Err(format!(
-                    "rejet hôte '{host_id}' ({:?}): {}",
-                    error.code, error.message
-                )),
-                other => Err(format!(
-                    "réponse inattendue de l'hôte '{host_id}' : {other:?}"
-                )),
-            }
-        },
-    )
+    let res = tokio::task::spawn_blocking(move || {
+        let mut outcome = call_host_stop_blocking(&HostStopRequest {
+            data_root: &data_root,
+            host_id: &host_id,
+            process_run_uuid,
+            authority,
+            epoch,
+            lease_fence,
+            cmd_id,
+            action_id,
+            os_pid,
+            command_digest,
+            escalate_to_sigkill,
+        });
+        if let Err(ref mut failure) = outcome {
+            attempt_verified_fallback_kill(os_identity.as_ref(), escalate_to_sigkill, failure);
+        }
+        outcome
+    })
     .await;
 
-    let err_detail = match res {
+    let err_failure = match res {
         Ok(Ok(observation)) => {
             let error = persist_process_stop_observation(
                 state,
@@ -6562,13 +6709,19 @@ async fn signal_process_host_stop_if_present(
                 )
                 .await;
             }
-            error
+            error.map(|detail| HostStopFailure {
+                auth_failed: false,
+                detail,
+            })
         }
-        Ok(Err(detail)) => Some(detail),
-        Err(join_err) => Some(format!("tâche signalement hôte interrompue : {join_err}")),
+        Ok(Err(failure)) => Some(failure),
+        Err(join_err) => Some(HostStopFailure {
+            auth_failed: false,
+            detail: format!("tâche signalement hôte interrompue : {join_err}"),
+        }),
     };
-    if let Some(detail) = err_detail {
-        record_process_host_stop_failure(state, process_id, &host_for_log, project_id, detail)
+    if let Some(failure) = err_failure {
+        record_process_host_stop_failure(state, process_id, &host_for_log, project_id, failure)
             .await;
     }
 }
@@ -6578,27 +6731,44 @@ async fn record_process_host_stop_failure(
     process_id: ProcessId,
     host_id: &str,
     project_id: ProjectId,
-    detail: String,
+    failure: HostStopFailure,
 ) {
     tracing::warn!(
         process_id = %process_id,
         host_id = %host_id,
-        error = %detail,
+        auth_failed = failure.auth_failed,
+        error = %failure.detail,
         "Échec du signalement StopProcess vers unleash-process-host"
     );
     let store = Arc::clone(&state.store);
-    let _ = tokio::task::spawn_blocking(move || {
+    let severity = if failure.auth_failed {
+        AlertSeverity::Blocking
+    } else {
+        AlertSeverity::Warning
+    };
+    let blocking = failure.auth_failed;
+    let reason_code = if failure.auth_failed {
+        String::from("HOST_AUTH_FAILED")
+    } else {
+        String::from("HOST_RPC_FAILED")
+    };
+    let title = if failure.auth_failed {
+        String::from("Authentification canal process-host compromise sur StopProcess")
+    } else {
+        String::from("Signalement arrêt processus échoué")
+    };
+    match tokio::task::spawn_blocking(move || {
         store.record_alert(NewAlertSpec {
             alert_id: format!("stop-process-host-signal:{process_id}"),
             kind: String::from("process_host_signal_failed"),
-            severity: AlertSeverity::Warning,
-            blocking: false,
+            severity,
+            blocking,
             project_id: Some(project_id),
             subject_kind: String::from("process"),
             subject_id: process_id.to_string(),
-            title: String::from("Signalement arrêt processus échoué"),
-            summary: detail,
-            reason_code: Some(String::from("HOST_RPC_FAILED")),
+            title,
+            summary: failure.detail,
+            reason_code: Some(reason_code),
             evidence_ref: None,
             allowed_operations: vec![
                 String::from("StopProcess"),
@@ -6606,7 +6776,20 @@ async fn record_process_host_stop_failure(
             ],
         })
     })
-    .await;
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::error!(
+            process_id = %process_id,
+            error = %err,
+            "Échec persistance alerte d'arrêt process-host"
+        ),
+        Err(err) => tracing::error!(
+            process_id = %process_id,
+            error = %err,
+            "Join error persistance alerte d'arrêt process-host"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7789,6 +7972,181 @@ mod tests {
         assert_eq!(e2.0, 13);
         assert_eq!(e2.1.path, "new \"q\" café.txt");
         assert_eq!(e2.1.change_kind, "renamed");
+    }
+
+    fn spawn_auth_failure_host_server(
+        data_root: &std::path::Path,
+        host_id: &str,
+    ) -> std::thread::JoinHandle<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let runtime_dir = data_root.join("process-hosts").join(host_id);
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
+        std::fs::write(&secret_path, "a".repeat(64)).unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let raw = unleash_protocol::codec::read_frame(&mut stream)
+                .unwrap()
+                .expect("Stop request frame expected");
+            let req: unleash_process_host::HostRequest = serde_json::from_slice(&raw).unwrap();
+            assert!(matches!(
+                req,
+                unleash_process_host::HostRequest::Stop { .. }
+            ));
+            let err_resp = unleash_process_host::HostResponse::Error {
+                error: unleash_protocol::IpcError::new(
+                    unleash_protocol::ErrorCode::AuthenticationFailed,
+                    None,
+                    "secret de contrôle refusé par l'hôte",
+                    unleash_protocol::RetryClass::Never,
+                ),
+            };
+            let bytes = serde_json::to_vec(&err_resp).unwrap();
+            unleash_protocol::codec::write_frame(&mut stream, &bytes).unwrap();
+        })
+    }
+
+    fn build_stop_alert_test_state(
+        data_root: &std::path::Path,
+        store: &Arc<UnleashStore>,
+        daemon: &unleash_store::DaemonStateRow,
+    ) -> Arc<DaemonRuntimeState> {
+        use std::sync::{Mutex, RwLock};
+        use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+
+        let rdv_dir = data_root.join("rdv");
+        std::fs::create_dir_all(&rdv_dir).unwrap();
+        let config = crate::DaemonConfig::default();
+        let (drain_started_tx, _) = watch::channel(false);
+        let (stop_tx, _) = mpsc::channel(1);
+        Arc::new(DaemonRuntimeState {
+            rendezvous_dir: rdv_dir.clone(),
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: config.terminal_host_launcher,
+            broker_activity: crate::broker_activity::BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(rdv_dir),
+            provider_transport:
+                crate::provider_probe_generation_service::RemoteProbeEnvironment::default(),
+            store: Arc::clone(store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            daemon_instance_id: daemon.daemon_instance_id,
+            stream_id: daemon.stream_id,
+            mode: Arc::new(RwLock::new(daemon.mode)),
+            browser_search_paths: unleash_browser::LocalInventorySearchPaths::default(),
+            access: crate::ipc::SocketAccess::new(config.auth_verifier, 1),
+            post_commit_hook: None,
+            subscriptions: crate::subscriptions::SubscriptionHub::new(16),
+            last_published_seq: Arc::new(AsyncMutex::new(None)),
+            subscriber_write_timeout: config.subscriber_write_timeout,
+            in_flight_mutations: Arc::new(Semaphore::new(1)),
+            drain_started_tx,
+            stop_tx,
+            supported_execution_versions: crate::config::ExecutionVersionsAvailability::default(),
+        })
+    }
+
+    #[test]
+    fn t_aud_unl_014_stop_auth_failure_triggers_verified_fallback_kill_and_blocking_alert() {
+        use unleash_store::AlertSeverity;
+
+        let dir = local_test_dir("cadm014").unwrap();
+        let data_root = dir.path();
+        let host_id = "h1";
+        let server = spawn_auth_failure_host_server(data_root, host_id);
+
+        let store = Arc::new(UnleashStore::open(StoreConfig::new(data_root)).unwrap());
+        let daemon = store.daemon_state().unwrap();
+        let actor = ActorId::new(format!("uid:{}", store.config().owner_uid)).unwrap();
+        let pid = ProjectId::from_u128(0xCA14_0001);
+        seed_committed_create_project_cmd(
+            &store,
+            &actor,
+            daemon.authority_generation,
+            pid,
+            CommandId::from_u128(0xCA14_0010),
+        );
+        let proc_id = ProcessId::from_u128(0xCA14_0002);
+        let run_uuid = unleash_domain::ProcessRunUuid::from_u128(0xCA14_0003);
+
+        // 1. AuthenticationFailed renvoyé par le host doit positionner failure.auth_failed == true
+        let mut failure = call_host_stop_blocking(&HostStopRequest {
+            data_root,
+            host_id,
+            process_run_uuid: run_uuid,
+            authority: daemon.authority_generation,
+            epoch: daemon.daemon_epoch,
+            lease_fence: 1,
+            cmd_id: CommandId::from_u128(0xCA14_0004),
+            action_id: unleash_domain::ActionId::from_u128(0xCA14_0005),
+            os_pid: None,
+            command_digest: Sha256Digest::from_bytes(b"stop-auth-fail"),
+            escalate_to_sigkill: false,
+        })
+        .expect_err("AuthenticationFailed doit échouer sur Stop");
+        server.join().unwrap();
+        assert!(failure.auth_failed);
+
+        // 2. Kill de repli vérifié : une start_identity erronée laisse l'enfant vivant,
+        // l'identité exacte le termine (escalade SIGKILL sur auth_failed).
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let real_identity = unleash_platform::inspect_process_identity(child.id())
+            .expect("inspect spawned /bin/sleep identity");
+        let mut wrong_identity = real_identity.clone();
+        wrong_identity.start_identity =
+            unleash_platform::StartIdentity::new("mismatched-start-identity").unwrap();
+
+        attempt_verified_fallback_kill(Some(&wrong_identity), false, &mut failure);
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(failure.detail.contains("refusé"));
+
+        attempt_verified_fallback_kill(Some(&real_identity), false, &mut failure);
+        let status = child.wait().expect("reap terminated /bin/sleep");
+        assert!(!status.success());
+        assert!(failure.detail.contains("kill de repli vérifié"));
+
+        // 3. L'alerte durable bloquante HOST_AUTH_FAILED est enregistrée.
+        let state = build_stop_alert_test_state(data_root, &store, &daemon);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(record_process_host_stop_failure(
+            &state, proc_id, host_id, pid, failure,
+        ));
+
+        let alerts = store
+            .list_alerts(&unleash_store::ListAlertsFilter {
+                project_id: Some(pid),
+                state: None,
+                severity: Some(AlertSeverity::Blocking),
+                include_blocking_regardless_of_filter: true,
+            })
+            .unwrap();
+        let expected_id = format!("stop-process-host-signal:{proc_id}");
+        let alert = alerts
+            .iter()
+            .find(|a| a.alert_id == expected_id)
+            .expect("alerte HOST_AUTH_FAILED attendue");
+        assert!(alert.blocking);
+        assert_eq!(alert.severity, AlertSeverity::Blocking);
+        assert_eq!(alert.reason_code.as_deref(), Some("HOST_AUTH_FAILED"));
     }
 }
 

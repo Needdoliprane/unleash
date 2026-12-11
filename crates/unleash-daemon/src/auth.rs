@@ -71,6 +71,53 @@ pub(crate) struct AdministrativeAuthVerifier {
     pub(crate) expected: AdminProof,
 }
 
+const CAPABILITY_OPERATOR_ACTOR_PREFIX: &str = "unleash.operator:";
+const MAX_ATTESTED_OPERATOR_LEN: usize = 108;
+
+fn is_valid_attested_operator_actor(actor: &str) -> bool {
+    if actor.is_empty()
+        || actor.len() > MAX_ATTESTED_OPERATOR_LEN
+        || actor.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(suffix) = actor
+        .strip_prefix("oidc:")
+        .or_else(|| actor.strip_prefix("password:"))
+        .or_else(|| actor.strip_prefix("otp:"))
+        .or_else(|| actor.strip_prefix("proxy:"))
+    else {
+        return false;
+    };
+    !suffix.is_empty() && ActorId::new(actor).is_ok()
+}
+
+fn parse_attested_operator_actor(capabilities: &[String]) -> Result<Option<String>, IpcError> {
+    let mut found: Option<&str> = None;
+    for cap in capabilities {
+        if let Some(actor) = cap.strip_prefix(CAPABILITY_OPERATOR_ACTOR_PREFIX) {
+            if found.is_some() {
+                return Err(IpcError::new(
+                    ErrorCode::AuthenticationFailed,
+                    None,
+                    "Capacité opérateur dupliquée dans Hello",
+                    RetryClass::Never,
+                ));
+            }
+            if !is_valid_attested_operator_actor(actor) {
+                return Err(IpcError::new(
+                    ErrorCode::AuthenticationFailed,
+                    None,
+                    "Identité opérateur Hello invalide",
+                    RetryClass::Never,
+                ));
+            }
+            found = Some(actor);
+        }
+    }
+    Ok(found.map(str::to_owned))
+}
+
 impl AuthVerifierPort for AdministrativeAuthVerifier {
     fn authenticate_peer(
         &self,
@@ -87,6 +134,25 @@ impl AuthVerifierPort for AdministrativeAuthVerifier {
                 .admin_proof
                 .as_ref()
                 .is_some_and(|p| p.matches(&self.expected));
+        if let Some(op_actor) = parse_attested_operator_actor(&hello.capabilities)? {
+            if !valid || hello.client_kind != ClientKind::Gui {
+                return Err(IpcError::new(
+                    ErrorCode::AuthenticationFailed,
+                    None,
+                    "Attestation d'identité opérateur refusée sans preuve administrative GUI valide",
+                    RetryClass::Never,
+                ));
+            }
+            session.actor_id = ActorId::new(&op_actor).map_err(|e| {
+                IpcError::new(
+                    ErrorCode::AuthenticationFailed,
+                    None,
+                    e.to_string(),
+                    RetryClass::Never,
+                )
+            })?;
+            session.actor_ref = op_actor;
+        }
         // Une capacité ajoutée par un port injecté ne remplace jamais la preuve de transport.
         session.capabilities.remove(&Capability::Administer);
         if valid {
@@ -134,6 +200,16 @@ impl AuthVerifierPort for PeerUidAuthVerifier {
             return Err(IpcError::from_reason(
                 ReasonCode::OperationNotAuthorized,
                 "Capacité client expirée ou révoquée",
+            ));
+        }
+        if parse_attested_operator_actor(&hello.capabilities)?.is_some()
+            && hello.client_kind != ClientKind::Gui
+        {
+            return Err(IpcError::new(
+                ErrorCode::AuthenticationFailed,
+                None,
+                "Attestation d'identité opérateur réservée au client GUI",
+                RetryClass::Never,
             ));
         }
 

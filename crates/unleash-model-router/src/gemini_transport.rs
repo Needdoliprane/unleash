@@ -238,12 +238,7 @@ pub fn validate_gemini_url(
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || url.host_str().is_some_and(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(unleash_protocol::is_forbidden_remote_ip)
-        })
+        || crate::transport::is_forbidden_or_loopback_ip_literal(url.host_str())
     {
         return Err(GeminiTransportError::InvalidUrl);
     }

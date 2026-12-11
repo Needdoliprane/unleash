@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use unleash_action_broker::{
-    ActionBroker, ActionIntent, ActionProvenance, ActionState, ActionSubject, ApprovalDecision,
-    AuthorityLayer, AuthorizationCause, AuthorizationOutcome, BrokerConfig, BrokerJournalEntry,
-    CallerIdentity, ConfigureGuardCommand, EffectsClass, GuardCapabilities, GuardMappingProfile,
-    GuardMode, InMemoryBrokerJournal, IsolationMode, IsolationRequirements,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionState, ActionSubject,
+    ApprovalDecision, AuthorityLayer, AuthorizationCause, AuthorizationOutcome, BrokerConfig,
+    BrokerJournalEntry, CallerIdentity, ConfigureGuardCommand, EffectsClass, GuardCapabilities,
+    GuardMappingProfile, GuardMode, InMemoryBrokerJournal, IsolationMode, IsolationRequirements,
     LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolveActionApprovalCommand,
     RevokeSubjectCommand, ScopeKind, TypedSubjectRef, compute_effective_authority,
 };
@@ -761,4 +761,109 @@ async fn t_f017_remote_approval_rejects_unsupported_capabilities_and_guard_revis
         ActionBrokerError::GuardUnavailable { .. }
     ));
     assert_eq!(double_ok.evaluate_call_count(), calls_after_p1);
+}
+
+#[tokio::test]
+async fn t_require_approval_rejected_when_capabilities_not_negotiated() {
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(82_999));
+    let dir = local_test_dir("t-rem-no-caps").unwrap();
+    let root = dir.path().to_path_buf();
+    let probe = Arc::new(TestIsolationProbe::standard_available());
+    let fallback = Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+        "policy.local.fallback.v1",
+    ]));
+
+    let project_id = ProjectId::from_u128(83);
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("project"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([String::from("fs.write")])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![root.clone()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let caps = remote_approval_capabilities();
+    let double = Arc::new(DeterministicGuardDouble::with_capabilities(
+        clock.clone(),
+        caps.clone(),
+    ));
+    double.push_outcome(ScriptedGuardOutcome::RequireApproval {
+        approval_scope: ApprovalScopeId::from_u128(82_901),
+        reason: String::from("approval without negotiated caps"),
+    });
+
+    // Construit sans capacités négociées (`guard_capabilities = None`) :
+    // RequireApproval DOIT être refusé fail-closed tant que supports_remote_approval n'a pas été négocié.
+    let broker = ActionBroker::new_with_policy_snapshot_and_guard(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        probe,
+        Arc::new(unleash_action_broker::StrictNoneAcceptedObligationChecker),
+        fallback,
+        BrokerConfig::for_test(test_fence()),
+        Arc::new(unleash_action_broker::InMemoryBrokerJournal::default()),
+        unleash_action_broker::InitialEffectivePolicy {
+            project_id: Some(project_id),
+            policy_revision: Revision::INITIAL,
+            scope_revision: Revision::new(1),
+            policy_digest: unleash_domain::Sha256Digest::from_bytes(b"policy"),
+            isolation_mode: IsolationMode::Standard,
+            guard_mode: GuardMode::GuardRequired,
+            lineage_fence: test_fence(),
+        },
+        Some(double),
+        caps.mapping_profile,
+    )
+    .unwrap();
+
+    let intent = ActionIntent {
+        action_id: ids.new_action_id(),
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("uid:501").unwrap(),
+            String::from("cmd:no-caps"),
+        )
+        .unwrap(),
+        project_id: Some(project_id),
+        verb: String::from("fs.write"),
+        resource_refs: vec![NormalizedResourceRef::Path(root.join("no-caps.txt"))],
+        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"tag": "nc"}))
+            .unwrap(),
+        reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+        effects_class: EffectsClass::LocalWrite,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: test_fence(),
+        action_deadline: TimestampMs::new(1_767_225_600_000 + 600_000),
+        isolation_requirements: IsolationRequirements::from_authority(&authority),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let aid = intent.action_id;
+    let err = broker
+        .authorize_action(intent, &authority)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ActionBrokerError::GuardApprovalUnsupported { .. }),
+        "RequireApproval sans capacités négociées doit être refusé GuardApprovalUnsupported, obtenu {err:?}"
+    );
+    assert_eq!(broker.action_state(aid), Some(ActionState::Denied));
 }

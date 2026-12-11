@@ -41,6 +41,28 @@ pub const CONTROL_SECRET_FILENAME: &str = "control.secret";
 /// Nom du fichier optionnel contenant les secrets canaris pour redaction des logs (`0600`).
 pub const CANARY_SECRETS_FILENAME: &str = "canaries.secret";
 
+/// Calcule le répertoire temporaire privé dédié à l'enfant hors du `runtime_dir` contenant
+/// `control.secret` et `host.sock` (`AUD-UNL-014`).
+///
+/// - Si `runtime_dir` est `<data_root>/process-hosts/<host_id>`, retourne
+///   `<data_root>/child-tmp/<host_id>`.
+/// - Sinon, retourne `<parent(runtime_dir)>/child-tmp/<host_id>`.
+#[must_use]
+pub fn isolated_child_tmp_dir(runtime_dir: &Path, host_id: &HostId) -> PathBuf {
+    let host_segment = host_id.to_string();
+    match runtime_dir.parent() {
+        Some(parent) if parent.file_name() == Some(std::ffi::OsStr::new("process-hosts")) => parent
+            .parent()
+            .unwrap_or(parent)
+            .join("child-tmp")
+            .join(host_segment),
+        Some(parent) => parent.join("child-tmp").join(host_segment),
+        None => PathBuf::from("/tmp")
+            .join("unleash-child-tmp")
+            .join(host_segment),
+    }
+}
+
 /// Longueur d'une capacité de contrôle native, telle que [`HostControlSecret::generate`] la
 /// produit : 32 octets aléatoires encodés en hexadécimal. Les requêtes privées de retrait et de
 /// réactivation n'admettent que cette forme.

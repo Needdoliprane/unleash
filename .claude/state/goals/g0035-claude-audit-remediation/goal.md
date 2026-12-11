@@ -1,0 +1,43 @@
+# g0035-claude-audit-remediation — Remédiation Audit Claude Unleash (Mandat 33 : Phase A Vague 0 + Vague 1)
+
+- Statut : done
+- Demandé : 2026-12-11T15:34:54Z par l'utilisateur ; outil : Antigravity
+- Branche : goal/g0035-claude-audit-vague-0-1 ; base : dev@56949026
+- Worktree isolé : `.claude/worktrees/g0035-claude-audit-vague-0-1` (retiré à l'intégration `--no-ff` sur `dev`)
+- Options : merge=oui, dry-run=non
+
+## Objectif reformulé
+
+1. **Vague 0 — Vérité d'exécution, hygiène secrets & confinement local (`AUD-UNL-002`, `014`, `017`, `012`, `013`, `015`, `016`)** :
+   - `AUD-UNL-002` (arbitrage **A12 = A**) : vérité stricte du statut terminal `local_run_state` dans `unleash worker run` v2 (`runner.rs`, `worker_bootstrap.rs`, mock `worker_missions_v2.rs`), couverture RED→GREEN des 6 états (`completed`, `failed`, `cancelled`, `timeout`, `running`, `aborted`).
+   - `AUD-UNL-014` : `child_tmp` hors `runtime_dir` dans `process-host` (`host.rs`, `manifest.rs`, `daemon`), repli kill vérifié (`OsProcessIdentity`) + alerte bloquante sur `AuthenticationFailed` lors de `Stop`.
+   - `AUD-UNL-017` : rédaction des arguments `-passin`, `-passout`, `-pass`, `-k`, préfixes `pass:`, `file:`, `env:`, `fd:` et `bearer` inline avant persistance SQLite ou émission d'événement.
+   - `AUD-UNL-012` : remplacement de `--hector-intent` en argv par `--hector-intent-file <path>` (`0600`/`0400`) ou `--hector-intent-stdin` (`-`) dans `unleash worker pair`.
+   - `AUD-UNL-013` : lecture streaming bornée (`read_bounded_response(..., MAX_MANIFEST_BYTES)`) dans `pair.rs`.
+   - `AUD-UNL-015` : durcissement trousseau macOS dans `unleash-platform/src/keyring.rs` (ACL restrictive sans `unsafe` dans Unleash, compatible `cargo deny check` & macOS/Linux).
+   - `AUD-UNL-016` : `RevokeSecretReference` supprime effectivement le secret du coffre (`keyring.delete`) sans avaler d'erreur (traçabilité/alerte/purge pendante reprise au démarrage).
+2. **Vague 1 — Boucle Phase 2 AI-Guard v1.1, GuardPort, Model Router, Imputation OIDC & XSS (`AUD-UNL-001`, `004`, `005`, `006`, `007`, `008`, `022`, `021`)** :
+   - `AUD-UNL-001`, `004`, `005`, `006` (arbitrage **A1 = A**) : négociation `GET /v1/capabilities` vers `unleash.guard.v1.1` (`approval_v1`), interdiction absolue de repli `GuardOptional` sur `Unauthorized`/HMAC/signature invalide, persistance Phase 1 (`evaluation_id`, `approval_digest`, `expires_at_ms`, `approval_request_id`), Phase 2 réelle `POST /v1/evaluate` (`previous_evaluation_id` + `approval_resolution`) sur `ResolveActionApproval` hors `BrokerOnly`, acceptation `AuthorizationCause::HumanApproval` dans `broker_journal.rs`, tests daemon RED→GREEN + test croisé contre vrai `ai-guard`.
+   - `AUD-UNL-007`, `008` : blocage loopback IPv4/IPv6/IPv4-mapped dans tous les transports distants câblés (hors placement `LocalLoopback`) et rejet `local_only` sans `placement_class` pointant hors loopback ; alignement `redteam_sovereignty_and_redirects.rs` (`RT-SEC-01`).
+   - `AUD-UNL-022` : propagation et imputation attestée de l'identité opérateur (`oidc:...`, `password:...`, `otp:...`, `proxy:...`) de `unleash-web` vers `unleashd` (`decided_by_actor`, isolation d'idempotence, anti-usurpation navigateur).
+   - `AUD-UNL-021` : test XSS réel `renders_hostile_link_nodes_inert` sur `ChatMarkdown` et `DiffAndReportPanel` dans `apps/gui-renderer/src/__tests__/security.test.tsx`.
+
+## Rattachement
+
+Jalon : Remédiation Audit Claude (Phase A : Vague 0 + Vague 1) — Features : F001–F019 — Invariants : INV-003, INV-016, INV-021, INV-027, INV-029, INV-046, INV-052.
+
+## Critères de terminé
+
+- [x] Vague 0 : `AUD-UNL-002`, `014`, `017`, `012`, `013`, `015`, `016` reproduits en rouge (`RED`), corrigés et passés au vert (`GREEN`).
+- [x] Vague 1 : `AUD-UNL-001`, `004`, `005`, `006`, `007`, `008`, `022`, `021` reproduits en rouge (`RED`), corrigés et passés au vert (`GREEN`), incluant test croisé contre vrai `ai-guard`.
+- [x] Gates complètes : `cargo fmt`, `clippy -- -D warnings`, `cargo test --workspace --all-features --locked` (`0 failed` en `--test-threads=4`), `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo deny check`, `ts-rs` drift (`0`), `generate_sbom.py --check-spdx`/`--check`, frontend `format:check`/`typecheck`/`lint`/`test`/`build`, `design-package/validate.py` (`0 errors`).
+- [x] `HANDOFF.md` mis à jour AVANT/APRÈS Vague 0 et AVANT/APRÈS Vague 1 ; intégration `--no-ff` sur `dev` & push `origin/dev`.
+
+## Plan
+
+| Tâche | Objectif | Écriture exclusive | Dépend de | Rôle | Niveau / modèle | Vérification | Statut |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| T0 | Cadrage, worktree isolé, journal & `HANDOFF.md` pré-Vague 0 | `.claude/state/goals/g0035-*/`, `HANDOFF.md` | — | `coordinator` | `frontier` | Worktree propre sur `56949026` | done |
+| T1 | Vague 0 (`AUD-UNL-002`, `014`, `017`, `012`, `013`, `015`, `016`) + `HANDOFF.md` post-Vague 0 | `crates/unleash-{aifm-bootstrap,cli,process-host,daemon,store,platform}/` | T0 | `implementer` | `frontier` | RED→GREEN ciblés + compile workspace | done |
+| T2 | Vague 1 (`AUD-UNL-001`, `004`, `005`, `006`, `007`, `008`, `022`, `021`) + test croisé `ai-guard` + `HANDOFF.md` post-Vague 1 | `crates/unleash-{action-broker,guard-adapter,store,daemon,model-router,protocol,gui-core,web,platform}/`, `apps/gui-renderer/` | T1 | `implementer` | `frontier` | RED→GREEN ciblés + live `agentsandbox` `t_aiguard_live_cross_v1_1` & `t_f017_aiguard_bin` | done |
+| T3 | Vérification complète Phase A, dossier, `HANDOFF.md` final & intégration `dev` | `HANDOFF.md`, `.claude/**`, `qualification/packaging/` | T2 | `verifier` | `frontier` | Toutes gates vertes (`324 suites, 2 435 passed, 0 failed`), merge `--no-ff` & push | done |

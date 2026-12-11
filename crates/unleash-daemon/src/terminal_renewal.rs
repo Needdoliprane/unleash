@@ -8,10 +8,10 @@ use std::{
 };
 use unleash_action_broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
-    ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision,
-    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, EffectiveAuthority, EffectsClass,
-    HostIsolationProbe, IsolationMode, IsolationRequirements, NormalizedResourceRef,
-    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, compute_effective_authority,
+    ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
+    BoxFuture, EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode,
+    IsolationRequirements, NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret,
+    ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActorId, CommandId, DataLocality, DispatchId, Fence, LineageFence, ModelPolicy,
@@ -244,18 +244,16 @@ pub(crate) async fn resume_approved(
     let digest = record.context_digest;
     let outcome = async {
         let prepared = prepare_renewal_broker(&state, &record).await?;
-        let decision = prepared
-            .broker
-            .resume_human_approved_action(
-                AuthorizationEvaluation {
-                    evaluation_id: correlation.evaluation,
-                    previous_evaluation_id: correlation.previous_evaluation,
-                },
-                prepared.intent,
-                &prepared.authority,
-                &correlation.resolution_id,
-            )
-            .map_err(|_| ())?;
+        let decision = crate::guard_runtime::authorize_human_approved_action(
+            &state,
+            &prepared.broker,
+            &prepared.authority,
+            prepared.intent,
+            &correlation,
+            prepared.guard_config.as_ref(),
+        )
+        .await
+        .map_err(|_| ())?;
         execute_renewal_authorized(
             Arc::clone(&state),
             record,
@@ -280,6 +278,7 @@ struct PreparedRenewalBroker {
     fence: LineageFence,
     intent: ActionIntent,
     slot: ObservationSlot,
+    guard_config: Option<unleash_store::GuardConfigRecord>,
 }
 
 async fn prepare_renewal_broker(
@@ -335,6 +334,7 @@ async fn prepare_renewal_broker(
         fence,
         intent,
         slot,
+        guard_config: policy.guard_config,
     })
 }
 
@@ -560,7 +560,7 @@ fn rendezvous(
     }
     let expected = effective_environment_digest_v1(&explicit_environment_v1(
         &profile.variables,
-        &runtime.join("child-tmp"),
+        &unleash_process_host::isolated_child_tmp_dir(&runtime, &c.host_id),
     )?)?;
     if before.effective_environment_digest != expected {
         return Err("terminal renewal applied environment changed".into());

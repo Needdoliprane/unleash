@@ -101,10 +101,29 @@ pub fn current_unix_ms_nonneg() -> u64 {
 pub struct PresentationCore {
     client_config: RwLock<Option<ClientConfig>>,
     client: Mutex<Option<UnleashClient>>,
+    operator_clients: Mutex<Vec<(String, UnleashClient)>>,
     correlation_queue: Mutex<CommandCorrelationQueue>,
     streams: StreamRegistry,
     limits: StreamLimits,
     next_seq: Arc<AtomicU64>,
+}
+
+const MAX_CACHED_OPERATOR_CLIENTS: usize = 64;
+
+fn normalize_operator_actor(operator_actor: Option<&str>) -> Option<&str> {
+    let actor = operator_actor?.trim();
+    if actor.is_empty()
+        || actor.len() > 108
+        || actor.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let suffix = actor
+        .strip_prefix("oidc:")
+        .or_else(|| actor.strip_prefix("password:"))
+        .or_else(|| actor.strip_prefix("otp:"))
+        .or_else(|| actor.strip_prefix("proxy:"))?;
+    (!suffix.is_empty()).then_some(actor)
 }
 
 impl core::fmt::Debug for PresentationCore {
@@ -136,6 +155,7 @@ impl PresentationCore {
         Self {
             client_config: RwLock::new(client_config),
             client: Mutex::new(None),
+            operator_clients: Mutex::new(Vec::new()),
             correlation_queue: Mutex::new(correlation_queue),
             streams: StreamRegistry::default(),
             limits,
@@ -159,12 +179,57 @@ impl PresentationCore {
             let mut cfg_guard = self.client_config.write().await;
             *cfg_guard = Some(config);
         }
-        let mut client_guard = self.client.lock().await;
-        *client_guard = None;
+        {
+            let mut client_guard = self.client.lock().await;
+            *client_guard = None;
+        }
+        let mut op_guard = self.operator_clients.lock().await;
+        op_guard.clear();
     }
 
     fn next_request_id(&self) -> RequestId {
         allocate_request_id(&self.next_seq)
+    }
+
+    async fn take_or_connect_operator_client(
+        &self,
+        operator_actor: &str,
+    ) -> Result<UnleashClient, PresentationError> {
+        let cached = {
+            let mut guard = self.operator_clients.lock().await;
+            guard
+                .iter()
+                .position(|(actor, _)| actor == operator_actor)
+                .map(|idx| guard.remove(idx).1)
+        };
+        if let Some(existing) = cached {
+            if !existing.is_peer_closed() {
+                return Ok(existing);
+            }
+            tracing::info!(
+                actor = %operator_actor,
+                "Connexion IPC opérateur en cache fermée par le pair ; ouverture d'une connexion fraîche"
+            );
+        }
+        let cfg = {
+            let guard = self.client_config.read().await;
+            guard
+                .clone()
+                .ok_or(PresentationError::ClientNotConnected)?
+                .with_operator_actor(operator_actor)
+        };
+        UnleashClient::connect(cfg)
+            .await
+            .map_err(PresentationError::from)
+    }
+
+    async fn store_operator_client(&self, operator_actor: String, client: UnleashClient) {
+        let mut guard = self.operator_clients.lock().await;
+        guard.retain(|(actor, _)| actor != &operator_actor);
+        if guard.len() >= MAX_CACHED_OPERATOR_CLIENTS {
+            guard.remove(0);
+        }
+        guard.push((operator_actor, client));
     }
 
     async fn take_or_connect_client(
@@ -270,6 +335,25 @@ impl PresentationCore {
         op: OperationName,
         input: GuiCommandInput,
     ) -> Result<(CommandReceipt, Option<BeginSecretImportMeta>), PresentationError> {
+        self.submit_command_as_operator(op, input, None).await
+    }
+
+    /// Soumet une commande mutante en attestant optionnellement l'identité opérateur vérifiée
+    /// côté serveur (utilisé par `unleash-web` pour attribuer les décisions OIDC/mot de passe/OTP/proxy).
+    ///
+    /// # Sûreté à l'annulation
+    /// Identique à [`Self::submit_command`] : les connexions par opérateur sont retirées du cache
+    /// pendant le vol afin qu'une future annulée ferme immédiatement son socket sans corruption de trame.
+    ///
+    /// # Errors
+    /// Retourne [`PresentationError`] en cas de rejet de frontière, de lignée obsolète ou
+    /// d'issue inconnue IPC ([`PresentationError::CommandOutcomeUnknown`]).
+    pub async fn submit_command_as_operator(
+        &self,
+        op: OperationName,
+        input: GuiCommandInput,
+        operator_actor: Option<&str>,
+    ) -> Result<(CommandReceipt, Option<BeginSecretImportMeta>), PresentationError> {
         let verified = validate_exposed_operation(op.as_str())?;
         ensure_operation_kind(verified, OperationKind::Command)?;
         let (effective_payload, inline_upload_bytes) =
@@ -280,6 +364,56 @@ impl PresentationCore {
         let now_ms = i64::try_from(current_unix_ms_nonneg()).unwrap_or(i64::MAX);
         let fresh_request_id = self.next_request_id();
         let command_id = input.command_id;
+
+        if let Some(op_actor) = normalize_operator_actor(operator_actor) {
+            let mut client = self.take_or_connect_operator_client(op_actor).await?;
+            let envelope = CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: fresh_request_id,
+                command_id,
+                authority_generation: client.hello().authority_generation,
+                actor_ref: None,
+                project_id: input.project_id,
+                aggregate_id: input.aggregate_id,
+                expected_revision: Revision::new(input.expected_revision),
+                command_type: verified.as_str().to_owned(),
+                payload: effective_payload,
+            };
+            let mut queue_guard = self.correlation_queue.lock().await;
+            if let Err(err) = queue_guard.enqueue(envelope, now_ms) {
+                drop(queue_guard);
+                self.store_operator_client(op_actor.to_owned(), client)
+                    .await;
+                return Err(PresentationError::from(err));
+            }
+            let res = if let Some(upload_bytes) = inline_upload_bytes {
+                client
+                    .upload_and_submit(
+                        &mut queue_guard,
+                        command_id,
+                        fresh_request_id,
+                        &upload_bytes,
+                        now_ms,
+                    )
+                    .await
+                    .map(|(_summary, receipt)| receipt)
+            } else {
+                client
+                    .submit_correlated(&mut queue_guard, command_id, fresh_request_id, now_ms)
+                    .await
+            };
+            drop(queue_guard);
+
+            let mut slot = None;
+            let receipt_res =
+                map_command_submit_result(verified, command_id, &mut slot, client, res);
+            if let Some(healthy) = slot.take() {
+                self.store_operator_client(op_actor.to_owned(), healthy)
+                    .await;
+            }
+            let receipt = receipt_res?;
+            return Ok((receipt, begin_import_meta));
+        }
 
         let mut client_guard = self.client.lock().await;
         let (mut client, _) = self.take_or_connect_client(&mut client_guard).await?;

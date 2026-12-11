@@ -71,9 +71,41 @@ pub const SCHEMA_WORKER_V2_COMPLETION_V2: &str = "unleash.aifm-worker-v2-complet
 /// Version de schéma de la sortie structurée de reprise Pod 2 (`unleash worker resume`).
 pub const SCHEMA_WORKER_RESUME_OUTCOME_V2: &str = "unleash.aifm-worker-resume-outcome.v2";
 
-/// Délai maximal d'observation de l'état initial du run local lancé sur `unleashd`.
-const RUN_OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Intervalle de scrutation `GetRun` sur `unleashd`.
 const RUN_OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Retourne `true` uniquement si l'état terminal observé du run local correspond à une exécution
+/// réussie (`"completed"` ou `"succeeded"` émis par `RunState::Succeeded` du daemon).
+#[must_use]
+pub fn is_terminal_completed_run_state(local_run_state: &str) -> bool {
+    matches!(local_run_state, "completed" | "succeeded")
+}
+
+/// Valide qu'une étape `worker-missions.v2` n'est autorisée à émettre [`WorkerStepDecision::Complete`]
+/// que si le run local du daemon s'est terminé sur un état terminal réussi (`completed`/`succeeded`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::DaemonCommandRejected`] pour `failed`/`cancelled`/`aborted` et
+/// [`BootstrapError::UncertainStartState`] pour tout autre état non complété ou expiré.
+pub fn validate_worker_step_completion_state(local_run_state: &str) -> Result<(), BootstrapError> {
+    if is_terminal_completed_run_state(local_run_state) {
+        return Ok(());
+    }
+    if matches!(local_run_state, "failed" | "cancelled" | "aborted") {
+        return Err(BootstrapError::DaemonCommandRejected {
+            operation: "StartRun",
+            detail: format!(
+                "refus de clôture Complete : le run local s'est terminé en état '{local_run_state}'"
+            ),
+        });
+    }
+    Err(BootstrapError::UncertainStartState {
+        stage: String::from("timed_out"),
+        reason: format!(
+            "refus de clôture Complete : état local non terminal ou expiré '{local_run_state}'"
+        ),
+    })
+}
 
 /// Résultat structuré d'un démarrage atomique `claim-start` + `CreateRun`/`StartRun` épinglé.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +428,7 @@ async fn run_worker_claim_start_internal(
         admission_uuid,
         claim_id,
         report.revision,
+        options.run_observe_timeout,
     )
     .await?;
 
@@ -928,6 +961,10 @@ fn verify_claim_start_response(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Paramètres d'épinglage et délai d'observation du run local"
+)]
 async fn execute_single_pinned_run(
     ipc: &mut UnleashClient,
     validated: &ValidatedAifmBootstrapConfig,
@@ -936,6 +973,7 @@ async fn execute_single_pinned_run(
     admission_uuid: Uuid,
     claim_id: Uuid,
     aifm_revision: i64,
+    observe_timeout: Duration,
 ) -> Result<(String, Sha256Digest), BootstrapError> {
     let scope_ref =
         assign_local_mission_scope(ipc, validated, pinned_workflow, admission_uuid, claim_id)
@@ -951,7 +989,15 @@ async fn execute_single_pinned_run(
         scope_ref,
     )
     .await?;
-    observe_and_verify_pinned_run(ipc, validated, pinned_workflow, run_uuid, claim_id).await
+    observe_and_verify_pinned_run(
+        ipc,
+        validated,
+        pinned_workflow,
+        run_uuid,
+        claim_id,
+        observe_timeout,
+    )
+    .await
 }
 
 async fn assign_local_mission_scope(
@@ -1113,6 +1159,7 @@ async fn observe_and_verify_pinned_run(
     pinned_workflow: &PinnedWorkflowBinding,
     run_uuid: Uuid,
     claim_id: Uuid,
+    observe_timeout: Duration,
 ) -> Result<(String, Sha256Digest), BootstrapError> {
     let project_id = pinned_workflow.project_id;
     let m_bytes = validated.mission.mission_id.as_bytes();
@@ -1120,7 +1167,7 @@ async fn observe_and_verify_pinned_run(
     let claim_bytes = claim_id.as_bytes();
     let run_id = RunId::from_uuid(run_uuid);
 
-    let deadline = Instant::now() + RUN_OBSERVE_TIMEOUT;
+    let deadline = Instant::now() + observe_timeout;
     let mut seq = 0u64;
     let observed = loop {
         seq = seq.saturating_add(1);
@@ -1140,7 +1187,17 @@ async fn observe_and_verify_pinned_run(
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if matches!(state_str, "failed" | "completed" | "cancelled") || Instant::now() >= deadline {
+        if matches!(
+            state_str,
+            "completed"
+                | "succeeded"
+                | "failed"
+                | "cancelled"
+                | "aborted"
+                | "timeout"
+                | "timed_out"
+        ) || Instant::now() >= deadline
+        {
             break resp;
         }
         tokio::time::sleep(RUN_OBSERVE_POLL_INTERVAL).await;
@@ -1188,6 +1245,20 @@ async fn observe_and_verify_pinned_run(
             reason: String::from("GetRun sans champ state"),
         })?
         .to_owned();
+
+    if matches!(local_run_state.as_str(), "timeout" | "timed_out")
+        || !matches!(
+            local_run_state.as_str(),
+            "completed" | "succeeded" | "failed" | "cancelled" | "aborted"
+        )
+    {
+        return Err(BootstrapError::UncertainStartState {
+            stage: String::from("timed_out"),
+            reason: format!(
+                "run local sans état terminal valide après observation (dernier état '{local_run_state}', run_id={run_uuid})"
+            ),
+        });
+    }
 
     Ok((local_run_state, observed_hash))
 }
@@ -1698,6 +1769,8 @@ pub struct WorkerV2RunOptions {
 pub struct WorkerV2StepContext {
     /// Nature effective de la mission (`workflow_run`, `automation_replay`, `code_diagnostic_j05`, `web_research`, `commit_review`).
     pub mission_kind: MissionKind,
+    /// État terminal observé du run local sur `unleashd` (`"completed"`, `"succeeded"`, etc.).
+    pub local_run_state: String,
     /// Preuve vérifiée du démarrage atomique unique (`emit_once`).
     pub claim_start: ClaimStartOutcome,
     /// Client HTTPS mTLS borné (refuse `/llm-relay` avant réseau si `allow_external=false`).
@@ -2099,6 +2172,7 @@ where
 
     let step_ctx = WorkerV2StepContext {
         mission_kind,
+        local_run_state: claim_start.local_run_state.clone(),
         claim_start: claim_start.clone(),
         client: http_client.clone(),
         allow_external: internal.effective_allow_external,
@@ -2107,6 +2181,57 @@ where
         review_context: None,
         next_event_seq: std::sync::Arc::clone(&next_event_seq),
     };
+
+    if !is_terminal_completed_run_state(&claim_start.local_run_state) {
+        if matches!(
+            claim_start.local_run_state.as_str(),
+            "failed" | "cancelled" | "aborted"
+        ) {
+            let seq = next_event_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            let fail_event = WorkerEventRequest::new(
+                claim_start.mission_id,
+                claim_start.attempt_id,
+                seq,
+                WorkerEventKind::RunFailed,
+                String::from("complete"),
+                claim_start.local_run_state.clone(),
+                100,
+                None,
+                Some(counters_map(&[
+                    ("steps_completed", 0),
+                    ("steps_total", 1),
+                    ("llm_calls", 0),
+                    ("artifacts_deposited", 0),
+                    ("tool_calls", 0),
+                ])),
+            )?;
+            let fail_idem_key = derive_v2_idempotency_key(
+                "event",
+                claim_start.mission_id,
+                claim_start.attempt_id,
+                &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+            );
+            http_client
+                .publish_event(&fail_idem_key, &fail_event)
+                .await?;
+            return Err(BootstrapError::DaemonCommandRejected {
+                operation: "StartRun",
+                detail: format!(
+                    "run local terminé en état non complété '{}' (run_id={})",
+                    claim_start.local_run_state, claim_start.run_id
+                ),
+            });
+        }
+        return Err(BootstrapError::UncertainStartState {
+            stage: String::from("timed_out"),
+            reason: format!(
+                "run local sans état terminal complété ('{}', run_id={})",
+                claim_start.local_run_state, claim_start.run_id
+            ),
+        });
+    }
 
     step_ctx
         .publish_milestone(
@@ -2142,6 +2267,7 @@ where
             Ok(WorkerV2Outcome::WaitingHumanApproval(Box::new(report)))
         }
         WorkerStepDecision::Complete(output) => {
+            validate_worker_step_completion_state(&claim_start.local_run_state)?;
             let report = complete_v2_step_with_artifacts(
                 &http_client,
                 mission_kind,
@@ -2225,6 +2351,7 @@ where
 
     let step_ctx = WorkerV2StepContext {
         mission_kind: MissionKind::CommitReview,
+        local_run_state: claim_start.local_run_state.clone(),
         claim_start: claim_start.clone(),
         client: http_client.clone(),
         allow_external,

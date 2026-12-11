@@ -1125,6 +1125,11 @@ async fn t_f011_009_polyglot_argv_cwd_env_no_shell_and_tool_unavailable() -> Tes
         .to_str()
         .ok_or("hosts_prefix non UTF-8")?
         .to_owned();
+    let child_tmp_prefix = data_canon.join("child-tmp");
+    let child_tmp_prefix_str = child_tmp_prefix
+        .to_str()
+        .ok_or("child_tmp_prefix non UTF-8")?
+        .to_owned();
 
     for (idx, ((_, prog_path), sub)) in tool_paths.iter().zip(subdirs.iter()).enumerate() {
         let term_id = Uuid::from_u128(0xF011_0910 + u128::try_from(idx)?);
@@ -1198,8 +1203,8 @@ async fn t_f011_009_polyglot_argv_cwd_env_no_shell_and_tool_unavailable() -> Tes
             .and_then(Value::as_str)
             .ok_or("TMPDIR manquant")?;
         assert!(
-            obs_tmp.starts_with(&hosts_prefix_str) && obs_tmp.ends_with("/child-tmp"),
-            "TMPDIR attendu isolé sous process-hosts/*/child-tmp, reçu: {obs_tmp}"
+            !obs_tmp.starts_with(&hosts_prefix_str) && obs_tmp.starts_with(&child_tmp_prefix_str),
+            "TMPDIR attendu isolé sous child-tmp/<host_id> hors process-hosts, reçu: {obs_tmp}"
         );
         assert!(!expected_cwd.join("SHOULD_NOT_EXIST").exists());
     }

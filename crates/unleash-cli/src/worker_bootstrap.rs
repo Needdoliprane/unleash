@@ -15,12 +15,12 @@ use unleash_aifm_bootstrap::{
     ArtifactInputSpec, ArtifactKind, BootstrapError, BootstrapOptions, MAX_ARTIFACT_PAYLOAD_BYTES,
     PendingApprovalSpec, RedactedPairingRef, ReviewReportInput, ReviewRunOptions,
     WorkerBootstrapConfig, WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision,
-    WorkerStepOutput, WorkerV2RunOptions, read_confined_cli_input_file,
-    read_verified_review_report_file, resume_worker_review_with_options,
+    WorkerStepOutput, WorkerV2RunOptions, read_confined_cli_input_file, read_hector_intent_file,
+    read_hector_intent_stdin, read_verified_review_report_file, resume_worker_review_with_options,
     run_worker_bootstrap_v2_with_options, run_worker_claim_start_v2_with_options, run_worker_pair,
     run_worker_pipeline_with_options, run_worker_resume_with_options, run_worker_v2_with_options,
     validate_artifact_filename, validate_git_revision_40, validate_sanitized_action_payload,
-    validate_step_identifier,
+    validate_step_identifier, validate_worker_step_completion_state,
 };
 use unleash_platform::{SOCKET_FILENAME, assert_not_under_claude};
 use unleash_protocol::from_json_str_strict;
@@ -125,9 +125,22 @@ pub struct WorkerResumeArgs {
 /// Options CLI de `unleash worker pair` (appairage sortant exclusif `Hector Local Pro`).
 #[derive(Debug, Clone, Args)]
 pub struct WorkerPairArgs {
-    /// Référence ou jeton court d'appairage émis par Hector (non journalisé).
-    #[arg(long)]
-    pub hector_intent: String,
+    /// Chemin privé (`0600`/`0400`, hors `.claude/`) du fichier contenant la référence ou jeton
+    /// court d'appairage émis par Hector (`-` pour lire depuis `stdin`, jamais en argument CLI).
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "hector_intent_stdin",
+        conflicts_with = "hector_intent_stdin"
+    )]
+    pub hector_intent_file: Option<PathBuf>,
+    /// Lit la référence ou jeton court d'appairage Hector depuis `stdin`.
+    #[arg(
+        long,
+        required_unless_present = "hector_intent_file",
+        conflicts_with = "hector_intent_file"
+    )]
+    pub hector_intent_stdin: bool,
     /// URL HTTPS stricte du endpoint Hector / AIFM (`https://...`).
     #[arg(long)]
     pub endpoint: String,
@@ -348,7 +361,8 @@ async fn run_v2_with_artifact_file(
     let outcome = run_worker_v2_with_options(
         cfg,
         v2_opts,
-        |_step_ctx| async move {
+        |step_ctx| async move {
+            validate_worker_step_completion_state(&step_ctx.local_run_state)?;
             Ok(WorkerStepDecision::Complete(WorkerStepOutput {
                 artifacts: vec![ArtifactInputSpec {
                     step_id,
@@ -449,7 +463,12 @@ async fn run_v2_with_step_action_file(
     let outcome = run_worker_v2_with_options(
         cfg,
         v2_opts,
-        |_step_ctx| async move { Ok(decision) },
+        |step_ctx| async move {
+            if matches!(decision, WorkerStepDecision::Complete(_)) {
+                validate_worker_step_completion_state(&step_ctx.local_run_state)?;
+            }
+            Ok(decision)
+        },
         current_unix_secs,
     )
     .await?;
@@ -487,13 +506,13 @@ pub async fn run_resume(
     Ok(serde_json::to_value(&outcome)?)
 }
 
-/// Exécute `unleash worker pair --hector-intent <ref> --endpoint <url> --state-dir <dir>`.
+/// Exécute `unleash worker pair (--hector-intent-file <path|-> | --hector-intent-stdin) --endpoint <url> --state-dir <dir>`.
 ///
-/// strictement sortant (`0` socket d'écoute), refuse `.claude/` et persiste en `0600`.
+/// Strictement sortant (`0` socket d'écoute), refuse `.claude/` et persiste en `0600`.
 ///
 /// # Errors
 /// Retourne [`CliError::InvalidArgument`] si `--socket` est fourni, ou [`CliError::Bootstrap`]
-/// en cas d'argument, chemin `.claude/` ou réponse d'appairage invalide.
+/// en cas d'argument, chemin `.claude/`, permissions non `0600`/`0400` ou réponse d'appairage invalide.
 pub async fn run_pair(
     args: &WorkerPairArgs,
     explicit_socket: Option<&Path>,
@@ -507,7 +526,20 @@ pub async fn run_pair(
     if let Some(ref ca_path) = args.ca_pem {
         assert_not_under_claude(ca_path)?;
     }
-    let pairing_ref = RedactedPairingRef::parse(&args.hector_intent)?;
+    let pairing_ref: RedactedPairingRef = if args.hector_intent_stdin {
+        read_hector_intent_stdin()?
+    } else if let Some(ref path) = args.hector_intent_file {
+        if path == Path::new("-") {
+            read_hector_intent_stdin()?
+        } else {
+            assert_not_under_claude(path)?;
+            read_hector_intent_file(path)?
+        }
+    } else {
+        return Err(CliError::InvalidArgument(String::from(
+            "`unleash worker pair` requiert --hector-intent-file <path|-> ou --hector-intent-stdin",
+        )));
+    };
     let req = WorkerPairRequest {
         pairing_ref,
         endpoint_url: args.endpoint.clone(),

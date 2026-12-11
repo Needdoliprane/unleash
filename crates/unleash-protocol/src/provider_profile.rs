@@ -1061,16 +1061,14 @@ impl TryFrom<RawProviderProfile> for SetProviderProfilePayload {
         let effective_placement = raw.placement_class.unwrap_or_else(|| {
             derive_default_placement_class(raw.provider_kind, &raw.endpoint, raw.locality)
         });
-        if let Some(explicit_placement) = raw.placement_class {
-            let is_loopback = endpoint_is_loopback(&raw.endpoint);
-            if (raw.locality == DataLocality::LocalOnly
-                && explicit_placement != PlacementClass::LocalLoopback)
-                || (explicit_placement == PlacementClass::LocalLoopback && !is_loopback)
-                || (raw.endpoint.starts_with("http://")
-                    && explicit_placement != PlacementClass::LocalLoopback)
-            {
-                return Err(ProviderProfilePayloadError::InvalidReference);
-            }
+        let is_loopback = endpoint_is_loopback(&raw.endpoint);
+        if (raw.locality == DataLocality::LocalOnly
+            && (effective_placement != PlacementClass::LocalLoopback || !is_loopback))
+            || (effective_placement == PlacementClass::LocalLoopback && !is_loopback)
+            || (raw.endpoint.starts_with("http://")
+                && effective_placement != PlacementClass::LocalLoopback)
+        {
+            return Err(ProviderProfilePayloadError::InvalidReference);
         }
         match &raw.auth {
             ProviderAuthentication::SecretRef { secret_ref }

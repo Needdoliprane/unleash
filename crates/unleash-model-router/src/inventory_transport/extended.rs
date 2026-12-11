@@ -277,7 +277,10 @@ impl FrozenExtendedInventoryRequest {
             .filter(|p| *p != 0)
             .ok_or(InventoryError::InvalidRequest)?;
 
-        if host.parse::<IpAddr>().is_ok_and(is_forbidden_remote_ip) {
+        if host.parse::<IpAddr>().is_ok_and(|ip| {
+            is_forbidden_remote_ip(ip)
+                || (spec.placement != PlacementClass::LocalLoopback && is_loopback_ip(ip))
+        }) {
             return Err(InventoryError::InvalidRequest);
         }
         if (spec.locality == DataLocality::LocalOnly
@@ -621,7 +624,12 @@ impl ExtendedInventoryExecutor {
         let peer = resp
             .remote_addr()
             .ok_or_else(|| InventoryAttemptError::from(InventoryError::InvalidResponse))?;
-        if peer.port() != self.request.port || is_forbidden_remote_ip(peer.ip()) {
+        if peer.port() != self.request.port
+            || is_forbidden_remote_ip(peer.ip())
+            || (self.request.placement != PlacementClass::LocalLoopback
+                && !(cfg!(test) || self.request.fixture_tls_roots.is_pinned())
+                && is_loopback_ip(peer.ip()))
+        {
             return Err(InventoryAttemptError {
                 public: InventoryError::InvalidRequest,
                 no_effect_reason: Some("inventory_peer_rejected"),

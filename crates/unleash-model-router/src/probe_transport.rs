@@ -133,6 +133,7 @@ impl FrozenProbeRequest {
         if url.scheme() != "https"
             || url.host_str() != Some(host)
             || host != placement.host
+            || crate::transport::is_forbidden_or_loopback_ip_literal(url.host_str())
             || url.port_or_known_default() != Some(placement.port)
             || !route_ok
             || !url.username().is_empty()

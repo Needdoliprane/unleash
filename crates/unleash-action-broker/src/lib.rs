@@ -55,9 +55,9 @@ pub use broker::{
     AuthorizationDecision, AuthorizationOutcome, BrokerAdminCapability, BrokerAuditEvent,
     BrokerAuditRecord, BrokerConfig, CallerIdentity, ConfigureGuardCommand, FallbackPolicyPort,
     GuardHealthSnapshot, InitialEffectivePolicy, LocalAuthorityFallbackPolicy, PolicySummary,
-    RemotePropagationStatus, ResolveActionApprovalCommand, ResumeSubjectCommand,
-    RevokeSubjectCommand, SetPolicyCommand, SubjectRevocationReceipt, SubjectSuspensionReceipt,
-    SuspendSubjectCommand,
+    RehydratedPendingApproval, RemotePropagationStatus, ResolveActionApprovalCommand,
+    ResumeSubjectCommand, RevokeSubjectCommand, SetPolicyCommand, SubjectRevocationReceipt,
+    SubjectSuspensionReceipt, SuspendSubjectCommand,
 };
 pub use cache::{CachedDecision, DecisionCache, DecisionCacheKey, MAX_DECISION_CACHE_TTL};
 pub use effects::{

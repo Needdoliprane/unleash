@@ -1159,6 +1159,28 @@ const fn raw_mode_to_u32(raw: rustix::fs::RawMode) -> u32 {
     raw
 }
 
+/// Lit et valide un jeton d'appairage Hector (`--hector-intent-file`) depuis un fichier local
+/// confiné (`O_NOFOLLOW`, `nlink == 1`, UID propriétaire, permissions strictes `0400`/`0600`,
+/// `1..=MAX_PAIRING_REF_BYTES` octets UTF-8 ASCII `[!-~]`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin,
+/// les permissions (`0644`/`0640`/`0440` refusées) ou la syntaxe échouent, sans jamais exposer le jeton.
+pub fn read_hector_intent_file(
+    path: &Path,
+) -> Result<crate::pair::RedactedPairingRef, BootstrapError> {
+    let raw_bytes = read_private_secret_bytes_with_modes(
+        path,
+        "hector_intent_file",
+        crate::pair::MAX_PAIRING_REF_BYTES,
+        4,
+        false,
+        "read_hector_intent",
+        false,
+    )?;
+    crate::pair::parse_hector_intent_bytes(&raw_bytes)
+}
+
 /// Lit et valide le jeton Bearer projeté à chaque requête HTTP sans jamais exposer le secret.
 ///
 /// Sous Linux, utilise `rustix::fs::openat2` avec `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS`
@@ -1190,6 +1212,26 @@ fn read_private_secret_bytes(
     require_absolute: bool,
     op: &'static str,
 ) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
+    read_private_secret_bytes_with_modes(
+        path,
+        field_name,
+        max_bytes,
+        size_slack_bytes,
+        require_absolute,
+        op,
+        true,
+    )
+}
+
+fn read_private_secret_bytes_with_modes(
+    path: &Path,
+    field_name: &'static str,
+    max_bytes: usize,
+    size_slack_bytes: usize,
+    require_absolute: bool,
+    op: &'static str,
+    allow_group_read: bool,
+) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
     let (parent, file_name) = validate_confined_file_path(path, field_name, require_absolute)?;
     let max_read_bytes = max_bytes.saturating_add(size_slack_bytes);
 
@@ -1203,12 +1245,13 @@ fn read_private_secret_bytes(
             field_name,
             max_bytes,
             max_read_bytes,
+            allow_group_read,
         )
     }
 
     #[cfg(not(unix))]
     {
-        let _ = (parent, file_name, field_name, max_bytes);
+        let _ = (parent, file_name, field_name, max_bytes, allow_group_read);
         read_bounded_bytes_checked(path, max_read_bytes, op)
     }
 }
@@ -1221,6 +1264,7 @@ fn read_private_secret_bytes_confined_unix(
     field_name: &'static str,
     max_reported_bytes: usize,
     max_read_bytes: usize,
+    allow_group_read: bool,
 ) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 
@@ -1250,14 +1294,21 @@ fn read_private_secret_bytes_confined_unix(
         });
     }
 
-    let fd = open_confined_secret_fd(&dir_fd, parent, file_name, full_path, field_name)?;
+    let fd = open_confined_secret_fd(
+        &dir_fd,
+        parent,
+        file_name,
+        full_path,
+        field_name,
+        allow_group_read,
+    )?;
     let st = fstat(&fd).map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
             "fstat du fichier {field_name} impossible : {}",
             std::io::Error::from(err)
         ),
     })?;
-    validate_private_secret_metadata(
+    validate_private_secret_metadata_with_modes(
         rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile,
         st.st_nlink == 1,
         st.st_uid,
@@ -1267,6 +1318,7 @@ fn read_private_secret_bytes_confined_unix(
         field_name,
         max_reported_bytes,
         max_read_bytes,
+        allow_group_read,
     )?;
 
     let mut buf = Zeroizing::new(Vec::new());
@@ -1285,7 +1337,7 @@ fn read_private_secret_bytes_confined_unix(
     Ok(buf)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 #[expect(
     clippy::too_many_arguments,
     reason = "Validation unifiée directe de l'ensemble des attributs fstat avant lecture secrète"
@@ -1300,6 +1352,37 @@ fn validate_private_secret_metadata(
     field_name: &'static str,
     max_reported_bytes: usize,
     max_read_bytes: usize,
+) -> Result<(), BootstrapError> {
+    validate_private_secret_metadata_with_modes(
+        is_regular_file,
+        has_single_link,
+        uid,
+        expected_uid,
+        mode,
+        size,
+        field_name,
+        max_reported_bytes,
+        max_read_bytes,
+        true,
+    )
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validation unifiée directe de l'ensemble des attributs fstat avant lecture secrète"
+)]
+fn validate_private_secret_metadata_with_modes(
+    is_regular_file: bool,
+    has_single_link: bool,
+    uid: u32,
+    expected_uid: u32,
+    mode: u32,
+    size: i64,
+    field_name: &'static str,
+    max_reported_bytes: usize,
+    max_read_bytes: usize,
+    allow_group_read: bool,
 ) -> Result<(), BootstrapError> {
     if !is_regular_file {
         return Err(BootstrapError::ConfigValidation {
@@ -1318,10 +1401,20 @@ fn validate_private_secret_metadata(
             ),
         });
     }
-    if !matches!(mode, 0o400 | 0o600 | 0o440 | 0o640) {
+    let mode_ok = if allow_group_read {
+        matches!(mode, 0o400 | 0o600 | 0o440 | 0o640)
+    } else {
+        matches!(mode, 0o400 | 0o600)
+    };
+    if !mode_ok {
+        let expected_modes = if allow_group_read {
+            "0400/0600/0440/0640"
+        } else {
+            "0400/0600"
+        };
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "permissions refusées ({mode:04o}) sur {field_name} (attendu 0400/0600/0440/0640)"
+                "permissions refusées ({mode:04o}) sur {field_name} (attendu {expected_modes})"
             ),
         });
     }
@@ -1363,15 +1456,24 @@ fn open_confined_secret_fd(
     file_name: &OsStr,
     _full_path: &Path,
     field_name: &'static str,
+    allow_confined_symlinks: bool,
 ) -> Result<rustix::fd::OwnedFd, BootstrapError> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
+    let resolve = if allow_confined_symlinks {
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS
+    } else {
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_XDEV
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_SYMLINKS
+    };
     openat2(
         dir_fd,
         file_name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+        resolve,
     )
     .map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
@@ -1388,10 +1490,27 @@ fn open_confined_secret_fd(
     file_name: &OsStr,
     full_path: &Path,
     field_name: &'static str,
+    allow_confined_symlinks: bool,
 ) -> Result<rustix::fd::OwnedFd, BootstrapError> {
     use std::os::unix::fs::MetadataExt as _;
 
     use rustix::fs::{Mode, OFlags, openat};
+
+    if !allow_confined_symlinks {
+        let fd = openat(
+            dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|err| BootstrapError::ConfigValidation {
+            reason: format!(
+                "ouverture confinée O_NOFOLLOW de {field_name} refusée : {}",
+                std::io::Error::from(err)
+            ),
+        })?;
+        return Ok(fd);
+    }
 
     // Hors Linux (`openat2` indisponible), confiner par canonicalisation parent/cible et vérification (dev, ino).
     let canon_parent =
@@ -1936,5 +2055,34 @@ mod tests {
             cfg.validate_and_load().unwrap_err(),
             BootstrapError::ConfigValidation { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hector_intent_file_requires_strict_0400_or_0600_confined_regular_file() {
+        let dir = local_test_dir("aifm-hector-intent-modes").unwrap();
+        let intent_path = dir.path().join("intent.txt");
+        std::fs::write(&intent_path, b"pair-intent-canary-01\n").unwrap();
+
+        for ok_mode in [0o400, 0o600] {
+            std::fs::set_permissions(&intent_path, PermissionsExt::from_mode(ok_mode)).unwrap();
+            let parsed = read_hector_intent_file(&intent_path).unwrap();
+            assert_eq!(parsed.as_str(), "pair-intent-canary-01");
+        }
+
+        for bad_mode in [0o644, 0o640, 0o440, 0o444, 0o700] {
+            std::fs::set_permissions(&intent_path, PermissionsExt::from_mode(bad_mode)).unwrap();
+            let err = read_hector_intent_file(&intent_path).unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::ConfigValidation { .. }),
+                "mode {bad_mode:04o} doit être refusé fail-closed, reçu {err:?}"
+            );
+            assert!(!format!("{err}").contains("pair-intent-canary-01"));
+        }
+
+        std::fs::set_permissions(&intent_path, PermissionsExt::from_mode(0o600)).unwrap();
+        let link_path = dir.path().join("intent.link");
+        std::os::unix::fs::symlink(&intent_path, &link_path).unwrap();
+        assert!(read_hector_intent_file(&link_path).is_err());
     }
 }

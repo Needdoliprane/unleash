@@ -131,7 +131,7 @@ f31af798bcabf9ce4883f246c26aeeb09533bf2380b0b7a54f814953780042fa  .claude/archit
 67ddcadb72fe1682b2b9b6f2d882fd14c54d4e659099fe2645ec70da3be8cca9  .claude/architecture/adr/ADR-21-mysql-persistence.md
 460cb60a10b4648b3f8c4a6f62eab244339481755a217ca9ad3cdf6906a4a711  .claude/architecture/adr/ADR-23-current-database-schema.md
 f18d5d2b8f8f4513363fbfbef256856a7f1977b05313a6541512e330280e1420  .claude/architecture/adr/ADR-24-aifm-worker-pull.md
-3a522389359cdeac791cb490a5db7de17b981ebed8f7aeaff257344b414422cd  .claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md
+5bb612451f9f3b77e7644a224fa932040e957d046cc8ba2238eb7aa6c546ef4f  .claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md
 6b7dd92c6421c8307e65e78cbf2811ffc0faa157ecf5f7d981141ce232a2d411  .claude/architecture/adr/ADR-26-event-scale-redundancy-nats.md
 381b92e774b586d84131586719924d9e31969d8980cc495194a3c222ef9e8f01  .claude/architecture/adr/ADR-27-remote-web-ui.md
 f54602346a31025f8bb697f22b963450291e0b03f401c9a6258748e2eced5bab  .claude/architecture/adr/ADR-28-extended-providers-google-local-selfhosted.md
@@ -213,7 +213,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 cb0bfb00563d4d7f2509201c22fd5eb325b566ecd43a4b81c93a3caded080301  .claude/catalog/design-catalog.json
 a315a92a18c8b9883e0e046db309139a31e6de1b21b74c94f291b312994a6995  .claude/catalog/operations.json
-e2c898ba5132dc2cc887f306da771025b8c2d0a26308f199e7a27e22b66cd14d  .claude/catalog/package-manifest.json
+6e2284b2d94722d53e112e2e494179aec365b281f95becebafa98e12c4073a5c  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -489,7 +489,7 @@ de1b0f86d90319074f8f21345964a859c5e6c54f43bfea64c35f56de6cfc89d5  .claude/rules/
 0f7044f48e84a2990bdba5c1f5eebe03608500879e18d25d03d8fb6647901eea  .claude/rules/testing.md
 180f6943942495bbb72dac0128157c401752fd80bb064d78926a5ee9db66422d  .claude/rules/worktrees.md
 29342a3df531d114b0c659a0b6164e9df0f3c2c46dd506f3695543f86d9a74b0  .claude/schemas/README.md
-e8c6af879ee72a1f4f966fc1dabecc2155265520068c80c0a556929dda269764  .claude/schemas/aifm-hector-pairing-claim-request.v1.schema.json
+0cb961d976a0a6e413396c5ddb41a2659e56244e607e369a9134f017d0a4d575  .claude/schemas/aifm-hector-pairing-claim-request.v1.schema.json
 06f8d88f59ee48cdd4f2b853abcbd062628bbfab3a81970765fd2f6a3fea5fd4  .claude/schemas/aifm-hector-pairing-claim.v1.schema.json
 e88c623543aeec20b375d5ad39a4e40bbcbc9152221c841129bbb2c2525092df  .claude/schemas/aifm-worker-acknowledgement-read.v1.schema.json
 c61775c9223337e17efd834f7151491ebfd1d349794ff22a3a0c968506fdad8d  .claude/schemas/aifm-worker-acknowledgement-request.v1.schema.json
@@ -566,7 +566,7 @@ d4c4ebc3616e024ce8a21679d40ada9307e2d49fe953f26e29fac52a2e98a1a4  .claude/specs/
 b4940161ff10860dd73779a96a2047778a8241062768404054c14e67224d902e  .claude/specs/skills-and-roles.md
 551cfec6d1bee01ad4eadf7f165d3326adab7175ba5ead06f3733c9f4b9063f6  .claude/specs/terminal-management.md
 5ffa7a32b35c4ec7c56c69853d46ee12020f4f411cd0bfdd661f59de027c035b  .claude/specs/traceability.md
-90dd7e028df36828b338b2388ae9334e535babe2fe30794fbaddaf88e7f91aa6  .claude/specs/worker-missions-v2.md
+27c3e0484db6a25991471deee66a9094f6ca09c7d5a4ec29b70c15080337ad08  .claude/specs/worker-missions-v2.md
 811a5a6e01364b4cb002abd45f9306385761e3239c6b00ccc28152d757801f36  .claude/specs/workflow-compiler.md
 02fdc924f6a8a2c61dfeb03c6000eb78d7e5433b0ff52ab50f334f115f680414  .claude/specs/workflow-engine.md
 62279a0302d8a858726dd3c98ff514f31c225808c37df43f98606c606049bc91  .claude/testing/acceptance-scenarios.md

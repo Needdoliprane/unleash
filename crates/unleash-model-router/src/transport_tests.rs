@@ -135,6 +135,10 @@ pub(crate) struct TlsFixture {
 
 impl TlsFixture {
     pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
+        Self::new_with_server_san("localhost")
+    }
+
+    pub(crate) fn new_with_server_san(san: &str) -> Result<Self, Box<dyn Error>> {
         // Ephemeral keys only: never a provider credential or installed trust root.
         let dir = local_test_dir("model-http-tls-fixture")?;
         let root = dir.path();
@@ -149,7 +153,9 @@ impl TlsFixture {
         let config = root.join("fixture.cnf");
         fs::write(
             &config,
-            "[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n[server]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+            format!(
+                "[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n[server]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{san}\n"
+            ),
         )?;
         key(&ca_key)?;
         openssl(
@@ -169,7 +175,7 @@ impl TlsFixture {
                 .arg(&server_key)
                 .args(["-out"])
                 .arg(&server_csr)
-                .args(["-subj", "/CN=localhost"]),
+                .args(["-subj", &format!("/CN={san}")]),
         )?;
         openssl(
             Command::new("/usr/bin/openssl")
@@ -596,12 +602,13 @@ async fn t_f012_004_failed_broker_observation_hides_tls_result() -> TestResult {
 
 #[tokio::test]
 async fn t_f012_007_unknown_ca_and_wrong_name_never_send_post() -> TestResult {
-    let tls = TlsFixture::new()?;
-    for (host, ca) in [("localhost", None), ("127.0.0.1", Some(tls.ca.clone()))] {
+    for (san, pin_ca) in [("localhost", false), ("wrong-host.invalid", true)] {
+        let tls = TlsFixture::new_with_server_san(san)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let worker = serve(listener, tls.server.clone(), response("200 OK", "", "", 0));
         let broker = BrokerFixture::new()?;
+        let host = "localhost";
         let request = FrozenRequest::new(
             &format!("https://{host}:{port}/v1/responses"),
             "fixture-model",
@@ -609,6 +616,7 @@ async fn t_f012_007_unknown_ca_and_wrong_name_never_send_post() -> TestResult {
             profile()?,
             fixture_ref()?,
         )?;
+        let ca = pin_ca.then(|| tls.ca.clone());
         let auth = authority(host, true, Some(&broker.secret));
         let action = intent(
             &request,

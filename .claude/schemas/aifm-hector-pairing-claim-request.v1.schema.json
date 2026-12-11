@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ovpt:unleash:aifm-hector-pairing-claim-request:1",
   "title": "AIFM Hector Personal Worker Pairing Claim Request v1",
-  "description": "Requête fermée sortante émise par unleash worker pair --hector-intent <ref> vers POST /v1/account/personal-workers/pairings/claim (ADR-25, HCT-098).",
+  "description": "Requête fermée sortante émise par unleash worker pair (--hector-intent-file | --hector-intent-stdin) vers POST /v1/account/personal-workers/pairings/claim (ADR-25, HCT-098).",
   "type": "object",
   "additionalProperties": false,
   "required": [

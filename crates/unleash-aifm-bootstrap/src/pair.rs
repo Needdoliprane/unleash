@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Appairage sortant exclusif `Hector Local Pro` (`ADR-25`, `HCT-098`).
 //!
-//! Implémente `unleash worker pair --hector-intent <ref> --endpoint <https-url> --state-dir <dir>` :
+//! Implémente `unleash worker pair --hector-intent-file <path|->|--hector-intent-stdin --endpoint <https-url> --state-dir <dir>` :
 //! - Client HTTPS **strictement sortant** vers `POST <endpoint>/v1/account/personal-workers/pairings/claim`
 //!   (zéro socket d'écoute ouvert localement) ;
 //! - Validation stricte de `<ref>`, de l'URL HTTPS (sans `userinfo`/query/fragment) et des chemins
@@ -57,7 +57,8 @@ pub const SCHEMA_WORKER_PAIR_OUTCOME_V1: &str = "unleash.worker-pair-outcome.v1"
 
 const PAIRING_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_PAIRING_REF_BYTES: usize = 256;
+/// Longueur maximale en octets d'une référence ou jeton court d'appairage Hector.
+pub const MAX_PAIRING_REF_BYTES: usize = 256;
 
 /// Jeton d'intention d'appairage Hector protégé par `Zeroizing` et masqué en `Debug`.
 #[derive(Clone)]
@@ -90,7 +91,7 @@ impl fmt::Debug for RedactedPairingRef {
 /// Paramètres d'entrée de `unleash worker pair`.
 #[derive(Debug, Clone)]
 pub struct WorkerPairRequest {
-    /// Référence ou jeton court d'appairage émis par Hector (`--hector-intent`).
+    /// Référence ou jeton court d'appairage émis par Hector (`--hector-intent-file` / stdin).
     pub pairing_ref: RedactedPairingRef,
     /// URL HTTPS stricte du endpoint Hector / AIFM (`--endpoint`).
     pub endpoint_url: String,
@@ -443,11 +444,55 @@ pub fn validate_pairing_ref(raw: &str) -> Result<(), BootstrapError> {
     {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "référence d'appairage --hector-intent invalide (attendu 1..={MAX_PAIRING_REF_BYTES} octets ASCII [!-~] sans espace ni contrôle)"
+                "référence d'appairage Hector invalide (attendu 1..={MAX_PAIRING_REF_BYTES} octets ASCII [!-~] sans espace ni contrôle)"
             ),
         });
     }
     Ok(())
+}
+
+/// Valide des octets bruts lus depuis un fichier confiné (`0600`/`0400`) ou `stdin`
+/// en supprimant uniquement un saut de ligne terminal (`\r`/`\n`), puis encapsule
+/// le jeton dans [`RedactedPairingRef`] sans exposer sa valeur en cas d'erreur.
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] si les octets ne sont pas UTF-8 ou
+/// violent la syntaxe stricte [`validate_pairing_ref`].
+pub fn parse_hector_intent_bytes(raw_bytes: &[u8]) -> Result<RedactedPairingRef, BootstrapError> {
+    let raw_str = std::str::from_utf8(raw_bytes).map_err(|_| BootstrapError::ConfigValidation {
+        reason: String::from("référence d'appairage Hector non UTF-8"),
+    })?;
+    let trimmed = raw_str.trim_end_matches(['\r', '\n']);
+    RedactedPairingRef::parse(trimmed)
+}
+
+/// Lit et valide de façon bornée la référence ou le jeton d'appairage Hector sur `stdin`
+/// sans jamais l'exposer dans les arguments de ligne de commande (`ps` / `/proc/<pid>/cmdline`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::Io`] ou [`BootstrapError::ConfigValidation`] si la lecture échoue,
+/// dépasse [`MAX_PAIRING_REF_BYTES`] ou viole la syntaxe stricte [`validate_pairing_ref`].
+pub fn read_hector_intent_stdin() -> Result<RedactedPairingRef, BootstrapError> {
+    use std::io::Read as _;
+
+    let max_read = u64::try_from(MAX_PAIRING_REF_BYTES.saturating_add(5)).unwrap_or(u64::MAX);
+    let mut raw = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take(max_read)
+        .read_to_end(&mut raw)
+        .map_err(|err| BootstrapError::Io {
+            operation: "read_hector_intent_stdin",
+            path: String::from("<stdin>"),
+            source: err,
+        })?;
+    if raw.len() > MAX_PAIRING_REF_BYTES.saturating_add(4) {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "référence d'appairage stdin trop volumineuse (max {MAX_PAIRING_REF_BYTES} octets)"
+            ),
+        });
+    }
+    parse_hector_intent_bytes(&raw)
 }
 
 /// Exécute l'appairage sortant exclusif `Hector Local Pro` (`ADR-25`) sans ouvrir aucun socket
@@ -504,7 +549,7 @@ async fn exchange_pairing_claim(
     let body_bytes = encode_bounded_request_with_limit(&claim_req, MAX_REQUEST_BYTES)?;
     let content_len = body_bytes.len();
 
-    let response = client
+    let mut response = client
         .post(claim_url)
         .header(CONTENT_TYPE, "application/json")
         .header(CONTENT_LENGTH, content_len)
@@ -525,16 +570,6 @@ async fn exchange_pairing_claim(
         })?;
 
     let status = response.status();
-    let headers = response.headers().clone();
-    let raw_bytes = response
-        .bytes()
-        .await
-        .map_err(|err| BootstrapError::HttpTransport {
-            operation: "pair/claim",
-            timed_out: err.is_timeout(),
-            reason: format!("lecture réponse appairage interrompue sur {audit_endpoint}"),
-        })?;
-
     if status != StatusCode::OK {
         return Err(BootstrapError::AifmRejected {
             status: status.as_u16(),
@@ -543,14 +578,15 @@ async fn exchange_pairing_claim(
             retry_after_secs: None,
         });
     }
-    if raw_bytes.is_empty() || raw_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "taille de réponse appairage hors bornes ({} octets)",
-                raw_bytes.len()
-            ),
-        });
-    }
+    let headers = response.headers().clone();
+    let raw_bytes = crate::client::read_bounded_response(
+        &mut response,
+        MAX_MANIFEST_BYTES,
+        "pair/claim",
+        false,
+        audit_endpoint,
+    )
+    .await?;
 
     let mut receipt_headers = Vec::new();
     for val in headers.get_all(HEADER_RECEIPT_SHA256) {

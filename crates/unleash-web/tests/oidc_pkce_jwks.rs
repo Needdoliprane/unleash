@@ -1684,3 +1684,162 @@ async fn rt_sec_oidc_discovery_refuses_302_redirect_without_hitting_sentinel() {
     sentinel_task.abort();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_approval_records_oidc_operator_identity() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_4099));
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-test";
+    let client_secret_canary = "CANARY_OIDC_OPERATOR_IDENTITY_022";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret_canary).await;
+
+    let secret_dir = local_test_dir("oidc-op-id-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("client_secret");
+    std::fs::write(&secret_path, format!("{client_secret_canary}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![String::from("unleash-operator")],
+                allowed_subjects: vec![String::from("alice"), String::from("bob")],
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    for (idx, sub) in ["alice", "bob"].into_iter().enumerate() {
+        idp.set_behavior(TokenBehavior {
+            alg: SigningAlg::EdDsa,
+            sub: sub.to_owned(),
+            preferred_username: Some(sub.to_owned()),
+            access_realm_roles: vec![String::from("unleash-operator")],
+            ..TokenBehavior::default()
+        });
+        let (cb_resp, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+        assert_eq!(cb_resp.status(), 302);
+        let (session_tok, _) =
+            extract_set_cookie_pair(&cb_resp, SECURE_SESSION_COOKIE_NAME).expect("session cookie");
+        let cookie_hdr = format!("{SECURE_SESSION_COOKIE_NAME}={session_tok}");
+
+        let status_resp = client
+            .get(format!("{web_base}/api/v1/auth/status"))
+            .header("cookie", &cookie_hdr)
+            .send()
+            .await
+            .expect("auth status");
+        assert_eq!(status_resp.status(), 200);
+        let status: WebAuthStatus = recv_json(status_resp).await;
+        assert_eq!(
+            status.actor_label.as_deref(),
+            Some(format!("oidc:{sub}").as_str())
+        );
+        let csrf = status.csrf_token.expect("csrf token");
+
+        // Browser payload attempting actor_ref forgery MUST be rejected before IPC
+        let forged_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/ResolveActionApproval"))
+                .header("cookie", &cookie_hdr)
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            &json!({
+                "project_id": null,
+                "aggregate_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                "expected_revision": 0,
+                "command_id": uuid::Uuid::from_u128(0xBB00_0001 + idx as u128),
+                "payload": {
+                    "action_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                    "actor_ref": "oidc:mallory",
+                    "approval_scope": "00000000-0000-0000-0000-000000000001",
+                    "payload_digest": format!("sha256:{}", "1".repeat(64)),
+                    "decision": "approve",
+                    "reason": "spoofed"
+                }
+            }),
+        )
+        .send()
+        .await
+        .expect("forged payload request");
+        assert!(
+            matches!(
+                forged_resp.status(),
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+            ),
+            "browser actor_ref forgery must fail closed, got {}",
+            forged_resp.status()
+        );
+
+        // Legitimate command routes over authenticated per-operator daemon IPC handshake
+        let ok_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/ResolveActionApproval"))
+                .header("cookie", &cookie_hdr)
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            &json!({
+                "project_id": null,
+                "aggregate_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                "expected_revision": 0,
+                "command_id": uuid::Uuid::from_u128(0xCC00_0001 + idx as u128),
+                "payload": {
+                    "action_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                    "approval_scope": "00000000-0000-0000-0000-000000000001",
+                    "payload_digest": format!("sha256:{}", "2".repeat(64)),
+                    "decision": "approve",
+                    "reason": format!("approved by {sub}")
+                }
+            }),
+        )
+        .send()
+        .await
+        .expect("legitimate ResolveActionApproval");
+        assert_eq!(ok_resp.status(), 200);
+    }
+
+    {
+        let st = daemon.state.lock().expect("lock");
+        assert_eq!(st.received_commands.len(), 2);
+        assert!(
+            st.received_hellos.iter().any(|h| h
+                .capabilities
+                .iter()
+                .any(|c| c == "unleash.operator:oidc:alice")),
+            "AUD-UNL-022: unleash-web must attest oidc:alice in IPC Hello capabilities: {:?}",
+            st.received_hellos
+        );
+        assert!(
+            st.received_hellos.iter().any(|h| h
+                .capabilities
+                .iter()
+                .any(|c| c == "unleash.operator:oidc:bob")),
+            "AUD-UNL-022: unleash-web must attest oidc:bob in IPC Hello capabilities: {:?}",
+            st.received_hellos
+        );
+    }
+
+    server.shutdown().await;
+}

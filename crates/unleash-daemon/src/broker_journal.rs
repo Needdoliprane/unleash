@@ -286,9 +286,27 @@ pub(crate) fn project(
             retry_not_before_ms,
             ..
         } => {
-            if !matches!(cause, AuthorizationCause::Evaluation) {
-                return Err(BrokerJournalError);
-            }
+            let projected_cause = match cause {
+                AuthorizationCause::Evaluation => BrokerAuthorizationCause::Evaluation,
+                AuthorizationCause::HumanApproval {
+                    actor_id,
+                    decision_receipt_id,
+                    decision_command_digest,
+                    approval_scope,
+                } => {
+                    if evaluation.previous_evaluation_id.is_none()
+                        || matches!(outcome, Ok(AuthorizationOutcome::ApprovalRequired { .. }))
+                    {
+                        return Err(BrokerJournalError);
+                    }
+                    BrokerAuthorizationCause::HumanApproval {
+                        actor_id: actor_id.clone(),
+                        decision_receipt_id: *decision_receipt_id,
+                        decision_command_digest: *decision_command_digest,
+                        approval_scope: *approval_scope,
+                    }
+                }
+            };
             if retry_not_before_ms.is_some()
                 != matches!(outcome, Err(ActionBrokerError::GuardUnavailable { .. }))
             {
@@ -310,6 +328,8 @@ pub(crate) fn project(
                     action_id,
                     approval_scope,
                     decision_ref,
+                    approval_digest,
+                    expires_at_ms,
                     revision,
                 }) => {
                     if *action_id != intent.action_id || *evaluation_id != evaluation.evaluation_id
@@ -320,6 +340,8 @@ pub(crate) fn project(
                         action_id: *action_id,
                         approval_scope: *approval_scope,
                         decision_ref: decision_ref.as_str().to_owned(),
+                        approval_digest: *approval_digest,
+                        expires_at_ms: *expires_at_ms,
                         revision: *revision,
                     }
                 }
@@ -337,7 +359,7 @@ pub(crate) fn project(
                 action_id: intent.action_id,
                 intent_digest: intent.intent_digest,
                 outcome,
-                cause: BrokerAuthorizationCause::Evaluation,
+                cause: projected_cause,
             }
         }
         BrokerJournalEntry::Dispatch {
@@ -1269,6 +1291,8 @@ mod tests {
                 action_id: intent.action_id,
                 approval_scope: ApprovalScopeId::from_u128(100),
                 decision_ref: GuardDecisionRef::new("local-decision").unwrap(),
+                approval_digest: None,
+                expires_at_ms: None,
                 revision: Revision::new(1),
             }),
             intent,

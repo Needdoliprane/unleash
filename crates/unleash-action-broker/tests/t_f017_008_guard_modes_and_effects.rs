@@ -16,11 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use unleash_action_broker::{
-    ActionBroker, ActionIntent, ActionProvenance, ActionState, ActionSubject, ApprovalDecision,
-    AuthorityLayer, AuthorizationOutcome, BrokerConfig, CallerIdentity, ConfigureGuardCommand,
-    EffectsClass, GuardCapabilities, GuardConstraint, GuardMappingProfile, GuardMode,
-    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    ResolveActionApprovalCommand, ScopeKind, UnvalidatedActionIntent, compute_effective_authority,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionState, ActionSubject,
+    ApprovalDecision, AuthorityLayer, AuthorizationOutcome, BrokerConfig, CallerIdentity,
+    ConfigureGuardCommand, EffectsClass, GuardCapabilities, GuardConstraint, GuardMappingProfile,
+    GuardMode, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
+    NormalizedResourceRef, ResolveActionApprovalCommand, ScopeKind, UnvalidatedActionIntent,
+    compute_effective_authority,
 };
 use unleash_domain::{
     ActorId, AgentId, ApprovalScopeId, AuthorityGeneration, DaemonEpoch, DataLocality, Fence,
@@ -40,6 +41,260 @@ fn test_fence() -> LineageFence {
         DaemonEpoch::INITIAL,
         Fence::new(1),
     )
+}
+
+struct GuardOptionalFixture {
+    broker: Arc<ActionBroker>,
+    authority: unleash_action_broker::EffectiveAuthority,
+    double: Arc<DeterministicGuardDouble>,
+    spy: Arc<BrokerExecutionSpy>,
+    clock: Arc<ManualClock>,
+    ids: Arc<DeterministicIdGenerator>,
+    project_id: ProjectId,
+    root: std::path::PathBuf,
+}
+
+async fn setup_guard_optional_fixture(root: &std::path::Path) -> GuardOptionalFixture {
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(8_804));
+    let probe = Arc::new(TestIsolationProbe::standard_available());
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let fallback = Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+        "policy.local.fallback.v1",
+    ]));
+
+    let project_id = ProjectId::from_u128(84);
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("project"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([String::from("fs.write")])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![root.to_path_buf()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let broker = Arc::new(ActionBroker::new_for_test_memory(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        probe,
+        spy.clone(),
+        fallback,
+        BrokerConfig::for_test(test_fence()),
+    ));
+
+    let admin = CallerIdentity::admin(ActorId::new("uid:501").unwrap());
+    let double = Arc::new(DeterministicGuardDouble::with_capabilities(
+        clock.clone(),
+        GuardCapabilities {
+            protocol_version: String::from("unleash.guard_port.v1"),
+            mapping_profile: GuardMappingProfile::NoneAccepted,
+            supports_revocation: false,
+            supports_suspend_resume: false,
+            supports_execute_authorized_action: false,
+            supports_remote_approval: false,
+            supports_remote_policy_write: false,
+            supports_policy_summary: false,
+            supports_audit_reference: false,
+            supported_obligations: BTreeSet::new(),
+        },
+    ));
+    broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(String::from("unix:///tmp/ai-guard-opt.sock")),
+                guard_mode: Some(GuardMode::GuardOptional {
+                    fallback_policy_ref: String::from("policy.local.fallback.v1"),
+                }),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(double.clone()),
+        )
+        .await
+        .unwrap();
+
+    GuardOptionalFixture {
+        broker,
+        authority,
+        double,
+        spy,
+        clock,
+        ids,
+        project_id,
+        root: root.to_path_buf(),
+    }
+}
+
+impl GuardOptionalFixture {
+    fn make_write(&self, idx: u32) -> ActionIntent {
+        ActionIntent {
+            action_id: self.ids.new_action_id(),
+            subject: ActionSubject::new_control_plane(
+                ActorId::new("uid:501").unwrap(),
+                format!("cmd:opt:{idx}"),
+            )
+            .unwrap(),
+            project_id: Some(self.project_id),
+            verb: String::from("fs.write"),
+            resource_refs: vec![NormalizedResourceRef::Path(
+                self.root.join(format!("f-{idx}.txt")),
+            )],
+            payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"i": idx}))
+                .unwrap(),
+            reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+            effects_class: EffectsClass::LocalWrite,
+            scope_revision: Revision::new(1),
+            policy_revision: Revision::INITIAL,
+            lineage_fence: test_fence(),
+            action_deadline: TimestampMs::new(self.clock.utc_ms() + 60_000),
+            isolation_requirements: IsolationRequirements::from_authority(&self.authority),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        }
+    }
+}
+
+impl GuardOptionalFixture {
+    async fn authorize_outcome_err(
+        &self,
+        idx: u32,
+        outcome: ScriptedGuardOutcome,
+    ) -> (unleash_domain::ActionId, ActionBrokerError) {
+        self.double.push_outcome(outcome);
+        let intent = self.make_write(idx);
+        let action_id = intent.action_id;
+        let err = self
+            .broker
+            .authorize_action(intent, &self.authority)
+            .await
+            .unwrap_err();
+        (action_id, err)
+    }
+}
+
+#[tokio::test]
+async fn t_guard_optional_never_falls_back_on_unauthorized() {
+    let dir = local_test_dir("t008-guard-opt-auth").unwrap();
+    let fx = setup_guard_optional_fixture(dir.path()).await;
+
+    // 1. Unauthorized (HTTP 401/403 ou HMAC invalide) -> fail-closed GuardDenied, ZERO fallback.
+    let (unauth_id, err_unauth) = fx
+        .authorize_outcome_err(
+            1,
+            ScriptedGuardOutcome::Unauthorized {
+                reason: String::from("statut HTTP 401"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            err_unauth,
+            ActionBrokerError::GuardDenied {
+                ref reason_code,
+                ..
+            } if reason_code == "GUARD_UNAUTHORIZED"
+        ),
+        "GuardOptional doit refuser Unauthorized sans repli local, obtenu {err_unauth:?}"
+    );
+    assert_eq!(fx.broker.action_state(unauth_id), Some(ActionState::Denied));
+
+    // 2. MalformedResponse sous GuardOptional -> fail-closed (jamais repli local).
+    let (malformed_id, err_malformed) = fx
+        .authorize_outcome_err(
+            2,
+            ScriptedGuardOutcome::Malformed {
+                detail: String::from("payload corrompu"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(err_malformed, ActionBrokerError::GuardDenied { .. }),
+        "GuardOptional doit rejeter MalformedResponse sans repli local, obtenu {err_malformed:?}"
+    );
+    assert_eq!(
+        fx.broker.action_state(malformed_id),
+        Some(ActionState::Denied)
+    );
+
+    // 3. IncompatibleProtocol & UnsupportedCapability sous GuardOptional -> fail-closed GuardProtocolUnsupported.
+    let (_, err_incompat) = fx
+        .authorize_outcome_err(
+            3,
+            ScriptedGuardOutcome::IncompatibleProtocol {
+                expected: String::from("unleash.guard.v1.1"),
+                observed: String::from("unleash.guard.v99"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            err_incompat,
+            ActionBrokerError::GuardProtocolUnsupported { .. }
+        ),
+        "GuardOptional doit rejeter IncompatibleProtocol sans repli local, obtenu {err_incompat:?}"
+    );
+
+    let (_, err_unsup) = fx
+        .authorize_outcome_err(
+            4,
+            ScriptedGuardOutcome::UnsupportedCapability {
+                capability: String::from("approval_v1"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            err_unsup,
+            ActionBrokerError::GuardProtocolUnsupported { .. }
+        ),
+        "GuardOptional doit rejeter UnsupportedCapability sans repli local, obtenu {err_unsup:?}"
+    );
+
+    // 4. Seules les indisponibilités transport (Unavailable / Timeout / Transport) replient vers fallback_policy_ref.
+    for (idx, transport_err) in [
+        ScriptedGuardOutcome::Unavailable {
+            reason: String::from("503 service unavailable"),
+        },
+        ScriptedGuardOutcome::TimeoutError,
+        ScriptedGuardOutcome::TransportError {
+            detail: String::from("connection refused"),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fx.double.push_outcome(transport_err);
+        let ok = fx
+            .broker
+            .authorize_action(
+                fx.make_write(10 + u32::try_from(idx).unwrap()),
+                &fx.authority,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(ok, AuthorizationOutcome::Authorized { .. }),
+            "indisponibilité transport GuardOptional doit replier sur fallback_policy_ref, obtenu {ok:?}"
+        );
+    }
+
+    fx.spy.assert_zero_dispatches();
 }
 
 #[tokio::test]

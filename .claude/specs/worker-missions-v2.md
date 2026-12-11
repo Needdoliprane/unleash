@@ -9,7 +9,7 @@ Statut : gouvernance et contrat cible pré-V1 arrêtés le 6 décembre 2026 ; au
 - `unleashd`, `unleash-client`, `unleash-tui` et `unleash-gui` demeurent 100 % autonomes open source (Apache-2.0) sans dépendance d’exécution vers `unleash-aifm-bootstrap`, AIFM, Hector ou `AI-Guard` (`F001`, `F005`, `F015`, [ADR-24](../architecture/adr/ADR-24-aifm-worker-pull.md)).
 - Toutes les capacités décrites dans cette spécification sont strictement **opt-in** et activées uniquement via :
   - `unleash worker {bootstrap,claim-start,run,resume}` avec `--aifm-config <chemin>` (mode worker confiné AIFM/Hector) ;
-  - `unleash worker pair --hector-intent <ref>` (mode compagnon appairé `Hector Local Pro`).
+  - `unleash worker pair (--hector-intent-file <chemin> | --hector-intent-stdin)` (mode compagnon appairé `Hector Local Pro`).
 - Les invariants de séparation confiance/mission, relecture confinée de `bearer_token_path` à chaque `POST`, interdiction de lecture/écriture sous `.claude/` (`INV-046`) et interdiction de secret en log/Debug/contexte modèle (`INV-052`) s’appliquent à l’ensemble de `worker-missions.v2`.
 
 ## 2. Matrice des types de missions (`mission_kind`)
@@ -69,7 +69,7 @@ En complément des routes historiques Tranches 1 & 2 (`/fetch`, `/acknowledge`, 
 
 ## 5. Profil opt-in `Hector Local Pro` (poste utilisateur)
 
-- **Activation** : `unleash worker pair --hector-intent <ref>` consomme l’intention à usage unique (`HCT-098`) et provisionne une identité mTLS locale liée au `(account, tenant, generation)`.
+- **Activation** : `unleash worker pair (--hector-intent-file <chemin> | --hector-intent-stdin)` consomme l’intention à usage unique (`HCT-098`) et provisionne une identité mTLS locale liée au `(account, tenant, generation)`.
 - **Transport** : pull mTLS sortant uniquement vers le point d’entrée `worker-missions.v2` autorisé ; aucun port d’écoute entrant exposé sur le réseau local ou Internet.
 - **Inférence locale stricte** : `unleash-model-router` impose `model_policy = local_only` (`allow_external=false`, [ADR-17](../architecture/adr/ADR-17-local-model-providers.md) : `Ollama`, `llama.cpp`, `LM Studio`). Toute absence de modèle local rend un refus fermé sans jamais basculer sur un fournisseur externe.
 - **Confinement** : exécution encadrée par `AI-Guard` local (Docker/Podman rootless ou confinement OS strict Seatbelt/bubblewrap).

@@ -1111,6 +1111,57 @@ fn open_verified_pidfd(
     }
 }
 
+/// Vérifie l'identité OS persistée (`boot_identity`, `start_identity`, `owner_uid`) puis envoie
+/// `signal` au processus et à son groupe `setsid` éventuel si et seulement si l'identité concorde
+/// (`AUD-UNL-014`). Retourne `Ok(true)` si le processus a été signalé, `Ok(false)` s'il était déjà
+/// terminé (`Exited`/`ESRCH`).
+///
+/// # Errors
+/// Retourne [`ProcessHostError::IdentityUnverified`] si le boot a changé ou si le PID appartient à
+/// un autre processus (`IdentityMismatch`), sans jamais envoyer de signal.
+pub fn signal_verified_process_fallback(
+    expected: &OsProcessIdentity,
+    signal: HostSignal,
+) -> Result<bool, ProcessHostError> {
+    match verify_process_identity(expected)? {
+        ProcessVerification::Match => {}
+        ProcessVerification::Exited => return Ok(false),
+        other => {
+            return Err(ProcessHostError::IdentityUnverified {
+                reason: format!("kill de repli refusé : identité OS divergente ({other:?})"),
+            });
+        }
+    }
+    let Some(raw_pid) = i32::try_from(expected.pid).ok().and_then(Pid::from_raw) else {
+        return Err(ProcessHostError::IdentityUnverified {
+            reason: String::from("PID invalide pour kill de repli"),
+        });
+    };
+    match verify_process_identity(expected)? {
+        ProcessVerification::Match => {}
+        ProcessVerification::Exited => return Ok(false),
+        other => {
+            return Err(ProcessHostError::IdentityUnverified {
+                reason: format!("course détectée avant kill de repli ({other:?})"),
+            });
+        }
+    }
+    let mut signaled = false;
+    if expected.pgid > 0
+        && expected.pgid == expected.pid
+        && send_group_signal_checked(expected.pgid, expected.pid, signal.to_rustix())
+            .unwrap_or(false)
+    {
+        signaled = true;
+    }
+    match kill_process(raw_pid, signal.to_rustix()) {
+        Ok(()) => signaled = true,
+        Err(e) if e == rustix::io::Errno::SRCH => {}
+        Err(e) => return Err(ProcessHostError::Io(std::io::Error::from(e))),
+    }
+    Ok(signaled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
