@@ -240,6 +240,40 @@ with tempfile.TemporaryDirectory(prefix="ul-ex05-") as ws_str, DaemonSession() a
         time.sleep(0.15)
     assert run_state.get("state") == "succeeded", run_state
     print(f"5/6 Rejeu mécanique terminé         : {run_id} -> {run_state['state']}")
-    print("6/6 Rappel Q-21 V1 : pour planifier périodiquement, appelez `run_scheduled_cli.sh` via cron/systemd.")
+
+    # 6/6 Vérification réelle du wrapper non interactif cron/systemd (run_scheduled_cli.sh, Q-21 V1).
+    import os, subprocess
+    sched_env = os.environ.copy()
+    sched_env["UNLEASH_BIN"] = str(cli.unleash_bin)
+    sched_env["UNLEASH_SOCKET_PATH"] = str(cli.socket_path)
+    sched_proc = subprocess.run(
+        [
+            "sh",
+            str(ex_dir / "run_scheduled_cli.sh"),
+            proj_id,
+            mission_id,
+            av_id,
+            av_digest,
+            dr_id,
+            json.dumps(scope_ref),
+        ],
+        env=sched_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert sched_proc.returncode == 0, f"run_scheduled_cli.sh échoué: {sched_proc.stderr}"
+    sched_out = json.loads(sched_proc.stdout)
+    sched_run_id = sched_out["receipt"]["aggregate_id"]
+    sched_state = {}
+    deadline2 = time.monotonic() + 30.0
+    while time.monotonic() < deadline2:
+        sched_state = cli.query("GetRun", {"run_id": sched_run_id}, project_id=proj_id)
+        if sched_state.get("state") in {"succeeded", "failed", "cancelled", "stopped"}:
+            break
+        time.sleep(0.15)
+    assert sched_state.get("state") == "succeeded", sched_state
+    print(f"6/6 Déclenchement cron Q-21 validé  : run_scheduled_cli.sh -> {sched_run_id} ({sched_state['state']})")
 print("[OK] Exemple 05 terminé avec succès.")
 PY

@@ -88,7 +88,7 @@ fi
 
 echo ""
 echo "3. Ports locaux"
-for p_desc in "$WEB_PORT:Web UI native (WEB_PORT)" "$DOCKER_WEB_PORT:Web Docker autonome (DOCKER_WEB_PORT)" "17432:Stack OIDC ovtp-ops (optionnel)"; do
+for p_desc in "$WEB_PORT:Web UI native (WEB_PORT)" "$DOCKER_WEB_PORT:Web Docker autonome (DOCKER_WEB_PORT)"; do
     p="${p_desc%%:*}"
     desc="${p_desc#*:}"
     if port_is_listening "$p"; then
@@ -101,14 +101,22 @@ for p_desc in "$WEB_PORT:Web UI native (WEB_PORT)" "$DOCKER_WEB_PORT:Web Docker 
         ok "Port $p ($desc) : libre"
     fi
 done
+if port_is_listening 17432; then
+    ok "Port 17432 (Stack OIDC ovtp-ops) : actif"
+else
+    ok "Port 17432 (Stack OIDC ovtp-ops (optionnel)) : libre"
+fi
 
 echo ""
 echo "4. Outils optionnels (Docker, OIDC, Kubernetes, AI-Guard)"
 if command -v docker >/dev/null 2>&1; then
-    if docker compose version >/dev/null 2>&1; then
-        ok "docker + docker compose : $(docker compose version --short 2>/dev/null || echo OK)"
+    DOCKER_COMPOSE_VER=$(run_with_timeout 4 docker compose version --short 2>/dev/null || true)
+    if [ -n "$DOCKER_COMPOSE_VER" ]; then
+        ok "docker + docker compose : $DOCKER_COMPOSE_VER"
+    elif run_with_timeout 4 docker compose version >/dev/null 2>&1; then
+        ok "docker + docker compose : OK"
     else
-        warn "docker présent mais plugin 'docker compose' absent (nécessaire pour make up-web-docker / up-oidc)"
+        warn "docker présent mais plugin 'docker compose' absent ou lent (requis pour make up-web-docker / up-oidc)"
     fi
 else
     warn "docker absent (optionnel pour usage local natif ; requis pour up-web-docker / up-oidc)"

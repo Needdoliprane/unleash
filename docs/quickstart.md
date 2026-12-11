@@ -44,7 +44,7 @@ Sans aucune clé API, `make demo` exécute un parcours déterministe complet :
 2. Assignation d'une mission (`AssignMission`) ;
 3. Validation RFC 8785, publication immuable et exécution d'un workflow `unleash.workflow.v1.2` jusqu'à `succeeded`.
 
-Si `OPENAI_API_KEY` est exportée dans votre session shell (en RAM uniquement, jamais écrite sur disque), `make demo` enregistre également un profil temporaire, exécute un tour conversationnel réel OpenAI et nettoie ensuite l'entrée éphémère du trousseau OS.
+Si `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `GOOGLE_API_KEY` est exportée dans votre session shell (en RAM uniquement, jamais écrite sur disque), `make demo` enregistre également un profil temporaire, exécute un tour conversationnel réel puis nettoie ensuite l'entrée éphémère du trousseau OS.
 
 ## 4. Ouvrir la TUI ou la Web UI
 

@@ -63,33 +63,83 @@ def resolve_socket_path() -> Path | None:
     return candidate if candidate.exists() else None
 
 
-def store_macos_keychain_secret(opaque_ref: str, secret_value: str) -> bool:
-    """Enregistre un secret éphémère dans le trousseau macOS (`ovpt.unleash`) via stdin (`security -i`)."""
+def _resolve_linux_secret_tool() -> str | None:
+    for candidate in ("/usr/bin/secret-tool", "/bin/secret-tool"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def store_os_secret(opaque_ref: str, secret_value: str) -> bool:
+    """Enregistre un secret éphémère dans le trousseau OS natif (macOS Keychain ou Linux secret-tool)."""
     import base64
-    if os.uname().sysname != "Darwin" or not Path("/usr/bin/security").exists():
-        return False
-    encoded = "ovpt-b64v1:" + base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
-    hex_payload = encoded.encode("utf-8").hex()
-    script = f'add-generic-password -U -s "ovpt.unleash" -a "{opaque_ref}" -X "{hex_payload}"\n'
-    proc = subprocess.run(
-        ["/usr/bin/security", "-i"],
-        input=script.encode("utf-8"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    return proc.returncode == 0
+
+    sysname = os.uname().sysname
+    if sysname == "Darwin" and Path("/usr/bin/security").exists():
+        encoded = "ovpt-b64v1:" + base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
+        hex_payload = encoded.encode("utf-8").hex()
+        script = f'add-generic-password -U -s "ovpt.unleash" -a "{opaque_ref}" -X "{hex_payload}"\n'
+        proc = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=script.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    if sysname == "Linux":
+        dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+        tool = _resolve_linux_secret_tool()
+        if dbus and tool:
+            proc = subprocess.run(
+                [
+                    tool,
+                    "store",
+                    "--label",
+                    f"OVPT Unleash ({opaque_ref})",
+                    "service",
+                    "ovpt.unleash",
+                    "account",
+                    opaque_ref,
+                ],
+                input=secret_value.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            return proc.returncode == 0
+    return False
+
+
+def delete_os_secret(opaque_ref: str) -> None:
+    sysname = os.uname().sysname
+    if sysname == "Darwin" and Path("/usr/bin/security").exists():
+        subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-s", "ovpt.unleash", "-a", opaque_ref],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    elif sysname == "Linux":
+        dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+        tool = _resolve_linux_secret_tool()
+        if dbus and tool:
+            subprocess.run(
+                [tool, "clear", "service", "ovpt.unleash", "account", opaque_ref],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+
+def store_macos_keychain_secret(opaque_ref: str, secret_value: str) -> bool:
+    """Alias historique conservé pour compatibilité : délègue à `store_os_secret`."""
+    return store_os_secret(opaque_ref, secret_value)
 
 
 def delete_macos_keychain_secret(opaque_ref: str) -> None:
-    if os.uname().sysname != "Darwin" or not Path("/usr/bin/security").exists():
-        return
-    subprocess.run(
-        ["/usr/bin/security", "delete-generic-password", "-s", "ovpt.unleash", "-a", opaque_ref],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    delete_os_secret(opaque_ref)
 
 
 @dataclass
@@ -265,7 +315,7 @@ class UnleashCli:
     ) -> dict[str, Any]:
         draft_id = str(uuid.uuid4())
         val_id = str(uuid.uuid4())
-        wf_id = workflow_id or wf_doc.get("workflow_id") or f"wf-{uuid.uuid4().hex[:8]}"
+        wf_id = workflow_id or workflow_doc.get("workflow_id") or f"wf-{uuid.uuid4().hex[:8]}"
         if isinstance(workflow_doc, dict) and workflow_doc.get("workflow_id") != wf_id:
             workflow_doc = {**workflow_doc, "workflow_id": wf_id}
         run_id = str(uuid.uuid4())

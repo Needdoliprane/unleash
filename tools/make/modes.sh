@@ -10,22 +10,24 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 MODE="${1:-}"
 
 cmd_up_web_docker() {
-    if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
-        echo "[up-web-docker] Erreur : docker + docker compose requis." >&2
+    if ! command -v docker >/dev/null 2>&1 || ! run_with_timeout 6 docker compose version >/dev/null 2>&1; then
+        echo "[up-web-docker] Erreur : docker + docker compose requis (ou Docker Desktop indisponible)." >&2
         exit 1
     fi
     if port_is_listening "$DOCKER_WEB_PORT"; then
-        if web_status_ok "$DOCKER_WEB_PORT"; then
+        if web_status_ok "$DOCKER_WEB_PORT" && [ "${REBUILD:-0}" != "1" ]; then
             echo "[up-web-docker] Déjà actif sur http://127.0.0.1:$DOCKER_WEB_PORT"
             return 0
         fi
-        echo "[up-web-docker] Erreur : port 127.0.0.1:$DOCKER_WEB_PORT occupé. Essayez DOCKER_WEB_PORT=17443." >&2
-        exit 1
+        if [ "${REBUILD:-0}" != "1" ]; then
+            echo "[up-web-docker] Erreur : port 127.0.0.1:$DOCKER_WEB_PORT occupé. Essayez DOCKER_WEB_PORT=17443." >&2
+            exit 1
+        fi
     fi
 
     compose_file="$REPO_ROOT/deploy/web/compose.local.yaml"
     export DOCKER_WEB_PORT
-    if ! docker image inspect "${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}" >/dev/null 2>&1; then
+    if [ "${REBUILD:-0}" = "1" ] || ! run_with_timeout 8 docker image inspect "${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}" >/dev/null 2>&1; then
         echo "[up-web-docker] Construction de l'image runtime Unleash..."
         DOCKER_WEB_PORT="$DOCKER_WEB_PORT" docker compose -f "$compose_file" -p unleash-local up -d --build --wait
     else
@@ -42,17 +44,29 @@ cmd_up_web_docker() {
 }
 
 cmd_up_oidc() {
-    if ! command -v docker >/dev/null 2>&1 || ! docker network inspect ovtp-identity >/dev/null 2>&1; then
-        echo "[up-oidc] Réseau Docker 'ovtp-identity' introuvable." >&2
+    if ! command -v docker >/dev/null 2>&1 || ! run_with_timeout 8 docker network inspect ovtp-identity >/dev/null 2>&1; then
+        echo "[up-oidc] Réseau Docker 'ovtp-identity' introuvable (ou Docker CLI indisponible)." >&2
         echo "  Démarrez d'abord Keycloak dans OVTP_OPS_DIR ($OVTP_OPS_DIR) ou consultez docs/web-and-oidc.md." >&2
         exit 1
     fi
-    if [ -x "$REPO_ROOT/tools/e2e/stage_ovtp_ops_stack.py" ]; then
-        echo "[up-oidc] Staging des certificats et démarrage via deploy/web/compose.ovtp-ops.yaml..."
-        python3 -B "$REPO_ROOT/tools/e2e/stage_ovtp_ops_stack.py"
-    else
-        docker compose -f "$REPO_ROOT/deploy/web/compose.ovtp-ops.yaml" up -d --wait
+    if port_is_listening 17432 && [ "${REBUILD:-0}" != "1" ] && [ "${RESET:-0}" != "1" ]; then
+        if curl -fsSk --resolve "unleash.ovpt.localhost:17432:127.0.0.1" \
+            "https://unleash.ovpt.localhost:17432/api/v1/auth/status" 2>/dev/null | grep -q '"auth_mode":"oidc"'; then
+            echo "[up-oidc] Stack OIDC déjà active et saine sur https://unleash.ovpt.localhost:17432 (REBUILD=1 pour restager)."
+            return 0
+        fi
     fi
+    if [ -f "$REPO_ROOT/tools/e2e/stage_ovtp_ops_stack.py" ]; then
+        echo "[up-oidc] Staging des certificats et volumes via deploy/web/compose.ovtp-ops.yaml..."
+        skip_flag=""
+        if [ "${REBUILD:-0}" != "1" ] && run_with_timeout 6 docker image inspect ovpt/unleash-runtime:local >/dev/null 2>&1; then
+            skip_flag="--skip-image-build"
+        fi
+        # shellcheck disable=SC2086
+        python3 -B "$REPO_ROOT/tools/e2e/stage_ovtp_ops_stack.py" --repo-root "$REPO_ROOT" --ovtp-ops "$OVTP_OPS_DIR" $skip_flag
+    fi
+    echo "[up-oidc] Démarrage des conteneurs deploy/web/compose.ovtp-ops.yaml..."
+    docker compose -f "$REPO_ROOT/deploy/web/compose.ovtp-ops.yaml" up -d --wait
     echo "[up-oidc] Stack OIDC prête :"
     echo "  URL navigateur : https://unleash.ovpt.localhost:17432"
     if [ -f "$REPO_ROOT/QUICK_TEST.local.md" ]; then
@@ -98,13 +112,29 @@ with opener.open(req, timeout=3) as resp:
 PY
     echo "[up-nats] 2/2 Qualification du contrat ADR-26 worker-missions.v2 (worker_missions_v2_batch)..."
     cargo test --manifest-path "$REPO_ROOT/Cargo.toml" --locked -p unleash-aifm-bootstrap --test worker_missions_v2_batch
+    if [ -n "${AIFM_URL:-}" ]; then
+        echo "[up-nats] Sonde optionnelle AIFM C12 ($AIFM_URL)..."
+        if curl -fsS --max-time 3 "$AIFM_URL/healthz" >/dev/null 2>&1 || curl -fsS --max-time 3 "$AIFM_URL/health" >/dev/null 2>&1; then
+            echo "  [OK] AIFM C12 joignable sur $AIFM_URL"
+        else
+            echo "  [WARN] AIFM C12 injoignable sur $AIFM_URL (non bloquant pour Unleash autonome)."
+        fi
+    fi
 }
 
 cmd_up_guard() {
     echo "=== AI-Guard / GuardPort v1.1 (unleash.guard_mapping.approval_v1) ==="
     if [ -n "${AI_GUARD_URL:-}" ]; then
         echo "[up-guard] Sonde AI_GUARD_URL configuré ($AI_GUARD_URL)..."
-        curl -fsS "$AI_GUARD_URL/healthz" >/dev/null
+        ca_opt=""
+        if [ -n "${AI_GUARD_CA_CERT:-}" ]; then
+            ca_opt="--cacert $AI_GUARD_CA_CERT"
+        fi
+        # shellcheck disable=SC2086
+        if ! curl -fsS --max-time 4 $ca_opt "$AI_GUARD_URL/v1/health" >/dev/null 2>&1 && ! curl -fsS --max-time 4 $ca_opt "$AI_GUARD_URL/healthz" >/dev/null 2>&1; then
+            echo "[up-guard] Erreur : AI_GUARD_URL ($AI_GUARD_URL) ne répond ni sur /v1/health ni sur /healthz." >&2
+            exit 1
+        fi
         echo "[up-guard] AI-Guard externe sain. Lancement de la démonstration GuardPort v1.1..."
     else
         echo "[up-guard] Lancement du scénario complet GuardPort v1.1 (serveur HTTPS TLS + allow/deny/approval_v1)..."

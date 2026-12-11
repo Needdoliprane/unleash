@@ -1,6 +1,6 @@
 # Workflows `unleash.workflow.v1.2` : conception, validation & exécution
 
-Unleash exécute des définitions fermées (`profile: "unleash.workflow.v1.2"`) validées statiquement avant toute publication et normalisées en JSON canonique **RFC 8785** (`normalized_digest` SHA-256). Une version engagée par un run est strictement immuable.
+Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v1.2"`) validées statiquement avant toute publication et normalisées en JSON canonique **RFC 8785** (`normalized_digest` SHA-256). Une version engagée par un run est strictement immuable.
 
 ## Cycle de vie d'un workflow
 
@@ -32,7 +32,7 @@ Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.wo
 
 ### Règle critique sur les pointeurs de projection (`ProjectionPath`)
 
-Tout champ `path` (dans une garde `when` ou un `for_each.items_path` ou `ActionInput::Path`) doit commencer par `/` et viser exclusivement l'une des **4 racines autorisées** :
+Tout champ `path` (dans une garde `when`, un `for_each.items.path` ou `ActionInput::Path`) doit commencer par `/` et viser exclusivement l'une des **4 racines autorisées** :
 - `/input/...` (paramètres d'entrée du run)
 - `/results/...` (sorties structurées d'une étape précédente, ex. `/results/ingest/status`)
 - `/facts/...` (faits de projection)

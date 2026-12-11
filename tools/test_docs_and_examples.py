@@ -161,6 +161,8 @@ class TestDocsAndExamples(unittest.TestCase):
             run_sh = d / "run.sh"
             self.assertTrue(run_sh.is_file(), f"run.sh manquant dans {d.name}")
             self.assertTrue(os.access(run_sh, os.X_OK), f"{run_sh} doit être exécutable (+x)")
+            for sh_file in sorted(d.glob("*.sh")):
+                self.assertTrue(os.access(sh_file, os.X_OK), f"{sh_file} doit être exécutable (+x)")
             res = subprocess.run(
                 ["sh", str(run_sh), "--check"],
                 cwd=str(REPO_ROOT),
@@ -211,7 +213,93 @@ class TestDocsAndExamples(unittest.TestCase):
         self.assertIn("SPDX-License-Identifier: Apache-2.0", text)
         self.assertIn("network_mode: none", text)
         self.assertIn("127.0.0.1:${DOCKER_WEB_PORT:-17433}:7432", text)
+        self.assertIn("public_origin", text)
+        self.assertIn("allow_insecure_http_remote = true", text)
+        self.assertIn("/etc/unleash-web/unleash-web.toml", text)
         self.assertNotIn("ovpt_ops_pg_data", text)
+
+    def test_make_reset_guards_and_cli_helper_regressions(self) -> None:
+        for dangerous in ("/tmp", "/private/tmp", str(REPO_ROOT), os.path.expanduser("~")):
+            env = os.environ.copy()
+            env["DATA_ROOT"] = dangerous
+            env["CONFIRM"] = "1"
+            env["REPO_ROOT"] = str(REPO_ROOT)
+            proc = subprocess.run(
+                ["sh", str(REPO_ROOT / "tools" / "make" / "daemon.sh"), "reset"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, f"reset aurait dû refuser {dangerous}: {proc.stderr}")
+
+        demo_bad = subprocess.run(
+            ["python3", "-B", str(REPO_ROOT / "tools" / "make" / "demo.py"), "--level", "invalid_level"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(demo_bad.returncode, 2)
+        self.assertNotIn("Traceback", demo_bad.stderr)
+
+        import sys
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "make"))
+        try:
+            import unleash_ipc  # type: ignore[import-not-found]
+            calls: list[str] = []
+
+            class DummyCli(unleash_ipc.UnleashCli):
+                def __init__(self) -> None:
+                    pass
+
+                def command(self, op: str, *args, **kwargs):
+                    calls.append(op)
+                    return {"receipt_id": "r1"}
+
+                def query(self, op: str, *args, **kwargs):
+                    calls.append(op)
+                    if op == "GetWorkflowValidation":
+                        return {"status": "valid", "normalized_digest": "sha256:" + "0" * 64}
+                    if op == "GetRun":
+                        return {"state": "succeeded"}
+                    return {}
+
+            dummy = DummyCli()
+            res = dummy.create_validate_publish_run_workflow(
+                "p1", "m1", {"kind": "project"}, {"workflow_id": "wf_from_doc"}
+            )
+            self.assertEqual(res["workflow_id"], "wf_from_doc")
+            self.assertIn("StartRun", calls)
+
+            import demo  # type: ignore[import-not-found]
+            saved = {k: os.environ.pop(k, None) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY")}
+            try:
+                self.assertIsNone(demo._resolve_live_provider_from_env())
+                os.environ["GOOGLE_API_KEY"] = "test-google-placeholder"
+                lbl, spec, _ = demo._resolve_live_provider_from_env()
+                self.assertEqual(lbl, "Google Gemini")
+                self.assertEqual(spec["provider_kind"], "google_gemini")
+                self.assertEqual(spec["dialect"]["kind"], "google_gemini_native")
+
+                os.environ["ANTHROPIC_API_KEY"] = "test-anthropic-placeholder"
+                lbl, spec, _ = demo._resolve_live_provider_from_env()
+                self.assertEqual(lbl, "Anthropic")
+                self.assertEqual(spec["provider_kind"], "anthropic")
+
+                os.environ["OPENAI_API_KEY"] = "test-openai-placeholder"
+                lbl, spec, _ = demo._resolve_live_provider_from_env()
+                self.assertEqual(lbl, "OpenAI")
+                self.assertEqual(spec["provider_kind"], "openai")
+            finally:
+                for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+                    os.environ.pop(k, None)
+                    if saved[k] is not None:
+                        os.environ[k] = saved[k]
+        finally:
+            if str(REPO_ROOT / "tools" / "make") in sys.path:
+                sys.path.remove(str(REPO_ROOT / "tools" / "make"))
 
 
 if __name__ == "__main__":

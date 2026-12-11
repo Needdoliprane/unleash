@@ -27,7 +27,7 @@ PY
 fi
 
 python3 - "$REPO_ROOT" "$EX_DIR" <<'PY'
-import json, os, sys, tempfile, uuid
+import json, os, sys, tempfile, time, urllib.request, uuid
 from pathlib import Path
 
 repo = Path(sys.argv[1])
@@ -36,7 +36,84 @@ sys.path.insert(0, str(repo / "tools" / "make"))
 from unleash_ipc import DaemonSession  # noqa: E402
 from demo import _try_optional_live_llm  # noqa: E402
 
+
+def _try_optional_local_ollama(cli, project_id: str, ollama_template: dict) -> None:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0) as r:
+            tags = json.loads(r.read().decode("utf-8"))
+        models = [m.get("name") for m in (tags.get("models") or []) if m.get("name")]
+    except Exception:
+        print("Ollama local non détecté sur 127.0.0.1:11434 (probe locale ignorée).")
+        return
+    if not models:
+        print("Ollama local actif mais aucun modèle tiré (probe locale ignorée).")
+        return
+
+    chosen = "smollm2:135m" if "smollm2:135m" in models else models[0]
+    prof = dict(ollama_template)
+    prof["model"] = chosen
+    pid = str(uuid.uuid4())
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        json.dump(prof, tf)
+        tf_path = tf.name
+    try:
+        set_out = cli.run_json(
+            "provider", "set",
+            "--profile-id", pid,
+            "--project-id", project_id,
+            "--file", tf_path,
+            "--expected-revision", "0",
+        )
+        cfg_rcpt_id = str(set_out.get("receipt", set_out)["receipt_id"])
+        cli.run_json(
+            "provider", "validate",
+            "--profile-id", pid,
+            "--project-id", project_id,
+            "--profile-version", "1",
+            "--probe-id", str(uuid.uuid4()),
+            "--configuration-receipt-id", cfg_rcpt_id,
+        )
+    finally:
+        os.unlink(tf_path)
+
+    conv_id = str(uuid.uuid4())
+    cli.run_json(
+        "conversation", "send",
+        "--conversation-id", conv_id,
+        "--project-id", project_id,
+        "--expected-revision", "0",
+        "--body", "Réponds en un mot : OK.",
+        "--profile-id", pid,
+        "--profile-version", "1",
+        "--max-output-tokens", "32",
+    )
+    reply_state = "accepted"
+    reply_reason = ""
+    preview = ""
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        view = cli.query("GetConversation", {"conversation_id": conv_id}, project_id=project_id)
+        turns = view.get("assistant_turns") or []
+        if turns:
+            reply_state = str(turns[0].get("state", reply_state))
+            reply_reason = str(turns[0].get("reason", ""))
+            if reply_state in {"succeeded", "failed", "cancelled"}:
+                msgs = [m for m in (view.get("messages") or []) if m.get("author") == "assistant"]
+                if msgs:
+                    preview = str(msgs[-1].get("body", "")).strip().replace("\n", " ")[:80]
+                break
+        time.sleep(0.2)
+    if reply_state == "failed" and reply_reason == "inference_locality_unknown":
+        print(
+            f"Probe Ollama local ({chosen}) : listener :11434 non strictement loopback/UID "
+            f"(garde fail-closed Q09 : inference_locality_unknown)."
+        )
+        return
+    assert reply_state == "succeeded", f"Tour Ollama local non réussi (state={reply_state}, reason={reply_reason})"
+    print(f"Probe live Ollama local réussie ({chosen}) : conversation {conv_id} -> {reply_state} ({preview})")
+
 profile_files = sorted(ex_dir.glob("*.json"))
+run_tag = uuid.uuid4().hex[:6]
 with tempfile.TemporaryDirectory(prefix="ul-ex06-certs-") as cert_dir_str, DaemonSession() as cli:
     cert_dir = Path(cert_dir_str)
     # Prépare des fichiers PEM factices lisibles localement pour la validation de self-hosted-mtls.json.
@@ -54,7 +131,9 @@ with tempfile.TemporaryDirectory(prefix="ul-ex06-certs-") as cert_dir_str, Daemo
             }
         pid = str(uuid.uuid4())
         if data.get("auth", {}).get("kind") == "secret_ref":
-            sref = data["auth"]["secret_ref"]
+            # Suffixe éphémère par exécution pour rester idempotent sur un daemon actif (unicité opaque_secret_ref).
+            sref = f"{data['auth']['secret_ref']}-{run_tag}"
+            data["auth"]["secret_ref"] = sref
             cli.command(
                 "BeginSecretImport",
                 str(uuid.uuid4()),
@@ -116,6 +195,7 @@ with tempfile.TemporaryDirectory(prefix="ul-ex06-certs-") as cert_dir_str, Daemo
     profiles_list = listed_body if isinstance(listed_body, list) else listed_body.get("profiles", listed_body.get("items", []))
     print(f"Liste des profils enregistrés : {len(profiles_list)} entrées")
 
+    _try_optional_local_ollama(cli, proj_id, json.loads((ex_dir / "local-ollama.json").read_text(encoding="utf-8")))
     _try_optional_live_llm(cli, proj_id)
 print("[OK] Exemple 06 terminé avec succès.")
 PY

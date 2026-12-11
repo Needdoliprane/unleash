@@ -9,11 +9,32 @@ services:
       context: ../..
       dockerfile: deploy/k8s/Dockerfile
     user: "0:0"
+    environment:
+      DOCKER_WEB_PORT: "${DOCKER_WEB_PORT:-17433}"
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        chown 1000:1000 /var/lib/unleash /run/unleash/rdv
-        chmod 0700 /var/lib/unleash /run/unleash/rdv
+        case "$${DOCKER_WEB_PORT}" in
+          ''|*[!0-9]*)
+            echo "DOCKER_WEB_PORT invalide: $${DOCKER_WEB_PORT}" >&2
+            exit 2
+            ;;
+        esac
+        mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash/rdv /etc/unleash-web
+        chown -R 1000:1000 /var/lib/unleash /run/unleash/rdv /etc/unleash-web
+        chmod 0700 /var/lib/unleash /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash/rdv
+        chmod 0755 /etc/unleash-web
+        cat > /etc/unleash-web/unleash-web.toml <<EOF
+        [web]
+        listen_addr = "0.0.0.0:7432"
+        public_origin = "http://127.0.0.1:$${DOCKER_WEB_PORT}"
+        dist_dir = "/usr/share/unleash-web/dist"
+        auth_mode = "none"
+        allow_unauthenticated_remote = true
+        allow_insecure_http_remote = true
+        EOF
+        chown 1000:1000 /etc/unleash-web/unleash-web.toml
+        chmod 0444 /etc/unleash-web/unleash-web.toml
     restart: "no"
     security_opt:
       - no-new-privileges:true
@@ -25,6 +46,7 @@ services:
     volumes:
       - unleash_local_data:/var/lib/unleash
       - unleash_local_rdv:/run/unleash/rdv
+      - unleash_local_web_cfg:/etc/unleash-web
 
   unleashd:
     image: ${UNLEASH_DOCKER_IMAGE:-ovpt/unleash-runtime:local}
@@ -35,7 +57,7 @@ services:
     command:
       - unleashd
       - --data-root
-      - /var/lib/unleash
+      - /var/lib/unleash/data
       - --rendezvous-dir
       - /run/unleash/rdv
       - --foreground
@@ -47,7 +69,12 @@ services:
     cap_drop:
       - ALL
     environment:
-      HOME: /tmp
+      HOME: /var/lib/unleash/home
+      XDG_CONFIG_HOME: /var/lib/unleash/config
+      XDG_DATA_HOME: /var/lib/unleash/data
+      XDG_STATE_HOME: /var/lib/unleash/state
+      XDG_CACHE_HOME: /tmp/unleash-cache
+      UNLEASH_LIVE_TESTS: "0"
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     volumes:
@@ -72,17 +99,14 @@ services:
       - /run/unleash/rdv/daemon.sock
       - web
       - serve
-      - --listen
-      - 0.0.0.0:7432
-      - --auth-mode
-      - none
-      - --allow-unauthenticated-remote
-      - --dist-dir
-      - /usr/share/unleash-web/dist
+      - --config
+      - /etc/unleash-web/unleash-web.toml
     ports:
       - "127.0.0.1:${DOCKER_WEB_PORT:-17433}:7432"
     environment:
       HOME: /tmp
+      DOCKER_WEB_PORT: "${DOCKER_WEB_PORT:-17433}"
+      UNLEASH_LIVE_TESTS: "0"
     user: "1000:1000"
     read_only: true
     security_opt:
@@ -93,13 +117,14 @@ services:
       - /tmp:rw,noexec,nosuid,size=64m
     volumes:
       - unleash_local_rdv:/run/unleash/rdv
+      - unleash_local_web_cfg:/etc/unleash-web:ro
     healthcheck:
       test:
         [
           "CMD",
           "/bin/bash",
           "-c",
-          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: 127.0.0.1:7432\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\nConnection: close\\r\\n\\r\\n' \"$${DOCKER_WEB_PORT:-17433}\" >&3 && grep -q '200 OK' <&3",
         ]
       interval: 3s
       timeout: 3s
@@ -109,3 +134,4 @@ services:
 volumes:
   unleash_local_data:
   unleash_local_rdv:
+  unleash_local_web_cfg:

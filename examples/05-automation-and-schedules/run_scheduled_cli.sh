@@ -19,14 +19,12 @@ DR_ID="$5"
 SCOPE_REF_JSON="$6"
 
 UNLEASH_BIN="${UNLEASH_BIN:-unleash}"
-SOCKET_OPT=""
-if [ -n "${UNLEASH_SOCKET_PATH:-}" ]; then
-    SOCKET_OPT="--socket $UNLEASH_SOCKET_PATH"
-fi
 
 RUN_UUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
 PAYLOAD_FILE=$(mktemp)
-trap 'rm -f "$PAYLOAD_FILE"' EXIT
+EMPTY_FILE=$(mktemp)
+echo '{}' >"$EMPTY_FILE"
+trap 'rm -f "$PAYLOAD_FILE" "$EMPTY_FILE"' EXIT
 
 python3 - "$MISSION_ID" "$AV_ID" "$AV_DIGEST" "$DR_ID" "$SCOPE_REF_JSON" "$PAYLOAD_FILE" <<'PY'
 import json, sys
@@ -49,19 +47,19 @@ doc = {
 Path(sys.argv[6]).write_text(json.dumps(doc), encoding="utf-8")
 PY
 
-# shellcheck disable=SC2086
-$UNLEASH_BIN $SOCKET_OPT --json op command CreateRun \
+if [ -n "${UNLEASH_SOCKET_PATH:-}" ]; then
+    set -- --socket "$UNLEASH_SOCKET_PATH"
+else
+    set --
+fi
+
+"$UNLEASH_BIN" "$@" --json op command CreateRun \
     --project "$PROJECT_ID" \
     --aggregate "$RUN_UUID" \
     --expected-revision 0 \
     --payload "@$PAYLOAD_FILE" >/dev/null
 
-EMPTY_FILE=$(mktemp)
-echo '{}' >"$EMPTY_FILE"
-trap 'rm -f "$PAYLOAD_FILE" "$EMPTY_FILE"' EXIT
-
-# shellcheck disable=SC2086
-$UNLEASH_BIN $SOCKET_OPT --json op command StartRun \
+"$UNLEASH_BIN" "$@" --json op command StartRun \
     --project "$PROJECT_ID" \
     --aggregate "$RUN_UUID" \
     --expected-revision 1 \

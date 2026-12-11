@@ -168,15 +168,33 @@ with tempfile.TemporaryDirectory(prefix="ul-ex07-") as tmpdir, DaemonSession(for
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
-            time.sleep(1.0)
-            if p.poll() is not None:
-                err_txt = (p.stderr.read() if p.stderr else b"").decode("utf-8", errors="replace")
-                # En mode OIDC strict sans IdP local joignable à l'instant T, la découverte OIDC peut échouer ou attendre :
-                # toute erreur de schéma TOML (`deny_unknown_fields`) doit rester absente.
-                assert "unknown field" not in err_txt.lower() and "missing field" not in err_txt.lower(), err_txt
-                print("4/4 Validation stricte unleash-web-oidc.toml OK (0 champ inconnu, IdP OIDC requis au runtime)")
-            else:
-                print("4/4 unleash-web-oidc.toml chargé et démarré avec succès.")
+            oidc_url = f"http://127.0.0.1:{oidc_port}/api/v1/auth/status"
+            oidc_status = None
+            for _ in range(30):
+                if p.poll() is not None:
+                    err_txt = (p.stderr.read() if p.stderr else b"").decode("utf-8", errors="replace")
+                    # En mode OIDC strict sans IdP local joignable à l'instant T, la découverte OIDC peut échouer ou attendre :
+                    # toute erreur de schéma TOML (`deny_unknown_fields`) doit rester absente.
+                    assert "unknown field" not in err_txt.lower() and "missing field" not in err_txt.lower(), err_txt
+                    print("4/4 Validation stricte unleash-web-oidc.toml OK (0 champ inconnu, IdP OIDC requis au runtime)")
+                    break
+                try:
+                    req = urllib.request.Request(oidc_url, headers={"Host": "unleash.ovpt.localhost:17432"})
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
+                        oidc_status = json.loads(resp.read().decode("utf-8"))
+                    break
+                except Exception:
+                    time.sleep(0.15)
+            if oidc_status is not None:
+                assert oidc_status.get("auth_mode") == "oidc", oidc_status
+                assert oidc_status.get("authenticated") is False, oidc_status
+                assert oidc_status.get("remote_mode") is True, oidc_status
+                print(
+                    f"4/4 unleash-web-oidc.toml actif -> GET /api/v1/auth/status HTTP 200 "
+                    f"(auth_mode={oidc_status['auth_mode']}, remote_mode={oidc_status['remote_mode']})"
+                )
+            elif p.poll() is None:
+                raise RuntimeError("unleash-web OIDC actif mais /api/v1/auth/status ne répond pas 200")
         finally:
             if p.poll() is None:
                 p.terminate()
