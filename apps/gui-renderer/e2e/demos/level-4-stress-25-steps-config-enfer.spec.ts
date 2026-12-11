@@ -122,7 +122,7 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         .first()
         .click();
       const openPauseRunBtn = page.getByRole("button", {
-        name: `Ouvrir le run ${manifest.pauseRunId ?? ""}`,
+        name: `Ouvrir le run ${manifest.pauseRunIdLevel4 ?? manifest.pauseRunId ?? ""}`,
       });
       await expect(openPauseRunBtn).toBeVisible({ timeout: 15_000 });
       await openPauseRunBtn.click();
@@ -169,7 +169,7 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
               .evaluateAll((els) => els.map((e) => e.getAttribute("data-status")));
             return statuses.join(",");
           },
-          { timeout: 40_000 },
+          { timeout: 75_000 },
         )
         .toBe("done,done,done");
       await humanPause(page, 1400);

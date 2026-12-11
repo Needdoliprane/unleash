@@ -2422,6 +2422,30 @@ def main() -> int:
                 "scope_ref": scope_ref,
             },
         )
+        pause_run_id_level4 = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateRun",
+            project_id=p1,
+            aggregate_id=pause_run_id_level4,
+            expected_revision=0,
+            payload={
+                "mission_id": m1,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_lots_id,
+                    "version": 1,
+                    "digest": av_lots_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_lots_id,
+                },
+                "purpose": "operational",
+                "predecessor_run_id": None,
+                "selection_reason": "Exécution Palier 4 checkpoint pause/reprise 26+ étapes",
+                "scope_ref": scope_ref,
+            },
+        )
 
         # Deux instantanés de rapport pour permettre CompareReports dans Demo 10
         cmd_post(client, csrf, "CreateReportSnapshot", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"scope": "project"})
@@ -2539,6 +2563,7 @@ def main() -> int:
             "complexDraftId": complex_draft_id,
             "hell26DraftId": hell_26_draft_id,
             "pauseRunId": pause_run_id,
+            "pauseRunIdLevel4": pause_run_id_level4,
             "allowedDocsDir": str(allowed_docs_dir.resolve()),
             "reconcileAutoEntry": "auto.reconcile.finops",
             "authMode": "none",

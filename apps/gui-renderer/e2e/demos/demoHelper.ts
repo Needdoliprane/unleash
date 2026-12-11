@@ -46,6 +46,7 @@ export type DemoManifest = {
   readonly complexDraftId?: string;
   readonly hell26DraftId?: string;
   readonly pauseRunId?: string;
+  readonly pauseRunIdLevel4?: string;
   readonly allowedDocsDir?: string;
   readonly reconcileAutoEntry?: string;
   readonly authMode: string;
@@ -117,6 +118,7 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.complexDraftId === "string" ? { complexDraftId: rec.complexDraftId } : {}),
     ...(typeof rec.hell26DraftId === "string" ? { hell26DraftId: rec.hell26DraftId } : {}),
     ...(typeof rec.pauseRunId === "string" ? { pauseRunId: rec.pauseRunId } : {}),
+    ...(typeof rec.pauseRunIdLevel4 === "string" ? { pauseRunIdLevel4: rec.pauseRunIdLevel4 } : {}),
     ...(typeof rec.allowedDocsDir === "string" ? { allowedDocsDir: rec.allowedDocsDir } : {}),
     ...(typeof rec.reconcileAutoEntry === "string"
       ? { reconcileAutoEntry: rec.reconcileAutoEntry }

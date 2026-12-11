@@ -84,6 +84,41 @@ test.describe("Palier 1 — Prise en main simple (2 étapes, Dry-Run, exécution
       await wfOpt.click();
       await versionField.press("Escape");
 
+      // Lorsque plusieurs missions existent (ex. après Demo 05 / Demo 09), sélectionner une mission disposant d'un périmètre repris
+      const missionField = page.getByRole("combobox", { name: "Mission" });
+      await expect(missionField).toBeVisible({ timeout: 10_000 });
+      const prepForm = page.locator(".workflow-run-preparation");
+      if (
+        !(await prepForm
+          .getByText("Périmètre de la mission repris")
+          .isVisible()
+          .catch(() => false))
+      ) {
+        await missionField
+          .locator("..")
+          .getByRole("button", { name: /Afficher les choix/i })
+          .click();
+        await expect(page.getByRole("option").first()).toBeVisible({ timeout: 10_000 });
+        const optionCount = await page.getByRole("option").count();
+        for (let idx = 0; idx < optionCount; idx += 1) {
+          if (idx > 0) {
+            await missionField
+              .locator("..")
+              .getByRole("button", { name: /Afficher les choix/i })
+              .click();
+            await expect(page.getByRole("option").nth(idx)).toBeVisible({ timeout: 10_000 });
+          }
+          await page.getByRole("option").nth(idx).click();
+          await missionField.press("Escape");
+          const hasScope = await prepForm
+            .getByText("Périmètre de la mission repris")
+            .waitFor({ state: "visible", timeout: 4_000 })
+            .then(() => true)
+            .catch(() => false);
+          if (hasScope) break;
+        }
+      }
+
       const prepareRunBtn = page.getByRole("button", { name: "Préparer l’exécution" });
       await expect(prepareRunBtn).toBeEnabled({ timeout: 15_000 });
       await prepareRunBtn.click();
