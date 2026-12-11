@@ -171,6 +171,27 @@ class TestDocsAndExamples(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, f"{d.name}/run.sh --check a échoué: {res.stderr}")
 
+        if (REPO_ROOT / ".git").exists():
+            ls = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "ls-files", "-s", "--", "examples", "tools/make"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if ls.returncode == 0 and ls.stdout.strip():
+                for line in ls.stdout.splitlines():
+                    meta, rel_path = line.split("\t", 1)
+                    mode = meta.split()[0]
+                    if rel_path.endswith(".sh") or (
+                        rel_path.startswith("tools/make/") and rel_path.endswith(".py")
+                    ):
+                        self.assertEqual(
+                            mode,
+                            "100755",
+                            f"{rel_path} doit avoir le mode exécutable Git 100755 (trouvé {mode})",
+                        )
+
         for json_file in sorted(ex_root.rglob("*.json")):
             json.loads(json_file.read_text(encoding="utf-8"))
 
