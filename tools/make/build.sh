@@ -44,7 +44,7 @@ build_gui() {
             --exclude test-results \
             --exclude playwright-report \
             "$src_gui/" "$work_gui/"
-        if [ ! -d "$work_gui/node_modules" ]; then
+        if [ ! -d "$work_gui/node_modules" ] || [ "$work_gui/pnpm-lock.yaml" -nt "$work_gui/node_modules/.modules.yaml" ]; then
             pnpm --dir "$work_gui" install --frozen-lockfile
         fi
         pnpm --dir "$work_gui" build

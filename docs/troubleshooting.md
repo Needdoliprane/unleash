@@ -37,7 +37,7 @@ make doctor   # Affiche la commande exacte d'installation pour chaque prérequis
 ## 5. Clés API & trousseau OS (`SetProviderProfile` / `SetSecretReference`)
 
 - Unleash refuse tout secret brut (`sk-...`, `?key=`, mot de passe en clair) dans les JSON de profils ou les logs.
-- Si vous testez `make demo` ou `make example-06-providers` avec `OPENAI_API_KEY` en RAM sous macOS, les scripts utilisent `/usr/bin/security -i` de façon éphémère puis suppriment l'entrée dans un bloc `finally`.
+- Si vous testez `make demo` ou `make example-06-providers` avec `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `GOOGLE_API_KEY` en RAM, les scripts utilisent le trousseau natif (`/usr/bin/security -i` sous macOS, `secret-tool` avec `DBUS_SESSION_BUS_ADDRESS` sous Linux) de façon éphémère puis suppriment l'entrée dans un bloc `finally`.
 - Sous Linux headless sans D-Bus `secret-tool`, utilisez les profils locaux sans clé (`local_only`) ou exécutez `--check` pour valider les configurations.
 
 ## 6. Réseau `ovtp-identity` absent lors de `make up-oidc`

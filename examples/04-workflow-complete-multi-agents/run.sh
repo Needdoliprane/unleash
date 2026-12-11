@@ -66,7 +66,8 @@ with DaemonSession() as cli:
         reason="Exemple 04 parallel+choice+for_each",
     )
     assert out["run"].get("state") == "succeeded", out["run"]
-    print(f"3/4 Workflow complet exécuté : {out['run_id']} -> {out['run']['state']} ({len(out['run'].get('steps', []))} étapes)")
+    actions = out["run"].get("replay_actions") or out["run"].get("steps", [])
+    print(f"3/4 Workflow complet exécuté : {out['run_id']} -> {out['run']['state']} ({len(actions)} actions exécutées)")
 
     _try_optional_live_llm(cli, proj_id)
 print("[OK] Exemple 04 terminé avec succès.")

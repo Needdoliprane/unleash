@@ -14,10 +14,11 @@ Configurer et valider l'ensemble des profils fournisseurs pris en charge par Unl
 make example-06-providers
 ```
 
-Ou avec sonde live OpenAI (clé lue exclusivement depuis la RAM et nettoyée du trousseau ensuite) :
+Ou avec sonde live cloud (clé lue exclusivement depuis la RAM et nettoyée du trousseau ensuite) :
 
 ```sh
 OPENAI_API_KEY="sk-..." sh examples/06-providers-configuration/run.sh
+# Ou : ANTHROPIC_API_KEY="sk-ant-..." / GOOGLE_API_KEY="AIza..."
 ```
 
 ## Fichiers clés
@@ -30,4 +31,4 @@ OPENAI_API_KEY="sk-..." sh examples/06-providers-configuration/run.sh
 ## Résultat attendu
 
 - Les 9 profils sont enregistrés et validés (`unleash provider validate`) sans secret en clair ni avertissement.
-- Si `OPENAI_API_KEY` est présent en RAM : tour conversationnel réel validé puis suppression complète du secret temporaire du trousseau.
+- Si `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` ou `GOOGLE_API_KEY` est présent en RAM : tour conversationnel réel validé puis suppression complète du secret temporaire du trousseau.

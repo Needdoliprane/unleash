@@ -137,7 +137,7 @@ example-07-web-oidc:
 	@$(MAKE_ENV) sh "$(CURDIR)/examples/07-web-ui-and-oidc/run.sh"
 
 example-08-ai-guard:
-	@$(MAKE_ENV) sh "$(CURDIR)/tools/make/modes.sh" up-guard
+	@$(MAKE_ENV) sh "$(CURDIR)/examples/08-unleash-with-ai-guard/run.sh"
 
 examples-check:
 	@for s in "$(CURDIR)"/examples/*/run.sh; do \

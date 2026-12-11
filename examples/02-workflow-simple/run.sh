@@ -43,7 +43,8 @@ with DaemonSession() as cli:
     )
     state = out["run"].get("state")
     assert state == "succeeded", f"Échec inattendu: {out['run']}"
+    actions = out["run"].get("replay_actions") or out["run"].get("steps", [])
     print(f"Workflow publié : {out['workflow_id']} (digest={out['normalized_digest']})")
-    print(f"Run exécuté     : {out['run_id']} -> {state} ({len(out['run'].get('steps', []))} étapes)")
+    print(f"Run exécuté     : {out['run_id']} -> {state} ({len(actions)} étapes observées)")
 print("[OK] Exemple 02 terminé avec succès.")
 PY

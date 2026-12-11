@@ -199,3 +199,18 @@ require_dist() {
         "$REPO_ROOT/tools/make/build.sh" gui
     fi
 }
+
+run_with_timeout() {
+    secs="$1"
+    shift
+    python3 - "$secs" "$@" <<'PY'
+import subprocess, sys
+timeout_s = float(sys.argv[1])
+cmd = sys.argv[2:]
+try:
+    proc = subprocess.run(cmd, timeout=timeout_s, check=False)
+    sys.exit(proc.returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+PY
+}

@@ -161,6 +161,9 @@ cmd_up_tui() {
 
 cmd_quickstart() {
     t0=$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')
+    if [ "${REBUILD:-0}" = "1" ]; then
+        cmd_down >/dev/null 2>&1 || true
+    fi
     if [ "${REBUILD:-0}" = "1" ] || [ ! -x "$BIN_DIR/unleashd" ] || [ ! -x "$BIN_DIR/unleash" ] || [ ! -f "$DIST_DIR/index.html" ]; then
         "$REPO_ROOT/tools/make/build.sh" all
     fi
@@ -226,8 +229,13 @@ cmd_status() {
 
     if command -v docker >/dev/null 2>&1; then
         echo "  Compose local ($DOCKER_WEB_PORT) :"
-        compose_ps=$(docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local ps --format "    {{.Name}}: {{.State}} {{.Ports}}" 2>/dev/null || true)
-        if [ -n "$compose_ps" ]; then
+        set +e
+        compose_ps=$(run_with_timeout 4 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local ps --format "    {{.Name}}: {{.State}} {{.Ports}}" 2>/dev/null)
+        rc=$?
+        set -e
+        if [ "$rc" -eq 124 ]; then
+            echo "    (Docker CLI occupé/indisponible — timeout 4s)"
+        elif [ -n "$compose_ps" ]; then
             printf '%s\n' "$compose_ps"
         else
             echo "    (aucun conteneur actif)"
@@ -295,7 +303,7 @@ cmd_down() {
 cmd_down_all() {
     cmd_down
     if command -v docker >/dev/null 2>&1; then
-        docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --remove-orphans >/dev/null 2>&1 || true
+        run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --remove-orphans >/dev/null 2>&1 || true
         echo "[down-all] Conteneurs locaux deploy/web/compose.local.yaml arrêtés (données conservées)."
     fi
 }
@@ -309,19 +317,38 @@ cmd_reset() {
 
     python3 - "$DATA_ROOT" "$REPO_ROOT" "$HOME" <<'PY'
 import os, sys
-target, repo, home = [os.path.abspath(p) for p in sys.argv[1:4]]
-forbidden = {"/", "/tmp", "/var", "/Users", "/Volumes", "/home", home, repo}
-if target in forbidden or len(target) < 8 or target == os.path.dirname(home) or target.startswith(repo + os.sep):
-    sys.stderr.write(f"[reset] REFUS de sécurité : DATA_ROOT dangereux '{target}'.\n")
-    sys.exit(2)
-if "ovtp_ops_pg_data" in target or "ovtp-ops" in os.path.basename(target):
-    sys.stderr.write(f"[reset] REFUS : chemin protégé '{target}'.\n")
-    sys.exit(2)
+raw_target, raw_repo, raw_home = sys.argv[1:4]
+targets = {os.path.abspath(raw_target), os.path.realpath(raw_target)}
+repos = {os.path.abspath(raw_repo), os.path.realpath(raw_repo)}
+homes = {os.path.abspath(raw_home), os.path.realpath(raw_home)}
+
+forbidden_exact = {
+    "/", "/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc",
+    "/Users", "/Volumes", "/home", "/usr", "/bin", "/sbin", "/opt",
+    "/System", "/Applications", "/Library",
+    *homes, *repos, *(os.path.dirname(h) for h in homes),
+}
+forbidden_prefixes = (
+    "/System/", "/usr/", "/bin/", "/sbin/", "/etc/", "/private/etc/",
+    "/Library/", "/Applications/",
+    *(r + os.sep for r in repos),
+)
+for t in targets:
+    if (
+        t in forbidden_exact
+        or len(t) < 8
+        or any(t.startswith(p) for p in forbidden_prefixes)
+    ):
+        sys.stderr.write(f"[reset] REFUS de sécurité : DATA_ROOT dangereux '{t}'.\n")
+        sys.exit(2)
+    if "ovtp_ops_pg_data" in t or "ovtp-ops" in os.path.basename(t):
+        sys.stderr.write(f"[reset] REFUS : chemin protégé '{t}'.\n")
+        sys.exit(2)
 PY
 
     cmd_down
     if command -v docker >/dev/null 2>&1; then
-        docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --volumes --remove-orphans >/dev/null 2>&1 || true
+        run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --volumes --remove-orphans >/dev/null 2>&1 || true
     fi
     rm -rf "$DATA_ROOT"
     echo "[reset] DATA_ROOT ($DATA_ROOT) et stack unleash-local réinitialisés (ovtp_ops_pg_data jamais touché)."

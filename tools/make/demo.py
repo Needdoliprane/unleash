@@ -21,8 +21,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from unleash_ipc import (  # noqa: E402
     DaemonSession,
     UnleashCli,
-    delete_macos_keychain_secret,
-    store_macos_keychain_secret,
+    delete_os_secret,
+    store_os_secret,
 )
 
 
@@ -193,16 +193,69 @@ def build_workflow_for_level(level: str, workflow_id: str | None = None) -> tupl
     raise ValueError(f"Niveau inconnu '{level}' (attendu : simple | intermediate | complete | complex)")
 
 
+def _resolve_live_provider_from_env() -> tuple[str, dict[str, Any], str] | None:
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if openai_key:
+        model = os.environ.get("UNLEASH_DEMO_OPENAI_MODEL", "gpt-6-luna")
+        return (
+            "OpenAI",
+            {
+                "provider_kind": "openai",
+                "dialect": {"kind": "openai_responses", "version": 1},
+                "endpoint": "https://api.openai.com/v1",
+                "model": model,
+                "input_micros": 150000,
+                "output_micros": 600000,
+            },
+            openai_key,
+        )
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if anthropic_key:
+        model = os.environ.get("UNLEASH_DEMO_ANTHROPIC_MODEL", "claude-haiku-5-5")
+        return (
+            "Anthropic",
+            {
+                "provider_kind": "anthropic",
+                "dialect": {"kind": "anthropic_messages", "version": 1},
+                "endpoint": "https://api.anthropic.com/v1",
+                "model": model,
+                "input_micros": 800000,
+                "output_micros": 4000000,
+            },
+            anthropic_key,
+        )
+    google_key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if google_key:
+        model = os.environ.get("UNLEASH_DEMO_GOOGLE_MODEL", "gemini-2.5-flash")
+        return (
+            "Google Gemini",
+            {
+                "provider_kind": "google_gemini",
+                "dialect": {"kind": "google_gemini_native", "version": 1},
+                "endpoint": "https://generativelanguage.googleapis.com",
+                "model": model,
+                "input_micros": 150000,
+                "output_micros": 600000,
+            },
+            google_key,
+        )
+    return None
+
+
 def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        print("4/4 Mode déterministe sans clé API (OPENAI_API_KEY non défini en RAM).")
+    resolved = _resolve_live_provider_from_env()
+    if resolved is None:
+        print(
+            "4/4 Mode déterministe sans clé API "
+            "(OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY non définis en RAM)."
+        )
         return
 
+    provider_label, spec, api_key = resolved
     acct = f"unleash-demo-{uuid.uuid4().hex[:8]}"
     opaque_ref = f"os-secret:unleash/{acct}"
-    if not store_macos_keychain_secret(opaque_ref, api_key):
-        print("4/4 Trousseau macOS indisponible — étape LLM live ignorée.")
+    if not store_os_secret(opaque_ref, api_key):
+        print("4/4 Trousseau OS natif indisponible — étape LLM live ignorée.")
         return
 
     profile_id = str(uuid.uuid4())
@@ -277,10 +330,10 @@ def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
             project_id=project_id,
         )
         prof_payload = {
-            "provider_kind": "openai",
-            "dialect": {"kind": "openai_responses", "version": 1},
-            "endpoint": "https://api.openai.com/v1",
-            "model": os.environ.get("UNLEASH_DEMO_OPENAI_MODEL", "gpt-6-luna"),
+            "provider_kind": spec["provider_kind"],
+            "dialect": spec["dialect"],
+            "endpoint": spec["endpoint"],
+            "model": spec["model"],
             "locality": "approved_remote",
             "placement_class": "external_cloud",
             "server_management": "user_managed",
@@ -298,10 +351,10 @@ def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
                 "kind": "user_declared",
                 "entry": {
                     "currency": "USD",
-                    "input_micros_per_million": 150000,
+                    "input_micros_per_million": spec["input_micros"],
                     "cached_input_micros_per_million": None,
                     "cache_write_micros_per_million": None,
-                    "output_micros_per_million": 600000,
+                    "output_micros_per_million": spec["output_micros"],
                     "observed_at_ms": 1700000000000,
                     "valid_until_ms": 4102444800000,
                     "source_url": None,
@@ -346,7 +399,7 @@ def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
             except OSError:
                 pass
         conv_id = str(uuid.uuid4())
-        res = cli.run_json(
+        cli.run_json(
             "conversation",
             "send",
             "--conversation-id",
@@ -367,6 +420,7 @@ def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
         reply_state = "accepted"
         deadline = time.monotonic() + 25.0
         assistant_preview = ""
+        view: dict[str, Any] = {}
         while time.monotonic() < deadline:
             view = cli.query("GetConversation", {"conversation_id": conv_id}, project_id=project_id)
             turns = view.get("assistant_turns") or []
@@ -379,22 +433,27 @@ def _try_optional_live_llm(cli: UnleashCli, project_id: str) -> None:
                     break
             time.sleep(0.25)
         if reply_state != "succeeded":
-            raise RuntimeError(f"Tour LLM live OpenAI non réussi (state={reply_state}, view={view})")
-        print(f"4/4 Tour LLM live réussi (OpenAI {prof_payload['model']}) : conversation {conv_id} -> {reply_state}")
+            raise RuntimeError(f"Tour LLM live {provider_label} non réussi (state={reply_state}, view={view})")
+        print(f"4/4 Tour LLM live réussi ({provider_label} {prof_payload['model']}) : conversation {conv_id} -> {reply_state}")
         if assistant_preview:
             print(f"    Réponse IA : {assistant_preview}")
     finally:
-        delete_macos_keychain_secret(opaque_ref)
+        delete_os_secret(opaque_ref)
 
 
 def run_demo(level: str, full_demo: bool) -> int:
+    try:
+        wf_id, wf_doc = build_workflow_for_level(level)
+    except ValueError as err:
+        sys.stderr.write(f"[demo] Erreur : {err}\n")
+        return 2
+
     t0 = time.monotonic()
     with DaemonSession() as cli:
         proj_id = cli.create_project(f"Demo Unleash ({level})")
         print(f"1/4 Projet créé          : {proj_id}")
         mission_id, scope_ref = cli.assign_mission(proj_id)
         print(f"2/4 Mission assignée     : {mission_id} (politique mechanical)")
-        wf_id, wf_doc = build_workflow_for_level(level)
         out = cli.create_validate_publish_run_workflow(
             proj_id,
             mission_id,
