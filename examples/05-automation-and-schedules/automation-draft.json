@@ -1,0 +1,11 @@
+{
+  "template_id": "template.replay-rows",
+  "parameters": {
+    "procedure_id": "fixture.observe-row",
+    "procedure_version": 1,
+    "data_source": "data/rows.csv",
+    "target_scope": "implementation",
+    "max_items": 10,
+    "batch_size": 2
+  }
+}

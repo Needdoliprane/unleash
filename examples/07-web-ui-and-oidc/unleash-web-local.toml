@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Configuration locale loopback pour `unleash web serve --config ...`
+
+[web]
+listen_addr = "127.0.0.1:7432"
+dist_dir = "apps/gui-renderer/dist"
+auth_mode = "none"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64

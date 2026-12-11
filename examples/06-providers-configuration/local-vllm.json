@@ -1,0 +1,33 @@
+{
+  "provider_kind": "vllm",
+  "dialect": { "kind": "openai_chat_completions", "version": 1 },
+  "endpoint": "https://vllm.internal/v1",
+  "model": "Qwen/Qwen3-32B",
+  "locality": "approved_remote",
+  "placement_class": "self_hosted_private",
+  "server_management": "user_managed",
+  "auth": { "kind": "none" },
+  "limits": {
+    "max_inflight": 4,
+    "connect_timeout_ms": 3000,
+    "queue_timeout_ms": 2000,
+    "load_timeout_ms": 60000,
+    "first_token_timeout_ms": 30000,
+    "generation_timeout_ms": 180000
+  },
+  "declared_capabilities": ["text", "tools"],
+  "pricing": {
+    "kind": "user_declared",
+    "entry": {
+      "currency": "USD",
+      "input_micros_per_million": 0,
+      "cached_input_micros_per_million": null,
+      "cache_write_micros_per_million": null,
+      "output_micros_per_million": 0,
+      "observed_at_ms": 1700000000000,
+      "valid_until_ms": 4102444800000,
+      "source_url": null
+    },
+    "stale_policy": "block"
+  }
+}

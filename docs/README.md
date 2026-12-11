@@ -1,0 +1,26 @@
+# Documentation OVPT Unleash (V1)
+
+Bienvenue dans la documentation opérationnelle d'OVPT Unleash. Tous les guides ci-dessous reflètent le comportement réel du code compilé et des commandes du [`Makefile`](../Makefile).
+
+## Parcours par profil
+
+### 1. Découvrir en 5 minutes
+- [**Guide Quickstart**](quickstart.md) — Prérequis, `make doctor`, `make quickstart`, Web UI, TUI et premiers pas CLI.
+- [**Exemples 01 & 02**](../examples/01-first-project-and-mission/README.md) — Créer un projet, assigner une mission et exécuter un workflow linéaire.
+
+### 2. Créer mon premier workflow
+- [**Guide Workflows v1.2**](workflows.md) — DSL fermé, normalisation RFC 8785, simulation `SimulateWorkflow`, branchements (`choice`), parallélisme (`parallel`) et lots bornés (`for_each`).
+- [**Exemples 02, 03 & 04**](../examples/README.md) — Progressions simple → intermédiaire → multi-étapes.
+
+### 3. Brancher mes modèles IA
+- [**Guide Fournisseurs & Modèles (ADR-28)**](providers.md) — OpenAI, Anthropic, Google Gemini (Neon/Carbon/Flash/Pro), Ollama, LM Studio, `llama.cpp`, MLX, vLLM et serveurs privés mTLS.
+- [**Exemple 06 — Configurations fournisseurs**](../examples/06-providers-configuration/README.md) — 9 profils JSON prêts à valider.
+
+### 4. Automatisations, Agents & Sécurité AI-Guard
+- [**Guide Automatisations & Agents**](automations-and-agents.md) — Templates F019 sans LLM (`model_policy=forbidden`), hiérarchie `N+2`/`N+1`/`N`, PTY `unleash-process-host` et déclenchement externe Q-21.
+- [**Guide Intégration AI-Guard**](ai-guard-integration.md) — Protocole `GuardPort v1.1` mTLS + HMAC-SHA256, `approval_v1`, kill-switch et mode Worker Zero-Secret (`ADR-25`).
+
+### 5. Déployer en équipe / Kubernetes & Dépanner
+- [**Guide Web & SSO OIDC**](web-and-oidc.md) — `unleash web serve` (`ADR-27`), 5 modes d'auth, reverse proxy Nginx/HAProxy/AI-Guard et Keycloak `ovtp-ops`.
+- [**Guide Déploiement & Exploitation**](deployment.md) — Natif, Docker Compose, frontière SQLite/MySQL (`ADR-21`), SSE & contrat NATS (`ADR-26`) et K8s DEV/QA.
+- [**Guide Dépannage (FAQ)**](troubleshooting.md) — Solutions aux erreurs courantes (ports, `/run/user/<uid>`, trousseau, Docker, `make reset CONFIRM=1`).

@@ -1,0 +1,64 @@
+{
+  "schema_version": "unleash.workflow.v1.2",
+  "workflow_id": "ex02_simple_linear",
+  "version": 1,
+  "name": "Exemple 02 - Workflow Lineaire Simple",
+  "description": "Observation, synthese et verification sequentielles sans LLM.",
+  "model_policy": "forbidden",
+  "bindings": {},
+  "budget": {
+    "max_duration_seconds": 60,
+    "max_step_activations": 10,
+    "max_llm_calls": 0,
+    "max_output_tokens": 0,
+    "max_cost_microusd": 0,
+    "max_agent_executions": 0,
+    "max_concurrent_action_executions": 1
+  },
+  "body": {
+    "id": "seq_root",
+    "kind": "sequence",
+    "steps": [
+      {
+        "id": "step_observe",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Observation initiale des données" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      },
+      {
+        "id": "step_synthesize",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Synthèse structurée des observations" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      },
+      {
+        "id": "step_verify",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Vérification finale de conformité" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      }
+    ]
+  },
+  "completion": {
+    "success_when": {
+      "op": "eq",
+      "path": "/results/seq_root/status",
+      "value": "succeeded"
+    }
+  }
+}

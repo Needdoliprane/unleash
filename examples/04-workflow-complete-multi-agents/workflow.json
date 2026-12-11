@@ -1,0 +1,131 @@
+{
+  "schema_version": "unleash.workflow.v1.2",
+  "workflow_id": "ex04_complete_multi_stage",
+  "version": 1,
+  "name": "Exemple 04 - Orchestration Parallel, Choice et ForEach",
+  "description": "Workflow complet combinant parallel, choice et for_each sous garde budgetaire.",
+  "model_policy": "forbidden",
+  "bindings": {},
+  "budget": {
+    "max_duration_seconds": 120,
+    "max_step_activations": 24,
+    "max_llm_calls": 0,
+    "max_output_tokens": 0,
+    "max_cost_microusd": 0,
+    "max_agent_executions": 0,
+    "max_concurrent_action_executions": 4
+  },
+  "body": {
+    "id": "seq_root",
+    "kind": "sequence",
+    "steps": [
+      {
+        "id": "prepare",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Préparation du contexte multi-équipes" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      },
+      {
+        "id": "fanout_checks",
+        "kind": "parallel",
+        "join": "all",
+        "branches": [
+          {
+            "id": "branch_security",
+            "kind": "action",
+            "operation": { "id": "demo.data.observe", "version": 1 },
+            "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+            "scope_key": "implementation",
+            "inputs": { "label": { "source": "literal", "value": "Contrôle sécurité & politiques" } },
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "retry_policy": "never"
+          },
+          {
+            "id": "branch_contracts",
+            "kind": "action",
+            "operation": { "id": "demo.data.observe", "version": 1 },
+            "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+            "scope_key": "implementation",
+            "inputs": { "label": { "source": "literal", "value": "Contrôle contrats et dépendances" } },
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "retry_policy": "never"
+          }
+        ]
+      },
+      {
+        "id": "gate_choice",
+        "kind": "choice",
+        "cases": [
+          {
+            "when": { "op": "eq", "path": "/results/prepare/status", "value": "succeeded" },
+            "then": {
+              "id": "deep_review",
+              "kind": "action",
+              "operation": { "id": "demo.data.observe", "version": 1 },
+              "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+              "scope_key": "implementation",
+              "inputs": { "label": { "source": "literal", "value": "Revue consolidée validée" } },
+              "timeout_seconds": 30,
+              "max_attempts": 1,
+              "retry_policy": "never"
+            }
+          }
+        ],
+        "otherwise": {
+          "id": "fallback_review",
+          "kind": "action",
+          "operation": { "id": "demo.data.observe", "version": 1 },
+          "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+          "scope_key": "implementation",
+          "inputs": { "label": { "source": "literal", "value": "Revue minimale de repli" } },
+          "timeout_seconds": 30,
+          "max_attempts": 1,
+          "retry_policy": "never"
+        }
+      },
+      {
+        "id": "batch_loop",
+        "kind": "for_each",
+        "items": { "source": "path", "path": "/input/lots" },
+        "max_items": 5,
+        "batch_size": 2,
+        "body": {
+          "id": "process_item",
+          "kind": "action",
+          "operation": { "id": "demo.data.observe", "version": 1 },
+          "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+          "scope_key": "implementation",
+          "inputs": { "label": { "source": "literal", "value": "Traitement borné par lot" } },
+          "timeout_seconds": 30,
+          "max_attempts": 1,
+          "retry_policy": "never"
+        }
+      },
+      {
+        "id": "final_report",
+        "kind": "action",
+        "operation": { "id": "demo.data.observe", "version": 1 },
+        "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+        "scope_key": "implementation",
+        "inputs": { "label": { "source": "literal", "value": "Émission du rapport final" } },
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+      }
+    ]
+  },
+  "completion": {
+    "success_when": {
+      "op": "eq",
+      "path": "/results/seq_root/status",
+      "value": "succeeded"
+    }
+  }
+}
