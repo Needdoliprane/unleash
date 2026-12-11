@@ -59,6 +59,10 @@
   outline-offset: 2px;
 }
 
+.settings-tabpanel:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .settings-tabpanel .space-subnav {
   gap: var(--space-2);
 }

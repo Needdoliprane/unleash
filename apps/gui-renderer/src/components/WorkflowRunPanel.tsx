@@ -717,6 +717,7 @@ function WorkflowRunList({
   id,
   projectId,
   onOpen,
+  onCreateWorkflow,
   attempt,
   refresh,
   transport,
@@ -726,6 +727,7 @@ function WorkflowRunList({
   activeOnly?: boolean;
   projectId: string;
   onOpen: (runId: string) => void;
+  onCreateWorkflow?: (() => void) | undefined;
   attempt: number;
   refresh: () => void;
   transport: TransportAdapter;
@@ -800,6 +802,18 @@ function WorkflowRunList({
             showActive ? "Aucune exécution active sur cette page." : "Aucun run sur cette page."
           }
           description="Décrivez un workflow à automatiser ou lancez une procédure préparée pour suivre ses étapes ici."
+          {...(onCreateWorkflow
+            ? {
+                action: (
+                  <Button
+                    className="control-button control-button-primary"
+                    onPress={onCreateWorkflow}
+                  >
+                    Créer un workflow guidé
+                  </Button>
+                ),
+              }
+            : {})}
         />
       ) : null}
       {page && rows.length > 0 ? (
@@ -882,11 +896,13 @@ export function WorkflowRunPanel({
   onMutation,
   onOpenMissions,
   onPublishWorkflow,
+  onCreateWorkflow,
 }: {
   transport: TransportAdapter;
   daemonReady?: boolean;
   onOpenMissions?: () => void;
   onPublishWorkflow?: () => void;
+  onCreateWorkflow?: () => void;
   onMutation?: (() => void) | undefined;
 }) {
   const formId = useId();
@@ -1061,6 +1077,7 @@ export function WorkflowRunPanel({
           attempt={runsAttempt}
           refresh={refreshRuns}
           transport={transport}
+          {...(onCreateWorkflow ? { onCreateWorkflow } : {})}
           onOpen={(selectedRun) => {
             const selection = { projectId, runId: selectedRun, navigationNonce: navigation?.nonce };
             requestedFocus.current = selection;

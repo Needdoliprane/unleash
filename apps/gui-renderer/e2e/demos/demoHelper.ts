@@ -27,6 +27,7 @@ export type DemoManifest = {
   readonly secondaryUrlB?: string;
   readonly secondaryStorageA?: string;
   readonly secondaryStorageB?: string;
+  readonly mainStorageState?: string;
   readonly viewerStorageState?: string;
   readonly viewerDeniedUrl?: string;
   readonly guardControlUrl?: string;
@@ -35,6 +36,7 @@ export type DemoManifest = {
   readonly ollamaEndpoint?: string;
   readonly projectName: string;
   readonly secondProjectName?: string;
+  readonly thirdProjectName?: string;
   readonly workspacePath?: string;
   readonly openaiProfileRef?: string;
   readonly openaiModel: string;
@@ -42,6 +44,7 @@ export type DemoManifest = {
   readonly anthropicModel: string;
   readonly ollamaModel: string;
   readonly complexDraftId?: string;
+  readonly hell26DraftId?: string;
   readonly pauseRunId?: string;
   readonly allowedDocsDir?: string;
   readonly reconcileAutoEntry?: string;
@@ -88,6 +91,7 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.secondaryStorageB === "string"
       ? { secondaryStorageB: rec.secondaryStorageB }
       : {}),
+    ...(typeof rec.mainStorageState === "string" ? { mainStorageState: rec.mainStorageState } : {}),
     ...(typeof rec.viewerStorageState === "string"
       ? { viewerStorageState: rec.viewerStorageState }
       : {}),
@@ -100,6 +104,7 @@ export function readDemoManifest(): DemoManifest {
     ...(typeof rec.secondProjectName === "string"
       ? { secondProjectName: rec.secondProjectName }
       : {}),
+    ...(typeof rec.thirdProjectName === "string" ? { thirdProjectName: rec.thirdProjectName } : {}),
     ...(typeof rec.workspacePath === "string" ? { workspacePath: rec.workspacePath } : {}),
     ...(typeof rec.openaiProfileRef === "string" ? { openaiProfileRef: rec.openaiProfileRef } : {}),
     openaiModel: typeof rec.openaiModel === "string" ? rec.openaiModel : defaults.openaiModel,
@@ -110,6 +115,7 @@ export function readDemoManifest(): DemoManifest {
       typeof rec.anthropicModel === "string" ? rec.anthropicModel : defaults.anthropicModel,
     ollamaModel: typeof rec.ollamaModel === "string" ? rec.ollamaModel : defaults.ollamaModel,
     ...(typeof rec.complexDraftId === "string" ? { complexDraftId: rec.complexDraftId } : {}),
+    ...(typeof rec.hell26DraftId === "string" ? { hell26DraftId: rec.hell26DraftId } : {}),
     ...(typeof rec.pauseRunId === "string" ? { pauseRunId: rec.pauseRunId } : {}),
     ...(typeof rec.allowedDocsDir === "string" ? { allowedDocsDir: rec.allowedDocsDir } : {}),
     ...(typeof rec.reconcileAutoEntry === "string"

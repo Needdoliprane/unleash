@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Suspense, useCallback, useId, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { HierarchyPanel } from "../components/HierarchyPanel";
 import { Icon } from "../components/Icons";
@@ -12,7 +12,12 @@ import { OverviewActivityChart } from "../components/charts/OverviewActivityChar
 import type { GuidedResumeTarget } from "../components/workflows/guidedSetupViews";
 import { navigationTargetFromEvent, type NavigationTarget } from "../ipc/navigationTarget";
 import { decodeDaemonOverview } from "../ipc/connectedProjections";
-import { profilePage } from "../ipc/providerProfileViews";
+import {
+  isProfileDetailQualified,
+  profileDetail,
+  profilePage,
+  type ProviderProfileRow,
+} from "../ipc/providerProfileViews";
 import type { AgentNode, GuiQueryInput, SpaceId, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { AutomationsSpace } from "./lazySpaces";
@@ -34,6 +39,7 @@ export { decodeDaemonStatusSummary } from "./OverviewSignals";
 export type { DaemonStatusSummary } from "./OverviewSignals";
 
 const GLOBAL_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
+const EMPTY_QUALIFIED_REFS: ReadonlySet<string> = new Set();
 
 function decodeOverviewProfiles(value: unknown) {
   return profilePage(value).profiles;
@@ -88,8 +94,14 @@ export function OverviewSpace({
     [isLoaded, projectId],
   );
   const profilesRequest = useMemo<GuiQueryInput | null>(
+    () => (isLoaded ? { project_id: null, payload: { limit: 50, after_profile_id: null } } : null),
+    [isLoaded],
+  );
+  const projectProfilesRequest = useMemo<GuiQueryInput | null>(
     () =>
-      isLoaded ? { project_id: projectId, payload: { limit: 50, after_profile_id: null } } : null,
+      isLoaded && projectId !== null
+        ? { project_id: projectId, payload: { limit: 50, after_profile_id: null } }
+        : null,
     [isLoaded, projectId],
   );
   const internalDaemonRead = useIpcRead(
@@ -110,6 +122,13 @@ export function OverviewSpace({
     transport,
     "ListProviderProfiles",
     profilesRequest,
+    decodeOverviewProfiles,
+    effectiveAttempt,
+  );
+  const projectProfilesRead = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    projectProfilesRequest,
     decodeOverviewProfiles,
     effectiveAttempt,
   );
@@ -145,11 +164,93 @@ export function OverviewSpace({
   const projectsKnownEmpty =
     (projectsDir.projectsRead.state === "ready" && projectsDir.projects.length === 0) ||
     (displayedOverview !== null && displayedOverview.projectsCount === 0);
-  const profilesData =
+  const userProfilesData =
     profilesRead.state === "ready" ? profilesRead.data : (profilesRead.previousData ?? null);
-  const hasQualifiedModel =
-    profilesData !== null &&
-    profilesData.some((p) => p.qualification === "qualified" || p.qualification === "ready");
+  const projectProfilesData =
+    projectProfilesRead.state === "ready"
+      ? projectProfilesRead.data
+      : (projectProfilesRead.previousData ?? null);
+  const scopedProfiles = useMemo(() => {
+    if (userProfilesData === null && projectProfilesData === null) {
+      return null;
+    }
+    const merged = new Map<
+      string,
+      { readonly profile: ProviderProfileRow; readonly scope: string | null }
+    >();
+    for (const profile of userProfilesData ?? []) {
+      merged.set(`${profile.id}@${String(profile.version)}`, { profile, scope: null });
+    }
+    for (const profile of projectProfilesData ?? []) {
+      merged.set(`${profile.id}@${String(profile.version)}`, { profile, scope: projectId });
+    }
+    return [...merged.values()];
+  }, [projectId, projectProfilesData, userProfilesData]);
+  const profilesData = useMemo(
+    () => (scopedProfiles ? scopedProfiles.map((entry) => entry.profile) : null),
+    [scopedProfiles],
+  );
+  const [observedQualifiedRefs, setObservedQualifiedRefs] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const pendingProbeSignature = useMemo(
+    () =>
+      scopedProfiles
+        ? scopedProfiles
+            .filter(
+              ({ profile }) =>
+                profile.qualification !== "qualified" && profile.qualification !== "ready",
+            )
+            .map(
+              ({ profile, scope }) =>
+                `${scope ?? "user"}:${profile.id}:${String(profile.version)}:${profile.reference}`,
+            )
+            .join("|")
+        : "",
+    [scopedProfiles],
+  );
+  useEffect(() => {
+    if (!isLoaded || !scopedProfiles || pendingProbeSignature.length === 0) {
+      return;
+    }
+    const pendingEntries = scopedProfiles.filter(
+      ({ profile }) => profile.qualification !== "qualified" && profile.qualification !== "ready",
+    );
+    let cancelled = false;
+    void Promise.allSettled(
+      pendingEntries.map(async ({ profile, scope }) => {
+        const response = await transport.executeQuery("GetProviderProfile", {
+          project_id: scope,
+          payload: { profile_id: profile.id, profile_version: profile.version },
+        });
+        return isProfileDetailQualified(profileDetail(response.result)) ? profile.reference : null;
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      const next = new Set<string>();
+      for (const item of results) {
+        if (item.status === "fulfilled" && item.value !== null) {
+          next.add(item.value);
+        }
+      }
+      setObservedQualifiedRefs(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveAttempt, isLoaded, pendingProbeSignature, scopedProfiles, transport]);
+  const effectiveObservedRefs =
+    !isLoaded || !scopedProfiles || pendingProbeSignature.length === 0
+      ? EMPTY_QUALIFIED_REFS
+      : observedQualifiedRefs;
+  const isOverviewProfileQualified = useCallback(
+    (profile: ProviderProfileRow) =>
+      profile.qualification === "qualified" ||
+      profile.qualification === "ready" ||
+      effectiveObservedRefs.has(profile.reference),
+    [effectiveObservedRefs],
+  );
+  const hasQualifiedModel = profilesData !== null && profilesData.some(isOverviewProfileQualified);
   const modelsKnownUnconfigured = profilesData !== null && !hasQualifiedModel;
   const showQuickstart = isLoaded && (projectsKnownEmpty || modelsKnownUnconfigured);
   const effectiveFocusRequest =
@@ -162,10 +263,7 @@ export function OverviewSpace({
       ? effectiveDaemon.data
       : (effectiveDaemon.previousData ?? null);
   const qualifiedModelsCount =
-    profilesData !== null
-      ? profilesData.filter((p) => p.qualification === "qualified" || p.qualification === "ready")
-          .length
-      : 0;
+    profilesData !== null ? profilesData.filter(isOverviewProfileQualified).length : 0;
   const totalModelsCount = profilesData?.length ?? 0;
   const configuredPoolLimit =
     displayedOverview?.configuredLimit ?? effectiveDaemonData?.configuredLimit ?? 5;

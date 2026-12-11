@@ -247,10 +247,15 @@ export function ConnectorsSpace({
                     </Button>
                     {account.consentedScopes.length > 0 ? (
                       <ul className="exploration-permissions" aria-label="Autorisations accordées">
-                        {account.consentedScopes.map((scope) => (
-                          <li key={scope}>
-                            {permissionLabels[scope] ?? "Autorisation spécifique au fournisseur"}
-                          </li>
+                        {[
+                          ...new Set(
+                            account.consentedScopes.map(
+                              (scope) =>
+                                permissionLabels[scope] ?? "Autorisation spécifique au fournisseur",
+                            ),
+                          ),
+                        ].map((label) => (
+                          <li key={label}>{label}</li>
                         ))}
                       </ul>
                     ) : (

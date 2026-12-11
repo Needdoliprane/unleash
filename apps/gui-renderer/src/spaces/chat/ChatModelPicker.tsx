@@ -17,6 +17,7 @@ import { SmartField } from "../../components/SmartField";
 import {
   PROVIDER_DEFAULT_PLACEMENTS,
   currentProviderInventory,
+  isProfileDetailQualified,
   placementBadgeLabel,
   profileDetail,
   profileDisplayName,
@@ -401,7 +402,9 @@ export function ChatModelPicker({
           </span>
           {selected ? (
             <span className="chat-model-readiness">
-              {qualificationLabel(exact?.qualification ?? selected.qualification)}
+              {isProfileDetailQualified(exact)
+                ? "Prêt"
+                : qualificationLabel(exact?.qualification ?? selected.qualification)}
             </span>
           ) : null}
           <Icon name="chevron-down" />
@@ -531,7 +534,9 @@ export function ChatModelPicker({
                 <p className="chat-model-full-name">{selected.model}</p>
                 <p className="chat-muted">
                   {chatProviderLabel(selected.provider)} · {localityLabel(exact.dataLocality)} ·{" "}
-                  {qualificationLabel(exact.qualification)}
+                  {isProfileDetailQualified(exact)
+                    ? "Prêt"
+                    : qualificationLabel(exact.qualification)}
                 </p>
                 {placementBadgeLabel(
                   exact.placementClass ?? selected.placementClass,

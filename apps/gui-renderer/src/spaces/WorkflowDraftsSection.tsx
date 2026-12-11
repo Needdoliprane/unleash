@@ -1351,38 +1351,43 @@ export function WorkflowDraftsSection({
                       .toLocaleLowerCase()
                       .includes(libraryFilter.trim().toLocaleLowerCase()),
                   )
-                  .map((wf) => (
-                    <li key={`${wf.id}-${String(wf.version)}`} className="space-list-row">
-                      <strong>
-                        {isValidUuid(wf.id) || wf.id.length > 55
-                          ? "Workflow publié"
-                          : workflowLabel(wf.id)}{" "}
-                        · v{String(wf.version)}
-                      </strong>
-                      <span className="space-muted" title={wf.id}>
-                        Référence {wf.id.match(/^wv-auto-([a-f0-9]{8})/u)?.[1] ?? wf.id.slice(-8)}
-                      </span>
-                      <span className="badge">{workflowStateLabel(wf.status)}</span>
-                      {wf.versionId ? (
-                        <Button
-                          className="control-button"
-                          aria-pressed={
-                            selectedVersion?.id === wf.versionId && selectedVersion.visible
-                          }
-                          onPress={() => {
-                            setSelectedVersion((current) => ({
-                              id: wf.versionId,
-                              visible: current?.id === wf.versionId ? !current.visible : true,
-                            }));
-                          }}
-                        >
-                          {selectedVersion?.id === wf.versionId && selectedVersion.visible
-                            ? "Masquer le graphe"
-                            : "Voir le graphe"}
-                        </Button>
-                      ) : null}
-                    </li>
-                  ))}
+                  .map((wf) => {
+                    const isIntentRef = /^wf\.intent\./u.test(wf.id);
+                    const displayTitle = isValidUuid(wf.id)
+                      ? "Workflow publié"
+                      : workflowLabel(wf.id);
+                    return (
+                      <li key={`${wf.id}-${String(wf.version)}`} className="space-list-row">
+                        <strong title={wf.id}>
+                          {displayTitle} · v{String(wf.version)}
+                        </strong>
+                        {isIntentRef ? (
+                          <span className="space-muted" title={wf.id}>
+                            Référence {wf.id.slice(-8)}
+                          </span>
+                        ) : null}
+                        <span className="badge">{workflowStateLabel(wf.status)}</span>
+                        {wf.versionId ? (
+                          <Button
+                            className="control-button"
+                            aria-pressed={
+                              selectedVersion?.id === wf.versionId && selectedVersion.visible
+                            }
+                            onPress={() => {
+                              setSelectedVersion((current) => ({
+                                id: wf.versionId,
+                                visible: current?.id === wf.versionId ? !current.visible : true,
+                              }));
+                            }}
+                          >
+                            {selectedVersion?.id === wf.versionId && selectedVersion.visible
+                              ? "Masquer le graphe"
+                              : "Voir le graphe"}
+                          </Button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
               </ul>
             )}
           </QueryStateView>

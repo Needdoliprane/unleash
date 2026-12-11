@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Orchestrateur 1-commande des démonstrations Playwright OVPT Unleash (Goal g0032).
+"""Orchestrateur 1-commande des démonstrations Playwright OVPT Unleash (Goal g0032 / g0033).
 
-Prépare un environnement natif isolé (Zéro fuite `INV-052`), injecte en RAM les
-clés réelles OpenAI/Anthropic depuis `/Volumes/personal_folder/ai-guard/.env`,
-valide un appel LLM réel sur OpenAI (`gpt-4o-mini`) et Anthropic
-(`claude-haiku-4-5-20251001`) AVANT tournage, sème un jeu réaliste complet
-(projets Git, workflows jusqu'à 22 étapes, agents N+2/N+1, providers ADR-28,
-terminaux PTY vivants, GuardPort v1.1 TLS contrôlable, knowledge/skills/rapports),
-pré-authentifie les sessions OIDC multi-organisations Demo 10 (`:17434` / `:17435`),
-exécute `playwright test -c playwright.demos.config.ts`, génère `INDEX.md` et
-exécute un contrôle automatique Zero-Leak sur toutes les sorties.
+Prépare un environnement natif isolé (Zéro fuite `INV-052`, base SQLite vierge à
+chaque passage, option `--reset-compose` strictement cantonnée aux volumes Unleash
+sans jamais toucher `ovtp_ops_pg_data`), injecte en RAM les clés réelles
+OpenAI/Anthropic depuis `/Volumes/personal_folder/ai-guard/.env`, valide un appel
+LLM réel sur OpenAI (`gpt-4o-mini`) et Anthropic (`claude-haiku-4-5-20251001`)
+AVANT tournage, sème un jeu métier réaliste multi-jalons (3 projets Git,
+workflows de 2 à 26 étapes « Config de l'Enfer », agents N+2/N+1/N, providers
+ADR-28, terminaux PTY vivants, GuardPort v1.1 TLS, knowledge/skills/rapports),
+pré-authentifie les sessions Playwright (`storageState`), exécute les 15 vidéos
+(4 paliers progressifs `L01..L04` + 11 promesses clientes `01..11`), génère
+`INDEX.md` et exécute un contrôle automatique Zero-Leak sur toutes les sorties.
 """
 
 from __future__ import annotations
@@ -83,6 +85,20 @@ OPENAI_MODEL = "gpt-4o-mini"
 ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
 OLLAMA_MODEL = "smollm2:135m"
 
+ALLOWED_UNLEASH_COMPOSE_VOLUMES: tuple[str, ...] = (
+    "unleash-ovtp-ops_unleash_data",
+    "unleash-ovtp-ops-tenants_unleash_a_data",
+    "unleash-ovtp-ops-tenants_unleash_b_data",
+)
+FORBIDDEN_COMPOSE_VOLUMES: frozenset[str] = frozenset({"ovtp_ops_pg_data"})
+
+LEVEL_CATALOGUE_DEMOS = [
+    ("level-1-simple-prise-en-main", "L01 — Palier 1 : Prise en main 1-clic & LLM réel (2 étapes)", "level-1-simple-prise-en-main.spec.ts", "Galerie presets 1-clic (Débutant 2 étapes), Dry-Run, exécution live OpenAI `gpt-4o-mini` et question rapide Chat"),
+    ("level-2-intermediaire-quotidien", "L02 — Palier 2 : Quotidien Pro (`choice`, Multi-LLM, IA & GuardPort)", "level-2-intermediaire-quotidien.spec.ts", "Preset Pro conditionnel (`choice` + outil), bascule OpenAI ↔ Anthropic Haiku, correction IA sur erreur et approbation humaine GuardPort sans UUID"),
+    ("level-3-complet-entreprise-e2e", "L03 — Palier 3 : Entreprise E2E (N+2/N+1/N, `5/50`, Rapports & Isolation)", "level-3-complet-entreprise-e2e.spec.ts", "Hiérarchie multi-agents `N+2`/`N+1`/`N`, jauge `5/50`, workflow parallèle, GuardPort v1.1, rapports & isolation `:17434` ↔ `:17435`"),
+    ("level-4-stress-25-steps-config-enfer", "L04 — Palier 4 : Stress « Config de l'Enfer » (26 étapes & Reprise)", "level-4-stress-25-steps-config-enfer.spec.ts", "Workflow massif 26 étapes (`parallel` 4 branches, `choice`, `for_each`, outils, sous-agents, garde), filtres/pliage, duplication, zoom/fit graphe, IA `gpt-4o-mini` & pause/reprise 100 %"),
+]
+
 CATALOGUE_DEMOS = [
     ("01-chat-workspace-real-llm", "01 — Chat Workspace & Vrais LLMs", "01-chat-workspace-real-llm.spec.ts", "Dialogue streaming SSE multi-fournisseurs réel (OpenAI `gpt-4o-mini` + Anthropic `claude-haiku-4-5-20251001`), persistance `F5`, budget et coûts"),
     ("02-workflow-simple-declaration-et-run", "02 — Workflow Simple (Wizard & Run Live)", "02-workflow-simple-declaration-et-run.spec.ts", "Création guidée pas-à-pas via `WorkflowCreationWizard`, validation, lancement live SSE & graphe `WorkflowRunFlowChart`"),
@@ -96,6 +112,114 @@ CATALOGUE_DEMOS = [
     ("10-ledger-audit-et-isolation-web", "10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403", "10-ledger-audit-et-isolation-web.spec.ts", "Rapports & comparaison ledger, isolation réelle `:17434` Entreprise A ↔ `:17435` Entreprise B et refus `403` `unleash-viewer`"),
     ("11-knowledge-studio-et-connecteurs", "11 — Knowledge, Studio Skills/Contrats, Connecteurs & Palette ⌘K", "11-knowledge-studio-et-connecteurs.spec.ts", "Indexation & découverte Knowledge, Connecteurs anti-SSRF, éditeur `SkillDraftEditor`, palette `⌘K` et thème Clair/Sombre"),
 ]
+
+
+def filter_resettable_unleash_volumes(volume_names: list[str]) -> list[str]:
+    """Filtre strictement les seuls volumes applicatifs Unleash autorisés au reset.
+
+    Garantit par construction qu'aucun volume d'infrastructure partagée (`ovtp_ops_pg_data`,
+    `aifm*`, `hector*`, `ai-guard*`) ne peut être ciblé.
+    """
+    allowed = set(ALLOWED_UNLEASH_COMPOSE_VOLUMES)
+    selected: list[str] = []
+    for raw in volume_names:
+        name = raw.strip()
+        if not name:
+            continue
+        if name in FORBIDDEN_COMPOSE_VOLUMES:
+            continue
+        if name in allowed and name not in selected:
+            selected.append(name)
+    for item in selected:
+        if item in FORBIDDEN_COMPOSE_VOLUMES or "ovtp_ops_pg_data" in item:
+            raise AssertionError(f"Garde-fou violé : volume protégé détecté ({item})")
+    return selected
+
+
+def reset_unleash_compose_volumes(*, timeout_s: int = 30) -> list[str]:
+    """Réinitialise uniquement les volumes SQLite Unleash Compose sans toucher `ovtp_ops_pg_data`."""
+    vol_ls = subprocess.run(
+        ["docker", "volume", "ls", "--format", "{{.Name}}"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if vol_ls.returncode != 0:
+        raise RuntimeError(f"Impossible de lister les volumes Docker (--reset-compose) : {vol_ls.stderr.strip()}")
+    existing = [ln.strip() for ln in vol_ls.stdout.splitlines() if ln.strip()]
+    pg_present_before = "ovtp_ops_pg_data" in existing
+    targets = filter_resettable_unleash_volumes(existing)
+
+    compose_files = [
+        REPO_ROOT / "deploy" / "web" / "compose.ovtp-ops.yaml",
+        REPO_ROOT / "deploy" / "web" / "compose.ovtp-ops.tenants.yaml",
+    ]
+    for cf in compose_files:
+        if cf.is_file():
+            subprocess.run(
+                ["docker", "compose", "-f", str(cf), "stop"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=True,
+            )
+            subprocess.run(
+                ["docker", "compose", "-f", str(cf), "rm", "-f"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=True,
+            )
+
+    removed: list[str] = []
+    for vol in targets:
+        if vol in FORBIDDEN_COMPOSE_VOLUMES or vol not in ALLOWED_UNLEASH_COMPOSE_VOLUMES:
+            raise AssertionError(f"Refus de suppression d'un volume non autorisé : {vol}")
+        subprocess.run(["docker", "volume", "rm", vol], capture_output=True, text=True, timeout=timeout_s, check=True)
+        removed.append(vol)
+
+    vol_after = subprocess.run(
+        ["docker", "volume", "ls", "--format", "{{.Name}}"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=True,
+    )
+    after_set = {ln.strip() for ln in vol_after.stdout.splitlines() if ln.strip()}
+    if pg_present_before and "ovtp_ops_pg_data" not in after_set:
+        raise AssertionError("Alerte critique : ovtp_ops_pg_data absent après reset !")
+
+    for cf in compose_files:
+        if cf.is_file():
+            subprocess.run(
+                ["docker", "compose", "-f", str(cf), "up", "-d", "--wait"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=max(timeout_s, 90),
+                check=True,
+            )
+    print(f"[RESET-COMPOSE OK] Volumes Unleash réinitialisés={removed}; ovtp_ops_pg_data préservé={pg_present_before}.")
+    return removed
+
+
+def cleanup_stale_demo_roots(base_tmp: Path = Path("/tmp"), max_age_seconds: int = 3600) -> int:
+    """Purge les anciens dossiers temporaires `/tmp/unleash-demos-*` périmés avant amorçage."""
+    removed = 0
+    now = time.time()
+    for candidate in base_tmp.glob("unleash-demos-*"):
+        if not candidate.is_dir():
+            continue
+        try:
+            age = now - candidate.stat().st_mtime
+            if age >= max_age_seconds:
+                shutil.rmtree(candidate, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def load_real_llm_keys() -> dict[str, str]:
@@ -867,6 +991,113 @@ def build_hell_22_step_workflow_doc() -> dict[str, Any]:
     }
 
 
+def build_hell_26_step_workflow_doc() -> dict[str, Any]:
+    """Construit la « Config de l'Enfer » 26 étapes (`sequence`, `parallel` 4 branches, `for_each`, `choice`, garde)."""
+    branch_finops = {
+        "id": "branche_finops_v2",
+        "kind": "sequence",
+        "steps": [
+            action_node("step_04_plafonds_globaux", "demo.data.observe", 1, "Contrôle plafonds globaux"),
+            action_node("step_05_quotas_projets", "demo.data.observe", 1, "Contrôle quotas projets"),
+            action_node("step_06_derive_couts", "demo.data.reconcile", 1, "Rapprochement dérives coûts"),
+            action_node("step_07_journal_ecarts_v2", "demo.data.observe", 1, "Journalisation écarts FinOps"),
+        ],
+    }
+    branch_securite = {
+        "id": "branche_securite_v2",
+        "kind": "sequence",
+        "steps": [
+            action_node("step_08_isolation_tenants", "demo.data.observe", 1, "Contrôle isolation multi-org"),
+            action_node("step_09_audit_secrets", "demo.data.observe", 1, "Vérification zéro secret en clair"),
+            action_node("step_10_signatures_guardport", "demo.data.observe", 1, "Validation signatures GuardPort"),
+            action_node("step_11_matrice_egress", "demo.data.observe", 1, "Contrôle allowlist egress"),
+        ],
+    }
+    branch_registres = {
+        "id": "branche_registres_v2",
+        "kind": "sequence",
+        "steps": [
+            action_node("step_12_inventaire_skills_v2", "demo.data.observe", 1, "Inventaire skills signés"),
+            action_node("step_13_contrats_hierarchie", "demo.data.observe", 1, "Validation contrats N+2/N+1/N"),
+            action_node("step_14_coherence_git", "demo.data.observe", 1, "Cohérence Git worktrees"),
+            action_node("step_15_index_knowledge_v2", "demo.data.observe", 1, "Contrôle index connaissances"),
+        ],
+    }
+    branch_agents_outils = {
+        "id": "branche_agents_outils_v2",
+        "kind": "sequence",
+        "steps": [
+            action_node("step_16_outil_parse_csv", "demo.data.reconcile", 1, "Outil réconciliation lots CSV"),
+            action_node("step_17_sous_agent_n1", "demo.data.observe", 1, "Sous-agent N+1 consolidation"),
+            action_node("step_18_sous_agent_n0", "demo.data.observe", 1, "Sous-agent N contrôle terrain"),
+            action_node("step_19_preuve_terminale", "demo.data.observe", 1, "Collecte preuves d'exécution"),
+        ],
+    }
+    return {
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "pipeline_conformite_enfer_26",
+        "version": 1,
+        "name": "Pipeline Conformité & Réconciliation Multi-Zones (26 étapes)",
+        "description": "Config de l'Enfer v1.2 à 26 étapes : 4 branches parallèles, boucle for_each, branchement conditionnel choice, outils, sous-agents et point de contrôle.",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": 120,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 4,
+        },
+        "body": {
+            "id": "root_config_enfer_26",
+            "kind": "sequence",
+            "steps": [
+                action_node("step_01_init_contexte_v2", "demo.data.observe", 1, "Initialisation contexte immuable"),
+                action_node("step_02_chargement_referentiel", "demo.data.observe", 1, "Chargement référentiel DORA"),
+                action_node("step_03_preaudit_guardport", "demo.data.observe", 1, "Pré-vérification politiques actives"),
+                {
+                    "id": "par_quatre_zones",
+                    "kind": "parallel",
+                    "join": "all",
+                    "branches": [branch_finops, branch_securite, branch_registres, branch_agents_outils],
+                },
+                {
+                    "id": "boucle_lots_conformite",
+                    "kind": "for_each",
+                    "items": {"source": "path", "path": "/input/lots"},
+                    "max_items": 25,
+                    "batch_size": 5,
+                    "body": action_node("step_20_verification_lot", "demo.data.observe", 1, "Vérification lot unitaire"),
+                    "after_batch": action_node("step_21_consolidation_lot", "demo.data.observe", 1, "Consolidation lot périodique"),
+                },
+                {
+                    "id": "choix_escalade_garde",
+                    "kind": "choice",
+                    "cases": [
+                        {
+                            "when": {"op": "exists", "path": "/results/step_03_preaudit_guardport"},
+                            "then": {
+                                "id": "seq_cloture_nominale",
+                                "kind": "sequence",
+                                "steps": [
+                                    action_node("step_22_agregation_croisee_v2", "demo.data.reconcile", 1, "Agrégation croisée 4 zones"),
+                                    action_node("step_23_empreinte_sha256", "demo.data.observe", 1, "Contrôle d'intégrité SHA-256"),
+                                    action_node("step_24_checkpoint_validation", "demo.data.observe", 1, "Point de contrôle validation humaine"),
+                                ],
+                            },
+                        }
+                    ],
+                    "otherwise": action_node("step_25_repli_controle_v2", "demo.data.observe", 1, "Branche repli déterministe"),
+                },
+                action_node("step_26_attestation_finale", "demo.data.observe", 1, "Attestation finale & archive ledger"),
+            ],
+        },
+        "completion": {"success_when": {"op": "exists", "path": "/results/step_26_attestation_finale"}},
+    }
+
+
 def canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(jcs_bytes(obj)).hexdigest()
 
@@ -958,6 +1189,11 @@ def seed_demo_sqlite_projections(
             "INSERT INTO connector_accounts(connector_account_id, provider_kind, client_profile, profile_ref, principal_issuer, principal_subject_type, principal_subject_id, tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id, consented_scopes_json, state, revision, created_at_ms, updated_at_ms) "
             "VALUES(?1, 'mcp', 'internal_token', 'mcp://finops-atlas-local', 'unleash-local', 'service', 'mcp-finops-local', 'finops-atlas', ?2, 1, NULL, '[\"read:catalog\",\"read:finops\"]', 'active', 1, ?3, ?3)",
             (conn_id, bind_digest, now_ms),
+        )
+        # Activer les objectifs de démonstration créés en phase de seed pour peupler OverviewSpace
+        con.execute(
+            "UPDATE goals SET state = 'active' WHERE project_id = ?1 AND state = 'draft'",
+            (project_id,),
         )
         con.commit()
         return {"worktreeId": wt_id, "workspaceId": ws_id, "connectorAccountId": conn_id}
@@ -1252,10 +1488,9 @@ def scan_zero_leak(secrets_to_check: list[str]) -> None:
     print(f"[PASS] Contrôle Zero-Leak (INV-052) : {scanned_files} fichiers textes audités, 0 fuite détectée.")
 
 
-def generate_index_md() -> None:
-    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+def _render_demo_rows(entries: list[tuple[str, str, str, str]], *, numbered_prefix: str = "") -> list[str]:
     rows = []
-    for idx, (slug, title, _, promise) in enumerate(CATALOGUE_DEMOS, start=1):
+    for idx, (slug, title, _, promise) in enumerate(entries, start=1):
         d = DEMO_OUTPUT_ROOT / slug
         webm = d / "demo.webm"
         mp4 = d / "demo.mp4"
@@ -1264,23 +1499,37 @@ def generate_index_md() -> None:
         status = "**PASS**" if video.is_file() and video.stat().st_size > 50 * 1024 and len(steps) >= 2 else "**MISSING**"
         size_kib = f"{round(video.stat().st_size / 1024)} KiB" if video.is_file() else "0 KiB"
         vname = video.name if video.is_file() else "demo.webm"
+        code = f"{numbered_prefix}{idx:02d}"
         rows.append(
-            f"| `{idx:02d}` | [{title}](./{slug}/summary.md) | {promise} | [Vidéo](./{slug}/{vname}) ({size_kib}, {len(steps)} captures) | {status} |"
+            f"| `{code}` | [{title}](./{slug}/summary.md) | {promise} | [Vidéo](./{slug}/{vname}) ({size_kib}, {len(steps)} captures) | {status} |"
         )
+    return rows
+
+
+def generate_index_md() -> None:
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    level_rows = _render_demo_rows(LEVEL_CATALOGUE_DEMOS, numbered_prefix="L")
+    promise_rows = _render_demo_rows(CATALOGUE_DEMOS, numbered_prefix="")
 
     lines = [
-        "# OVPT Unleash — Catalogue des Démonstrations E2E Playwright",
+        "# OVPT Unleash — Parcours Progressif & Catalogue des Démonstrations E2E Playwright",
         "",
         f"- **Date de génération** : `{now_iso}`",
         "- **Format vidéo** : `1440×900`, rythme humain `slowMo=550ms`, halo curseur visuel, zéro écran de login sur les parcours nominaux, zéro secret (`INV-052`).",
         "- **Matrice complète des 10 conditions de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
-        "- **Rejeu complet en 1 commande** : `python3 -B tools/e2e/run_demo_suite.py`",
+        "- **Rejeu complet en 1 commande (Reset → Seed → Auth → Record → Export → Zero-Leak)** : `./tools/e2e/run-demo-suite.sh`",
         "",
-        "## Index des 11 Vidéos & Promesses Clientes",
+        "## 1. Parcours Progressif de Prise en Main en 4 Paliers (`L01` → `L04` « Config de l'Enfer » 26 étapes)",
+        "",
+        "| Palier | Démonstration & Dossier | Progression fonctionnelle couverte | Médias & Taille | Statut |",
+        "| :---: | :--- | :--- | :--- | :---: |",
+        *level_rows,
+        "",
+        "## 2. Catalogue Complet des 11 Promesses Clientes (`01` → `11`)",
         "",
         "| # | Démonstration & Dossier | Promesse cliente couverte | Médias & Taille | Statut |",
         "| :---: | :--- | :--- | :--- | :---: |",
-        *rows,
+        *promise_rows,
         "",
     ]
     (DEMO_OUTPUT_ROOT / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
@@ -1289,9 +1538,18 @@ def generate_index_md() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Exécute la suite complète des démos Playwright Unleash.")
     parser.add_argument("--bins-dir", type=Path, default=DEFAULT_BINS_DIR)
-    parser.add_argument("--only", help="Filtre Playwright (-g) pour re-filmer un sous-ensemble (ex: 03-)")
+    parser.add_argument("--only", help="Filtre Playwright (-g) pour re-filmer un sous-ensemble (ex: level-4 ou 03-)")
     parser.add_argument("--skip-build", action="store_true", help="Ne relance pas pnpm build si dist existe")
     parser.add_argument("--skip-playwright", action="store_true", help="Prépare et valide l'environnement/seed/LLMs sans lancer Playwright")
+    parser.add_argument(
+        "--reset-compose",
+        action="store_true",
+        help="Réinitialise uniquement les volumes applicatifs Unleash Compose (jamais ovtp_ops_pg_data)",
+    )
+    parser.add_argument(
+        "--audit-command",
+        help="Exécute une commande personnalisée (ex: capture audit avant/après) au lieu de playwright.demos.config.ts",
+    )
     args = parser.parse_args()
 
     for bin_name in ("unleashd", "unleash", "unleash-process-host"):
@@ -1299,10 +1557,22 @@ def main() -> int:
             raise FileNotFoundError(f"Binaire requis manquant : {args.bins_dir / bin_name}")
 
     DEMO_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    cleaned_roots = cleanup_stale_demo_roots()
+    if cleaned_roots:
+        print(f"[CLEAN OK] {cleaned_roots} ancien(s) dossier(s) temporaire(s) /tmp/unleash-demos-* purgé(s).")
+    if args.reset_compose:
+        reset_unleash_compose_volumes()
+
     llm_keys = load_real_llm_keys()
     dist_dir = sync_and_build_frontend(rebuild=not args.skip_build)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="unleash-demos-", dir="/tmp"))
+    data_dir = tmp_root / "data"
+    if data_dir.exists():
+        shutil.rmtree(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    rdv_dir = tmp_root / "rdv"
+    rdv_dir.mkdir(parents=True, exist_ok=True)
     keyring_accounts: list[str] = []
     daemon: DaemonInstance | None = None
     web: WebServerInstance | None = None
@@ -1317,7 +1587,7 @@ def main() -> int:
         guard = DemoGuardV11Server(leaf_crt, leaf_key, bearer_tok, hmac_tok)
         egress = LocalEgressServer()
 
-        daemon = DaemonInstance(args.bins_dir, tmp_root / "data", tmp_root / "rdv", tmp_root)
+        daemon = DaemonInstance(args.bins_dir, data_dir, rdv_dir, tmp_root)
         ready = daemon.start()
         sock_path = str(ready["socket_path"])
         auth_gen = str(ready["authority_generation"])
@@ -1338,14 +1608,30 @@ def main() -> int:
         _, _, auth = client.request("GET", "/api/v1/auth/status")
         csrf = str(auth["csrf_token"])
 
-        # 1. Dépôts Git & Projets
+        # 1. Dépôts Git & Projets réalistes multi-équipes
         repo1 = tmp_root / "repos" / "finops-atlas"
         repo2 = tmp_root / "repos" / "conformite-securite"
+        repo3 = tmp_root / "repos" / "migration-conformite-cloud"
         create_git_demo_repo(repo1, "OVPT FinOps Atlas")
+        docs_dir1 = repo1 / "docs"
+        docs_dir1.mkdir(parents=True, exist_ok=True)
+        (docs_dir1 / "guide-finops-atlas.md").write_text(
+            "# Guide FinOps Atlas\n\n- Responsable programme : Claire Laurent\n- Architecte sécurité : Marc Delacroix\n- Plafond journalier : 25 USD\n- Politique d'admission globale : 5/50 slots partagés\n",
+            encoding="utf-8",
+        )
+        (docs_dir1 / "referentiel-dora-nis2.md").write_text(
+            "# Référentiel Conformité DORA & NIS2\n\nChaque effet externe critique passe par GuardPort v1.1 (`approval_v1`), intention durable avant exécution et journalisation sans secret.\n",
+            encoding="utf-8",
+        )
+        git_docs_env = {**os.environ, "GIT_AUTHOR_NAME": "Claire Laurent", "GIT_AUTHOR_EMAIL": "claire.laurent@ovpt.local", "GIT_COMMITTER_NAME": "Claire Laurent", "GIT_COMMITTER_EMAIL": "claire.laurent@ovpt.local"}
+        run_checked(["git", "add", "docs"], cwd=repo1, env=git_docs_env)
+        run_checked(["git", "commit", "-m", "docs: add FinOps Atlas and DORA/NIS2 governance guides"], cwd=repo1, env=git_docs_env)
         create_git_demo_repo(repo2, "Plateforme Conformité & Sécurité")
+        create_git_demo_repo(repo3, "Migration Conformité Cloud")
 
         p1 = str(uuid.uuid4())
         p2 = str(uuid.uuid4())
+        p3 = str(uuid.uuid4())
         m1 = str(uuid.uuid4())
         cmd_post(client, csrf, "CreateProject", project_id=p1, aggregate_id=p1, expected_revision=0, payload={"name": "OVPT FinOps Atlas", "weight": 3})
         cmd_post(
@@ -1401,6 +1687,24 @@ def main() -> int:
                 "primary_root_path": str(repo2.resolve()),
                 "sources": [{"kind": "directory", "path_or_uri": str((repo2 / "src").resolve()), "label": "conformite", "read_only": False}],
                 "repositories": [{"repo_id": "conformite-sec", "root_path": str(repo2.resolve()), "default_branch": "main"}],
+                "settings_json": {},
+            },
+        )
+        cmd_post(client, csrf, "CreateProject", project_id=p3, aggregate_id=p3, expected_revision=0, payload={"name": "Migration Conformité Cloud", "weight": 2})
+        cmd_post(
+            client,
+            csrf,
+            "ReviseProject",
+            project_id=p3,
+            aggregate_id=p3,
+            expected_revision=1,
+            payload={
+                "name": "Migration Conformité Cloud",
+                "description": "Traçabilité multi-régions, gouvernance GuardPort et contrôle des coûts.",
+                "weight": 2,
+                "primary_root_path": str(repo3.resolve()),
+                "sources": [{"kind": "directory", "path_or_uri": str((repo3 / "src").resolve()), "label": "migration-cloud", "read_only": False}],
+                "repositories": [{"repo_id": "migration-cloud", "root_path": str(repo3.resolve()), "default_branch": "main"}],
                 "settings_json": {},
             },
         )
@@ -1629,13 +1933,14 @@ def main() -> int:
         )
         print(f"[PASS] Anthropic ({ANTHROPIC_MODEL}) OK.")
 
-        # 6. Workflows (4 paliers : Simple, Intermédiaire, Complet, Complexe 22 étapes) + Run initial
+        # 6. Workflows (5 définitions sur 4 paliers : Simple 3 étapes, Intermédiaire, Complet, Enfer 22 & Config de l'Enfer 26 étapes) + Runs initiaux multi-jalons
         published_digests: dict[str, str] = {}
         for wf_doc, wf_id in (
             (build_simple_workflow_doc(), "audit_quotidien_budgets"),
             (build_intermediate_workflow_doc(), "workflow_intermediaire_factures"),
             (build_complete_workflow_doc(), "workflow_complet_branches"),
             (build_hell_22_step_workflow_doc(), "pipeline_conformite_enfer_22"),
+            (build_hell_26_step_workflow_doc(), "pipeline_conformite_enfer_26"),
         ):
             did = str(uuid.uuid4())
             cmd_post(client, csrf, "CreateWorkflowDraft", project_id=p1, aggregate_id=did, expected_revision=0, payload={"source": {"kind": "text", "text": json.dumps(wf_doc, ensure_ascii=False, indent=2)}})
@@ -1660,6 +1965,20 @@ def main() -> int:
             aggregate_id=complex_draft_id,
             expected_revision=0,
             payload={"source": {"kind": "text", "text": json.dumps(complex_draft_doc, ensure_ascii=False, indent=2)}},
+        )
+
+        # Brouillon éditable dédié pour pipeline_conformite_enfer_26 (Palier 4 Config de l'Enfer)
+        hell_26_draft_id = str(uuid.uuid4())
+        hell_26_draft_doc = build_hell_26_step_workflow_doc()
+        hell_26_draft_doc["workflow_id"] = "pipeline_conformite_enfer_26_edition"
+        cmd_post(
+            client,
+            csrf,
+            "CreateWorkflowDraft",
+            project_id=p1,
+            aggregate_id=hell_26_draft_id,
+            expected_revision=0,
+            payload={"source": {"kind": "text", "text": json.dumps(hell_26_draft_doc, ensure_ascii=False, indent=2)}},
         )
 
         # Politique modèle active sur p1 (pour Demo 05 BudgetAllocationChart) + Objectif projet (Overview)
@@ -1709,8 +2028,22 @@ def main() -> int:
                 "definition_ref": "goal:finops-guardport-v1",
             },
         )
+        goal_id_2 = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateGoal",
+            project_id=p1,
+            aggregate_id=goal_id_2,
+            expected_revision=0,
+            payload={
+                "title": "Industrialiser les contrôles DORA/NIS2 sans dérive budgétaire",
+                "completion_policy": "human",
+                "definition_ref": "goal:dora-nis2-controls",
+            },
+        )
 
-        # Lancer un run sur le workflow simple pour peupler Overview / Timeline / Reports
+        # Lancer plusieurs runs initiaux multi-jalons (Simple, Intermédiaire, Complet) pour alimenter graphiques et tableaux dès l'ouverture
         ev_res = query_post(client, csrf, "SearchEvents", project_id=p1, payload={"aggregate_id": m1, "event_type": "MissionAssigned", "page_size": 5}) or {}
         scope_ref = next(
             (
@@ -1722,25 +2055,30 @@ def main() -> int:
         )
         if not scope_ref:
             raise RuntimeError(f"Impossible de trouver scope_ref dans SearchEvents MissionAssigned: {ev_res}")
-        rid0 = str(uuid.uuid4())
-        cmd_post(
-            client,
-            csrf,
-            "CreateRun",
-            project_id=p1,
-            aggregate_id=rid0,
-            expected_revision=0,
-            payload={
-                "mission_id": m1,
-                "source": {"kind": "workflow_version", "id": "audit_quotidien_budgets", "version": 1, "digest": published_digests["audit_quotidien_budgets"]},
-                "purpose": "operational",
-                "predecessor_run_id": None,
-                "selection_reason": "Exécution initiale de référence FinOps Atlas",
-                "scope_ref": scope_ref,
-            },
-        )
-        cmd_post(client, csrf, "StartRun", project_id=p1, aggregate_id=rid0, expected_revision=1, payload={})
-        time.sleep(2.0)
+        for wf_key, reason_txt in (
+            ("audit_quotidien_budgets", "Jalon J-3 · Contrôle budgets FinOps Atlas"),
+            ("workflow_intermediaire_factures", "Jalon J-1 · Rapprochement factures & tiers"),
+            ("workflow_complet_branches", "Jalon J0 · Audit parallèle FinOps & GuardPort"),
+        ):
+            rid_seed = str(uuid.uuid4())
+            cmd_post(
+                client,
+                csrf,
+                "CreateRun",
+                project_id=p1,
+                aggregate_id=rid_seed,
+                expected_revision=0,
+                payload={
+                    "mission_id": m1,
+                    "source": {"kind": "workflow_version", "id": wf_key, "version": 1, "digest": published_digests[wf_key]},
+                    "purpose": "operational",
+                    "predecessor_run_id": None,
+                    "selection_reason": reason_txt,
+                    "scope_ref": scope_ref,
+                },
+            )
+            cmd_post(client, csrf, "StartRun", project_id=p1, aggregate_id=rid_seed, expected_revision=1, payload={})
+        time.sleep(2.5)
 
         # 7. Knowledge, Discovery, Skill, Role, Report Snapshots (2 pour comparer)
         cmd_post(client, csrf, "RebuildIndex", project_id=p1, aggregate_id=p1, expected_revision=0, payload={})
@@ -2157,7 +2495,27 @@ def main() -> int:
             return tid
 
         spawn_live_pty()
-        # 9. Pre-auth OIDC Demo 10 (:17434 / :17435)
+        # 9. Pre-auth Playwright storageState (session locale + OIDC Demo 10 / Level 3)
+        st_main = tmp_root / "storage-main.json"
+        st_main.write_text(
+            json.dumps(
+                {
+                    "cookies": [],
+                    "origins": [
+                        {
+                            "origin": base_url,
+                            "localStorage": [
+                                {"name": "unleash.theme", "value": "light"},
+                                {"name": "unleash.locale", "value": "fr"},
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(st_main, 0o600)
+
         st_a, st_b, st_v, viewer_url, prepare_viewer_fn = export_oidc_storage_state(tmp_root)
         ctrl = DemoControlServer(guard, spawn_live_pty, prepare_viewer_fn)
 
@@ -2171,6 +2529,7 @@ def main() -> int:
             "ollamaEndpoint": "http://127.0.0.1:11434/",
             "projectName": "OVPT FinOps Atlas",
             "secondProjectName": "Plateforme Conformité & Sécurité",
+            "thirdProjectName": "Migration Conformité Cloud",
             "workspacePath": str(repo1.resolve()),
             "openaiProfileRef": openai_pid,
             "openaiModel": OPENAI_MODEL,
@@ -2178,10 +2537,12 @@ def main() -> int:
             "anthropicModel": ANTHROPIC_MODEL,
             "ollamaModel": OLLAMA_MODEL,
             "complexDraftId": complex_draft_id,
+            "hell26DraftId": hell_26_draft_id,
             "pauseRunId": pause_run_id,
             "allowedDocsDir": str(allowed_docs_dir.resolve()),
             "reconcileAutoEntry": "auto.reconcile.finops",
             "authMode": "none",
+            "mainStorageState": str(st_main),
         }
         if st_a:
             manifest["secondaryStorageA"] = str(st_a)
@@ -2195,6 +2556,16 @@ def main() -> int:
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[SEED OK] Environnement de démo prêt sur {base_url}.")
 
+        if args.audit_command:
+            audit_env = load_bench_env()
+            audit_env["PNPM_STORE_DIR"] = str(PNPM_STORE_DIR)
+            audit_env["UNLEASH_DEMO_BASE_URL"] = base_url
+            audit_env["UNLEASH_DEMO_MANIFEST"] = str(manifest_path)
+            audit_env["UNLEASH_DEMO_OUTPUT_DIR"] = str(DEMO_OUTPUT_ROOT)
+            run_checked(["/bin/bash", "-lc", args.audit_command], cwd=CACHE_GUI_ROOT, env=audit_env, timeout=900)
+            print("[AUDIT OK] Capture UX exécutée avec succès.")
+            return 0
+
         if args.skip_playwright:
             print("[SKIP] --skip-playwright actif, arrêt après preflight et seed.")
             return 0
@@ -2203,6 +2574,7 @@ def main() -> int:
         pw_env["PNPM_STORE_DIR"] = str(PNPM_STORE_DIR)
         pw_env["UNLEASH_DEMO_BASE_URL"] = base_url
         pw_env["UNLEASH_DEMO_MANIFEST"] = str(manifest_path)
+        pw_env["UNLEASH_DEMO_STORAGE_STATE"] = str(st_main)
         pw_env["UNLEASH_DEMO_OUTPUT_DIR"] = str(DEMO_OUTPUT_ROOT)
         pw_env["UNLEASH_DEMO_TMP_DIR"] = str(tmp_root / "pw-results")
         pw_env["UNLEASH_DEMO_SLOW_MO"] = "550"

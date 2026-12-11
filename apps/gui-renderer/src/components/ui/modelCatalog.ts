@@ -505,6 +505,15 @@ export function estimateModelUsdPerMillion(
       };
     }
   }
+  if (/gpt-4o-mini/i.test(lower)) {
+    return { input: 0.15, output: 0.6, estimated: true };
+  }
+  if (/gpt-4o\b/i.test(lower)) {
+    return { input: 2.5, output: 10.0, estimated: true };
+  }
+  if (/claude-haiku/i.test(lower)) {
+    return { input: 0.8, output: 4.0, estimated: true };
+  }
   if (/mini|lite|flash|haiku|luna|small/i.test(lower)) {
     return { input: 0.3, output: 1.2, estimated: true };
   }

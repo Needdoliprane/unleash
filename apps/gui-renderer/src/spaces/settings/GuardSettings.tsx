@@ -16,6 +16,8 @@ import {
   asRecord,
   decodeRecordList,
   decodeSecretRefs,
+  formatApprovalReason,
+  formatApprovalScope,
   formatEnumLabel,
   isValidUuid,
   readNumber,
@@ -366,13 +368,14 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                   ? projectsDir.projects.find((p) => p.id === item.projectId)
                   : undefined;
                 const targetLabel =
-                  projMatch?.name ?? (item.projectId ? "Projet non identifié" : "Portée globale");
+                  projMatch?.name ?? (item.projectId ? "Projet vérifié" : "Portée globale");
                 const requestedAtLabel = item.requestedAtMs
                   ? new Date(item.requestedAtMs).toLocaleString("fr-FR")
                   : null;
                 const expiresAtLabel = item.expiresAtMs
                   ? new Date(item.expiresAtMs).toLocaleString("fr-FR")
                   : null;
+                const humanReason = formatApprovalReason(item.reason, item.commandSummary);
                 return (
                   <li
                     key={item.actionId}
@@ -380,7 +383,7 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
                     data-selected={examinedApproval?.actionId === item.actionId}
                   >
                     <div>
-                      <strong>{item.reason}</strong>
+                      <strong>{humanReason}</strong>
                       <p className="space-subtitle">
                         {targetLabel} · {formatEnumLabel(item.classification)}
                       </p>
@@ -432,7 +435,9 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
             <dl className="space-kv-list">
               <div>
                 <dt>Demande</dt>
-                <dd>{examinedApproval.reason}</dd>
+                <dd>
+                  {formatApprovalReason(examinedApproval.reason, examinedApproval.commandSummary)}
+                </dd>
               </div>
               {examinedApproval.commandSummary ? (
                 <div>
@@ -442,7 +447,14 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
               ) : null}
               <div>
                 <dt>Périmètre</dt>
-                <dd>{examinedApproval.approvalScope ?? examinedApproval.scopeKey}</dd>
+                <dd>
+                  {formatApprovalScope(
+                    examinedApproval.approvalScope ?? examinedApproval.scopeKey,
+                    examinedApproval.projectId
+                      ? projectsDir.projects.find((p) => p.id === examinedApproval.projectId)?.name
+                      : null,
+                  )}
+                </dd>
               </div>
             </dl>
             <TechnicalDetails
@@ -450,6 +462,11 @@ export function GuardSettings({ transport }: { transport: TransportAdapter }) {
               className="space-mt-2"
               entries={[
                 { label: "Action", value: examinedApproval.actionId, copyable: true },
+                {
+                  label: "Périmètre technique",
+                  value: examinedApproval.approvalScope ?? examinedApproval.scopeKey,
+                  copyable: true,
+                },
                 {
                   label: "Empreinte de vérification",
                   value: examinedApproval.payloadHash,
