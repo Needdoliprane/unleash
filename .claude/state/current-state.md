@@ -132,12 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0031-quick-test-pack-and-k8s-e2e — Quick Test Pack Local Multi-Entreprises (`INV-032`), Provisionnement Keycloak 18 comptes (Local/DEV/QA), `QUICK_TEST.local.md` & Campagne E2E Complète — En cours
-
-[Fiche](goals/g0031-quick-test-pack-and-k8s-e2e/goal.md) · [Journal](goals/g0031-quick-test-pack-and-k8s-e2e/journal.md)
-
-| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
-| --- | --- | --- |
-| Phase 4 (Campagnes E2E Local/DEV/QA + Playwright + clôture) | Suites E2E complètes + Playwright live Local/DEV/QA 100 % PASS, dossier `0 errors`, fusion `dev` & push `origin/dev` | Agent généraliste (`goal/g0031-quick-test-pack-and-k8s-e2e`) |
-
 ## Travaux à venir
