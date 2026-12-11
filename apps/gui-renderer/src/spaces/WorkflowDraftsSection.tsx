@@ -1054,7 +1054,7 @@ export function WorkflowDraftsSection({
             </p>
           ) : null}
           {stage === "graph" ? (
-            <div className="space-actions">
+            <div className="space-actions workflow-draft-title-row">
               {typeof definition?.name === "string" ? (
                 <label className="space-field">
                   <span>Titre du workflow</span>

@@ -414,9 +414,13 @@ export class DemoSession {
       }
     }
 
+    const normalizedSpecFile = opts.specFile.replace(
+      /^(?:apps\/gui-renderer\/)?(?:e2e\/demos\/)?/,
+      "",
+    );
     const replayCmd =
       `pnpm --dir /Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer ` +
-      `exec playwright test -c playwright.demos.config.ts e2e/demos/${opts.specFile}`;
+      `exec playwright test -c playwright.demos.config.ts e2e/demos/${normalizedSpecFile}`;
     const sizeKiB = Math.round(stat.size / 1024);
     const mdLines = [
       `# ${opts.title}`,

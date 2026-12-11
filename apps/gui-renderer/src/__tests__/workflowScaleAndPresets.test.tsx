@@ -11,6 +11,8 @@ import {
   summarizeWorkflowScale,
 } from "../components/workflows/workflowTierPresets";
 import type { CommandReceipt, GuiCommandInput, QueryResponse } from "../ipc/types";
+import { ConnectorsSpace } from "../spaces/ConnectorsSpace";
+import { KnowledgeSpace } from "../spaces/KnowledgeSpace";
 import { OverviewSpace } from "../spaces/OverviewSpace";
 import { SettingsSpace } from "../spaces/SettingsSpace";
 import { WorkflowDraftsSection } from "../spaces/WorkflowDraftsSection";
@@ -116,18 +118,20 @@ describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) &
     expect(summary).toHaveTextContent("26 actions");
     expect(summary).toHaveTextContent("4 (1 bloc)");
 
-    // Tout déplier / Tout replier
+    // Tout déplier / Tout replier (vérifie aussi la visibilité DOM effective du corps de chaque étape)
     await user.click(screen.getByTestId("workflow-expand-all"));
     const firstRow = screen.getByTestId("workbench-step-row-step_01_init_contexte_v2");
     expect(within(firstRow).getByTestId("step-toggle-step_01_init_contexte_v2")).toHaveAttribute(
       "aria-expanded",
       "true",
     );
+    expect(within(firstRow).getByText("Emplacement")).toBeVisible();
     await user.click(screen.getByTestId("workflow-collapse-all"));
     expect(within(firstRow).getByTestId("step-toggle-step_01_init_contexte_v2")).toHaveAttribute(
       "aria-expanded",
       "false",
     );
+    expect(within(firstRow).getByText("Emplacement")).not.toBeVisible();
 
     // Recherche & filtre par type
     await user.click(screen.getByTestId("workflow-filter-loop"));
@@ -358,5 +362,111 @@ describe("Mission B — Non-régression GuardSettings (zéro UUID façade) & Ove
         screen.queryByRole("region", { name: "Démarrer en 3 étapes" }),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("remplace mcp/create/chemins bruts par des libellés humains et agrège les politiques projet dans BudgetSettings", async () => {
+    const connTransport = new FixtureTransport({
+      queries: {
+        ListConnectorAccounts: () =>
+          okQuery([
+            {
+              account_id: PROFILE_A,
+              provider: "mcp",
+              status: "connected",
+              consented_scopes: ["read:metadata"],
+              client_profile: "ovpt_official",
+              profile_ref: "mcp-local",
+              secret_ref_id: PROFILE_B,
+            },
+          ]),
+        GetSecretReferenceStatus: () => okQuery([]),
+        ListAssignments: () => okQuery([]),
+      },
+    });
+    const { unmount } = render(
+      <ConnectorsSpace
+        transport={connTransport}
+        projectId={PROJECT_ID}
+        projectName="OVPT FinOps Atlas"
+      />,
+    );
+    const mcpMatches = await screen.findAllByText("Serveur MCP");
+    expect(mcpMatches.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/OVPT FinOps Atlas/)).toBeVisible();
+    expect(screen.queryByText(/^mcp$/)).not.toBeInTheDocument();
+    unmount();
+
+    const knowTransport = new FixtureTransport({
+      queries: {
+        ListProjects: () => okQuery([{ project_id: PROJECT_ID, name: "OVPT FinOps Atlas" }]),
+        SearchKnowledge: () =>
+          okQuery({
+            entries: [
+              {
+                entry_id: APPROVAL_ID,
+                title: "create",
+                kind: "decision",
+                freshness: "fresh",
+                provenance: { source_kind: "discovery_receipt", source_ref: "dec:1" },
+              },
+              {
+                entry_id: REPORT_ID,
+                title: "/private/tmp/unleash-demos-xyz/repos/finops-atlas",
+                kind: "artifact",
+                freshness: "fresh",
+                provenance: { source_kind: "artifact", source_ref: "git:HEAD" },
+              },
+            ],
+            freshness_status: "fresh",
+            coverage_status: "complete",
+          }),
+        ListWorktrees: () => okQuery([]),
+      },
+    });
+    const knowRender = render(<KnowledgeSpace transport={knowTransport} />);
+    expect(await screen.findByText("Décision de création consignée")).toBeVisible();
+    expect(screen.getByText("Dépôt local · finops-atlas")).toBeVisible();
+    expect(screen.queryByText(/^create$/)).not.toBeInTheDocument();
+    knowRender.unmount();
+
+    const settingsTransport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: () =>
+          okQuery({ authority_generation: PROFILE_A, revision: 1, mode: "normal" }),
+        ReadSettings: ({ payload }) =>
+          okQuery({
+            revision: 2,
+            execution_pool: {
+              max_active_executions: 5,
+              control_reserve_mode: "soft",
+              control_reserved_units: 1,
+              control_burst_limit: 2,
+              checkpoint_escalation_s: 30,
+              project_weight: 1,
+            },
+            retention_policy: { policy_version: "unleash.retention.default.v1" },
+            model_policy_versions:
+              payload.scope_kind === "project" ? [{ policy_id: "policy.finops.atlas" }] : [],
+          }),
+        ListProviderProfiles: () => okQuery({ profiles: [] }),
+      },
+    });
+    render(
+      <SettingsSpace
+        transport={settingsTransport}
+        activeProject={PROJECT_ID}
+        initialSubView="budgets"
+      />,
+    );
+    expect(await screen.findByText("1 politique active")).toBeVisible();
+  });
+
+  it("tous les presets 1-clic sont autonomes (aucun demo.data.reconcile sans CSV ni champ safe_to_continue absent)", () => {
+    for (const preset of WORKFLOW_TIER_PRESETS) {
+      const doc = buildWorkflowTierDocument(preset);
+      const raw = JSON.stringify(doc);
+      expect(raw).not.toContain("demo.data.reconcile");
+      expect(raw).not.toContain("safe_to_continue");
+    }
   });
 });

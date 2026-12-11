@@ -47,6 +47,20 @@ const kindOptions = [
   ...Object.entries(kindLabels).map(([value, label]) => ({ value, label })),
 ];
 
+function knowledgeDisplayTitle(title: string, sourceKind: string | null): string {
+  const trimmed = title.trim();
+  if (sourceKind === "discovery_receipt") {
+    if (trimmed === "create") return "Décision de création consignée";
+    if (trimmed === "reuse") return "Décision de réutilisation consignée";
+    return "Décision de découverte consignée";
+  }
+  if (trimmed.startsWith("/")) {
+    const base = trimmed.split("/").filter(Boolean).at(-1);
+    if (base) return `Dépôt local · ${base}`;
+  }
+  return trimmed || "Entrée sans titre";
+}
+
 function decodeKnowledge(value: unknown) {
   const page = asOptionalRecord(value);
   return {
@@ -270,7 +284,9 @@ export function KnowledgeSpace({
                         <li key={entry.id}>
                           <div className="catalog-row">
                             <div className="catalog-row-name">
-                              <strong>{entry.title}</strong>
+                              <strong>
+                                {knowledgeDisplayTitle(entry.title, entry.sourceKind)}
+                              </strong>
                               <span className="catalog-caption">
                                 {kindLabels[entry.kind] ?? entry.kind}
                               </span>
@@ -296,6 +312,9 @@ export function KnowledgeSpace({
                             <CatalogMeta
                               rows={[
                                 ["Source", entry.source],
+                                ...(entry.title.startsWith("/") && entry.title !== entry.source
+                                  ? ([["Chemin complet", entry.title]] as [string, string][])
+                                  : []),
                                 ["Type de source", entry.sourceKind],
                                 [
                                   "Observée le",

@@ -178,6 +178,25 @@ def reset_unleash_compose_volumes(*, timeout_s: int = 30) -> list[str]:
         if vol in FORBIDDEN_COMPOSE_VOLUMES or vol not in ALLOWED_UNLEASH_COMPOSE_VOLUMES:
             raise AssertionError(f"Refus de suppression d'un volume non autorisé : {vol}")
         subprocess.run(["docker", "volume", "rm", vol], capture_output=True, text=True, timeout=timeout_s, check=True)
+        subprocess.run(["docker", "volume", "create", vol], capture_output=True, text=True, timeout=timeout_s, check=True)
+        # Ré-amorce les sous-répertoires 0700 uid/gid 1000:1000 requis par `read_only: true` sur unleashd.
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{vol}:/target",
+                "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+                "sh",
+                "-c",
+                "mkdir -p /target/data /target/home /target/config /target/state && chown -R 1000:1000 /target && chmod 0700 /target /target/data /target/home /target/config /target/state",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=True,
+        )
         removed.append(vol)
 
     vol_after = subprocess.run(
@@ -826,8 +845,8 @@ def build_intermediate_workflow_doc() -> dict[str, Any]:
                     "kind": "choice",
                     "cases": [
                         {
-                            "when": {"op": "eq", "path": "/results/step_i1_ingest/outputs/safe_to_continue", "value": True},
-                            "then": action_node("step_i3_reconcile", "demo.data.reconcile", 1, "Rapprochement comptable vérifié"),
+                            "when": {"op": "eq", "path": "/results/step_i1_ingest/status", "value": "succeeded"},
+                            "then": action_node("step_i3_reconcile", "demo.data.observe", 1, "Rapprochement comptable vérifié"),
                         }
                     ],
                     "otherwise": action_node("step_i3_hold", "demo.data.observe", 1, "Mise en attente anomalie facture"),
@@ -873,7 +892,7 @@ def build_complete_workflow_doc() -> dict[str, Any]:
                             "kind": "sequence",
                             "steps": [
                                 action_node("step_c2a_quotas", "demo.data.observe", 1, "Contrôle quotas tokens"),
-                                action_node("step_c2b_plafond", "demo.data.reconcile", 1, "Vérification plafond quotidien"),
+                                action_node("step_c2b_plafond", "demo.data.observe", 1, "Vérification plafond quotidien"),
                             ],
                         },
                         {
@@ -891,8 +910,8 @@ def build_complete_workflow_doc() -> dict[str, Any]:
                     "kind": "choice",
                     "cases": [
                         {
-                            "when": {"op": "eq", "path": "/results/step_c1_init/outputs/safe_to_continue", "value": True},
-                            "then": action_node("step_c4_ok", "demo.data.reconcile", 1, "Validation finale consolidée"),
+                            "when": {"op": "eq", "path": "/results/step_c1_init/status", "value": "succeeded"},
+                            "then": action_node("step_c4_ok", "demo.data.observe", 1, "Validation finale consolidée"),
                         }
                     ],
                     "otherwise": action_node("step_c4_alert", "demo.data.observe", 1, "Escalade contrôle complémentaire"),
@@ -999,7 +1018,7 @@ def build_hell_26_step_workflow_doc() -> dict[str, Any]:
         "steps": [
             action_node("step_04_plafonds_globaux", "demo.data.observe", 1, "Contrôle plafonds globaux"),
             action_node("step_05_quotas_projets", "demo.data.observe", 1, "Contrôle quotas projets"),
-            action_node("step_06_derive_couts", "demo.data.reconcile", 1, "Rapprochement dérives coûts"),
+            action_node("step_06_derive_couts", "demo.data.observe", 1, "Rapprochement dérives coûts"),
             action_node("step_07_journal_ecarts_v2", "demo.data.observe", 1, "Journalisation écarts FinOps"),
         ],
     }
@@ -1027,7 +1046,7 @@ def build_hell_26_step_workflow_doc() -> dict[str, Any]:
         "id": "branche_agents_outils_v2",
         "kind": "sequence",
         "steps": [
-            action_node("step_16_outil_parse_csv", "demo.data.reconcile", 1, "Outil réconciliation lots CSV"),
+            action_node("step_16_outil_parse_csv", "demo.data.observe", 1, "Outil réconciliation lots CSV"),
             action_node("step_17_sous_agent_n1", "demo.data.observe", 1, "Sous-agent N+1 consolidation"),
             action_node("step_18_sous_agent_n0", "demo.data.observe", 1, "Sous-agent N contrôle terrain"),
             action_node("step_19_preuve_terminale", "demo.data.observe", 1, "Collecte preuves d'exécution"),
@@ -1082,7 +1101,7 @@ def build_hell_26_step_workflow_doc() -> dict[str, Any]:
                                 "id": "seq_cloture_nominale",
                                 "kind": "sequence",
                                 "steps": [
-                                    action_node("step_22_agregation_croisee_v2", "demo.data.reconcile", 1, "Agrégation croisée 4 zones"),
+                                    action_node("step_22_agregation_croisee_v2", "demo.data.observe", 1, "Agrégation croisée 4 zones"),
                                     action_node("step_23_empreinte_sha256", "demo.data.observe", 1, "Contrôle d'intégrité SHA-256"),
                                     action_node("step_24_checkpoint_validation", "demo.data.observe", 1, "Point de contrôle validation humaine"),
                                 ],

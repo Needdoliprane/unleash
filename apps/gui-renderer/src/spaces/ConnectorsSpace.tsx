@@ -8,7 +8,7 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import "./explorationV2.css";
 import {
   ConnectorSetup,
-  PROVIDER_DISPLAY,
+  connectorProviderLabel,
   scopeLabels as permissionLabels,
   type ConnectorAccount,
 } from "./ConnectorSetup";
@@ -130,9 +130,11 @@ function ConnectionStatus({ status, scopes = [] }: { status: string; scopes?: re
 export function ConnectorsSpace({
   transport,
   projectId,
+  projectName: explicitProjectName = null,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
+  projectName?: string | null;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -141,7 +143,7 @@ export function ConnectorsSpace({
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const projectsDir = useProjectDirectory(transport, projectId, attempt, projectId === undefined);
   const activeProject = projectId ?? projectsDir.selectedProjectId;
-  const projectName = projectsDir.selectedProject?.name ?? null;
+  const projectName = explicitProjectName ?? projectsDir.selectedProject?.name ?? null;
 
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const assignReq = useMemo<GuiQueryInput | null>(
@@ -199,7 +201,7 @@ export function ConnectorsSpace({
   const assignments = assignmentsRead.state === "ready" ? assignmentsRead.data : [];
   const validAccountTarget = selectedAccount && accountsRead.state === "ready" && !busy;
   const selectedName = selectedAccount
-    ? (PROVIDER_DISPLAY[selectedAccount.provider] ?? "Compte documentaire")
+    ? connectorProviderLabel(selectedAccount.provider)
     : "Compte documentaire";
 
   return (
@@ -242,7 +244,7 @@ export function ConnectorsSpace({
                         setSelectedAccountId(account.id);
                       }}
                     >
-                      <strong>{PROVIDER_DISPLAY[account.provider] ?? account.provider}</strong>
+                      <strong>{connectorProviderLabel(account.provider)}</strong>
                       <ConnectionStatus status={account.status} scopes={account.consentedScopes} />
                     </Button>
                     {account.consentedScopes.length > 0 ? (

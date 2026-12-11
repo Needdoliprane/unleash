@@ -45,11 +45,13 @@ type SettingsView =
 
 export function SettingsSpace({
   transport,
+  activeProject = null,
   initialSubView = "profiles",
   providerWizardRequest,
   onMutation,
 }: {
   transport: TransportAdapter;
+  activeProject?: string | null;
   initialSubView?: SettingsView;
   providerWizardRequest?: number;
   onMutation?: () => void;
@@ -129,7 +131,7 @@ export function SettingsSpace({
         </TabPanel>
 
         <TabPanel id="capacity" className="settings-tabpanel">
-          <BudgetSettings transport={transport} />
+          <BudgetSettings transport={transport} projectId={activeProject} />
         </TabPanel>
 
         <TabPanel id="system" className="settings-tabpanel space-stack">

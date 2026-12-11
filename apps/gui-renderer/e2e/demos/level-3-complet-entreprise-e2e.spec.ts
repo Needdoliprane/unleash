@@ -139,7 +139,7 @@ test.describe("Palier 3 — Chaîne complète Entreprise E2E (N+2/N+1/N, 5/50, m
         deploymentMode: "Multi-instances isolées (:17434 / :17435) + daemon hôte",
         authProfile: "none + OIDC pré-authentifié",
         modelsUsed: ["Déterministe + gouvernance"],
-        specFile: "apps/gui-renderer/e2e/demos/level-3-complet-entreprise-e2e.spec.ts",
+        specFile: "level-3-complet-entreprise-e2e.spec.ts",
       });
     }
   });

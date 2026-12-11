@@ -140,6 +140,18 @@
   margin-block: var(--space-3);
 }
 
+.workflow-draft-title-row {
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-block: var(--space-3);
+}
+
+.workflow-draft-title-row .space-field {
+  flex: 1 1 20rem;
+  max-width: 34rem;
+  min-width: 0;
+}
+
 .workflow-editor {
   margin-block-start: var(--space-4);
 }

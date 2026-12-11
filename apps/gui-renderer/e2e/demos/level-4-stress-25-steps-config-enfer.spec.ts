@@ -186,7 +186,7 @@ test.describe("Palier 4 — Stress « Config de l’Enfer » 26 étapes (navigat
         deploymentMode: "Binaire hôte unifié (replay + IA assistée)",
         authProfile: "none",
         modelsUsed: [manifest.openaiModel],
-        specFile: "apps/gui-renderer/e2e/demos/level-4-stress-25-steps-config-enfer.spec.ts",
+        specFile: "level-4-stress-25-steps-config-enfer.spec.ts",
       });
     }
   });

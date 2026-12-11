@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { BudgetAllocationChart } from "../../components/charts/BudgetAllocationChart";
 import { CapacityGaugeChart } from "../../components/charts/CapacityGaugeChart";
 import { ModelCostComparisonChart } from "../../components/charts/ModelCostComparisonChart";
 import { TechnicalDetails } from "../../components/ui/TechnicalDetails";
 import { profilePage } from "../../ipc/providerProfileViews";
-import type { TransportAdapter } from "../../ipc/types";
+import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
 import { useIpcRead } from "../../ipc/useIpcRead";
 import { usdToMicros } from "../../ipc/usdAmount";
 import { CommandFeedbackBox, QueryStateView, isValidUuid, useSpaceCommand } from "../shared";
@@ -21,7 +21,13 @@ function decodeProfiles(value: unknown) {
   return profilePage(value).profiles;
 }
 
-export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
+export function BudgetSettings({
+  transport,
+  projectId = null,
+}: {
+  transport: TransportAdapter;
+  projectId?: string | null;
+}) {
   const [attempt, setAttempt] = useState(0);
   const [poolText, setPoolText] = useState<string | null>(null);
   const [budgetText, setBudgetText] = useState("");
@@ -42,6 +48,20 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
     decodeSettings,
     attempt,
   );
+  const projectSettingsReq = useMemo<GuiQueryInput | null>(
+    () =>
+      projectId && projectId.trim().length > 0
+        ? { project_id: projectId, payload: { scope_kind: "project", scope_id: projectId } }
+        : null,
+    [projectId],
+  );
+  const projectSettingsRead = useIpcRead(
+    transport,
+    "ReadSettings",
+    projectSettingsReq,
+    decodeSettings,
+    attempt,
+  );
   const profilesRead = useIpcRead(
     transport,
     "ListProviderProfiles",
@@ -50,6 +70,9 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
     attempt,
   );
   const settings = settingsRead.state === "ready" ? settingsRead.data : null;
+  const projectPolicyCount =
+    projectSettingsRead.state === "ready" ? projectSettingsRead.data.modelPolicyVersionsCount : 0;
+  const totalModelPolicyCount = (settings?.modelPolicyVersionsCount ?? 0) + projectPolicyCount;
   const generation = daemon.state === "ready" ? daemon.data.authorityGeneration : null;
   const authorityReady = generation !== null && isValidUuid(generation);
   const limitText = poolText ?? String(settings?.maxActiveExecutions ?? "");
@@ -142,7 +165,7 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
                   title="Détails techniques"
                   entries={[
                     { label: "Rétention", value: loaded.retentionVersion },
-                    { label: "Politiques de modèles", value: loaded.modelPolicyVersionsCount },
+                    { label: "Politiques de modèles", value: totalModelPolicyCount },
                     { label: "Révision", value: loaded.revision },
                     { label: "Mode de réserve", value: loaded.controlReserveMode },
                     { label: "Rafale de contrôle", value: loaded.controlBurstLimit },
@@ -171,7 +194,7 @@ export function BudgetSettings({ transport }: { transport: TransportAdapter }) {
         <div className="ui-budget-layout">
           <BudgetAllocationChart
             previewLimitUsd={previewBudgetUsd}
-            modelPolicyCount={settings?.modelPolicyVersionsCount ?? 0}
+            modelPolicyCount={totalModelPolicyCount}
           />
           <div className="ui-budget-controls">
             <div className="space-inline-form">

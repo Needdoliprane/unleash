@@ -526,6 +526,14 @@
   gap: 0.5rem;
 }
 
+.wf-workbench-step-body[hidden] {
+  display: none;
+}
+
+.wf-workbench-step-body > .control-button {
+  justify-self: start;
+}
+
 .wf-workbench-step-meta {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));

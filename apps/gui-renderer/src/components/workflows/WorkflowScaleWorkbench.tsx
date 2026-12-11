@@ -550,7 +550,7 @@ export const WorkflowScaleWorkbench = memo(function WorkflowScaleWorkbench({
               className="control-input"
               data-testid="workflow-step-search"
               value={searchTerm}
-              placeholder="Rechercher une étape (nom, identifiant, opération)…"
+              placeholder="Filtrer par nom, ID ou opération…"
               onChange={(event) => {
                 setSearchTerm(event.currentTarget.value);
               }}

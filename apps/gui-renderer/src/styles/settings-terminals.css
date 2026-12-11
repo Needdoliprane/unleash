@@ -53,13 +53,17 @@
   color: var(--color-text-primary);
 }
 
-.settings-tab[data-focus-visible],
-.settings-tabpanel:focus-visible {
+.settings-tab[data-focus-visible] {
   outline: 2px solid var(--ovpt-focus);
   outline-offset: 2px;
 }
 
-.settings-tabpanel:focus:not(:focus-visible) {
+.settings-tabs:focus,
+.settings-tabs:focus-visible,
+.settings-tabs[data-focus-visible],
+.settings-tabpanel:focus,
+.settings-tabpanel:focus-visible,
+.settings-tabpanel[data-focus-visible] {
   outline: none;
 }
 
