@@ -480,6 +480,7 @@ pub struct OsNativeKeyring {
     driver: OsKeyringDriver,
     service: String,
     runner: Arc<dyn KeyringCommandRunner>,
+    #[cfg(target_os = "macos")]
     use_native_security_framework: bool,
 }
 
@@ -559,6 +560,7 @@ impl OsNativeKeyring {
             driver: OsKeyringDriver::MacosSecurity,
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner: Arc::new(SystemKeyringCommandRunner),
+            #[cfg(target_os = "macos")]
             use_native_security_framework: true,
         }
     }
@@ -570,6 +572,7 @@ impl OsNativeKeyring {
             driver: OsKeyringDriver::MacosSecurity,
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner,
+            #[cfg(target_os = "macos")]
             use_native_security_framework: false,
         }
     }
@@ -595,6 +598,7 @@ impl OsNativeKeyring {
             },
             service: String::from(DEFAULT_OS_KEYRING_SERVICE),
             runner,
+            #[cfg(target_os = "macos")]
             use_native_security_framework: false,
         }
     }
