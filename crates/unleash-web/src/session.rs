@@ -338,6 +338,22 @@ impl SessionStore {
         })
     }
 
+    /// Indique si `session_id` correspond encore à une session active et non expirée.
+    #[must_use]
+    pub fn contains_session_id(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .any(|entry| entry.session_id == session_id && !self.is_expired(entry, now))
+    }
+
     fn is_expired(&self, entry: &SessionEntry, now: Instant) -> bool {
         now.saturating_duration_since(entry.created_at) >= self.ttl
             || now.saturating_duration_since(entry.last_seen) >= self.idle_timeout
@@ -395,6 +411,8 @@ mod tests {
             Some(s1.snapshot.session_id.as_str())
         );
         assert!(store.get_and_touch(&s1.cookie_token).is_none());
+        assert!(!store.contains_session_id(&s1.snapshot.session_id));
+        assert!(store.contains_session_id(&rot.created.snapshot.session_id));
         assert!(store.get_and_touch(&rot.created.cookie_token).is_some());
         assert_ne!(
             s1.snapshot.csrf_token.as_str(),

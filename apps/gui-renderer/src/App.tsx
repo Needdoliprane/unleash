@@ -251,12 +251,15 @@ export function App({
   const [postLogoutEndSessionUrl, setPostLogoutEndSessionUrl] = useState<string | null>(null);
   const webAuthStatusRef = useRef<WebAuthStatus | null>(null);
   const webAuthProbeStateRef = useRef<WebAuthProbeState>(isAutoWebMode ? "pending" : "ready");
+  const loggingOutRef = useRef(false);
   const authProbeInFlightRef = useRef(false);
   const unreachableAutoRecoveryDoneRef = useRef(false);
   const retryDaemonAfterUnreachableProbeRef = useRef(false);
   const isWebAuthBlocked = isAutoWebMode && webAuthStatus !== null && !webAuthStatus.authenticated;
+  const isWebAuthBlockedRef = useRef(isWebAuthBlocked);
+  isWebAuthBlockedRef.current = isWebAuthBlocked;
   const isWebAuthPending = isAutoWebMode && webAuthProbeState === "pending";
-  const blockAutoDaemonReads = isWebAuthPending || isWebAuthBlocked;
+  const blockAutoDaemonReads = isWebAuthPending || isWebAuthBlocked || loggingOut;
   const [themePreference, setThemePreference] = useState<ThemePreference>(
     () => initialTheme ?? readThemePreference() ?? "system",
   );
@@ -362,8 +365,23 @@ export function App({
         triggerUnreachableAuthRecovery();
       }
     };
+    const rejectIfAuthBlocked = (): Promise<never> | null => {
+      if (isWebAuthBlockedRef.current || loggingOutRef.current) {
+        return Promise.reject(
+          Object.assign(new Error("Requête annulée"), {
+            code: "ClientCancelled",
+            retry_class: "never",
+          }),
+        );
+      }
+      return null;
+    };
     return {
       async executeQuery(operation, request) {
+        const blocked = rejectIfAuthBlocked();
+        if (blocked) {
+          return blocked;
+        }
         if (operation === "GetDaemonStatus") {
           const seqBefore = transportFailureSeqRef.current;
           try {
@@ -374,34 +392,48 @@ export function App({
             }
             return res;
           } catch (error) {
-            maybeRecoverUnreachableAuth(error);
-            setTransportDisconnectDetected(true);
-            setTransportDisconnectMessage(extractErrorDetails(error).message);
+            if (extractErrorDetails(error).code !== "ClientCancelled") {
+              maybeRecoverUnreachableAuth(error);
+              setTransportDisconnectDetected(true);
+              setTransportDisconnectMessage(extractErrorDetails(error).message);
+            }
             throw error;
           }
         }
         try {
           return await baseTransport.executeQuery(operation, request);
         } catch (error) {
-          maybeRecoverUnreachableAuth(error);
-          if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80, extractErrorDetails(error).message);
+          if (extractErrorDetails(error).code !== "ClientCancelled") {
+            maybeRecoverUnreachableAuth(error);
+            if (isTransportDisconnectError(error)) {
+              flagTransportDrop(80, extractErrorDetails(error).message);
+            }
           }
           throw error;
         }
       },
       async submitCommand(operation, request) {
+        const blocked = rejectIfAuthBlocked();
+        if (blocked) {
+          return blocked;
+        }
         try {
           return await baseTransport.submitCommand(operation, request);
         } catch (error) {
-          maybeRecoverUnreachableAuth(error);
-          if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80, extractErrorDetails(error).message);
+          if (extractErrorDetails(error).code !== "ClientCancelled") {
+            maybeRecoverUnreachableAuth(error);
+            if (isTransportDisconnectError(error)) {
+              flagTransportDrop(80, extractErrorDetails(error).message);
+            }
           }
           throw error;
         }
       },
       async subscribeEvents(request, onNotification) {
+        const blocked = rejectIfAuthBlocked();
+        if (blocked) {
+          return blocked;
+        }
         try {
           return await baseTransport.subscribeEvents(request, (notification) => {
             onNotification(notification);
@@ -410,9 +442,11 @@ export function App({
             }
           });
         } catch (error) {
-          maybeRecoverUnreachableAuth(error);
-          if (isTransportDisconnectError(error)) {
-            flagTransportDrop(80, extractErrorDetails(error).message);
+          if (extractErrorDetails(error).code !== "ClientCancelled") {
+            maybeRecoverUnreachableAuth(error);
+            if (isTransportDisconnectError(error)) {
+              flagTransportDrop(80, extractErrorDetails(error).message);
+            }
           }
           throw error;
         }
@@ -514,6 +548,7 @@ export function App({
         triggerUnreachableAuthRecovery();
         return;
       }
+      isWebAuthBlockedRef.current = isAutoWebMode;
       setWebAuthStatus((prev) => {
         const next = prev ? { ...prev, authenticated: false, csrf_token: null } : prev;
         webAuthStatusRef.current = next;
@@ -521,7 +556,7 @@ export function App({
       });
       setAuthProbeNonce((n) => n + 1);
     };
-  }, [triggerUnreachableAuthRecovery, webTransport]);
+  }, [isAutoWebMode, triggerUnreachableAuthRecovery, webTransport]);
 
   useEffect(() => {
     if (!isAutoWebMode || !webTransport) {
@@ -550,6 +585,7 @@ export function App({
         unreachableAutoRecoveryDoneRef.current = false;
         webTransport.setCsrfToken(status.csrf_token);
         webAuthStatusRef.current = status;
+        isWebAuthBlockedRef.current = !status.authenticated;
         webAuthProbeStateRef.current = "ready";
         setWebAuthStatus(status);
         setWebAuthProbeState("ready");
@@ -597,7 +633,7 @@ export function App({
   const connectionState: ConnectionNoticeState = transportDisconnectDetected
     ? "disconnected"
     : baseConnectionState;
-  const daemonReady = connectionState === "connected";
+  const daemonReady = connectionState === "connected" && !blockAutoDaemonReads;
 
   const [demoReportAstOverride, setDemoReportAstOverride] = useState<MarkdownDocumentAst | null>(
     null,
@@ -912,9 +948,10 @@ export function App({
   }, [paletteOpen]);
 
   const handleWebLogout = useCallback(() => {
-    if (!webTransport || loggingOut) {
+    if (!webTransport || loggingOut || loggingOutRef.current) {
       return;
     }
+    loggingOutRef.current = true;
     setLoggingOut(true);
     void webTransport
       .logout()
@@ -923,6 +960,7 @@ export function App({
         const safeEndSession =
           result.end_session_url !== null ? sanitizeHttpsUrl(result.end_session_url) : null;
         setPostLogoutEndSessionUrl(safeEndSession);
+        isWebAuthBlockedRef.current = isAutoWebMode;
         setWebAuthStatus((prev) => {
           const next = prev
             ? { ...prev, authenticated: false, actor_label: null, csrf_token: null }
@@ -938,9 +976,10 @@ export function App({
         setLiveStatus(`Échec de déconnexion : ${details.message}`);
       })
       .finally(() => {
+        loggingOutRef.current = false;
         setLoggingOut(false);
       });
-  }, [loggingOut, webTransport]);
+  }, [isAutoWebMode, loggingOut, webTransport]);
 
   const handleRefreshAstFromHost = async (): Promise<void> => {
     const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
@@ -1024,6 +1063,7 @@ export function App({
         onAuthenticated={(nextStatus) => {
           webTransport.setCsrfToken(nextStatus.csrf_token);
           unreachableAutoRecoveryDoneRef.current = false;
+          isWebAuthBlockedRef.current = false;
           webAuthStatusRef.current = nextStatus;
           webAuthProbeStateRef.current = "ready";
           setPostLogoutEndSessionUrl(null);
@@ -1275,7 +1315,9 @@ export function App({
                                 focusRequest={overviewFocusReq}
                                 refreshSignal={connectedAttempt}
                                 onRefresh={refreshConnectedHome}
-                                autoLoad={!effectiveDemoMode && daemonReady}
+                                autoLoad={
+                                  !effectiveDemoMode && !blockAutoDaemonReads && daemonReady
+                                }
                                 onMutation={refreshConnectedHome}
                                 onOpenTarget={openTarget}
                                 onCreateAgent={(level) => {

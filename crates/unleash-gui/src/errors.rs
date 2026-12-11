@@ -75,6 +75,9 @@ impl From<PresentationError> for GuiError {
             PresentationError::Client(client_err) => Self::Client(client_err),
             PresentationError::ClientNotConnected => Self::ClientNotConnected,
             PresentationError::Host(msg) => Self::Tauri(msg),
+            PresentationError::StreamCancelled => {
+                Self::Tauri(String::from("Abonnement d'événements annulé"))
+            }
             PresentationError::StreamCapacityExceeded { scope, limit } => Self::InvalidInput {
                 detail: format!(
                     "Nombre maximal d'abonnements SubscribeEvents simultanés atteint ({scope}, plafond {limit})"

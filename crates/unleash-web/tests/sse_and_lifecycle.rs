@@ -434,3 +434,54 @@ async fn t_adr27_sse_multi_tab_quotas_logout_cleanup_and_daemon_survival() {
         .expect("GetDaemonStatus direct après arrêt unleash-web");
     assert_eq!(status.result["mode"], "ready");
 }
+
+// Régression : un SSE interrompu pendant l'initialisation par un logout concurrent doit renvoyer 401 (jamais 500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_adr27_sse_cancelled_during_init_by_logout_returns_401_not_500() {
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2700_3003));
+    daemon.state.lock().expect("lock").snapshot_delay = Some(Duration::from_millis(160));
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::None,
+        ..WebConfig::default()
+    };
+    let server =
+        RunningWebServer::start(cfg, daemon.client_config(), WebServerOptions::default()).await;
+    let base = format!("http://{}", server.addr);
+    let client = plain_http_client();
+    let (cookie, csrf) = open_local_session(&client, &base).await;
+
+    let sse_client = client.clone();
+    let sse_base = base.clone();
+    let sse_cookie = cookie.clone();
+    let sse_csrf = csrf.clone();
+    let sse_task = tokio::spawn(async move {
+        sse_client
+            .get(format!("{sse_base}/api/v1/events?batch_limit=20"))
+            .header("cookie", sse_cookie)
+            .header("x-unleash-csrf", sse_csrf)
+            .send()
+            .await
+            .expect("GET /api/v1/events pendant logout")
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let logout_resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .header("origin", &base)
+        .header("cookie", &cookie)
+        .header("x-unleash-csrf", &csrf)
+        .send()
+        .await
+        .expect("logout concurrent");
+    assert_eq!(logout_resp.status(), 200);
+
+    let sse_resp = sse_task.await.expect("join sse task");
+    assert_eq!(
+        sse_resp.status(),
+        401,
+        "annulation SSE pendant init suite à logout doit renvoyer 401 et jamais 500"
+    );
+
+    server.shutdown().await;
+}

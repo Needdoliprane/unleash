@@ -242,9 +242,7 @@ impl StreamRegistry {
         })?;
         let Some(entry) = guard.entries.get_mut(&pending.id) else {
             pending.committed = true;
-            return Err(PresentationError::Host(String::from(
-                "Abonnement annulé pendant son initialisation",
-            )));
+            return Err(PresentationError::StreamCancelled);
         };
         if entry.sink.is_closed() {
             let _ = guard.entries.remove(&pending.id);

@@ -163,7 +163,7 @@ function isDockerUnleashdNetworkNone(containerName: string): boolean {
     const out = execFileSync(
       "docker",
       ["inspect", "-f", "{{.State.Running}}:{{.HostConfig.NetworkMode}}", containerName],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 },
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 },
     ).trim();
     return out === "true:none";
   } catch {
@@ -175,7 +175,7 @@ function cleanupDockerSidecar(containerName: string): void {
   try {
     execFileSync("docker", ["rm", "-f", containerName], {
       stdio: ["ignore", "ignore", "ignore"],
-      timeout: 15_000,
+      timeout: 60_000,
     });
   } catch {
     // Container did not exist or already stopped.
@@ -236,6 +236,7 @@ http {
       "run",
       "-d",
       "--rm",
+      "--pull=never",
       "--name",
       DOCKER_SIDECAR_NAME,
       "--network",
@@ -259,7 +260,7 @@ http {
       "-c",
       startScript,
     ],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 360_000 },
   );
 
   // Wait briefly until 127.0.0.1:<port>/health responds inside the shared loopback namespace.
@@ -275,7 +276,7 @@ http {
 
   execFileSync("docker", ["exec", DOCKER_SIDECAR_NAME, "/bin/sh", "-c", probeScript], {
     stdio: ["ignore", "ignore", "pipe"],
-    timeout: 30_000,
+    timeout: 360_000,
   });
 
   return `http://127.0.0.1:${String(port)}`;

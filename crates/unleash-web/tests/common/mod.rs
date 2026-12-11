@@ -53,6 +53,7 @@ pub struct FixtureDaemonState {
     pub active_stream: StreamId,
     pub snapshot_seq: u64,
     pub snapshot_calls: usize,
+    pub snapshot_delay: Option<Duration>,
     pub received_queries: Vec<String>,
     pub received_commands: Vec<CommandEnvelope>,
     pub stream_connections: u64,
@@ -85,6 +86,7 @@ impl FixtureDaemon {
             active_stream,
             snapshot_seq: 1,
             snapshot_calls: 0,
+            snapshot_delay: None,
             received_queries: Vec::new(),
             received_commands: Vec::new(),
             stream_connections: 0,
@@ -197,14 +199,20 @@ async fn handle_daemon_conn(
 
     while let Some(raw) = read_frame(&mut stream).await? {
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
-            let (cur_stream, snap_seq) = {
+            let (cur_stream, snap_seq, snap_delay) = {
                 let mut st = state.lock().expect("lock");
                 st.received_queries.push(query.query_type.clone());
-                if query.query_type == "GetStateSnapshot" {
+                let delay = if query.query_type == "GetStateSnapshot" {
                     st.snapshot_calls += 1;
-                }
-                (st.active_stream, st.snapshot_seq)
+                    st.snapshot_delay
+                } else {
+                    None
+                };
+                (st.active_stream, st.snapshot_seq, delay)
             };
+            if let Some(delay) = snap_delay {
+                tokio::time::sleep(delay).await;
+            }
             let resp = QueryResponse {
                 request_id: query.request_id,
                 watermark: Some(EventCursor::new(cur_stream, Sequence::new(snap_seq))),

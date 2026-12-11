@@ -72,6 +72,7 @@ test.describe("02 — Wizards guidés, ModelCombobox live, Duplication, Export M
   const runPrefix = `e2e-w2-${String(Date.now()).slice(-6)}`;
 
   test.beforeAll(async () => {
+    test.setTimeout(360_000);
     fixtureServer = await startFixtureModelServer();
   });
 

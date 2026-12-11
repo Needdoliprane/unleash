@@ -26,3 +26,6 @@ __pycache__/
 # Frontend GUI (outillage de présentation)
 node_modules/
 dist/
+
+# Guide local d'identifiants de test rapide (contient des mots de passe locaux, strictement hors Git, chmod 0600)
+QUICK_TEST.local.md

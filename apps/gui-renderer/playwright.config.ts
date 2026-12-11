@@ -82,6 +82,18 @@ function resolveLocalChromiumExecutable(): string | undefined {
 
 const baseURL = process.env.UNLEASH_E2E_BASE_URL?.trim() || "https://unleash.ovpt.localhost:17432";
 const executablePath = resolveLocalChromiumExecutable();
+const hostResolverRulesArg =
+  "--host-resolver-rules=" +
+  [
+    "MAP sso.ovpt.test 127.0.0.1",
+    "MAP unleash.ovpt.localhost 127.0.0.1",
+    "MAP unleash-a.ovpt.localhost 127.0.0.1",
+    "MAP unleash-b.ovpt.localhost 127.0.0.1",
+    "MAP sso.dev.k8s.home.arpa 192.168.1.215",
+    "MAP unleash.dev.k8s.home.arpa 192.168.1.215",
+    "MAP sso.qa.k8s.home.arpa 192.168.1.230",
+    "MAP unleash.qa.k8s.home.arpa 192.168.1.230",
+  ].join(", ");
 
 export default defineConfig({
   testDir: "./e2e",
@@ -112,11 +124,7 @@ export default defineConfig({
     navigationTimeout: 30_000,
     launchOptions: {
       ...(executablePath ? { executablePath } : {}),
-      args: [
-        "--host-resolver-rules=MAP sso.ovpt.test 127.0.0.1, MAP unleash.ovpt.localhost 127.0.0.1",
-        "--disable-background-networking",
-        "--no-first-run",
-      ],
+      args: [hostResolverRulesArg, "--disable-background-networking", "--no-first-run"],
     },
   },
   projects: [
@@ -128,11 +136,7 @@ export default defineConfig({
         ignoreHTTPSErrors: true,
         launchOptions: {
           ...(executablePath ? { executablePath } : {}),
-          args: [
-            "--host-resolver-rules=MAP sso.ovpt.test 127.0.0.1, MAP unleash.ovpt.localhost 127.0.0.1",
-            "--disable-background-networking",
-            "--no-first-run",
-          ],
+          args: [hostResolverRulesArg, "--disable-background-networking", "--no-first-run"],
         },
       },
     },

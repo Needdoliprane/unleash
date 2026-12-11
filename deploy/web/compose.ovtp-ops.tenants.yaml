@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stack locale multi-entreprises confinées (`INV-032`) pour le Quick Test Pack OVPT Unleash :
+# - Entreprise A (Astérive Instruments) : https://unleash-a.ovpt.localhost:17434
+#     unleashd-a (network_mode: none, ledger dédié) + unleash-web-a + unleash-proxy-a
+# - Entreprise B (Béryl Conseil) : https://unleash-b.ovpt.localhost:17435
+#     unleashd-b (network_mode: none, ledger dédié) + unleash-web-b + unleash-proxy-b
+#
+# Préparation & démarrage :
+#   python3 -B tools/e2e/setup_quick_test_pack.py
+
+name: unleash-ovtp-ops-tenants
+
+services:
+  unleashd-a:
+    image: ovpt/unleash-runtime:local
+    pull_policy: never
+    user: "1000:1000"
+    read_only: true
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    entrypoint: []
+    command:
+      - /usr/local/bin/unleashd
+      - --data-root
+      - /var/lib/unleash/data
+      - --rendezvous-dir
+      - /run/unleash/rdv
+      - --foreground
+    environment:
+      HOME: /var/lib/unleash/home
+      XDG_CONFIG_HOME: /var/lib/unleash/config
+      XDG_DATA_HOME: /var/lib/unleash/data
+      XDG_STATE_HOME: /var/lib/unleash/state
+      XDG_CACHE_HOME: /tmp/unleash-cache
+      UNLEASH_LIVE_TESTS: "0"
+    volumes:
+      - unleash_a_data:/var/lib/unleash
+      - unleash_a_rdv:/run/unleash
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/unleash/rdv/daemon.sock"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+    restart: unless-stopped
+    pids_limit: 512
+    mem_limit: 1g
+
+  unleash-web-a:
+    image: ovpt/unleash-runtime:local
+    pull_policy: never
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      unleashd-a:
+        condition: service_healthy
+    entrypoint: []
+    command:
+      - /usr/local/bin/unleash
+      - --socket
+      - /run/unleash/rdv/daemon.sock
+      - web
+      - serve
+      - --config
+      - /etc/unleash-web/unleash-web.toml
+    environment:
+      HOME: /tmp
+      UNLEASH_SOCKET_PATH: /run/unleash/rdv/daemon.sock
+      UNLEASH_LIVE_TESTS: "0"
+    volumes:
+      - unleash_a_rdv:/run/unleash
+      - unleash_a_web_config:/etc/unleash-web:ro
+      - unleash_a_web_secrets:/run/secrets/unleash-web:ro
+      - ovtp_ops_public_ca:/run/ovtp-ops:ro
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    networks:
+      - unleash_a_internal
+      - ovtp-identity
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: unleash-a.ovpt.localhost:17434\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    restart: unless-stopped
+    pids_limit: 256
+    mem_limit: 512m
+
+  unleash-proxy-a:
+    image: nginx:stable-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    pull_policy: never
+    user: "101:101"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      unleash-web-a:
+        condition: service_healthy
+    command:
+      - nginx
+      - -g
+      - "daemon off;"
+      - -c
+      - /etc/nginx/unleash/unleash-ovtp-ops-a.conf
+    ports:
+      - "127.0.0.1:17434:17434"
+    volumes:
+      - unleash_a_proxy_config:/etc/nginx/unleash:ro
+      - unleash_a_proxy_tls:/etc/nginx/tls:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    networks:
+      - unleash_a_internal
+      - unleash_a_ingress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/sh",
+          "-c",
+          "wget -qO- --no-check-certificate --header='Host: unleash-a.ovpt.localhost:17434' https://127.0.0.1:17434/api/v1/auth/status | grep -q '\"auth_mode\":\"oidc\"'",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 128m
+
+  unleashd-b:
+    image: ovpt/unleash-runtime:local
+    pull_policy: never
+    user: "1000:1000"
+    read_only: true
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    entrypoint: []
+    command:
+      - /usr/local/bin/unleashd
+      - --data-root
+      - /var/lib/unleash/data
+      - --rendezvous-dir
+      - /run/unleash/rdv
+      - --foreground
+    environment:
+      HOME: /var/lib/unleash/home
+      XDG_CONFIG_HOME: /var/lib/unleash/config
+      XDG_DATA_HOME: /var/lib/unleash/data
+      XDG_STATE_HOME: /var/lib/unleash/state
+      XDG_CACHE_HOME: /tmp/unleash-cache
+      UNLEASH_LIVE_TESTS: "0"
+    volumes:
+      - unleash_b_data:/var/lib/unleash
+      - unleash_b_rdv:/run/unleash
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/unleash/rdv/daemon.sock"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+    restart: unless-stopped
+    pids_limit: 512
+    mem_limit: 1g
+
+  unleash-web-b:
+    image: ovpt/unleash-runtime:local
+    pull_policy: never
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      unleashd-b:
+        condition: service_healthy
+    entrypoint: []
+    command:
+      - /usr/local/bin/unleash
+      - --socket
+      - /run/unleash/rdv/daemon.sock
+      - web
+      - serve
+      - --config
+      - /etc/unleash-web/unleash-web.toml
+    environment:
+      HOME: /tmp
+      UNLEASH_SOCKET_PATH: /run/unleash/rdv/daemon.sock
+      UNLEASH_LIVE_TESTS: "0"
+    volumes:
+      - unleash_b_rdv:/run/unleash
+      - unleash_b_web_config:/etc/unleash-web:ro
+      - unleash_b_web_secrets:/run/secrets/unleash-web:ro
+      - ovtp_ops_public_ca:/run/ovtp-ops:ro
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    networks:
+      - unleash_b_internal
+      - ovtp-identity
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/7432 && printf 'GET /api/v1/auth/status HTTP/1.1\\r\\nHost: unleash-b.ovpt.localhost:17435\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    restart: unless-stopped
+    pids_limit: 256
+    mem_limit: 512m
+
+  unleash-proxy-b:
+    image: nginx:stable-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    pull_policy: never
+    user: "101:101"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      unleash-web-b:
+        condition: service_healthy
+    command:
+      - nginx
+      - -g
+      - "daemon off;"
+      - -c
+      - /etc/nginx/unleash/unleash-ovtp-ops-b.conf
+    ports:
+      - "127.0.0.1:17435:17435"
+    volumes:
+      - unleash_b_proxy_config:/etc/nginx/unleash:ro
+      - unleash_b_proxy_tls:/etc/nginx/tls:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    networks:
+      - unleash_b_internal
+      - unleash_b_ingress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/sh",
+          "-c",
+          "wget -qO- --no-check-certificate --header='Host: unleash-b.ovpt.localhost:17435' https://127.0.0.1:17435/api/v1/auth/status | grep -q '\"auth_mode\":\"oidc\"'",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 128m
+
+networks:
+  unleash_a_internal:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.240.20.32/28
+  unleash_a_ingress:
+    ipam:
+      config:
+        - subnet: 10.240.20.48/28
+  unleash_b_internal:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.240.20.64/28
+  unleash_b_ingress:
+    ipam:
+      config:
+        - subnet: 10.240.20.80/28
+  ovtp-identity:
+    external: true
+
+volumes:
+  unleash_a_data:
+  unleash_a_rdv:
+  unleash_a_web_config:
+  unleash_a_web_secrets:
+  unleash_a_proxy_config:
+  unleash_a_proxy_tls:
+  unleash_b_data:
+  unleash_b_rdv:
+  unleash_b_web_config:
+  unleash_b_web_secrets:
+  unleash_b_proxy_config:
+  unleash_b_proxy_tls:
+  ovtp_ops_public_ca:
+    external: true

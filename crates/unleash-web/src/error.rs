@@ -209,6 +209,16 @@ impl HttpApiError {
         )
     }
 
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::InternalFailure,
+            None,
+            RetryClass::AfterBackoff,
+            message,
+        )
+    }
+
     pub(crate) fn from_presentation(err: &PresentationError) -> Self {
         let payload = GuiErrorPayload::from(err);
         let status = match err {
@@ -234,9 +244,9 @@ impl HttpApiError {
                 ErrorCode::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::BAD_GATEWAY,
             },
-            PresentationError::ClientNotConnected | PresentationError::Client(_) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            PresentationError::StreamCancelled
+            | PresentationError::ClientNotConnected
+            | PresentationError::Client(_) => StatusCode::SERVICE_UNAVAILABLE,
             PresentationError::Host(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {

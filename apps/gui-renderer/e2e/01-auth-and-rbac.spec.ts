@@ -5,6 +5,7 @@ import {
   fetchPageAuthStatus,
   getBaseUrl,
   getTestUser,
+  loadOvtpOpsHandoff,
   loginViaOidc,
   waitForDaemonConnected,
 } from "./helpers/auth";
@@ -132,7 +133,8 @@ test.describe("01 — Authentification OIDC PKCE S256, RBAC et hygiène zéro se
     const endSessionLink = page.getByTestId("oidc-end-session-link");
     await expect(endSessionLink).toBeVisible();
     const href = await endSessionLink.getAttribute("href");
-    expect(href).toMatch(/^https:\/\/sso\.ovpt\.test:18440\/realms\/unleash\//);
+    const expectedIssuerPrefix = `${loadOvtpOpsHandoff().issuer}/`;
+    expect(href?.startsWith(expectedIssuerPrefix)).toBe(true);
     expect(href?.includes("id_token_hint")).toBe(false);
 
     // Après déconnexion, /api/v1/auth/status doit confirmer authenticated: false.

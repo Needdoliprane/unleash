@@ -40,6 +40,10 @@ pub enum PresentationError {
     #[error("Erreur hôte de présentation : {0}")]
     Host(String),
 
+    /// L'abonnement d'événements a été annulé avant ou pendant son initialisation (fermeture ou déconnexion).
+    #[error("Abonnement d'événements annulé")]
+    StreamCancelled,
+
     /// Plafond d'abonnements simultanés `SubscribeEvents` atteint (par session ou global).
     #[error(
         "Nombre maximal d'abonnements SubscribeEvents simultanés atteint ({scope}, plafond {limit})"
@@ -104,7 +108,7 @@ impl From<&PresentationError> for GuiErrorPayload {
                 retry_class: RetryClass::AfterHumanDecision,
                 message: other.to_string(),
             },
-            PresentationError::ClientNotConnected => Self {
+            PresentationError::ClientNotConnected | PresentationError::StreamCancelled => Self {
                 code: ErrorCode::InternalFailure,
                 reason_code: None,
                 retry_class: RetryClass::AfterBackoff,
@@ -188,6 +192,11 @@ mod tests {
                 PresentationError::Host(String::from("canal fermé")),
                 ErrorCode::InternalFailure,
                 RetryClass::AfterHumanDecision,
+            ),
+            (
+                PresentationError::StreamCancelled,
+                ErrorCode::InternalFailure,
+                RetryClass::AfterBackoff,
             ),
             (
                 PresentationError::StreamCapacityExceeded {
