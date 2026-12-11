@@ -43,10 +43,11 @@ pub use bootstrap::{
 pub use client::AifmHttpClient;
 pub use config::{
     AifmBootstrapConfig, DEFAULT_MIN_FREE_BYTES, DaemonBootstrapCoordinates,
-    InstallationTrustConfig, LoadedTrustMaterial, MissionCoordinates, SCHEMA_BOOTSTRAP_CONFIG_V1,
+    InstallationTrustConfig, LoadedTrustMaterial, MAX_RUN_OBSERVE_TIMEOUT_MS,
+    MIN_RUN_OBSERVE_TIMEOUT_MS, MissionCoordinates, SCHEMA_BOOTSTRAP_CONFIG_V1,
     SCHEMA_BOOTSTRAP_CONFIG_V2, ValidatedAifmBootstrapConfig, WorkerBootstrapConfig,
     WorkerBootstrapConfigV2, read_bearer_token_file, read_hector_intent_file,
-    validate_bearer_token_path,
+    validate_bearer_token_path, validate_run_observe_timeout_ms,
 };
 pub use error::BootstrapError;
 pub use journal::{

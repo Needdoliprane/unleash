@@ -19,8 +19,9 @@ use unleash_aifm_bootstrap::{
     read_hector_intent_stdin, read_verified_review_report_file, resume_worker_review_with_options,
     run_worker_bootstrap_v2_with_options, run_worker_claim_start_v2_with_options, run_worker_pair,
     run_worker_pipeline_with_options, run_worker_resume_with_options, run_worker_v2_with_options,
-    validate_artifact_filename, validate_git_revision_40, validate_sanitized_action_payload,
-    validate_step_identifier, validate_worker_step_completion_state,
+    validate_artifact_filename, validate_git_revision_40, validate_run_observe_timeout_ms,
+    validate_sanitized_action_payload, validate_step_identifier,
+    validate_worker_step_completion_state,
 };
 use unleash_platform::{SOCKET_FILENAME, assert_not_under_claude};
 use unleash_protocol::from_json_str_strict;
@@ -36,6 +37,9 @@ pub struct WorkerBootstrapArgs {
     /// Chemin du fichier JSON de configuration d'amorçage worker AIFM (`v1` ou `v2`, opt-in explicite).
     #[arg(long)]
     pub aifm_config: PathBuf,
+    /// Délai maximal optionnel (ms) d'observation de l'état terminal du run local (`10..=600_000`).
+    #[arg(long, value_name = "MS")]
+    pub run_observe_timeout_ms: Option<u64>,
 }
 
 /// Options CLI de `unleash worker run` (`commit_review` v1/v2 ou `worker-missions.v2`).
@@ -94,6 +98,9 @@ pub struct WorkerRunArgs {
     /// tout appel réseau si `allow_external=false`.
     #[arg(long, default_value_t = false)]
     pub requires_external_llm: bool,
+    /// Délai maximal optionnel (ms) d'observation de l'état terminal du run local (`10..=600_000`).
+    #[arg(long, value_name = "MS")]
+    pub run_observe_timeout_ms: Option<u64>,
 }
 
 /// Options CLI de `unleash worker resume` (Pod 2 après approbation/refus `C15` / `GuardPort v1.1`).
@@ -199,7 +206,12 @@ pub async fn run(
     explicit_socket: Option<&Path>,
     timeout: Duration,
 ) -> Result<Value, CliError> {
-    let (cfg, options) = load_config_and_options(&args.aifm_config, explicit_socket, timeout)?;
+    let (cfg, options) = load_config_and_options(
+        &args.aifm_config,
+        explicit_socket,
+        timeout,
+        args.run_observe_timeout_ms,
+    )?;
     let outcome = run_worker_bootstrap_v2_with_options(&cfg, options, current_unix_secs).await?;
     Ok(serde_json::to_value(&outcome)?)
 }
@@ -214,7 +226,12 @@ pub async fn run_claim_start(
     explicit_socket: Option<&Path>,
     timeout: Duration,
 ) -> Result<Value, CliError> {
-    let (cfg, options) = load_config_and_options(&args.aifm_config, explicit_socket, timeout)?;
+    let (cfg, options) = load_config_and_options(
+        &args.aifm_config,
+        explicit_socket,
+        timeout,
+        args.run_observe_timeout_ms,
+    )?;
     let outcome = run_worker_claim_start_v2_with_options(&cfg, options, current_unix_secs).await?;
     Ok(serde_json::to_value(&outcome)?)
 }
@@ -229,8 +246,12 @@ pub async fn run_pipeline(
     explicit_socket: Option<&Path>,
     timeout: Duration,
 ) -> Result<Value, CliError> {
-    let (cfg, bootstrap_options) =
-        load_config_and_options(&args.aifm_config, explicit_socket, timeout)?;
+    let (cfg, bootstrap_options) = load_config_and_options(
+        &args.aifm_config,
+        explicit_socket,
+        timeout,
+        args.run_observe_timeout_ms,
+    )?;
     if let Some(ref journal_path) = args.review_journal {
         assert_not_under_claude(journal_path)?;
     }
@@ -282,6 +303,16 @@ pub async fn run_pipeline(
     let report_markdown = read_verified_review_report_file(report_path)?;
     let examined_commit = args.examined_commit.clone();
 
+    run_commit_review_pipeline(args, cfg, review_options, examined_commit, report_markdown).await
+}
+
+async fn run_commit_review_pipeline(
+    args: &WorkerRunArgs,
+    cfg: WorkerBootstrapConfig,
+    review_options: ReviewRunOptions,
+    examined_commit: Option<String>,
+    report_markdown: String,
+) -> Result<Value, CliError> {
     match cfg {
         WorkerBootstrapConfig::V1(v1_cfg) if !args.requires_external_llm => {
             let outcome = run_worker_pipeline_with_options(
@@ -309,6 +340,7 @@ pub async fn run_pipeline(
                 &unified,
                 v2_opts,
                 |step_ctx| async move {
+                    validate_worker_step_completion_state(&step_ctx.local_run_state)?;
                     let source_commit = match (examined_commit, step_ctx.review_context) {
                         (Some(explicit), _) => explicit,
                         (None, Some(ctx)) => ctx.source_commit,
@@ -486,7 +518,7 @@ pub async fn run_resume(
     timeout: Duration,
 ) -> Result<Value, CliError> {
     let (cfg, bootstrap_options) =
-        load_config_and_options(&args.aifm_config, explicit_socket, timeout)?;
+        load_config_and_options(&args.aifm_config, explicit_socket, timeout, None)?;
     if let Some(ref resume_path) = args.resume_journal {
         assert_not_under_claude(resume_path)?;
     }
@@ -554,16 +586,23 @@ fn load_config_and_options(
     aifm_config: &Path,
     explicit_socket: Option<&Path>,
     timeout: Duration,
+    cli_run_observe_timeout_ms: Option<u64>,
 ) -> Result<(WorkerBootstrapConfig, BootstrapOptions), CliError> {
     assert_not_under_claude(aifm_config)?;
+    let cli_observe = cli_run_observe_timeout_ms
+        .map(validate_run_observe_timeout_ms)
+        .transpose()?;
     let cfg = WorkerBootstrapConfig::load_from_path(aifm_config)?;
     if let Some(socket_path) = explicit_socket {
         validate_socket_matches_rendezvous(socket_path, cfg.rendezvous_dir())?;
     }
-    let options = BootstrapOptions {
+    let mut options = BootstrapOptions {
         ipc_timeout: timeout,
         ..BootstrapOptions::default()
     };
+    if let Some(dur) = cli_observe.or_else(|| cfg.run_observe_timeout()) {
+        options.run_observe_timeout = dur;
+    }
     Ok((cfg, options))
 }
 

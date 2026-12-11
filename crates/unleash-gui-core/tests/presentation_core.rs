@@ -462,7 +462,18 @@ fn t_req_ui_014_payload_validation_inline_upload_and_begin_secret_meta() {
         Err(PresentationError::InvalidInput { .. })
     ));
 
-    // Rejet récursif borné d'actor_ref dans les objets et tableaux imbriqués (m-2)
+    let mut forged_delegated = Map::new();
+    forged_delegated.insert(String::from("delegated_actor"), json!("oidc:mallory"));
+    assert!(matches!(
+        validate_webview_payload(&forged_delegated),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        prepare_command_payload(OperationName::ResolveActionApproval, &forged_delegated),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
+    // Rejet récursif borné d'actor_ref et delegated_actor dans les objets et tableaux imbriqués (m-2, AUD-UNL-022)
     let mut nested_obj = Map::new();
     nested_obj.insert(
         String::from("meta"),
@@ -477,6 +488,20 @@ fn t_req_ui_014_payload_validation_inline_upload_and_begin_secret_meta() {
         Err(PresentationError::InvalidInput { .. })
     ));
 
+    let mut nested_delegated_obj = Map::new();
+    nested_delegated_obj.insert(
+        String::from("meta"),
+        json!({ "inner": { "delegated_actor": "oidc:mallory" } }),
+    );
+    assert!(matches!(
+        validate_webview_payload(&nested_delegated_obj),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        prepare_command_payload(OperationName::ResolveActionApproval, &nested_delegated_obj),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
     let mut nested_arr = Map::new();
     nested_arr.insert(
         String::from("items"),
@@ -488,6 +513,20 @@ fn t_req_ui_014_payload_validation_inline_upload_and_begin_secret_meta() {
     ));
     assert!(matches!(
         prepare_command_payload(OperationName::CreateProject, &nested_arr),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+
+    let mut nested_delegated_arr = Map::new();
+    nested_delegated_arr.insert(
+        String::from("items"),
+        json!([1, "ok", { "delegated_actor": "oidc:mallory" }]),
+    );
+    assert!(matches!(
+        validate_webview_payload(&nested_delegated_arr),
+        Err(PresentationError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        prepare_command_payload(OperationName::ResolveActionApproval, &nested_delegated_arr),
         Err(PresentationError::InvalidInput { .. })
     ));
 

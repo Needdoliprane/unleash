@@ -1588,6 +1588,7 @@ fn config_for(
         data_root: data_root.to_path_buf(),
         state_file_path,
         min_free_bytes: Some(1_024),
+        run_observe_timeout_ms: None,
     }
 }
 

@@ -547,14 +547,26 @@ impl SecretVaultBackend for OsSecretVault {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn store_secret_macos(
-    service: &str,
-    account: &str,
-    secret_utf8: &[u8],
-) -> Result<(), SecretVaultError> {
-    let mut script = build_macos_keychain_script(service, account, secret_utf8)?;
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_duplicate_or_acl_conflict(code: Option<i32>, stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let locked = code == Some(36)
+        || code == Some(51)
+        || text.contains("locked")
+        || text.contains("interaction is not allowed")
+        || text.contains("passphrase");
+    !locked
+        && (code == Some(45)
+            || text.contains("-25299")
+            || text.contains("errsecduplicateitem")
+            || text.contains("already exists")
+            || text.contains("seckeychainitemsetaccess"))
+}
 
+#[cfg(target_os = "macos")]
+fn run_security_interactive(
+    script: &mut Zeroizing<Vec<u8>>,
+) -> Result<std::process::Output, SecretVaultError> {
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
         .stdin(Stdio::piped())
@@ -565,7 +577,7 @@ fn store_secret_macos(
             reason: format!("Impossible de lancer `/usr/bin/security` : {}", e.kind()),
         })?;
     if let Some(mut stdin) = child.stdin.take() {
-        let write_res = stdin.write_all(&script);
+        let write_res = stdin.write_all(script);
         script.zeroize();
         write_res.map_err(|e| SecretVaultError::Io {
             reason: format!("Écriture stdin `/usr/bin/security` : {}", e.kind()),
@@ -573,11 +585,51 @@ fn store_secret_macos(
     } else {
         script.zeroize();
     }
-    let output = child.wait_with_output().map_err(|e| SecretVaultError::Io {
+    child.wait_with_output().map_err(|e| SecretVaultError::Io {
         reason: format!("Attente `/usr/bin/security` : {}", e.kind()),
-    })?;
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn store_secret_macos(
+    service: &str,
+    account: &str,
+    secret_utf8: &[u8],
+) -> Result<(), SecretVaultError> {
+    let mut probe_script =
+        Zeroizing::new(format!("find-generic-password -a {account} -s {service}\n").into_bytes());
+    let probe_out = run_security_interactive(&mut probe_script)?;
+    if probe_out.status.success() {
+        let mut del_script = Zeroizing::new(
+            format!("delete-generic-password -a {account} -s {service}\n").into_bytes(),
+        );
+        let _ = run_security_interactive(&mut del_script)?;
+    }
+
+    let mut script = build_macos_keychain_script(service, account, secret_utf8)?;
+    let mut output = run_security_interactive(&mut script)?;
     if output.status.success() {
         return Ok(());
+    }
+    if is_macos_duplicate_or_acl_conflict(output.status.code(), &output.stderr) {
+        let mut del_script = Zeroizing::new(
+            format!("delete-generic-password -a {account} -s {service}\n").into_bytes(),
+        );
+        let del_out = run_security_interactive(&mut del_script)?;
+        let del_lower = String::from_utf8_lossy(&del_out.stderr).to_ascii_lowercase();
+        if del_out.status.success()
+            || del_out.status.code() == Some(44)
+            || del_lower.contains("could not be found")
+        {
+            let mut retry_script = build_macos_keychain_script(service, account, secret_utf8)?;
+            let retry_out = run_security_interactive(&mut retry_script)?;
+            if retry_out.status.success() {
+                return Ok(());
+            }
+            output = retry_out;
+        } else {
+            output = del_out;
+        }
     }
     let text = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
     let code = output.status.code();
@@ -700,5 +752,14 @@ mod tests {
         assert!(text.starts_with(r#"add-generic-password -U -a acct-1 -s ovpt.unleash -T """#));
         assert!(text.contains(" -X "));
         assert!(!text.contains("sk-test-secret"));
+
+        assert!(is_macos_duplicate_or_acl_conflict(
+            Some(45),
+            b"security: SecKeychainItemSetAccess: User canceled the operation.\nadd-generic-password: returned -25299\n"
+        ));
+        assert!(!is_macos_duplicate_or_acl_conflict(
+            Some(36),
+            b"The specified keychain is locked (User interaction is not allowed)."
+        ));
     }
 }

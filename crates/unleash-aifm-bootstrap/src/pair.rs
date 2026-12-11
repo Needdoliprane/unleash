@@ -358,6 +358,7 @@ impl PairedLocalProConfig {
             data_root: self.data_root.clone(),
             state_file_path,
             min_free_bytes: None,
+            run_observe_timeout_ms: None,
             allow_external: false,
             model_policy: Some(WorkerModelPolicy::LocalOnly),
             egress_profile: Some(self.egress_profile.clone()),

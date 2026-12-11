@@ -124,6 +124,8 @@ pub(crate) struct PersistedBootstrapState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mission_kind: Option<MissionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_is_v2: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_allow_external: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_model_policy: Option<WorkerModelPolicy>,
@@ -1005,6 +1007,7 @@ mod tests {
             pinned_workflow: None,
             local_run_started: false,
             mission_kind: None,
+            manifest_is_v2: None,
             manifest_allow_external: None,
             manifest_model_policy: None,
             manifest_egress_profile: None,
@@ -1047,6 +1050,7 @@ mod tests {
             pinned_workflow: None,
             local_run_started: false,
             mission_kind: None,
+            manifest_is_v2: None,
             manifest_allow_external: None,
             manifest_model_policy: None,
             manifest_egress_profile: None,

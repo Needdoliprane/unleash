@@ -34,6 +34,12 @@ use crate::wire_v2::{validate_pod_uid, validate_strict_https_endpoint_url};
 /// Seuil minimal par défaut d'espace disque libre exigé sur `data_root` (`1 GiB`).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1_073_741_824;
 
+/// Plancher minimal (ms) du délai configurable d'observation d'un état terminal local du run.
+pub const MIN_RUN_OBSERVE_TIMEOUT_MS: u64 = 10;
+
+/// Plafond maximal (ms) du délai configurable d'observation d'un état terminal local du run (`10 min`).
+pub const MAX_RUN_OBSERVE_TIMEOUT_MS: u64 = 600_000;
+
 /// Version de schéma optionnelle de la configuration JSON locale de bootstrap (`v1`).
 pub const SCHEMA_BOOTSTRAP_CONFIG_V1: &str = "unleash.aifm-bootstrap-config.v1";
 
@@ -104,6 +110,9 @@ pub struct AifmBootstrapConfig {
     /// Plancher optionnel d'espace libre en octets (par défaut [`DEFAULT_MIN_FREE_BYTES`] = `1 GiB`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_bytes: Option<u64>,
+    /// Délai maximal optionnel (ms) d'observation de l'état terminal du run local (`10..=600_000`, défaut `5_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_observe_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for AifmBootstrapConfig {
@@ -129,6 +138,7 @@ impl fmt::Debug for AifmBootstrapConfig {
             .field("data_root", &self.data_root)
             .field("state_file_path", &self.state_file_path)
             .field("min_free_bytes", &self.min_free_bytes)
+            .field("run_observe_timeout_ms", &self.run_observe_timeout_ms)
             .finish()
     }
 }
@@ -254,6 +264,9 @@ pub struct WorkerBootstrapConfigV2 {
     /// Plancher optionnel d'espace libre en octets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_bytes: Option<u64>,
+    /// Délai maximal optionnel (ms) d'observation de l'état terminal du run local (`10..=600_000`, défaut `5_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_observe_timeout_ms: Option<u64>,
     /// Autorisation explicite d'appel LLM externe (`false` pour `Hector Local Pro`).
     pub allow_external: bool,
     /// Politique modèle locale (`local_only`, `forbidden` ou `allowed_bounded`).
@@ -310,6 +323,7 @@ impl fmt::Debug for WorkerBootstrapConfigV2 {
             .field("data_root", &self.data_root)
             .field("state_file_path", &self.state_file_path)
             .field("min_free_bytes", &self.min_free_bytes)
+            .field("run_observe_timeout_ms", &self.run_observe_timeout_ms)
             .field("allow_external", &self.allow_external)
             .field("model_policy", &self.model_policy)
             .field("egress_profile", &self.egress_profile)
@@ -348,6 +362,7 @@ impl WorkerBootstrapConfigV2 {
             data_root: self.data_root.clone(),
             state_file_path: self.state_file_path.clone(),
             min_free_bytes: self.min_free_bytes,
+            run_observe_timeout_ms: self.run_observe_timeout_ms,
         }
     }
 
@@ -592,6 +607,16 @@ impl WorkerBootstrapConfig {
         }
     }
 
+    /// Délai configuré d'observation d'état terminal du run local (`run_observe_timeout_ms`).
+    #[must_use]
+    pub fn run_observe_timeout(&self) -> Option<std::time::Duration> {
+        let ms = match self {
+            Self::V1(cfg) => cfg.run_observe_timeout_ms,
+            Self::V2(cfg) => cfg.run_observe_timeout_ms,
+        };
+        ms.map(std::time::Duration::from_millis)
+    }
+
     /// Projection `AifmBootstrapConfig` compatible avec les routines `bootstrap` existantes.
     #[must_use]
     pub fn as_v1_projection(&self) -> AifmBootstrapConfig {
@@ -797,6 +822,9 @@ impl AifmBootstrapConfig {
                 reason: String::from("min_free_bytes doit être strictement positif"),
             });
         }
+        if let Some(timeout_ms) = self.run_observe_timeout_ms {
+            validate_run_observe_timeout_ms(timeout_ms)?;
+        }
 
         qualify_data_root(&self.data_root, min_free_bytes)?;
         validate_rendezvous_dir(&self.rendezvous_dir)?;
@@ -990,6 +1018,23 @@ fn qualify_data_root(data_root: &Path, min_free_bytes: u64) -> Result<(), Bootst
         });
     }
     Ok(())
+}
+
+/// Valide le délai configurable d'observation d'état terminal du run local (`10..=600_000` ms).
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] si `timeout_ms` est hors borne.
+pub fn validate_run_observe_timeout_ms(
+    timeout_ms: u64,
+) -> Result<std::time::Duration, BootstrapError> {
+    if !(MIN_RUN_OBSERVE_TIMEOUT_MS..=MAX_RUN_OBSERVE_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "run_observe_timeout_ms ({timeout_ms}) hors plage autorisée [{MIN_RUN_OBSERVE_TIMEOUT_MS}..={MAX_RUN_OBSERVE_TIMEOUT_MS}]"
+            ),
+        });
+    }
+    Ok(std::time::Duration::from_millis(timeout_ms))
 }
 
 fn combine_cert_and_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Zeroizing<Vec<u8>> {
@@ -1652,6 +1697,7 @@ mod tests {
             data_root: data,
             state_file_path: None,
             min_free_bytes: Some(1_024),
+            run_observe_timeout_ms: None,
         }
     }
 
@@ -2006,6 +2052,7 @@ mod tests {
             data_root: data,
             state_file_path: Some(dir.path().join("state.json")),
             min_free_bytes: Some(1_024),
+            run_observe_timeout_ms: None,
             allow_external: false,
             model_policy: Some(WorkerModelPolicy::LocalOnly),
             egress_profile: Some(String::from("c12_only")),
@@ -2084,5 +2131,31 @@ mod tests {
         let link_path = dir.path().join("intent.link");
         std::os::unix::fs::symlink(&intent_path, &link_path).unwrap();
         assert!(read_hector_intent_file(&link_path).is_err());
+    }
+
+    #[test]
+    fn run_observe_timeout_ms_bounds_and_projection_preserve_config() {
+        let dir = local_test_dir("aifm-observe-timeout-bounds").unwrap();
+        let mut cfg = sample_config(dir.path());
+        cfg.run_observe_timeout_ms = Some(250);
+        let unified = WorkerBootstrapConfig::V1(cfg.clone());
+        assert_eq!(
+            unified.run_observe_timeout(),
+            Some(std::time::Duration::from_millis(250))
+        );
+        cfg.validate_and_load().expect("250ms within valid bounds");
+
+        for invalid_ms in [
+            0,
+            MIN_RUN_OBSERVE_TIMEOUT_MS - 1,
+            MAX_RUN_OBSERVE_TIMEOUT_MS + 1,
+        ] {
+            let mut bad = sample_config(dir.path());
+            bad.run_observe_timeout_ms = Some(invalid_ms);
+            assert!(matches!(
+                bad.validate_and_load().unwrap_err(),
+                BootstrapError::ConfigValidation { .. }
+            ));
+        }
     }
 }

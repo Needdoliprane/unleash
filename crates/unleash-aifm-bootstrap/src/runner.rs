@@ -226,6 +226,7 @@ struct ClaimStartInternal {
     claim_outcome: ClaimStartOutcome,
     http_client: AifmHttpClient,
     mission_kind: MissionKind,
+    is_v2_manifest: bool,
     effective_allow_external: bool,
     effective_model_policy: Option<WorkerModelPolicy>,
     effective_egress_profile: Option<String>,
@@ -300,6 +301,11 @@ async fn run_worker_claim_start_internal(
         .map(WorkerMissionManifest::effective_mission_kind)
         .or(state.mission_kind)
         .unwrap_or(MissionKind::CommitReview);
+    let is_v2_manifest = fetched_manifest
+        .as_ref()
+        .map(WorkerMissionManifest::is_v2)
+        .or(state.manifest_is_v2)
+        .unwrap_or(mission_kind != MissionKind::CommitReview);
     let manifest_allow_external = fetched_manifest
         .as_ref()
         .and_then(|m| m.allow_external)
@@ -420,6 +426,13 @@ async fn run_worker_claim_start_internal(
     state.stage = Some(BootstrapStage::Starting);
     save_bootstrap_state(&state_path, &state)?;
 
+    let observe_timeout =
+        if options.run_observe_timeout == crate::bootstrap::DEFAULT_RUN_OBSERVE_TIMEOUT {
+            cfg.run_observe_timeout()
+                .unwrap_or(options.run_observe_timeout)
+        } else {
+            options.run_observe_timeout
+        };
     let (local_run_state, definition_hash) = execute_single_pinned_run(
         &mut ipc,
         &validated,
@@ -428,7 +441,7 @@ async fn run_worker_claim_start_internal(
         admission_uuid,
         claim_id,
         report.revision,
-        options.run_observe_timeout,
+        observe_timeout,
     )
     .await?;
 
@@ -459,6 +472,7 @@ async fn run_worker_claim_start_internal(
         claim_outcome,
         http_client,
         mission_kind,
+        is_v2_manifest,
         effective_allow_external,
         effective_model_policy,
         effective_egress_profile,
@@ -2141,11 +2155,68 @@ where
     }
 
     let mission_kind = internal.mission_kind;
+    let is_v2_manifest = internal.is_v2_manifest;
     let claim_start = internal.claim_outcome;
     let http_client = internal.http_client;
     let next_event_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-    // Délégation stricte de `commit_review` au parcours historique `abc@7` sans exiger `/events`.
+    // AUD-UNL-002 (arbitrage A12 = A) : l'état terminal observé du run local fait strictement foi
+    // pour TOUTES les natures de mission (`commit_review` compris, jamais contourné).
+    if !is_terminal_completed_run_state(&claim_start.local_run_state) {
+        if matches!(
+            claim_start.local_run_state.as_str(),
+            "failed" | "cancelled" | "aborted"
+        ) {
+            if is_v2_manifest || mission_kind != MissionKind::CommitReview {
+                let seq = next_event_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1);
+                let fail_event = WorkerEventRequest::new(
+                    claim_start.mission_id,
+                    claim_start.attempt_id,
+                    seq,
+                    WorkerEventKind::RunFailed,
+                    String::from("complete"),
+                    claim_start.local_run_state.clone(),
+                    100,
+                    None,
+                    Some(counters_map(&[
+                        ("steps_completed", 0),
+                        ("steps_total", 1),
+                        ("llm_calls", 0),
+                        ("artifacts_deposited", 0),
+                        ("tool_calls", 0),
+                    ])),
+                )?;
+                let fail_idem_key = derive_v2_idempotency_key(
+                    "event",
+                    claim_start.mission_id,
+                    claim_start.attempt_id,
+                    &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
+                );
+                http_client
+                    .publish_event(&fail_idem_key, &fail_event)
+                    .await?;
+            }
+            return Err(BootstrapError::DaemonCommandRejected {
+                operation: "StartRun",
+                detail: format!(
+                    "run local terminé en état non complété '{}' (run_id={})",
+                    claim_start.local_run_state, claim_start.run_id
+                ),
+            });
+        }
+        return Err(BootstrapError::UncertainStartState {
+            stage: String::from("timed_out"),
+            reason: format!(
+                "run local sans état terminal complété ('{}', run_id={})",
+                claim_start.local_run_state, claim_start.run_id
+            ),
+        });
+    }
+
+    // Délégation stricte de `commit_review` au parcours `review-context`/`review-report` après
+    // vérification impérative d'achèvement local ci-dessus.
     if mission_kind == MissionKind::CommitReview {
         let outcome = execute_v2_commit_review(
             cfg,
@@ -2181,57 +2252,6 @@ where
         review_context: None,
         next_event_seq: std::sync::Arc::clone(&next_event_seq),
     };
-
-    if !is_terminal_completed_run_state(&claim_start.local_run_state) {
-        if matches!(
-            claim_start.local_run_state.as_str(),
-            "failed" | "cancelled" | "aborted"
-        ) {
-            let seq = next_event_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .saturating_add(1);
-            let fail_event = WorkerEventRequest::new(
-                claim_start.mission_id,
-                claim_start.attempt_id,
-                seq,
-                WorkerEventKind::RunFailed,
-                String::from("complete"),
-                claim_start.local_run_state.clone(),
-                100,
-                None,
-                Some(counters_map(&[
-                    ("steps_completed", 0),
-                    ("steps_total", 1),
-                    ("llm_calls", 0),
-                    ("artifacts_deposited", 0),
-                    ("tool_calls", 0),
-                ])),
-            )?;
-            let fail_idem_key = derive_v2_idempotency_key(
-                "event",
-                claim_start.mission_id,
-                claim_start.attempt_id,
-                &[claim_start.claim_id.as_bytes(), &seq.to_be_bytes()],
-            );
-            http_client
-                .publish_event(&fail_idem_key, &fail_event)
-                .await?;
-            return Err(BootstrapError::DaemonCommandRejected {
-                operation: "StartRun",
-                detail: format!(
-                    "run local terminé en état non complété '{}' (run_id={})",
-                    claim_start.local_run_state, claim_start.run_id
-                ),
-            });
-        }
-        return Err(BootstrapError::UncertainStartState {
-            stage: String::from("timed_out"),
-            reason: format!(
-                "run local sans état terminal complété ('{}', run_id={})",
-                claim_start.local_run_state, claim_start.run_id
-            ),
-        });
-    }
 
     step_ctx
         .publish_milestone(
@@ -2306,6 +2326,7 @@ where
     F: FnOnce(WorkerV2StepContext) -> Fut,
     Fut: Future<Output = Result<WorkerStepDecision, BootstrapError>>,
 {
+    validate_worker_step_completion_state(&claim_start.local_run_state)?;
     let (_prep_client, review_journal_path, expected) =
         prepare_review_session(cfg, options, true, clock_now_secs).await?;
 
@@ -2396,6 +2417,7 @@ async fn finalize_v2_commit_review_submission(
     input: ReviewReportInput,
     clock_now_secs: &impl Fn() -> i64,
 ) -> Result<WorkerV2CompletionReport, BootstrapError> {
+    validate_worker_step_completion_state(&claim_start.local_run_state)?;
     validate_review_input_against_context(&input, &review_state.context)?;
 
     let request = WorkerReviewReportRequest::new(

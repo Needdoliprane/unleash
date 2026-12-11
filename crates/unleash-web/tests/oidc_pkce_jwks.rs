@@ -1792,6 +1792,40 @@ async fn web_approval_records_oidc_operator_identity() {
             forged_resp.status()
         );
 
+        let forged_delegated_resp = with_json(
+            client
+                .post(format!("{web_base}/api/v1/command/ResolveActionApproval"))
+                .header("cookie", &cookie_hdr)
+                .header("origin", &web_base)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-unleash-csrf", &csrf),
+            &json!({
+                "project_id": null,
+                "aggregate_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                "expected_revision": 0,
+                "command_id": uuid::Uuid::from_u128(0xBB10_0001 + idx as u128),
+                "payload": {
+                    "action_id": uuid::Uuid::from_u128(0xAA00_0001 + idx as u128),
+                    "delegated_actor": "oidc:mallory",
+                    "approval_scope": "00000000-0000-0000-0000-000000000001",
+                    "payload_digest": format!("sha256:{}", "1".repeat(64)),
+                    "decision": "approve",
+                    "reason": "spoofed_delegated"
+                }
+            }),
+        )
+        .send()
+        .await
+        .expect("forged delegated_actor payload request");
+        assert!(
+            matches!(
+                forged_delegated_resp.status(),
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+            ),
+            "browser delegated_actor forgery must fail closed, got {}",
+            forged_delegated_resp.status()
+        );
+
         // Legitimate command routes over authenticated per-operator daemon IPC handshake
         let ok_resp = with_json(
             client

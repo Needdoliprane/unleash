@@ -477,6 +477,7 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
         .expect("exécution `unleash worker claim-start --help`");
     assert!(claim_help.status.success());
     assert!(String::from_utf8_lossy(&claim_help.stdout).contains("--aifm-config"));
+    assert!(String::from_utf8_lossy(&claim_help.stdout).contains("--run-observe-timeout-ms"));
 
     let run_help = Command::new(bin)
         .args(["worker", "run", "--help"])
@@ -497,6 +498,7 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
         "--examined-commit",
         "--resume-review",
         "--requires-external-llm",
+        "--run-observe-timeout-ms",
     ] {
         assert!(
             run_help_str.contains(flag),
@@ -523,6 +525,32 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
         .output()
         .expect("`unleash worker claim-start` doit rejeter .claude/");
     assert_eq!(claude_report.status.code(), Some(2));
+}
+
+#[test]
+fn cli_binary_validates_run_observe_timeout_ms_bounds() {
+    let bin = env!("CARGO_BIN_EXE_unleash");
+    for invalid in ["0", "600001"] {
+        let bad_timeout = Command::new(bin)
+            .args([
+                "--json",
+                "worker",
+                "claim-start",
+                "--aifm-config",
+                "/tmp/nonexistent.json",
+                "--run-observe-timeout-ms",
+                invalid,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("`--run-observe-timeout-ms` hors plage doit échouer en CliExit::Usage");
+        assert_eq!(
+            bad_timeout.status.code(),
+            Some(2),
+            "timeout invalid={invalid} stderr={}",
+            String::from_utf8_lossy(&bad_timeout.stderr)
+        );
+    }
 }
 
 fn assert_worker_subcmd_help_flags(

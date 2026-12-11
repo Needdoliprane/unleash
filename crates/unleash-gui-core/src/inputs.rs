@@ -118,9 +118,9 @@ fn reject_nested_actor_ref_map(
         });
     }
     for (key, value) in map {
-        if key == "actor_ref" {
+        if matches!(key.as_str(), "actor_ref" | "delegated_actor") {
             return Err(PresentationError::InvalidInput {
-                detail: String::from("Le champ actor_ref est interdit depuis la WebView"),
+                detail: format!("Le champ {key} est interdit depuis la WebView"),
             });
         }
         reject_nested_actor_ref_value(value, depth + 1)?;

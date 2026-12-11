@@ -1231,12 +1231,11 @@ fn dispatch_aifm_v2_route(
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
             let aid = req_val["attempt_id"].as_str().unwrap().to_owned();
             let spec = st.missions.get(&(mid, aid)).unwrap();
-            let wf_str =
-                if spec.use_failing_workflow || spec.mission_kind == MissionKind::CommitReview {
-                    FIXTURE_WORKFLOW
-                } else {
-                    FIXTURE_WORKFLOW_SUCCEEDED
-                };
+            let wf_str = if spec.use_failing_workflow {
+                FIXTURE_WORKFLOW
+            } else {
+                FIXTURE_WORKFLOW_SUCCEEDED
+            };
             let wf_bytes = wf_str.as_bytes();
             let wf_b64 = BASE64_STANDARD.encode(wf_bytes);
             let wf_digest = prefixed_sha256(wf_bytes);
@@ -1400,7 +1399,12 @@ fn dispatch_aifm_v2_route(
                 "limits": { "network": false }
             });
             let task_digest = prefixed_sha256(&canonical_ascii_json_bytes(&task).unwrap());
-            let wf_digest = prefixed_sha256(FIXTURE_WORKFLOW.as_bytes());
+            let wf_str = if spec.use_failing_workflow {
+                FIXTURE_WORKFLOW
+            } else {
+                FIXTURE_WORKFLOW_SUCCEEDED
+            };
+            let wf_digest = prefixed_sha256(wf_str.as_bytes());
             let raw = serde_json::to_vec(&json!({
                 "schema_version": SCHEMA_REVIEW_CONTEXT_V1,
                 "mission_id": mid,
@@ -1440,7 +1444,12 @@ fn dispatch_aifm_v2_route(
                 "limits": { "network": false }
             });
             let task_digest = prefixed_sha256(&canonical_ascii_json_bytes(&task).unwrap());
-            let wf_digest = prefixed_sha256(FIXTURE_WORKFLOW.as_bytes());
+            let wf_str = if spec.use_failing_workflow {
+                FIXTURE_WORKFLOW
+            } else {
+                FIXTURE_WORKFLOW_SUCCEEDED
+            };
+            let wf_digest = prefixed_sha256(wf_str.as_bytes());
             let ctx = json!({
                 "schema_version": SCHEMA_REVIEW_CONTEXT_V1,
                 "mission_id": mid,
@@ -1920,6 +1929,7 @@ fn build_v2_config(
         data_root: ipc.data_root.clone(),
         state_file_path: Some(state_file_path),
         min_free_bytes: Some(1_024),
+        run_observe_timeout_ms: None,
         allow_external,
         model_policy,
         egress_profile: Some(String::from("c12_only")),
@@ -2387,6 +2397,7 @@ async fn t_v2_events_reject_invalid_payloads_and_handle_secret_material_forbidde
         data_root: data,
         state_file_path: None,
         min_free_bytes: Some(1_024),
+        run_observe_timeout_ms: None,
         allow_external: false,
         model_policy: Some(WorkerModelPolicy::LocalOnly),
         egress_profile: None,
@@ -3924,6 +3935,130 @@ async fn t_v2_failed_local_run_never_reports_completed() {
         assert!(events.iter().any(|e| {
             e["mission_id"] == mid_str && e["event_kind"] == "RUN_FAILED" && e["status"] == "failed"
         }));
+    }
+
+    // 2b) AUD-UNL-002 : CommitReview en v2 NE DOIT JAMAIS contourner l'état terminal failed!
+    {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::CommitReview,
+            None,
+            None,
+        );
+        server
+            .state
+            .lock()
+            .unwrap()
+            .missions
+            .get_mut(&(
+                mission_id.hyphenated().to_string(),
+                attempt_id.hyphenated().to_string(),
+            ))
+            .unwrap()
+            .use_failing_workflow = true;
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir.path().join("state-commit-review-failed.json"),
+            false,
+            None,
+            None,
+        );
+        let res = run_worker_v2_with_options(
+            &cfg,
+            WorkerV2RunOptions::default(),
+            |ctx| async move {
+                panic!(
+                    "step_fn MUST NOT complete a failed CommitReview local run (state={})",
+                    ctx.local_run_state
+                );
+            },
+            now_unix_secs,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(BootstrapError::DaemonCommandRejected { .. })),
+            "failed CommitReview local run must return DaemonCommandRejected, got: {res:?}"
+        );
+        let events = server.state.lock().unwrap().events.clone();
+        let mid_str = mission_id.hyphenated().to_string();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["mission_id"] == mid_str && e["event_kind"] == "RUN_COMPLETED"),
+            "C12 MUST NOT receive RUN_COMPLETED on failed CommitReview local run"
+        );
+        assert!(events.iter().any(|e| {
+            e["mission_id"] == mid_str && e["event_kind"] == "RUN_FAILED" && e["status"] == "failed"
+        }));
+    }
+
+    // 2c) AUD-UNL-002 : CommitReview en état non terminal "timeout" -> UncertainStartState ("timed_out").
+    {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::CommitReview,
+            None,
+            None,
+        );
+        ipc.state.lock().unwrap().forced_run_state = Some(String::from("timeout"));
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir.path().join("state-commit-review-timeout.json"),
+            false,
+            None,
+            None,
+        );
+        let opts = WorkerV2RunOptions {
+            review: ReviewRunOptions {
+                bootstrap: BootstrapOptions {
+                    run_observe_timeout: Duration::from_millis(60),
+                    ..BootstrapOptions::default()
+                },
+                ..ReviewRunOptions::default()
+            },
+            ..WorkerV2RunOptions::default()
+        };
+        let res = run_worker_v2_with_options(
+            &cfg,
+            opts,
+            |ctx| async move {
+                panic!(
+                    "step_fn MUST NOT complete a timed_out CommitReview local run (state={})",
+                    ctx.local_run_state
+                );
+            },
+            now_unix_secs,
+        )
+        .await;
+        assert!(
+            matches!(
+                res,
+                Err(BootstrapError::UncertainStartState { ref stage, .. }) if stage == "timed_out"
+            ),
+            "timeout CommitReview local run must yield UncertainStartState(timed_out), got: {res:?}"
+        );
     }
 
     // 3 & 4) États terminaux non complétés "cancelled" et "aborted" -> RUN_FAILED avec statut exact + Err.

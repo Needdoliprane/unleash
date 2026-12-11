@@ -482,6 +482,8 @@ pub struct OsNativeKeyring {
     runner: Arc<dyn KeyringCommandRunner>,
     #[cfg(target_os = "macos")]
     use_native_security_framework: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    macos_keychain_path: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for OsNativeKeyring {
@@ -562,6 +564,8 @@ impl OsNativeKeyring {
             runner: Arc::new(SystemKeyringCommandRunner),
             #[cfg(target_os = "macos")]
             use_native_security_framework: true,
+            #[cfg(all(test, target_os = "macos"))]
+            macos_keychain_path: None,
         }
     }
 
@@ -574,6 +578,8 @@ impl OsNativeKeyring {
             runner,
             #[cfg(target_os = "macos")]
             use_native_security_framework: false,
+            #[cfg(all(test, target_os = "macos"))]
+            macos_keychain_path: None,
         }
     }
 
@@ -600,6 +606,8 @@ impl OsNativeKeyring {
             runner,
             #[cfg(target_os = "macos")]
             use_native_security_framework: false,
+            #[cfg(all(test, target_os = "macos"))]
+            macos_keychain_path: None,
         }
     }
 
@@ -618,6 +626,93 @@ impl OsNativeKeyring {
             )));
         }
         Ok(key)
+    }
+
+    fn run_macos_security_script(
+        &self,
+        script: &[u8],
+    ) -> Result<KeyringCommandOutput, KeyringError> {
+        self.runner
+            .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script), &[])
+            .map_err(|err| KeyringError::Unavailable {
+                reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
+            })
+    }
+
+    fn delete_macos_entry_allow_missing(
+        &self,
+        account: &str,
+        kc_suffix: &str,
+    ) -> Result<(), KeyringError> {
+        let del_script = Zeroizing::new(format!(
+            "delete-generic-password -a {account} -s {}{kc_suffix}\n",
+            self.service,
+        ));
+        let del_out = self.run_macos_security_script(del_script.as_bytes())?;
+        let del_lower = String::from_utf8_lossy(&del_out.stderr).to_ascii_lowercase();
+        if del_out.exit_code == Some(0) || is_macos_not_found(del_out.exit_code, &del_lower) {
+            Ok(())
+        } else {
+            Err(map_macos_failure(del_out.exit_code, &del_out.stderr))
+        }
+    }
+
+    fn store_macos(&self, account: &str, secret: &SecretString) -> Result<(), KeyringError> {
+        // Encodage ASCII strict mono-ligne (`ovpt-b64v1:<base64>`) afin que `/usr/bin/security -w`
+        // ne bascule jamais en sortie hexadécimale ambiguë sur multi-ligne / non-ASCII / clé hex.
+        let acl_args = macos_trusted_application_acl_args()?;
+        let b64_secret = base64_encode_zeroizing(secret.expose_secret().as_bytes());
+        let wrapped = Zeroizing::new(format!(
+            "{MACOS_KEYCHAIN_B64_PREFIX}{}",
+            b64_secret.as_str()
+        ));
+        let hex_secret = hex_encode_lower(wrapped.as_bytes());
+        #[cfg(all(test, target_os = "macos"))]
+        let kc_suffix = self
+            .macos_keychain_path
+            .as_ref()
+            .map(|p| format!(" \"{}\"", p.display()))
+            .unwrap_or_default();
+        #[cfg(not(all(test, target_os = "macos")))]
+        let kc_suffix = String::new();
+
+        // Si une entrée existe déjà (ACL verrouillée sans `/usr/bin/security`),
+        // `add-generic-password -U` déclenche `SecKeychainItemSetAccess` (`SecurityAgent` puis `-25299`).
+        // Contrôler sans `-w` et supprimer d'abord l'ancienne entrée évite tout blocage UI/ACL tout
+        // en conservant le repli `-25299` ci-dessous en cas de course concurrente.
+        let probe_script = Zeroizing::new(format!(
+            "find-generic-password -a {account} -s {}{kc_suffix}\n",
+            self.service,
+        ));
+        let probe_out = self.run_macos_security_script(probe_script.as_bytes())?;
+        if probe_out.exit_code == Some(0) {
+            self.delete_macos_entry_allow_missing(account, &kc_suffix)?;
+        } else {
+            let probe_lower = String::from_utf8_lossy(&probe_out.stderr).to_ascii_lowercase();
+            if !is_macos_not_found(probe_out.exit_code, &probe_lower) {
+                return Err(map_macos_failure(probe_out.exit_code, &probe_out.stderr));
+            }
+        }
+
+        let script = Zeroizing::new(format!(
+            "add-generic-password -U -a {account} -s {} {acl_args} -X {}{kc_suffix}\n",
+            self.service,
+            hex_secret.as_str(),
+        ));
+        let out = self.run_macos_security_script(script.as_bytes())?;
+        if out.exit_code == Some(0) {
+            return Ok(());
+        }
+        let text_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if is_macos_duplicate_or_acl_conflict(out.exit_code, &text_lower) {
+            self.delete_macos_entry_allow_missing(account, &kc_suffix)?;
+            let retry = self.run_macos_security_script(script.as_bytes())?;
+            if retry.exit_code == Some(0) {
+                return Ok(());
+            }
+            return Err(map_macos_failure(retry.exit_code, &retry.stderr));
+        }
+        Err(map_macos_failure(out.exit_code, &out.stderr))
     }
 }
 
@@ -774,20 +869,33 @@ fn base64_decode_zeroizing(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyringEr
     Ok(out)
 }
 
-fn map_macos_failure(code: Option<i32>, stderr: &[u8]) -> KeyringError {
-    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if code == Some(44)
-        || text.contains("could not be found")
-        || text.contains("errsecitemnotfound")
-    {
-        return KeyringError::NotFound;
-    }
-    if code == Some(36)
+fn is_macos_locked(code: Option<i32>, text: &str) -> bool {
+    code == Some(36)
         || code == Some(51)
         || text.contains("locked")
         || text.contains("interaction is not allowed")
         || text.contains("passphrase")
-    {
+}
+
+fn is_macos_not_found(code: Option<i32>, text: &str) -> bool {
+    code == Some(44) || text.contains("could not be found") || text.contains("errsecitemnotfound")
+}
+
+fn is_macos_duplicate_or_acl_conflict(code: Option<i32>, text: &str) -> bool {
+    !is_macos_locked(code, text)
+        && (code == Some(45)
+            || text.contains("-25299")
+            || text.contains("errsecduplicateitem")
+            || text.contains("already exists")
+            || text.contains("seckeychainitemsetaccess"))
+}
+
+fn map_macos_failure(code: Option<i32>, stderr: &[u8]) -> KeyringError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if is_macos_not_found(code, &text) {
+        return KeyringError::NotFound;
+    }
+    if is_macos_locked(code, &text) {
         return KeyringError::Locked;
     }
     if text.contains("denied")
@@ -922,10 +1030,32 @@ pub fn macos_trusted_application_acl_args() -> Result<String, KeyringError> {
 fn load_macos_security_framework(
     service: &str,
     account: &str,
+    #[cfg(test)] test_keychain: Option<&std::path::Path>,
 ) -> Result<SecretString, KeyringError> {
+    use security_framework::os::macos::keychain::SecKeychain;
     use security_framework::os::macos::passwords::find_generic_password;
 
-    match find_generic_password(None, service, account) {
+    let search_keychains = {
+        #[cfg(test)]
+        {
+            test_keychain
+                .map(SecKeychain::open)
+                .transpose()
+                .map_err(|err| KeyringError::Unavailable {
+                    reason: format!(
+                        "trousseau test macOS indisponible (OSStatus {})",
+                        err.code()
+                    ),
+                })?
+                .map(|kc| vec![kc])
+        }
+        #[cfg(not(test))]
+        {
+            Option::<Vec<SecKeychain>>::None
+        }
+    };
+
+    match find_generic_password(search_keychains.as_deref(), service, account) {
         Ok((password_bytes, _item)) => {
             let mut raw = Zeroizing::new(password_bytes.as_ref().to_vec());
             drop(password_bytes);
@@ -986,33 +1116,7 @@ impl KeyringPort for OsNativeKeyring {
         }
 
         let res = match &self.driver {
-            OsKeyringDriver::MacosSecurity => {
-                // Encodage ASCII strict mono-ligne (`ovpt-b64v1:<base64>`) afin que `/usr/bin/security -w`
-                // ne bascule jamais en sortie hexadécimale ambiguë sur multi-ligne / non-ASCII / clé hex.
-                let acl_args = macos_trusted_application_acl_args()?;
-                let b64_secret = base64_encode_zeroizing(secret.expose_secret().as_bytes());
-                let wrapped = Zeroizing::new(format!(
-                    "{MACOS_KEYCHAIN_B64_PREFIX}{}",
-                    b64_secret.as_str()
-                ));
-                let hex_secret = hex_encode_lower(wrapped.as_bytes());
-                let script = Zeroizing::new(format!(
-                    "add-generic-password -U -a {account} -s {} {acl_args} -X {}\n",
-                    self.service,
-                    hex_secret.as_str(),
-                ));
-                let out = self
-                    .runner
-                    .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script.as_bytes()), &[])
-                    .map_err(|err| KeyringError::Unavailable {
-                        reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
-                    })?;
-                if out.exit_code == Some(0) {
-                    Ok(())
-                } else {
-                    Err(map_macos_failure(out.exit_code, &out.stderr))
-                }
-            }
+            OsKeyringDriver::MacosSecurity => self.store_macos(account, &secret),
             OsKeyringDriver::LinuxSecretTool {
                 dbus_session_bus_address,
             } => {
@@ -1054,7 +1158,12 @@ impl KeyringPort for OsNativeKeyring {
             OsKeyringDriver::MacosSecurity => {
                 #[cfg(target_os = "macos")]
                 if self.use_native_security_framework {
-                    return load_macos_security_framework(&self.service, account);
+                    return load_macos_security_framework(
+                        &self.service,
+                        account,
+                        #[cfg(test)]
+                        self.macos_keychain_path.as_deref(),
+                    );
                 }
                 let script = Zeroizing::new(format!(
                     "find-generic-password -a {account} -s {} -w\n",
@@ -1120,8 +1229,16 @@ impl KeyringPort for OsNativeKeyring {
         let account = Self::validate_account(reference)?;
         match &self.driver {
             OsKeyringDriver::MacosSecurity => {
+                #[cfg(all(test, target_os = "macos"))]
+                let kc_suffix = self
+                    .macos_keychain_path
+                    .as_ref()
+                    .map(|p| format!(" \"{}\"", p.display()))
+                    .unwrap_or_default();
+                #[cfg(not(all(test, target_os = "macos")))]
+                let kc_suffix = "";
                 let script = Zeroizing::new(format!(
-                    "delete-generic-password -a {account} -s {}\n",
+                    "delete-generic-password -a {account} -s {}{kc_suffix}\n",
                     self.service,
                 ));
                 let out = self
@@ -1169,9 +1286,17 @@ impl KeyringPort for OsNativeKeyring {
         let account = Self::validate_account(reference)?;
         match &self.driver {
             OsKeyringDriver::MacosSecurity => {
+                #[cfg(all(test, target_os = "macos"))]
+                let kc_suffix = self
+                    .macos_keychain_path
+                    .as_ref()
+                    .map(|p| format!(" \"{}\"", p.display()))
+                    .unwrap_or_default();
+                #[cfg(not(all(test, target_os = "macos")))]
+                let kc_suffix = "";
                 // Intentionnellement SANS `-w` ni `-g` : vérifie la présence sans lire le secret.
                 let script = Zeroizing::new(format!(
-                    "find-generic-password -a {account} -s {}\n",
+                    "find-generic-password -a {account} -s {}{kc_suffix}\n",
                     self.service,
                 ));
                 let out = self
@@ -1253,5 +1378,88 @@ mod sec_p3_3_tests {
                 vec!["DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/test-dbus"]
             );
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn macos_real_isolated_keychain_acl_and_rotation() {
+        use std::process::Command;
+
+        let dir = unleash_testkit::local_test_dir("macos-kc-acl").expect("local temp dir");
+        let kc_path = dir.path().join("isolated-audit-015.keychain-db");
+        let kc_pw = "unleash-isolated-test-kc-pw";
+
+        let create = Command::new(MACOS_SECURITY_BIN)
+            .args(["create-keychain", "-p", kc_pw])
+            .arg(&kc_path)
+            .output()
+            .expect("create-keychain");
+        assert!(
+            create.status.success(),
+            "create-keychain failed: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+        let unlock = Command::new(MACOS_SECURITY_BIN)
+            .args(["unlock-keychain", "-p", kc_pw])
+            .arg(&kc_path)
+            .output()
+            .expect("unlock-keychain");
+        assert!(
+            unlock.status.success(),
+            "unlock-keychain failed: {}",
+            String::from_utf8_lossy(&unlock.stderr)
+        );
+
+        let mut keyring = OsNativeKeyring::macos_default();
+        keyring.service = format!("ovpt.unleash.test.{}", std::process::id());
+        keyring.macos_keychain_path = Some(kc_path.clone());
+
+        let sref = SecretRef::new("aud-015-isolated-rotation").expect("valid ref");
+        keyring
+            .store(&sref, SecretString::from("canary-real-kc-v1".to_owned()))
+            .expect("initial real isolated keychain store succeeds");
+        assert_eq!(keyring.status(&sref).unwrap(), SecretStatus::Present);
+
+        // Inspect the actual Keychain ACL via `security dump-keychain -a` (non-interactive, no SecurityAgent prompt):
+        // `/usr/bin/security` MUST be absent from the ACL while `current_exe` is pinned.
+        let dump = Command::new(MACOS_SECURITY_BIN)
+            .args(["dump-keychain", "-a"])
+            .arg(&kc_path)
+            .output()
+            .expect("run security dump-keychain -a");
+        assert!(
+            dump.status.success(),
+            "dump-keychain -a failed: {}",
+            String::from_utf8_lossy(&dump.stderr)
+        );
+        let dump_text = String::from_utf8_lossy(&dump.stdout);
+        let current_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(
+            dump_text.contains(&current_exe.display().to_string()),
+            "AUD-UNL-015: ACL must pin current_exe ({}):\n{dump_text}",
+            current_exe.display()
+        );
+        assert!(
+            !dump_text.contains("/usr/bin/security"),
+            "AUD-UNL-015: /usr/bin/security MUST be stripped from ACL:\n{dump_text}"
+        );
+
+        // Native `security-framework` call from the trusted current_exe reads v1 cleanly
+        assert_eq!(
+            keyring.load(&sref).expect("native load v1").expose_secret(),
+            "canary-real-kc-v1"
+        );
+
+        // Rotating the secret on the hardened item MUST succeed cleanly via delete + re-add (-25299 recovery)
+        keyring
+            .store(&sref, SecretString::from("canary-real-kc-v2".to_owned()))
+            .expect("second store rotates cleanly on hardened macOS keychain item");
+        assert_eq!(
+            keyring.load(&sref).expect("native load v2").expose_secret(),
+            "canary-real-kc-v2"
+        );
+
+        keyring.delete(&sref).expect("real delete succeeds");
+        assert_eq!(keyring.status(&sref).unwrap(), SecretStatus::Missing);
     }
 }

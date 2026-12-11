@@ -34,6 +34,8 @@ struct MockOsKeyringRunner {
     access_denied: Mutex<bool>,
     unavailable: Mutex<bool>,
     emit_binary_fail: Mutex<bool>,
+    fail_u_when_exists: Mutex<bool>,
+    fail_next_add_as_duplicate: Mutex<bool>,
 }
 
 impl MockOsKeyringRunner {
@@ -45,6 +47,8 @@ impl MockOsKeyringRunner {
             access_denied: Mutex::new(false),
             unavailable: Mutex::new(false),
             emit_binary_fail: Mutex::new(false),
+            fail_u_when_exists: Mutex::new(false),
+            fail_next_add_as_duplicate: Mutex::new(false),
         }
     }
 
@@ -58,6 +62,14 @@ impl MockOsKeyringRunner {
 
     fn set_access_denied(&self, denied: bool) {
         *self.access_denied.lock().unwrap() = denied;
+    }
+
+    fn set_fail_u_when_exists(&self, fail: bool) {
+        *self.fail_u_when_exists.lock().unwrap() = fail;
+    }
+
+    fn set_fail_next_add_as_duplicate(&self, fail: bool) {
+        *self.fail_next_add_as_duplicate.lock().unwrap() = fail;
     }
 }
 
@@ -160,7 +172,20 @@ impl KeyringCommandRunner for MockOsKeyringRunner {
                         raw.iter().all(|b| (0x21..=0x7e).contains(b)),
                         "macOS Keychain payload must stay single-line printable ASCII to prevent Apple security -w hex mode"
                     );
-                    self.entries.lock().unwrap().insert(composite, raw);
+                    let mut entries = self.entries.lock().unwrap();
+                    let mut once_dup = self.fail_next_add_as_duplicate.lock().unwrap();
+                    if *once_dup
+                        || (*self.fail_u_when_exists.lock().unwrap()
+                            && entries.contains_key(&composite))
+                    {
+                        *once_dup = false;
+                        return Ok(KeyringCommandOutput {
+                            exit_code: Some(45),
+                            stdout: Zeroizing::new(Vec::new()),
+                            stderr: b"security: SecKeychainItemSetAccess: User canceled the operation.\nadd-generic-password: returned -25299\n".to_vec(),
+                        });
+                    }
+                    entries.insert(composite, raw);
                     Ok(KeyringCommandOutput {
                         exit_code: Some(0),
                         stdout: Zeroizing::new(Vec::new()),
@@ -502,4 +527,40 @@ fn t_aud_unl_015_macos_store_strips_security_default_acl_and_pins_current_exe() 
         !store_call.stdin_text.contains(" -A "),
         "must never allow arbitrary apps via -A"
     );
+}
+
+#[test]
+fn t_aud_unl_015_macos_store_rotates_existing_item_on_err_sec_duplicate() {
+    let runner = Arc::new(MockOsKeyringRunner::new());
+    runner.set_fail_u_when_exists(true);
+    let keyring = OsNativeKeyring::for_macos_with_runner(Arc::clone(&runner) as Arc<_>);
+    let sref = SecretRef::new("sec-aud-unl-015-rotate").unwrap();
+
+    keyring
+        .store(&sref, SecretString::from("first-secret-v1".to_owned()))
+        .expect("initial hardened macOS store succeeds");
+    // Simulate concurrent insert / -25299 race on add-generic-password -U:
+    runner.set_fail_next_add_as_duplicate(true);
+    keyring
+        .store(&sref, SecretString::from("rotated-secret-v2".to_owned()))
+        .expect("second store must rotate cleanly by deleting and recreating ACL-hardened item");
+
+    let loaded = keyring.load(&sref).expect("load rotated secret");
+    assert_eq!(loaded.expose_secret(), "rotated-secret-v2");
+
+    let calls = runner.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.stdin_text.starts_with("delete-generic-password ")),
+        "rotation on -25299 must delete existing item before recreating"
+    );
+    let add_calls: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stdin_text.starts_with("add-generic-password "))
+        .collect();
+    assert!(add_calls.len() >= 2);
+    for call in add_calls {
+        assert!(call.stdin_text.contains(r#"-T """#));
+    }
 }

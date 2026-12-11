@@ -649,8 +649,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 }
                 hdr = "X-AIFM-Receipt-SHA256"
             elif self.path == "/internal/v1/worker-missions/fetch":
-                wf_bytes = CONF["workflow"].encode("utf-8")
                 m = CONF["missions"][f"{req['mission_id']}:{req['attempt_id']}"]
+                wf_bytes = m.get("workflow_json", CONF["workflow"]).encode("utf-8")
                 resp = {
                     "schema_version": "aifm.worker-mission.v2",
                     "mission": {
@@ -904,6 +904,14 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let a_pod2_ok = Uuid::new_v4();
     let a_pod2_drop = Uuid::new_v4();
     let a_pod2_denied = Uuid::new_v4();
+    let m_rev_fail = Uuid::new_v4();
+    let a_rev_fail = Uuid::new_v4();
+    let failing_commit_review_wf = FIXTURE_WORKFLOW.replacen(
+        "\"kind\": \"sequence\",\n    \"steps\": [\n      {\n        \"id\": \"step_observe\",\n        \"kind\": \"action\",\n        \"operation\": { \"id\": \"demo.data.observe\", \"version\": 1 },\n        \"contract_profile\": { \"id\": \"demo.contract.observe\", \"version\": 1 },\n        \"scope_key\": \"implementation\",\n        \"inputs\": { \"label\": { \"source\": \"literal\", \"value\": \"ok\" } },\n        \"timeout_seconds\": 30,\n        \"max_attempts\": 1,\n        \"retry_policy\": \"never\"\n      }\n    ]",
+        "\"kind\": \"fail\", \"error\": { \"code\": \"DEMO_FAIL\", \"message\": \"cli fail\" }",
+        1,
+    );
+    assert_ne!(failing_commit_review_wf, FIXTURE_WORKFLOW);
 
     let server_conf_path = dir.path().join("server-conf.json");
     let ports_file = dir.path().join("ports.json");
@@ -962,6 +970,17 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
             "mission_kind": "workflow_run",
             "approval_id": Uuid::new_v4().hyphenated().to_string(),
             "decision": "denied"
+        },
+        format!("{}:{}", m_rev_fail.hyphenated(), a_rev_fail.hyphenated()): {
+            "mission_id": m_rev_fail.hyphenated().to_string(),
+            "attempt_id": a_rev_fail.hyphenated().to_string(),
+            "project_id": project_id.hyphenated().to_string(),
+            "run_id": Uuid::new_v4().hyphenated().to_string(),
+            "admission_id": Uuid::new_v4().hyphenated().to_string(),
+            "mission_kind": "commit_review",
+            "allow_external": false,
+            "model_policy": "local_only",
+            "workflow_json": failing_commit_review_wf
         }
     });
     std::fs::write(
@@ -1264,8 +1283,51 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     );
     assert_eq!(pod2_denied_json["external_effects_executed"], 0);
 
+    // 7. AUD-UNL-002 CLI: commit_review avec run local failed + --run-observe-timeout-ms -> échec non-nul + RUN_FAILED
+    let cfg_rev_fail = write_cfg(
+        "cfg-rev-fail.json",
+        m_rev_fail,
+        a_rev_fail,
+        "state-rev-fail.json",
+    );
+    let review_md_path = dir.path().join("review-report.md");
+    std::fs::write(
+        &review_md_path,
+        b"# Review\n\nShould not submit on failed local run.\n",
+    )
+    .unwrap();
+    let rev_fail_out = Command::new(bin)
+        .args(["--json", "worker", "run", "--aifm-config"])
+        .arg(&cfg_rev_fail)
+        .arg("--review-report-file")
+        .arg(&review_md_path)
+        .args(["--run-observe-timeout-ms", "500"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !rev_fail_out.status.success(),
+        "AUD-UNL-002: CLI commit_review with failed local run MUST exit non-zero"
+    );
+
     let final_audit: Value = serde_json::from_slice(&std::fs::read(&audit_file).unwrap()).unwrap();
     // Exactement 2 appels Tool Proxy au total (pod2_ok + pod2_drop) — 0 sur pair, 0 sur pod1, 0 sur dup, 0 sur denied.
     assert_eq!(final_audit["tool_proxy_calls"], 2);
     assert!(final_audit["v2_headers_verified"].as_u64().unwrap() >= 10);
+    let m_rev_fail_str = m_rev_fail.hyphenated().to_string();
+    let events = final_audit["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e["mission_id"] == m_rev_fail_str
+                && e["event_kind"] == "RUN_FAILED"
+                && e["status"] == "failed"
+        }),
+        "CLI failed CommitReview must emit RUN_FAILED event: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["mission_id"] == m_rev_fail_str && e["event_kind"] == "RUN_COMPLETED"),
+        "CLI failed CommitReview must NEVER emit RUN_COMPLETED: {events:?}"
+    );
 }
