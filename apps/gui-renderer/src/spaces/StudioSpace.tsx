@@ -56,7 +56,7 @@ const decodeSkills = (value: unknown) => decodeRegistry(value, "skill");
 const decodeRoles = (value: unknown) => decodeRegistry(value, "role");
 const publicationLabels: Readonly<Record<string, string>> = {
   draft: "Brouillon",
-  validated: "Vérification disponible",
+  validated: "Brouillon validé",
   published: "Publié",
   deprecated: "Déprécié",
   revoked: "Révoqué",

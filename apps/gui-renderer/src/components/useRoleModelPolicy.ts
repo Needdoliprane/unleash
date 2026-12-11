@@ -6,8 +6,16 @@ import type { TransportAdapter } from "../ipc/types";
 import { asOptionalRecord, isValidUuid, readOptionalString } from "../spaces/shared";
 
 type RolePolicyReading =
-  | { kind: "unloaded" | "loading" | "unassigned" | "missing" | "unavailable" }
-  | ({ kind: "ready" } & RoleModelPolicyRef);
+  | {
+      kind: "unloaded" | "loading" | "unassigned" | "missing" | "unavailable";
+      readonly roleName?: string;
+      readonly roleVersion?: number;
+    }
+  | ({
+      kind: "ready";
+      readonly roleName?: string;
+      readonly roleVersion?: number;
+    } & RoleModelPolicyRef);
 
 export type RolePolicyReader = (
   projectId: string | null,
@@ -32,14 +40,21 @@ function decodeRoleModelPolicy(
   ) {
     return { kind: "unavailable" };
   }
-  if (row.model_policy === undefined) return { kind: "missing" };
+  const roleName = readOptionalString(row, "role_id") ?? readOptionalString(row, "id");
+  const roleVersion =
+    typeof row.version === "number" && Number.isSafeInteger(row.version) ? row.version : undefined;
+  const roleMeta = {
+    ...(roleName ? { roleName } : {}),
+    ...(roleVersion !== undefined ? { roleVersion } : {}),
+  };
+  if (row.model_policy === undefined) return { kind: "missing", ...roleMeta };
   const policy = asOptionalRecord(row.model_policy);
   const reference = asOptionalRecord(policy?.policy_ref);
   const id = reference && readOptionalString(reference, "id");
   const version = reference?.version;
   return id && typeof version === "number" && Number.isSafeInteger(version) && version > 0
-    ? { kind: "ready", id, version }
-    : { kind: "unavailable" };
+    ? { kind: "ready", id, version, ...roleMeta }
+    : { kind: "unavailable", ...roleMeta };
 }
 
 /**

@@ -106,6 +106,14 @@
   overflow: clip;
 }
 
+@supports (align-content: safe center) {
+  .workflow-graph-canvas {
+    display: grid;
+    align-content: safe center;
+    justify-content: safe center;
+  }
+}
+
 .workflow-graph-plane {
   position: absolute;
   transform-origin: top left;

@@ -156,7 +156,9 @@ test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", (
       await page.getByRole("tab", { name: "Sécurité & Garde" }).click();
       await page.getByRole("button", { name: /Actualiser les protections/i }).click();
       await expect(
-        page.getByText(/unavailable|indisponible|unhealthy|dégradé|offline|inconnu|incertain/i).first(),
+        page
+          .getByText(/unavailable|indisponible|unhealthy|dégradé|offline|inconnu|incertain/i)
+          .first(),
       ).toBeVisible({
         timeout: 15_000,
       });

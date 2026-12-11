@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWizard";
+import {
+  WORKFLOW_TIER_PRESETS,
+  buildWorkflowTierDocument,
+  flattenWorkflowSteps,
+  summarizeWorkflowScale,
+} from "../components/workflows/workflowTierPresets";
+import type { CommandReceipt, GuiCommandInput, QueryResponse } from "../ipc/types";
+import { OverviewSpace } from "../spaces/OverviewSpace";
+import { SettingsSpace } from "../spaces/SettingsSpace";
+import { WorkflowDraftsSection } from "../spaces/WorkflowDraftsSection";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const PROJECT_ID = "00000000-0000-4000-8000-000000000101";
+const REPORT_ID = "00000000-0000-4000-8000-000000000202";
+const APPROVAL_ID = "00000000-0000-4000-8000-000000000303";
+const SCOPE_UUID = "00c4b78b-51c2-486d-9d57-81b47831145f";
+const PROFILE_A = "00000000-0000-4000-8000-000000000401";
+const PROFILE_B = "00000000-0000-4000-8000-000000000402";
+const DIGEST = `sha256:${"ab".repeat(32)}`;
+
+function okQuery(result: unknown): QueryResponse {
+  return {
+    request_id: "00000000-0000-4000-8000-000000000001",
+    watermark: null,
+    result,
+  };
+}
+
+function okReceipt(command: GuiCommandInput, revision = 1, resultRef?: string): CommandReceipt {
+  return {
+    receipt_id: "00000000-0000-4000-8000-000000000999",
+    command_id: command.command_id,
+    aggregate_id: command.aggregate_id,
+    accepted_at: "2026-12-11T09:00:00Z",
+    new_revision: revision,
+    operation_id: null,
+    state: "completed",
+    event_cursor: { stream_id: PROJECT_ID, sequence: revision },
+    ...(resultRef ? { result_ref: resultRef } : {}),
+  };
+}
+
+describe("Mission C — Galerie 4 paliers, outils grande échelle (26 étapes) & Dry-Run", () => {
+  it("construit les 4 paliers valides jusqu'à la Config de l'Enfer à 26 actions", () => {
+    expect(WORKFLOW_TIER_PRESETS).toHaveLength(4);
+    const tier4Preset = WORKFLOW_TIER_PRESETS[3];
+    expect(tier4Preset).toBeDefined();
+    if (!tier4Preset) return;
+    const tier1 = buildWorkflowTierDocument(WORKFLOW_TIER_PRESETS[0]);
+    const tier4 = buildWorkflowTierDocument(tier4Preset);
+    expect(summarizeWorkflowScale(tier1).actionSteps).toBe(2);
+    const summary4 = summarizeWorkflowScale(tier4);
+    expect(summary4.actionSteps).toBe(26);
+    expect(summary4.parallelBranches).toBe(4);
+    expect(summary4.choiceCount).toBe(1);
+    expect(summary4.loopCount).toBe(1);
+    expect(flattenWorkflowSteps(tier4).length).toBeGreaterThanOrEqual(29);
+  });
+
+  it("charge le palier 4 (26 étapes) en 1 clic, filtre, plie/déplie, duplique, réordonne, clone, exporte/importe JSON et simule en Dry-Run", async () => {
+    const user = userEvent.setup();
+    let lastDraftId = "";
+    let lastRevision = 0;
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListWorkflows: okQuery({ items: [] }),
+        ListRuns: okQuery({ items: [] }),
+        SearchRoles: okQuery({ items: [] }),
+        GetWorkflowValidation: () =>
+          okQuery({
+            project_id: PROJECT_ID,
+            draft_id: lastDraftId,
+            draft_revision: lastRevision,
+            validation_report_id: REPORT_ID,
+            status: "valid",
+            normalized_digest: DIGEST,
+            diagnostics: [],
+          }),
+      },
+      commands: {
+        CreateWorkflowDraft: (input) => {
+          lastDraftId = input.aggregate_id;
+          lastRevision = 1;
+          return okReceipt(input, 1, `workflow-draft:${lastDraftId}`);
+        },
+        SaveWorkflowDraft: (input) => {
+          lastRevision += 1;
+          return okReceipt(input, lastRevision, `workflow-draft:${input.aggregate_id}`);
+        },
+        ValidateWorkflowDraft: (input) =>
+          okReceipt(input, lastRevision, `workflow-validation:${REPORT_ID}`),
+      },
+    });
+
+    render(
+      <WorkflowDraftsSection
+        transport={transport}
+        projectId={PROJECT_ID}
+        onNavigateRuns={vi.fn()}
+      />,
+    );
+
+    const gallery = screen.getByTestId("workflow-tier-gallery");
+    expect(gallery).toBeVisible();
+
+    await user.click(screen.getByTestId("tier-preset-load-tier-4-enfer-26"));
+
+    const summary = await screen.findByTestId("workflow-scale-summary");
+    expect(summary).toHaveTextContent("26 actions");
+    expect(summary).toHaveTextContent("4 (1 bloc)");
+
+    // Tout déplier / Tout replier
+    await user.click(screen.getByTestId("workflow-expand-all"));
+    const firstRow = screen.getByTestId("workbench-step-row-step_01_init_contexte_v2");
+    expect(within(firstRow).getByTestId("step-toggle-step_01_init_contexte_v2")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await user.click(screen.getByTestId("workflow-collapse-all"));
+    expect(within(firstRow).getByTestId("step-toggle-step_01_init_contexte_v2")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    // Recherche & filtre par type
+    await user.click(screen.getByTestId("workflow-filter-loop"));
+    expect(screen.getByTestId("workbench-step-row-boucle_lots_conformite")).toBeVisible();
+    expect(screen.queryByTestId("workbench-step-row-step_01_init_contexte_v2")).toBeNull();
+    await user.click(screen.getByTestId("workflow-filter-all"));
+
+    await user.type(screen.getByTestId("workflow-step-search"), "DORA");
+    expect(screen.getByTestId("workbench-step-row-step_02_chargement_referentiel")).toBeVisible();
+    expect(screen.queryByTestId("workbench-step-row-step_01_init_contexte_v2")).toBeNull();
+    await user.clear(screen.getByTestId("workflow-step-search"));
+
+    // Duplication d'étape en 1 clic (conserve operation.id et contract_profile.id sans suffixe `_copie`)
+    await user.click(screen.getByTestId("step-duplicate-step_01_init_contexte_v2"));
+    expect(screen.getByTestId("workflow-scale-summary")).toHaveTextContent("27 actions");
+    const clonedRow = screen.getByTestId("workbench-step-row-step_01_init_contexte_v2_copie");
+    expect(clonedRow).toHaveTextContent("Opération demo.data.observe");
+    expect(clonedRow).not.toHaveTextContent("demo.data.observe_copie");
+
+    // Réordonnancement Monter / Descendre
+    await user.click(screen.getByTestId("step-move-down-step_01_init_contexte_v2"));
+    const rowsAfterMove = within(screen.getByTestId("workflow-step-list")).getAllByRole("listitem");
+    expect(rowsAfterMove[0]?.getAttribute("data-testid")).toBe(
+      "workbench-step-row-step_01_init_contexte_v2_copie",
+    );
+
+    // Simulation Dry-Run pré-exécution (auto-sauvegarde + ValidateWorkflowDraft sans StartWorkflowRun)
+    await user.click(screen.getByTestId("workflow-dry-run-button"));
+    const dryRunCard = await screen.findByTestId("workflow-dry-run-card");
+    expect(dryRunCard).toHaveTextContent("Prêt pour exécution (aucun run réel consommé)");
+    expect(dryRunCard).toHaveTextContent("27 actions");
+    expect(transport.commands("ValidateWorkflowDraft").length).toBeGreaterThanOrEqual(1);
+    expect(transport.commands("StartRun")).toHaveLength(0);
+    expect(transport.commands("CreateRun")).toHaveLength(0);
+
+    // Clonage de workflow en 1 clic
+    const createCountBeforeClone = transport.commands("CreateWorkflowDraft").length;
+    await user.click(screen.getByTestId("workflow-clone-button"));
+    await waitFor(() => {
+      expect(transport.commands("CreateWorkflowDraft").length).toBe(createCountBeforeClone + 1);
+    });
+
+    // Import JSON (rejet syntaxe invalide, puis import valide déclenchant validation)
+    await user.click(screen.getByTestId("workflow-import-json-toggle"));
+    await user.type(screen.getByTestId("workflow-import-textarea"), "pas du json");
+    await user.click(screen.getByTestId("workflow-import-submit"));
+    expect(screen.getByTestId("workflow-import-error")).toHaveTextContent("JSON invalide");
+
+    const tier1Json = JSON.stringify(buildWorkflowTierDocument(WORKFLOW_TIER_PRESETS[0]));
+    const textarea = screen.getByTestId("workflow-import-textarea");
+    await user.clear(textarea);
+    await user.click(textarea);
+    await user.paste(tier1Json);
+    await user.click(screen.getByTestId("workflow-import-submit"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workflow-scale-summary")).toHaveTextContent("2 actions");
+    });
+  });
+
+  it("expose les 4 paliers dans WorkflowCreationWizard tout en préservant security-audit", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: { ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]) },
+      commands: {
+        CreateWorkflowDraft: (input) => okReceipt(input, 1, `workflow-draft:${input.aggregate_id}`),
+        ValidateWorkflowDraft: (input) => okReceipt(input, 1, `workflow-validation:${REPORT_ID}`),
+      },
+    });
+    const onCreated = vi.fn();
+    render(
+      <WorkflowCreationWizard
+        isOpen
+        onClose={vi.fn()}
+        transport={transport}
+        initialProjectId={PROJECT_ID}
+        onCreated={onCreated}
+      />,
+    );
+
+    await user.click(screen.getByTestId("workflow-template-tier-1-debutant"));
+    await user.click(screen.getByTestId("workflow-wizard-next"));
+    await user.click(screen.getByTestId("workflow-wizard-save"));
+    await waitFor(() => {
+      expect(onCreated).toHaveBeenCalledOnce();
+    });
+    const payload = transport.commands("CreateWorkflowDraft")[0]?.request.payload.source as {
+      text: string;
+    };
+    const doc = JSON.parse(payload.text) as Record<string, unknown>;
+    expect(summarizeWorkflowScale(doc).actionSteps).toBe(2);
+  });
+});
+
+describe("Mission B — Non-régression GuardSettings (zéro UUID façade) & OverviewSpace qualification", () => {
+  it("remplace state:approval_required, not dispatched et UUID périmètre par des libellés humains dans GuardSettings", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ authority_generation: PROJECT_ID }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "OVPT FinOps Atlas", revision: 1 }]),
+        ReadGuardHealth: okQuery({
+          guard_mode: "guard_required",
+          health_status: "healthy",
+          guard_mapping_profile: "unleash.guard_mapping.approval_v1",
+          capabilities: [],
+        }),
+        InspectRecovery: okQuery({
+          items: [
+            {
+              action_id: APPROVAL_ID,
+              project_id: null,
+              scope_key: "not dispatched",
+              state: "approval_required",
+              classification: "not_dispatched",
+              reconcile_strategy: "observe_then_decide",
+              approval_scope: SCOPE_UUID,
+              payload_hash: DIGEST,
+              reason: "state:approval_required",
+              revision: 1,
+            },
+          ],
+        }),
+      },
+      commands: {
+        ResolveActionApproval: (input) => okReceipt(input, 2),
+      },
+    });
+
+    render(<SettingsSpace transport={transport} />);
+    await user.click(screen.getByRole("tab", { name: "Sécurité & Garde" }));
+
+    const approvalRegion = screen.getByRole("region", { name: /File d'approbations/i });
+    expect(await within(approvalRegion).findByText("Validation humaine requise")).toBeVisible();
+    expect(approvalRegion).toHaveTextContent("Portée globale · En attente d'envoi");
+    expect(approvalRegion).not.toHaveTextContent("state:approval_required");
+    expect(approvalRegion).not.toHaveTextContent("not dispatched");
+    await user.click(within(approvalRegion).getByRole("button", { name: "Examiner" }));
+    const examinePanel = screen.getByTestId("approval-examine-panel");
+    expect(within(examinePanel).getByText("Opération protégée (périmètre vérifié)")).toBeVisible();
+    expect(screen.getByText("Opérationnel")).toBeVisible();
+  });
+
+  it("synchronise 1/2 modèles prêts dans OverviewSpace via GetProviderProfile et replie Démarrer en 3 étapes", async () => {
+    const rowA = {
+      profile_id: PROFILE_A,
+      profile_version: 1,
+      profile_version_ref: `provider-profile:${PROFILE_A}:1`,
+      provider_kind: "openai",
+      model: "gpt-4o-mini",
+      data_locality: "approved_remote",
+      placement_class: "external_cloud",
+      qualification: "required",
+    };
+    const rowB = {
+      profile_id: PROFILE_B,
+      profile_version: 1,
+      profile_version_ref: `provider-profile:${PROFILE_B}:1`,
+      provider_kind: "ollama",
+      model: "smollm2:135m",
+      data_locality: "local_only",
+      placement_class: "local_loopback",
+      qualification: "required",
+    };
+
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ mode: "ready", configured_limit: 5, hard_max_limit: 50 }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "OVPT FinOps Atlas", revision: 1 }]),
+        GetOverview: okQuery({
+          projects_count: 1,
+          active_goals_count: 1,
+          active_missions_count: 1,
+          active_runs_count: 0,
+        }),
+        ListProviderProfiles: ({ project_id }) =>
+          okQuery({
+            profiles: project_id === null ? [rowA, rowB] : [],
+            next_after_profile_id: null,
+          }),
+        GetProviderProfile: ({ payload }) => {
+          const req = payload as { profile_id?: string };
+          if (req.profile_id === PROFILE_A) {
+            return okQuery({
+              ...rowA,
+              configuration_digest: DIGEST,
+              configuration_receipt_id: PROFILE_A,
+              observations: [
+                {
+                  probe_id: PROFILE_A,
+                  phase: "generation_probe",
+                  status: "generation_observed",
+                  result_ref: `provider-probe:${PROFILE_A}`,
+                  observed_at_ms: 1795348800000,
+                },
+              ],
+              latest_probe_outcome: {
+                probe_id: PROFILE_A,
+                phase: "generation_probe",
+                state: "ended",
+                outcome: "succeeded",
+                observed_at_ms: 1795348800000,
+              },
+            });
+          }
+          return okQuery({
+            ...rowB,
+            configuration_digest: `sha256:${"cd".repeat(32)}`,
+            configuration_receipt_id: PROFILE_B,
+            observations: [],
+            latest_probe_outcome: null,
+          });
+        },
+        ListAlerts: okQuery([]),
+        InspectRecovery: okQuery({ items: [] }),
+        ListAgents: okQuery({ items: [] }),
+        ListGoals: okQuery([]),
+        ListMissions: okQuery({ items: [] }),
+        ListRuns: okQuery({ items: [] }),
+        GetActivitySnapshot: okQuery({ recent_events: [] }),
+      },
+    });
+
+    render(<OverviewSpace transport={transport} onNavigateSpace={vi.fn()} />);
+
+    expect(await screen.findByText("1/2 modèles prêts")).toBeVisible();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("region", { name: "Démarrer en 3 étapes" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+});

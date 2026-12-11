@@ -30,6 +30,15 @@ const REFERENCE_COMPARISON: readonly CostRow[] = [
   ...CLOUD_REFERENCE_BARS,
 ];
 
+function compactModelChartLabel(modelId: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower.startsWith("claude-haiku-4-5")) return "Haiku 4.5";
+  if (lower.startsWith("claude-haiku")) return "Claude Haiku";
+  if (lower.startsWith("qwen2.5-coder")) return "Qwen2.5 Coder";
+  if (modelId.length <= 14) return modelId;
+  return `${modelId.slice(0, 12)}…`;
+}
+
 export function ModelCostComparisonChart({
   profiles = [],
 }: {
@@ -41,7 +50,7 @@ export function ModelCostComparisonChart({
   const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
     const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
     const est = estimateModelUsdPerMillion(profile.model, tier);
-    const shortName = profile.model.length > 11 ? `${profile.model.slice(0, 9)}…` : profile.model;
+    const shortName = compactModelChartLabel(profile.model);
     return {
       model: shortName,
       inputUsd: est.input,

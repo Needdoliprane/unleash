@@ -23,6 +23,8 @@ const profiles = [
 export const scopeLabels: Readonly<Record<string, string>> = {
   "read:metadata": "Lire les métadonnées",
   "read:content": "Lire le contenu",
+  "read:catalog": "Lire le catalogue",
+  "read:finops": "Lire les métriques FinOps",
   "write:content": "Modifier les documents",
   "https://www.googleapis.com/auth/drive.readonly": "Lire les fichiers Drive",
   "drive.readonly": "Lire les fichiers Drive",

@@ -179,6 +179,9 @@ export function WorkflowsSpace({
           daemonReady={daemonReady}
           onMutation={onMutation}
           onPublishWorkflow={describe}
+          onCreateWorkflow={() => {
+            setWizardOpen(true);
+          }}
           {...(onOpenMissions ? { onOpenMissions } : {})}
         />
       ) : null}

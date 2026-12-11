@@ -32,10 +32,19 @@ function CardModelPolicy({
 }) {
   const policy = useRoleModelPolicy(reader, projectId, roleVersionId);
   return (
-    <span className="hierarchy-node-detail" id={descriptionId}>
-      {policy.kind === "ready" ? "Politique modèle · " : ""}
-      {rolePolicyLabel(policy)}
-    </span>
+    <>
+      {roleVersionId ? (
+        <span className="hierarchy-node-detail" title={roleVersionId}>
+          {policy.roleName
+            ? `Rôle · ${policy.roleName}${policy.roleVersion !== undefined ? ` v${String(policy.roleVersion)}` : ""}`
+            : "Rôle publié"}
+        </span>
+      ) : null}
+      <span className="hierarchy-node-detail" id={descriptionId}>
+        {policy.kind === "ready" ? "Politique modèle · " : ""}
+        {rolePolicyLabel(policy)}
+      </span>
+    </>
   );
 }
 
@@ -249,11 +258,7 @@ export function HierarchyDiagram({
                         {assignedMission ? (
                           <span className="hierarchy-node-detail">{assignedMission.title}</span>
                         ) : null}
-                        {roleVersionId ? (
-                          <span className="hierarchy-node-detail" title={roleVersionId}>
-                            Rôle publié · {roleVersionId.slice(0, 8)}
-                          </span>
-                        ) : node.role && node.role !== "non renseigné" ? (
+                        {!roleVersionId && node.role && node.role !== "non renseigné" ? (
                           <span className="hierarchy-node-detail">{node.role}</span>
                         ) : null}
                         {node.model && node.model !== "non renseigné" ? (

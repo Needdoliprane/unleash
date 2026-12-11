@@ -389,3 +389,23 @@ export function currentProviderInventory(
     )?.models ?? null
   );
 }
+
+export function isProfileDetailQualified(
+  detail: ReturnType<typeof profileDetail> | null | undefined,
+): boolean {
+  if (!detail) return false;
+  if (detail.qualification === "qualified" || detail.qualification === "ready") {
+    return true;
+  }
+  return (
+    detail.observations.some(
+      (obs) =>
+        obs.status === "generation_observed" &&
+        obs.generationOutcome !== "refusal" &&
+        obs.generationOutcome !== "invalid_contract",
+    ) ||
+    (detail.latestProbeOutcome?.phase === "generation_probe" &&
+      detail.latestProbeOutcome.state === "ended" &&
+      detail.latestProbeOutcome.outcome === "succeeded")
+  );
+}

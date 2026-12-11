@@ -125,17 +125,16 @@ export function buildWorkflowMarkdown({
   return lines.join("\n");
 }
 
-export function downloadMarkdownFile(filename: string, content: string): boolean {
+function triggerTextDownload(filename: string, content: string, mimeType: string): boolean {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return false;
   }
-  const safeName = filename.endsWith(".md") ? filename : `${filename}.md`;
   try {
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = safeName;
+    link.download = filename;
     link.rel = "noopener";
     link.style.display = "none";
     document.body.appendChild(link);
@@ -148,4 +147,15 @@ export function downloadMarkdownFile(filename: string, content: string): boolean
   } catch {
     return false;
   }
+}
+
+export function downloadMarkdownFile(filename: string, content: string): boolean {
+  const safeName = filename.endsWith(".md") ? filename : `${filename}.md`;
+  return triggerTextDownload(safeName, content, "text/markdown;charset=utf-8");
+}
+
+export function downloadJsonFile(filename: string, content: string): boolean {
+  const safeName = filename.endsWith(".json") ? filename : `${filename}.json`;
+  const safeContent = redactSecretsForAiPrompt(content).redacted;
+  return triggerTextDownload(safeName, safeContent, "application/json;charset=utf-8");
 }

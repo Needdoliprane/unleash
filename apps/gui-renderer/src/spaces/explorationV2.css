@@ -66,7 +66,7 @@
 }
 
 .exploration-card .catalog-row {
-  padding-inline: 0;
+  padding-inline: var(--space-2);
 }
 
 .exploration-permissions {

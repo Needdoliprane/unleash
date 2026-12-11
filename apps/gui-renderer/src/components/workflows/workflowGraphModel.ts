@@ -101,6 +101,12 @@ const leafLabels: ReadonlyMap<string, string> = new Map([
 
 export function workflowLabel(id: string): string {
   if (/^wf\.intent\./u.test(id)) return "Workflow créé depuis un objectif";
+  if (/^wv[-_.]auto[-_.]/iu.test(id)) {
+    return /replay/iu.test(id)
+      ? "Automatisation déterministe (replay)"
+      : "Automatisation déterministe";
+  }
+  if (/^wv[-_.]qual[-_.]/iu.test(id)) return "Contrôle qualité système";
   const cleaned = id.replace(/[._-]+/g, " ").trim();
   return leafLabels.get(id) ?? cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }

@@ -131,7 +131,9 @@ test.describe("Demo 09 — Navigation Contrôlée & Egress Fail-Closed", () => {
       await page.getByTestId("provider-wizard-save").click();
       const ssrfAlert = ssrfWizard.getByRole("alert").first();
       await expect(ssrfAlert).toBeVisible({ timeout: 15_000 });
-      await expect(ssrfAlert).toContainText(/invalide|interdit|refus|rejet|SSRF|169\.254|priv|lien|local|adresse|impossible/i);
+      await expect(ssrfAlert).toContainText(
+        /invalide|interdit|refus|rejet|SSRF|169\.254|priv|lien|local|adresse|impossible/i,
+      );
       await humanPause(page, 1400);
       await demo.captureStep(
         3,

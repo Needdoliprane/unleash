@@ -84,6 +84,19 @@ function buildDeterministicLocalSuggestion(
             success_when: { op: "exists", path: "/results/root/status" },
           };
           fixes.push("ajout de la condition de succès");
+        } else {
+          const completionRec = { ...(doc.completion as Record<string, unknown>) };
+          const sw = completionRec.success_when;
+          if (sw && typeof sw === "object" && !Array.isArray(sw)) {
+            const swRec = { ...(sw as Record<string, unknown>) };
+            if (typeof swRec.path === "string" && !swRec.path.trim().startsWith("/")) {
+              const trimmed = swRec.path.trim();
+              swRec.path = trimmed.includes("/") ? `/${trimmed}` : "/results/root/status";
+              completionRec.success_when = swRec;
+              doc.completion = completionRec;
+              fixes.push("correction du pointeur JSON de complétion (/results/…)");
+            }
+          }
         }
         const proposed = JSON.stringify(doc, null, 2);
         return {

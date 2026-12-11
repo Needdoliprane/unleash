@@ -377,10 +377,63 @@ export function formatEnumLabel(value: string): string {
     aborted: "Annulée",
     claimed: "Prise en charge",
     dispatching: "En cours de distribution",
+    not_dispatched: "En attente d'envoi",
     completed: "Terminée",
+    succeeded: "Réussie",
+    failed: "Échouée",
+    cancelled: "Annulée",
     authorized: "Autorisée",
+    healthy: "Opérationnel",
+    unhealthy: "Indisponible",
+    unavailable: "Indisponible",
+    unknown_after_send: "Issue inconnue après envoi",
+    in_flight: "En cours d'exécution",
+    awaiting_human: "En attente d'intervention",
+    awaiting_approval: "Validation humaine requise",
+    cancel_requested: "Annulation demandée",
+    external_write: "Écriture externe",
+    local_write: "Écriture locale",
+    local_read: "Lecture locale",
+    process_exec: "Exécution de processus",
+    network_egress: "Sortie réseau",
   };
   return labels[value] ?? value.replace(/_/g, " ");
+}
+
+export function formatApprovalReason(reason: string, commandSummary?: string | null): string {
+  const trimmed = reason.trim();
+  if (!trimmed || trimmed === "approval_required" || trimmed === "state:approval_required") {
+    return commandSummary
+      ? `Validation humaine requise · ${commandSummary}`
+      : "Validation humaine requise";
+  }
+  if (trimmed.startsWith("state:")) {
+    const code = trimmed.slice("state:".length).trim();
+    return formatEnumLabel(code);
+  }
+  return trimmed;
+}
+
+export function formatApprovalScope(
+  scope: string | null | undefined,
+  projectName?: string | null,
+): string {
+  const trimmed = scope?.trim() ?? "";
+  if (!trimmed || trimmed === "global") {
+    return projectName ? `${projectName} · périmètre vérifié` : "Portée globale vérifiée";
+  }
+  if (isValidUuid(trimmed) || /^[a-f0-9-]{24,}$/iu.test(trimmed)) {
+    return projectName
+      ? `${projectName} · opération protégée`
+      : "Opération protégée (périmètre vérifié)";
+  }
+  if (trimmed === "external_effect") {
+    return "Effet externe contrôlé";
+  }
+  if (trimmed === "backup" || trimmed === "backup_request") {
+    return "Sauvegarde locale protégée";
+  }
+  return formatEnumLabel(trimmed);
 }
 
 export function extractErrorDetails(error: unknown): {
