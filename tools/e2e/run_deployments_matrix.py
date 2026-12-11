@@ -1541,16 +1541,16 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
         ks_rec = wait_backup_manifest(b_ks, {"blocked"}, timeout_s=10.0)
         assert ks_rec.get("manifest") is None and ks_rec.get("blocked_reason"), ks_rec
 
-        # Check live ai-guard-live ports (:14000, :18444, :18787) read-only
+        # Check live ai-guard-live ports (:14000 HTTP, :18444 HTTPS, :18787 HTTP) read-only
         aig_status = []
         ctx_unv = ssl._create_unverified_context()
-        for p in (14000, 18444, 18787):
+        for scheme, p, path in (("http", 14000, "/healthz"), ("https", 18444, "/"), ("http", 18787, "/healthz")):
             try:
-                req = urllib.request.Request(f"https://127.0.0.1:{p}/", method="GET")
+                req = urllib.request.Request(f"{scheme}://127.0.0.1:{p}{path}", method="GET")
                 with urllib.request.urlopen(req, context=ctx_unv, timeout=4) as resp:
-                    aig_status.append(f":{p}->HTTP {resp.status}")
+                    aig_status.append(f":{p}->{scheme.upper()} {resp.status}")
             except urllib.error.HTTPError as exc:
-                aig_status.append(f":{p}->HTTP {exc.code}")
+                aig_status.append(f":{p}->{scheme.upper()} {exc.code}")
             except Exception as exc:
                 aig_status.append(f":{p}->{type(exc).__name__}")
         details.append(

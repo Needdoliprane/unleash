@@ -108,9 +108,10 @@ function runDetails(value: unknown, target: RunTarget | null) {
     offersStart:
       isPrepared &&
       purpose === "operational" &&
-      typeof fields.plan === "object" &&
-      fields.plan !== null &&
-      !Array.isArray(fields.plan),
+      ((typeof fields.plan === "object" && fields.plan !== null && !Array.isArray(fields.plan)) ||
+        (typeof fields.automation === "object" &&
+          fields.automation !== null &&
+          !Array.isArray(fields.automation))),
   };
 }
 
@@ -437,7 +438,7 @@ function RunDetail({
       </div>
       {detail !== null ? (
         <WorkflowRunFlowChart
-          state={detail.state}
+          state={detail.rawState}
           stepCount={detail.forEachCursors.length}
           {...(detail.forEachCursors[0]
             ? {

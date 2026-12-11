@@ -265,4 +265,66 @@ describe("T-F014 V2 — délégation et navigation du graphe", () => {
     await user.keyboard("{Home}");
     expect(screen.getByRole("button", { name: "Inspecter Agent 0 — N+2" })).toHaveFocus();
   });
+  it("déduit l’ancêtre N+2 comme owner_agent_id lors d’une délégation sous un N+1", async () => {
+    const MANAGER_N1 = "00000000-0000-4000-8000-000000000106";
+    const transport = new FixtureTransport({
+      queries: {
+        ListAgents: reply({
+          items: [
+            { agent_id: PARENT, level: "n_plus2", state: "active", project_id: PROJECT },
+            {
+              agent_id: MANAGER_N1,
+              level: "n_plus1",
+              organization_parent_id: PARENT,
+              state: "active",
+              project_id: PROJECT,
+            },
+          ],
+        }),
+        SearchRoles: reply({
+          items: [{ id: "role.exec", version_id: ROLE, version: 1, status: "published" }],
+        }),
+        SearchEvents: reply({
+          items: [{ payload: { scope_ref: scope, scope_revision: 4 } }],
+        }),
+      },
+      commands: {
+        CreateAgent: ({ command_id, aggregate_id }) => ({
+          receipt_id: STREAM,
+          command_id,
+          aggregate_id,
+          state: "accepted",
+          new_revision: 1,
+          accepted_at: "2026-12-05T05:00:00Z",
+          operation_id: null,
+          event_cursor: { stream_id: STREAM, sequence: 2 },
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    render(<Form transport={transport} level="N" />);
+    const parentField = await screen.findByRole("combobox", { name: "Agent de rattachement" });
+    await user.click(within(parentField.parentElement ?? parentField).getByRole("button"));
+    await user.click(await screen.findByRole("option", { name: /Responsable/i }));
+    const roleField = screen.getByRole("combobox", { name: "Rôle publié" });
+    await user.click(within(roleField.parentElement ?? roleField).getByRole("button"));
+    await user.click(await screen.findByRole("option", { name: /role\.exec/i }));
+    await user.type(
+      screen.getByRole("textbox", { name: "Résultat attendu" }),
+      "Vérifier l'isolation N+1 vers N+2",
+    );
+    const submit = screen.getByRole("button", { name: "Créer l’agent de niveau N" });
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await waitFor(() => {
+      expect(transport.commands("CreateAgent")).toHaveLength(1);
+    });
+    expect(transport.commands("CreateAgent")[0]?.request.payload).toMatchObject({
+      mode: "operator_delegation",
+      level: "N",
+      organization_parent_id: MANAGER_N1,
+      owner_agent_id: PARENT,
+      scope_ref: scope,
+    });
+  });
 });

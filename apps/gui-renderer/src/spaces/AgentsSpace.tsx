@@ -129,14 +129,28 @@ export function AgentsSpace({
     decodeInvocations,
     attempt,
   );
-  const missions =
-    missionsRead.state === "ready"
-      ? missionsRead.data.map((mission, index) => ({
-          ...mission,
-          title: missionTitle(mission, index, projectsDir.selectedProject?.name),
-        }))
-      : [];
-  const mission = missions.find((item) => item.id === selectedMissionId) ?? missions[0] ?? null;
+  const missions = useMemo(
+    () =>
+      missionsRead.state === "ready"
+        ? missionsRead.data.map((mission, index) => ({
+            ...mission,
+            title: missionTitle(mission, index, projectsDir.selectedProject?.name),
+          }))
+        : [],
+    [missionsRead, projectsDir.selectedProject?.name],
+  );
+  const mission = useMemo(
+    () =>
+      missions.find((item) => item.id === selectedMissionId) ??
+      missions.find((item) => item.state === "active") ??
+      missions.find(
+        (item) =>
+          item.state !== "succeeded" && item.state !== "failed" && item.state !== "cancelled",
+      ) ??
+      missions[0] ??
+      null,
+    [missions, selectedMissionId],
+  );
   const invocations = invocationsRead.state === "ready" ? invocationsRead.data : [];
   const invocation =
     invocations.find((item) => item.id === selectedInvocationId) ??

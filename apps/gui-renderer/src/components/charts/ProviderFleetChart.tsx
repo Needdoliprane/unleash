@@ -13,8 +13,10 @@ import {
 
 export function ProviderFleetChart({
   profiles,
+  qualifiedReferences,
 }: {
   readonly profiles: readonly ProviderProfileRow[];
+  readonly qualifiedReferences?: ReadonlySet<string>;
 }) {
   const animate = !prefersReducedMotion();
   let localReady = 0;
@@ -26,7 +28,10 @@ export function ProviderFleetChart({
 
   for (const profile of profiles) {
     const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
-    const isReady = profile.qualification === "qualified" || profile.qualification === "ready";
+    const isReady =
+      profile.qualification === "qualified" ||
+      profile.qualification === "ready" ||
+      (qualifiedReferences?.has(profile.reference) ?? false);
     if (tier === "local") {
       if (isReady) localReady += 1;
       else localPending += 1;

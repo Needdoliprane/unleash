@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ProviderProfilesPanel } from "../components/ProviderProfilesPanel";
 import { BudgetAllocationChart } from "../components/charts/BudgetAllocationChart";
 import { CapacityGaugeChart } from "../components/charts/CapacityGaugeChart";
 import { OverviewActivityChart } from "../components/charts/OverviewActivityChart";
@@ -223,5 +224,114 @@ describe("Certification UI/UX 2026 — Human-first, Dataviz & Console Zéro Erre
     if (summary) await user.click(summary);
     await user.click(screen.getByRole("button", { name: "Copier Identifiant" }));
     expect(writeText).toHaveBeenCalledWith("abc-123-tech-id");
+  });
+
+  it("WorkflowRunFlowChart marque Terminé (succeeded/Réussi) et Exécution en pause (paused)", () => {
+    const view = render(<WorkflowRunFlowChart state="succeeded" stepCount={4} />);
+    const succeededSteps = Array.from(view.container.querySelectorAll(".ui-flow-step")).map((el) =>
+      el.getAttribute("data-status"),
+    );
+    expect(succeededSteps).toEqual(["done", "done", "done"]);
+
+    view.rerender(<WorkflowRunFlowChart state="Réussi" stepCount={4} />);
+    const frenchSucceeded = Array.from(view.container.querySelectorAll(".ui-flow-step")).map((el) =>
+      el.getAttribute("data-status"),
+    );
+    expect(frenchSucceeded).toEqual(["done", "done", "done"]);
+
+    view.rerender(
+      <WorkflowRunFlowChart state="paused" stepCount={4} batchCompleted={12} batchTotal={20} />,
+    );
+    const pausedSteps = Array.from(view.container.querySelectorAll(".ui-flow-step")).map((el) =>
+      el.getAttribute("data-status"),
+    );
+    expect(pausedSteps).toEqual(["done", "paused", "upcoming"]);
+  });
+
+  it("ProviderProfilesPanel qualifie un profil sur generation_probe réussie et met à jour ProviderFleetChart", async () => {
+    const pReady = "00000000-0000-4000-8000-000000000701";
+    const pPending = "00000000-0000-4000-8000-000000000702";
+    const readyRow = {
+      profile_id: pReady,
+      profile_version: 1,
+      profile_version_ref: `${pReady}@1`,
+      model: "gpt-4o-mini",
+      provider_kind: "openai",
+      data_locality: "approved_remote",
+      qualification: "required",
+    };
+    const pendingRow = {
+      profile_id: pPending,
+      profile_version: 1,
+      profile_version_ref: `${pPending}@1`,
+      model: "smollm2:135m",
+      provider_kind: "ollama",
+      data_locality: "local_only",
+      qualification: "required",
+    };
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: okQuery([]),
+        GetDaemonStatus: okQuery({ authority_generation: PROJECT_ID }),
+        ListProviderProfiles: okQuery({
+          profiles: [readyRow, pendingRow],
+          next_after_profile_id: null,
+        }),
+        ReadSettings: okQuery({ revision: 1, chat_default_profile: null }),
+        ReadPolicySummary: okQuery({ provider_probe_mandates: [] }),
+        GetProviderProfile: (input) => {
+          const payload = input.payload as { profile_id?: string };
+          if (payload.profile_id === pReady) {
+            return okQuery({
+              ...readyRow,
+              configuration_digest: `sha256:${"11".repeat(32)}`,
+              configuration_receipt_id: pReady,
+              observations: [
+                {
+                  probe_id: pReady,
+                  phase: "generation_probe",
+                  status: "generation_observed",
+                  result_ref: `provider-probe:${pReady}`,
+                  observed_at_ms: 1795348800000,
+                },
+              ],
+              latest_probe_outcome: {
+                probe_id: pReady,
+                phase: "generation_probe",
+                state: "ended",
+                outcome: "succeeded",
+                observed_at_ms: 1795348800000,
+              },
+            });
+          }
+          return okQuery({
+            ...pendingRow,
+            configuration_digest: `sha256:${"22".repeat(32)}`,
+            configuration_receipt_id: pPending,
+            observations: [
+              {
+                probe_id: pPending,
+                phase: "inventory",
+                status: "inventory_observed",
+                result_ref: `provider-probe:${pPending}`,
+                observed_at_ms: 1795348800000,
+              },
+            ],
+            latest_probe_outcome: {
+              probe_id: pPending,
+              phase: "inventory",
+              state: "ended",
+              outcome: "succeeded",
+              observed_at_ms: 1795348800000,
+            },
+          });
+        },
+      },
+    });
+
+    render(<ProviderProfilesPanel transport={transport} />);
+    const fleetChart = await screen.findByTestId("provider-fleet-chart");
+    await within(fleetChart).findByText("1 / 2");
+    expect(fleetChart).toHaveTextContent("profils qualifiés");
   });
 });

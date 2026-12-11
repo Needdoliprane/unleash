@@ -75,6 +75,10 @@
   max-width: 1380px;
 }
 
+.redesigned-grid:has(> .inspector-disclosure) .main-column {
+  padding-bottom: 76px;
+}
+
 /* Floating Inspector pill when closed (0px layout gutter) -> elevated slide-over Sheet when open */
 .redesigned-grid .inspector-disclosure {
   position: fixed;

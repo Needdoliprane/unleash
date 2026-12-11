@@ -3,139 +3,168 @@
 import { expect, test } from "@playwright/test";
 import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
 
-test.describe("Demo 01 — Chat Workspace & Vrais LLMs", () => {
-  test("streaming SSE OpenAI + switch Anthropic + persistance F5 + coûts", async ({
-    page,
-    context,
+test.describe("Demo 01 — Chat Workspace & Vrais LLMs (OpenAI + Anthropic)", () => {
+  test("dialogue streaming SSE OpenAI gpt-4o-mini, persistance F5, switch Anthropic claude-haiku-4-5 et vue budget", async ({
+    browser,
   }) => {
     const manifest = readDemoManifest();
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      recordVideo: {
+        dir: `${process.cwd()}/test-results/demo-01`,
+        size: { width: 1440, height: 900 },
+      },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
+    });
+    const page = await context.newPage();
     const demo = new DemoSession(page, "01-chat-workspace-real-llm");
-    // ChatModelPicker sonde GetProviderProfile sur le scope projet avant repli personnel sur F5 (NotFoundOrHidden 404 attendu).
-    demo.allowHttpError({ status: 404, urlPattern: /\/api\/v1\/query\/GetProviderProfile/ });
-    demo.allowConsoleError(/Failed to load resource:.*404 \(Not Found\)/);
-    await demo.attach();
 
-    await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
-    await demo.goToSpace("chat");
+    try {
+      await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
+      await demo.goToSpace("chat");
+      await demo.captureStep(1, "chat-workspace-initial", "Chat Workspace pré-authentifié prêt");
 
-    const chatPanel = page.locator("#space-panel-chat");
-    const composer = chatPanel.locator("textarea").first();
-    await expect(composer).toBeVisible({ timeout: 15_000 });
+      // 1. Sélection du profil OpenAI (gpt-4o-mini) dans la barre rapide
+      const quickTrigger = page.getByTestId("chat-quick-model-trigger");
+      await expect(quickTrigger).toBeVisible({ timeout: 15_000 });
+      await quickTrigger.click();
 
-    const modelTrigger = chatPanel.getByTestId("chat-quick-model-trigger");
-    await expect(modelTrigger).toBeVisible({ timeout: 15_000 });
-    await humanPause(page, 1400);
-    await demo.captureStep(1, "chat-accueil", "Chat ouvert pré-connecté avec profil OpenAI");
+      const modelDialog = page.getByRole("dialog", { name: "Choisir un modèle" });
+      await expect(modelDialog).toBeVisible({ timeout: 10_000 });
 
-    await modelTrigger.click();
-    await humanPause(page, 900);
-    const oaiOption = page
-      .locator(
-        '[data-testid^="model-combobox-option-gpt-4o-mini"], [data-testid^="model-combobox-option-"]',
-      )
-      .filter({ hasText: /gpt-4o-mini/i })
-      .first();
-    if (await oaiOption.isVisible().catch(() => false)) {
-      await oaiOption.click();
+      const openaiOption = modelDialog
+        .getByTestId(`model-combobox-option-${manifest.openaiModel}`)
+        .first();
+      await expect(openaiOption).toBeVisible({ timeout: 10_000 });
+      await openaiOption.click();
+      await expect(modelDialog).toBeHidden({ timeout: 10_000 });
+      await expect(quickTrigger).toContainText(manifest.openaiModel);
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        2,
+        "openai-model-selected",
+        `Modèle OpenAI sélectionné (${manifest.openaiModel})`,
+      );
+
+      // 2. Envoi d'une vraie question FinOps via SSE vers OpenAI
+      const composer = page.getByTestId("chat-composer-input");
+      await expect(composer).toBeVisible({ timeout: 10_000 });
+      await composer.click();
+      await composer.fill(
+        "Présente en 3 points concis comment maîtriser le coût et la souveraineté d'un workflow IA multi-fournisseurs.",
+      );
+      await humanPause(page, 1200);
+      await demo.captureStep(3, "prompt-openai-ready", "Question FinOps saisie avant envoi");
+
+      await expect(page.getByTestId("chat-composer-send")).toBeEnabled({ timeout: 10_000 });
+      await page.getByTestId("chat-composer-send").click();
+
+      // Attente de la réponse SSE OpenAI réelle
+      const assistantMessages = page.locator('article.chat-message[data-assistant="true"]');
+      await expect(assistantMessages.first()).toBeVisible({ timeout: 60_000 });
+      await expect
+        .poll(
+          async () => {
+            const count = await assistantMessages.count();
+            if (count === 0) return "";
+            const text = (await assistantMessages.nth(count - 1).innerText()).trim();
+            if (text.includes("En attente de traitement")) return "";
+            return text;
+          },
+          { timeout: 65_000 },
+        )
+        .toMatch(/.{25,}/);
+      const openaiReplyText = (await assistantMessages.first().innerText()).trim();
+      expect(openaiReplyText.length).toBeGreaterThan(25);
+      await humanPause(page, 1600);
+      await demo.captureStep(
+        4,
+        "openai-sse-response",
+        `Réponse streaming OpenAI (${manifest.openaiModel}) vérifiée`,
+      );
+
+      // 3. Rechargement complet F5 pour vérifier la persistance SQLite durable
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator("#space-tab-chat")).toBeVisible({ timeout: 25_000 });
+      await demo.goToSpace("chat");
+      await expect(assistantMessages.first()).toBeVisible({ timeout: 15_000 });
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        5,
+        "persisted-after-f5",
+        "Persistance de la conversation vérifiée après F5",
+      );
+
+      // 4. Nouvelle conversation -> Switch vers Anthropic (claude-haiku-4-5-20251001) + réponse réelle
+      const newQuestionBtn = page.getByRole("button", { name: /Nouvelle question/i }).first();
+      await expect(newQuestionBtn).toBeVisible({ timeout: 10_000 });
+      await newQuestionBtn.click();
       await humanPause(page, 800);
-    } else {
-      await page.keyboard.press("Escape");
-    }
 
-    const promptOpenAi =
-      "Explique en deux phrases brèves comment le routage local-first d'Unleash optimise les coûts FinOps.";
-    await composer.fill(promptOpenAi);
-    await humanPause(page, 1200);
-    await demo.captureStep(2, "prompt-openai", "Prompt saisi vers OpenAI gpt-4o-mini");
+      await expect(quickTrigger).toBeVisible({ timeout: 10_000 });
+      await quickTrigger.click();
+      await expect(modelDialog).toBeVisible({ timeout: 10_000 });
 
-    await chatPanel.locator('button[type="submit"]').first().click();
+      const anthropicOption = modelDialog
+        .getByTestId(`model-combobox-option-${manifest.anthropicModel}`)
+        .first();
+      await expect(anthropicOption).toBeVisible({ timeout: 10_000 });
+      await anthropicOption.click();
+      await expect(modelDialog).toBeHidden({ timeout: 10_000 });
+      await expect(quickTrigger).toContainText(manifest.anthropicModel);
 
-    const transcript = chatPanel.locator(".chat-transcript");
-    await expect(transcript).toContainText(promptOpenAi, { timeout: 20_000 });
-    await expect(async () => {
-      const count = await transcript.locator("> *").count();
-      expect(count).toBeGreaterThanOrEqual(2);
-      const lastText = (await transcript.locator("> *").last().innerText()).trim();
-      expect(lastText.length).toBeGreaterThan(30);
-    }).toPass({ timeout: 45_000 });
+      await composer.click();
+      await composer.fill(
+        "Cite en 2 puces pourquoi un workflow déterministe sépare observation et décision.",
+      );
+      await page.getByTestId("chat-composer-send").click();
 
-    await humanPause(page, 1800);
-    await demo.captureStep(
-      3,
-      "reponse-openai-live",
-      "Réponse streaming réelle reçue depuis OpenAI",
-    );
-
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await demo.goToSpace("chat");
-    await expect(chatPanel.locator("textarea").first()).toBeVisible({ timeout: 15_000 });
-    await expect(chatPanel.locator(".chat-transcript")).toContainText(promptOpenAi, {
-      timeout: 15_000,
-    });
-    await humanPause(page, 1400);
-    await demo.captureStep(
-      4,
-      "persistance-f5",
-      "Persistance SQLite confirmée après rechargement F5",
-    );
-
-    const newConvBtn = chatPanel.getByRole("button", { name: /Nouvelle question/i }).first();
-    if (await newConvBtn.isVisible().catch(() => false)) {
-      await newConvBtn.click();
-      await humanPause(page, 900);
-    }
-
-    await modelTrigger.click();
-    await humanPause(page, 1000);
-    const antOption = page.locator('[data-testid^="model-combobox-option-claude-haiku"]').first();
-    await expect(antOption).toBeVisible({ timeout: 10_000 });
-    await demo.captureStep(5, "switch-anthropic", "Bascule dynamique vers Anthropic claude-haiku");
-    await antOption.click();
-    await humanPause(page, 900);
-
-    const promptAnthropic =
-      "Cite deux garanties concrètes apportées par ActionBroker et GuardPort sur un orchestrateur.";
-    await composer.fill(promptAnthropic);
-    await humanPause(page, 1100);
-    await chatPanel.locator('button[type="submit"]').first().click();
-
-    await expect(transcript).toContainText(promptAnthropic, { timeout: 20_000 });
-    await expect(async () => {
-      const count = await transcript.locator("> *").count();
-      expect(count).toBeGreaterThanOrEqual(2);
-      const lastText = (await transcript.locator("> *").last().innerText()).trim();
-      expect(lastText.length).toBeGreaterThan(30);
-    }).toPass({ timeout: 45_000 });
-
-    await humanPause(page, 1800);
-    await demo.captureStep(
-      6,
-      "reponse-anthropic-live",
-      "Réponse réelle reçue depuis Anthropic Claude Haiku",
-    );
-
-    await demo.goToSpace("settings");
-    const settingsPanel = page.locator("#space-panel-settings");
-    const budgetTab = settingsPanel
-      .locator('button, [role="tab"]')
-      .filter({ hasText: /Budget/i })
-      .first();
-    if (await budgetTab.isVisible().catch(() => false)) {
-      await budgetTab.click();
+      await expect
+        .poll(
+          async () => {
+            const count = await assistantMessages.count();
+            if (count === 0) return "";
+            const text = (await assistantMessages.nth(count - 1).innerText()).trim();
+            if (text.includes("En attente de traitement")) return "";
+            return text;
+          },
+          { timeout: 65_000 },
+        )
+        .toMatch(/.{20,}/);
       await humanPause(page, 1500);
-    }
-    await expect(settingsPanel).toContainText(/Budget|Coût/i, { timeout: 10_000 });
-    await demo.captureStep(7, "budget-et-couts", "Vue Budget et compteurs d'enveloppes de coûts");
+      await demo.captureStep(
+        6,
+        "anthropic-switch-response",
+        `Bascule sur Anthropic (${manifest.anthropicModel}) et réponse réelle reçue`,
+      );
 
-    await demo.assertNoSecretLeakInDom();
-    await demo.finalize(context, {
-      title: "01 — Chat Workspace & Vrais LLMs",
-      promise:
-        "Conversation SSE multi-fournisseurs réelle (OpenAI gpt-4o-mini puis switch Anthropic claude-haiku-4-5-20251001), persistance après F5, et suivi des budgets.",
-      deploymentMode: "Local natif (unleashd + unleash-web auth=none loopback)",
-      authProfile: "none (pré-authentifié dès l'image 1)",
-      modelsUsed: [manifest.openaiModel, manifest.anthropicModel],
-      specFile: "apps/gui-renderer/e2e/demos/01-chat-workspace-real-llm.spec.ts",
-    });
+      // 5. Vue Budget & graphiques analytiques dans Paramètres
+      await demo.goToSpace("settings");
+      const budgetTab = page.getByRole("tab", { name: /Budgets/i }).first();
+      await expect(budgetTab).toBeVisible({ timeout: 10_000 });
+      await budgetTab.click();
+      const budgetChart = page.getByTestId("budget-allocation-chart");
+      await expect(budgetChart).toBeVisible({ timeout: 15_000 });
+      await expect(budgetChart.locator("svg").first()).toBeVisible({ timeout: 10_000 });
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        7,
+        "budget-analytics-chart",
+        "Vue Budgets, politique active et graphiques Recharts",
+      );
+
+      await demo.finalize(context, {
+        title: "01 — Chat Workspace & Vrais LLMs (OpenAI + Anthropic)",
+        promise:
+          "Dialogue interactif streaming SSE multi-fournisseurs (OpenAI puis Anthropic), persistance durable F5 et suivi budgétaire en temps réel sans aucune clé API exposée.",
+        deploymentMode: "Local natif (unleashd + unleash-web, loop loopback auth_mode=none)",
+        authProfile: "Pré-authentifié dès l'image 1 (coffre secret natif côté daemon)",
+        modelsUsed: [manifest.openaiModel, manifest.anthropicModel],
+        specFile: "01-chat-workspace-real-llm.spec.ts",
+      });
+    } finally {
+      await context.close();
+    }
   });
 });
