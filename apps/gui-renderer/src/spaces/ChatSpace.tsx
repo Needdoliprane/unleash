@@ -479,7 +479,7 @@ function ScopedChat({
         ) : null}
         <Button
           className="chat-text-button"
-          data-testid="chat-export-markdown"
+          {...(active ? { "data-testid": "chat-export-markdown" } : {})}
           aria-label="Exporter la conversation en Markdown"
           onPress={exportCurrentChatMarkdown}
         >
@@ -659,7 +659,7 @@ function ScopedChat({
             </label>
             <textarea
               id={titleId + "-question"}
-              data-testid="chat-composer-input"
+              {...(active ? { "data-testid": "chat-composer-input" } : {})}
               aria-describedby={noticeId}
               ref={textbox}
               placeholder="Écrivez votre question…"
@@ -727,7 +727,7 @@ function ScopedChat({
               <Button
                 type="submit"
                 className="control-button control-button-primary"
-                data-testid="chat-composer-send"
+                {...(active ? { "data-testid": "chat-composer-send" } : {})}
                 isDisabled={!canSend}
               >
                 Envoyer <Icon name="arrow-up" />

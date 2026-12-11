@@ -476,4 +476,35 @@ describe("ChatSpace", () => {
     expect(transport.commands("SendHumanMessage")).toHaveLength(0);
     expect(transport.commands("CreateWorkflowDraft")).toHaveLength(0);
   });
+
+  it("n’expose les sélecteurs de test actifs que sur le panneau de projet courant", async () => {
+    const { transport } = chatFixture();
+    const user = userEvent.setup();
+    const configure = vi.fn();
+    const { rerender } = render(
+      <ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />,
+    );
+    await user.type(screen.getByTestId("chat-composer-input"), "Brouillon Alpha");
+    rerender(<ChatSpace transport={transport} projectId={beta} onConfigureModel={configure} />);
+    expect(screen.getAllByTestId("chat-composer-input")).toHaveLength(1);
+    expect(screen.getAllByTestId("chat-composer-send")).toHaveLength(1);
+    expect(screen.getAllByTestId("chat-export-markdown")).toHaveLength(1);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("");
+
+    rerender(
+      <ChatSpace
+        transport={transport}
+        projectId={beta}
+        active={false}
+        onConfigureModel={configure}
+      />,
+    );
+    expect(screen.queryAllByTestId("chat-composer-input")).toHaveLength(0);
+    expect(screen.queryAllByTestId("chat-composer-send")).toHaveLength(0);
+    expect(screen.queryAllByTestId("chat-export-markdown")).toHaveLength(0);
+
+    rerender(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />);
+    expect(screen.getAllByTestId("chat-composer-input")).toHaveLength(1);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("Brouillon Alpha");
+  });
 });
