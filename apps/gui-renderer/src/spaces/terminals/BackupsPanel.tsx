@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { SmartField } from "../../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../../ipc/types";
@@ -176,6 +176,26 @@ export function BackupsPanel({
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
+  const backupState = backupManifestRead.state === "ready" ? backupManifestRead.data.state : null;
+  useEffect(() => {
+    if (
+      !daemonReady ||
+      !backupState ||
+      (backupState !== "claimed" &&
+        backupState !== "requested" &&
+        backupState !== "dispatching" &&
+        backupState !== "running" &&
+        backupState !== "pending")
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      refresh();
+    }, 900);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [backupState, daemonReady, refresh]);
   const cmd = useSpaceCommand(
     transport,
     (op, receipt) => {
@@ -344,6 +364,9 @@ export function BackupsPanel({
                   >
                     {formatEnumLabel(backupManifestRead.data.state)}
                   </span>
+                  {backupManifestRead.data.actionState === "approval_required" ? (
+                    <span className="badge badge-attention">Approbation requise</span>
+                  ) : null}
                 </>
               ) : backupManifestRead.state === "error" ? (
                 <span className="badge badge-danger">Manifeste indisponible</span>
@@ -351,6 +374,13 @@ export function BackupsPanel({
                 <span className="badge">Lecture manifeste…</span>
               )}
             </div>
+            {backupManifestRead.state === "ready" &&
+            backupManifestRead.data.actionState === "approval_required" ? (
+              <div className="space-muted space-mt-1" role="status">
+                Approbation humaine GuardPort requise — examinez la demande dans Paramètres →
+                Sécurité &amp; Garde.
+              </div>
+            ) : null}
             {selectedBackupInvalidReason ? (
               <div className="space-error-box space-mt-1" role="alert">
                 <span>
@@ -368,6 +398,10 @@ export function BackupsPanel({
                   <div>
                     <dt>Lignée</dt>
                     <dd>{formatEnumLabel(backupManifestRead.data.lineageStatus)}</dd>
+                  </div>
+                  <div>
+                    <dt>Action GuardPort</dt>
+                    <dd>{formatEnumLabel(backupManifestRead.data.actionState)}</dd>
                   </div>
                   <div>
                     <dt>Empreinte</dt>

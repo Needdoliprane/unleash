@@ -509,15 +509,7 @@ fn backup_authority_and_intent(
         scope_revision: record.scope_revision,
         policy_revision: record.policy_revision,
         lineage_fence: record.lineage_fence,
-        action_deadline: TimestampMs::new(
-            state
-                .store
-                .config()
-                .clock
-                .now_ms()
-                .as_i64()
-                .saturating_add(300_000),
-        ),
+        action_deadline: TimestampMs::new(record.created_at_ms.as_i64().saturating_add(300_000)),
         isolation_requirements: IsolationRequirements::from_authority(&authority),
         secret_refs: Vec::new(),
         provenance: ActionProvenance::EngineInternal,

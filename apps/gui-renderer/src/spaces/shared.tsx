@@ -375,6 +375,10 @@ export function formatEnumLabel(value: string): string {
     neutralizing: "Neutralisation en cours",
     capsule_ready: "Capsule prête",
     aborted: "Annulée",
+    claimed: "Prise en charge",
+    dispatching: "En cours de distribution",
+    completed: "Terminée",
+    authorized: "Autorisée",
   };
   return labels[value] ?? value.replace(/_/g, " ");
 }

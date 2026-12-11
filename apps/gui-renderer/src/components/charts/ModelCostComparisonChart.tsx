@@ -41,7 +41,7 @@ export function ModelCostComparisonChart({
   const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
     const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
     const est = estimateModelUsdPerMillion(profile.model, tier);
-    const shortName = profile.model.length > 18 ? `${profile.model.slice(0, 16)}…` : profile.model;
+    const shortName = profile.model.length > 14 ? `${profile.model.slice(0, 12)}…` : profile.model;
     return {
       model: shortName,
       inputUsd: est.input,
@@ -88,18 +88,19 @@ export function ModelCostComparisonChart({
         <span className="ui-chart-pill">Entrée vs Sortie</span>
       </div>
 
-      <ChartFrame height={176} defaultWidth={360}>
+      <ChartFrame height={184} defaultWidth={360}>
         {({ width, height }) => (
           <BarChart
             width={width}
             height={height}
             data={rows}
-            margin={{ top: 10, right: 12, left: -12, bottom: 2 }}
+            margin={{ top: 10, right: 12, left: 6, bottom: 10 }}
           >
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-border)" />
             <XAxis
               dataKey="model"
-              tick={{ fill: "var(--color-text-secondary)", fontSize: 11 }}
+              interval={0}
+              tick={{ fill: "var(--color-text-secondary)", fontSize: 10 }}
               axisLine={false}
               tickLine={false}
             />
@@ -108,7 +109,7 @@ export function ModelCostComparisonChart({
               axisLine={false}
               tickLine={false}
               unit="$"
-              width={40}
+              width={48}
             />
             <Tooltip
               cursor={{ fill: "var(--color-surface-subtle)", opacity: 0.6 }}

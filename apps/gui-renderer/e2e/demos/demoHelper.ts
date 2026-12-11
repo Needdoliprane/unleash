@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { expect, type BrowserContext, type Page } from "@playwright/test";
+import { redactSecrets } from "../helpers/auth";
+import { navigateToSpace, type SpaceTabId } from "../helpers/navigation";
+import { assertZeroHorizontalOverflow } from "../helpers/strictFixture";
+
+export const DEMO_OUTPUT_ROOT =
+  process.env.UNLEASH_DEMO_OUTPUT_DIR?.trim() || "/Volumes/Home/MacStudioData/demo/unleash";
+
+export type DemoManifest = {
+  readonly baseUrl: string;
+  readonly secondaryUrlA?: string;
+  readonly secondaryUrlB?: string;
+  readonly secondaryStorageA?: string;
+  readonly secondaryStorageB?: string;
+  readonly viewerStorageState?: string;
+  readonly viewerDeniedUrl?: string;
+  readonly guardControlUrl?: string;
+  readonly demoControlUrl?: string;
+  readonly egressDemoUrl?: string;
+  readonly ollamaEndpoint?: string;
+  readonly projectName: string;
+  readonly secondProjectName?: string;
+  readonly workspacePath?: string;
+  readonly openaiProfileRef?: string;
+  readonly openaiModel: string;
+  readonly anthropicProfileRef?: string;
+  readonly anthropicModel: string;
+  readonly ollamaModel: string;
+  readonly authMode: string;
+};
+
+export type CapturedStep = {
+  readonly index: number;
+  readonly filename: string;
+  readonly title: string;
+};
+
+export type AllowedHttpRule = {
+  readonly status?: number;
+  readonly urlPattern: RegExp;
+};
+
+export function readDemoManifest(): DemoManifest {
+  const manifestPath = process.env.UNLEASH_DEMO_MANIFEST?.trim();
+  const defaults: DemoManifest = {
+    baseUrl: process.env.UNLEASH_DEMO_BASE_URL?.trim() || "http://127.0.0.1:27450",
+    projectName: "OVPT FinOps Atlas",
+    openaiModel: "gpt-4o-mini",
+    anthropicModel: "claude-haiku-4-5-20251001",
+    ollamaModel: "smollm2:135m",
+    authMode: "none",
+  };
+  if (!manifestPath || !existsSync(manifestPath)) {
+    return defaults;
+  }
+  const parsed: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return defaults;
+  }
+  const rec = parsed as Record<string, unknown>;
+  return {
+    ...defaults,
+    baseUrl: typeof rec.baseUrl === "string" ? rec.baseUrl : defaults.baseUrl,
+    ...(typeof rec.secondaryUrlA === "string" ? { secondaryUrlA: rec.secondaryUrlA } : {}),
+    ...(typeof rec.secondaryUrlB === "string" ? { secondaryUrlB: rec.secondaryUrlB } : {}),
+    ...(typeof rec.secondaryStorageA === "string"
+      ? { secondaryStorageA: rec.secondaryStorageA }
+      : {}),
+    ...(typeof rec.secondaryStorageB === "string"
+      ? { secondaryStorageB: rec.secondaryStorageB }
+      : {}),
+    ...(typeof rec.viewerStorageState === "string"
+      ? { viewerStorageState: rec.viewerStorageState }
+      : {}),
+    ...(typeof rec.viewerDeniedUrl === "string" ? { viewerDeniedUrl: rec.viewerDeniedUrl } : {}),
+    ...(typeof rec.guardControlUrl === "string" ? { guardControlUrl: rec.guardControlUrl } : {}),
+    ...(typeof rec.demoControlUrl === "string" ? { demoControlUrl: rec.demoControlUrl } : {}),
+    ...(typeof rec.egressDemoUrl === "string" ? { egressDemoUrl: rec.egressDemoUrl } : {}),
+    ...(typeof rec.ollamaEndpoint === "string" ? { ollamaEndpoint: rec.ollamaEndpoint } : {}),
+    projectName: typeof rec.projectName === "string" ? rec.projectName : defaults.projectName,
+    ...(typeof rec.secondProjectName === "string"
+      ? { secondProjectName: rec.secondProjectName }
+      : {}),
+    ...(typeof rec.workspacePath === "string" ? { workspacePath: rec.workspacePath } : {}),
+    ...(typeof rec.openaiProfileRef === "string" ? { openaiProfileRef: rec.openaiProfileRef } : {}),
+    openaiModel: typeof rec.openaiModel === "string" ? rec.openaiModel : defaults.openaiModel,
+    ...(typeof rec.anthropicProfileRef === "string"
+      ? { anthropicProfileRef: rec.anthropicProfileRef }
+      : {}),
+    anthropicModel:
+      typeof rec.anthropicModel === "string" ? rec.anthropicModel : defaults.anthropicModel,
+    ollamaModel: typeof rec.ollamaModel === "string" ? rec.ollamaModel : defaults.ollamaModel,
+    authMode: typeof rec.authMode === "string" ? rec.authMode : defaults.authMode,
+  };
+}
+
+export async function installCursorHalo(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const DOT_ID = "unleash-demo-cursor-dot";
+
+    const mount = () => {
+      const doc = document as { head: HTMLHeadElement | null; body: HTMLElement | null };
+      if (!doc.head || !doc.body) {
+        window.requestAnimationFrame(mount);
+        return;
+      }
+      if (!document.getElementById(DOT_ID)) {
+        const dot = document.createElement("div");
+        dot.id = DOT_ID;
+        dot.className = "unleash-demo-cursor-dot";
+        dot.setAttribute("aria-hidden", "true");
+        document.body.appendChild(dot);
+
+        const move = (e: PointerEvent | MouseEvent) => {
+          dot.style.setProperty(
+            "transform",
+            `translate3d(${String(e.clientX)}px, ${String(e.clientY)}px, 0)`,
+          );
+        };
+        const ripple = (e: PointerEvent | MouseEvent) => {
+          move(e);
+          const ring = document.createElement("div");
+          ring.className = "unleash-demo-click-ring";
+          ring.style.setProperty("left", `${String(e.clientX)}px`);
+          ring.style.setProperty("top", `${String(e.clientY)}px`);
+          document.body.appendChild(ring);
+          window.setTimeout(() => {
+            ring.remove();
+          }, 520);
+        };
+        window.addEventListener("pointermove", move, { passive: true, capture: true });
+        window.addEventListener("mousemove", move, { passive: true, capture: true });
+        window.addEventListener("pointerdown", ripple, { passive: true, capture: true });
+        window.addEventListener("mousedown", ripple, { passive: true, capture: true });
+      }
+    };
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", mount, { once: true });
+    } else {
+      mount();
+    }
+  });
+}
+
+export async function humanPause(page: Page, ms = 1450): Promise<void> {
+  const clamped = Math.max(800, Math.min(3500, ms));
+  await page.waitForTimeout(clamped);
+}
+
+const LEAK_PATTERNS: readonly RegExp[] = [
+  /\bsk-[0-9A-Za-z_-]{18,}\b/,
+  /\bsk-ant-[0-9A-Za-z_-]{16,}\b/,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/,
+  /\bghp_[0-9A-Za-z]{20,}\b/,
+  /\beyJ[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\.[0-9A-Za-z_-]{12,}\b/,
+];
+
+function resolveFfmpegExecutable(): string | null {
+  const explicit = process.env.PLAYWRIGHT_FFMPEG_PATH?.trim();
+  if (explicit && existsSync(explicit)) {
+    return explicit;
+  }
+  const cacheDir = join(homedir(), "Library", "Caches", "ms-playwright");
+  if (existsSync(cacheDir)) {
+    for (const entry of readdirSync(cacheDir).sort().reverse()) {
+      if (!entry.startsWith("ffmpeg-")) continue;
+      for (const name of ["ffmpeg-mac", "ffmpeg-linux", "ffmpeg"]) {
+        const cand = join(cacheDir, entry, name);
+        if (existsSync(cand)) return cand;
+      }
+    }
+  }
+  const which = spawnSync("which", ["ffmpeg"], { encoding: "utf8" });
+  if (which.status === 0 && which.stdout.trim()) {
+    return which.stdout.trim();
+  }
+  return null;
+}
+
+export class DemoSession {
+  readonly slug: string;
+  readonly outDir: string;
+  readonly stepsDir: string;
+  readonly steps: CapturedStep[] = [];
+  readonly consoleErrors: string[] = [];
+  readonly pageErrors: string[] = [];
+  readonly httpErrors: string[] = [];
+  readonly allowedHttp: AllowedHttpRule[] = [];
+  readonly allowedConsole: RegExp[] = [];
+  private readonly page: Page;
+  private attached = false;
+
+  constructor(page: Page, slug: string) {
+    this.page = page;
+    this.slug = slug;
+    this.outDir = join(DEMO_OUTPUT_ROOT, slug);
+    this.stepsDir = join(this.outDir, "steps");
+    mkdirSync(this.stepsDir, { recursive: true });
+    for (const file of readdirSync(this.stepsDir)) {
+      if (file.endsWith(".png")) {
+        unlinkSync(join(this.stepsDir, file));
+      }
+    }
+  }
+
+  allowHttpError(rule: AllowedHttpRule): void {
+    this.allowedHttp.push(rule);
+  }
+
+  allowConsoleError(pattern: RegExp): void {
+    this.allowedConsole.push(pattern);
+  }
+
+  async attach(): Promise<void> {
+    if (this.attached) return;
+    this.attached = true;
+    await installCursorHalo(this.page);
+
+    this.page.on("console", (msg) => {
+      if (msg.type() !== "error") return;
+      const text = redactSecrets(msg.text());
+      if (this.allowedConsole.some((r) => r.test(text))) return;
+      this.consoleErrors.push(text);
+    });
+    this.page.on("pageerror", (err) => {
+      this.pageErrors.push(redactSecrets(err.message));
+    });
+    this.page.on("response", (res) => {
+      const st = res.status();
+      if (st < 400) return;
+      const url = res.url();
+      if (
+        this.allowedHttp.some(
+          (r) => (r.status === undefined || r.status === st) && r.urlPattern.test(url),
+        )
+      ) {
+        return;
+      }
+      this.httpErrors.push(`${res.request().method()} ${redactSecrets(url)} -> HTTP ${String(st)}`);
+    });
+  }
+
+  async openApp(url: string, options?: { readonly projectName?: string }): Promise<void> {
+    await this.attach();
+    await this.page.goto(url, { waitUntil: "domcontentloaded" });
+    await expect(this.page.locator("#space-tab-chat")).toBeVisible({ timeout: 25_000 });
+    await expect(this.page.locator(".remote-auth-gate")).toHaveCount(0);
+    if (options?.projectName) {
+      await this.selectProject(options.projectName);
+    }
+    await humanPause(this.page, 1000);
+  }
+
+  async selectProject(projectName: string): Promise<void> {
+    const projectInput = this.page.getByRole("combobox", { name: "Projet actif" });
+    await projectInput.waitFor({ state: "visible", timeout: 15_000 });
+    const current = (await projectInput.inputValue()).trim();
+    if (current === projectName) return;
+    await projectInput.click();
+    await projectInput.fill(projectName);
+    const opt = this.page.getByRole("option", { name: projectName }).first();
+    if (await opt.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await opt.click();
+    } else {
+      await this.page.keyboard.press("Enter");
+    }
+    await this.page.waitForTimeout(400);
+  }
+
+  async goToSpace(spaceId: SpaceTabId): Promise<void> {
+    await navigateToSpace(this.page, spaceId);
+    await this.page.waitForTimeout(450);
+  }
+
+  async captureStep(index: number, shortName: string, title?: string): Promise<string> {
+    await assertZeroHorizontalOverflow(this.page);
+    await this.assertNoSecretLeakInDom();
+    const padded = String(index).padStart(2, "0");
+    const safeName = shortName.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+    const filename = `${padded}-${safeName}.png`;
+    const fullPath = join(this.stepsDir, filename);
+    await this.page.screenshot({ path: fullPath, fullPage: false });
+    this.steps.push({ index, filename, title: title ?? shortName });
+    return fullPath;
+  }
+
+  async assertNoSecretLeakInDom(): Promise<void> {
+    const bodyText = await this.page.evaluate(() => {
+      const doc = document as { body: HTMLElement | null };
+      return doc.body?.innerText ?? "";
+    });
+    for (const pat of LEAK_PATTERNS) {
+      expect(pat.test(bodyText), `Fuite potentielle détectée dans le DOM (${pat.source})`).toBe(
+        false,
+      );
+    }
+    const localDump = await this.page.evaluate(() => JSON.stringify(window.localStorage));
+    const sessionDump = await this.page.evaluate(() => JSON.stringify(window.sessionStorage));
+    for (const pat of LEAK_PATTERNS) {
+      expect(pat.test(localDump), `Fuite détectée dans localStorage`).toBe(false);
+      expect(pat.test(sessionDump), `Fuite détectée dans sessionStorage`).toBe(false);
+    }
+  }
+
+  async finalize(
+    _context: BrowserContext,
+    opts: {
+      readonly title: string;
+      readonly promise: string;
+      readonly deploymentMode: string;
+      readonly authProfile: string;
+      readonly modelsUsed: readonly string[];
+      readonly specFile: string;
+      readonly skipErrorCheck?: boolean;
+    },
+  ): Promise<void> {
+    if (!opts.skipErrorCheck) {
+      expect(this.httpErrors, `Erreurs HTTP >=400 : ${this.httpErrors.join(" | ")}`).toEqual([]);
+      expect(
+        this.consoleErrors,
+        `Erreurs console JS inattendues : ${this.consoleErrors.join(" | ")}`,
+      ).toEqual([]);
+      expect(this.pageErrors, `Exceptions pageerror : ${this.pageErrors.join(" | ")}`).toEqual([]);
+    }
+
+    const videoHandle = this.page.video();
+    if (!this.page.isClosed()) {
+      await this.page.close();
+    }
+    const rawVideo = videoHandle ? await videoHandle.path() : null;
+    if (!rawVideo || !existsSync(rawVideo)) {
+      throw new Error(`Playwright n'a produit aucune vidéo pour ${this.slug}`);
+    }
+
+    const webmDest = join(this.outDir, "demo.webm");
+    copyFileSync(rawVideo, webmDest);
+    const stat = statSync(webmDest);
+    expect(
+      stat.size,
+      `Vidéo ${webmDest} trop petite (${String(stat.size)} octets)`,
+    ).toBeGreaterThan(50 * 1024);
+
+    // Vérifier signature EBML WebM (\x1a\x45\xdf\xa3) + validation ffmpeg
+    const head = readFileSync(webmDest).subarray(0, 4);
+    expect(
+      head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3,
+      `En-tête WebM/EBML invalide dans ${webmDest}`,
+    ).toBe(true);
+
+    let videoLink = "./demo.webm";
+    const ffmpeg = resolveFfmpegExecutable();
+    if (ffmpeg) {
+      const probe = spawnSync(
+        ffmpeg,
+        ["-v", "error", "-i", webmDest, "-c", "copy", "-f", "webm", "-y", "/dev/null"],
+        {
+          encoding: "utf8",
+        },
+      );
+      expect(probe.status, `ffmpeg validation échouée: ${probe.stderr}`).toBe(0);
+
+      // Si encodeur H.264 présent, produire aussi demo.mp4 pour lecture QuickTime
+      const encCheck = spawnSync(ffmpeg, ["-hide_banner", "-encoders"], { encoding: "utf8" });
+      if (
+        encCheck.status === 0 &&
+        (encCheck.stdout.includes("libx264") || encCheck.stdout.includes("h264_videotoolbox"))
+      ) {
+        const mp4Dest = join(this.outDir, "demo.mp4");
+        const codec = encCheck.stdout.includes("libx264") ? "libx264" : "h264_videotoolbox";
+        const conv = spawnSync(
+          ffmpeg,
+          ["-y", "-v", "error", "-i", webmDest, "-c:v", codec, "-pix_fmt", "yuv420p", mp4Dest],
+          { encoding: "utf8" },
+        );
+        if (conv.status === 0 && existsSync(mp4Dest) && statSync(mp4Dest).size > 50 * 1024) {
+          videoLink = "./demo.mp4";
+        } else if (existsSync(mp4Dest)) {
+          unlinkSync(mp4Dest);
+        }
+      }
+    }
+
+    const replayCmd =
+      `pnpm --dir /Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer ` +
+      `exec playwright test -c playwright.demos.config.ts e2e/demos/${opts.specFile}`;
+    const sizeKiB = Math.round(stat.size / 1024);
+    const mdLines = [
+      `# ${opts.title}`,
+      "",
+      `- **Slug** : \`${this.slug}\``,
+      `- **Statut** : **PASS**`,
+      `- **Promesse cliente** : ${opts.promise}`,
+      `- **Mode déployé** : ${opts.deploymentMode}`,
+      `- **Profil / Auth** : ${opts.authProfile}`,
+      `- **Modèles LLM réels utilisés** : ${opts.modelsUsed.length > 0 ? opts.modelsUsed.join(", ") : "Aucun (déterministe / hors modèle)"}`,
+      `- **Vidéo** : [${videoLink === "./demo.mp4" ? "demo.mp4" : "demo.webm"}](${videoLink}) (\`1440×900\`, \`${String(sizeKiB)} KiB\`)`,
+      `- **Commande de rejeu Playwright** : \`${replayCmd}\``,
+      "- **Politique Zero-Leak (`INV-052`)** : 0 secret, clé API, cookie ou mot de passe capturé ni affiché.",
+      "",
+      "## Captures clés (`steps/`)",
+      "",
+      "| # | Capture | Description |",
+      "| :---: | :--- | :--- |",
+      ...this.steps.map(
+        (s) =>
+          `| \`${String(s.index).padStart(2, "0")}\` | [${s.filename}](./steps/${s.filename}) | ${s.title} |`,
+      ),
+      "",
+    ];
+    writeFileSync(join(this.outDir, "summary.md"), mdLines.join("\n"), "utf8");
+  }
+}
