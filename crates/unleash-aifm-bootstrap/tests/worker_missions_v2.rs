@@ -98,6 +98,7 @@ fn next_v4() -> Uuid {
 
 const UNLEASH_REVISION: &str = "2cc63595453d02f26cd0a8c17d5e8a61de40f295";
 const FIXTURE_WORKFLOW: &str = "{\n  \"schema_version\": \"unleash.workflow.v1.2\",\n  \"workflow_id\": \"abc\",\n  \"version\": 1,\n  \"name\": \"Fixture v2\",\n  \"description\": \"Definition locale de qualification\",\n  \"model_policy\": \"local_only\",\n  \"bindings\": {},\n  \"budget\": {\n    \"max_duration_seconds\": 60,\n    \"max_step_activations\": 4,\n    \"max_llm_calls\": 4,\n    \"max_output_tokens\": 4096,\n    \"max_cost_microusd\": 10000,\n    \"max_agent_executions\": 1,\n    \"max_concurrent_action_executions\": 1\n  },\n  \"body\": {\n    \"id\": \"root\",\n    \"kind\": \"fail\",\n    \"code\": \"FIXTURE_DONE\",\n    \"message\": \"Fin fixture\"\n  },\n  \"completion\": {\n    \"success_when\": {\n      \"op\": \"exists\",\n      \"path\": \"/results/root/status\"\n    }\n  }\n}";
+const FIXTURE_WORKFLOW_SUCCEEDED: &str = "{\n  \"schema_version\": \"unleash.workflow.v1.2\",\n  \"workflow_id\": \"abc\",\n  \"version\": 1,\n  \"name\": \"Fixture v2 Succes\",\n  \"description\": \"Definition locale reussie\",\n  \"model_policy\": \"local_only\",\n  \"bindings\": {},\n  \"budget\": {\n    \"max_duration_seconds\": 60,\n    \"max_step_activations\": 4,\n    \"max_llm_calls\": 0,\n    \"max_output_tokens\": 0,\n    \"max_cost_microusd\": 0,\n    \"max_agent_executions\": 0,\n    \"max_concurrent_action_executions\": 1\n  },\n  \"body\": {\n    \"id\": \"root\",\n    \"kind\": \"sequence\",\n    \"steps\": [\n      {\n        \"id\": \"step_observe\",\n        \"kind\": \"action\",\n        \"operation\": { \"id\": \"demo.data.observe\", \"version\": 1 },\n        \"contract_profile\": { \"id\": \"demo.contract.observe\", \"version\": 1 },\n        \"scope_key\": \"implementation\",\n        \"inputs\": { \"label\": { \"source\": \"literal\", \"value\": \"ok\" } },\n        \"timeout_seconds\": 30,\n        \"max_attempts\": 1,\n        \"retry_policy\": \"never\"\n      }\n    ]\n  },\n  \"completion\": {\n    \"success_when\": {\n      \"op\": \"eq\",\n      \"path\": \"/results/root/status\",\n      \"value\": \"succeeded\"\n    }\n  }\n}";
 
 fn now_unix_secs() -> i64 {
     i64::try_from(
@@ -328,8 +329,10 @@ struct MockIpcState {
     drafts: HashMap<DraftId, WorkflowDraftProjection>,
     validations: HashMap<Uuid, WorkflowValidationProjection>,
     versions: HashMap<String, WorkflowVersionProjection>,
+    version_body_kinds: HashMap<String, String>,
     runs: HashMap<Uuid, Value>,
     run_starts: usize,
+    forced_run_state: Option<String>,
 }
 
 impl MockIpcState {
@@ -341,8 +344,10 @@ impl MockIpcState {
             drafts: HashMap::new(),
             validations: HashMap::new(),
             versions: HashMap::new(),
+            version_body_kinds: HashMap::new(),
             runs: HashMap::new(),
             run_starts: 0,
+            forced_run_state: None,
         }
     }
 }
@@ -573,6 +578,19 @@ fn process_mock_command(st: &mut MockIpcState, cmd: &CommandEnvelope) -> Command
                     && v.workflow_id == wf_id
                     && v.version == next_ver)
             });
+            let body_kind = st
+                .validations
+                .get(&Uuid::parse_str(&val_id).unwrap())
+                .and_then(|val| st.drafts.get(&val.draft_id))
+                .and_then(|draft| from_json_str_strict::<Value>(&draft.text).ok())
+                .and_then(|doc| {
+                    doc.get("body")
+                        .and_then(|b| b.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| String::from("fail"));
+            st.version_body_kinds.insert(wvid_str.clone(), body_kind);
             st.versions.insert(
                 wvid_str.clone(),
                 WorkflowVersionProjection {
@@ -627,10 +645,24 @@ fn process_mock_command(st: &mut MockIpcState, cmd: &CommandEnvelope) -> Command
         }
         "StartRun" => {
             st.run_starts += 1;
+            let forced = st.forced_run_state.take();
+            let body_kind = st
+                .runs
+                .get(&cmd.aggregate_id)
+                .and_then(|r| r.get("workflow_version_id").and_then(Value::as_str))
+                .and_then(|wvid| st.version_body_kinds.get(wvid))
+                .cloned()
+                .unwrap_or_else(|| String::from("fail"));
+            let derived_state = forced.unwrap_or_else(|| match body_kind.as_str() {
+                "sequence" | "action" | "parallel" | "choice" | "for_each" | "succeed" => {
+                    String::from("completed")
+                }
+                _ => String::from("failed"),
+            });
             if let Some(run) = st.runs.get_mut(&cmd.aggregate_id) {
                 run.as_object_mut()
                     .unwrap()
-                    .insert(String::from("state"), json!("completed"));
+                    .insert(String::from("state"), json!(derived_state));
             }
         }
         _ => {}
@@ -728,6 +760,7 @@ struct MissionSpec {
     allow_external: Option<bool>,
     model_policy: Option<WorkerModelPolicy>,
     egress_profile: Option<String>,
+    use_failing_workflow: bool,
 }
 
 enum ResumeMockReply {
@@ -766,6 +799,7 @@ struct MockAifmV2State {
     drop_next_tool_proxy_response: bool,
     pairing_allow_external_override: Option<bool>,
     pairing_expired: bool,
+    pairing_oversize_mode: Option<PairingOversizeMode>,
     requests_seen: Vec<String>,
     v2_headers_verified: usize,
     server_origin: String,
@@ -806,6 +840,7 @@ impl MockAifmV2State {
             drop_next_tool_proxy_response: false,
             pairing_allow_external_override: None,
             pairing_expired: false,
+            pairing_oversize_mode: None,
             requests_seen: Vec::new(),
             v2_headers_verified: 0,
             server_origin: origin,
@@ -1037,13 +1072,51 @@ async fn serve_http_requests<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 )
                 .await?;
             }
+            HttpReplyAction::PairingOversize(mode) => {
+                match mode {
+                    PairingOversizeMode::DeclaredContentLength64MibUnfinished => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 67108864\r\n\r\n";
+                        stream.write_all(head.as_bytes()).await?;
+                        stream.write_all(&vec![b' '; 256]).await?;
+                        stream.flush().await?;
+                    }
+                    PairingOversizeMode::ChunkedStreamExceedingMaxUnfinished => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        stream.write_all(head.as_bytes()).await?;
+                        let chunk = vec![b'x'; 64 * 1024];
+                        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                        // Send 3 MiB (> MAX_MANIFEST_BYTES = 2 MiB) without terminal 0-chunk.
+                        for _ in 0..48 {
+                            if stream.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                                return Ok(());
+                            }
+                            if stream.write_all(&chunk).await.is_err() {
+                                return Ok(());
+                            }
+                            if stream.write_all(b"\r\n").await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        let _ = stream.flush().await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                return Ok(());
+            }
         }
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum PairingOversizeMode {
+    DeclaredContentLength64MibUnfinished,
+    ChunkedStreamExceedingMaxUnfinished,
+}
+
 enum HttpReplyAction {
     DropConnection,
+    PairingOversize(PairingOversizeMode),
     Respond {
         status: u16,
         reason: &'static str,
@@ -1158,7 +1231,13 @@ fn dispatch_aifm_v2_route(
             let mid = req_val["mission_id"].as_str().unwrap().to_owned();
             let aid = req_val["attempt_id"].as_str().unwrap().to_owned();
             let spec = st.missions.get(&(mid, aid)).unwrap();
-            let wf_bytes = FIXTURE_WORKFLOW.as_bytes();
+            let wf_str =
+                if spec.use_failing_workflow || spec.mission_kind == MissionKind::CommitReview {
+                    FIXTURE_WORKFLOW
+                } else {
+                    FIXTURE_WORKFLOW_SUCCEEDED
+                };
+            let wf_bytes = wf_str.as_bytes();
             let wf_b64 = BASE64_STANDARD.encode(wf_bytes);
             let wf_digest = prefixed_sha256(wf_bytes);
             let policy_digest = format!("sha256:{}", "a".repeat(64));
@@ -1399,6 +1478,9 @@ fn dispatch_aifm_v2_route(
             respond_v1(200, "OK", Some("X-AIFM-Receipt-SHA256"), raw)
         }
         "/v1/account/personal-workers/pairings/claim" => {
+            if let Some(mode) = st.pairing_oversize_mode {
+                return HttpReplyAction::PairingOversize(mode);
+            }
             let exp = if st.pairing_expired {
                 now_unix_secs() - 60
             } else {
@@ -1877,6 +1959,7 @@ fn register_mission(
         } else {
             None
         },
+        use_failing_workflow: false,
     };
     server.state.lock().unwrap().missions.insert(
         (
@@ -3697,4 +3780,297 @@ async fn t_v2_real_c12_stateful_semantics_sequence_replay_revocation_and_bounds(
         reqs_before,
         "submit_batch_report MUST reject tampered report_sha256 locally before network IO"
     );
+}
+
+#[tokio::test]
+async fn t_v2_failed_local_run_never_reports_completed() {
+    use std::time::Duration;
+    use unleash_aifm_bootstrap::{
+        BootstrapOptions, ReviewRunOptions, is_terminal_completed_run_state,
+        validate_worker_step_completion_state,
+    };
+
+    // Contrôle direct du garde d'état terminal (completed/succeeded uniquement).
+    assert!(is_terminal_completed_run_state("completed"));
+    assert!(is_terminal_completed_run_state("succeeded"));
+    for blocked in [
+        "failed",
+        "cancelled",
+        "aborted",
+        "running",
+        "timeout",
+        "timed_out",
+    ] {
+        assert!(!is_terminal_completed_run_state(blocked));
+        assert!(validate_worker_step_completion_state(blocked).is_err());
+    }
+
+    let pki = PkiBundle::generate();
+    let ipc = MockIpcDaemon::start();
+    let server = MockAifmV2Server::start(&pki, false).await;
+    let state_dir = local_test_dir("v2-aud-002-matrix").unwrap();
+
+    // 1) État "completed" (workflow body.kind == "sequence" évalué honnêtement) -> Completed + RUN_COMPLETED.
+    {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::WorkflowRun,
+            None,
+            None,
+        );
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir.path().join("state-completed.json"),
+            false,
+            None,
+            None,
+        );
+        let ok = run_worker_v2_with_options(
+            &cfg,
+            WorkerV2RunOptions::default(),
+            |ctx| async move {
+                assert_eq!(ctx.local_run_state, "completed");
+                validate_worker_step_completion_state(&ctx.local_run_state)?;
+                Ok(WorkerStepDecision::Complete(WorkerStepOutput {
+                    artifacts: Vec::new(),
+                    llm_calls: 0,
+                    tool_calls: 0,
+                    steps_completed: 1,
+                    steps_total: 1,
+                }))
+            },
+            now_unix_secs,
+        )
+        .await
+        .expect("completed local run succeeds");
+        assert_eq!(ok.status(), "completed");
+        let events = server.state.lock().unwrap().events.clone();
+        assert!(events.iter().any(|e| {
+            e["mission_id"] == mission_id.hyphenated().to_string()
+                && e["event_kind"] == "RUN_COMPLETED"
+                && e["status"] == "completed"
+        }));
+    }
+
+    // 2) État "failed" réel via FIXTURE_WORKFLOW (body.kind == "fail" sans forced_run_state) -> RUN_FAILED + Err.
+    {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::WorkflowRun,
+            None,
+            None,
+        );
+        server
+            .state
+            .lock()
+            .unwrap()
+            .missions
+            .get_mut(&(
+                mission_id.hyphenated().to_string(),
+                attempt_id.hyphenated().to_string(),
+            ))
+            .unwrap()
+            .use_failing_workflow = true;
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir.path().join("state-failed.json"),
+            false,
+            None,
+            None,
+        );
+        let res = run_worker_v2_with_options(
+            &cfg,
+            WorkerV2RunOptions::default(),
+            |_ctx| async move {
+                panic!("step_fn MUST NOT complete a failed local run");
+            },
+            now_unix_secs,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(BootstrapError::DaemonCommandRejected { .. })),
+            "failed local run must return DaemonCommandRejected, got: {res:?}"
+        );
+        let events = server.state.lock().unwrap().events.clone();
+        let mid_str = mission_id.hyphenated().to_string();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["mission_id"] == mid_str && e["event_kind"] == "RUN_COMPLETED"),
+            "C12 MUST NOT receive RUN_COMPLETED on failed local run"
+        );
+        assert!(events.iter().any(|e| {
+            e["mission_id"] == mid_str && e["event_kind"] == "RUN_FAILED" && e["status"] == "failed"
+        }));
+    }
+
+    // 3 & 4) États terminaux non complétés "cancelled" et "aborted" -> RUN_FAILED avec statut exact + Err.
+    for term_state in ["cancelled", "aborted"] {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::WorkflowRun,
+            None,
+            None,
+        );
+        ipc.state.lock().unwrap().forced_run_state = Some(String::from(term_state));
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir.path().join(format!("state-{term_state}.json")),
+            false,
+            None,
+            None,
+        );
+        let res = run_worker_v2_with_options(
+            &cfg,
+            WorkerV2RunOptions::default(),
+            |_ctx| async move {
+                panic!("step_fn MUST NOT complete a {term_state} local run");
+            },
+            now_unix_secs,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(BootstrapError::DaemonCommandRejected { .. })),
+            "{term_state} local run must return DaemonCommandRejected, got: {res:?}"
+        );
+        let events = server.state.lock().unwrap().events.clone();
+        let mid_str = mission_id.hyphenated().to_string();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["mission_id"] == mid_str && e["event_kind"] == "RUN_COMPLETED")
+        );
+        assert!(events.iter().any(|e| {
+            e["mission_id"] == mid_str
+                && e["event_kind"] == "RUN_FAILED"
+                && e["status"] == term_state
+        }));
+    }
+
+    // 5 & 6) États "running" (expiration fenêtre configurable) et "timeout" -> UncertainStartState ("timed_out"), jamais Completed.
+    for non_done_state in ["running", "timeout"] {
+        let mission_id = next_v4();
+        let attempt_id = next_v4();
+        let project_id = next_v4();
+        register_mission(
+            &server,
+            mission_id,
+            attempt_id,
+            project_id,
+            true,
+            MissionKind::WorkflowRun,
+            None,
+            None,
+        );
+        ipc.state.lock().unwrap().forced_run_state = Some(String::from(non_done_state));
+        let cfg = build_v2_config(
+            &pki,
+            &ipc,
+            &server.origin,
+            mission_id,
+            attempt_id,
+            state_dir
+                .path()
+                .join(format!("state-{non_done_state}.json")),
+            false,
+            None,
+            None,
+        );
+        let opts = WorkerV2RunOptions {
+            review: ReviewRunOptions {
+                bootstrap: BootstrapOptions {
+                    run_observe_timeout: Duration::from_millis(60),
+                    ..BootstrapOptions::default()
+                },
+                ..ReviewRunOptions::default()
+            },
+            ..WorkerV2RunOptions::default()
+        };
+        let res = run_worker_v2_with_options(
+            &cfg,
+            opts,
+            |_ctx| async move {
+                panic!("step_fn MUST NOT complete when local run is {non_done_state}");
+            },
+            now_unix_secs,
+        )
+        .await;
+        assert!(
+            matches!(
+                res,
+                Err(BootstrapError::UncertainStartState { ref stage, .. }) if stage == "timed_out"
+            ),
+            "{non_done_state} local run must yield UncertainStartState(timed_out), got: {res:?}"
+        );
+        let events = server.state.lock().unwrap().events.clone();
+        let mid_str = mission_id.hyphenated().to_string();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["mission_id"] == mid_str && e["event_kind"] == "RUN_COMPLETED")
+        );
+    }
+}
+
+#[tokio::test]
+async fn t_aud_unl_013_pairing_aborts_oversized_response_streaming_before_eof() {
+    let pki = PkiBundle::generate();
+    let server = MockAifmV2Server::start(&pki, true).await;
+    let dir = local_test_dir("aud-unl-013-pair-oversize").unwrap();
+
+    for mode in [
+        PairingOversizeMode::DeclaredContentLength64MibUnfinished,
+        PairingOversizeMode::ChunkedStreamExceedingMaxUnfinished,
+    ] {
+        server.state.lock().unwrap().pairing_oversize_mode = Some(mode);
+        let req = WorkerPairRequest {
+            pairing_ref: RedactedPairingRef::parse("pair-intent-oversize-check").unwrap(),
+            endpoint_url: server.origin.clone(),
+            state_dir: dir.path().join("state-oversize"),
+            server_ca_pem_path: Some(pki.ca_pem_path.clone()),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_worker_pair(&req, now_unix_secs),
+        )
+        .await
+        .expect("pairing must abort oversized response immediately instead of reading full stream");
+        assert!(
+            matches!(result, Err(BootstrapError::IntegrityViolation { .. })),
+            "oversized pairing response must yield IntegrityViolation, got: {result:?}"
+        );
+    }
 }

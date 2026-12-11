@@ -13,15 +13,18 @@ use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
 use unleash_action_broker::guard_port::DEFAULT_EVALUATE_TIMEOUT_MS;
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, BrokerConfig, BrokerJournalPort, ExecutorKind,
-    GUARD_PORT_PROTOCOL_VERSION, GuardHealthStatus as BrokerGuardHealthStatus, GuardMappingProfile,
-    GuardMode, GuardPort, InitialEffectivePolicy, IsolationMode, IsolationProbePort,
+    ActionBroker, ActionBrokerError, ActionIntent, ApprovalDecision, AuthorizationDecision,
+    AuthorizationEvaluation, BrokerConfig, BrokerJournalPort, CallerIdentity, EffectiveAuthority,
+    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardCapabilities, GuardDecisionRef,
+    GuardHealthStatus as BrokerGuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort,
+    GuardPortError, InitialEffectivePolicy, IsolationMode, IsolationProbePort,
     LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID, NegotiateCapabilitiesRequest,
-    StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+    RehydratedPendingApproval, ResolveActionApprovalCommand, StrictNoneAcceptedObligationChecker,
+    SystemClockAndTimer,
 };
 use unleash_domain::{
-    ActionId, DaemonInstanceId, LineageFence, ProjectId, Revision, SecretRef, Sha256Digest,
-    TerminalId,
+    ActionId, ActorId, ApprovalScopeId, AuthorizationEvaluationId, DaemonInstanceId, LineageFence,
+    ProjectId, ReceiptId, Revision, SecretRef, Sha256Digest, TerminalId, TimestampMs,
 };
 use unleash_guard_adapter::{GuardAdapterConfig, HttpGuardAdapter};
 use unleash_platform::KeyringPort;
@@ -615,13 +618,13 @@ fn build_guard_adapter_config_builder(
     builder
 }
 
-async fn build_guard_port(
+async fn build_http_guard_adapter(
     store: &Arc<UnleashStore>,
     keyring: Option<&Arc<dyn KeyringPort>>,
     allow_loopback_http: bool,
     cfg: &GuardConfigRecord,
     mapping_profile: &GuardMappingProfile,
-) -> Result<Arc<dyn GuardPort>, ActionBrokerError> {
+) -> Result<Arc<HttpGuardAdapter>, ActionBrokerError> {
     let endpoint = cfg
         .endpoint
         .as_deref()
@@ -695,7 +698,99 @@ async fn build_guard_port(
         })?
         .with_clock(Arc::clone(&store.config().clock))
         .with_id_generator(Arc::clone(&store.config().id_generator));
-    Ok(Arc::new(adapter) as Arc<dyn GuardPort>)
+    Ok(Arc::new(adapter))
+}
+
+async fn build_guard_port(
+    store: &Arc<UnleashStore>,
+    keyring: Option<&Arc<dyn KeyringPort>>,
+    allow_loopback_http: bool,
+    cfg: &GuardConfigRecord,
+    mapping_profile: &GuardMappingProfile,
+) -> Result<(Arc<HttpGuardAdapter>, Option<GuardCapabilities>), ActionBrokerError> {
+    let adapter =
+        build_http_guard_adapter(store, keyring, allow_loopback_http, cfg, mapping_profile).await?;
+
+    let neg_req = NegotiateCapabilitiesRequest {
+        supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+        requested_mapping_profile: mapping_profile.clone(),
+        requested_executor: ExecutorKind::Unleash,
+    };
+    let probe_timeout =
+        Duration::from_millis(u64::from(cfg.evaluate_timeout_ms).clamp(100, 60_000));
+    match tokio::time::timeout(probe_timeout, adapter.negotiate_capabilities(neg_req)).await {
+        Ok(Ok(caps)) => Ok((adapter, Some(caps))),
+        Ok(Err(GuardPortError::Unauthorized { reason })) => Err(ActionBrokerError::GuardDenied {
+            reason_code: String::from("GUARD_UNAUTHORIZED"),
+            detail: reason,
+            decision_ref: None,
+        }),
+        Ok(Err(GuardPortError::IncompatibleProtocol { expected, observed })) => {
+            Err(ActionBrokerError::GuardProtocolUnsupported {
+                reason: format!(
+                    "protocole incompatible lors de GET /v1/capabilities (attendu '{expected}', observé '{observed}')"
+                ),
+            })
+        }
+        Ok(Err(GuardPortError::UnsupportedCapability { capability, .. })) => {
+            Err(ActionBrokerError::GuardProtocolUnsupported {
+                reason: format!(
+                    "capacité '{capability}' non prise en charge lors de GET /v1/capabilities"
+                ),
+            })
+        }
+        Ok(Err(GuardPortError::Conflict { code, detail })) => {
+            Err(ActionBrokerError::ContractViolation {
+                reason: format!("Conflit AI-Guard ({code}) : {detail}"),
+                terminal_immutable: false,
+            })
+        }
+        Ok(Err(GuardPortError::MalformedResponse { detail })) => {
+            if cfg.guard_mode == GuardPolicyMode::GuardOptional {
+                Err(ActionBrokerError::GuardDenied {
+                    reason_code: String::from("GUARD_MALFORMED_RESPONSE"),
+                    detail: format!("Réponse malformée sur GET /v1/capabilities : {detail}"),
+                    decision_ref: None,
+                })
+            } else {
+                Err(ActionBrokerError::GuardUnavailable {
+                    reason: format!("Réponse malformée sur GET /v1/capabilities : {detail}"),
+                })
+            }
+        }
+        Ok(Err(
+            GuardPortError::Unavailable { reason } | GuardPortError::Transport { detail: reason },
+        )) => {
+            if cfg.guard_mode == GuardPolicyMode::GuardOptional {
+                Ok((adapter, None))
+            } else {
+                Err(ActionBrokerError::GuardUnavailable { reason })
+            }
+        }
+        Ok(Err(GuardPortError::Timeout { timeout_ms })) => {
+            if cfg.guard_mode == GuardPolicyMode::GuardOptional {
+                Ok((adapter, None))
+            } else {
+                Err(ActionBrokerError::GuardUnavailable {
+                    reason: format!(
+                        "Négociation GET /v1/capabilities expirée après {timeout_ms} ms"
+                    ),
+                })
+            }
+        }
+        Err(_) => {
+            if cfg.guard_mode == GuardPolicyMode::GuardOptional {
+                Ok((adapter, None))
+            } else {
+                Err(ActionBrokerError::GuardUnavailable {
+                    reason: String::from("Négociation GET /v1/capabilities expirée"),
+                })
+            }
+        }
+        Ok(Err(other)) => Err(ActionBrokerError::GuardUnavailable {
+            reason: other.to_string(),
+        }),
+    }
 }
 
 /// Inputs required to construct a policy-bound and Guard-wired [`ActionBroker`] for an executor.
@@ -805,62 +900,73 @@ async fn build_action_broker_from_parts(
     canaries_to_redact: Vec<SecretString>,
     allow_async_approval: bool,
 ) -> Result<ActionBroker, ActionBrokerError> {
-    let (guard_mode, guard_port, mapping_profile, evaluate_timeout) = match guard_config {
-        None => (
-            GuardMode::BrokerOnly,
-            None,
-            GuardMappingProfile::NoneAccepted,
-            Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
-        ),
-        Some(cfg) if cfg.guard_mode == GuardPolicyMode::BrokerOnly => (
-            GuardMode::BrokerOnly,
-            None,
-            GuardMappingProfile::NoneAccepted,
-            Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
-        ),
-        Some(cfg) => {
-            let mapping_profile = match parse_mapping_profile(&cfg.guard_mapping_profile) {
-                Ok(GuardMappingProfile::Qualified {
-                    profile_id,
-                    version,
-                    supported_obligations,
-                    supports_remote_approval,
-                }) => GuardMappingProfile::Qualified {
-                    profile_id,
-                    version,
-                    supported_obligations,
-                    supports_remote_approval: supports_remote_approval && allow_async_approval,
-                },
-                Ok(other) => other,
-                Err(reason) => {
-                    return Err(ActionBrokerError::GuardProtocolUnsupported {
-                        reason: reason.to_owned(),
-                    });
-                }
-            };
-            let guard_mode = match cfg.guard_mode {
-                GuardPolicyMode::BrokerOnly => GuardMode::BrokerOnly,
-                GuardPolicyMode::GuardRequired => GuardMode::GuardRequired,
-                GuardPolicyMode::GuardOptional => {
-                    let fb = cfg.fallback_policy_ref.clone().ok_or_else(|| {
-                        ActionBrokerError::InvalidArgument {
-                            reason: "guard_optional exige fallback_policy_ref préautorisée".into(),
-                        }
-                    })?;
-                    GuardMode::GuardOptional {
-                        fallback_policy_ref: fb,
+    let (guard_mode, guard_port, negotiated_caps, mapping_profile, evaluate_timeout) =
+        match guard_config {
+            None => (
+                GuardMode::BrokerOnly,
+                None,
+                None,
+                GuardMappingProfile::NoneAccepted,
+                Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
+            ),
+            Some(cfg) if cfg.guard_mode == GuardPolicyMode::BrokerOnly => (
+                GuardMode::BrokerOnly,
+                None,
+                None,
+                GuardMappingProfile::NoneAccepted,
+                Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
+            ),
+            Some(cfg) => {
+                let mapping_profile = match parse_mapping_profile(&cfg.guard_mapping_profile) {
+                    Ok(GuardMappingProfile::Qualified {
+                        profile_id,
+                        version,
+                        supported_obligations,
+                        supports_remote_approval,
+                    }) => GuardMappingProfile::Qualified {
+                        profile_id,
+                        version,
+                        supported_obligations,
+                        supports_remote_approval: supports_remote_approval && allow_async_approval,
+                    },
+                    Ok(other) => other,
+                    Err(reason) => {
+                        return Err(ActionBrokerError::GuardProtocolUnsupported {
+                            reason: reason.to_owned(),
+                        });
                     }
-                }
-            };
-            let timeout = Duration::from_millis(u64::from(cfg.evaluate_timeout_ms));
-            let port = build_guard_port(store, keyring, allow_loopback_http, cfg, &mapping_profile)
-                .await?;
-            (guard_mode, Some(port), mapping_profile, timeout)
-        }
-    };
+                };
+                let guard_mode = match cfg.guard_mode {
+                    GuardPolicyMode::BrokerOnly => GuardMode::BrokerOnly,
+                    GuardPolicyMode::GuardRequired => GuardMode::GuardRequired,
+                    GuardPolicyMode::GuardOptional => {
+                        let fb = cfg.fallback_policy_ref.clone().ok_or_else(|| {
+                            ActionBrokerError::InvalidArgument {
+                                reason: "guard_optional exige fallback_policy_ref préautorisée"
+                                    .into(),
+                            }
+                        })?;
+                        GuardMode::GuardOptional {
+                            fallback_policy_ref: fb,
+                        }
+                    }
+                };
+                let timeout = Duration::from_millis(u64::from(cfg.evaluate_timeout_ms));
+                let (adapter, caps) =
+                    build_guard_port(store, keyring, allow_loopback_http, cfg, &mapping_profile)
+                        .await?;
+                (
+                    guard_mode,
+                    Some(adapter as Arc<dyn GuardPort>),
+                    caps,
+                    mapping_profile,
+                    timeout,
+                )
+            }
+        };
 
     let timer = Arc::new(SystemClockAndTimer::new());
-    ActionBroker::new_with_policy_snapshot_and_guard(
+    Ok(ActionBroker::new_with_policy_snapshot_and_guard(
         Arc::clone(&store.config().clock),
         Arc::clone(&timer) as Arc<_>,
         timer,
@@ -891,7 +997,8 @@ async fn build_action_broker_from_parts(
         },
         guard_port,
         mapping_profile,
-    )
+    )?
+    .with_initial_guard_capabilities(negotiated_caps))
 }
 
 /// Probes live AI-Guard health and capability negotiation for `ReadGuardHealth` and `ReadPolicySummary`
@@ -920,7 +1027,7 @@ pub(crate) async fn inspect_live_guard_health(
     };
 
     let allow_loopback = allow_loopback_http_guard(state);
-    let Ok(port) = build_guard_port(
+    let Ok(port) = build_http_guard_adapter(
         &state.store,
         Some(&state.provider_transport.keyring),
         allow_loopback,
@@ -988,6 +1095,242 @@ pub(crate) async fn inspect_live_guard_health(
         guard.negotiated_version = None;
         guard.capabilities.clear();
     }
+}
+
+/// Persisted Phase 1 + human approval correlation loaded from `SQLite` to drive Phase 2 AI-Guard resolution.
+pub(crate) struct ApprovedPhase2Inputs {
+    pub(crate) phase1_evaluation: AuthorizationEvaluation,
+    pub(crate) phase1_decision_ref: GuardDecisionRef,
+    pub(crate) phase1_approval_digest: Option<Sha256Digest>,
+    pub(crate) phase1_expires_at_ms: Option<TimestampMs>,
+    pub(crate) approval_scope: ApprovalScopeId,
+    pub(crate) decided_by_actor: ActorId,
+    pub(crate) decision_receipt_id: ReceiptId,
+    pub(crate) decision_command_digest: Sha256Digest,
+    pub(crate) reason: String,
+}
+
+struct ParsedPhase1Approval {
+    evaluation: AuthorizationEvaluation,
+    decision_ref: GuardDecisionRef,
+    approval_digest: Option<Sha256Digest>,
+    expires_at_ms: Option<TimestampMs>,
+}
+
+fn load_phase1_approval_record_conn(
+    conn: &rusqlite::Connection,
+    action_id: ActionId,
+    expected_scope: &str,
+) -> Result<Option<ParsedPhase1Approval>, unleash_store::StoreError> {
+    let invalid = |msg: String| unleash_store::StoreError::InvalidArgument {
+        reason: None,
+        message: msg,
+    };
+    let eval_row: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT e.evaluation_id, e.previous_evaluation_id, p.phase_json
+             FROM broker_evaluations e
+             JOIN broker_phase_records p
+               ON p.action_id = e.action_id
+              AND p.evaluation_id = e.evaluation_id
+              AND p.phase_key = 'authorization'
+             WHERE e.action_id = ?1
+               AND e.state = 'approval_required'
+             ORDER BY e.ordinal DESC LIMIT 1",
+            [action_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?;
+    let Some((eval_id_s, prev_eval_s, phase_json)) = eval_row else {
+        return Ok(None);
+    };
+    let phase: serde_json::Value = serde_json::from_str(&phase_json)
+        .map_err(|e| invalid(format!("phase_json illisible: {e}")))?;
+    if phase
+        .pointer("/phase/outcome/outcome")
+        .and_then(serde_json::Value::as_str)
+        != Some("approval_required")
+    {
+        return Err(invalid(String::from(
+            "enregistrement Phase 1 n'est pas en approval_required",
+        )));
+    }
+    let Some(phase1_scope) = phase
+        .pointer("/phase/outcome/approval_scope")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Err(invalid(String::from("approval_scope Phase 1 absent")));
+    };
+    if phase1_scope != expected_scope {
+        return Err(invalid(String::from(
+            "approval_scope Phase 1 discordant avec approval_resolutions",
+        )));
+    }
+    let Some(decision_ref_s) = phase
+        .pointer("/phase/outcome/decision_ref")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Err(invalid(String::from("decision_ref Phase 1 absent")));
+    };
+    let decision_ref = GuardDecisionRef::new(decision_ref_s).map_err(|e| invalid(e.to_string()))?;
+    let approval_digest = phase
+        .pointer("/phase/outcome/approval_digest")
+        .and_then(serde_json::Value::as_str)
+        .map(str::parse::<Sha256Digest>)
+        .transpose()
+        .map_err(|e| invalid(format!("approval_digest Phase 1 invalide: {e}")))?;
+    let expires_at_ms = phase
+        .pointer("/phase/outcome/expires_at_ms")
+        .and_then(serde_json::Value::as_i64)
+        .map(TimestampMs::new);
+    let evaluation = AuthorizationEvaluation {
+        evaluation_id: eval_id_s
+            .parse::<AuthorizationEvaluationId>()
+            .map_err(|e| invalid(format!("evaluation_id Phase 1 invalide: {e}")))?,
+        previous_evaluation_id: prev_eval_s
+            .map(|s| s.parse::<AuthorizationEvaluationId>())
+            .transpose()
+            .map_err(|e| invalid(format!("previous_evaluation_id Phase 1 invalide: {e}")))?,
+    };
+    Ok(Some(ParsedPhase1Approval {
+        evaluation,
+        decision_ref,
+        approval_digest,
+        expires_at_ms,
+    }))
+}
+
+fn load_approved_phase2_inputs_conn(
+    conn: &rusqlite::Connection,
+    action_id: ActionId,
+) -> Result<Option<ApprovedPhase2Inputs>, unleash_store::StoreError> {
+    let invalid = |msg: String| unleash_store::StoreError::InvalidArgument {
+        reason: None,
+        message: msg,
+    };
+    let approved_row: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT r.approval_scope, r.decided_by_actor, r.command_receipt_id, c.command_digest, r.reason
+             FROM approval_resolutions r
+             JOIN actions a ON a.action_id = r.action_id
+             JOIN command_receipts c ON c.receipt_id = r.command_receipt_id
+             WHERE r.action_id = ?1
+               AND r.decision = 'approve'
+               AND a.state = 'authorized'
+               AND a.authorization_ref = r.resolution_id
+               AND c.command_type = 'ResolveActionApproval'
+               AND c.state = 'completed'
+             ORDER BY r.action_revision_after DESC LIMIT 1",
+            [action_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?;
+    let Some((scope_s, actor_s, receipt_s, cmd_digest_s, reason)) = approved_row else {
+        return Ok(None);
+    };
+    let Some(phase1) = load_phase1_approval_record_conn(conn, action_id, &scope_s)? else {
+        return Ok(None);
+    };
+    let approval_scope = scope_s
+        .parse::<ApprovalScopeId>()
+        .map_err(|e| invalid(format!("approval_scope invalide: {e}")))?;
+    let decided_by_actor = ActorId::new(&actor_s).map_err(|e| invalid(e.to_string()))?;
+    let decision_receipt_id = receipt_s
+        .parse::<ReceiptId>()
+        .map_err(|e| invalid(format!("command_receipt_id invalide: {e}")))?;
+    let decision_command_digest = cmd_digest_s
+        .parse::<Sha256Digest>()
+        .map_err(|e| invalid(format!("command_digest invalide: {e}")))?;
+
+    Ok(Some(ApprovedPhase2Inputs {
+        phase1_evaluation: phase1.evaluation,
+        phase1_decision_ref: phase1.decision_ref,
+        phase1_approval_digest: phase1.approval_digest,
+        phase1_expires_at_ms: phase1.expires_at_ms,
+        approval_scope,
+        decided_by_actor,
+        decision_receipt_id,
+        decision_command_digest,
+        reason,
+    }))
+}
+
+/// Resolves an already-committed human approval before dispatch:
+/// - In `BrokerOnly`, projects the local signed approval receipt cleanly.
+/// - In `GuardRequired` / `GuardOptional`, rehydrates Phase 1 and executes real Phase 2
+///   `POST /v1/evaluate` (`previous_evaluation_id` + `approval_resolution`, `unleash.guard.v1.1`).
+pub(crate) async fn authorize_human_approved_action(
+    state: &Arc<DaemonRuntimeState>,
+    broker: &ActionBroker,
+    authority: &EffectiveAuthority,
+    intent: ActionIntent,
+    correlation: &ApprovedActionCorrelation,
+    guard_config: Option<&GuardConfigRecord>,
+) -> Result<AuthorizationDecision, ActionBrokerError> {
+    if guard_config.is_none_or(|cfg| cfg.guard_mode == GuardPolicyMode::BrokerOnly) {
+        return broker.resume_human_approved_action(
+            AuthorizationEvaluation {
+                evaluation_id: correlation.evaluation,
+                previous_evaluation_id: correlation.previous_evaluation,
+            },
+            intent,
+            authority,
+            &correlation.resolution_id,
+        );
+    }
+    let store = Arc::clone(&state.store);
+    let action_id = intent.action_id;
+    let loaded = tokio::task::spawn_blocking(move || {
+        store.read_snapshot(move |conn, _| load_approved_phase2_inputs_conn(conn, action_id))
+    })
+    .await
+    .map_err(|_| ActionBrokerError::ContractViolation {
+        reason: String::from("Tâche de lecture Phase 2 interrompue"),
+        terminal_immutable: false,
+    })?
+    .map_err(|err| ActionBrokerError::ContractViolation {
+        reason: format!("Lecture des préconditions Phase 2 échouée : {err}"),
+        terminal_immutable: false,
+    })?;
+    let Some(inputs) = loaded else {
+        return Err(ActionBrokerError::ContractViolation {
+            reason: String::from(
+                "Corrélation Phase 1/approbation introuvable pour résolution Phase 2",
+            ),
+            terminal_immutable: false,
+        });
+    };
+    let in_memory_rev = Revision::new(1);
+    broker.rehydrate_pending_approval_for_phase2(
+        RehydratedPendingApproval {
+            phase1_evaluation: inputs.phase1_evaluation,
+            intent: intent.clone(),
+            approval_scope: inputs.approval_scope,
+            phase1_decision_ref: inputs.phase1_decision_ref,
+            phase1_approval_digest: inputs.phase1_approval_digest,
+            phase1_expires_at_ms: inputs.phase1_expires_at_ms,
+            expected_revision: in_memory_rev,
+        },
+        authority,
+    )?;
+    let caller = CallerIdentity::admin(inputs.decided_by_actor);
+    broker
+        .resolve_action_approval(
+            &caller,
+            ResolveActionApprovalCommand {
+                decision_receipt_id: inputs.decision_receipt_id,
+                decision_command_digest: inputs.decision_command_digest,
+                action_id: intent.action_id,
+                approval_scope: inputs.approval_scope,
+                payload_digest: intent.payload_digest,
+                decision: ApprovalDecision::Approve,
+                expected_revision: in_memory_rev,
+                reason: inputs.reason,
+            },
+        )
+        .await
 }
 
 /// Persisted human approval correlation data loaded from `SQLite` when resuming after `ResolveActionApproval`.
@@ -1321,5 +1664,305 @@ mod tests {
         .expect("valid none_accepted config");
         assert!(!cfg_none.allow_approval_v1());
         assert_eq!(cfg_none.preferred_contract_version(), None);
+    }
+
+    async fn spawn_mock_guard_http_server(
+        supports_remote_approval: bool,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let caps_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&caps_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_req = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = String::from_utf8_lossy(&buf);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path == "/v1/capabilities" {
+                        hits_req.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "schema_version": "unleash.guard.v1",
+                            "protocol_version": "unleash.guard_port.v1",
+                            "contract_versions": ["unleash.guard.v1", "unleash.guard.v1.1"],
+                            "mapping_profiles": [
+                                "unleash.guard_mapping.none_accepted.v1",
+                                "unleash.guard_mapping.approval_v1"
+                            ],
+                            "default_mapping_profile": "unleash.guard_mapping.none_accepted.v1",
+                            "supports_revocation": supports_remote_approval,
+                            "supports_suspend_resume": false,
+                            "supports_execute_authorized_action": false,
+                            "supports_remote_approval": supports_remote_approval,
+                            "supports_remote_policy_write": false,
+                            "supports_policy_summary": supports_remote_approval,
+                            "supports_audit_reference": supports_remote_approval,
+                            "supported_obligations": [],
+                            "supported_effect_classes": ["local_write", "process_exec"],
+                            "max_timeout_ms": 60_000,
+                            "recommended_timeout_ms": 5_000,
+                            "checked_at_ms": 1_767_225_600_000_i64
+                        })
+                        .to_string()
+                    } else {
+                        let body_start = head.find("\r\n\r\n").map_or(0, |i| i + 4);
+                        let raw_body = buf
+                            .get(body_start..)
+                            .and_then(|tail| tail.split(|b| *b == 0).next())
+                            .unwrap_or(b"{}");
+                        let req_v: serde_json::Value =
+                            serde_json::from_slice(raw_body).unwrap_or_default();
+                        let req_id = req_v
+                            .get("request_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("req-1");
+                        serde_json::json!({
+                            "schema_version": "unleash.guard.v1",
+                            "request_id": req_id,
+                            "decision": "require_approval",
+                            "evaluation_id": "guard-eval-unsupported",
+                            "policy_version": "1",
+                            "reason_code": "POLICY_APPROVAL_REQUIRED",
+                            "reason_message": "approbation requise",
+                            "expires_at_ms": 1_900_000_000_000_i64,
+                            "constraints": []
+                        })
+                        .to_string()
+                    };
+                    let rsp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(rsp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (addr, srv, caps_hits)
+    }
+
+    fn open_test_guard_store_and_cfg(
+        root_path: &std::path::Path,
+        addr: std::net::SocketAddr,
+    ) -> (Arc<UnleashStore>, GuardConfigRecord) {
+        let mut store_cfg = unleash_store::StoreConfig::new(root_path);
+        store_cfg.boot_identity = unleash_platform::current_boot_identity()
+            .unwrap()
+            .as_str()
+            .into();
+        store_cfg.owner_uid = unleash_platform::effective_uid();
+        let store = Arc::new(UnleashStore::open(store_cfg).unwrap());
+        let cfg = GuardConfigRecord {
+            config_id: String::from("default"),
+            guard_mode: GuardPolicyMode::GuardRequired,
+            endpoint: Some(format!("http://{addr}")),
+            transport: GuardTransport::HttpsTls,
+            secret_ref_id: None,
+            evaluate_timeout_ms: 2_000,
+            health_check_interval_s: 30,
+            decision_cache_max_age_s: 0,
+            fallback_policy_ref: None,
+            guard_mapping_profile: String::from(APPROVAL_V1_PROFILE_ID),
+            health_status: StoreGuardHealthStatus::Unknown,
+            negotiated_version: None,
+            capabilities: Vec::new(),
+            last_health_check_ms: None,
+            reason: String::from("test AUD-UNL-005"),
+            updated_by_actor: String::from("uid:501"),
+            revision: Revision::new(1),
+            updated_at_ms: unleash_domain::TimestampMs::new(1_767_225_600_000),
+        };
+        (store, cfg)
+    }
+
+    #[tokio::test]
+    async fn active_eval_contract_version_negotiates_v1_1() {
+        use std::sync::atomic::Ordering;
+
+        let dir = unleash_testkit::local_test_dir("aud-unl-005-neg").unwrap();
+        let (addr, srv, caps_hits) = spawn_mock_guard_http_server(true).await;
+        let (store, cfg) = open_test_guard_store_and_cfg(dir.path(), addr);
+        let profile = parse_mapping_profile(APPROVAL_V1_PROFILE_ID).unwrap();
+        let port_res = build_guard_port(&store, None, true, &cfg, &profile).await;
+        let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+        let (adapter, caps_opt) = port_res.unwrap();
+        assert_eq!(
+            caps_hits.load(Ordering::SeqCst),
+            1,
+            "build_guard_port doit négocier GET /v1/capabilities dès sa construction"
+        );
+        assert_eq!(
+            adapter.active_eval_contract_version(),
+            unleash_guard_adapter::CONTRACT_VERSION_V1_1,
+            "build_guard_port doit négocier unleash.guard.v1.1"
+        );
+        assert!(
+            caps_opt
+                .as_ref()
+                .is_some_and(|c| c.supports_remote_approval),
+            "supports_remote_approval doit être négocié"
+        );
+        srv.abort();
+    }
+
+    fn build_false_cap_authority_and_intent(
+        root: &std::path::Path,
+        fence: LineageFence,
+    ) -> (
+        unleash_action_broker::EffectiveAuthority,
+        unleash_action_broker::ActionIntent,
+    ) {
+        use unleash_action_broker::{
+            ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer, EffectsClass,
+            IsolationMode, IsolationRequirements, NormalizedResourceRef, ScopeKind,
+            compute_effective_authority,
+        };
+        use unleash_domain::{ActorId, DataLocality, ModelPolicy, ReconcileStrategy};
+
+        let authority = compute_effective_authority(
+            None,
+            Revision::INITIAL,
+            Revision::INITIAL,
+            &[AuthorityLayer {
+                layer_name: String::from("global"),
+                allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+                denied_effects: BTreeSet::new(),
+                allowed_verbs: None,
+                denied_verbs: BTreeSet::new(),
+                allowed_roots: Some(vec![root.to_path_buf()]),
+                allowed_network_hosts: None,
+                allowed_secret_refs: Some(BTreeSet::new()),
+                model_policy: ModelPolicy::AllowedBounded,
+                data_locality: DataLocality::LocalOnly,
+                isolation_mode: IsolationMode::Standard,
+                require_action_isolation: false,
+                max_scope_kind: ScopeKind::Global,
+                allow_delegation: false,
+                allow_cross_repository: false,
+            }],
+        );
+        let payload_digest =
+            ActionIntent::compute_payload_digest(&serde_json::json!({"ok": true})).unwrap();
+        let intent = ActionIntent {
+            action_id: ActionId::from_u128(0xABCD_0005),
+            subject: ActionSubject::new_control_plane(
+                ActorId::new("uid:501").unwrap(),
+                String::from("cmd:1"),
+            )
+            .unwrap(),
+            project_id: None,
+            verb: String::from("backup.create"),
+            resource_refs: vec![NormalizedResourceRef::Path(root.join("b.tar"))],
+            payload_digest,
+            reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+            effects_class: EffectsClass::LocalWrite,
+            scope_revision: Revision::INITIAL,
+            policy_revision: Revision::INITIAL,
+            lineage_fence: fence,
+            action_deadline: TimestampMs::new(1_900_000_000_000),
+            isolation_requirements: IsolationRequirements::from_authority(&authority),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        };
+        (authority, intent)
+    }
+
+    #[tokio::test]
+    async fn build_action_broker_without_daemon_state_refuses_require_approval_when_capability_false()
+     {
+        use unleash_action_broker::{HostIsolationProbe, InMemoryBrokerJournal, IsolationMode};
+        use unleash_domain::Fence;
+
+        let dir = unleash_testkit::local_test_dir("aud-unl-005-false-cap").unwrap();
+        let (addr, srv, _) = spawn_mock_guard_http_server(false).await;
+        let (store, cfg) = open_test_guard_store_and_cfg(dir.path(), addr);
+        let root = dir.path().canonicalize().unwrap();
+        let fence = LineageFence::new(
+            unleash_domain::AuthorityGeneration::from_u128(1),
+            unleash_domain::DaemonEpoch::new(0),
+            Fence::new(0),
+        );
+        let async_build_result = build_action_broker_without_daemon_state(
+            &store,
+            Some(true),
+            None,
+            None,
+            Revision::INITIAL,
+            Revision::INITIAL,
+            Sha256Digest::from_bytes(&[1_u8; 32]),
+            IsolationMode::Standard,
+            fence,
+            Some(&cfg),
+            Arc::new(HostIsolationProbe),
+            Arc::new(InMemoryBrokerJournal::default()),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let sync_broker_outcome = build_action_broker_without_daemon_state(
+            &store,
+            Some(true),
+            None,
+            None,
+            Revision::INITIAL,
+            Revision::INITIAL,
+            Sha256Digest::from_bytes(&[1_u8; 32]),
+            IsolationMode::Standard,
+            fence,
+            Some(&cfg),
+            Arc::new(HostIsolationProbe),
+            Arc::new(InMemoryBrokerJournal::default()),
+            Vec::new(),
+            false,
+        )
+        .await;
+        let broker_async_err = async_build_result.err();
+        assert!(
+            matches!(
+                broker_async_err,
+                Some(ActionBrokerError::GuardProtocolUnsupported { .. })
+            ),
+            "build_action_broker_without_daemon_state avec approval_v1 doit échouer dès GET /v1/capabilities si supports_remote_approval=false, obtenu {broker_async_err:?}"
+        );
+        let broker = match sync_broker_outcome {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+                srv.abort();
+                panic!("sync broker aurait dû négocier sans supports_remote_approval : {e:?}");
+            }
+        };
+        let (authority, intent) = build_false_cap_authority_and_intent(&root, fence);
+        let auth_res = broker.authorize_action(intent, &authority).await;
+        let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+        srv.abort();
+        let err =
+            auth_res.expect_err("RequireApproval doit être refusé sans supports_remote_approval");
+        assert!(
+            matches!(
+                err,
+                ActionBrokerError::GuardApprovalUnsupported { .. }
+                    | ActionBrokerError::GuardProtocolUnsupported { .. }
+            ),
+            "RequireApproval doit être refusé quand supports_remote_approval=false, obtenu {err:?}"
+        );
     }
 }

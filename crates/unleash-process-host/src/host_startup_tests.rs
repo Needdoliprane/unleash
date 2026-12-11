@@ -8,9 +8,14 @@ use unleash_domain::{ActionId, HostId, ProcessId, Sha256Digest, TerminalId};
 
 fn spec(runtime: &Path) -> HostBootstrapSpec {
     ensure_private_rendezvous_dir(runtime).unwrap();
+    let host_id = HostId::from_u128(1);
     let environment = BTreeMap::from([("LANG".into(), "C".into())]);
     let expected = crate::effective_environment_digest_v1(
-        &crate::explicit_environment_v1(&environment, &runtime.join("child-tmp")).unwrap(),
+        &crate::explicit_environment_v1(
+            &environment,
+            &crate::isolated_child_tmp_dir(runtime, &host_id),
+        )
+        .unwrap(),
     )
     .unwrap();
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
@@ -26,7 +31,7 @@ fn spec(runtime: &Path) -> HostBootstrapSpec {
         expected_effective_environment_digest: expected,
         allocation_context_digest: Sha256Digest::from_bytes(b"socket preflight"),
         runtime_dir: runtime.to_path_buf(),
-        host_id: HostId::from_u128(1),
+        host_id,
         process_id: ProcessId::from_u128(2),
         terminal_id: Some(TerminalId::from_u128(3)),
         process_run_uuid: ProcessRunUuid::from_u128(4),

@@ -1335,6 +1335,7 @@ async fn finish_recovery_step(
             .await;
         }
         crate::terminal_lifecycle::retire_stopped_process(state, None).await;
+        crate::connector_runtime::retry_pending_secret_purges(state).await;
     }
     Ok(())
 }

@@ -22,8 +22,8 @@ use unleash_connectors::{
     verify_oauth_callback,
 };
 use unleash_domain::{
-    ActorId, AuthorityGeneration, ClockPort, CommandId, DaemonInstanceId, RequestId, Revision,
-    SecretRef, Sha256Digest, TimestampMs,
+    ActorId, AuthorityGeneration, ClockPort, CommandId, DaemonInstanceId, ProjectId, RequestId,
+    Revision, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_platform::{KeyringBackendKind, KeyringError, KeyringPort};
 use unleash_store::connectors::{
@@ -34,7 +34,7 @@ use unleash_store::connectors::{
     PrincipalSubjectType as StoreSubjectType, ProviderPrincipalBinding as StorePrincipalBinding,
     RecordConnectionIdentityMismatchRequest, TerminateAccountConnectionRequest,
 };
-use unleash_store::{StoreError, UnleashStore};
+use unleash_store::{AlertSeverity, NewAlertSpec, StoreError, UnleashStore};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::broker_activity::BrokerActivityGuard;
@@ -1174,7 +1174,7 @@ async fn process_verified_callback(
     let secret_ref_id = format!("sec-conn-{target_account_id}-g{next_auth_gen}");
     let opaque_secret_ref =
         format!("keychain://ovpt/connectors/{target_account_id}/g{next_auth_gen}");
-    let prev_opaque_ref = read_account_opaque_ref(&state.store, existing_opt.as_ref()).await;
+    let prev_secret_ref = read_account_secret_ref(&state.store, existing_opt.as_ref()).await;
 
     let keyring = Arc::clone(&state.provider_transport.keyring);
     let backend_kind = keyring_backend_db_str(keyring.backend_kind());
@@ -1221,7 +1221,7 @@ async fn process_verified_callback(
         expected_account_revision,
         principal_binding: store_binding,
         consented_scopes: std::mem::take(&mut granted_scopes),
-        secret_ref_id,
+        secret_ref_id: secret_ref_id.clone(),
         opaque_secret_ref,
         backend_kind: backend_kind.to_owned(),
     };
@@ -1249,16 +1249,32 @@ async fn process_verified_callback(
                     verified_oidc_identity: Some(validated_identity),
                 },
             );
-            if let Some(old_ref) = prev_opaque_ref
+            if let Some((old_sec_id, old_ref, old_proj)) = prev_secret_ref
                 && let Ok(parsed_old) = SecretRef::new(&old_ref)
             {
-                let _ = keyring.delete(&parsed_old);
+                let _ = purge_revoked_secret_in_keyring(
+                    &state,
+                    &old_sec_id,
+                    &parsed_old,
+                    old_proj,
+                    None,
+                )
+                .await;
             }
             publish_receipt_events(&state, result.receipt_id).await;
         }
         _ => {
             // Annulation concurrente ou échec SQLite : nettoyer immédiatement le secret écrit.
-            let _ = keyring.delete(&parsed_ref);
+            match keyring.delete(&parsed_ref) {
+                Ok(()) | Err(KeyringError::NotFound) => {}
+                Err(err) => {
+                    tracing::error!(
+                        secret_ref_id = %secret_ref_id,
+                        error = %err,
+                        "Échec suppression secret provisoire du trousseau après annulation/échec commit OAuth"
+                    );
+                }
+            }
         }
     }
 }
@@ -1402,27 +1418,137 @@ async fn record_identity_mismatch_async(
     }
 }
 
-async fn read_account_opaque_ref(
+async fn read_account_secret_ref(
     store: &Arc<UnleashStore>,
     existing: Option<&ConnectorAccountRecord>,
-) -> Option<String> {
+) -> Option<(String, String, Option<ProjectId>)> {
     let sec_id = existing.and_then(|a| a.secret_ref_id.clone())?;
     let store = Arc::clone(store);
     tokio::task::spawn_blocking(move || {
         store.read_snapshot(|conn, _| {
-            let opaque: Option<String> = conn
+            let row: Option<(String, String, String)> = conn
                 .query_row(
-                    "SELECT opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
+                    "SELECT opaque_secret_ref, scope_kind, scope_id FROM secret_references WHERE secret_ref_id = ?1",
                     [&sec_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
-            Ok(opaque)
+            Ok(row.map(|(opaque, sk, sid)| {
+                let project_id = if sk == "project" {
+                    sid.parse::<ProjectId>().ok()
+                } else {
+                    None
+                };
+                (sec_id, opaque, project_id)
+            }))
         })
     })
     .await
     .ok()?
     .ok()?
+}
+
+pub(crate) async fn purge_revoked_secret_in_keyring(
+    state: &Arc<DaemonRuntimeState>,
+    secret_ref_id: &str,
+    parsed_ref: &SecretRef,
+    project_id: Option<ProjectId>,
+    update_receipt_for: Option<(ActorId, CommandId, Option<String>)>,
+) -> bool {
+    match state.provider_transport.keyring.delete(parsed_ref) {
+        Ok(()) | Err(KeyringError::NotFound) => {
+            let store = Arc::clone(&state.store);
+            let sec_id = secret_ref_id.to_owned();
+            match tokio::task::spawn_blocking(move || store.mark_secret_reference_purged(&sec_id))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(
+                    secret_ref_id = %secret_ref_id,
+                    error = %err,
+                    "Impossible de nettoyer l'état local_purge_pending après suppression coffre"
+                ),
+                Err(err) => tracing::warn!(
+                    secret_ref_id = %secret_ref_id,
+                    error = %err,
+                    "Join error marquage purge secret réussie"
+                ),
+            }
+            true
+        }
+        Err(err) => {
+            let diagnostic = format!("Purge locale dans le coffre OS en attente ({err})");
+            tracing::error!(
+                secret_ref_id = %secret_ref_id,
+                error = %err,
+                "Échec de suppression d'un secret révoqué dans le coffre OS ; alerte bloquante et reprise au démarrage planifiées"
+            );
+            let store = Arc::clone(&state.store);
+            let sec_id = secret_ref_id.to_owned();
+            let diag_for_store = diagnostic.clone();
+            let diag_for_alert = diagnostic;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(store_err) = store.mark_secret_reference_purge_failed(
+                    &sec_id,
+                    &diag_for_store,
+                    update_receipt_for,
+                ) {
+                    tracing::error!(
+                        secret_ref_id = %sec_id,
+                        error = %store_err,
+                        "Échec persistance local_purge_pending"
+                    );
+                }
+                if let Err(alert_err) = store.record_alert(NewAlertSpec {
+                    alert_id: format!("secret-purge-pending:{sec_id}"),
+                    kind: String::from("secret_purge_pending"),
+                    severity: AlertSeverity::Blocking,
+                    blocking: true,
+                    project_id,
+                    subject_kind: String::from("secret_reference"),
+                    subject_id: sec_id.clone(),
+                    title: String::from("Suppression locale du secret en attente dans le coffre"),
+                    summary: diag_for_alert,
+                    reason_code: Some(String::from("SECRET_PURGE_PENDING")),
+                    evidence_ref: None,
+                    allowed_operations: vec![
+                        String::from("RevokeSecretReference"),
+                        String::from("GetSecretReferenceStatus"),
+                        String::from("ListAlerts"),
+                    ],
+                }) {
+                    tracing::error!(
+                        secret_ref_id = %sec_id,
+                        error = %alert_err,
+                        "Échec enregistrement alerte bloquante SECRET_PURGE_PENDING"
+                    );
+                }
+            })
+            .await;
+            false
+        }
+    }
+}
+
+pub(crate) async fn retry_pending_secret_purges(state: &Arc<DaemonRuntimeState>) {
+    let store = Arc::clone(&state.store);
+    let pending =
+        match tokio::task::spawn_blocking(move || store.list_pending_secret_purges()).await {
+            Ok(Ok(items)) => items,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Impossible de lister les purges secrètes en attente");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Join error lecture des purges secrètes en attente");
+                return;
+            }
+        };
+    for (secret_ref_id, parsed_ref, project_id) in pending {
+        let _ =
+            purge_revoked_secret_in_keyring(state, &secret_ref_id, &parsed_ref, project_id, None)
+                .await;
+    }
 }
 
 /// Enveloppe de sécurité pour stocker un [`ConnectorSecret`] dans [`KeyringPort`] sans dépendance directe `secrecy`.

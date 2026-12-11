@@ -45,7 +45,8 @@ pub use config::{
     AifmBootstrapConfig, DEFAULT_MIN_FREE_BYTES, DaemonBootstrapCoordinates,
     InstallationTrustConfig, LoadedTrustMaterial, MissionCoordinates, SCHEMA_BOOTSTRAP_CONFIG_V1,
     SCHEMA_BOOTSTRAP_CONFIG_V2, ValidatedAifmBootstrapConfig, WorkerBootstrapConfig,
-    WorkerBootstrapConfigV2, read_bearer_token_file, validate_bearer_token_path,
+    WorkerBootstrapConfigV2, read_bearer_token_file, read_hector_intent_file,
+    validate_bearer_token_path,
 };
 pub use error::BootstrapError;
 pub use journal::{
@@ -54,10 +55,11 @@ pub use journal::{
 };
 pub use pair::{
     HECTOR_PAIRING_CLAIM_PATH, HectorPairingClaimRequest, HectorPairingClaimResponse,
-    PairedLocalProConfig, PairedWorkerIdentity, PairingOutcome, RedactedPairingRef,
-    SCHEMA_HECTOR_PAIRING_CLAIM_REQUEST_V1, SCHEMA_HECTOR_PAIRING_CLAIM_V1,
+    MAX_PAIRING_REF_BYTES, PairedLocalProConfig, PairedWorkerIdentity, PairingOutcome,
+    RedactedPairingRef, SCHEMA_HECTOR_PAIRING_CLAIM_REQUEST_V1, SCHEMA_HECTOR_PAIRING_CLAIM_V1,
     SCHEMA_LOCAL_PRO_CONFIG_V1, SCHEMA_PAIRED_IDENTITY_V1, SCHEMA_WORKER_PAIR_OUTCOME_V1,
-    WorkerPairRequest, run_worker_pair, validate_pairing_ref,
+    WorkerPairRequest, parse_hector_intent_bytes, read_hector_intent_stdin, run_worker_pair,
+    validate_pairing_ref,
 };
 pub use runner::{
     ArtifactInputSpec, CheckpointSuspendReport, ClaimStartOutcome, PendingApprovalSpec,
@@ -67,10 +69,12 @@ pub use runner::{
     WorkerStepDecision, WorkerStepOutput, WorkerV2CompletionReport, WorkerV2Outcome,
     WorkerV2RunOptions, WorkerV2StepContext, format_claim_start_human_summary,
     format_worker_resume_human_summary, format_worker_run_human_summary,
-    format_worker_v2_human_summary, resume_worker_review_with_options, run_worker_claim_start,
+    format_worker_v2_human_summary, is_terminal_completed_run_state,
+    resume_worker_review_with_options, run_worker_claim_start,
     run_worker_claim_start_v2_with_options, run_worker_claim_start_with_options,
     run_worker_pipeline, run_worker_pipeline_with_options, run_worker_resume_with_options,
     run_worker_review_after_claim_with_options, run_worker_v2_with_options,
+    validate_worker_step_completion_state,
 };
 pub use v2::{
     BatchItemOutcome, BatchShardItem, BatchShardReport, BatchShardSpec,

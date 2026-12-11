@@ -792,7 +792,7 @@ pub(crate) fn spawn_accept_loop(
                             let client_backend = backend.clone();
                             let task = tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_client_connection(stream, client_backend).await;
+                                Box::pin(handle_client_connection(stream, client_backend)).await;
                             });
                             prune_and_push_handle(&active_conns, task);
                         }
@@ -1722,6 +1722,14 @@ async fn handle_command_frame(
         return false;
     }
 
+    if session.client_kind == ClientKind::Gui
+        && !session.actor_ref.starts_with("uid:")
+        && let Err(ipc) = ensure_principal_registered(&state.store, session).await
+    {
+        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+        return false;
+    }
+
     // Backpressure immédiate côté serveur IPC avant attente
     let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = mutation_backpressure(cmd.command_id);
@@ -1793,15 +1801,17 @@ pub(super) async fn commit_prepared_raw(
     req: CommitCommandRequest,
 ) -> Result<CommitOutcome, StoreCommitError> {
     let cid = req.envelope.command_id;
-    if matches!(
-        req.mutation,
-        CommandMutation::CreateMission { .. }
-            | CommandMutation::DeclareWorkIntent(_)
-            | CommandMutation::RequestBackup { .. }
-            | CommandMutation::PrepareTerminalAllocation { .. }
-            | CommandMutation::PrepareTerminalControl { .. }
-            | CommandMutation::PrepareTerminalRelease { .. }
-    ) {
+    if (session.client_kind == ClientKind::Gui && !session.actor_ref.starts_with("uid:"))
+        || matches!(
+            req.mutation,
+            CommandMutation::CreateMission { .. }
+                | CommandMutation::DeclareWorkIntent(_)
+                | CommandMutation::RequestBackup { .. }
+                | CommandMutation::PrepareTerminalAllocation { .. }
+                | CommandMutation::PrepareTerminalControl { .. }
+                | CommandMutation::PrepareTerminalRelease { .. }
+        )
+    {
         ensure_principal_registered(&state.store, session)
             .await
             .map_err(StoreCommitError::Ipc)?;

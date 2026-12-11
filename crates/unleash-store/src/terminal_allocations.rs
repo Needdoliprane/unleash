@@ -3463,7 +3463,7 @@ mod arg_redaction {
             if let Some(val) = arguments.get(idx.saturating_add(1)) {
                 let (inner, _) = strip_matching_quotes(val);
                 if should_redact_two_arg_secret_flag(arg, cmd_context, inner) {
-                    push_secret(&mut secrets, inner);
+                    push_secret_and_prefixed_source(&mut secrets, inner);
                     out.push(arg.clone());
                     out.push(REDACTED.to_owned());
                     idx = idx.saturating_add(2);
@@ -3597,6 +3597,48 @@ mod arg_redaction {
         true
     }
 
+    const OPENSSL_PASS_SOURCE_PREFIXES: &[&str] = &["pass:", "file:", "env:", "fd:"];
+
+    fn push_secret_and_prefixed_source(secrets: &mut Option<&mut Vec<String>>, raw: &str) {
+        push_secret(secrets, raw);
+        for prefix in OPENSSL_PASS_SOURCE_PREFIXES {
+            if let Some(rest) = raw.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest != REDACTED
+                && !rest.contains(REDACTED)
+            {
+                push_secret(secrets, rest);
+                break;
+            }
+        }
+    }
+
+    fn should_redact_separate_k_arg(cmd_context: Option<&str>, val: &str) -> bool {
+        let (inner, _) = strip_matching_quotes(val.trim());
+        if inner.is_empty() || inner == REDACTED || inner.contains(REDACTED) {
+            return false;
+        }
+        if OPENSSL_PASS_SOURCE_PREFIXES
+            .iter()
+            .any(|prefix| inner.starts_with(prefix))
+        {
+            return true;
+        }
+        if cmd_context.is_some_and(|cmd| cmd.eq_ignore_ascii_case("curl")) {
+            return false;
+        }
+        let lower = inner.to_ascii_lowercase();
+        if inner.starts_with('-')
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
+            return false;
+        }
+        true
+    }
+
     fn should_redact_two_arg_secret_flag(
         arg: &str,
         cmd_context: Option<&str>,
@@ -3604,6 +3646,9 @@ mod arg_redaction {
     ) -> bool {
         if arg == "-p" {
             return should_redact_separate_p_arg(cmd_context, next_val);
+        }
+        if arg == "-k" {
+            return should_redact_separate_k_arg(cmd_context, next_val);
         }
         let norm = arg.to_ascii_lowercase().replace('_', "-");
         matches!(
@@ -3613,6 +3658,11 @@ mod arg_redaction {
                 | "--password"
                 | "--passwd"
                 | "--pass"
+                | "-pass"
+                | "-passin"
+                | "--passin"
+                | "-passout"
+                | "--passout"
                 | "--passphrase"
                 | "--secret"
                 | "--secret-key"
@@ -3792,6 +3842,8 @@ mod arg_redaction {
                 | "password"
                 | "passwd"
                 | "pass"
+                | "passin"
+                | "passout"
                 | "passphrase"
                 | "api_key"
                 | "apikey"
@@ -3949,6 +4001,13 @@ mod arg_redaction {
             return out;
         }
         if let Some(rhs) = raw.strip_prefix("-p")
+            && !matches!(
+                raw.split_once('=')
+                    .map_or(raw, |(k, _)| k)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "-pass" | "-passin" | "-passout"
+            )
             && should_redact_attached_p_arg(cmd_context, rhs)
         {
             let (inner, _) = strip_matching_quotes(rhs);
@@ -4123,7 +4182,7 @@ mod arg_redaction {
         let val_slice = after_eq.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
         let redacted = if is_sensitive_kv_key(key) {
-            push_secret(secrets, inner);
+            push_secret_and_prefixed_source(secrets, inner);
             REDACTED.to_owned()
         } else if key.eq_ignore_ascii_case("--header") {
             redact_header_argument(inner, canaries, secrets)
@@ -4239,6 +4298,12 @@ mod arg_redaction {
         out: &mut String,
         secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
+        if matches!(
+            key.to_ascii_lowercase().as_str(),
+            "-pass" | "-passin" | "-passout"
+        ) {
+            return None;
+        }
         let rhs = key.strip_prefix("-p")?;
         if !should_redact_attached_p_arg(cmd_context, rhs) {
             return None;
@@ -4308,7 +4373,7 @@ mod arg_redaction {
         let val_slice = after_ws.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
         let redacted = if should_redact_two_arg_secret_flag(key, cmd_context, inner) {
-            push_secret(secrets, inner);
+            push_secret_and_prefixed_source(secrets, inner);
             out.push_str(key);
             out.push_str(after_key.get(..ws_len).unwrap_or(" "));
             wrap_optional_quotes(out, quote, REDACTED);
@@ -4506,6 +4571,7 @@ mod arg_redaction {
                 for scheme in [
                     "authorization: token ",
                     "authorization: bearer ",
+                    "authorization:bearer ",
                     "authorization: basic ",
                     "bearer ",
                     "basic ",
@@ -4590,6 +4656,41 @@ mod arg_redaction {
             }
             let prev = input.get(..i).and_then(|head| head.chars().next_back());
             let boundary = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if boundary
+                && let Some(prefix) = OPENSSL_PASS_SOURCE_PREFIXES
+                    .iter()
+                    .find(|&&p| slice.starts_with(p))
+            {
+                if slice
+                    .get(prefix.len()..)
+                    .is_some_and(|after| after.starts_with(REDACTED))
+                {
+                    out.push_str(prefix);
+                    out.push_str(REDACTED);
+                    i += prefix.len() + REDACTED.len();
+                    continue;
+                }
+                let token_end = slice
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | ';' | ',' | ')' | '}' | ']' | '>' | '&')
+                    })
+                    .unwrap_or(slice.len());
+                if token_end > prefix.len()
+                    && let Some(tok) = slice.get(..token_end)
+                    && let Some(rest) = tok.get(prefix.len()..)
+                    && !rest.is_empty()
+                    && rest != REDACTED
+                    && !rest.contains(REDACTED)
+                {
+                    push_secret(secrets, tok);
+                    push_secret(secrets, rest);
+                    out.push_str(prefix);
+                    out.push_str(REDACTED);
+                    i += token_end;
+                    continue;
+                }
+            }
             if boundary
                 && let Some(prefix) = PREFIXED_TOKEN_PREFIXES
                     .iter()
@@ -4929,6 +5030,89 @@ mod w3b_arg_redaction_tests {
             ),
             ("A30", vec![canary("A30")]),
         ]
+    }
+
+    #[test]
+    fn aud_unl_017_redacts_openssl_pass_flags_k_prefixed_sources_and_inline_bearer() {
+        let args = vec![
+            "openssl".to_owned(),
+            "pkcs12".to_owned(),
+            "-in".to_owned(),
+            "a.p12".to_owned(),
+            "-passin".to_owned(),
+            "pass:supersecret_passin_1".to_owned(),
+            "-passout".to_owned(),
+            "pass:supersecret_passout_2".to_owned(),
+            "-pass".to_owned(),
+            "env:SUPERSECRET_ENV_3".to_owned(),
+            "--passin".to_owned(),
+            "file:/tmp/supersecret_file_4.txt".to_owned(),
+            "-passin=pass:supersecret_eq_5".to_owned(),
+            "--passout=fd:37".to_owned(),
+            "--pass=env:SUPERSECRET_EQ_ENV_6".to_owned(),
+            "-k".to_owned(),
+            "supersecret_k_7".to_owned(),
+            "pass:bare_pass_8".to_owned(),
+            "file:/tmp/bare_file_9".to_owned(),
+            "env:BARE_ENV_10".to_owned(),
+            "fd:42".to_owned(),
+            "-c".to_owned(),
+            "openssl enc -k inline_k_11 -passin pass:inline_passin_12 -passin=file:/tmp/inline_file_13 && bearer inline_bearer_14".to_owned(),
+        ];
+        let redacted = redact_sensitive_cli_arguments_with_canaries(&args, &[]);
+        let re_redacted = redact_sensitive_cli_arguments_with_canaries(&redacted, &[]);
+        assert_eq!(re_redacted, redacted, "redaction must remain idempotent");
+
+        for secret in [
+            "supersecret_passin_1",
+            "supersecret_passout_2",
+            "SUPERSECRET_ENV_3",
+            "/tmp/supersecret_file_4.txt",
+            "supersecret_eq_5",
+            "37",
+            "SUPERSECRET_EQ_ENV_6",
+            "supersecret_k_7",
+            "bare_pass_8",
+            "/tmp/bare_file_9",
+            "BARE_ENV_10",
+            "42",
+            "inline_k_11",
+            "inline_passin_12",
+            "/tmp/inline_file_13",
+            "inline_bearer_14",
+        ] {
+            assert!(
+                !redacted.iter().any(|item| item.contains(secret)),
+                "redacted args leaked '{secret}': {redacted:?}"
+            );
+        }
+        assert_eq!(redacted[0], "openssl");
+        assert_eq!(redacted[2], "-in");
+        assert_eq!(redacted[3], "a.p12");
+
+        let extracted = extract_sensitive_cli_values(&args);
+        for secret in [
+            "supersecret_passin_1",
+            "supersecret_passout_2",
+            "supersecret_eq_5",
+            "supersecret_k_7",
+            "inline_passin_12",
+            "inline_bearer_14",
+        ] {
+            assert!(
+                extracted.iter().any(|val| val.contains(secret)),
+                "extracted spool redaction values missed '{secret}': {extracted:?}"
+            );
+        }
+
+        // Benign curl -k https://... must preserve the target URL.
+        let curl_k = vec![
+            "curl".to_owned(),
+            "-k".to_owned(),
+            "https://example.com/health".to_owned(),
+        ];
+        let curl_redacted = redact_sensitive_cli_arguments_with_canaries(&curl_k, &[]);
+        assert_eq!(curl_redacted[2], "https://example.com/health");
     }
 
     #[test]

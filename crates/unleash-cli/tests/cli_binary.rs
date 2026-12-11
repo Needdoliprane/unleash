@@ -525,50 +525,96 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
     assert_eq!(claude_report.status.code(), Some(2));
 }
 
+fn assert_worker_subcmd_help_flags(
+    bin: &str,
+    subcmd: &str,
+    required_flags: &[&str],
+    forbidden_substring: Option<&str>,
+) {
+    let help = Command::new(bin)
+        .args(["worker", subcmd, "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("exécution `unleash worker {subcmd} --help`: {e}"));
+    assert!(help.status.success());
+    let help_str = String::from_utf8_lossy(&help.stdout);
+    for flag in required_flags {
+        assert!(
+            help_str.contains(flag),
+            "missing worker {subcmd} flag {flag}"
+        );
+    }
+    if let Some(forbidden) = forbidden_substring {
+        assert!(
+            !help_str.contains(forbidden),
+            "l'option `{forbidden}` ne doit pas figurer dans `unleash worker {subcmd} --help`"
+        );
+    }
+}
+
+fn spawn_worker_pair_with_stdin(
+    bin: &str,
+    extra_args: &[&str],
+    endpoint: &str,
+    state_dir: &std::path::Path,
+    stdin_bytes: &[u8],
+) -> std::process::Output {
+    use std::io::Write as _;
+
+    let mut child = Command::new(bin)
+        .args(["--json", "worker", "pair"])
+        .args(extra_args)
+        .args(["--endpoint", endpoint, "--state-dir"])
+        .arg(state_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `unleash worker pair`");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .expect("write pairing token on stdin");
+    }
+    child
+        .wait_with_output()
+        .expect("wait `unleash worker pair`")
+}
+
 #[test]
 fn cli_binary_exposes_worker_v2_resume_and_pair_and_rejects_bad_targets() {
     let bin = env!("CARGO_BIN_EXE_unleash");
 
-    let resume_help = Command::new(bin)
-        .args(["worker", "resume", "--help"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("exécution `unleash worker resume --help`");
-    assert!(resume_help.status.success());
-    let resume_help_str = String::from_utf8_lossy(&resume_help.stdout);
-    for flag in [
-        "--aifm-config",
-        "--tool-proxy-endpoint",
-        "--resume-journal",
-        "--checkpoint-journal",
-    ] {
-        assert!(
-            resume_help_str.contains(flag),
-            "missing worker resume flag {flag}"
-        );
-    }
-
-    let pair_help = Command::new(bin)
-        .args(["worker", "pair", "--help"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("exécution `unleash worker pair --help`");
-    assert!(pair_help.status.success());
-    let pair_help_str = String::from_utf8_lossy(&pair_help.stdout);
-    for flag in ["--hector-intent", "--endpoint", "--state-dir", "--ca-pem"] {
-        assert!(
-            pair_help_str.contains(flag),
-            "missing worker pair flag {flag}"
-        );
-    }
+    assert_worker_subcmd_help_flags(
+        bin,
+        "resume",
+        &[
+            "--aifm-config",
+            "--tool-proxy-endpoint",
+            "--resume-journal",
+            "--checkpoint-journal",
+        ],
+        None,
+    );
+    assert_worker_subcmd_help_flags(
+        bin,
+        "pair",
+        &[
+            "--hector-intent-file",
+            "--hector-intent-stdin",
+            "--endpoint",
+            "--state-dir",
+            "--ca-pem",
+        ],
+        Some("--hector-intent "),
+    );
 
     let pair_claude = Command::new(bin)
         .args([
             "--json",
             "worker",
             "pair",
-            "--hector-intent",
-            "pair-tok-test",
+            "--hector-intent-stdin",
             "--endpoint",
             "https://127.0.0.1:8443",
             "--state-dir",
@@ -580,21 +626,13 @@ fn cli_binary_exposes_worker_v2_resume_and_pair_and_rejects_bad_targets() {
     assert_eq!(pair_claude.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&pair_claude.stderr).contains("pair-tok-test"));
 
-    let pair_http = Command::new(bin)
-        .args([
-            "--json",
-            "worker",
-            "pair",
-            "--hector-intent",
-            "pair-tok-http",
-            "--endpoint",
-            "http://127.0.0.1:8080",
-            "--state-dir",
-            "/tmp/pair-http-test",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .expect("`unleash worker pair` doit rejeter HTTP non chiffré");
+    let pair_http = spawn_worker_pair_with_stdin(
+        bin,
+        &["--hector-intent-stdin"],
+        "http://127.0.0.1:8080",
+        std::path::Path::new("/tmp/pair-http-test"),
+        b"pair-tok-http\n",
+    );
     assert_eq!(pair_http.status.code(), Some(2));
 
     let pair_with_socket = Command::new(bin)
@@ -603,8 +641,7 @@ fn cli_binary_exposes_worker_v2_resume_and_pair_and_rejects_bad_targets() {
             "/tmp/unused.sock",
             "worker",
             "pair",
-            "--hector-intent",
-            "pair-tok-sock",
+            "--hector-intent-stdin",
             "--endpoint",
             "https://127.0.0.1:8443",
             "--state-dir",
@@ -614,4 +651,100 @@ fn cli_binary_exposes_worker_v2_resume_and_pair_and_rejects_bad_targets() {
         .output()
         .expect("`unleash worker pair` doit rejeter --socket");
     assert_eq!(pair_with_socket.status.code(), Some(2));
+}
+
+#[test]
+fn t_aud_unl_012_worker_pair_rejects_hector_intent_argv_and_broad_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin = env!("CARGO_BIN_EXE_unleash");
+    let dir = unleash_testkit::local_test_dir("aud-unl-012-pair").unwrap();
+    let rejected_argv = Command::new(bin)
+        .args([
+            "worker",
+            "pair",
+            "--hector-intent",
+            "secret-tok-leaked-in-ps",
+            "--endpoint",
+            "https://127.0.0.1:8443",
+            "--state-dir",
+            "/tmp/pair-argv-rejected",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker pair --hector-intent`");
+    assert!(
+        !rejected_argv.status.success(),
+        "--hector-intent en argv doit être rejeté par clap"
+    );
+    let stderr = String::from_utf8_lossy(&rejected_argv.stderr);
+    assert!(
+        stderr.contains("unexpected argument") || stderr.contains("--hector-intent"),
+        "clap doit rejeter explicitement --hector-intent: {stderr}"
+    );
+
+    let intent_path = dir.path().join("intent.txt");
+    std::fs::write(&intent_path, b"pair-intent-canary-012\n").unwrap();
+    for bad_mode in [0o644, 0o640] {
+        std::fs::set_permissions(&intent_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        let bad_perm_out = Command::new(bin)
+            .args(["--json", "worker", "pair", "--hector-intent-file"])
+            .arg(&intent_path)
+            .args(["--endpoint", "https://127.0.0.1:8443", "--state-dir"])
+            .arg(dir.path().join("state-bad"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("exécution `--hector-intent-file` permissions larges");
+        assert_eq!(bad_perm_out.status.code(), Some(2));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad_perm_out.stdout),
+            String::from_utf8_lossy(&bad_perm_out.stderr)
+        );
+        assert!(
+            combined.contains("permissions"),
+            "motif attendu: {combined}"
+        );
+        assert!(!combined.contains("pair-intent-canary-012"));
+    }
+
+    let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("https://127.0.0.1:{unused_port}");
+    for ok_mode in [0o600, 0o400] {
+        std::fs::set_permissions(&intent_path, std::fs::Permissions::from_mode(ok_mode)).unwrap();
+        let ok_file_out = Command::new(bin)
+            .args(["--json", "worker", "pair", "--hector-intent-file"])
+            .arg(&intent_path)
+            .args(["--endpoint", &endpoint, "--state-dir"])
+            .arg(dir.path().join("state-file-ok"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("exécution `--hector-intent-file`");
+        assert_ne!(ok_file_out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&ok_file_out.stderr).contains("pair-intent-canary-012"));
+    }
+
+    for flag in [
+        &["--hector-intent-stdin"][..],
+        &["--hector-intent-file", "-"][..],
+    ] {
+        let out = spawn_worker_pair_with_stdin(
+            bin,
+            flag,
+            &endpoint,
+            &dir.path().join("state-stdin-ok"),
+            b"pair-intent-stdin-canary-012\n",
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(2),
+            "stdin {flag:?} doit passer la validation CLI/format: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("pair-intent-stdin-canary-012"));
+    }
 }

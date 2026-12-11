@@ -1156,6 +1156,8 @@ CREATE TABLE secret_references (
     status TEXT NOT NULL CHECK (status IN ('pending_import', 'active', 'locked', 'revoked_local', 'revoked_remote')),
     local_revoked_at_ms INTEGER,
     remote_revocation_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (remote_revocation_state IN ('not_applicable', 'unsupported', 'pending', 'confirmed', 'failed')),
+    local_purge_pending INTEGER NOT NULL DEFAULT 0 CHECK (local_purge_pending IN (0, 1)),
+    local_purge_error TEXT,
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL

@@ -12,10 +12,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome, BoxFuture,
-    EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode, IsolationRequirements,
-    NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret, ScopeKind,
-    compute_effective_authority,
+    AuthorizationDecision, AuthorizationOutcome, BoxFuture, EffectiveAuthority, EffectsClass,
+    HostIsolationProbe, IsolationMode, IsolationRequirements, NormalizedResourceRef,
+    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
     BackupId, DaemonMode, DataLocality, DispatchId, ModelPolicy, ReconcileStrategy, TimestampMs,
@@ -521,7 +520,15 @@ async fn prepare_backup_broker(
     state: &Arc<DaemonRuntimeState>,
     record: &BackupRequestRecord,
     activity: &Arc<BrokerActivityGuard>,
-) -> Result<(ActionBroker, EffectiveAuthority, ActionIntent), ()> {
+) -> Result<
+    (
+        ActionBroker,
+        EffectiveAuthority,
+        ActionIntent,
+        Option<unleash_store::GuardConfigRecord>,
+    ),
+    (),
+> {
     let (authority, intent) = backup_authority_and_intent(state, record)?;
     let store = Arc::clone(&state.store);
     let read_activity = Arc::clone(activity);
@@ -586,7 +593,7 @@ async fn prepare_backup_broker(
         }
         Err(_) => return Err(()),
     };
-    Ok((broker, authority, intent))
+    Ok((broker, authority, intent, policy.guard_config))
 }
 
 async fn execute_backup_authorized(
@@ -626,7 +633,7 @@ async fn run(
     record: BackupRequestRecord,
     activity: Arc<BrokerActivityGuard>,
 ) -> Result<(), ()> {
-    let (broker, authority, intent) = prepare_backup_broker(&state, &record, &activity).await?;
+    let (broker, authority, intent, _) = prepare_backup_broker(&state, &record, &activity).await?;
     let decision = match broker.authorize_action(intent, &authority).await {
         Ok(AuthorizationOutcome::Authorized(decision)) => decision,
         Ok(AuthorizationOutcome::ApprovalRequired { .. }) => return Err(()),
@@ -685,7 +692,8 @@ pub(crate) async fn resume_approved(
     {
         return;
     }
-    let Ok((broker, authority, intent)) = prepare_backup_broker(&state, &record, &activity).await
+    let Ok((broker, authority, intent, guard_config)) =
+        prepare_backup_broker(&state, &record, &activity).await
     else {
         tracing::warn!(
             backup_id = %backup_id,
@@ -693,22 +701,43 @@ pub(crate) async fn resume_approved(
         );
         return;
     };
-    let decision = match broker.resume_human_approved_action(
-        AuthorizationEvaluation {
-            evaluation_id: correlation.evaluation,
-            previous_evaluation_id: correlation.previous_evaluation,
-        },
-        intent,
+    let decision = match crate::guard_runtime::authorize_human_approved_action(
+        &state,
+        &broker,
         &authority,
-        &correlation.resolution_id,
-    ) {
+        intent,
+        &correlation,
+        guard_config.as_ref(),
+    )
+    .await
+    {
         Ok(decision) => decision,
+        Err(
+            ActionBrokerError::GuardUnavailable { .. }
+            | ActionBrokerError::GuardProtocolUnsupported { .. },
+        ) => {
+            block_before_dispatch(
+                &state,
+                &record,
+                &activity,
+                BackupBlockReason::GuardProfileUnavailable,
+            )
+            .await;
+            return;
+        }
         Err(error) => {
             tracing::warn!(
                 backup_id = %backup_id,
                 %error,
                 "Reprise d'autorisation humaine de sauvegarde refusée par le courtier"
             );
+            block_before_dispatch(
+                &state,
+                &record,
+                &activity,
+                BackupBlockReason::AuthorizationDenied,
+            )
+            .await;
             return;
         }
     };

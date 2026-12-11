@@ -471,3 +471,35 @@ fn t_audit_w3b_detect_default_on_headless_linux_fails_closed_without_dbus() {
         assert!(!msg.contains("canary"));
     }
 }
+
+#[test]
+fn t_aud_unl_015_macos_store_strips_security_default_acl_and_pins_current_exe() {
+    let runner = Arc::new(MockOsKeyringRunner::new());
+    let keyring = OsNativeKeyring::for_macos_with_runner(Arc::clone(&runner) as Arc<_>);
+    let sref = SecretRef::new("sec-aud-unl-015-acl").unwrap();
+    keyring
+        .store(&sref, SecretString::from("canary-aud-015-value".to_owned()))
+        .expect("macos store succeeds with mock runner");
+
+    let calls = runner.calls.lock().unwrap();
+    let store_call = calls
+        .iter()
+        .find(|c| c.stdin_text.starts_with("add-generic-password "))
+        .expect("add-generic-password script recorded");
+    assert!(
+        store_call.stdin_text.contains(r#"-T """#),
+        "must pass -T \"\" to strip /usr/bin/security default ACL: {}",
+        store_call.stdin_text
+    );
+    let current_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let expected_exe_flag = format!("-T \"{}\"", current_exe.display());
+    assert!(
+        store_call.stdin_text.contains(&expected_exe_flag),
+        "must pin current_exe via {expected_exe_flag}: {}",
+        store_call.stdin_text
+    );
+    assert!(
+        !store_call.stdin_text.contains(" -A "),
+        "must never allow arbitrary apps via -A"
+    );
+}

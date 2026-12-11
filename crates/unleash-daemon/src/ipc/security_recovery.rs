@@ -1584,6 +1584,58 @@ fn resolve_secret_reference_metadata_conn(
 // 4. RevokeSecretReference (command)
 // ---------------------------------------------------------------------------
 
+async fn lookup_secret_purge_target(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cid: CommandId,
+    cmd_proj: Option<ProjectId>,
+    secret_ref_id: &str,
+) -> Result<Option<(Option<ProjectId>, String)>, IpcError> {
+    let store = Arc::clone(&state.store);
+    let ref_lookup = secret_ref_id.to_owned();
+    let scope_row: Option<(String, String, String)> = tokio::task::spawn_blocking(move || {
+        store.read_snapshot(move |conn, _ctx| {
+            conn.query_row(
+                "SELECT scope_kind, scope_id, opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
+                [&ref_lookup],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture secret_references interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    let Some((sk, sid, opaque_ref)) = scope_row else {
+        return Ok(None);
+    };
+    if let Some(allowed_set) = &session.allowed_projects
+        && (sk != "project"
+            || !sid
+                .parse::<ProjectId>()
+                .is_ok_and(|p| allowed_set.contains(&p)))
+    {
+        return Err(
+            not_found_projection("Référence secrète introuvable ou masquée").with_command_id(cid),
+        );
+    }
+    if let Some(pid) = cmd_proj
+        && (sk != "project" || sid != pid.to_string())
+    {
+        return Err(
+            not_found_projection("Référence secrète introuvable ou masquée").with_command_id(cid),
+        );
+    }
+    let proj = if sk == "project" {
+        sid.parse::<ProjectId>().ok()
+    } else {
+        None
+    };
+    Ok(Some((proj, opaque_ref)))
+}
+
 async fn handle_revoke_secret_reference(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1618,49 +1670,12 @@ async fn handle_revoke_secret_reference(
     }
     reject_if_raw_secret(cid, "reason", &reason)?;
 
-    let store = Arc::clone(&state.store);
-    let ref_lookup = secret_ref_id.clone();
-    let cmd_proj = cmd.project_id;
-    let allowed = session.allowed_projects.clone();
-    let scope_row: Option<(String, String)> = tokio::task::spawn_blocking(move || {
-        store.read_snapshot(move |conn, _ctx| {
-            conn.query_row(
-                "SELECT scope_kind, scope_id FROM secret_references WHERE secret_ref_id = ?1",
-                [&ref_lookup],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)
-        })
-    })
-    .await
-    .map_err(|_| internal_ipc_error("Lecture secret_references interrompue", Some(cid)))?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-
-    if let Some((sk, sid)) = scope_row {
-        if let Some(allowed_set) = allowed
-            && (sk != "project"
-                || !sid
-                    .parse::<ProjectId>()
-                    .is_ok_and(|p| allowed_set.contains(&p)))
-        {
-            return Err(
-                not_found_projection("Référence secrète introuvable ou masquée")
-                    .with_command_id(cid),
-            );
-        }
-        if let Some(pid) = cmd_proj
-            && (sk != "project" || sid != pid.to_string())
-        {
-            return Err(
-                not_found_projection("Référence secrète introuvable ou masquée")
-                    .with_command_id(cid),
-            );
-        }
-    }
+    let purge_target =
+        lookup_secret_purge_target(state, session, cid, cmd.project_id, &secret_ref_id).await?;
 
     let remote_revocation_supported =
         matches!(payload.revocation, Some(RevocationScope::LocalAndRemote));
+    let secret_ref_id_for_purge = secret_ref_id.clone();
     let prepared = simple_prepared_command(
         session,
         cmd.clone(),
@@ -1679,7 +1694,30 @@ async fn handle_revoke_secret_reference(
         },
         Vec::new(),
     );
-    run_prepared_command(state, session, prepared).await
+    let (mut receipt, newly_committed, _, _) =
+        super::execute_prepared_command(state, session, prepared).await?;
+    if newly_committed
+        && let Some((proj, opaque_ref)) = purge_target
+        && let Ok(parsed_ref) = unleash_domain::SecretRef::new(&opaque_ref)
+    {
+        let pending_diag_ref = format!("secret-purge-pending:{secret_ref_id_for_purge}");
+        let purged = crate::connector_runtime::purge_revoked_secret_in_keyring(
+            state,
+            &secret_ref_id_for_purge,
+            &parsed_ref,
+            proj,
+            Some((
+                session.actor_id.clone(),
+                cid,
+                Some(pending_diag_ref.clone()),
+            )),
+        )
+        .await;
+        if !purged {
+            receipt.result_ref = Some(pending_diag_ref);
+        }
+    }
+    Ok(receipt)
 }
 
 // ---------------------------------------------------------------------------

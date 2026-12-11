@@ -321,6 +321,8 @@ fn mark_approval_required(
                     action_id: intent.action_id,
                     approval_scope,
                     decision_ref: format!("guard-approval:{}", intent.action_id),
+                    approval_digest: None,
+                    expires_at_ms: None,
                     revision: Revision::INITIAL,
                 },
                 cause: BrokerAuthorizationCause::Evaluation,

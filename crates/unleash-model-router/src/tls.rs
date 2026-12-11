@@ -288,6 +288,14 @@ pub fn validate_endpoint_url_for_placement(
     raw_url: &str,
     placement: PlacementClass,
 ) -> Result<Url, TlsTransportError> {
+    validate_endpoint_url_for_placement_checked(raw_url, placement, false)
+}
+
+pub(crate) fn validate_endpoint_url_for_placement_checked(
+    raw_url: &str,
+    placement: PlacementClass,
+    allow_loopback: bool,
+) -> Result<Url, TlsTransportError> {
     let url = Url::parse(raw_url.trim()).map_err(|_| TlsTransportError::InvalidUrl {
         reason: String::from("URL mal formée"),
     })?;
@@ -321,14 +329,21 @@ pub fn validate_endpoint_url_for_placement(
     }
     if let Some(host) = url.host_str() {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare.parse::<IpAddr>()
-            && is_forbidden_remote_ip(ip)
-        {
-            return Err(TlsTransportError::InvalidUrl {
-                reason: String::from(
-                    "adresse IP IMDS, link-local, non spécifiée, broadcast ou multicast interdite",
-                ),
-            });
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            if is_forbidden_remote_ip(ip) {
+                return Err(TlsTransportError::InvalidUrl {
+                    reason: String::from(
+                        "adresse IP IMDS, link-local, non spécifiée, broadcast ou multicast interdite",
+                    ),
+                });
+            }
+            if placement != PlacementClass::LocalLoopback && !allow_loopback && is_loopback_ip(ip) {
+                return Err(TlsTransportError::InvalidUrl {
+                    reason: String::from(
+                        "adresse IP loopback littérale interdite pour cette classe de placement",
+                    ),
+                });
+            }
         }
     }
     match url.scheme() {
@@ -518,7 +533,11 @@ pub async fn discover_openai_models(
     security: &ProviderTransportSecurity,
     bearer_token: Option<&str>,
 ) -> Result<OpenAiModelsInventory, TlsTransportError> {
-    let url = validate_endpoint_url_for_placement(models_url, security.placement)?;
+    let url = validate_endpoint_url_for_placement_checked(
+        models_url,
+        security.placement,
+        security.allow_loopback_for_tests,
+    )?;
     if security.placement != PlacementClass::LocalLoopback
         && !security.allow_loopback_for_tests
         && is_url_host_loopback(&url)
@@ -569,7 +588,11 @@ pub async fn discover_gemini_models(
     security: &ProviderTransportSecurity,
     auth: GeminiInventoryAuth<'_>,
 ) -> Result<GeminiModelsInventory, TlsTransportError> {
-    let url = validate_endpoint_url_for_placement(models_url, security.placement)?;
+    let url = validate_endpoint_url_for_placement_checked(
+        models_url,
+        security.placement,
+        security.allow_loopback_for_tests,
+    )?;
     if security.placement != PlacementClass::LocalLoopback
         && !security.allow_loopback_for_tests
         && is_url_host_loopback(&url)

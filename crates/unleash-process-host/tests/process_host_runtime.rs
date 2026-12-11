@@ -103,10 +103,19 @@ struct ExplicitLaunch {
     arguments: Vec<String>,
 }
 
-fn explicit_launch(runtime_dir: &Path, fixture: &str, settings: &[(&str, &str)]) -> ExplicitLaunch {
+fn explicit_launch(
+    runtime_dir: &Path,
+    host_id: &HostId,
+    fixture: &str,
+    settings: &[(&str, &str)],
+) -> ExplicitLaunch {
     let explicit_env = BTreeMap::from([(String::from("TERM"), String::from("xterm"))]);
     let expected = effective_environment_digest_v1(
-        &explicit_environment_v1(&explicit_env, &runtime_dir.join("child-tmp")).unwrap(),
+        &explicit_environment_v1(
+            &explicit_env,
+            &unleash_process_host::isolated_child_tmp_dir(runtime_dir, host_id),
+        )
+        .unwrap(),
     )
     .unwrap();
     ExplicitLaunch {
@@ -619,6 +628,7 @@ fn t_f011_003_sigkill_daemon_during_active_pty_survives_and_reattaches_same_line
         arguments,
     } = explicit_launch(
         &runtime_dir,
+        &HostId::from_u128(1),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -1086,6 +1096,7 @@ fn t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_r
         arguments,
     } = explicit_launch(
         &runtime_dir,
+        &HostId::from_u128(10),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -1240,6 +1251,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         arguments,
     } = explicit_launch(
         &runtime_dir,
+        &HostId::from_u128(1),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -1335,6 +1347,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         arguments,
     } = explicit_launch(
         &rt_svc,
+        &HostId::from_u128(11),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -1419,6 +1432,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         arguments,
     } = explicit_launch(
         &rt2,
+        &HostId::from_u128(2),
         "fixture_descendant_tree_entrypoint",
         &[
             ("role", "descendant_tree"),
@@ -1547,6 +1561,7 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
         arguments,
     } = explicit_launch(
         &runtime_dir,
+        &HostId::from_u128(1),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -2082,6 +2097,7 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
         arguments,
     } = explicit_launch(
         &runtime_dir,
+        &HostId::from_u128(7),
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),
@@ -2276,6 +2292,7 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
         arguments,
     } = explicit_launch(
         &rt_b,
+        &spec.host_id,
         "fixture_pty_worker_entrypoint",
         &[
             ("role", "pty_worker"),

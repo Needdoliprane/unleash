@@ -1090,11 +1090,15 @@ async fn request_backup_guardport_require_approval_resolves_after_approval() {
     };
 
     let require_approval_mode = Arc::new(AtomicBool::new(true));
+    let guard_evaluate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured_eval_bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let guard_addr = listener.local_addr().unwrap();
 
     let mode_srv = Arc::clone(&require_approval_mode);
+    let eval_calls_srv = Arc::clone(&guard_evaluate_calls);
+    let bodies_srv = Arc::clone(&captured_eval_bodies);
     let shut_srv = Arc::clone(&shutdown);
     tokio::spawn(async move {
         let mut seq_counter: u64 = 0;
@@ -1106,6 +1110,8 @@ async fn request_backup_guardport_require_approval_resolves_after_approval() {
                     seq_counter = seq_counter.saturating_add(1);
                     let seq = seq_counter;
                     let mode_conn = Arc::clone(&mode_srv);
+                    let calls_conn = Arc::clone(&eval_calls_srv);
+                    let bodies_conn = Arc::clone(&bodies_srv);
                     tokio::spawn(async move {
                         let mut raw = Vec::new();
                         let mut buf = [0_u8; 4096];
@@ -1192,8 +1198,10 @@ async fn request_backup_guardport_require_approval_resolves_after_approval() {
                                 ("200 OK", serde_json::to_string(&health).unwrap())
                             }
                             ("POST", "/v1/evaluate") => {
+                                calls_conn.fetch_add(1, Ordering::SeqCst);
                                 let req_val: serde_json::Value =
                                     serde_json::from_slice(body_bytes).unwrap();
+                                bodies_conn.lock().unwrap().push(req_val.clone());
                                 let schema_ver = req_val["schema_version"]
                                     .as_str()
                                     .unwrap_or(DEFAULT_CONTRACT_VERSION);
@@ -1528,6 +1536,563 @@ async fn request_backup_guardport_require_approval_resolves_after_approval() {
             manifest.result
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert_eq!(
+        guard_evaluate_calls.load(Ordering::SeqCst),
+        2,
+        "Phase 2 POST /v1/evaluate obligatoire après ResolveActionApproval avant tout dispatch"
+    );
+    {
+        let bodies = captured_eval_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0]["approval_resolution"].is_null());
+        assert!(
+            bodies[1]["approval_resolution"]["previous_evaluation_id"]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(
+            bodies[1]["approval_resolution"]["decision"].as_str(),
+            Some("approved")
+        );
+        assert_eq!(
+            bodies[1]["approval_resolution"]["approval_digest"].as_str(),
+            bodies[0]["intent_digest"].as_str()
+        );
+    }
+
+    shutdown.notify_waiters();
+    drop(admin);
+    handle.shutdown_graceful("test").await.unwrap();
+}
+
+#[tokio::test]
+async fn request_backup_guardport_phase2_deny_prevents_dispatch_and_expired_approval_rejected() {
+    use rusqlite::{Connection, OpenFlags};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use unleash_action_broker::{GUARD_PORT_PROTOCOL_VERSION, GuardConstraint};
+    use unleash_guard_adapter::wire::{
+        GuardEvaluateResponseV1_1, GuardHealthResponse, ReasonEntryV1_1, WireCapabilitiesResponse,
+        WireGuardDecision, WireHealthStatus,
+    };
+    use unleash_guard_adapter::{
+        APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, DEFAULT_CONTRACT_VERSION,
+    };
+    use unleash_testkit::ManualClock;
+
+    #[derive(Clone, Copy)]
+    enum Phase2Behavior {
+        Deny,
+    }
+
+    let phase2_mode = Arc::new(std::sync::Mutex::new(Phase2Behavior::Deny));
+    let guard_evaluate_calls = Arc::new(AtomicUsize::new(0));
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let clock_srv = Arc::clone(&clock);
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guard_addr = listener.local_addr().unwrap();
+
+    let mode_srv = Arc::clone(&phase2_mode);
+    let calls_srv = Arc::clone(&guard_evaluate_calls);
+    let shut_srv = Arc::clone(&shutdown);
+    tokio::spawn(async move {
+        let mut seq_counter: u64 = 0;
+        loop {
+            tokio::select! {
+                () = shut_srv.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    seq_counter = seq_counter.saturating_add(1);
+                    let seq = seq_counter;
+                    let _mode_conn = Arc::clone(&mode_srv);
+                    let calls_conn = Arc::clone(&calls_srv);
+                    let clk_conn = Arc::clone(&clock_srv);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buf = [0_u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0_usize;
+                        loop {
+                            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                                Ok(Ok(n)) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if header_end.is_none()
+                                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                        let head = String::from_utf8_lossy(&raw[..pos]);
+                                        content_len = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                    }
+                                    if let Some(end) = header_end && raw.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let Some(end) = header_end else { return; };
+                        let head_str = String::from_utf8_lossy(&raw[..end - 4]);
+                        let req_line = head_str.lines().next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let body_bytes = &raw[end..(end + content_len).min(raw.len())];
+                        let now_ms = clk_conn.utc_ms();
+
+                        let (status, resp_json) = match (method, path) {
+                            ("GET", "/v1/capabilities") => {
+                                let caps = WireCapabilitiesResponse {
+                                    schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
+                                    contract_versions: vec![
+                                        String::from(DEFAULT_CONTRACT_VERSION),
+                                        String::from(CONTRACT_VERSION_V1_1),
+                                    ],
+                                    mapping_profiles: vec![String::from(APPROVAL_V1_PROFILE_ID)],
+                                    default_mapping_profile: String::from(APPROVAL_V1_PROFILE_ID),
+                                    supports_revocation: true,
+                                    supports_suspend_resume: false,
+                                    supports_execute_authorized_action: false,
+                                    supports_remote_approval: true,
+                                    supports_remote_policy_write: false,
+                                    supports_policy_summary: true,
+                                    supports_audit_reference: true,
+                                    supported_obligations: Vec::new(),
+                                    supported_effect_classes: vec![
+                                        String::from("local_write"),
+                                        String::from("process_exec"),
+                                    ],
+                                    max_timeout_ms: 60_000,
+                                    recommended_timeout_ms: 5_000,
+                                    checked_at_ms: now_ms,
+                                    signature_sha256: None,
+                                };
+                                ("200 OK", serde_json::to_string(&caps).unwrap())
+                            }
+                            ("GET", "/v1/health") => {
+                                let health = GuardHealthResponse {
+                                    schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    status: WireHealthStatus::Healthy,
+                                    contract_version: String::from(DEFAULT_CONTRACT_VERSION),
+                                    policy_version: String::from("1"),
+                                    checked_at_ms: now_ms,
+                                    signature_sha256: None,
+                                };
+                                ("200 OK", serde_json::to_string(&health).unwrap())
+                            }
+                            ("POST", "/v1/evaluate") => {
+                                calls_conn.fetch_add(1, Ordering::SeqCst);
+                                let req_val: serde_json::Value =
+                                    serde_json::from_slice(body_bytes).unwrap();
+                                let req_id = req_val["request_id"].as_str().unwrap().to_owned();
+                                let intent_digest =
+                                    req_val["intent_digest"].as_str().unwrap().to_owned();
+                                let auth_eval_id = req_val["authorization_evaluation_id"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let is_phase2 = req_val["approval_resolution"].is_object();
+                                let guard_eval_id = format!("guard-p2deny-{seq}");
+                                if is_phase2 {
+                                    let resp = GuardEvaluateResponseV1_1 {
+                                        schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                        request_id: req_id,
+                                        authorization_evaluation_id: auth_eval_id,
+                                        decision: WireGuardDecision::Deny,
+                                        evaluation_id: guard_eval_id,
+                                        policy_version: String::from("1"),
+                                        policy_revision: 1,
+                                        reason_code: String::from("GUARD_PHASE2_DENY"),
+                                        reason_message: String::from("Refus AI-Guard Phase 2"),
+                                        reasons: vec![ReasonEntryV1_1 {
+                                            code: String::from("GUARD_PHASE2_DENY"),
+                                            message: String::from("Refus AI-Guard Phase 2"),
+                                            source: String::from("policy"),
+                                        }],
+                                        expires_at_ms: None,
+                                        constraints: Vec::new(),
+                                        audit_ref: format!("audit:p2deny:{seq}"),
+                                        request_hash: format!("sha256:{}", "a".repeat(64)),
+                                        signature_sha256: None,
+                                    };
+                                    ("200 OK", serde_json::to_string(&resp).unwrap())
+                                } else {
+                                    let approval_request_id = format!("apr_p2deny_{seq}");
+                                    let mut params = BTreeMap::new();
+                                    params.insert(
+                                        String::from("profile"),
+                                        String::from(APPROVAL_V1_PROFILE_ID),
+                                    );
+                                    params.insert(
+                                        String::from("approval_request_id"),
+                                        approval_request_id.clone(),
+                                    );
+                                    params.insert(String::from("approval_digest"), intent_digest);
+                                    params.insert(
+                                        String::from("evaluation_id"),
+                                        guard_eval_id.clone(),
+                                    );
+                                    params.insert(String::from("tenant_id"), String::from("local"));
+                                    params.insert(
+                                        String::from("subject_key"),
+                                        String::from("uid:test"),
+                                    );
+                                    params.insert(
+                                        String::from("expires_at_ms"),
+                                        (now_ms + 30_000).to_string(),
+                                    );
+                                    let resp = GuardEvaluateResponseV1_1 {
+                                        schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                        request_id: req_id,
+                                        authorization_evaluation_id: auth_eval_id,
+                                        decision: WireGuardDecision::RequireApproval,
+                                        evaluation_id: guard_eval_id,
+                                        policy_version: String::from("1"),
+                                        policy_revision: 1,
+                                        reason_code: String::from("POLICY_APPROVAL_REQUIRED"),
+                                        reason_message: String::from("Approbation requise"),
+                                        reasons: vec![ReasonEntryV1_1 {
+                                            code: String::from("POLICY_APPROVAL_REQUIRED"),
+                                            message: String::from("Approbation requise"),
+                                            source: String::from("policy"),
+                                        }],
+                                        expires_at_ms: Some(now_ms + 30_000),
+                                        constraints: vec![GuardConstraint {
+                                            constraint_id: approval_request_id,
+                                            kind: String::from("unleash.approval_v1.request"),
+                                            parameters: params,
+                                            contradiction_group: None,
+                                            continuous: false,
+                                        }],
+                                        audit_ref: format!("audit:p2deny:{seq}"),
+                                        request_hash: format!("sha256:{}", "a".repeat(64)),
+                                        signature_sha256: None,
+                                    };
+                                    ("200 OK", serde_json::to_string(&resp).unwrap())
+                                }
+                            }
+                            _ => ("404 Not Found", String::from("{}")),
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                            resp_json.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let rdv = local_test_dir("m1-backup-p2deny-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("m1-backup-p2deny-data").unwrap();
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        allow_loopback_http_guard: true,
+        store_overrides: unleash_daemon::config::StoreOverrides {
+            clock: Some(Arc::clone(&clock) as Arc<_>),
+            ..unleash_daemon::config::StoreOverrides::default()
+        },
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu");
+    };
+
+    let mut admin = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "backup-guard-p2deny-test",
+    ))
+    .await
+    .unwrap();
+    let auth_gen = admin.hello().authority_generation;
+
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xE101),
+            command_id: CommandId::from_u128(0xE101),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth_gen.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ConfigureGuard".into(),
+            payload: json!({
+                "config": {
+                    "config_id": "default",
+                    "guard_mode": "guard_required",
+                    "endpoint": format!("http://{guard_addr}"),
+                    "transport": "https_tls",
+                    "secret_ref_id": null,
+                    "evaluate_timeout_ms": 5000,
+                    "health_check_interval_s": 30,
+                    "decision_cache_max_age_s": 0,
+                    "fallback_policy_ref": null,
+                    "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+                    "reason": "test phase2 deny & expiry"
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    // Cas A : Phase 1 RequireApproval -> ResolveActionApproval(approve) -> Phase 2 Deny => guard_evaluate_calls == 2, dispatch_count == 0
+    let backup_deny_id = uuid::Uuid::from_u128(0xE200);
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xE201),
+            command_id: CommandId::from_u128(0xE201),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: backup_deny_id,
+            expected_revision: Revision::INITIAL,
+            command_type: "RequestBackup".into(),
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+
+    let p1_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (aid_1, scope_1, hash_1, rev_1) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, String, i64)> = db
+            .query_row(
+                "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                 FROM backup_requests b JOIN actions a ON a.action_id = b.action_id
+                 WHERE b.backup_id = ?1",
+                [backup_deny_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((aid, st, Some(sc), dig, rv)) = row
+            && st == "approval_required"
+        {
+            break (aid, sc, dig, u64::try_from(rv).unwrap());
+        }
+        assert!(
+            tokio::time::Instant::now() < p1_dl,
+            "backup_deny not approval_required"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(guard_evaluate_calls.load(Ordering::SeqCst), 1);
+
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xE202),
+            command_id: CommandId::from_u128(0xE202),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: aid_1.parse::<uuid::Uuid>().unwrap(),
+            expected_revision: Revision::new(rev_1),
+            command_type: "ResolveActionApproval".into(),
+            payload: json!({
+                "action_id": aid_1,
+                "approval_scope": scope_1,
+                "payload_digest": hash_1,
+                "decision": "approve",
+                "reason": "opérateur approuve, AI-Guard va refuser en Phase 2"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    let p2_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xE203),
+                query_type: "GetBackupManifest".into(),
+                project_id: None,
+                payload: json!({ "backup_id": backup_deny_id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .unwrap();
+        if m.result["state"] == "blocked" {
+            assert_eq!(m.result["blocked_reason"], "authorization_denied");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < p2_dl,
+            "Phase 2 Deny doit bloquer la sauvegarde sans dispatch, état={:?}",
+            m.result
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(guard_evaluate_calls.load(Ordering::SeqCst), 2);
+    {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let dispatches: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM action_dispatches WHERE action_id = ?1",
+                [&aid_1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatches, 0, "Phase 2 Deny ne doit jamais dispatcher");
+    }
+
+    // Cas B : Phase 1 RequireApproval avec expires_at_ms expiré (`now > expires_at_ms`) => rejeté sans dispatch ni appel Phase 2
+    let backup_exp_id = uuid::Uuid::from_u128(0xE300);
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xE301),
+            command_id: CommandId::from_u128(0xE301),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: backup_exp_id,
+            expected_revision: Revision::INITIAL,
+            command_type: "RequestBackup".into(),
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+
+    let exp_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (aid_2, scope_2, hash_2, rev_2) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, String, i64)> = db
+            .query_row(
+                "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                 FROM backup_requests b JOIN actions a ON a.action_id = b.action_id
+                 WHERE b.backup_id = ?1",
+                [backup_exp_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((aid, st, Some(sc), dig, rv)) = row
+            && st == "approval_required"
+        {
+            break (aid, sc, dig, u64::try_from(rv).unwrap());
+        }
+        assert!(tokio::time::Instant::now() < exp_dl);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(guard_evaluate_calls.load(Ordering::SeqCst), 3);
+
+    // Avancer l'horloge au-delà de expires_at_ms (+30_000 ms) avant ResolveActionApproval(approve)
+    clock.advance_ms(60_000);
+    admin
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xE302),
+            command_id: CommandId::from_u128(0xE302),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: aid_2.parse::<uuid::Uuid>().unwrap(),
+            expected_revision: Revision::new(rev_2),
+            command_type: "ResolveActionApproval".into(),
+            payload: json!({
+                "action_id": aid_2,
+                "approval_scope": scope_2,
+                "payload_digest": hash_2,
+                "decision": "approve",
+                "reason": "approbation après expiration Phase 1"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    let exp_p2_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = admin
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0xE303),
+                query_type: "GetBackupManifest".into(),
+                project_id: None,
+                payload: json!({ "backup_id": backup_exp_id })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .unwrap();
+        if m.result["state"] == "blocked" {
+            assert_eq!(m.result["blocked_reason"], "authorization_denied");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < exp_p2_dl,
+            "Approbation expirée doit bloquer sans dispatch, état={:?}",
+            m.result
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        guard_evaluate_calls.load(Ordering::SeqCst),
+        3,
+        "L'approbation expirée doit être refusée localement avant tout appel Phase 2"
+    );
+    {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let dispatches: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM action_dispatches WHERE action_id = ?1",
+                [&aid_2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dispatches, 0,
+            "Approbation expirée ne doit jamais dispatcher"
+        );
     }
 
     shutdown.notify_waiters();

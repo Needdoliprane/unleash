@@ -234,6 +234,17 @@ pub(crate) fn is_safe_gemini_stream_path(path: &str) -> bool {
     before_action.contains("/models/") || before_action.contains("/endpoints/")
 }
 
+pub(crate) fn is_forbidden_or_loopback_ip_literal(host: Option<&str>) -> bool {
+    host.is_some_and(|raw| {
+        raw.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| {
+                unleash_protocol::is_forbidden_remote_ip(ip) || unleash_protocol::is_loopback_ip(ip)
+            })
+    })
+}
+
 pub(crate) fn parse_https_route(
     endpoint: &str,
     expected_path: &str,
@@ -249,12 +260,7 @@ pub(crate) fn parse_https_route(
         || url.fragment().is_some()
         || model.trim().is_empty()
         || model.len() > MAX_MODEL_NAME
-        || url.host_str().is_some_and(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(unleash_protocol::is_forbidden_remote_ip)
-        })
+        || is_forbidden_or_loopback_ip_literal(url.host_str())
     {
         return Err(TransportError::InvalidRequest);
     }
@@ -274,12 +280,7 @@ pub(crate) fn parse_https_gemini_route(
         || !is_allowed_gemini_query(&url)
         || url.fragment().is_some()
         || crate::gemini::validate_gemini_model_id(model).is_err()
-        || url.host_str().is_some_and(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(unleash_protocol::is_forbidden_remote_ip)
-        })
+        || is_forbidden_or_loopback_ip_literal(url.host_str())
     {
         return Err(TransportError::InvalidRequest);
     }

@@ -28,7 +28,7 @@ use unleash_process_host::{
     FencingGate, HOST_MANIFEST_FILENAME, HOST_READY_PREFIX, HOST_SOCKET_FILENAME,
     HostBootstrapSpec, HostClient, HostControlSecret, HostManifest, HostRequest, HostResponse,
     IsolationMode, ResourceKind, effective_environment_digest_v1, explicit_environment_v1,
-    load_control_secret, store_control_secret,
+    isolated_child_tmp_dir, load_control_secret, store_control_secret,
 };
 use unleash_protocol::{ErrorCode, ReasonCode, read_frame, write_frame};
 use unleash_testkit::{OwnedChild, local_test_dir};
@@ -154,9 +154,11 @@ fn fixture() -> Fixture<impl std::fmt::Debug> {
     let runtime = directory.path().join("runtime");
     unleash_platform::ensure_private_rendezvous_dir(&runtime).unwrap();
     let runtime = runtime.canonicalize().unwrap();
+    let host_id = HostId::from_u128(1);
     let environment = BTreeMap::from([("LANG".into(), "C".into())]);
     let expected = effective_environment_digest_v1(
-        &explicit_environment_v1(&environment, &runtime.join("child-tmp")).unwrap(),
+        &explicit_environment_v1(&environment, &isolated_child_tmp_dir(&runtime, &host_id))
+            .unwrap(),
     )
     .unwrap();
     let spec = HostBootstrapSpec {
@@ -165,7 +167,7 @@ fn fixture() -> Fixture<impl std::fmt::Debug> {
         expected_effective_environment_digest: expected,
         allocation_context_digest: Sha256Digest::from_bytes(b"expiry native fixture allocation"),
         runtime_dir: runtime.clone(),
-        host_id: HostId::from_u128(1),
+        host_id,
         process_id: ProcessId::from_u128(2),
         terminal_id: Some(TerminalId::from_u128(3)),
         process_run_uuid: ProcessRunUuid::from_u128(4),

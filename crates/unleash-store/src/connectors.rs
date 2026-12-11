@@ -2871,6 +2871,8 @@ fn tx_complete_oauth_connection(
             "UPDATE secret_references
                 SET status = CASE WHEN status = 'revoked_remote' THEN 'revoked_remote' ELSE 'revoked_local' END,
                     local_revoked_at_ms = COALESCE(local_revoked_at_ms, ?1),
+                    local_purge_pending = 1,
+                    local_purge_error = NULL,
                     revision = revision + 1,
                     updated_at_ms = ?1
               WHERE secret_ref_id = ?2",

@@ -249,3 +249,450 @@ async fn admin_requires_proof_and_reloads_after_daemon_rotation() {
     );
     handle2.shutdown_graceful("test").await.unwrap();
 }
+
+#[tokio::test]
+async fn web_operator_identity_records_distinct_actors_and_rejects_forgery() {
+    use rusqlite::{Connection, OpenFlags};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use unleash_action_broker::{GUARD_PORT_PROTOCOL_VERSION, GuardConstraint};
+    use unleash_guard_adapter::wire::{
+        GuardEvaluateResponseV1_1, ReasonEntryV1_1, WireCapabilitiesResponse,
+    };
+    use unleash_guard_adapter::{
+        APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, DEFAULT_CONTRACT_VERSION,
+        GuardHealthResponse, WireGuardDecision, WireHealthStatus,
+    };
+
+    // Tiny typed GuardPort returning Phase 1 RequireApproval (and Allow on Phase 2)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guard_addr = listener.local_addr().unwrap();
+    let guard_task = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            seq += 1;
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0_usize;
+                loop {
+                    let Ok(Ok(n)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        stream.read(&mut buf),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else { return };
+                let head = String::from_utf8_lossy(&raw[..end - 4]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = &raw[end..(end + content_len).min(raw.len())];
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let resp = match path {
+                    "/v1/capabilities" => serde_json::to_string(&WireCapabilitiesResponse {
+                        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                        protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
+                        contract_versions: vec![
+                            String::from(DEFAULT_CONTRACT_VERSION),
+                            String::from(CONTRACT_VERSION_V1_1),
+                        ],
+                        mapping_profiles: vec![String::from(APPROVAL_V1_PROFILE_ID)],
+                        default_mapping_profile: String::from(APPROVAL_V1_PROFILE_ID),
+                        supports_revocation: true,
+                        supports_suspend_resume: false,
+                        supports_execute_authorized_action: false,
+                        supports_remote_approval: true,
+                        supports_remote_policy_write: false,
+                        supports_policy_summary: true,
+                        supports_audit_reference: true,
+                        supported_obligations: Vec::new(),
+                        supported_effect_classes: vec![String::from("local_write")],
+                        max_timeout_ms: 60_000,
+                        recommended_timeout_ms: 5_000,
+                        checked_at_ms: now_ms,
+                        signature_sha256: None,
+                    })
+                    .unwrap(),
+                    "/v1/health" => serde_json::to_string(&GuardHealthResponse {
+                        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+                        status: WireHealthStatus::Healthy,
+                        contract_version: String::from(DEFAULT_CONTRACT_VERSION),
+                        policy_version: String::from("1"),
+                        checked_at_ms: now_ms,
+                        signature_sha256: None,
+                    })
+                    .unwrap(),
+                    "/v1/evaluate" => {
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(body).unwrap_or(json!({}));
+                        let req_id = req_json["request_id"].as_str().unwrap().to_owned();
+                        let intent_digest = req_json["intent_digest"].as_str().unwrap().to_owned();
+                        let auth_eval_id = req_json["authorization_evaluation_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        let is_phase2 = req_json["approval_resolution"].is_object();
+                        let guard_eval_id = format!("guard-op-{seq}");
+                        if is_phase2 {
+                            serde_json::to_string(&GuardEvaluateResponseV1_1 {
+                                schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                request_id: req_id,
+                                authorization_evaluation_id: auth_eval_id,
+                                decision: WireGuardDecision::Allow,
+                                evaluation_id: guard_eval_id,
+                                policy_version: String::from("1"),
+                                policy_revision: 1,
+                                reason_code: String::from("APPROVAL_GRANTED"),
+                                reason_message: String::from("ok"),
+                                reasons: vec![ReasonEntryV1_1 {
+                                    code: String::from("APPROVAL_GRANTED"),
+                                    message: String::from("ok"),
+                                    source: String::from("approval"),
+                                }],
+                                expires_at_ms: Some(now_ms + 120_000),
+                                constraints: Vec::new(),
+                                audit_ref: format!("audit:op:{seq}"),
+                                request_hash: format!("sha256:{}", "a".repeat(64)),
+                                signature_sha256: None,
+                            })
+                            .unwrap()
+                        } else {
+                            let approval_request_id = format!("apr_op_{seq}");
+                            let mut params = BTreeMap::new();
+                            params.insert(
+                                String::from("profile"),
+                                String::from(APPROVAL_V1_PROFILE_ID),
+                            );
+                            params.insert(
+                                String::from("approval_request_id"),
+                                approval_request_id.clone(),
+                            );
+                            params.insert(String::from("approval_digest"), intent_digest);
+                            params.insert(String::from("evaluation_id"), guard_eval_id.clone());
+                            params.insert(String::from("tenant_id"), String::from("local"));
+                            params.insert(String::from("subject_key"), String::from("uid:test"));
+                            params.insert(
+                                String::from("expires_at_ms"),
+                                (now_ms + 120_000).to_string(),
+                            );
+                            serde_json::to_string(&GuardEvaluateResponseV1_1 {
+                                schema_version: String::from(CONTRACT_VERSION_V1_1),
+                                request_id: req_id,
+                                authorization_evaluation_id: auth_eval_id,
+                                decision: WireGuardDecision::RequireApproval,
+                                evaluation_id: guard_eval_id,
+                                policy_version: String::from("1"),
+                                policy_revision: 1,
+                                reason_code: String::from("POLICY_APPROVAL_REQUIRED"),
+                                reason_message: String::from("operator approval required"),
+                                reasons: vec![ReasonEntryV1_1 {
+                                    code: String::from("POLICY_APPROVAL_REQUIRED"),
+                                    message: String::from("operator approval required"),
+                                    source: String::from("policy"),
+                                }],
+                                expires_at_ms: Some(now_ms + 120_000),
+                                constraints: vec![GuardConstraint {
+                                    constraint_id: approval_request_id,
+                                    kind: String::from("unleash.approval_v1.request"),
+                                    parameters: params,
+                                    contradiction_group: None,
+                                    continuous: false,
+                                }],
+                                audit_ref: format!("audit:op:{seq}"),
+                                request_hash: format!("sha256:{}", "a".repeat(64)),
+                                signature_sha256: None,
+                            })
+                            .unwrap()
+                        }
+                    }
+                    _ => String::from("{}"),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let rdv = local_test_dir("m1-web-op-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("m1-web-op-data").unwrap();
+    let cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        allow_loopback_http_guard: true,
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("daemon attendu");
+    };
+    let socket = handle.socket_path().to_path_buf();
+
+    // 1. Forged operator identity without AdminProof OR via non-GUI ClientKind MUST fail closed
+    assert!(
+        UnleashClient::connect(
+            ClientConfig::new(socket.clone(), ClientKind::Gui, "web-forgery")
+                .without_admin_credential()
+                .with_capabilities(vec![String::from("unleash.operator:oidc:alice")]),
+        )
+        .await
+        .is_err(),
+        "AUD-UNL-022: GUI sans AdminProof ne doit jamais pouvoir attester un opérateur"
+    );
+    assert!(
+        UnleashClient::connect(
+            ClientConfig::new(socket.clone(), ClientKind::Cli, "cli-forgery")
+                .with_capabilities(vec![String::from("unleash.operator:oidc:alice")]),
+        )
+        .await
+        .is_err(),
+        "AUD-UNL-022: client non-GUI ne doit jamais pouvoir usurper unleash.operator:"
+    );
+    assert!(
+        UnleashClient::connect(
+            ClientConfig::new(socket.clone(), ClientKind::Gui, "web-invalid-prefix")
+                .with_capabilities(vec![String::from("unleash.operator:spoof:alice")]),
+        )
+        .await
+        .is_err(),
+        "AUD-UNL-022: préfixe opérateur inconnu doit être rejeté"
+    );
+
+    // 2. Two distinct attested OIDC operators with the SAME command_id record isolated principals/receipts
+    let mut alice = UnleashClient::connect(
+        ClientConfig::new(socket.clone(), ClientKind::Gui, "unleash-web")
+            .with_operator_actor("oidc:alice"),
+    )
+    .await
+    .unwrap();
+    let mut bob = UnleashClient::connect(
+        ClientConfig::new(socket.clone(), ClientKind::Gui, "unleash-web")
+            .with_operator_actor("oidc:bob"),
+    )
+    .await
+    .unwrap();
+    let auth_gen = alice.hello().authority_generation;
+
+    let shared_cmd_id = CommandId::from_u128(0xABCD_0001);
+    let p_alice = ProjectId::from_u128(0xABCD_1001);
+    let p_bob = ProjectId::from_u128(0xABCD_1002);
+
+    alice
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(10),
+            command_id: shared_cmd_id,
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: Some(p_alice),
+            aggregate_id: p_alice.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".into(),
+            payload: json!({"name": "Projet Alice", "weight": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+        .unwrap();
+
+    bob.send_command(&CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(11),
+        command_id: shared_cmd_id,
+        authority_generation: auth_gen,
+        actor_ref: None,
+        project_id: Some(p_bob),
+        aggregate_id: p_bob.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: "CreateProject".into(),
+        payload: json!({"name": "Projet Bob", "weight": 1})
+            .as_object()
+            .unwrap()
+            .clone(),
+    })
+    .await
+    .unwrap();
+
+    // 3. Configure Guard and run two RequestBackups approved by oidc:alice and oidc:bob respectively
+    alice
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(12),
+            command_id: CommandId::from_u128(0xABCD_0002),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth_gen.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ConfigureGuard".into(),
+            payload: json!({"config": {
+                "config_id": "default",
+                "guard_mode": "guard_required",
+                "endpoint": format!("http://{guard_addr}"),
+                "transport": "https_tls",
+                "secret_ref_id": null,
+                "evaluate_timeout_ms": 5000,
+                "health_check_interval_s": 30,
+                "decision_cache_max_age_s": 0,
+                "fallback_policy_ref": null,
+                "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+                "reason": "operator attribution test"
+            }})
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+        .await
+        .unwrap();
+
+    let b1 = uuid::Uuid::from_u128(0xABCD_2001);
+    let b2 = uuid::Uuid::from_u128(0xABCD_2002);
+    for (idx, (client_ref, bid)) in [(&mut alice, b1), (&mut bob, b2)].into_iter().enumerate() {
+        client_ref
+            .send_command(&CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(20 + idx as u128),
+                command_id: CommandId::from_u128(0xABCD_3001 + idx as u128),
+                authority_generation: auth_gen,
+                actor_ref: None,
+                project_id: None,
+                aggregate_id: bid,
+                expected_revision: Revision::INITIAL,
+                command_type: "RequestBackup".into(),
+                payload: Map::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    for (idx, (client_ref, bid, name)) in [(&mut alice, b1, "alice"), (&mut bob, b2, "bob")]
+        .into_iter()
+        .enumerate()
+    {
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (aid, scope, dig, rev) = loop {
+            let db = Connection::open_with_flags(
+                data.path().join("unleash-authority.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let row: Option<(String, String, Option<String>, String, i64)> = db
+                .query_row(
+                    "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                     FROM backup_requests b JOIN actions a ON a.action_id = b.action_id
+                     WHERE b.backup_id = ?1",
+                    [bid.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .ok();
+            if let Some((aid, st, Some(sc), dig, rv)) = row
+                && st == "approval_required"
+            {
+                break (aid, sc, dig, u64::try_from(rv).unwrap());
+            }
+            assert!(tokio::time::Instant::now() < dl);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+
+        client_ref
+            .send_command(&CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(30 + idx as u128),
+                command_id: CommandId::from_u128(0xABCD_4001 + idx as u128),
+                authority_generation: auth_gen,
+                actor_ref: None,
+                project_id: None,
+                aggregate_id: aid.parse::<uuid::Uuid>().unwrap(),
+                expected_revision: Revision::new(rev),
+                command_type: "ResolveActionApproval".into(),
+                payload: json!({
+                    "action_id": aid,
+                    "approval_scope": scope,
+                    "payload_digest": dig,
+                    "decision": "approve",
+                    "reason": format!("approved by {name}")
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut actors: Vec<String> = Vec::new();
+    let mut stmt = db
+        .prepare(
+            "SELECT actor_id FROM command_receipts WHERE command_id = ?1 ORDER BY actor_id ASC",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([shared_cmd_id.to_string()], |r| r.get::<_, String>(0))
+        .unwrap();
+    for row in rows {
+        actors.push(row.unwrap());
+    }
+    assert_eq!(
+        actors,
+        vec![String::from("oidc:alice"), String::from("oidc:bob")],
+        "AUD-UNL-022: deux opérateurs OIDC distincts doivent produire deux actor_id distincts et isolés"
+    );
+
+    let mut deciders: Vec<String> = Vec::new();
+    let mut stmt2 = db
+        .prepare("SELECT decided_by_actor FROM approval_resolutions ORDER BY decided_by_actor ASC")
+        .unwrap();
+    let rows2 = stmt2.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    for row in rows2 {
+        deciders.push(row.unwrap());
+    }
+    assert_eq!(
+        deciders,
+        vec![String::from("oidc:alice"), String::from("oidc:bob")],
+        "AUD-UNL-022: approval_resolutions.decided_by_actor doit imputer chaque approbation à l'opérateur OIDC distinct"
+    );
+
+    guard_task.abort();
+    handle.shutdown_graceful("web operator test").await.unwrap();
+}

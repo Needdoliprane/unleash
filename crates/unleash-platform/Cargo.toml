@@ -32,3 +32,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 unleash-testkit.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7.0", default-features = false }

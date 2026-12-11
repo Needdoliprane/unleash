@@ -42,6 +42,9 @@ pub struct ClientConfig {
     pub load_admin_credential: bool,
 }
 
+/// Préfixe de capacité Hello attestant une identité opérateur distante côté daemon (`AUD-UNL-022`).
+pub const CAPABILITY_OPERATOR_ACTOR_PREFIX: &str = "unleash.operator:";
+
 impl ClientConfig {
     /// Construit une configuration client avec des délais bornés par défaut et vérification
     /// de sécurité du socket activée.
@@ -67,6 +70,19 @@ impl ClientConfig {
     #[must_use]
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
         self.requested_capabilities = capabilities;
+        self
+    }
+
+    /// Atteste l'identité de l'opérateur authentifié pour la connexion IPC `Gui` (`AUD-UNL-022`).
+    #[must_use]
+    pub fn with_operator_actor(mut self, operator_actor: impl AsRef<str>) -> Self {
+        self.requested_capabilities
+            .retain(|cap| !cap.starts_with(CAPABILITY_OPERATOR_ACTOR_PREFIX));
+        let trimmed = operator_actor.as_ref().trim();
+        if !trimmed.is_empty() {
+            self.requested_capabilities
+                .push(format!("{CAPABILITY_OPERATOR_ACTOR_PREFIX}{trimmed}"));
+        }
         self
     }
 

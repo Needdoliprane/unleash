@@ -44,8 +44,12 @@ use unleash_domain::{
     ActionId, AuthorityGeneration, BackupId, CommandId, MissionId, ProjectId, RequestId, Revision,
     SecretRef, TerminalId,
 };
+use unleash_guard_adapter::wire::{
+    GuardEvaluateResponseV1_1, ReasonEntryV1_1, WireCapabilitiesResponse,
+};
 use unleash_guard_adapter::{
-    GuardEvaluateResponse, GuardHealthResponse, WireGuardDecision, WireHealthStatus,
+    APPROVAL_V1_PROFILE_ID, CONTRACT_VERSION_V1_1, GuardEvaluateResponse, GuardHealthResponse,
+    WireGuardDecision, WireHealthStatus,
 };
 use unleash_platform::keyring::{KeyringPort as _, LocalSecureKeyring};
 use unleash_platform::{
@@ -396,6 +400,46 @@ impl MockHttpGuard {
                         buf.extend_from_slice(&tmp[..n]);
                     }
                     let body = &buf[hdr_end..buf.len().min(hdr_end + cl)];
+                    if method == "GET" && path == "/v1/capabilities" {
+                        let dto = WireCapabilitiesResponse {
+                            schema_version: "unleash.guard.v1".into(),
+                            protocol_version: "unleash.guard_port.v1".into(),
+                            contract_versions: vec![
+                                "unleash.guard.v1".into(),
+                                CONTRACT_VERSION_V1_1.into(),
+                            ],
+                            mapping_profiles: vec![
+                                "unleash.guard_mapping.none_accepted.v1".into(),
+                                APPROVAL_V1_PROFILE_ID.into(),
+                            ],
+                            default_mapping_profile: "unleash.guard_mapping.none_accepted.v1"
+                                .into(),
+                            supports_revocation: true,
+                            supports_suspend_resume: false,
+                            supports_execute_authorized_action: false,
+                            supports_remote_approval: true,
+                            supports_remote_policy_write: false,
+                            supports_policy_summary: true,
+                            supports_audit_reference: true,
+                            supported_obligations: vec![],
+                            supported_effect_classes: vec![
+                                "local_write".into(),
+                                "process_exec".into(),
+                            ],
+                            max_timeout_ms: 60_000,
+                            recommended_timeout_ms: 5_000,
+                            checked_at_ms: chrono::Utc::now().timestamp_millis(),
+                            signature_sha256: None,
+                        };
+                        let payload = serde_json::to_vec(&dto).unwrap();
+                        let rsp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(rsp.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
+                        return;
+                    }
                     if method == "GET" && path == "/v1/health" {
                         let dto = GuardHealthResponse {
                             schema_version: "unleash.guard.v1".into(),
@@ -421,34 +465,110 @@ impl MockHttpGuard {
                             .and_then(Value::as_str)
                             .unwrap_or(&req_id)
                             .to_owned();
+                        let schema_v = req_json
+                            .get("schema_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unleash.guard.v1");
+                        let auth_eval_id = req_json
+                            .get("authorization_evaluation_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auth-eval-1")
+                            .to_owned();
                         let dec = s.decision.lock().unwrap().clone();
-                        let dto = match dec {
-                            MockDecision::Allow => GuardEvaluateResponse {
-                                schema_version: "unleash.guard.v1".into(),
+                        let payload = if schema_v == CONTRACT_VERSION_V1_1 {
+                            let (decision, eval_id, reason_code, reason_message, expires_at_ms) =
+                                if let Some(approval) = req_json
+                                    .get("approval_resolution")
+                                    .filter(|v| v.is_object())
+                                {
+                                    let approved = approval.get("decision").and_then(Value::as_str)
+                                        == Some("approved");
+                                    if approved {
+                                        (
+                                            WireGuardDecision::Allow,
+                                            String::from("eval-allow-p2"),
+                                            String::from("OK"),
+                                            String::from("approved phase 2"),
+                                            Some(chrono::Utc::now().timestamp_millis() + 60_000),
+                                        )
+                                    } else {
+                                        (
+                                            WireGuardDecision::Deny,
+                                            String::from("eval-deny-p2"),
+                                            String::from("APPROVAL_DENIED"),
+                                            String::from("denied phase 2"),
+                                            None,
+                                        )
+                                    }
+                                } else {
+                                    match dec {
+                                        MockDecision::Allow => (
+                                            WireGuardDecision::Allow,
+                                            String::from("eval-allow"),
+                                            String::from("OK"),
+                                            String::from("ok"),
+                                            Some(chrono::Utc::now().timestamp_millis() + 60_000),
+                                        ),
+                                        MockDecision::RequireApproval { scope } => (
+                                            WireGuardDecision::RequireApproval,
+                                            scope,
+                                            String::from("APPROVAL_REQUIRED"),
+                                            String::from("approval required"),
+                                            Some(chrono::Utc::now().timestamp_millis() + 120_000),
+                                        ),
+                                    }
+                                };
+                            let dto = GuardEvaluateResponseV1_1 {
+                                schema_version: CONTRACT_VERSION_V1_1.into(),
                                 request_id: rid,
-                                decision: WireGuardDecision::Allow,
-                                evaluation_id: "eval-allow".into(),
+                                authorization_evaluation_id: auth_eval_id,
+                                decision,
+                                evaluation_id: eval_id,
                                 policy_version: "1".into(),
-                                reason_code: "OK".into(),
-                                reason_message: "ok".into(),
-                                expires_at_ms: None,
+                                policy_revision: 1,
+                                reason_code: reason_code.clone(),
+                                reason_message: reason_message.clone(),
+                                reasons: vec![ReasonEntryV1_1 {
+                                    code: reason_code,
+                                    message: reason_message,
+                                    source: String::from("policy"),
+                                }],
+                                expires_at_ms,
                                 constraints: vec![],
+                                audit_ref: String::from("audit:mock-track-b:seq:1"),
+                                request_hash: format!("sha256:{}", "a".repeat(64)),
                                 signature_sha256: None,
-                            },
-                            MockDecision::RequireApproval { scope } => GuardEvaluateResponse {
-                                schema_version: "unleash.guard.v1".into(),
-                                request_id: rid,
-                                decision: WireGuardDecision::RequireApproval,
-                                evaluation_id: scope,
-                                policy_version: "1".into(),
-                                reason_code: "APPROVAL_REQUIRED".into(),
-                                reason_message: "approval required".into(),
-                                expires_at_ms: None,
-                                constraints: vec![],
-                                signature_sha256: None,
-                            },
+                            };
+                            serde_json::to_vec(&dto).unwrap()
+                        } else {
+                            let dto = match dec {
+                                MockDecision::Allow => GuardEvaluateResponse {
+                                    schema_version: "unleash.guard.v1".into(),
+                                    request_id: rid,
+                                    decision: WireGuardDecision::Allow,
+                                    evaluation_id: "eval-allow".into(),
+                                    policy_version: "1".into(),
+                                    reason_code: "OK".into(),
+                                    reason_message: "ok".into(),
+                                    expires_at_ms: None,
+                                    constraints: vec![],
+                                    signature_sha256: None,
+                                },
+                                MockDecision::RequireApproval { scope } => GuardEvaluateResponse {
+                                    schema_version: "unleash.guard.v1".into(),
+                                    request_id: rid,
+                                    decision: WireGuardDecision::RequireApproval,
+                                    evaluation_id: scope,
+                                    policy_version: "1".into(),
+                                    reason_code: "APPROVAL_REQUIRED".into(),
+                                    reason_message: "approval required".into(),
+                                    expires_at_ms: None,
+                                    constraints: vec![],
+                                    signature_sha256: None,
+                                },
+                            };
+                            serde_json::to_vec(&dto).unwrap()
                         };
-                        let payload = serde_json::to_vec(&dto).unwrap();
                         let rsp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             payload.len()

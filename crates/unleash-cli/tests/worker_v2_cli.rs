@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Tests binaires bout-en-bout (`CARGO_BIN_EXE_unleash`) des sous-commandes opt-in `ADR-25` :
-//! - `unleash worker pair --hector-intent <ref> --endpoint <https-url> --state-dir <dir>`
+//! - `unleash worker pair (--hector-intent-file <path|-> | --hector-intent-stdin) --endpoint <https-url> --state-dir <dir>`
 //! - `unleash worker run --aifm-config <v2.json> --artifact-file <66 KiB> --json`
 //! - `unleash worker run --aifm-config <pod1.json> --step-action-file <require_approval.json> --json`
 //!   -> `"status": "waiting_human_approval"`, sortie propre `0`
@@ -49,7 +49,7 @@ use unleash_testkit::{OwnedChild, local_test_dir};
 use uuid::Uuid;
 
 const UNLEASH_REVISION: &str = "2cc63595453d02f26cd0a8c17d5e8a61de40f295";
-const FIXTURE_WORKFLOW: &str = "{\n  \"schema_version\": \"unleash.workflow.v1.2\",\n  \"workflow_id\": \"abc\",\n  \"version\": 1,\n  \"name\": \"CLI v2\",\n  \"description\": \"Workflow v2\",\n  \"model_policy\": \"local_only\",\n  \"bindings\": {},\n  \"budget\": {\n    \"max_duration_seconds\": 60,\n    \"max_step_activations\": 4,\n    \"max_llm_calls\": 4,\n    \"max_output_tokens\": 4096,\n    \"max_cost_microusd\": 10000,\n    \"max_agent_executions\": 1,\n    \"max_concurrent_action_executions\": 1\n  },\n  \"body\": {\n    \"id\": \"root\",\n    \"kind\": \"fail\",\n    \"code\": \"FIXTURE_DONE\",\n    \"message\": \"Done\"\n  },\n  \"completion\": {\n    \"success_when\": {\n      \"op\": \"exists\",\n      \"path\": \"/results/root/status\"\n    }\n  }\n}";
+const FIXTURE_WORKFLOW: &str = "{\n  \"schema_version\": \"unleash.workflow.v1.2\",\n  \"workflow_id\": \"abc\",\n  \"version\": 1,\n  \"name\": \"CLI v2\",\n  \"description\": \"Workflow v2\",\n  \"model_policy\": \"local_only\",\n  \"bindings\": {},\n  \"budget\": {\n    \"max_duration_seconds\": 60,\n    \"max_step_activations\": 4,\n    \"max_llm_calls\": 0,\n    \"max_output_tokens\": 0,\n    \"max_cost_microusd\": 0,\n    \"max_agent_executions\": 0,\n    \"max_concurrent_action_executions\": 1\n  },\n  \"body\": {\n    \"id\": \"root\",\n    \"kind\": \"sequence\",\n    \"steps\": [\n      {\n        \"id\": \"step_observe\",\n        \"kind\": \"action\",\n        \"operation\": { \"id\": \"demo.data.observe\", \"version\": 1 },\n        \"contract_profile\": { \"id\": \"demo.contract.observe\", \"version\": 1 },\n        \"scope_key\": \"implementation\",\n        \"inputs\": { \"label\": { \"source\": \"literal\", \"value\": \"ok\" } },\n        \"timeout_seconds\": 30,\n        \"max_attempts\": 1,\n        \"retry_policy\": \"never\"\n      }\n    ]\n  },\n  \"completion\": {\n    \"success_when\": {\n      \"op\": \"eq\",\n      \"path\": \"/results/root/status\",\n      \"value\": \"succeeded\"\n    }\n  }\n}";
 
 fn canonical_sha256(val: &Value) -> String {
     let bytes = serde_jcs::to_vec(val).unwrap();
@@ -65,6 +65,7 @@ struct CliMockIpcState {
     drafts: HashMap<DraftId, WorkflowDraftProjection>,
     validations: HashMap<Uuid, WorkflowValidationProjection>,
     versions: HashMap<String, WorkflowVersionProjection>,
+    version_body_kinds: HashMap<String, String>,
     runs: HashMap<Uuid, Value>,
 }
 
@@ -77,6 +78,7 @@ impl CliMockIpcState {
             drafts: HashMap::new(),
             validations: HashMap::new(),
             versions: HashMap::new(),
+            version_body_kinds: HashMap::new(),
             runs: HashMap::new(),
         }
     }
@@ -289,6 +291,23 @@ fn process_cli_mock_cmd(st: &mut CliMockIpcState, cmd: &CommandEnvelope) -> Comm
                     && v.workflow_id == wf_id
                     && v.version == next_ver)
             });
+            let val_id = cmd.payload["validation_report_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let body_kind = st
+                .validations
+                .get(&Uuid::parse_str(&val_id).unwrap())
+                .and_then(|val| st.drafts.get(&val.draft_id))
+                .and_then(|draft| from_json_str_strict::<Value>(&draft.text).ok())
+                .and_then(|doc| {
+                    doc.get("body")
+                        .and_then(|b| b.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| String::from("fail"));
+            st.version_body_kinds.insert(wvid_str.clone(), body_kind);
             st.versions.insert(
                 wvid_str.clone(),
                 WorkflowVersionProjection {
@@ -298,12 +317,7 @@ fn process_cli_mock_cmd(st: &mut CliMockIpcState, cmd: &CommandEnvelope) -> Comm
                     schema_version: 1,
                     visibility: String::from("published"),
                     content_hash: norm,
-                    validation_report_id: Some(
-                        cmd.payload["validation_report_id"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned(),
-                    ),
+                    validation_report_id: Some(val_id),
                     publication_project_id: Some(pid),
                     created_at_ms: 1_767_225_600_000,
                 },
@@ -343,10 +357,23 @@ fn process_cli_mock_cmd(st: &mut CliMockIpcState, cmd: &CommandEnvelope) -> Comm
             );
         }
         "StartRun" => {
+            let body_kind = st
+                .runs
+                .get(&cmd.aggregate_id)
+                .and_then(|r| r.get("workflow_version_id").and_then(Value::as_str))
+                .and_then(|wvid| st.version_body_kinds.get(wvid))
+                .cloned()
+                .unwrap_or_else(|| String::from("fail"));
+            let derived_state = match body_kind.as_str() {
+                "sequence" | "action" | "parallel" | "choice" | "for_each" | "succeed" => {
+                    "completed"
+                }
+                _ => "failed",
+            };
             if let Some(run) = st.runs.get_mut(&cmd.aggregate_id) {
                 run.as_object_mut()
                     .unwrap()
-                    .insert(String::from("state"), json!("completed"));
+                    .insert(String::from("state"), json!(derived_state));
             }
         }
         _ => {}
@@ -997,15 +1024,18 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     let bin = env!("CARGO_BIN_EXE_unleash");
     let aifm_origin = format!("https://127.0.0.1:{mtls_port}");
     let pair_dir = dir.path().join("hector-pair-dir");
+    let intent_file = dir.path().join("hector-intent.secret");
+    std::fs::write(&intent_file, b"secret-pairing-intent-999\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&intent_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
-    // 1. unleash worker pair
+    // 1. unleash worker pair (--hector-intent-file en 0600, jamais en argv)
     let pair_out = Command::new(bin)
+        .args(["--json", "worker", "pair", "--hector-intent-file"])
+        .arg(&intent_file)
         .args([
-            "--json",
-            "worker",
-            "pair",
-            "--hector-intent",
-            "secret-pairing-intent-999",
             "--endpoint",
             &format!("https://127.0.0.1:{pair_port}"),
             "--state-dir",

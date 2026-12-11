@@ -2188,7 +2188,7 @@ async fn cmd_disconnect_account(
     let cmd_clone = cmd.clone();
     let account_id_post = account_id.clone();
 
-    let (receipt, newly_committed, num_events, opaque_secret_ref) = tokio::task::spawn_blocking(move || {
+    let (receipt, newly_committed, num_events, secret_purge_info) = tokio::task::spawn_blocking(move || {
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
@@ -2439,12 +2439,12 @@ async fn cmd_disconnect_account(
             } else {
                 "not_applicable"
             };
-            let opaque_secret_ref = if let Some(ref sec_id) = current.secret_ref_id {
-                let opaque: Option<String> = tx
+            let secret_purge_info = if let Some(ref sec_id) = current.secret_ref_id {
+                let row: Option<(String, String, String)> = tx
                     .query_row(
-                        "SELECT opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
+                        "SELECT scope_kind, scope_id, opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
                         [sec_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 tx.execute(
@@ -2455,12 +2455,21 @@ async fn cmd_disconnect_account(
                                 WHEN remote_revocation_state = 'confirmed' THEN 'confirmed'
                                 ELSE ?2
                             END,
+                            local_purge_pending = 1,
+                            local_purge_error = NULL,
                             revision = revision + 1,
                             updated_at_ms = ?1
                       WHERE secret_ref_id = ?3",
                     params![now.as_i64(), remote_rev_state, sec_id],
                 )?;
-                opaque
+                row.map(|(sk, sid, opaque)| {
+                    let proj = if sk == "project" {
+                        sid.parse::<ProjectId>().ok()
+                    } else {
+                        None
+                    };
+                    (sec_id.clone(), opaque, proj)
+                })
             } else {
                 None
             };
@@ -2482,7 +2491,7 @@ async fn cmd_disconnect_account(
                 Some(last_seq),
                 Some(format!("connector-account:{account_id}")),
             )?;
-            Ok((receipt, true, total_events, opaque_secret_ref))
+            Ok((receipt, true, total_events, secret_purge_info))
         })
     })
     .await
@@ -2493,10 +2502,17 @@ async fn cmd_disconnect_account(
         let registry = runtime_for_state(state);
         registry.cancel_account_connections(&account_id_post).await;
         registry.evict_account_tokens(&account_id_post);
-        if let Some(ref opaque) = opaque_secret_ref
+        if let Some((ref sec_id, ref opaque, proj)) = secret_purge_info
             && let Ok(parsed_ref) = SecretRef::new(opaque)
         {
-            let _ = state.provider_transport.keyring.delete(&parsed_ref);
+            let _ = crate::connector_runtime::purge_revoked_secret_in_keyring(
+                state,
+                sec_id,
+                &parsed_ref,
+                proj,
+                None,
+            )
+            .await;
         }
         publish_committed_events_ordered(
             state,

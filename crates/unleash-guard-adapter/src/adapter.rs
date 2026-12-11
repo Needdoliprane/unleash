@@ -65,6 +65,7 @@ pub struct HttpGuardAdapter {
     active_eval_contract: Mutex<String>,
     latest_eval_audit_refs: Mutex<VecDeque<(String, String)>>,
     latest_approval_correlations: Mutex<VecDeque<(String, GuardApprovalCorrelation)>>,
+    latest_approval_expiries: Mutex<VecDeque<(String, TimestampMs)>>,
 }
 
 impl fmt::Debug for HttpGuardAdapter {
@@ -92,6 +93,7 @@ impl HttpGuardAdapter {
             active_eval_contract: Mutex::new(initial_contract),
             latest_eval_audit_refs: Mutex::new(VecDeque::new()),
             latest_approval_correlations: Mutex::new(VecDeque::new()),
+            latest_approval_expiries: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -166,6 +168,30 @@ impl HttpGuardAdapter {
             guard.pop_front();
         }
         guard.push_back((evaluation_id, correlation));
+    }
+
+    /// Retourne l'échéance `expires_at_ms` observée en Phase 1 pour `evaluation_id`, si présente.
+    #[must_use]
+    pub fn lookup_approval_expiry(&self, evaluation_id: &str) -> Option<TimestampMs> {
+        self.latest_approval_expiries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(id, _)| id == evaluation_id)
+            .map(|(_, exp)| *exp)
+    }
+
+    fn record_approval_expiry(&self, evaluation_id: String, expires_at_ms: TimestampMs) {
+        let mut guard = self
+            .latest_approval_expiries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(id, _)| id != &evaluation_id);
+        if guard.len() >= MAX_CACHED_AUDIT_REFS {
+            guard.pop_front();
+        }
+        guard.push_back((evaluation_id, expires_at_ms));
     }
 
     fn apply_mapping_profile_header(
@@ -303,7 +329,17 @@ impl HttpGuardAdapter {
         if let Some(correlation) =
             validate_evaluate_response_semantics(&parsed, self.clock.now_ms(), &self.config)?
         {
+            let expires_at = parsed
+                .expires_at_ms
+                .map_or(correlation.expires_at_ms, TimestampMs::new);
             self.record_approval_correlation(parsed.evaluation_id.clone(), correlation);
+            if parsed.decision == WireGuardDecision::RequireApproval {
+                self.record_approval_expiry(parsed.evaluation_id.clone(), expires_at);
+            }
+        } else if parsed.decision == WireGuardDecision::RequireApproval
+            && let Some(exp) = parsed.expires_at_ms
+        {
+            self.record_approval_expiry(parsed.evaluation_id.clone(), TimestampMs::new(exp));
         }
 
         Ok(parsed)
@@ -383,7 +419,17 @@ impl HttpGuardAdapter {
         if let Some(correlation) =
             validate_evaluate_v1_1_response_semantics(&parsed, self.clock.now_ms(), &self.config)?
         {
+            let expires_at = parsed
+                .expires_at_ms
+                .map_or(correlation.expires_at_ms, TimestampMs::new);
             self.record_approval_correlation(parsed.evaluation_id.clone(), correlation);
+            if parsed.decision == WireGuardDecision::RequireApproval {
+                self.record_approval_expiry(parsed.evaluation_id.clone(), expires_at);
+            }
+        } else if parsed.decision == WireGuardDecision::RequireApproval
+            && let Some(exp) = parsed.expires_at_ms
+        {
+            self.record_approval_expiry(parsed.evaluation_id.clone(), TimestampMs::new(exp));
         }
         self.record_eval_audit_ref(parsed.evaluation_id.clone(), parsed.audit_ref.clone());
 
@@ -2143,6 +2189,13 @@ impl GuardPort for HttpGuardAdapter {
         decision_ref: &GuardDecisionRef,
     ) -> Option<GuardApprovalCorrelation> {
         Self::lookup_approval_correlation(self, decision_ref.as_str())
+    }
+
+    fn lookup_approval_expires_at_ms(
+        &self,
+        decision_ref: &GuardDecisionRef,
+    ) -> Option<TimestampMs> {
+        Self::lookup_approval_expiry(self, decision_ref.as_str())
     }
 }
 

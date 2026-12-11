@@ -219,7 +219,49 @@ impl DaemonHarness {
         Self::boot_daemon(rdv, data, StoreOverrides::default()).await
     }
 
+    async fn start_with_paths_and_keyring(
+        rdv_path: &Path,
+        data_path: &Path,
+        provider_keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> (DaemonHandle, UnleashClient) {
+        let spawned_hosts = Arc::new(StdMutex::new(Vec::new()));
+        let cfg = DaemonConfig {
+            data_root: Some(data_path.to_path_buf()),
+            rendezvous_dir: Some(rdv_path.to_path_buf()),
+            auth_verifier: Arc::new(ScopedProjectAVerifier),
+            terminal_host_launcher: Arc::new(Wave3baHostLauncher {
+                spawned_pids: Arc::clone(&spawned_hosts),
+            }),
+            provider_keyring,
+            ..DaemonConfig::default()
+        };
+        let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+            panic!("daemon attendu démarré");
+        };
+        let sock = handle.socket_path().to_path_buf();
+        let admin =
+            UnleashClient::connect(ClientConfig::new(sock, ClientKind::Cli, "wave3ba-admin"))
+                .await
+                .unwrap();
+        (handle, admin)
+    }
+
     async fn boot_daemon(rdv: TempDir, data: TempDir, store_overrides: StoreOverrides) -> Self {
+        Self::boot_daemon_with_keyring(
+            rdv,
+            data,
+            store_overrides,
+            DaemonConfig::default().provider_keyring,
+        )
+        .await
+    }
+
+    async fn boot_daemon_with_keyring(
+        rdv: TempDir,
+        data: TempDir,
+        store_overrides: StoreOverrides,
+        provider_keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> Self {
         let spawned_hosts = Arc::new(StdMutex::new(Vec::new()));
         let cfg = DaemonConfig {
             data_root: Some(data.path().to_path_buf()),
@@ -229,6 +271,7 @@ impl DaemonHarness {
                 spawned_pids: Arc::clone(&spawned_hosts),
             }),
             store_overrides,
+            provider_keyring,
             ..DaemonConfig::default()
         };
         let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -4331,4 +4374,251 @@ async fn q13a_overview_cursor_binds_scope_and_authority_generation() {
 
     h2.handle.shutdown_graceful("q13a h2 done").await.unwrap();
     h1.handle.shutdown_graceful("q13a h1 done").await.unwrap();
+}
+
+#[tokio::test]
+async fn revoke_secret_reference_deletes_keyring_item() {
+    use secrecy::SecretString;
+    use unleash_domain::SecretRef;
+    use unleash_platform::{KeyringPort, LocalSecureKeyring, SecretStatus};
+
+    let keyring = Arc::new(LocalSecureKeyring::new());
+    let rdv = local_test_dir("aud016-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("aud016-data").unwrap();
+    let (handle1, mut admin1) = DaemonHarness::start_with_paths_and_keyring(
+        rdv.path(),
+        data.path(),
+        Arc::clone(&keyring) as Arc<dyn KeyringPort>,
+    )
+    .await;
+    let auth_gen1 = admin1.hello().authority_generation;
+    let mut seq = 0x0160_0000_u128;
+    let mut next_id = || {
+        seq += 1;
+        seq
+    };
+    let build_cmd = |id_gen: &mut dyn FnMut() -> u128,
+                     auth: AuthorityGeneration,
+                     name: &str,
+                     project_id: Option<ProjectId>,
+                     agg_id: Uuid,
+                     rev: Revision,
+                     payload: Value| CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id_gen()),
+        command_id: CommandId::from_u128(id_gen()),
+        authority_generation: auth,
+        actor_ref: None,
+        project_id,
+        aggregate_id: agg_id,
+        expected_revision: rev,
+        command_type: name.to_owned(),
+        payload: into_json_map(payload),
+    };
+
+    let create_proj = build_cmd(
+        &mut next_id,
+        auth_gen1,
+        "CreateProject",
+        Some(PROJECT_A),
+        PROJECT_A.as_uuid(),
+        Revision::INITIAL,
+        json!({"name": "Projet AUD016", "weight": 1}),
+    );
+    admin1.send_command(&create_proj).await.unwrap();
+
+    let secret_val_ok = "sk-live-aud016-ok-canary";
+    let secret_val_locked = "sk-live-aud016-locked-canary";
+    let ref_ok = SecretRef::new("keychain://ovpt/test/aud016-ok").unwrap();
+    let ref_locked = SecretRef::new("keychain://ovpt/test/aud016-locked").unwrap();
+    keyring
+        .store(&ref_ok, SecretString::new(secret_val_ok.into()))
+        .unwrap();
+    keyring
+        .store(&ref_locked, SecretString::new(secret_val_locked.into()))
+        .unwrap();
+    assert_eq!(keyring.status(&ref_ok).unwrap(), SecretStatus::Present);
+    assert_eq!(keyring.status(&ref_locked).unwrap(), SecretStatus::Present);
+
+    let sref_ok_uuid = Uuid::from_u128(0x016A_0001);
+    let sref_locked_uuid = Uuid::from_u128(0x016A_0002);
+
+    for (uuid, ref_str) in [
+        (sref_ok_uuid, ref_ok.as_opaque_str()),
+        (sref_locked_uuid, ref_locked.as_opaque_str()),
+    ] {
+        let cmd_set = build_cmd(
+            &mut next_id,
+            auth_gen1,
+            "SetSecretReference",
+            Some(PROJECT_A),
+            uuid,
+            Revision::INITIAL,
+            json!({
+                "opaque_secret_ref": ref_str,
+                "target_kind": "provider_profile",
+                "target_id": "prof-aud016",
+                "scope_kind": "project",
+                "scope_id": PROJECT_A.to_string(),
+                "reason": "test purge AUD-UNL-016"
+            }),
+        );
+        admin1.send_command(&cmd_set).await.unwrap();
+    }
+
+    // 1. Cas nominal : RevokeSecretReference supprime réellement le secret du coffre.
+    let cmd_revoke_ok = build_cmd(
+        &mut next_id,
+        auth_gen1,
+        "RevokeSecretReference",
+        Some(PROJECT_A),
+        sref_ok_uuid,
+        Revision::new(1),
+        json!({
+            "secret_ref_id": sref_ok_uuid.to_string(),
+            "revocation": "local_only",
+            "reason": "purge immédiate requise"
+        }),
+    );
+    let ok_rcpt = admin1.send_command(&cmd_revoke_ok).await.unwrap();
+    assert_eq!(
+        ok_rcpt.result_ref.as_deref(),
+        Some(format!("secret-reference:{sref_ok_uuid}").as_str())
+    );
+    assert_eq!(
+        keyring.status(&ref_ok).unwrap(),
+        SecretStatus::Missing,
+        "AUD-UNL-016 : la valeur secrète doit être supprimée du trousseau après RevokeSecretReference"
+    );
+
+    // 2. Coffre verrouillé lors de RevokeSecretReference :
+    //    local_purge_pending=1 + diagnostic explicite (result_ref + alerte bloquante SECRET_PURGE_PENDING, zéro fuite).
+    keyring.lock();
+    let cmd_revoke_locked = build_cmd(
+        &mut next_id,
+        auth_gen1,
+        "RevokeSecretReference",
+        Some(PROJECT_A),
+        sref_locked_uuid,
+        Revision::new(1),
+        json!({
+            "secret_ref_id": sref_locked_uuid.to_string(),
+            "revocation": "local_only",
+            "reason": "purge différée coffre verrouillé"
+        }),
+    );
+    let locked_rcpt = admin1.send_command(&cmd_revoke_locked).await.unwrap();
+    let expected_diag_ref = format!("secret-purge-pending:{sref_locked_uuid}");
+    assert_eq!(
+        locked_rcpt.result_ref.as_deref(),
+        Some(expected_diag_ref.as_str()),
+        "diagnostic explicite requis en cas d'échec de purge trousseau"
+    );
+    let mut replay_locked = cmd_revoke_locked.clone();
+    replay_locked.request_id = RequestId::from_u128(next_id());
+    assert_eq!(
+        admin1
+            .send_command(&replay_locked)
+            .await
+            .unwrap()
+            .result_ref,
+        locked_rcpt.result_ref
+    );
+
+    let alerts_resp = admin1
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(next_id()),
+            query_type: "ListAlerts".to_owned(),
+            project_id: Some(PROJECT_A),
+            payload: into_json_map(json!({"state": "active", "blocking_only": true})),
+        })
+        .await
+        .unwrap();
+    let alerts: ListAlertsResponse = serde_json::from_value(alerts_resp.result).unwrap();
+    let purge_alert = alerts
+        .items
+        .iter()
+        .find(|a| a.alert_id == expected_diag_ref)
+        .expect("alerte bloquante SECRET_PURGE_PENDING requise");
+    assert!(purge_alert.blocking);
+    assert_eq!(
+        purge_alert.reason_code.as_deref(),
+        Some("SECRET_PURGE_PENDING")
+    );
+    assert!(!purge_alert.message.contains(secret_val_locked));
+
+    let db_path = data.path().join("unleash-authority.db");
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (pending, purge_err): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT local_purge_pending, local_purge_error FROM secret_references WHERE secret_ref_id = ?1",
+            params![sref_locked_uuid.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert!(
+        purge_err
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && !e.contains(secret_val_locked))
+    );
+    drop(conn);
+
+    // 3. Déverrouillage puis redémarrage du daemon : la reprise au démarrage purge automatiquement l'item.
+    keyring.unlock();
+    assert_eq!(keyring.status(&ref_locked).unwrap(), SecretStatus::Present);
+    drop(admin1);
+    handle1
+        .shutdown_graceful("restart to retry pending secret purges")
+        .await
+        .unwrap();
+
+    let (handle2, mut admin2) = DaemonHarness::start_with_paths_and_keyring(
+        rdv.path(),
+        data.path(),
+        Arc::clone(&keyring) as Arc<dyn KeyringPort>,
+    )
+    .await;
+
+    assert_eq!(
+        keyring.status(&ref_locked).unwrap(),
+        SecretStatus::Missing,
+        "la reprise au démarrage doit purger automatiquement les secrets marqués local_purge_pending"
+    );
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (pending_after, purge_err_after): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT local_purge_pending, local_purge_error FROM secret_references WHERE secret_ref_id = ?1",
+            params![sref_locked_uuid.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pending_after, 0);
+    assert_eq!(purge_err_after, None);
+    drop(conn);
+
+    let alerts_after_resp = admin2
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(next_id()),
+            query_type: "ListAlerts".to_owned(),
+            project_id: Some(PROJECT_A),
+            payload: into_json_map(json!({"state": "active", "blocking_only": true})),
+        })
+        .await
+        .unwrap();
+    let alerts_after: ListAlertsResponse =
+        serde_json::from_value(alerts_after_resp.result).unwrap();
+    assert!(
+        !alerts_after
+            .items
+            .iter()
+            .any(|a| a.alert_id == expected_diag_ref),
+        "l'alerte bloquante SECRET_PURGE_PENDING doit être résolue après la purge"
+    );
+
+    drop(admin2);
+    handle2.shutdown_graceful("aud016 done").await.unwrap();
 }

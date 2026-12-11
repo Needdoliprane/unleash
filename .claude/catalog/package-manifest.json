@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "301068b153726c49cf944b818f4f9ec774930d598b8fed3a9050cc5672588fc2",
+  "source_tree_digest": "88e30b45048de93f0880f6485abbe10ccd534dfaadfa619e6c7b12ff4c87a30c",
   "files": [
     {
       "path": "INDEX.md",
@@ -312,8 +312,8 @@
     },
     {
       "path": "architecture/adr/ADR-25-universal-aifm-hector-execution.md",
-      "sha256": "3a522389359cdeac791cb490a5db7de17b981ebed8f7aeaff257344b414422cd",
-      "bytes": 8159,
+      "sha256": "5bb612451f9f3b77e7644a224fa932040e957d046cc8ba2238eb7aa6c546ef4f",
+      "bytes": 8193,
       "media_type": "text/markdown"
     },
     {
@@ -2454,8 +2454,8 @@
     },
     {
       "path": "schemas/aifm-hector-pairing-claim-request.v1.schema.json",
-      "sha256": "e8c6af879ee72a1f4f966fc1dabecc2155265520068c80c0a556929dda269764",
-      "bytes": 675,
+      "sha256": "0cb961d976a0a6e413396c5ddb41a2659e56244e607e369a9134f017d0a4d575",
+      "bytes": 700,
       "media_type": "application/json"
     },
     {
@@ -2916,8 +2916,8 @@
     },
     {
       "path": "specs/worker-missions-v2.md",
-      "sha256": "90dd7e028df36828b338b2388ae9334e535babe2fe30794fbaddaf88e7f91aa6",
-      "bytes": 14924,
+      "sha256": "27c3e0484db6a25991471deee66a9094f6ca09c7d5a4ec29b70c15080337ad08",
+      "bytes": 14992,
       "media_type": "text/markdown"
     },
     {

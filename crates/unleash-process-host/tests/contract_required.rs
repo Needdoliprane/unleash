@@ -86,16 +86,21 @@ fn private_runtime(parent: &Path) -> PathBuf {
 /// Bootstrap courant complet : terminal `ExplicitV1`, environnement réduit à `TERM`.
 fn current_bootstrap(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
+    let host_id = HostId::from_u128(1);
     HostBootstrapSpec {
         protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: effective_environment_digest_v1(
-            &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
+            &explicit_environment_v1(
+                &env,
+                &unleash_process_host::isolated_child_tmp_dir(runtime, &host_id),
+            )
+            .unwrap(),
         )
         .unwrap(),
         allocation_context_digest: Sha256Digest::from_bytes(b"synthetic-contract-allocation"),
         runtime_dir: runtime.into(),
-        host_id: HostId::from_u128(1),
+        host_id,
         process_id: ProcessId::from_u128(2),
         terminal_id: Some(TerminalId::from_u128(3)),
         process_run_uuid: ProcessRunUuid::from_u128(4),

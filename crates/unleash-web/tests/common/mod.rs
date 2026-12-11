@@ -54,6 +54,7 @@ pub struct FixtureDaemonState {
     pub snapshot_seq: u64,
     pub snapshot_calls: usize,
     pub snapshot_delay: Option<Duration>,
+    pub received_hellos: Vec<HelloRequest>,
     pub received_queries: Vec<String>,
     pub received_commands: Vec<CommandEnvelope>,
     pub stream_connections: u64,
@@ -87,6 +88,7 @@ impl FixtureDaemon {
             snapshot_seq: 1,
             snapshot_calls: 0,
             snapshot_delay: None,
+            received_hellos: Vec::new(),
             received_queries: Vec::new(),
             received_commands: Vec::new(),
             stream_connections: 0,
@@ -179,10 +181,14 @@ async fn handle_daemon_conn(
     let Some(hello_raw) = read_frame(&mut stream).await? else {
         return Ok(());
     };
-    let _hello: HelloRequest = from_json_str_strict(&hello_raw)
+    let hello: HelloRequest = from_json_str_strict(&hello_raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let active_stream = state.lock().expect("lock").active_stream;
+    let active_stream = {
+        let mut st = state.lock().expect("lock");
+        st.received_hellos.push(hello);
+        st.active_stream
+    };
     let authority_generation = AuthorityGeneration::from_u128(0x2700_0002);
     let hello_resp = HelloResponse {
         protocol_version: ProtocolVersion,

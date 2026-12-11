@@ -669,6 +669,10 @@ pub struct SecretReferenceStatus {
     pub local_revoked_at_ms: Option<TimestampMs>,
     /// État explicite de révocation distante.
     pub remote_revocation_state: RemoteRevocationState,
+    /// Indique si la suppression du secret dans le coffre OS reste en attente (`AUD-UNL-016`).
+    pub local_purge_pending: bool,
+    /// Diagnostic sûr éventuel de l'échec de suppression locale (`AUD-UNL-016`, sans secret).
+    pub local_purge_error: Option<String>,
     /// Révision optimiste.
     pub revision: Revision,
     /// Horodatage de création.
@@ -1963,6 +1967,8 @@ pub(crate) fn tx_revoke_secret_reference(
          SET status = ?1,
              local_revoked_at_ms = COALESCE(local_revoked_at_ms, ?2),
              remote_revocation_state = ?3,
+             local_purge_pending = 1,
+             local_purge_error = NULL,
              revision = ?4,
              updated_at_ms = ?2
          WHERE secret_ref_id = ?5",
@@ -1993,6 +1999,8 @@ struct SecretRefRow {
     status_s: String,
     local_revoked_at_ms: Option<i64>,
     remote_s: String,
+    local_purge_pending: i64,
+    local_purge_error: Option<String>,
     rev: i64,
     cr: i64,
     up: i64,
@@ -2013,9 +2021,11 @@ fn map_secret_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretRefRow> {
         status_s: row.get(10)?,
         local_revoked_at_ms: row.get(11)?,
         remote_s: row.get(12)?,
-        rev: row.get(13)?,
-        cr: row.get(14)?,
-        up: row.get(15)?,
+        local_purge_pending: row.get(13)?,
+        local_purge_error: row.get(14)?,
+        rev: row.get(15)?,
+        cr: row.get(16)?,
+        up: row.get(17)?,
     })
 }
 
@@ -2034,6 +2044,8 @@ fn build_secret_status(row: SecretRefRow) -> Result<SecretReferenceStatus, Store
         status_s,
         local_revoked_at_ms,
         remote_s,
+        local_purge_pending,
+        local_purge_error,
         rev,
         cr,
         up,
@@ -2052,6 +2064,8 @@ fn build_secret_status(row: SecretRefRow) -> Result<SecretReferenceStatus, Store
         status: SecretRefState::parse(&status_s)?,
         local_revoked_at_ms: local_revoked_at_ms.map(TimestampMs::new),
         remote_revocation_state: RemoteRevocationState::parse(&remote_s)?,
+        local_purge_pending: local_purge_pending != 0,
+        local_purge_error,
         revision: Revision::new(u64::try_from(rev).unwrap_or(0)),
         created_at_ms: TimestampMs::new(cr),
         updated_at_ms: TimestampMs::new(up),
@@ -2066,7 +2080,8 @@ pub(crate) fn get_secret_reference_status_conn(
         .query_row(
             "SELECT secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
                     target_kind, target_id, scope_kind, scope_id, backend_kind, status,
-                    local_revoked_at_ms, remote_revocation_state, revision, created_at_ms, updated_at_ms
+                    local_revoked_at_ms, remote_revocation_state, local_purge_pending,
+                    local_purge_error, revision, created_at_ms, updated_at_ms
              FROM secret_references WHERE secret_ref_id = ?1",
             [secret_ref_id],
             map_secret_row,
@@ -2092,7 +2107,8 @@ pub(crate) fn list_secret_references_conn(
             .prepare(
                 "SELECT secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
                         target_kind, target_id, scope_kind, scope_id, backend_kind, status,
-                        local_revoked_at_ms, remote_revocation_state, revision, created_at_ms, updated_at_ms
+                        local_revoked_at_ms, remote_revocation_state, local_purge_pending,
+                        local_purge_error, revision, created_at_ms, updated_at_ms
                  FROM secret_references WHERE namespace = ?1 ORDER BY secret_ref_id ASC",
             )
             .map_err(StoreError::from_rusqlite)?;
@@ -2107,7 +2123,8 @@ pub(crate) fn list_secret_references_conn(
             .prepare(
                 "SELECT secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
                         target_kind, target_id, scope_kind, scope_id, backend_kind, status,
-                        local_revoked_at_ms, remote_revocation_state, revision, created_at_ms, updated_at_ms
+                        local_revoked_at_ms, remote_revocation_state, local_purge_pending,
+                        local_purge_error, revision, created_at_ms, updated_at_ms
                  FROM secret_references ORDER BY secret_ref_id ASC",
             )
             .map_err(StoreError::from_rusqlite)?;
@@ -2117,6 +2134,124 @@ pub(crate) fn list_secret_references_conn(
         for r in rows {
             out.push(build_secret_status(r.map_err(StoreError::from_rusqlite)?)?);
         }
+    }
+    Ok(out)
+}
+
+pub(crate) fn tx_mark_secret_reference_purged(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    secret_ref_id: &str,
+) -> Result<(), StoreError> {
+    let secret_ref_id = require_non_empty(secret_ref_id, "secret_ref_id")?;
+    tx.execute(
+        "UPDATE secret_references
+         SET local_purge_pending = 0,
+             local_purge_error = NULL,
+             updated_at_ms = ?1
+         WHERE secret_ref_id = ?2",
+        rusqlite::params![now_ms.as_i64(), secret_ref_id],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    tx.execute(
+        "UPDATE alerts
+         SET state = 'resolved',
+             blocking = 0,
+             revision = revision + 1,
+             updated_at_ms = ?1,
+             resolved_at_ms = ?1
+         WHERE alert_id = ?2 AND state IN ('active', 'acknowledged')",
+        rusqlite::params![
+            now_ms.as_i64(),
+            format!("secret-purge-pending:{secret_ref_id}")
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(())
+}
+
+pub(crate) fn tx_mark_secret_reference_purge_failed(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    secret_ref_id: &str,
+    diagnostic: &str,
+    update_receipt_for: Option<(&ActorId, unleash_domain::CommandId, Option<&str>)>,
+) -> Result<(), StoreError> {
+    let secret_ref_id = require_non_empty(secret_ref_id, "secret_ref_id")?;
+    let diagnostic = require_non_empty(diagnostic, "diagnostic")?;
+    tx.execute(
+        "UPDATE secret_references
+         SET local_purge_pending = 1,
+             local_purge_error = ?1,
+             updated_at_ms = ?2
+         WHERE secret_ref_id = ?3",
+        rusqlite::params![diagnostic, now_ms.as_i64(), secret_ref_id],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    if let Some((actor_id, command_id, Some(receipt_ref))) = update_receipt_for {
+        let existing_json: Option<String> = tx
+            .query_row(
+                "SELECT response_json
+                 FROM command_receipts
+                 WHERE actor_id = ?1 AND command_id = ?2 AND response_state = 'full'",
+                rusqlite::params![actor_id.as_str(), command_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some(raw_json) = existing_json
+            && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw_json)
+            && let Some(obj) = parsed.as_object_mut()
+        {
+            obj.insert(
+                String::from("result_ref"),
+                serde_json::Value::String(receipt_ref.to_owned()),
+            );
+            let updated_json = serde_json::to_string(&parsed)?;
+            tx.execute(
+                "UPDATE command_receipts
+                 SET response_json = ?1
+                 WHERE actor_id = ?2 AND command_id = ?3 AND response_state = 'full'",
+                rusqlite::params![updated_json, actor_id.as_str(), command_id.to_string()],
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn list_pending_secret_purges_conn(
+    conn: &Connection,
+) -> Result<Vec<(String, SecretRef, Option<ProjectId>)>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT secret_ref_id, opaque_secret_ref, scope_kind, scope_id
+             FROM secret_references
+             WHERE local_purge_pending = 1
+             ORDER BY updated_at_ms ASC, secret_ref_id ASC",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(StoreError::from_rusqlite)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (secret_ref_id, opaque_raw, scope_kind, scope_id) =
+            r.map_err(StoreError::from_rusqlite)?;
+        let parsed_ref = SecretRef::new(opaque_raw)?;
+        let project_id = if scope_kind == "project" {
+            scope_id.parse::<ProjectId>().ok()
+        } else {
+            None
+        };
+        out.push((secret_ref_id, parsed_ref, project_id));
     }
     Ok(out)
 }

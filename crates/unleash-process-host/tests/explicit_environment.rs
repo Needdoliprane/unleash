@@ -76,16 +76,21 @@ impl Drop for OwnedHost {
 }
 fn spec(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
+    let host_id = HostId::from_u128(1);
     HostBootstrapSpec {
         protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: effective_environment_digest_v1(
-            &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
+            &explicit_environment_v1(
+                &env,
+                &unleash_process_host::isolated_child_tmp_dir(runtime, &host_id),
+            )
+            .unwrap(),
         )
         .unwrap(),
         allocation_context_digest: Sha256Digest::from_bytes(b"synthetic-component-allocation"),
         runtime_dir: runtime.into(),
-        host_id: HostId::from_u128(1),
+        host_id,
         process_id: ProcessId::from_u128(2),
         terminal_id: Some(TerminalId::from_u128(3)),
         process_run_uuid: ProcessRunUuid::from_u128(4),
@@ -153,7 +158,7 @@ fn child_environment_fixture() {
         return;
     }
     let tmp = PathBuf::from(std::env::var_os("TMPDIR").expect("managed TMPDIR"));
-    std::fs::write(tmp.join("child-ran"), b"actual child entry").unwrap();
+    std::fs::write(tmp.join("child-ran"), tmp.to_string_lossy().as_bytes()).unwrap();
     assert!(std::env::var_os("PATH").is_none());
     assert!(std::env::var_os("LANG").is_none());
     assert!(std::env::var_os("LC_ALL").is_none());
@@ -234,7 +239,8 @@ fn t_f011_003_real_explicit_host_drops_inherited_environment_and_attests_applied
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(runtime.join("child-tmp/child-ran").is_file());
+    let expected_child_tmp = unleash_process_host::isolated_child_tmp_dir(&runtime, &spec.host_id);
+    assert!(expected_child_tmp.join("child-ran").is_file());
     let header = client.make_header(
         CommandId::from_u128(12),
         spec.action_id,
@@ -278,7 +284,8 @@ fn t_f011_003_divergent_effective_digest_refuses_before_prepared_or_child() {
     }
     assert!(!runtime.join(HOST_MANIFEST_FILENAME).exists());
     assert!(!runtime.join(HOST_SOCKET_FILENAME).exists());
-    assert!(!runtime.join("child-tmp/child-ran").exists());
+    let expected_child_tmp = unleash_process_host::isolated_child_tmp_dir(&runtime, &spec.host_id);
+    assert!(!expected_child_tmp.join("child-ran").exists());
 }
 
 #[test]
@@ -311,4 +318,99 @@ fn t_f012_015_same_uid_socket_still_requires_the_exact_host_incarnation() {
             Err(ProcessHostError::IdentityUnverified { .. })
         ));
     }
+}
+
+#[test]
+fn t_aud_unl_014_child_tmpdir_is_outside_runtime_dir_and_stop_remains_effective() {
+    let dir = local_test_dir("host-aud014-tmp").unwrap();
+    let hosts_root = dir.path().join("process-hosts");
+    unleash_platform::ensure_private_rendezvous_dir(&hosts_root).unwrap();
+    let host_id = HostId::from_u128(1);
+    let runtime = hosts_root.join(host_id.to_string());
+    unleash_platform::ensure_private_rendezvous_dir(&runtime).unwrap();
+    let runtime = runtime.canonicalize().unwrap();
+    let spec = spec(&runtime);
+    let mut host = spawn(&spec);
+    let stdout = host.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = tx.send(result);
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+            .starts_with(unleash_process_host::HOST_READY_PREFIX)
+    );
+    let mut client = HostClient::connect(
+        &runtime.join(HOST_SOCKET_FILENAME),
+        spec.process_run_uuid,
+        spec.authority_generation,
+        spec.daemon_epoch,
+        spec.resource_fence,
+    )
+    .unwrap();
+    let header = client.make_header(
+        CommandId::from_u128(100),
+        spec.action_id,
+        Sha256Digest::from_bytes(b"handshake"),
+    );
+    assert!(matches!(
+        client
+            .call(&HostRequest::Handshake {
+                header,
+                current_secret: SECRET.into(),
+                rotate_to_secret: None,
+                require_higher_epoch: false,
+            })
+            .unwrap(),
+        HostResponse::HandshakeAck { .. }
+    ));
+    let expected_child_tmp = unleash_process_host::isolated_child_tmp_dir(&runtime, &host_id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let observed_tmp = loop {
+        let candidate = expected_child_tmp.join("child-ran");
+        if candidate.is_file() {
+            break PathBuf::from(std::fs::read_to_string(&candidate).unwrap());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not write child-ran at {}",
+            candidate.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(observed_tmp, expected_child_tmp);
+    assert!(
+        !observed_tmp.starts_with(&runtime),
+        "TMPDIR ({}) MUST NOT be inside private runtime_dir ({})",
+        observed_tmp.display(),
+        runtime.display()
+    );
+    assert!(
+        !observed_tmp
+            .join("..")
+            .join(CONTROL_SECRET_FILENAME)
+            .exists(),
+        "child MUST NOT reach control.secret via TMPDIR/.."
+    );
+    let stop_header = client.make_header(
+        CommandId::from_u128(101),
+        spec.action_id,
+        Sha256Digest::from_bytes(b"stop"),
+    );
+    let stop_res = client
+        .call(&HostRequest::Stop {
+            header: stop_header,
+            secret: SECRET.into(),
+            escalate_to_sigkill: true,
+            known_descendant_pids: vec![],
+        })
+        .unwrap();
+    assert!(
+        matches!(stop_res, HostResponse::StopObserved { .. }),
+        "Stop MUST remain operational: {stop_res:?}"
+    );
 }
