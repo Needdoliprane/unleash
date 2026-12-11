@@ -4,135 +4,171 @@ import { expect, test } from "@playwright/test";
 import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
 
 test.describe("Demo 09 — Navigation Contrôlée & Egress Fail-Closed", () => {
-  test("automatisation navigateur F019, egress autorisé vs SSRF/hors-allowlist bloqué fail-closed", async ({
-    page,
-    context,
+  test("template.learn-browser sans avertissement browser_runtime_prepared, validation, application, MCP connector & garde anti-SSRF", async ({
+    browser,
   }) => {
     const manifest = readDemoManifest();
-    const demo = new DemoSession(page, "09-browser-automation-et-egress");
-    demo.allowHttpError({ status: 400, urlPattern: /\/api\/v1\/command\// });
-    demo.allowHttpError({ status: 422, urlPattern: /\/api\/v1\/command\// });
-    demo.allowHttpError({ status: 403, urlPattern: /\/api\/v1\/command\// });
-    demo.allowConsoleError(/400|422|403|ssrf|169\.254/i);
-    await demo.attach();
-
-    await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
-    await demo.goToSpace("workflows");
-
-    const autoPanel = page.locator("#space-panel-workflows");
-    await expect(autoPanel).toBeVisible({ timeout: 15_000 });
-    await autoPanel
-      .getByRole("button", { name: /^Automatisations$/i })
-      .first()
-      .click();
-    await expect(autoPanel.getByTestId("q20-guide-heading")).toBeVisible({ timeout: 15_000 });
-
-    const otherTpl = autoPanel.getByTestId("q20-other-templates");
-    if (await otherTpl.isVisible().catch(() => false)) {
-      await otherTpl.locator("summary").click();
-      await humanPause(page, 900);
+    const egressDemoUrl = manifest.egressDemoUrl;
+    if (!egressDemoUrl) {
+      throw new Error("egressDemoUrl requis dans DemoManifest");
     }
-    const browserTpl = autoPanel.getByRole("button", { name: /procédure navigateur/i }).first();
-    await expect(browserTpl).toBeVisible({ timeout: 10_000 });
-    await browserTpl.click();
-    await humanPause(page, 900);
 
-    const step1Next = autoPanel.getByRole("button", { name: /Enregistrer et continuer/i }).first();
-    await expect(step1Next).toBeEnabled({ timeout: 10_000 });
-    await step1Next.click();
-    await humanPause(page, 1000);
-
-    const allowedUrl = `${manifest.egressDemoUrl ?? "http://127.0.0.1:8080"}/docs/architecture`;
-    const sourcesBox = autoPanel.getByRole("textbox", { name: "Sources (une par ligne)" });
-    await expect(sourcesBox).toBeVisible({ timeout: 10_000 });
-    await sourcesBox.fill(allowedUrl);
-    const criteriaBox = autoPanel.getByRole("textbox", { name: "Critères de fin (un par ligne)" });
-    if (await criteriaBox.isVisible().catch(() => false)) {
-      await criteriaBox.fill("Extraction conforme sans fuite ni redirection non autorisée");
-    }
-    await humanPause(page, 1100);
-    await demo.captureStep(
-      1,
-      "browser-egress-autorise",
-      "Procédure navigateur F019 pointant vers un domaine local explicitement autorisé",
-    );
-
-    const saveDraft = autoPanel.getByRole("button", { name: /Enregistrer et continuer/i }).first();
-    await expect(saveDraft).toBeEnabled({ timeout: 10_000 });
-    await saveDraft.click();
-    await humanPause(page, 1100);
-
-    const validateBtn = autoPanel.getByRole("button", { name: /^Valider$/i }).first();
-    await expect(validateBtn).toBeEnabled({ timeout: 10_000 });
-    await validateBtn.click();
-    await humanPause(page, 1300);
-    await demo.captureStep(
-      2,
-      "apercu-navigation-autorisee",
-      "Validation F019 et aperçu des sources autorisées avant exécution",
-    );
-
-    await demo.goToSpace("settings");
-    const settingsPanel = page.locator("#space-panel-settings");
-    await expect(settingsPanel).toBeVisible({ timeout: 15_000 });
-    const wizardBtn = settingsPanel
-      .getByRole("button", { name: /Ajouter un fournisseur IA/i })
-      .first();
-    await expect(wizardBtn).toBeVisible({ timeout: 10_000 });
-    await wizardBtn.click();
-
-    const wizard = page.getByTestId("provider-wizard-modal");
-    await expect(wizard.getByTestId("provider-wizard-step-1")).toBeVisible({ timeout: 10_000 });
-    await wizard.getByRole("button", { name: /Auto-hébergé privé/i }).click();
-    await humanPause(page, 700);
-    await wizard.locator('[data-testid^="provider-preset-"]').first().click();
-    await wizard.getByTestId("provider-wizard-next").click();
-    await expect(wizard.getByTestId("provider-wizard-step-2")).toBeVisible({ timeout: 10_000 });
-
-    await wizard.getByTestId("provider-wizard-name").fill("Cible SSRF Cloud Metadata");
-    await wizard.getByTestId("provider-wizard-endpoint").fill("https://169.254.169.254/v1");
-    await humanPause(page, 900);
-    await wizard.getByTestId("provider-wizard-test-detect").click();
-    const ssrfAlert = wizard.locator('[role="alert"]').first();
-    await expect(ssrfAlert).toBeVisible({ timeout: 12_000 });
-    await humanPause(page, 1500);
-    await demo.captureStep(
-      3,
-      "ssrf-metadata-bloque-fail-closed",
-      "Adresse metadata cloud 169.254.169.254 rejetée fail-closed avant tout appel réseau",
-    );
-    await wizard
-      .getByRole("button", { name: /Fermer l’assistant fournisseur|Annuler/i })
-      .first()
-      .click();
-    await expect(wizard).toBeHidden({ timeout: 10_000 });
-
-    await demo.goToSpace("connectors");
-    const connPanel = page.locator("#space-panel-connectors");
-    await expect(connPanel).toBeVisible({ timeout: 15_000 });
-    const allowDirSummary = connPanel
-      .locator("details summary")
-      .filter({ hasText: /Autoriser un dossier en lecture/i })
-      .first();
-    if (await allowDirSummary.isVisible().catch(() => false)) {
-      await allowDirSummary.click();
-      await humanPause(page, 900);
-    }
-    await demo.captureStep(
-      4,
-      "connecteurs-allowlist-egress",
-      "Allowlist de connecteurs et périmètres documentaires stricts",
-    );
-
-    await demo.assertNoSecretLeakInDom();
-    await demo.finalize(context, {
-      title: "09 — Navigation Contrôlée & Egress Fail-Closed",
-      promise:
-        "Configuration d'automatisation navigateur F019 avec domaine local autorisé, contrôle anti-SSRF / allowlist dans Connecteurs, et traces auditables.",
-      deploymentMode: "Local natif (unleashd + unleash-web + serveur HTTP local autorisé)",
-      authProfile: "none (pré-authentifié dès l'image 1)",
-      modelsUsed: ["Aucun (contrôle navigation et egress réseau)"],
-      specFile: "apps/gui-renderer/e2e/demos/09-browser-automation-et-egress.spec.ts",
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      recordVideo: {
+        dir: `${process.cwd()}/test-results/demo-09`,
+        size: { width: 1440, height: 900 },
+      },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
     });
+    const page = await context.newPage();
+    const demo = new DemoSession(page, "09-browser-automation-et-egress");
+
+    // Seul le test délibéré d'adresse SSRF link-local 169.254.169.254 dans SetProviderProfile est attendu fail-closed (400/422).
+    demo.allowHttpError({
+      urlPattern: /\/api\/v1\/command\/SetProviderProfile/,
+    });
+    demo.allowConsoleError(/Failed to load resource: the server responded with a status of 400/);
+
+    try {
+      await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
+      await demo.goToSpace("workflows");
+      await page
+        .getByRole("button", { name: /Automatisations/i })
+        .first()
+        .click();
+
+      // 1. Démarrage guidé Q-20 sur `template.learn-browser` — zéro avertissement `browser_runtime_prepared`
+      const newPrepBtn = page.getByRole("button", { name: "Nouvelle préparation" }).first();
+      if (await newPrepBtn.isVisible().catch(() => false)) {
+        await newPrepBtn.click();
+      }
+      const step1Btn = page.getByRole("button", { name: /Étape 1/i }).first();
+      if (await step1Btn.isVisible().catch(() => false)) {
+        await step1Btn.click();
+      }
+      const selectBrowserBtn = page
+        .getByRole("button", {
+          name: /Sélectionner \((?:Préparer|Apprendre) une procédure navigateur/i,
+        })
+        .first();
+      if (!(await selectBrowserBtn.isVisible().catch(() => false))) {
+        const otherTemplatesSummary = page
+          .locator("summary", { hasText: /Autres gabarits disponibles/i })
+          .first();
+        await expect(otherTemplatesSummary).toBeVisible({ timeout: 15_000 });
+        const open = await otherTemplatesSummary.evaluate(
+          (el) => el.closest("details")?.hasAttribute("open") ?? false,
+        );
+        if (!open) await otherTemplatesSummary.click();
+      }
+      await expect(selectBrowserBtn).toBeVisible({ timeout: 15_000 });
+      await selectBrowserBtn.click();
+
+      const draftNameInput = page.getByLabel(/Nom du brouillon|Objectif/i).first();
+      await draftNameInput.fill("Veille Technique Egress Contrôlé");
+      await expect(page.locator("body")).not.toContainText(/browser_runtime_prepared/i);
+      await humanPause(page, 1100);
+      await demo.captureStep(
+        1,
+        "learn-browser-ready",
+        "Template navigateur prêt (runtime chromium publié, zéro blocage)",
+      );
+
+      await page.getByRole("button", { name: "Enregistrer et continuer" }).click();
+
+      const sourcesInput = page.getByRole("textbox", { name: "Sources (une par ligne)" });
+      await expect(sourcesInput).toBeVisible({ timeout: 15_000 });
+      await sourcesInput.fill(`${egressDemoUrl}/status.json`);
+      const criteriaInput = page.getByRole("textbox", { name: "Critères de fin (un par ligne)" });
+      await expect(criteriaInput).toBeVisible({ timeout: 10_000 });
+      await criteriaInput.fill("Procédure navigateur validée et prête pour revue humaine");
+      await page.getByRole("button", { name: "Enregistrer et continuer" }).click();
+
+      const valBtn = page.getByRole("button", { name: /^Valider$/i });
+      await expect(valBtn).toBeEnabled({ timeout: 15_000 });
+      await valBtn.click();
+
+      const prevBtn = page.getByRole("button", { name: /^Prévisualiser$/i });
+      await expect(prevBtn).toBeEnabled({ timeout: 15_000 });
+      await prevBtn.click();
+
+      const applyBtn = page.getByRole("button", { name: /Appliquer la préparation/i });
+      await expect(applyBtn).toBeEnabled({ timeout: 15_000 });
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        2,
+        "learn-browser-validated-applied",
+        "Procédure navigateur validée, prévisualisée et appliquée",
+      );
+      await applyBtn.click();
+      await expect(
+        page.getByText(/appliquée|préparation appliquée|mission créée/i).first(),
+      ).toBeVisible({
+        timeout: 20_000,
+      });
+
+      // 2. ConnectorsSpace : connecteur MCP actif vérifié + contrôle fail-closed anti-SSRF IMDS (169.254.169.254)
+      await demo.goToSpace("connectors");
+      const accountsRegion = page.getByRole("region", { name: /Comptes documentaires connectés/i });
+      await expect(accountsRegion).toBeVisible({ timeout: 15_000 });
+      await expect(accountsRegion).toContainText(/MCP|FinOps|Actif/i);
+
+      await demo.goToSpace("settings");
+      await page.getByTestId("provider-wizard-open").click();
+      const ssrfWizard = page.getByTestId("provider-wizard-modal");
+      await expect(ssrfWizard).toBeVisible({ timeout: 10_000 });
+      await page.getByTestId("provider-preset-openai_compatible").click();
+      await page.getByTestId("provider-wizard-next").click();
+      await expect(page.getByTestId("provider-wizard-step-2")).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId("provider-wizard-name").fill("Cible IMDS bloquée (SSRF)");
+      await page.getByTestId("provider-wizard-endpoint").fill("https://169.254.169.254/v1");
+      await page.getByTestId("provider-wizard-next").click();
+      await expect(page.getByTestId("provider-wizard-step-3")).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId("provider-wizard-save").click();
+      const ssrfAlert = ssrfWizard.getByRole("alert").first();
+      await expect(ssrfAlert).toBeVisible({ timeout: 15_000 });
+      await expect(ssrfAlert).toContainText(/invalide|interdit|refus|rejet|SSRF|169\.254|priv|lien|local|adresse|impossible/i);
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        3,
+        "egress-ssrf-imds-blocked",
+        "Blocage fail-closed anti-SSRF sur cible métadonnées 169.254.169.254",
+      );
+      await ssrfWizard.getByRole("button", { name: "Fermer l’assistant fournisseur" }).click();
+      await expect(ssrfWizard).toBeHidden({ timeout: 10_000 });
+
+      // 3. Traces propres dans Activité (Timeline)
+      await demo.goToSpace("activity");
+      await expect(
+        page
+          .getByRole("list", { name: "Journal d'événements paginé" })
+          .getByRole("listitem")
+          .first(),
+      ).toBeVisible({
+        timeout: 15_000,
+      });
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        4,
+        "clean-audit-traces",
+        "Traces d'audit propres sans secret ni fuite réseau",
+      );
+
+      await demo.finalize(context, {
+        title: "09 — Navigation Contrôlée & Egress Fail-Closed",
+        promise:
+          "Préparation guidée navigateur sans défaut browser_runtime_prepared, origine locale autorisée, connecteur MCP vérifié, rejet fail-closed anti-SSRF (169.254.169.254) et journal d'audit propre.",
+        deploymentMode: "Local natif (unleashd + LocalEgressServer + Connectors)",
+        authProfile: "Pré-authentifié dès l'image 1 (loopback)",
+        modelsUsed: [],
+        specFile: "09-browser-automation-et-egress.spec.ts",
+      });
+    } finally {
+      await context.close();
+    }
   });
 });

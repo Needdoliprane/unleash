@@ -177,15 +177,29 @@ export function BackupsPanel({
     setAttempt((n) => n + 1);
   }, []);
   const backupState = backupManifestRead.state === "ready" ? backupManifestRead.data.state : null;
+  const backupActionState =
+    backupManifestRead.state === "ready" ? backupManifestRead.data.actionState : null;
+  const isTerminalBackupState =
+    backupState === "completed" ||
+    backupState === "validated" ||
+    backupState === "invalid" ||
+    backupState === "failed" ||
+    backupState === "blocked" ||
+    backupState === "cancelled";
   useEffect(() => {
     if (
       !daemonReady ||
       !backupState ||
+      isTerminalBackupState ||
       (backupState !== "claimed" &&
         backupState !== "requested" &&
+        backupState !== "authorizing" &&
         backupState !== "dispatching" &&
+        backupState !== "executing" &&
         backupState !== "running" &&
-        backupState !== "pending")
+        backupState !== "pending" &&
+        backupActionState !== "dispatching" &&
+        backupActionState !== "authorizing")
     ) {
       return;
     }
@@ -195,7 +209,7 @@ export function BackupsPanel({
     return () => {
       window.clearInterval(timer);
     };
-  }, [backupState, daemonReady, refresh]);
+  }, [backupActionState, backupState, daemonReady, isTerminalBackupState, refresh]);
   const cmd = useSpaceCommand(
     transport,
     (op, receipt) => {
@@ -357,12 +371,17 @@ export function BackupsPanel({
                     className={`badge ${
                       isSelectedBackupInvalid
                         ? "badge-danger"
-                        : backupManifestRead.data.state === "validated"
+                        : backupManifestRead.data.state === "validated" ||
+                            backupManifestRead.data.state === "completed"
                           ? "badge-success"
                           : "badge-attention"
                     }`}
                   >
-                    {formatEnumLabel(backupManifestRead.data.state)}
+                    {backupManifestRead.data.state === "executing"
+                      ? "En cours d’exécution"
+                      : backupManifestRead.data.state === "authorizing"
+                        ? "Autorisation en cours"
+                        : formatEnumLabel(backupManifestRead.data.state)}
                   </span>
                   {backupManifestRead.data.actionState === "approval_required" ? (
                     <span className="badge badge-attention">Approbation requise</span>

@@ -41,7 +41,7 @@ export function ModelCostComparisonChart({
   const profileRows: CostRow[] = activeProfiles.slice(0, 6).map((profile) => {
     const tier = resolveSovereigntyTier(profile.placementClass, profile.dataLocality) ?? "local";
     const est = estimateModelUsdPerMillion(profile.model, tier);
-    const shortName = profile.model.length > 14 ? `${profile.model.slice(0, 12)}…` : profile.model;
+    const shortName = profile.model.length > 11 ? `${profile.model.slice(0, 9)}…` : profile.model;
     return {
       model: shortName,
       inputUsd: est.input,
@@ -94,12 +94,14 @@ export function ModelCostComparisonChart({
             width={width}
             height={height}
             data={rows}
-            margin={{ top: 10, right: 12, left: 6, bottom: 10 }}
+            margin={{ top: 10, right: 12, left: 6, bottom: 14 }}
           >
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-border)" />
             <XAxis
               dataKey="model"
               interval={0}
+              padding={{ left: 8, right: 8 }}
+              tickMargin={6}
               tick={{ fill: "var(--color-text-secondary)", fontSize: 10 }}
               axisLine={false}
               tickLine={false}

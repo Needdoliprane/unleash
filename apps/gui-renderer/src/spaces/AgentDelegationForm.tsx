@@ -78,12 +78,13 @@ export function AgentDelegationForm({
     () => ({ project_id: projectId, payload: { query: "", status: "published", page_size: 100 } }),
     [projectId],
   );
+  const missionId = mission?.id ?? null;
   const eventRequest = useMemo<GuiQueryInput | null>(
     () =>
-      mission
-        ? { project_id: projectId, payload: { aggregate_id: mission.id, page_size: 100 } }
+      missionId
+        ? { project_id: projectId, payload: { aggregate_id: missionId, page_size: 100 } }
         : null,
-    [projectId, mission],
+    [projectId, missionId],
   );
   const agentsRead = useIpcRead(transport, "ListAgents", global, decodeHierarchyAgentPage, attempt);
   const rolesRead = useIpcRead(transport, "SearchRoles", roleRequest, decodeRoles, attempt);
@@ -94,7 +95,10 @@ export function AgentDelegationForm({
     decodeReferences,
     attempt,
   );
-  const agents = agentsRead.state === "ready" ? agentsRead.data.items : [];
+  const agents = useMemo(
+    () => (agentsRead.state === "ready" ? agentsRead.data.items : []),
+    [agentsRead],
+  );
   const agentOptions = agents.map(({ node, name }) => ({
     value: node.id,
     label: name,
@@ -105,8 +109,26 @@ export function AgentDelegationForm({
   const references = referencesRead.state === "ready" ? referencesRead.data : null;
   const effectiveScope = scope || references?.scopes[0]?.value || "";
   const scopeRevision = references?.scopes.find((item) => item.value === effectiveScope)?.revision;
+  const inferredOwner = useMemo(() => {
+    if (!parent) return "";
+    const byId = new Map(agents.map((item) => [item.node.id, item]));
+    let cursor = byId.get(parent);
+    for (let hop = 0; cursor && hop < 16; hop += 1) {
+      if (cursor.node.level === "N+2") return cursor.node.id;
+      cursor = cursor.node.parentId ? byId.get(cursor.node.parentId) : undefined;
+    }
+    return (
+      agents.find((item) => item.projectId === projectId && item.node.level === "N+2")?.node.id ??
+      agents.find((item) => item.node.level === "N+2")?.node.id ??
+      parent
+    );
+  }, [agents, parent, projectId]);
   const effectiveOwner =
-    owner || mission?.ownerAgentId || mission?.leaderAgentId || references?.observedOwner || parent;
+    owner ||
+    mission?.ownerAgentId ||
+    mission?.leaderAgentId ||
+    references?.observedOwner ||
+    inferredOwner;
   const complete = Boolean(
     role &&
     objective.trim() &&

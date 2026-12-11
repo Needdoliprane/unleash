@@ -641,6 +641,7 @@ function ProfileRow({
   onDuplicate,
   onDelete,
   mutating,
+  onObservedQualification,
 }: {
   profile: ProviderProfileRow;
   scope: string | null;
@@ -653,6 +654,7 @@ function ProfileRow({
   onDuplicate: () => void;
   onDelete: () => void;
   mutating: boolean;
+  onObservedQualification?: (reference: string, qualified: boolean) => void;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [loadingMandate, setLoadingMandate] = useState(false);
@@ -730,7 +732,26 @@ function ProfileRow({
   const effectiveLocality =
     (read.state === "ready" ? read.data.dataLocality : null) ?? profile.dataLocality;
   const effectiveTls = (read.state === "ready" ? read.data.tls : null) ?? profile.tls;
-  const isQualified = profile.qualification === "qualified" || profile.qualification === "ready";
+  const hasGenerationObserved =
+    read.state === "ready" &&
+    (read.data.observations.some(
+      (obs) =>
+        obs.status === "generation_observed" &&
+        obs.generationOutcome !== "refusal" &&
+        obs.generationOutcome !== "invalid_contract",
+    ) ||
+      (read.data.latestProbeOutcome?.phase === "generation_probe" &&
+        read.data.latestProbeOutcome.state === "ended" &&
+        read.data.latestProbeOutcome.outcome === "succeeded"));
+  useEffect(() => {
+    onObservedQualification?.(profile.reference, hasGenerationObserved);
+  }, [onObservedQualification, profile.reference, hasGenerationObserved]);
+  const isQualified =
+    profile.qualification === "qualified" ||
+    profile.qualification === "ready" ||
+    hasGenerationObserved;
+  const effectiveQualification =
+    isQualified && profile.qualification === "required" ? "qualified" : profile.qualification;
   const displayName = profileDisplayName(profile);
   return (
     <li className="provider-profile-item">
@@ -746,7 +767,7 @@ function ProfileRow({
           <PlacementBadge placementClass={effectivePlacement} dataLocality={effectiveLocality} />
           <TlsSecurityBadge tls={effectiveTls} />
           <span className="provider-qualification" data-qualified={isQualified}>
-            {qualificationLabel(profile.qualification)}
+            {qualificationLabel(effectiveQualification)}
           </span>
         </span>
       </Button>
@@ -841,7 +862,7 @@ function ProfileRow({
         subtitle={`${providerCaption(profile.provider, effectiveLocality)} · Modèle ${profile.model}`}
         badges={[
           {
-            label: qualificationLabel(profile.qualification),
+            label: qualificationLabel(effectiveQualification),
             tone: isQualified ? "success" : "attention",
           },
           ...(tlsBadgeLabel(effectiveTls) ? [{ label: tlsBadgeLabel(effectiveTls) ?? "" }] : []),
@@ -852,11 +873,22 @@ function ProfileRow({
           { label: "Version", value: profile.version },
           { label: "Exécutions simultanées", value: profile.maxInflight ?? 1 },
           {
-            label: "Adresse serveur",
+            label: "Liaison serveur",
             value:
-              read.state === "ready" ? (read.data.endpoint ?? "Non renseignée") : "Chargement…",
-            mono: true,
+              read.state === "ready"
+                ? (read.data.endpoint ?? "Protégée (gérée côté daemon)")
+                : "Chargement…",
+            mono: read.state === "ready" && read.data.endpoint !== null,
           },
+          ...(read.state === "ready" && read.data.configurationDigest
+            ? [
+                {
+                  label: "Empreinte config",
+                  value: read.data.configurationDigest,
+                  mono: true,
+                },
+              ]
+            : []),
         ]}
         timeline={
           read.state === "ready"
@@ -995,6 +1027,17 @@ function ScopedProfiles({
   const [mutatingRow, setMutatingRow] = useState(false);
   const [rowActionMessage, setRowActionMessage] = useState<string | null>(null);
   const [optimisticRevokedIds, setOptimisticRevokedIds] = useState<Set<string>>(() => new Set());
+  const [observedQualifiedRefs, setObservedQualifiedRefs] = useState<Set<string>>(() => new Set());
+  const handleObservedQualification = useCallback((reference: string, qualified: boolean) => {
+    setObservedQualifiedRefs((current) => {
+      const has = current.has(reference);
+      if (has === qualified) return current;
+      const next = new Set(current);
+      if (qualified) next.add(reference);
+      else next.delete(reference);
+      return next;
+    });
+  }, []);
   const handledWizardReqRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -1278,7 +1321,12 @@ function ScopedProfiles({
       ) : null}
 
       <div className="ui-analytics-grid">
-        {activeProfiles.length > 0 ? <ProviderFleetChart profiles={activeProfiles} /> : null}
+        {activeProfiles.length > 0 ? (
+          <ProviderFleetChart
+            profiles={activeProfiles}
+            qualifiedReferences={observedQualifiedRefs}
+          />
+        ) : null}
         <ModelCostComparisonChart profiles={activeProfiles} />
       </div>
 
@@ -1322,6 +1370,7 @@ function ScopedProfiles({
                     onDelete={() => {
                       void deleteProfile(profile);
                     }}
+                    onObservedQualification={handleObservedQualification}
                   />
                 ))}
               </ul>

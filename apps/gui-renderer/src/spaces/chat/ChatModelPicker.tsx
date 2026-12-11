@@ -201,15 +201,24 @@ export function ChatModelPicker({
   const selectedId = selected?.id;
   const selectedVersion = selected?.version;
   const profileScope = selected?.projectId ?? null;
+  const sources = projectId === null ? [personal] : [personal, forProject];
+  const loading = sources.some((source) => source.state === "loading");
+  const unavailable = sources.some((source) => source.state === "error");
+  const pinnedWaitingScope =
+    chosen === null &&
+    selected !== null &&
+    selected === pinned &&
+    currentPinnedRow === undefined &&
+    loading;
   const selectionRequest = useMemo<GuiQueryInput | null>(
     () =>
-      selectedId === undefined || selectedVersion === undefined
+      pinnedWaitingScope || selectedId === undefined || selectedVersion === undefined
         ? null
         : {
             project_id: profileScope,
             payload: { profile_id: selectedId, profile_version: selectedVersion },
           },
-    [profileScope, selectedId, selectedVersion],
+    [pinnedWaitingScope, profileScope, selectedId, selectedVersion],
   );
   const scopedDetail = useIpcRead(
     transport,
@@ -302,9 +311,6 @@ export function ChatModelPicker({
     command.state.kind === "outcome_unknown" ||
     command.state.kind === "retryable" ||
     command.state.kind === "stale_lineage";
-  const sources = projectId === null ? [personal] : [personal, forProject];
-  const loading = sources.some((source) => source.state === "loading");
-  const unavailable = sources.some((source) => source.state === "error");
   const nextPersonal = personal.state === "ready" ? personal.data.next : null;
   const nextProject = forProject.state === "ready" ? forProject.data.next : null;
   const observed =

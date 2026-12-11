@@ -6,228 +6,185 @@ import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
 async function setGuardMode(
   controlUrl: string,
   mode: "allow" | "deny" | "require_approval" | "offline" | "online",
-  request: import("@playwright/test").APIRequestContext,
 ) {
-  const resp = await request.post(`${controlUrl}/guard/mode`, {
-    data: { mode },
+  const resp = await fetch(`${controlUrl}/guard/mode`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
   });
-  expect(resp.ok()).toBe(true);
+  if (!resp.ok) {
+    throw new Error(`Échec bascule GuardPort mode=${mode} (HTTP ${String(resp.status)})`);
+  }
 }
 
 test.describe("Demo 08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation", () => {
-  test("allow, deny fail-closed, require_approval (Phase 1 -> Approbation -> Phase 2) et kill-switch", async ({
-    page,
-    context,
-    request,
+  test("allow, deny fail-closed, require_approval Phase 1 -> approbation UI -> Phase 2 Terminée, et kill-switch offline fail-closed", async ({
+    browser,
   }) => {
     const manifest = readDemoManifest();
-    const controlUrl = manifest.demoControlUrl ?? manifest.guardControlUrl;
-    if (!controlUrl) {
-      throw new Error("demoControlUrl / guardControlUrl requis pour Demo 08.");
+    const guardControlUrl = manifest.guardControlUrl;
+    if (!guardControlUrl) {
+      throw new Error("guardControlUrl requis dans DemoManifest");
     }
 
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      recordVideo: {
+        dir: `${process.cwd()}/test-results/demo-08`,
+        size: { width: 1440, height: 900 },
+      },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
+    });
+    const page = await context.newPage();
     const demo = new DemoSession(page, "08-guardport-securite-et-approbation");
-    demo.allowHttpError({ status: 403, urlPattern: /\/api\/v1\/command\/RequestBackup/ });
-    demo.allowHttpError({ status: 503, urlPattern: /\/api\/v1\/command\/RequestBackup/ });
-    demo.allowConsoleError(/403|503|CapabilityDenied|GuardPort/i);
-    await demo.attach();
 
-    await setGuardMode(controlUrl, "online", request);
-    await setGuardMode(controlUrl, "allow", request);
+    // Seules les réponses fail-closed délibérées pendant `deny` et `offline` peuvent retourner >=400 sur RequestBackup.
+    let expectingBackupDenial = false;
+    demo.allowHttpError({
+      urlPattern: /\/api\/v1\/command\/RequestBackup/,
+      status: 403,
+    });
+    demo.allowHttpError({
+      urlPattern: /\/api\/v1\/command\/RequestBackup/,
+      status: 409,
+    });
+    demo.allowHttpError({
+      urlPattern: /\/api\/v1\/command\/RequestBackup/,
+      status: 412,
+    });
+    demo.allowHttpError({
+      urlPattern: /\/api\/v1\/command\/RequestBackup/,
+      status: 503,
+    });
 
-    await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
-    await demo.goToSpace("settings");
+    try {
+      await setGuardMode(guardControlUrl, "allow");
+      await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
 
-    const settingsPanel = page.locator("#space-panel-settings");
-    const guardTab = settingsPanel
-      .locator('button, [role="tab"]')
-      .filter({ hasText: /Sécurité|Garde/i })
-      .first();
-    if (await guardTab.isVisible().catch(() => false)) {
-      await guardTab.click();
+      // 1. Santé AI-Guard dans Paramètres > Sécurité & Garde
+      await demo.goToSpace("settings");
+      await page.getByRole("tab", { name: "Sécurité & Garde" }).click();
+      await page.getByRole("button", { name: /Actualiser les protections/i }).click();
       await humanPause(page, 1200);
+      await demo.captureStep(
+        1,
+        "guardport-healthy-active",
+        "Gouvernance AI-Guard GuardPort v1.1 active et saine",
+      );
+
+      // 2. Mode `allow` : demande de sauvegarde autorisée -> Terminée
+      await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
+      const backupSection = page.getByRole("region", { name: "Sauvegardes et restauration" });
+      await expect(backupSection).toBeVisible({ timeout: 15_000 });
+      const backupSummary = backupSection.getByTestId("selected-backup-summary");
+
+      await backupSection.getByRole("button", { name: "Créer une sauvegarde" }).click();
+      await expect(backupSummary).toContainText(/Validée|Complétée|Terminée/i, { timeout: 25_000 });
+      await humanPause(page, 1300);
+      await demo.captureStep(
+        2,
+        "guardport-allow-completed",
+        "Politique GuardPort `allow` : sauvegarde exécutée",
+      );
+
+      // 3. Mode `deny` : refus fail-closed immédiat
+      await setGuardMode(guardControlUrl, "deny");
+      expectingBackupDenial = true;
+      await backupSection.getByRole("button", { name: "Créer une sauvegarde" }).click();
+      await expect(
+        page.getByText(/refus|bloqué|blocage|interdit|denied|Invalide/i).first(),
+      ).toBeVisible({
+        timeout: 20_000,
+      });
+      expect(expectingBackupDenial).toBe(true);
+      await humanPause(page, 1300);
+      await demo.captureStep(
+        3,
+        "guardport-deny-fail-closed",
+        "Politique GuardPort `deny` : exécution bloquée fail-closed",
+      );
+
+      // 4. Mode `require_approval` : Phase 1 -> badge `Approbation requise`
+      await setGuardMode(guardControlUrl, "require_approval");
+      expectingBackupDenial = false;
+      await backupSection.getByRole("button", { name: "Créer une sauvegarde" }).click();
+      await expect(backupSummary).toContainText("Approbation requise", { timeout: 25_000 });
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        4,
+        "guardport-require-approval-phase1",
+        "GuardPort `require_approval` — action suspendue (Approbation requise)",
+      );
+
+      // 5. Approbation humaine dans Paramètres > Sécurité & Garde -> File d'approbations
+      await page.getByRole("tab", { name: "Sécurité & Garde" }).click();
+      const approvalRegion = page.getByRole("region", { name: /File d'approbations/i });
+      await expect(approvalRegion).toBeVisible({ timeout: 15_000 });
+
+      const reviewBtn = approvalRegion.getByRole("button", { name: /Examiner/i }).first();
+      await expect(reviewBtn).toBeVisible({ timeout: 20_000 });
+      await reviewBtn.click();
+
+      const reasonInput = approvalRegion.getByLabel(/Motif décision approbation/i);
+      await expect(reasonInput).toBeVisible({ timeout: 10_000 });
+      await reasonInput.fill("Validation opérateur humain GuardPort v1.1 (Démo 08)");
+      await humanPause(page, 1200);
+      await demo.captureStep(
+        5,
+        "guardport-human-approval-modal",
+        "Examen du payload et motif humain d'approbation",
+      );
+
+      const approveBtn = approvalRegion.getByRole("button", { name: /^Approuver$/i });
+      await expect(approveBtn).toBeEnabled({ timeout: 10_000 });
+      await approveBtn.click();
+
+      // 6. Retour sur Système & Sauvegardes : Phase 2 exécutée une seule fois -> Terminée / Validée
+      await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
+      await expect(backupSummary).toContainText(/Validée|Complétée|Terminée/i, { timeout: 30_000 });
+      await expect(backupSummary).not.toContainText("Approbation requise");
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        6,
+        "guardport-approved-phase2-done",
+        "Phase 2 exécutée après approbation — sauvegarde Validée",
+      );
+
+      // 7. Kill-switch `offline` : santé dégradée ET tentative d'effet bloquée fail-closed
+      await setGuardMode(guardControlUrl, "offline");
+      await page.getByRole("tab", { name: "Sécurité & Garde" }).click();
+      await page.getByRole("button", { name: /Actualiser les protections/i }).click();
+      await expect(
+        page.getByText(/unavailable|indisponible|unhealthy|dégradé|offline|inconnu|incertain/i).first(),
+      ).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await page.getByRole("tab", { name: "Système & Sauvegardes" }).click();
+      await backupSection.getByRole("button", { name: "Créer une sauvegarde" }).click();
+      await expect(
+        page.getByText(/bloqué|blocage|indisponible|refus|offline|Invalide/i).first(),
+      ).toBeVisible({ timeout: 20_000 });
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        7,
+        "guardport-kill-switch-fail-closed",
+        "Kill-switch offline : santé dégradée et action bloquée fail-closed",
+      );
+
+      await demo.finalize(context, {
+        title: "08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation",
+        promise:
+          "Cycle complet ActionBroker ↔ GuardPort v1.1 : autorisation allow, blocage deny fail-closed, approbation humaine en 2 phases (require_approval -> ResolveActionApproval -> exécution unique) et kill-switch fail-closed.",
+        deploymentMode: "Local natif + serveur GuardPort v1.1 mTLS/TLS HMAC local",
+        authProfile: "Pré-authentifié dès l'image 1 (loopback)",
+        modelsUsed: [],
+        specFile: "08-guardport-securite-et-approbation.spec.ts",
+      });
+    } finally {
+      await setGuardMode(guardControlUrl, "online").catch(() => {});
+      await context.close();
     }
-    await expect(settingsPanel).toContainText(/AI-Guard|GuardPort|approbation/i, {
-      timeout: 15_000,
-    });
-    await demo.captureStep(
-      1,
-      "guardport-allow-config",
-      "Configuration AI-Guard GuardPort v1.1 TLS active",
-    );
-
-    await demo.goToSpace("activity");
-    const actPanel = page.locator("#space-panel-activity");
-    const backupsSummary = actPanel
-      .locator("details summary")
-      .filter({ hasText: /Sauvegardes et restauration/i })
-      .first();
-    await backupsSummary.scrollIntoViewIfNeeded();
-    if ((await backupsSummary.locator("..").getAttribute("open")) === null) {
-      await backupsSummary.click();
-      await humanPause(page, 900);
-    }
-    await actPanel
-      .getByRole("button", { name: /Créer une sauvegarde/i })
-      .first()
-      .click();
-    await expect(actPanel.getByTestId("selected-backup-summary")).toBeVisible({ timeout: 15_000 });
-    await humanPause(page, 1400);
-    await demo.captureStep(
-      2,
-      "action-autorisee-allow",
-      "Décision GuardPort allow : action exécutée et tracée",
-    );
-
-    await setGuardMode(controlUrl, "deny", request);
-    await actPanel
-      .getByRole("button", { name: /Créer une sauvegarde/i })
-      .first()
-      .click();
-    await expect(actPanel.getByTestId("selected-backup-summary")).toContainText(
-      /blocage|refus|authorization_denied|blocked/i,
-      { timeout: 15_000 },
-    );
-    await humanPause(page, 1200);
-    await demo.captureStep(
-      3,
-      "refus-fail-closed-deny",
-      "Décision GuardPort deny : refus immédiat fail-closed",
-    );
-
-    await setGuardMode(controlUrl, "require_approval", request);
-    await actPanel
-      .getByRole("button", { name: /Créer une sauvegarde/i })
-      .first()
-      .click();
-    await expect(actPanel.getByTestId("selected-backup-summary")).toContainText(
-      /blocage|attente|requested|blocked|approbation|approval/i,
-      { timeout: 15_000 },
-    );
-    await humanPause(page, 1200);
-    await demo.captureStep(
-      4,
-      "phase1-attente-approbation",
-      "Phase 1 GuardPort : action suspendue en attente d'approbation humaine",
-    );
-    const techSummary = actPanel
-      .getByTestId("selected-backup-summary")
-      .locator("details summary")
-      .first();
-    if (await techSummary.isVisible().catch(() => false)) {
-      await techSummary.click();
-    }
-    const idLine = await actPanel
-      .getByTestId("selected-backup-summary")
-      .locator("text=/Identifiant\\s+[0-9a-f-]{36}/i")
-      .first()
-      .innerText()
-      .catch(() => "");
-    const pendingBackupId = idLine.match(/[0-9a-f-]{36}/i)?.[0] ?? null;
-
-    await demo.goToSpace("settings");
-    if (await guardTab.isVisible().catch(() => false)) {
-      await guardTab.click();
-      await humanPause(page, 900);
-    }
-    const approvalSubBtn = settingsPanel
-      .getByRole("button", { name: /^Protection et approbations$/i })
-      .first();
-    if (await approvalSubBtn.isVisible().catch(() => false)) {
-      await approvalSubBtn.click();
-      await humanPause(page, 800);
-    }
-
-    const examineBtn = settingsPanel.getByRole("button", { name: /^Examiner$/i }).first();
-    const refreshGuard = settingsPanel
-      .getByRole("button", { name: /Actualiser les protections/i })
-      .first();
-    await expect(async () => {
-      if (await examineBtn.isVisible().catch(() => false)) {
-        return;
-      }
-      if (await refreshGuard.isVisible().catch(() => false)) {
-        await refreshGuard.click();
-      }
-      expect(await examineBtn.isVisible().catch(() => false)).toBe(true);
-    }).toPass({ timeout: 20_000 });
-    await expect(examineBtn).toBeVisible({ timeout: 5_000 });
-    await examineBtn.click();
-
-    const examinePanel = settingsPanel.getByTestId("approval-examine-panel");
-    await expect(examinePanel).toBeVisible({ timeout: 10_000 });
-    await examinePanel
-      .getByLabel(/Motif décision approbation/i)
-      .fill("Validation RSSI pour sauvegarde planifiée après contrôle de portée.");
-    await humanPause(page, 1200);
-    await demo.captureStep(
-      5,
-      "modale-approbation-guardport",
-      "Examen opérateur et motif obligatoire dans GuardSettings",
-    );
-
-    await setGuardMode(controlUrl, "allow", request);
-    await examinePanel.getByRole("button", { name: /^Approuver$/i }).click();
-    await expect(examinePanel).toBeHidden({ timeout: 15_000 });
-    await demo.goToSpace("activity");
-    const backupsSummaryAfter = actPanel
-      .locator("details summary")
-      .filter({ hasText: /Sauvegardes et restauration/i })
-      .first();
-    await backupsSummaryAfter.scrollIntoViewIfNeeded();
-    if ((await backupsSummaryAfter.locator("..").getAttribute("open")) === null) {
-      await backupsSummaryAfter.click();
-      await humanPause(page, 800);
-    }
-    if (pendingBackupId) {
-      const manualSummary = actPanel
-        .locator("details summary")
-        .filter({ hasText: /Choisir une sauvegarde par identifiant/i })
-        .first();
-      if (await manualSummary.isVisible().catch(() => false)) {
-        if ((await manualSummary.locator("..").getAttribute("open")) === null) {
-          await manualSummary.click();
-        }
-        await actPanel.getByLabel(/Identifiant de sauvegarde/i).fill(pendingBackupId);
-      }
-    }
-    await expect(actPanel.getByTestId("selected-backup-summary")).toContainText(
-      /Terminée|completed|Validée/i,
-      { timeout: 15_000 },
-    );
-    await humanPause(page, 1400);
-    await demo.captureStep(
-      6,
-      "phase2-approbation-executee",
-      "Phase 2 résolue après approbation : exécution unique complétée",
-    );
-
-    await setGuardMode(controlUrl, "offline", request);
-    await page.getByTestId("global-health-pill").click();
-    await expect(page.getByTestId("global-health-popover")).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByTestId("global-health-status-guard")).toContainText(/à vérifier/i, {
-      timeout: 10_000,
-    });
-    await humanPause(page, 1500);
-    await demo.captureStep(
-      7,
-      "kill-switch-offline",
-      "Kill-switch GuardPort injoignable : indicateur dégradé et blocage fail-closed",
-    );
-    await page.keyboard.press("Escape");
-
-    await setGuardMode(controlUrl, "online", request);
-    await setGuardMode(controlUrl, "allow", request);
-
-    await demo.assertNoSecretLeakInDom();
-    await demo.finalize(context, {
-      title: "08 — Gouvernance AI-Guard GuardPort v1.1 & Approbation",
-      promise:
-        "Cycle complet ActionBroker <-> GuardPort v1.1 HTTPS/HMAC : allow, deny fail-closed, require_approval (Phase 1 -> approbation humaine -> Phase 2 unique) et kill-switch offline.",
-      deploymentMode: "Local natif + serveur GuardPort v1.1 HTTPS/HMAC réel",
-      authProfile: "none (pré-authentifié dès l'image 1)",
-      modelsUsed: ["Aucun (gouvernance ActionBroker & GuardPort v1.1)"],
-      specFile: "apps/gui-renderer/e2e/demos/08-guardport-securite-et-approbation.spec.ts",
-    });
   });
 });

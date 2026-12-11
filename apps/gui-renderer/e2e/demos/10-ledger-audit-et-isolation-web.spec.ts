@@ -1,189 +1,152 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
-import { expect, test, type BrowserContext } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { expect, test } from "@playwright/test";
 import { DemoSession, humanPause, readDemoManifest } from "./demoHelper";
 
-interface SavedStorageCookie {
-  name: string;
-  value: string;
-  domain: string;
-  path: string;
-  expires: number;
-  httpOnly: boolean;
-  secure: boolean;
-  sameSite: "Strict" | "Lax" | "None";
-}
+type PlaywrightCookie = Parameters<
+  import("@playwright/test").BrowserContext["addCookies"]
+>[0][number];
 
-type PlaywrightCookie = Parameters<BrowserContext["addCookies"]>[0][number];
-
-function loadCookiesForOrigin(storageFile: string, targetOrigin: string): PlaywrightCookie[] {
-  const raw = JSON.parse(fs.readFileSync(storageFile, "utf-8")) as {
-    cookies?: SavedStorageCookie[];
-  };
-  const list = raw.cookies ?? [];
-  const cookies: PlaywrightCookie[] = [];
-  for (const c of list) {
-    if (c.name.startsWith("__Host-")) {
-      cookies.push({
-        name: c.name,
-        value: c.value,
-        url: targetOrigin,
-        expires: c.expires,
-        httpOnly: c.httpOnly,
-        secure: c.secure,
-        sameSite: c.sameSite,
-      });
-    } else {
-      cookies.push({
-        name: c.name,
-        value: c.value,
-        domain: c.domain.replace(/^\./, ""),
-        path: c.path || "/",
-        expires: c.expires,
-        httpOnly: c.httpOnly,
-        secure: c.secure,
-        sameSite: c.sameSite,
-      });
-    }
-  }
-  return cookies;
+function loadStorageCookies(path: string): PlaywrightCookie[] {
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { cookies?: PlaywrightCookie[] };
+  return Array.isArray(parsed.cookies) ? parsed.cookies : [];
 }
 
 test.describe("Demo 10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403", () => {
-  test("rapports ledger, isolation Entreprise A <-> Entreprise B (:17434/:17435) et 403 unleash-viewer", async ({
-    page,
-    context,
-    request,
+  test("comparaison structurée de rapports ledger, isolation Entreprise A (Astérive) vs Entreprise B (Béryl) et page 403 OVPT unleash-viewer", async ({
+    browser,
   }) => {
     const manifest = readDemoManifest();
-    const demo = new DemoSession(page, "10-ledger-audit-et-isolation-web");
-    demo.allowHttpError({ status: 403, urlPattern: /\/api\/v1\/auth\/oidc\/callback/ });
-    demo.allowConsoleError(/403|Failed to load resource/i);
-    await demo.attach();
-
-    await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
-    await demo.goToSpace("reports");
-
-    const reportsPanel = page.locator("#space-panel-reports");
-    await expect(reportsPanel).toBeVisible({ timeout: 15_000 });
-    await humanPause(page, 1400);
-    await demo.captureStep(
-      1,
-      "rapports-ledger-durables",
-      "Rapports et instantanés du ledger SQLite",
-    );
-
-    const compareBtn = reportsPanel.getByRole("button", { name: /Comparer/i }).first();
+    const { secondaryUrlA, secondaryUrlB, secondaryStorageA, secondaryStorageB, demoControlUrl } =
+      manifest;
     if (
-      (await compareBtn.isVisible().catch(() => false)) &&
-      (await compareBtn.isEnabled().catch(() => false))
+      !secondaryUrlA ||
+      !secondaryUrlB ||
+      !secondaryStorageA ||
+      !secondaryStorageB ||
+      !demoControlUrl
     ) {
-      await compareBtn.click();
-      await humanPause(page, 1300);
+      throw new Error("URLs et storageState secondaires requis dans DemoManifest");
+    }
+
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      recordVideo: {
+        dir: `${process.cwd()}/test-results/demo-10`,
+        size: { width: 1440, height: 900 },
+      },
+      ignoreHTTPSErrors: true,
+      locale: "fr-FR",
+    });
+    const page = await context.newPage();
+    const demo = new DemoSession(page, "10-ledger-audit-et-isolation-web");
+
+    try {
+      // 1. ReportsSpace : comparaison réelle entre deux instantanés de rapport
+      await demo.openApp(manifest.baseUrl, { projectName: manifest.projectName });
+      await demo.goToSpace("reports");
+
+      const compareSummary = page.locator("summary", { hasText: "Comparer avec un autre rapport" });
+      await expect(compareSummary).toBeVisible({ timeout: 15_000 });
+      await compareSummary.click();
+
+      const compareCombo = page.getByRole("combobox", { name: "Rapport de comparaison" });
+      await expect(compareCombo).toBeVisible({ timeout: 10_000 });
+      await compareCombo.locator("..").getByRole("button").first().click();
+
+      const secondReportOpt = page.getByRole("option").nth(1).or(page.getByRole("option").first());
+      await expect(secondReportOpt.first()).toBeVisible({ timeout: 10_000 });
+      await secondReportOpt.first().click();
+
+      const compareRegion = page.getByRole("region", { name: "Résultats de la comparaison" });
+      await expect(compareRegion).toBeVisible({ timeout: 15_000 });
+      await humanPause(page, 1400);
       await demo.captureStep(
-        2,
-        "comparaison-snapshots",
-        "Comparaison structurée de deux instantanés ledger",
+        1,
+        "reports-ledger-comparison",
+        "ReportsSpace — comparaison structurée entre deux instantanés du ledger",
       );
-    }
 
-    if (manifest.secondaryUrlA && manifest.secondaryStorageA) {
+      // 2. Entreprise A (:17434) pré-authentifiée : Astérive visible en clair, zéro Béryl
       await context.clearCookies();
-      await context.addCookies(
-        loadCookiesForOrigin(manifest.secondaryStorageA, manifest.secondaryUrlA),
-      );
-      await page.goto(manifest.secondaryUrlA, { waitUntil: "domcontentloaded", timeout: 25_000 });
-      await expect(page.getByRole("banner")).toContainText(/Entreprise A|Astérive/i, {
-        timeout: 20_000,
-      });
-      const textA = await page.locator("body").innerText();
-      expect(textA).not.toMatch(/Béryl|Entreprise B/i);
-      await humanPause(page, 1600);
-      await demo.captureStep(
-        3,
-        "isolation-entreprise-a",
-        "Entreprise A (:17434, session OIDC user1-a) : projet Astérive uniquement, zéro fuite Entreprise B",
-      );
-    }
+      await context.addCookies(loadStorageCookies(secondaryStorageA));
+      await demo.openApp(secondaryUrlA);
+      await demo.goToSpace("overview");
 
-    if (manifest.secondaryUrlB && manifest.secondaryStorageB) {
-      await context.clearCookies();
-      await context.addCookies(
-        loadCookiesForOrigin(manifest.secondaryStorageB, manifest.secondaryUrlB),
-      );
-      await page.goto(manifest.secondaryUrlB, { waitUntil: "domcontentloaded", timeout: 25_000 });
-      await expect(page.getByRole("banner")).toContainText(/Entreprise B|Béryl/i, {
-        timeout: 20_000,
-      });
-      const textB = await page.locator("body").innerText();
-      expect(textB).not.toMatch(/Astérive|Entreprise A/i);
-      await humanPause(page, 1600);
-      await demo.captureStep(
-        4,
-        "isolation-entreprise-b",
-        "Entreprise B (:17435, session OIDC user1-b) : projet Béryl uniquement, zéro fuite Entreprise A",
-      );
-    }
-
-    let viewerUrl = manifest.viewerDeniedUrl;
-    let viewerCookies: PlaywrightCookie[] =
-      manifest.viewerStorageState && manifest.secondaryUrlA
-        ? loadCookiesForOrigin(manifest.viewerStorageState, manifest.secondaryUrlA)
-        : [];
-    if (manifest.demoControlUrl) {
-      const prepResp = await request
-        .post(`${manifest.demoControlUrl}/viewer/prepare`, { data: {} })
-        .catch(() => null);
-      if (prepResp && prepResp.ok()) {
-        const prepJson = (await prepResp.json()) as {
-          viewerDeniedUrl?: string;
-          cookies?: SavedStorageCookie[];
-        };
-        if (prepJson.viewerDeniedUrl && Array.isArray(prepJson.cookies)) {
-          viewerUrl = prepJson.viewerDeniedUrl;
-          viewerCookies = prepJson.cookies.map((c) => ({
-            name: c.name,
-            value: c.value,
-            domain: c.domain.replace(/^\./, ""),
-            path: c.path || "/",
-            expires: c.expires,
-            httpOnly: c.httpOnly,
-            secure: c.secure,
-            sameSite: c.sameSite,
-          }));
-        }
-      }
-    }
-
-    if (viewerUrl && viewerCookies.length > 0) {
-      await context.clearCookies();
-      await context.addCookies(viewerCookies);
-      const resp = await page.goto(viewerUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 25_000,
-      });
-      expect(resp?.status()).toBe(403);
-      await expect(page.locator("body")).toContainText(/403|refus|autorisé|viewer/i, {
+      const projectComboA = page.getByRole("combobox", { name: "Projet actif" });
+      await expect(projectComboA).toHaveValue(/Astérive/, { timeout: 15_000 });
+      await projectComboA.locator("..").getByRole("button").first().click();
+      await expect(page.getByRole("option", { name: /Astérive/ }).first()).toBeVisible({
         timeout: 10_000,
       });
-      await humanPause(page, 1600);
+      await expect(page.locator("body")).not.toContainText("Béryl");
+      await humanPause(page, 1400);
       await demo.captureStep(
-        5,
-        "refus-rbac-viewer-403",
-        "Contrôle RBAC unleash-web : rôle unleash-viewer refusé HTTP 403 avec page OVPT stylée",
+        2,
+        "tenant-a-asterive-isolated",
+        "Entreprise A (:17434) : « [Entreprise A] Astérive » isolé",
       );
-    }
 
-    await demo.assertNoSecretLeakInDom();
-    await demo.finalize(context, {
-      title: "10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403",
-      promise:
-        "Audit des rapports ledger, isolation étanche multi-instances Entreprise A (:17434) <-> Entreprise B (:17435) en OIDC Keycloak PKCE pré-authentifié, et refus HTTP 403 sur le rôle unleash-viewer.",
-      deploymentMode: "Local natif + Docker Compose multi-orgs OIDC Keycloak (:17434 / :17435)",
-      authProfile: "none (natif) + oidc Keycloak PKCE S256 pré-authentifié",
-      modelsUsed: ["Aucun (ledger audit, isolation multi-tenant et RBAC)"],
-      specFile: "apps/gui-renderer/e2e/demos/10-ledger-audit-et-isolation-web.spec.ts",
-    });
+      // 3. Entreprise B (:17435) pré-authentifiée : Béryl visible en clair, zéro Astérive
+      await context.clearCookies();
+      await context.addCookies(loadStorageCookies(secondaryStorageB));
+      await demo.openApp(secondaryUrlB);
+      await demo.goToSpace("overview");
+
+      const projectComboB = page.getByRole("combobox", { name: "Projet actif" });
+      await expect(projectComboB).toHaveValue(/Béryl/, { timeout: 15_000 });
+      await projectComboB.locator("..").getByRole("button").first().click();
+      await expect(page.getByRole("option", { name: /Béryl/ }).first()).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(page.locator("body")).not.toContainText("Astérive");
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        3,
+        "tenant-b-beryl-isolated",
+        "Entreprise B (:17435) : « [Entreprise B] Béryl » isolé, zéro fuite A↔B",
+      );
+
+      // 4. Contrôle RBAC fail-closed : rôle `unleash-viewer` -> HTTP 403 stylé OVPT
+      const prepResp = await fetch(`${demoControlUrl}/viewer/prepare`, { method: "POST" });
+      if (!prepResp.ok) {
+        throw new Error(`Échec /viewer/prepare (HTTP ${String(prepResp.status)})`);
+      }
+      const viewerData = (await prepResp.json()) as {
+        viewerDeniedUrl: string;
+        cookies: PlaywrightCookie[];
+      };
+      demo.allowHttpError({ status: 403, urlPattern: /\/api\/v1\/auth\/oidc\/callback/ });
+      demo.allowConsoleError(/status of 403|Failed to load resource/i);
+      await context.clearCookies();
+      await context.addCookies(viewerData.cookies);
+      const deniedNav = await page.goto(viewerData.viewerDeniedUrl, {
+        waitUntil: "domcontentloaded",
+      });
+      expect(deniedNav?.status()).toBe(403);
+      await expect(page.locator("body")).toContainText(/403|refus|autorisation/i, {
+        timeout: 15_000,
+      });
+      await humanPause(page, 1400);
+      await demo.captureStep(
+        4,
+        "rbac-viewer-403-denied",
+        "Refus RBAC 403 stylé OVPT pour unleash-viewer sans session créée",
+      );
+
+      await demo.finalize(context, {
+        title: "10 — Ledger Durable, Isolation Multi-Orgs & RBAC 403",
+        promise:
+          "Comparaison d'instantanés du ledger durable, étanchéité complète Entreprise A (Astérive) ↔ Entreprise B (Béryl) en OIDC Keycloak et refus RBAC 403 fail-closed du rôle unleash-viewer.",
+        deploymentMode:
+          "Local natif + Docker Compose Multi-Instances (:17434 / :17435) + Keycloak OIDC",
+        authProfile: "Pré-authentifié OIDC par instance + callback viewer 403 dédié",
+        modelsUsed: [],
+        specFile: "10-ledger-audit-et-isolation-web.spec.ts",
+      });
+    } finally {
+      await context.close();
+    }
   });
 });

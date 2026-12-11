@@ -18,16 +18,28 @@ const STAGE_ORDER = [
 
 function resolveStageIndex(state: string): number {
   const s = state.toLowerCase();
-  if (s === "completed" || s === "succeeded") return 2;
+  if (s === "completed" || s === "succeeded" || s === "réussi" || s === "terminé") return 2;
   if (
     s === "running" ||
     s === "active" ||
     s === "paused" ||
     s === "waiting_approval" ||
-    s === "blocked"
+    s === "blocked" ||
+    s === "en cours" ||
+    s === "en pause" ||
+    s === "bloqué" ||
+    s === "en attente d’approbation"
   )
     return 1;
-  if (s === "failed" || s === "cancelled" || s === "aborted") return 1;
+  if (
+    s === "failed" ||
+    s === "cancelled" ||
+    s === "aborted" ||
+    s === "en erreur" ||
+    s === "échec" ||
+    s === "annulé"
+  )
+    return 1;
   return 0;
 }
 
@@ -48,9 +60,19 @@ export function WorkflowRunFlowChart({
   const normalized = state.toLowerCase();
   const currentIdx = resolveStageIndex(normalized);
   const isTerminalFailure =
-    normalized === "failed" || normalized === "cancelled" || normalized === "aborted";
+    normalized === "failed" ||
+    normalized === "cancelled" ||
+    normalized === "aborted" ||
+    normalized === "en erreur" ||
+    normalized === "échec" ||
+    normalized === "annulé";
   const isPaused =
-    normalized === "paused" || normalized === "waiting_approval" || normalized === "blocked";
+    normalized === "paused" ||
+    normalized === "waiting_approval" ||
+    normalized === "blocked" ||
+    normalized === "en pause" ||
+    normalized === "bloqué" ||
+    normalized === "en attente d’approbation";
 
   const hasBatch = typeof batchTotal === "number" && batchTotal > 0;
   const completed = batchCompleted ?? 0;
@@ -86,7 +108,11 @@ export function WorkflowRunFlowChart({
         {STAGE_ORDER.map((stage, index) => {
           const isDone =
             index < currentIdx ||
-            (index === 2 && (normalized === "completed" || normalized === "succeeded"));
+            (index === 2 &&
+              (normalized === "completed" ||
+                normalized === "succeeded" ||
+                normalized === "réussi" ||
+                normalized === "terminé"));
           const isCurrent = index === currentIdx && !isDone;
           const status = isDone
             ? "done"

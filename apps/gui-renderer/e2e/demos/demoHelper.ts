@@ -41,6 +41,10 @@ export type DemoManifest = {
   readonly anthropicProfileRef?: string;
   readonly anthropicModel: string;
   readonly ollamaModel: string;
+  readonly complexDraftId?: string;
+  readonly pauseRunId?: string;
+  readonly allowedDocsDir?: string;
+  readonly reconcileAutoEntry?: string;
   readonly authMode: string;
 };
 
@@ -105,6 +109,12 @@ export function readDemoManifest(): DemoManifest {
     anthropicModel:
       typeof rec.anthropicModel === "string" ? rec.anthropicModel : defaults.anthropicModel,
     ollamaModel: typeof rec.ollamaModel === "string" ? rec.ollamaModel : defaults.ollamaModel,
+    ...(typeof rec.complexDraftId === "string" ? { complexDraftId: rec.complexDraftId } : {}),
+    ...(typeof rec.pauseRunId === "string" ? { pauseRunId: rec.pauseRunId } : {}),
+    ...(typeof rec.allowedDocsDir === "string" ? { allowedDocsDir: rec.allowedDocsDir } : {}),
+    ...(typeof rec.reconcileAutoEntry === "string"
+      ? { reconcileAutoEntry: rec.reconcileAutoEntry }
+      : {}),
     authMode: typeof rec.authMode === "string" ? rec.authMode : defaults.authMode,
   };
 }

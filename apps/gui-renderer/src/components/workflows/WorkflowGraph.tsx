@@ -30,7 +30,7 @@ import "./workflowGraph.css";
 
 const NODE_WIDTH = 200;
 const NODE_HEIGHT = 88;
-const COLUMN_GAP = 62;
+const COLUMN_GAP = 112;
 const ROW_GAP = 32;
 const PAD = 26;
 const DATA_PORT_OFFSET = 23;

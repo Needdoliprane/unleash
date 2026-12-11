@@ -592,11 +592,15 @@ export function WorkflowDraftsSection({
   const handledCreatedNonceRef = useRef<number | null>(null);
   useEffect(() => {
     if (createdDraft && createdDraft.nonce !== handledCreatedNonceRef.current) {
+      const source = parseWorkflowSource(createdDraft.source);
       handledCreatedNonceRef.current = createdDraft.nonce;
       setDraftId(createdDraft.id);
       setDraftSource(createdDraft.source);
+      setWorkflowId(readString(source ?? {}, "workflow_id", "wf.sample"));
+      setExpectedPrevVersion(Math.max(0, readNumber(source ?? {}, "version", 1) - 1));
       setDraftRevision(1);
       setDirty(false);
+      clearValidation();
       setStage("graph");
       setAttempt((n) => n + 1);
     }

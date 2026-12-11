@@ -567,6 +567,20 @@ def create_git_demo_repo(repo_dir: Path, project_label: str) -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
     src_dir = repo_dir / "src"
     src_dir.mkdir(exist_ok=True)
+    data_dir = repo_dir / "data"
+    data_dir.mkdir(exist_ok=True)
+    csv_body = (
+        "id,label,amount\n"
+        "INV-001,Infrastructure Cloud,1250\n"
+        "INV-002,Licences Modèles IA,480\n"
+        "INV-003,Passerelle AI-Guard,310\n"
+    )
+    (data_dir / "finops-left.csv").write_text(csv_body, encoding="utf-8")
+    (data_dir / "finops-right.csv").write_text(csv_body, encoding="utf-8")
+    (data_dir / "rows.csv").write_text(
+        "id,lot,budget_usd\nLOT-0001,controle-conformite-0001,11\n",
+        encoding="utf-8",
+    )
     (repo_dir / "README.md").write_text(
         f"# {project_label}\n\n"
         "Espace de travail gouverné par OVPT Unleash (`F009` Worktree & `AI-Guard`).\n",
@@ -659,6 +673,112 @@ def build_simple_workflow_doc() -> dict[str, Any]:
     }
 
 
+def build_intermediate_workflow_doc() -> dict[str, Any]:
+    """Construit un workflow intermédiaire v1.2 (séquence + branchement conditionnel choice)."""
+    return {
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "workflow_intermediaire_factures",
+        "version": 1,
+        "name": "Contrôle Intermédiaire Factures & Tiers",
+        "description": "Workflow intermédiaire v1.2 avec lecture, garde conditionnelle choice et vérification.",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 120,
+            "max_step_activations": 30,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 2,
+        },
+        "body": {
+            "id": "intermediaire_root",
+            "kind": "sequence",
+            "steps": [
+                action_node("step_i1_ingest", "demo.data.observe", 1, "Chargement lot factures CSV"),
+                {
+                    "id": "step_i2_decision",
+                    "kind": "choice",
+                    "cases": [
+                        {
+                            "when": {"op": "eq", "path": "/results/step_i1_ingest/outputs/safe_to_continue", "value": True},
+                            "then": action_node("step_i3_reconcile", "demo.data.reconcile", 1, "Rapprochement comptable vérifié"),
+                        }
+                    ],
+                    "otherwise": action_node("step_i3_hold", "demo.data.observe", 1, "Mise en attente anomalie facture"),
+                },
+                action_node("step_i4_audit", "demo.data.observe", 1, "Clôture trace auditable"),
+            ],
+        },
+        "completion": {"success_when": {"op": "eq", "path": "/results/intermediaire_root/status", "value": "succeeded"}},
+    }
+
+
+def build_complete_workflow_doc() -> dict[str, Any]:
+    """Construit un workflow complet v1.2 (branches parallèles + choice + consolidation)."""
+    return {
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "workflow_complet_branches",
+        "version": 1,
+        "name": "Pipeline Complet Parallèle & Garde",
+        "description": "Workflow complet v1.2 combinant parallélisme multi-zones et branchement conditionnel.",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 180,
+            "max_step_activations": 50,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 3,
+        },
+        "body": {
+            "id": "complet_root",
+            "kind": "sequence",
+            "steps": [
+                action_node("step_c1_init", "demo.data.observe", 1, "Initialisation contexte vérifié"),
+                {
+                    "id": "step_c2_parallel",
+                    "kind": "parallel",
+                    "join": "all",
+                    "branches": [
+                        {
+                            "id": "branche_couts",
+                            "kind": "sequence",
+                            "steps": [
+                                action_node("step_c2a_quotas", "demo.data.observe", 1, "Contrôle quotas tokens"),
+                                action_node("step_c2b_plafond", "demo.data.reconcile", 1, "Vérification plafond quotidien"),
+                            ],
+                        },
+                        {
+                            "id": "branche_conformite",
+                            "kind": "sequence",
+                            "steps": [
+                                action_node("step_c2c_policy", "demo.data.observe", 1, "Contrôle politique GuardPort"),
+                                action_node("step_c2d_egress", "demo.data.observe", 1, "Contrôle allowlist egress"),
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "id": "step_c3_verdict",
+                    "kind": "choice",
+                    "cases": [
+                        {
+                            "when": {"op": "eq", "path": "/results/step_c1_init/outputs/safe_to_continue", "value": True},
+                            "then": action_node("step_c4_ok", "demo.data.reconcile", 1, "Validation finale consolidée"),
+                        }
+                    ],
+                    "otherwise": action_node("step_c4_alert", "demo.data.observe", 1, "Escalade contrôle complémentaire"),
+                },
+            ],
+        },
+        "completion": {"success_when": {"op": "eq", "path": "/results/complet_root/status", "value": "succeeded"}},
+    }
+
+
 def build_hell_22_step_workflow_doc() -> dict[str, Any]:
     """Construit un workflow complexe réel de 22+ nœuds (`sequence`, `parallel` 3 branches, `choice`, `for_each`)."""
     branch_a = {
@@ -747,26 +867,121 @@ def build_hell_22_step_workflow_doc() -> dict[str, Any]:
     }
 
 
+def canonical_sha256(obj: Any) -> str:
+    return hashlib.sha256(jcs_bytes(obj)).hexdigest()
+
+
+def find_writable_sqlite_db(data_root: Path) -> Path:
+    for candidate in (
+        data_root / "unleash-authority.db",
+        data_root / "unleash.sqlite",
+        data_root / "ledger.sqlite",
+        data_root / "store.sqlite",
+    ):
+        if candidate.is_file():
+            return candidate
+    for pattern in ("*.db", "*.sqlite", "*.sqlite3"):
+        found = sorted(data_root.rglob(pattern))
+        if found:
+            return found[0]
+    raise FileNotFoundError(f"Aucune base SQLite trouvée sous {data_root}")
+
+
+def seed_demo_sqlite_projections(
+    data_root: Path,
+    project_id: str,
+    repo_dir: Path,
+    repo_id: str,
+    now_ms: int,
+) -> dict[str, str]:
+    """Insère les projections sans commande IPC dédiée (`worktrees`/`workspaces`, `browser.runtime`, `connector_accounts`).
+
+    Exécuté uniquement lorsque `unleashd` est proprement arrêté (jamais concurrent au writer).
+    """
+    db_path = find_writable_sqlite_db(data_root)
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("PRAGMA foreign_keys = ON")
+        principal_row = con.execute(
+            "SELECT principal_id FROM principals WHERE state='active' LIMIT 1"
+        ).fetchone()
+        disc_row = con.execute(
+            "SELECT discovery_receipt_id FROM discovery_receipts ORDER BY created_at_ms DESC LIMIT 1"
+        ).fetchone()
+        eval_row = con.execute(
+            "SELECT evaluation_report_id FROM evaluation_reports ORDER BY created_at_ms DESC LIMIT 1"
+        ).fetchone()
+        if not principal_row or not disc_row or not eval_row:
+            raise RuntimeError("Prérequis SQLite manquants pour browser.runtime / workspace")
+        principal_id = str(principal_row[0])
+        disc_id = str(disc_row[0])
+        eval_id = str(eval_row[0])
+
+        wt_id = str(uuid.uuid4())
+        ws_id = str(uuid.uuid4())
+        snap_id = str(uuid.uuid4())
+        root_str = str(repo_dir.resolve())
+        snap_digest = canonical_sha256({"repo": repo_id, "branch": "feat/budget-guardrails", "file": "src/budget_policy.rs"})
+
+        con.execute(
+            "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms) "
+            "VALUES(?1, ?2, ?3, ?4, 'active', 1, ?5)",
+            (wt_id, project_id, repo_id, root_str, now_ms),
+        )
+        con.execute(
+            "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state) "
+            "VALUES(?1, ?2, 'git_snapshot', 'refs/heads/feat/budget-guardrails', ?3, 1, 'git_tree_coherent', NULL, 1, 1, ?4, 'live')",
+            (snap_id, project_id, snap_digest, now_ms),
+        )
+        con.execute(
+            "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms) "
+            "VALUES(?1, ?2, 'git_worktree', ?3, ?4, ?5, 'active', 1, ?6, ?6)",
+            (ws_id, project_id, wt_id, root_str, snap_id, now_ms),
+        )
+
+        # Ressource technique publiée `browser.runtime.chromium` requise par Q-20 `template.learn-browser`
+        br_hash = canonical_sha256({"entry_id": "browser.runtime.chromium", "version": 1, "engine": "chromium"})
+        con.execute(
+            "INSERT OR IGNORE INTO registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id, state, revision) "
+            "VALUES('technical_resource', 'global', 'global', 'browser.runtime.chromium', 'active', 1)"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO registry_versions(registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version, schema_version, content_hash, publication_state, author_principal_id, discovery_receipt_id, evaluation_report_id, published_at_ms) "
+            "VALUES('browser.runtime.chromium@1', 'technical_resource', 'global', 'global', 'browser.runtime.chromium', 1, 1, ?1, 'published', ?2, ?3, ?4, ?5)",
+            (br_hash, principal_id, disc_id, eval_id, now_ms),
+        )
+
+        # Compte connecteur MCP local actif pour ConnectorsSpace (Demo 09 / Demo 11)
+        conn_id = str(uuid.uuid4())
+        bind_digest = canonical_sha256({"provider_kind": "mcp", "subject": "mcp-finops-local"})
+        con.execute(
+            "INSERT INTO connector_accounts(connector_account_id, provider_kind, client_profile, profile_ref, principal_issuer, principal_subject_type, principal_subject_id, tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id, consented_scopes_json, state, revision, created_at_ms, updated_at_ms) "
+            "VALUES(?1, 'mcp', 'internal_token', 'mcp://finops-atlas-local', 'unleash-local', 'service', 'mcp-finops-local', 'finops-atlas', ?2, 1, NULL, '[\"read:catalog\",\"read:finops\"]', 'active', 1, ?3, ?3)",
+            (conn_id, bind_digest, now_ms),
+        )
+        con.commit()
+        return {"worktreeId": wt_id, "workspaceId": ws_id, "connectorAccountId": conn_id}
+    finally:
+        con.close()
+
+
 def query_sql_principal(data_root: Path) -> str | None:
-    for db in (data_root / "unleash.sqlite", data_root / "ledger.sqlite", data_root / "store.sqlite"):
-        if db.is_file():
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-            try:
-                row = con.execute("SELECT principal_id FROM principals WHERE state='active' LIMIT 1").fetchone()
-                if row:
-                    return str(row[0])
-            finally:
-                con.close()
-    for db in data_root.glob("*.sqlite"):
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            row = con.execute("SELECT principal_id FROM principals WHERE state='active' LIMIT 1").fetchone()
-            if row:
-                return str(row[0])
-        except Exception:
-            pass
-        finally:
-            con.close()
+    try:
+        db = find_writable_sqlite_db(data_root)
+    except FileNotFoundError:
+        return None
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT principal_id FROM principals WHERE state='active' "
+            "ORDER BY CASE principal_kind WHEN 'user' THEN 0 WHEN 'service' THEN 1 ELSE 2 END, created_at_ms ASC LIMIT 1"
+        ).fetchone()
+        if row:
+            return str(row[0])
+    except Exception:
+        return None
+    finally:
+        con.close()
     return None
 
 
@@ -809,6 +1024,7 @@ def issue_and_probe_profile(
     phases = ["connect"] + (["inventory"] if run_inventory else []) + (["generation_probe"] if run_generation_probe else [])
     expires_ms = int(time.time() * 1000) + 3600_000
     for idx, ph in enumerate(phases, start=1):
+        phase_timeout = 9000 if ph == "connect" else 20000
         cmd_post(
             client,
             csrf,
@@ -831,7 +1047,7 @@ def issue_and_probe_profile(
                     "locality": locality,
                     "capability_set": [],
                     "limits": {
-                        "timeout_ms": 20000,
+                        "timeout_ms": phase_timeout,
                         "max_calls": 1 if ph == "generation_probe" else 0,
                         "max_output_tokens": 64 if ph == "generation_probe" else 0,
                         "max_cost_usd_micros": 25000 if ph == "generation_probe" else 0,
@@ -859,7 +1075,7 @@ def issue_and_probe_profile(
                     "phase": ph,
                     "capability_set": [],
                     "limits": {
-                        "timeout_ms": 20000,
+                        "timeout_ms": phase_timeout,
                         "max_calls": 1 if ph == "generation_probe" else 0,
                         "max_output_tokens": 64 if ph == "generation_probe" else 0,
                         "max_cost_usd_micros": 25000 if ph == "generation_probe" else 0,
@@ -1156,7 +1372,18 @@ def main() -> int:
             project_id=p1,
             aggregate_id=m1,
             expected_revision=0,
-            payload={"completion_policy": "human", "state": "active", "scopes": {"implementation": {"kind": "project", "revision": 2}}},
+            payload={
+                "completion_policy": "human",
+                "state": "active",
+                "scopes": {
+                    "implementation": {"kind": "project", "revision": 2},
+                    "selected.exports": {"kind": "project", "revision": 2},
+                    "integration": {"kind": "project", "revision": 2},
+                    "browser.target": {"kind": "project", "revision": 2},
+                    "browser.design": {"kind": "project", "revision": 2},
+                    "mission": {"kind": "project", "revision": 2},
+                },
+            },
         )
 
         cmd_post(client, csrf, "CreateProject", project_id=p2, aggregate_id=p2, expected_revision=0, payload={"name": "Plateforme Conformité & Sécurité", "weight": 2})
@@ -1286,11 +1513,16 @@ def main() -> int:
         # Sauvegarde initiale sous mode allow pour peupler BackupsPanel
         b0 = str(uuid.uuid4())
         cmd_post(client, csrf, "RequestBackup", project_id=None, aggregate_id=b0, expected_revision=0, payload={})
-        for _ in range(25):
+        b0_state = None
+        for _ in range(40):
             bm = query_post(client, csrf, "GetBackupManifest", payload={"backup_id": b0})
-            if isinstance(bm, dict) and bm.get("state") in ("completed", "validated"):
-                break
+            if isinstance(bm, dict):
+                b0_state = bm.get("state")
+                if b0_state in ("completed", "validated"):
+                    break
             time.sleep(0.25)
+        if b0_state not in ("completed", "validated"):
+            raise RuntimeError(f"La sauvegarde initiale b0 ne s'est pas terminée proprement: state={b0_state}")
 
         # 4. Profils Fournisseurs ADR-28 (OpenAI + Anthropic réels + Ollama local live + LM Studio)
         openai_pid = str(uuid.uuid4())
@@ -1397,9 +1629,14 @@ def main() -> int:
         )
         print(f"[PASS] Anthropic ({ANTHROPIC_MODEL}) OK.")
 
-        # 6. Workflows (Simple + Complexe 22 étapes) + Run initial
+        # 6. Workflows (4 paliers : Simple, Intermédiaire, Complet, Complexe 22 étapes) + Run initial
         published_digests: dict[str, str] = {}
-        for wf_doc, wf_id in ((build_simple_workflow_doc(), "audit_quotidien_budgets"), (build_hell_22_step_workflow_doc(), "pipeline_conformite_enfer_22")):
+        for wf_doc, wf_id in (
+            (build_simple_workflow_doc(), "audit_quotidien_budgets"),
+            (build_intermediate_workflow_doc(), "workflow_intermediaire_factures"),
+            (build_complete_workflow_doc(), "workflow_complet_branches"),
+            (build_hell_22_step_workflow_doc(), "pipeline_conformite_enfer_22"),
+        ):
             did = str(uuid.uuid4())
             cmd_post(client, csrf, "CreateWorkflowDraft", project_id=p1, aggregate_id=did, expected_revision=0, payload={"source": {"kind": "text", "text": json.dumps(wf_doc, ensure_ascii=False, indent=2)}})
             vid = str(uuid.uuid4())
@@ -1410,6 +1647,68 @@ def main() -> int:
                 raise RuntimeError(f"Validation workflow {wf_id} invalide: {vproj}")
             cmd_post(client, csrf, "PublishWorkflowVersion", project_id=p1, aggregate_id=did, expected_revision=1, payload={"draft_id": did, "draft_revision": 1, "validation_report_id": vid, "normalized_digest": ndigest, "workflow_id": wf_id, "expected_previous_version": 0})
             published_digests[wf_id] = str(ndigest)
+
+        # Brouillon éditable dédié pour pipeline_conformite_enfer_22 (Demo 03 AiLogicAssistModal)
+        complex_draft_id = str(uuid.uuid4())
+        complex_draft_doc = build_hell_22_step_workflow_doc()
+        complex_draft_doc["workflow_id"] = "pipeline_conformite_enfer_22_edition"
+        cmd_post(
+            client,
+            csrf,
+            "CreateWorkflowDraft",
+            project_id=p1,
+            aggregate_id=complex_draft_id,
+            expected_revision=0,
+            payload={"source": {"kind": "text", "text": json.dumps(complex_draft_doc, ensure_ascii=False, indent=2)}},
+        )
+
+        # Politique modèle active sur p1 (pour Demo 05 BudgetAllocationChart) + Objectif projet (Overview)
+        oai_detail = query_post(client, csrf, "GetProviderProfile", payload={"profile_id": openai_pid, "profile_version": 1})
+        oai_digest = str((oai_detail or {}).get("configuration_digest") or "")
+        p1_settings_cur = query_post(client, csrf, "ReadSettings", project_id=p1, payload={"scope_kind": "project", "scope_id": p1})
+        p1_rev_cur = int((p1_settings_cur or {}).get("revision") or 0)
+        if oai_digest:
+            cmd_post(
+                client,
+                csrf,
+                "SetSettings",
+                project_id=p1,
+                aggregate_id=p1,
+                expected_revision=p1_rev_cur,
+                payload={
+                    "scope_kind": "project",
+                    "scope_id": p1,
+                    "patch": {
+                        "model_policy_version": {
+                            "operation": "publish",
+                            "policy_id": "policy.finops.atlas",
+                            "allowed_profiles": [{"profile_id": openai_pid, "profile_version": 1, "digest": oai_digest}],
+                            "allowed_capabilities": ["text"],
+                            "fallback_profiles": [],
+                            "limits": {
+                                "max_llm_calls": 10,
+                                "max_output_tokens": 2048,
+                                "max_cost_microusd": 500_000,
+                                "max_duration_seconds": 120,
+                            },
+                        }
+                    },
+                },
+            )
+        goal_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateGoal",
+            project_id=p1,
+            aggregate_id=goal_id,
+            expected_revision=0,
+            payload={
+                "title": "Garantir la conformité FinOps & GuardPort V1",
+                "completion_policy": "human",
+                "definition_ref": "goal:finops-guardport-v1",
+            },
+        )
 
         # Lancer un run sur le workflow simple pour peupler Overview / Timeline / Reports
         ev_res = query_post(client, csrf, "SearchEvents", project_id=p1, payload={"aggregate_id": m1, "event_type": "MissionAssigned", "page_size": 5}) or {}
@@ -1462,14 +1761,366 @@ def main() -> int:
         r_sk_pub = cmd_post(client, csrf, "PublishSkillVersion", project_id=p1, aggregate_id=skill_did, expected_revision=int(r_sk_val.get("new_revision") or 1), payload={"draft_id": skill_did, "artifact_id": "controle-finops-guardport", "discovery_receipt_id": disc_receipt_id})
         skill_ver_id = str(r_sk_pub.get("result_ref") or f"skill:project:{p1}:controle-finops-guardport@1").removeprefix("registry-version:")
 
-        role_did = str(uuid.uuid4())
-        r_rl_cr = cmd_post(client, csrf, "CreateRoleDraft", project_id=p1, aggregate_id=role_did, expected_revision=0, payload={"role_id": "auditeur-finops", "scope_kind": "project", "scope_owner_key": p1, "skills": [skill_ver_id], "content": "Rôle d'audit FinOps gouverné N+1.", "discovery_receipt_id": disc_receipt_id})
-        r_rl_val = cmd_post(client, csrf, "ValidateRole", project_id=p1, aggregate_id=role_did, expected_revision=int(r_rl_cr.get("new_revision") or 1), payload={"draft_id": role_did})
-        cmd_post(client, csrf, "PublishRoleVersion", project_id=p1, aggregate_id=role_did, expected_revision=int(r_rl_val.get("new_revision") or 1), payload={"draft_id": role_did, "artifact_id": "auditeur-finops", "discovery_receipt_id": disc_receipt_id})
+        def build_role_json(role_name: str, role_level: str) -> str:
+            return json.dumps(
+                {
+                    "schema_version": "unleash.role.v1",
+                    "role_id": role_name,
+                    "version": 1,
+                    "scope": {"kind": "project", "owner_id": p1},
+                    "level": role_level,
+                    "entry_skill": {"id": "controle-finops-guardport", "version": 1},
+                    "skills": [{"id": "controle-finops-guardport", "version": 1}],
+                    "contracts": [{"id": "demo.contract.observe", "version": 1}],
+                },
+                ensure_ascii=False,
+            )
+
+        for role_name, role_level in (
+            ("orchestrateur-finops", "N+1"),
+            ("auditeur-finops", "N"),
+        ):
+            role_did = str(uuid.uuid4())
+            r_rl_cr = cmd_post(
+                client,
+                csrf,
+                "CreateRoleDraft",
+                project_id=p1,
+                aggregate_id=role_did,
+                expected_revision=0,
+                payload={
+                    "role_id": role_name,
+                    "scope_kind": "project",
+                    "scope_owner_key": p1,
+                    "skills": [skill_ver_id],
+                    "content": build_role_json(role_name, role_level),
+                    "discovery_receipt_id": disc_receipt_id,
+                },
+            )
+            r_rl_val = cmd_post(
+                client,
+                csrf,
+                "ValidateRole",
+                project_id=p1,
+                aggregate_id=role_did,
+                expected_revision=int(r_rl_cr.get("new_revision") or 1),
+                payload={"draft_id": role_did},
+            )
+            cmd_post(
+                client,
+                csrf,
+                "PublishRoleVersion",
+                project_id=p1,
+                aggregate_id=role_did,
+                expected_revision=int(r_rl_val.get("new_revision") or 1),
+                payload={"draft_id": role_did, "artifact_id": role_name, "discovery_receipt_id": disc_receipt_id},
+            )
+
+        # 7b. Délégation d'agents N+1 et N (pour Demo 05 hiérarchie complète N+2 -> N+1 -> N)
+        roles_page = query_post(client, csrf, "SearchRoles", project_id=p1, payload={"query": "", "status": "published", "page_size": 50}) or {}
+        role_ver_by_id = {
+            str(it.get("id")): str(it.get("version_id"))
+            for it in (roles_page.get("items") or [])
+            if isinstance(it, dict) and it.get("id") and it.get("version_id")
+        }
+        n1_role_ver_uuid = role_ver_by_id.get("orchestrateur-finops", "")
+        n_role_ver_uuid = role_ver_by_id.get("auditeur-finops", "")
+        agents_page = query_post(client, csrf, "ListAgents", project_id=p1, payload={}) or {}
+        n2_agent_id = next(
+            (
+                str(ag.get("agent_id"))
+                for ag in (agents_page.get("agents") or agents_page.get("items") or [])
+                if isinstance(ag, dict) and ag.get("level") in ("N+2", "n_plus2") and ag.get("agent_id")
+            ),
+            "",
+        )
+        if not (n1_role_ver_uuid and n_role_ver_uuid and n2_agent_id):
+            raise RuntimeError(
+                f"Impossible d'initialiser la hiérarchie N+2/N+1/N: n2={n2_agent_id!r}, roles={list(role_ver_by_id)}"
+            )
+        n1_agent_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateAgent",
+            project_id=p1,
+            aggregate_id=n1_agent_id,
+            expected_revision=0,
+            payload={
+                "mode": "operator_delegation",
+                "level": "N+1",
+                "organization_parent_id": n2_agent_id,
+                "owner_agent_id": n2_agent_id,
+                "mission_id": m1,
+                "mission_revision": 1,
+                "role_binding_ref": n1_role_ver_uuid,
+                "objective": "Orchestrateur N+1 FinOps & Contrôle Budgets",
+                "scope_ref": scope_ref,
+            },
+        )
+        n0_agent_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateAgent",
+            project_id=p1,
+            aggregate_id=n0_agent_id,
+            expected_revision=0,
+            payload={
+                "mode": "operator_delegation",
+                "level": "N",
+                "organization_parent_id": n1_agent_id,
+                "owner_agent_id": n2_agent_id,
+                "mission_id": m1,
+                "mission_revision": 1,
+                "role_binding_ref": n_role_ver_uuid,
+                "objective": "Exécuteur N Vérification Journaux & GuardPort",
+                "scope_ref": scope_ref,
+            },
+        )
+
+        # 7c. Automatisations F019 publiées (CSV Reconcile + Lot 450 lignes pour PauseRun/ResumeRun live)
+        # Reconcile CSV automation (`auto.reconcile.finops`)
+        small_csv = "id,label,amount\nINV-001,Infrastructure Cloud,1250\nINV-002,Licences Modèles IA,480\nINV-003,Passerelle AI-Guard,310\n"
+        dr_rec_rcpt = cmd_post(
+            client,
+            csrf,
+            "ImportAutomationData",
+            project_id=p1,
+            aggregate_id=str(uuid.uuid4()),
+            expected_revision=0,
+            payload={"source": {"kind": "client_upload_inline", "csv_utf8": small_csv}, "parser_profile": "rfc4180"},
+        )
+        dr_rec_id = str(dr_rec_rcpt.get("result_ref") or "").removeprefix("automation-data:").strip()
+
+        auto_rec_did = str(uuid.uuid4())
+        auto_rec_content = json.dumps(
+            {
+                "template_id": "template.reconcile-csv",
+                "parameters": {
+                    "left_source": "data/finops-left.csv",
+                    "right_source": "data/finops-right.csv",
+                    "join_key": "id",
+                    "compare_columns": ["label"],
+                    "amount_columns": ["amount"],
+                    "separator": "comma",
+                    "duplicate_policy": "block",
+                    "max_items": 100,
+                    "max_bytes": 1_048_576,
+                },
+            },
+            ensure_ascii=False,
+        )
+        cmd_post(
+            client,
+            csrf,
+            "CreateAutomationDraft",
+            project_id=p1,
+            aggregate_id=auto_rec_did,
+            expected_revision=0,
+            payload={"entry_id": "auto.reconcile.finops", "origin_kind": "manual", "discovery_receipt_id": disc_receipt_id, "supported_modes": ["replay"], "content": auto_rec_content},
+        )
+        val_rec_rcpt = cmd_post(client, csrf, "ValidateAutomationDraft", project_id=p1, aggregate_id=auto_rec_did, expected_revision=1, payload={"draft_id": auto_rec_did, "draft_revision": 1})
+        vr_rec_id = str(val_rec_rcpt.get("result_ref") or "").removeprefix("evaluation-report:").strip()
+        rec_draft_cur = query_post(client, csrf, "GetAutomationDraft", project_id=p1, payload={"draft_id": auto_rec_did}) or {}
+        rec_rev = int(rec_draft_cur.get("revision") or 2)
+        eval_rec_rcpt = cmd_post(
+            client,
+            csrf,
+            "EvaluateAutomationDraft",
+            project_id=p1,
+            aggregate_id=auto_rec_did,
+            expected_revision=rec_rev,
+            payload={
+                "draft_id": auto_rec_did,
+                "template_id": "template.reconcile-csv",
+                "draft_revision": rec_rev,
+                "data_revision_id": dr_rec_id,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "target_ref": "fixture://reconcile-finops",
+                "dry_run": True,
+                "explicit_real_target_confirmed": False,
+                "oracles": ["schema", "bounds"],
+                "budget_micros": 0,
+                "seed": 7,
+            },
+        )
+        ev_rec_id = str(eval_rec_rcpt.get("result_ref") or "").removeprefix("automation-evaluation:").strip()
+        for _ in range(30):
+            ev_rec_proj = query_post(client, csrf, "GetAutomationEvaluation", project_id=p1, payload={"evaluation_id": ev_rec_id}) or {}
+            if ev_rec_proj.get("state") == "passed":
+                break
+            if ev_rec_proj.get("state") in ("failed", "inconclusive", "rejected"):
+                raise RuntimeError(f"Évaluation auto.reconcile.finops échouée: {ev_rec_proj}")
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(f"Timeout GetAutomationEvaluation ev_rec_id: {ev_rec_proj}")
+        rec_draft_pub = query_post(client, csrf, "GetAutomationDraft", project_id=p1, payload={"draft_id": auto_rec_did}) or {}
+        rec_pub_rev = int(rec_draft_pub.get("revision") or rec_rev)
+        pub_rec_rcpt = cmd_post(
+            client,
+            csrf,
+            "PublishAutomationVersion",
+            project_id=p1,
+            aggregate_id=auto_rec_did,
+            expected_revision=rec_pub_rev,
+            payload={"draft_id": auto_rec_did, "draft_revision": rec_pub_rev, "validation_report_id": vr_rec_id, "evaluation_id": ev_rec_id, "expected_previous_version": 0, "release_notes": "FinOps reconcile baseline"},
+        )
+        av_rec_id = str(pub_rec_rcpt.get("result_ref") or "").removeprefix("automation-version:").strip()
+        cmd_post(client, csrf, "ValidateAutomationData", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"data_revision_id": dr_rec_id, "automation_version_id": av_rec_id, "automation_mode": "replay"})
+
+        # Lot 450 lignes (`auto.lots-conformite-450`) + Run préparé pour PauseRun/ResumeRun live Demo 03
+        lots_csv = "id,lot,budget_usd\n" + "".join(f"LOT-{i:04d},controle-conformite-{i:04d},{10 + (i % 90)}\n" for i in range(1, 451))
+        dr_lots_rcpt = cmd_post(
+            client,
+            csrf,
+            "ImportAutomationData",
+            project_id=p1,
+            aggregate_id=str(uuid.uuid4()),
+            expected_revision=0,
+            payload={"source": {"kind": "client_upload_inline", "csv_utf8": lots_csv}, "parser_profile": "rfc4180"},
+        )
+        dr_lots_id = str(dr_lots_rcpt.get("result_ref") or "").removeprefix("automation-data:").strip()
+        auto_lots_did = str(uuid.uuid4())
+        auto_lots_content = json.dumps(
+            {
+                "template_id": "template.replay-rows",
+                "parameters": {
+                    "procedure_id": "fixture.observe-row",
+                    "procedure_version": 1,
+                    "data_source": "data/rows.csv",
+                    "target_scope": "implementation",
+                    "max_items": 500,
+                    "batch_size": 1,
+                },
+            },
+            ensure_ascii=False,
+        )
+        cmd_post(
+            client,
+            csrf,
+            "CreateAutomationDraft",
+            project_id=p1,
+            aggregate_id=auto_lots_did,
+            expected_revision=0,
+            payload={"entry_id": "auto.lots-conformite-450", "origin_kind": "manual", "discovery_receipt_id": disc_receipt_id, "supported_modes": ["replay"], "content": auto_lots_content},
+        )
+        val_lots_rcpt = cmd_post(client, csrf, "ValidateAutomationDraft", project_id=p1, aggregate_id=auto_lots_did, expected_revision=1, payload={"draft_id": auto_lots_did, "draft_revision": 1})
+        vr_lots_id = str(val_lots_rcpt.get("result_ref") or "").removeprefix("evaluation-report:").strip()
+        lots_draft_cur = query_post(client, csrf, "GetAutomationDraft", project_id=p1, payload={"draft_id": auto_lots_did}) or {}
+        lots_rev = int(lots_draft_cur.get("revision") or 2)
+        eval_lots_rcpt = cmd_post(
+            client,
+            csrf,
+            "EvaluateAutomationDraft",
+            project_id=p1,
+            aggregate_id=auto_lots_did,
+            expected_revision=lots_rev,
+            payload={
+                "draft_id": auto_lots_did,
+                "template_id": "template.replay-rows",
+                "draft_revision": lots_rev,
+                "data_revision_id": dr_lots_id,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "target_ref": "fixture://lots-conformite-450",
+                "dry_run": True,
+                "explicit_real_target_confirmed": False,
+                "oracles": ["schema", "bounds", "dry_run", "data_revision"],
+                "budget_micros": 0,
+                "seed": 11,
+            },
+        )
+        ev_lots_id = str(eval_lots_rcpt.get("result_ref") or "").removeprefix("automation-evaluation:").strip()
+        for _ in range(40):
+            ev_lots_proj = query_post(client, csrf, "GetAutomationEvaluation", project_id=p1, payload={"evaluation_id": ev_lots_id}) or {}
+            if ev_lots_proj.get("state") == "passed":
+                break
+            if ev_lots_proj.get("state") in ("failed", "inconclusive", "rejected"):
+                raise RuntimeError(f"Évaluation auto.lots-conformite-450 échouée: {ev_lots_proj}")
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"Timeout GetAutomationEvaluation ev_lots_id: {ev_lots_proj}")
+        lots_draft_pub = query_post(client, csrf, "GetAutomationDraft", project_id=p1, payload={"draft_id": auto_lots_did}) or {}
+        lots_pub_rev = int(lots_draft_pub.get("revision") or lots_rev)
+        pub_lots_rcpt = cmd_post(
+            client,
+            csrf,
+            "PublishAutomationVersion",
+            project_id=p1,
+            aggregate_id=auto_lots_did,
+            expected_revision=lots_pub_rev,
+            payload={"draft_id": auto_lots_did, "draft_revision": lots_pub_rev, "validation_report_id": vr_lots_id, "evaluation_id": ev_lots_id, "expected_previous_version": 0, "release_notes": "Lot 450 items pour checkpoint pause/reprise"},
+        )
+        av_lots_id = str(pub_lots_rcpt.get("result_ref") or "").removeprefix("automation-version:").strip()
+        av_lots_proj = query_post(client, csrf, "GetAutomationVersion", project_id=p1, payload={"automation_version_id": av_lots_id}) or {}
+        av_lots_digest = str(av_lots_proj.get("content_hash") or "")
+        cmd_post(client, csrf, "ValidateAutomationData", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"data_revision_id": dr_lots_id, "automation_version_id": av_lots_id, "automation_mode": "replay"})
+
+        pause_run_id = str(uuid.uuid4())
+        cmd_post(
+            client,
+            csrf,
+            "CreateRun",
+            project_id=p1,
+            aggregate_id=pause_run_id,
+            expected_revision=0,
+            payload={
+                "mission_id": m1,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_lots_id,
+                    "version": 1,
+                    "digest": av_lots_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_lots_id,
+                },
+                "purpose": "operational",
+                "predecessor_run_id": None,
+                "selection_reason": "Exécution lots 450 étapes avec checkpoint pause/reprise",
+                "scope_ref": scope_ref,
+            },
+        )
 
         # Deux instantanés de rapport pour permettre CompareReports dans Demo 10
         cmd_post(client, csrf, "CreateReportSnapshot", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"scope": "project"})
         cmd_post(client, csrf, "CreateReportSnapshot", project_id=p1, aggregate_id=str(uuid.uuid4()), expected_revision=0, payload={"scope": "project"})
+
+        # Dossier documentaire autorisé pour Demo 11 ConnectorsSpace (AssignDocumentScope)
+        allowed_docs_dir = tmp_root / "docs-finops"
+        allowed_docs_dir.mkdir(parents=True, exist_ok=True)
+        (allowed_docs_dir / "charte-finops-unleash.md").write_text(
+            "# Charte FinOps & Gouvernance Unleash\n\nPlafond journalier : 25 USD · Local-only sans repli cloud.\n",
+            encoding="utf-8",
+        )
+
+        # 7d. Injection SQLite propre (daemon arrêté puis relancé avant spawn_live_pty)
+        web.stop()
+        daemon.stop()
+        seed_demo_sqlite_projections(
+            tmp_root / "data",
+            p1,
+            repo1,
+            "finops-atlas",
+            int(time.time() * 1000),
+        )
+        daemon = DaemonInstance(args.bins_dir, tmp_root / "data", tmp_root / "rdv", tmp_root)
+        ready = daemon.start()
+        sock_path = Path(str(ready["socket_path"]))
+        web = WebServerInstance(
+            args.bins_dir,
+            sock_path,
+            listen_addr=f"127.0.0.1:{web_port}",
+            auth_mode="none",
+            dist_dir=dist_dir,
+            cwd=tmp_root,
+        )
+        web.start(base_url, client=client)
+        _, _, auth_restarted = client.request("GET", "/api/v1/auth/status")
+        csrf = str(auth_restarted["csrf_token"])
 
         # 8. Spawn d'un terminal PTY vivant via AcquireTerminal
         def spawn_live_pty() -> str:
@@ -1526,6 +2177,10 @@ def main() -> int:
             "anthropicProfileRef": anthropic_pid,
             "anthropicModel": ANTHROPIC_MODEL,
             "ollamaModel": OLLAMA_MODEL,
+            "complexDraftId": complex_draft_id,
+            "pauseRunId": pause_run_id,
+            "allowedDocsDir": str(allowed_docs_dir.resolve()),
+            "reconcileAutoEntry": "auto.reconcile.finops",
             "authMode": "none",
         }
         if st_a:

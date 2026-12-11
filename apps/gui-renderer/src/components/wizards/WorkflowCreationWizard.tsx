@@ -17,6 +17,7 @@ import { newUuid } from "../../ipc/uuid";
 import { extractErrorDetails, useProjectDirectory } from "../../spaces/shared";
 import { AiLogicAssistButton } from "../ui/AiLogicAssistModal";
 import { FilterableSelect } from "../ui/FilterableSelect";
+import { workflowDraftPlaceholder } from "../workflows/visualWorkflowEditorModel";
 
 export type WorkflowTemplateSpec = {
   readonly id: "code-review" | "security-audit" | "report-synthesis" | "recurring-automation";
@@ -127,12 +128,7 @@ function buildWorkflowJson(
         max_agent_executions: 0,
         max_concurrent_action_executions: 0,
       },
-      body: {
-        id: "root",
-        kind: "fail",
-        code: "DONE",
-        message: `${name.trim() || template.title} prêt à être complété`,
-      },
+      body: workflowDraftPlaceholder("root", "path"),
       completion: {
         success_when: { op: "exists", path: "/results/root/status" },
       },
