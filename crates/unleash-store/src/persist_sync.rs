@@ -648,6 +648,22 @@ fn restore_dir_into_local(
     Ok(())
 }
 
+/// Vérifie `PRAGMA integrity_check` sur `unleash-authority.db` s'il existe déjà sous `local_data_root`.
+///
+/// Retourne `Ok(true)` si une base existante a été vérifiée intègre, `Ok(false)` si la racine est
+/// neuve (aucune base présente). Échoue en mode **fail-closed** si la base est illisible ou corrompue.
+///
+/// # Errors
+/// Retourne [`StoreError::EvidenceUnavailable`] si la base existante échoue à `PRAGMA integrity_check`.
+pub fn verify_existing_local_db_integrity(local_data_root: &Path) -> Result<bool, StoreError> {
+    let local_db = local_data_root.join(AUTHORITY_DB_FILENAME);
+    if !local_db.exists() {
+        return Ok(false);
+    }
+    verify_sqlite_file_integrity(&local_db, false).map_err(StoreError::EvidenceUnavailable)?;
+    Ok(true)
+}
+
 fn verify_local_hydrated_db(
     local_data_root: &Path,
     expected_sha256: Option<&str>,

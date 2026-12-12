@@ -25,6 +25,8 @@ function formatWebAuthModeLabel(mode: WebAuthMode): string {
       return "Connexion unique (SSO)";
     case "trusted_proxy":
       return "Proxy de confiance";
+    case "persistent_confined_ui":
+      return "Passerelle AI-Guard";
   }
 }
 
@@ -312,6 +314,8 @@ export function TopBar(props: Props) {
             {resolvedActor ? <span>Opérateur · {resolvedActor.displayName}</span> : null}
             {remoteSession?.auth_mode === "trusted_proxy" ? (
               <span>Session gérée par le proxy frontal</span>
+            ) : remoteSession?.auth_mode === "persistent_confined_ui" ? (
+              <span>Session confinée par la passerelle AI-Guard</span>
             ) : null}
             {props.diagnostics}
             {props.workspacesError && (
@@ -348,6 +352,10 @@ export function TopBar(props: Props) {
             {remoteSession.auth_mode === "trusted_proxy" ? (
               <span className="remote-proxy-session-note" data-testid="remote-proxy-session-note">
                 Session gérée par le proxy frontal
+              </span>
+            ) : remoteSession.auth_mode === "persistent_confined_ui" ? (
+              <span className="remote-proxy-session-note" data-testid="remote-proxy-session-note">
+                Confiné par AI-Guard
               </span>
             ) : props.onLogout ? (
               <button

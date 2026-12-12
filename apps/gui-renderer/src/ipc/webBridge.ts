@@ -16,11 +16,23 @@ import type {
   TransportAdapter,
 } from "./types";
 
-export type WebAuthMode = "none" | "one_time_code" | "password" | "oidc" | "trusted_proxy";
+export type WebAuthMode =
+  "none" | "one_time_code" | "password" | "oidc" | "trusted_proxy" | "persistent_confined_ui";
 
 export type WebCapabilities = {
   readonly secret_write_only: boolean;
   readonly remote_oauth: boolean;
+};
+
+export type PersistentWorkspaceStatus = {
+  readonly workspace_id: string;
+  readonly tenant_id: string;
+  readonly label: string;
+  readonly return_url: string | null;
+  readonly guardport_mode: string;
+  readonly c14_relay_configured: boolean;
+  readonly model_profile_id: string | null;
+  readonly allow_local_api_keys: boolean;
 };
 
 export type WebAuthStatus = {
@@ -33,6 +45,7 @@ export type WebAuthStatus = {
   readonly remote_mode: boolean;
   readonly secure_context_required_for_clipboard: boolean;
   readonly capabilities: WebCapabilities;
+  readonly persistent_workspace?: PersistentWorkspaceStatus | null;
 };
 
 export type WebLogoutResult = {
@@ -90,7 +103,31 @@ const VALID_AUTH_MODES: ReadonlySet<string> = new Set<WebAuthMode>([
   "password",
   "oidc",
   "trusted_proxy",
+  "persistent_confined_ui",
 ]);
+
+const SAFE_WEB_BASE_PATH_RE = /^\/[A-Za-z0-9._~/-]*$/;
+
+export function sanitizeWebBasePath(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (trimmed.length === 0 || trimmed === "/") {
+    return "";
+  }
+  if (!SAFE_WEB_BASE_PATH_RE.test(trimmed) || trimmed.includes("//") || trimmed.includes("..")) {
+    return "";
+  }
+  return trimmed;
+}
+
+export function readWebBasePath(doc?: Document | null): string {
+  const targetDoc = doc === undefined ? (typeof document !== "undefined" ? document : null) : doc;
+  if (!targetDoc) {
+    return "";
+  }
+  const meta = targetDoc.querySelector('meta[name="unleash-base-path"]');
+  const content = meta?.getAttribute("content") ?? "";
+  return sanitizeWebBasePath(content);
+}
 
 const ZERO_CURSOR: EventCursor = {
   stream_id: "",
@@ -164,6 +201,52 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
     typeof rec.display_name === "string" && rec.display_name.trim().length > 0
       ? rec.display_name.trim()
       : null;
+
+  let persistentWorkspace: PersistentWorkspaceStatus | null | undefined;
+  if (rec.persistent_workspace !== undefined) {
+    if (rec.persistent_workspace === null) {
+      persistentWorkspace = null;
+    } else {
+      const pw = asPlainObject(rec.persistent_workspace);
+      if (
+        !pw ||
+        typeof pw.workspace_id !== "string" ||
+        pw.workspace_id.trim().length === 0 ||
+        typeof pw.tenant_id !== "string" ||
+        pw.tenant_id.trim().length === 0 ||
+        typeof pw.label !== "string" ||
+        (pw.return_url !== undefined &&
+          pw.return_url !== null &&
+          typeof pw.return_url !== "string") ||
+        typeof pw.guardport_mode !== "string" ||
+        typeof pw.c14_relay_configured !== "boolean" ||
+        (pw.model_profile_id !== undefined &&
+          pw.model_profile_id !== null &&
+          typeof pw.model_profile_id !== "string") ||
+        typeof pw.allow_local_api_keys !== "boolean"
+      ) {
+        return null;
+      }
+      const trimmedLabel = pw.label.trim();
+      const safeReturnUrl =
+        typeof pw.return_url === "string" ? sanitizeHttpsUrl(pw.return_url) : null;
+      const modelProfileId =
+        typeof pw.model_profile_id === "string" && pw.model_profile_id.trim().length > 0
+          ? pw.model_profile_id.trim()
+          : null;
+      persistentWorkspace = {
+        workspace_id: pw.workspace_id.trim(),
+        tenant_id: pw.tenant_id.trim(),
+        label: trimmedLabel,
+        return_url: safeReturnUrl,
+        guardport_mode: pw.guardport_mode.trim(),
+        c14_relay_configured: pw.c14_relay_configured,
+        model_profile_id: modelProfileId,
+        allow_local_api_keys: pw.allow_local_api_keys,
+      };
+    }
+  }
+
   return {
     auth_mode: authMode as WebAuthMode,
     authenticated: rec.authenticated,
@@ -177,6 +260,7 @@ export function parseWebAuthStatus(value: unknown): WebAuthStatus | null {
       secret_write_only: capabilities.secret_write_only,
       remote_oauth: capabilities.remote_oauth,
     },
+    ...(persistentWorkspace !== undefined ? { persistent_workspace: persistentWorkspace } : {}),
   };
 }
 
@@ -493,7 +577,7 @@ async function readErrorPayload(response: Response): Promise<GuiErrorPayload | n
 }
 
 export function createWebTransportAdapter(options?: WebTransportOptions): WebTransportAdapter {
-  const baseUrl = (options?.baseUrl ?? "").replace(/\/+$/, "");
+  const baseUrl = (options?.baseUrl ?? readWebBasePath()).replace(/\/+$/, "");
   const getFetch = (): typeof fetch | null => {
     if (options?.fetchImpl) {
       return options.fetchImpl;

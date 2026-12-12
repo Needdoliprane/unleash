@@ -41,6 +41,9 @@ struct Args {
     /// Hydrate `--data-root` fail-closed from `--persist-sync-dir` and exit without starting the daemon.
     #[arg(long)]
     hydrate_only: bool,
+    /// Verify `PRAGMA integrity_check` on any existing authority database under `--data-root` before startup.
+    #[arg(long)]
+    verify_integrity_on_boot: bool,
     /// Explicit private rendezvous directory (test/isolation use).
     #[arg(long)]
     rendezvous_dir: Option<PathBuf>,
@@ -66,6 +69,27 @@ async fn main() -> ExitCode {
 
     if args.hydrate_only {
         return run_hydrate_only(&args);
+    }
+    if args.verify_integrity_on_boot
+        && let Some(ref data_root) = args.data_root
+    {
+        match unleash_store::persist_sync::verify_existing_local_db_integrity(data_root) {
+            Ok(checked) => {
+                tracing::info!(
+                    data_root = %data_root.display(),
+                    existing_db_verified = checked,
+                    "Vérification PRAGMA integrity_check au démarrage réussie"
+                );
+            }
+            Err(err) => {
+                let mut err_out = std::io::stderr().lock();
+                let _ = writeln!(
+                    err_out,
+                    "Échec vérification PRAGMA integrity_check au démarrage (fail-closed) : {err}"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if args.persist_sync_dir.is_some() && !(1..=3600).contains(&args.persist_sync_interval_secs) {
         let mut err_out = std::io::stderr().lock();

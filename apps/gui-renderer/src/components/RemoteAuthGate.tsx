@@ -4,6 +4,7 @@ import { useRef, useState, type SyntheticEvent } from "react";
 import { Eye, EyeOff, KeyRound, Lock, LogIn, RefreshCw, ShieldCheck } from "lucide-react";
 import type { ThemeMode } from "../ipc/types";
 import {
+  readWebBasePath,
   sanitizeHttpsUrl,
   type WebAuthMode,
   type WebAuthStatus,
@@ -59,6 +60,12 @@ function describeAuthModeHeading(mode: WebAuthMode): { title: string; subtitle: 
         subtitle:
           "L’accès est contrôlé par le proxy frontal de confiance. Aucune identité autorisée n’a été reçue.",
       };
+    case "persistent_confined_ui":
+      return {
+        title: "Accès réservé au propriétaire du workspace",
+        subtitle:
+          "Ce workspace persistant est confiné par AI-Guard. Ouvrez-le depuis Hector ou AIFM avec une identité signée valide.",
+      };
     case "none":
       return {
         title: "Vérification de la session",
@@ -74,10 +81,11 @@ export function RemoteAuthGate({
   onSubmitLogin,
   onAuthenticated,
   onRetryStatus,
-  oidcLoginUrl = "/api/v1/auth/oidc/login",
+  oidcLoginUrl,
   onNavigateUrl,
   postLogoutEndSessionUrl = null,
 }: RemoteAuthGateProps) {
+  const effectiveOidcLoginUrl = oidcLoginUrl ?? `${readWebBasePath()}/api/v1/auth/oidc/login`;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -171,7 +179,7 @@ export function RemoteAuthGate({
   };
 
   const handleOidcLogin = (): void => {
-    navigateTo(oidcLoginUrl);
+    navigateTo(effectiveOidcLoginUrl);
   };
 
   const usernameHasError = errorMessage !== null && invalidField === "username";

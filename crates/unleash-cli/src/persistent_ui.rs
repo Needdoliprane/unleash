@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Mode d'exécution Zero-Config `unleash worker persistent-ui` (`Mandat 42` /
+//! `aifm.persistent-workspace.v1`).
+//!
+//! Orchestre proprement `unleashd` + `unleash-web` dans un conteneur/Pod confiné par `ai-guard`
+//! (`UID/GID 1000:1000`, `readOnlyRootFilesystem: true`, `/workspace` monté en volume persistant) :
+//! 1. Contrôle pré-vol Zero-Secret (aucune clé API LLM/OAuth dans l'environnement) et validation
+//!    stricte `UNLEASH_GUARD_MODE=required_fail_closed` (jamais `GuardOptional` ni `BrokerOnly`).
+//! 2. Initialise ou rouvre `/workspace/.unleash-state` (`0700`) et lance `unleashd` avec
+//!    `--verify-integrity-on-boot` (`PRAGMA integrity_check` fail-closed) et un socket Unix `0600`
+//!    dans `/tmp` (zéro écriture hors `/workspace` et `/tmp`).
+//! 3. Configure de manière idempotente via IPC (`UnleashClient`) :
+//!    - `ConfigureGuard` (`guard_required`, `unleash.guard_mapping.approval_v1`),
+//!    - `SetProviderProfile` (`aifm_relay` Zero-Secret vers `UNLEASH_C14_RELAY_URL` / `UNLEASH_MODEL_PROFILE`).
+//! 4. Démarre `unleash-web` en mode `AuthMode::PersistentConfinedUi` sur le port interne
+//!    `UNLEASH_WEB_PORT` avec le préfixe `UNLEASH_WEB_BASE_PATH`.
+//! 5. Sur `SIGTERM` / `SIGINT` (mise en veille `pause`), ferme `unleash-web`, arrête proprement
+//!    `unleashd` (`StopDaemon` → checkpoint WAL `SQLite` + arrêt enfants/terminaux), nettoie le
+//!    socket éphémère et quitte en `< 3 s` avec le code `0`.
+
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::process::{Child, Command};
+use unleash_client::{ClientConfig, UnleashClient};
+use unleash_domain::{CommandId, RequestId, Revision};
+use unleash_platform::{assert_not_under_claude, ensure_private_rendezvous_dir};
+use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope};
+use unleash_web::{
+    AuthMode, PersistentConfinedUiConfig, WebAuthConfig, WebConfig, WebServer, WebServerOptions,
+    validate_https_return_url, validate_web_base_path,
+};
+use uuid::Uuid;
+
+use crate::CliError;
+
+/// Mode d'exécution canonique détecté par `UNLEASH_MODE`.
+pub const UNLEASH_MODE_PERSISTENT_CONFINED_UI: &str = "persistent_confined_ui";
+
+/// Politique `GuardPort` obligatoire pour un worker persistant confiné (`ai-guard`).
+const REQUIRED_GUARD_MODE: &str = "required_fail_closed";
+
+/// Profil de mapping `GuardPort v1.1` (`approval_v1`).
+const APPROVAL_V1_MAPPING_PROFILE: &str = "unleash.guard_mapping.approval_v1";
+
+/// Port interne par défaut aligné sur `ai-guard::aifm::persistent_workspaces::DEFAULT_UNLEASH_WEB_PORT`.
+const DEFAULT_PERSISTENT_UI_PORT: u16 = 3000;
+
+/// Racine d'état persistante par défaut dans le volume `/workspace`.
+const DEFAULT_PERSISTENT_STATE_DIR: &str = "/workspace/.unleash-state";
+
+/// Chemin par défaut de la clé HMAC `ai-guard` montée en lecture seule (`0400`).
+const DEFAULT_PROXY_AUTH_KEY_FILE: &str = "/run/secrets/ui-proxy-hmac.key";
+
+/// Répertoire par défaut des assets Web compilés dans l'image OCI.
+const DEFAULT_OCI_DIST_DIR: &str = "/usr/share/unleash-web/dist";
+
+/// Répertoire par défaut des certificats mTLS injectés par `ai-guard` (K8s ou Docker).
+const DEFAULT_MTLS_DIRS: &[&str] = &["/run/secrets/mtls", "/run/secrets/guardport"];
+
+/// Variables d'environnement secrètes strictement interdites en mode Zero-Secret.
+const FORBIDDEN_SECRET_ENV_NAMES: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "UNLEASH_DEV_OPENAI_API_KEY",
+    "UNLEASH_DEV_ANTHROPIC_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+];
+
+/// Options CLI optionnelles de `unleash worker persistent-ui` (surchargent les variables d'environnement).
+#[derive(Debug, Clone, Default, Args)]
+pub struct WorkerPersistentUiArgs {
+    /// Surcharge `UNLEASH_STATE_DIR` (défaut : `/workspace/.unleash-state`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Surcharge l'interface d'écoute TCP d'`unleash-web` (défaut : `0.0.0.0`).
+    #[arg(long)]
+    pub listen_host: Option<IpAddr>,
+    /// Surcharge `UNLEASH_WEB_PORT` (défaut : `3000`).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Surcharge `UNLEASH_WEB_BASE_PATH` (ex. `/ui-proxy/workspaces/<uuid>`).
+    #[arg(long)]
+    pub base_path: Option<String>,
+    /// Surcharge le répertoire d'assets statiques compilés (`apps/gui-renderer/dist`).
+    #[arg(long)]
+    pub dist_dir: Option<PathBuf>,
+    /// Surcharge le chemin du binaire `unleashd` (défaut : binaire frère de `unleash`).
+    #[arg(long)]
+    pub daemon_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct PersistentUiRuntimeConfig {
+    state_dir: PathBuf,
+    listen_addr: SocketAddr,
+    base_path: Option<String>,
+    dist_dir: Option<PathBuf>,
+    daemon_bin: PathBuf,
+    guard_url: String,
+    allow_loopback_http_guard: bool,
+    c14_relay_url: String,
+    model_profile_id: String,
+    return_url: Option<String>,
+    workspace_id: Uuid,
+    tenant_id: Uuid,
+    owner_principal_id: String,
+    workspace_label: Option<String>,
+    proxy_auth_key_file: PathBuf,
+    mtls_dir: Option<PathBuf>,
+}
+
+/// Vérifie que l'environnement du processus ne contient aucune clé API LLM/OAuth (`Zero-Secret`).
+///
+/// # Errors
+/// Retourne [`CliError::InvalidArgument`] si une variable secrète interdite est détectée.
+pub fn enforce_zero_secret_env<I, K, V>(vars: I) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    for (key, value) in vars {
+        let name = key.as_ref();
+        if value.as_ref().trim().is_empty() {
+            continue;
+        }
+        let upper = name.to_ascii_uppercase();
+        let forbidden = FORBIDDEN_SECRET_ENV_NAMES.contains(&upper.as_str())
+            || upper.ends_with("_API_KEY")
+            || upper.ends_with("_API_TOKEN")
+            || upper.ends_with("_OAUTH_TOKEN");
+        if forbidden {
+            return Err(CliError::InvalidArgument(format!(
+                "violation Zero-Secret : variable secrète interdite détectée dans l'environnement ({name})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Indique si le processus a été lancé avec `UNLEASH_MODE=persistent_confined_ui`.
+#[must_use]
+pub fn is_persistent_confined_ui_env_enabled() -> bool {
+    std::env::var("UNLEASH_MODE")
+        .ok()
+        .is_some_and(|v| v.trim() == UNLEASH_MODE_PERSISTENT_CONFINED_UI)
+}
+
+/// Exécute la supervision complète `unleash worker persistent-ui` jusqu'à `SIGTERM`/`SIGINT`.
+///
+/// # Errors
+/// Retourne [`CliError`] si le pré-vol Zero-Secret/GuardPort échoue, si `unleashd` refuse la base
+/// corrompue ou ne démarre pas, ou si `unleash-web` échoue au bind.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cycle de vie supervisé unique (pré-vol Zero-Secret, boot unleashd, bootstrap IPC Guard/C14, unleash-web, arrêt gracieux SIGTERM < 3 s)"
+)]
+pub async fn run_persistent_ui(
+    args: &WorkerPersistentUiArgs,
+    timeout: Duration,
+) -> Result<Value, CliError> {
+    enforce_zero_secret_env(std::env::vars())?;
+    let cfg = resolve_runtime_config(args)?;
+    let data_dir = prepare_confined_state_dirs(&cfg.state_dir)?;
+
+    let rdv_dir = create_ephemeral_rdv_dir()?;
+    let mut daemon_child = spawn_confined_daemon(&cfg, &data_dir, &rdv_dir)?;
+    let socket_path = match wait_daemon_ready(&mut daemon_child, timeout).await {
+        Ok(path) => path,
+        Err(err) => {
+            terminate_child_gracefully(&mut daemon_child).await;
+            let _ = std::fs::remove_dir_all(&rdv_dir);
+            return Err(err);
+        }
+    };
+
+    // Bootstrap idempotent GuardPort v1.1 (`guard_required`) + Relais LLM C14 via IPC réel.
+    if let Err(err) = bootstrap_guard_and_c14(&socket_path, &cfg, timeout).await {
+        stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
+        let _ = std::fs::remove_dir_all(&rdv_dir);
+        return Err(err);
+    }
+
+    let web_cfg = WebConfig {
+        listen_addr: cfg.listen_addr,
+        public_origin: None,
+        base_path: cfg.base_path.clone(),
+        dist_dir: cfg.dist_dir.clone(),
+        auth_mode: AuthMode::PersistentConfinedUi,
+        allow_unauthenticated_remote: false,
+        allow_insecure_http_remote: false,
+        allow_web_secret_write_only: false,
+        auth: WebAuthConfig {
+            persistent_confined_ui: Some(PersistentConfinedUiConfig {
+                workspace_id: cfg.workspace_id,
+                tenant_id: cfg.tenant_id,
+                owner_principal_id: cfg.owner_principal_id.clone(),
+                proxy_auth_key_file: cfg.proxy_auth_key_file.clone(),
+                workspace_label: cfg.workspace_label.clone(),
+                return_url: cfg.return_url.clone(),
+                model_profile_id: Some(cfg.model_profile_id.clone()),
+                c14_relay_configured: true,
+                allow_local_api_keys: false,
+                max_clock_skew_secs: unleash_web::DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS,
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+    let validated_web = match web_cfg.validate() {
+        Ok(v) => v,
+        Err(err) => {
+            stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
+            let _ = std::fs::remove_dir_all(&rdv_dir);
+            return Err(CliError::Web(err));
+        }
+    };
+    let web_client_cfg = ClientConfig::new(
+        socket_path.clone(),
+        ClientKind::Gui,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_timeouts(timeout, timeout);
+    let server =
+        match WebServer::bind_validated(validated_web, web_client_cfg, WebServerOptions::default())
+            .await
+        {
+            Ok(srv) => srv,
+            Err(err) => {
+                stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
+                let _ = std::fs::remove_dir_all(&rdv_dir);
+                return Err(CliError::Web(err));
+            }
+        };
+
+    let bound_addr = server.local_addr();
+    let _ = writeln!(
+        std::io::stderr(),
+        "unleash persistent-ui prêt sur http://{bound_addr}{} (workspace_id={}, guard_mode={REQUIRED_GUARD_MODE}, model_profile={})",
+        cfg.base_path.as_deref().unwrap_or(""),
+        cfg.workspace_id,
+        cfg.model_profile_id
+    );
+
+    // Sert jusqu'à réception SIGTERM/SIGINT ou sortie prématurée d'`unleashd`.
+    let mut daemon_exited_early = false;
+    let serve_result = server
+        .serve_until(async {
+            tokio::select! {
+                () = wait_shutdown_signal() => {}
+                _ = daemon_child.wait() => {
+                    daemon_exited_early = true;
+                }
+            }
+        })
+        .await;
+
+    let shutdown_started = Instant::now();
+    if !daemon_exited_early {
+        stop_daemon_gracefully(&socket_path, &mut daemon_child).await;
+    }
+    let _ = std::fs::remove_dir_all(&rdv_dir);
+    let shutdown_ms = shutdown_started.elapsed().as_millis();
+    let _ = writeln!(
+        std::io::stderr(),
+        "unleash persistent-ui arrêté proprement en {shutdown_ms} ms (daemon_exited_early={daemon_exited_early})"
+    );
+
+    serve_result?;
+    if daemon_exited_early {
+        return Err(CliError::InvalidArgument(String::from(
+            "le daemon unleashd s'est arrêté de manière inattendue",
+        )));
+    }
+    Ok(json!({
+        "status": "stopped",
+        "mode": UNLEASH_MODE_PERSISTENT_CONFINED_UI,
+        "listen_addr": bound_addr.to_string(),
+        "workspace_id": cfg.workspace_id.to_string(),
+        "shutdown_ms": shutdown_ms,
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validation exhaustive des variables d'environnement du contrat aifm.persistent-workspace.v1"
+)]
+fn resolve_runtime_config(
+    args: &WorkerPersistentUiArgs,
+) -> Result<PersistentUiRuntimeConfig, CliError> {
+    let guard_mode = read_env_trimmed("UNLEASH_GUARD_MODE").unwrap_or_default();
+    if guard_mode != REQUIRED_GUARD_MODE {
+        return Err(CliError::InvalidArgument(format!(
+            "UNLEASH_GUARD_MODE doit valoir `{REQUIRED_GUARD_MODE}` en mode persistent_confined_ui (observé : `{guard_mode}`)"
+        )));
+    }
+
+    let allow_loopback_http_guard =
+        read_env_trimmed("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD").as_deref() == Some("1");
+    let guard_url = read_required_env("UNLEASH_GUARD_URL")?;
+    validate_endpoint_url(&guard_url, "UNLEASH_GUARD_URL", allow_loopback_http_guard)?;
+
+    let c14_relay_url = read_required_env("UNLEASH_C14_RELAY_URL")?;
+    validate_endpoint_url(&c14_relay_url, "UNLEASH_C14_RELAY_URL", false)?;
+
+    let model_profile_id = read_required_env("UNLEASH_MODEL_PROFILE")?;
+    if model_profile_id.len() > 128
+        || model_profile_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CliError::InvalidArgument(String::from(
+            "UNLEASH_MODEL_PROFILE invalide",
+        )));
+    }
+
+    let workspace_id = parse_non_nil_uuid("AIGUARD_WORKSPACE_ID")?;
+    let tenant_id = parse_non_nil_uuid("AIGUARD_TENANT_ID")?;
+    let owner_principal_id = read_required_env("AIGUARD_OWNER_PRINCIPAL_ID")?;
+    if owner_principal_id.len() > 128
+        || owner_principal_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CliError::InvalidArgument(String::from(
+            "AIGUARD_OWNER_PRINCIPAL_ID invalide",
+        )));
+    }
+
+    let proxy_auth_key_file = read_env_trimmed("AIGUARD_PROXY_AUTH_KEY_FILE")
+        .map_or_else(|| PathBuf::from(DEFAULT_PROXY_AUTH_KEY_FILE), PathBuf::from);
+    assert_not_under_claude(&proxy_auth_key_file)?;
+
+    let state_dir = args
+        .state_dir
+        .clone()
+        .or_else(|| read_env_trimmed("UNLEASH_STATE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PERSISTENT_STATE_DIR));
+    assert_not_under_claude(&state_dir)?;
+
+    let port = match args.port {
+        Some(p) => p,
+        None => match read_env_trimmed("UNLEASH_WEB_PORT") {
+            Some(raw) => raw.parse::<u16>().map_err(|_| {
+                CliError::InvalidArgument(format!("UNLEASH_WEB_PORT invalide : `{raw}`"))
+            })?,
+            None => DEFAULT_PERSISTENT_UI_PORT,
+        },
+    };
+    if port != 0 && port < 1024 {
+        return Err(CliError::InvalidArgument(format!(
+            "UNLEASH_WEB_PORT={port} doit être un port non privilégié (>= 1024)"
+        )));
+    }
+    let listen_host = match args.listen_host {
+        Some(ip) => ip,
+        None => match read_env_trimmed("UNLEASH_WEB_LISTEN_HOST") {
+            Some(raw) => raw.parse::<IpAddr>().map_err(|_| {
+                CliError::InvalidArgument(format!("UNLEASH_WEB_LISTEN_HOST invalide : `{raw}`"))
+            })?,
+            None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        },
+    };
+    let listen_addr = SocketAddr::new(listen_host, port);
+
+    let raw_base_path = args
+        .base_path
+        .clone()
+        .or_else(|| read_env_trimmed("UNLEASH_WEB_BASE_PATH"));
+    let base_path = match raw_base_path {
+        Some(raw) => Some(validate_web_base_path(&raw)?),
+        None => None,
+    };
+
+    let return_url = match read_env_trimmed("UNLEASH_RETURN_URL") {
+        Some(raw) => Some(validate_https_return_url(&raw)?),
+        None => None,
+    };
+    let workspace_label = read_env_trimmed("AIGUARD_WORKSPACE_LABEL")
+        .or_else(|| read_env_trimmed("UNLEASH_WORKSPACE_LABEL"));
+
+    let dist_dir = args
+        .dist_dir
+        .clone()
+        .or_else(|| read_env_trimmed("UNLEASH_WEB_DIST_DIR").map(PathBuf::from))
+        .or_else(|| {
+            let oci = PathBuf::from(DEFAULT_OCI_DIST_DIR);
+            if oci.is_dir() {
+                Some(oci)
+            } else {
+                let local = PathBuf::from("apps/gui-renderer/dist");
+                local.is_dir().then_some(local)
+            }
+        });
+    if let Some(ref d) = dist_dir {
+        assert_not_under_claude(d)?;
+    }
+
+    let daemon_bin = match &args.daemon_bin {
+        Some(bin) => bin.clone(),
+        None => match read_env_trimmed("UNLEASH_DAEMON_BIN") {
+            Some(raw) => PathBuf::from(raw),
+            None => sibling_daemon_bin()?,
+        },
+    };
+
+    let mtls_dir = read_env_trimmed("UNLEASH_MTLS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            DEFAULT_MTLS_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_dir())
+        });
+
+    Ok(PersistentUiRuntimeConfig {
+        state_dir,
+        listen_addr,
+        base_path,
+        dist_dir,
+        daemon_bin,
+        guard_url,
+        allow_loopback_http_guard,
+        c14_relay_url,
+        model_profile_id,
+        return_url,
+        workspace_id,
+        tenant_id,
+        owner_principal_id,
+        workspace_label,
+        proxy_auth_key_file,
+        mtls_dir,
+    })
+}
+
+fn read_env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_required_env(name: &str) -> Result<String, CliError> {
+    read_env_trimmed(name).ok_or_else(|| {
+        CliError::InvalidArgument(format!(
+            "variable d'environnement obligatoire absente en mode persistent_confined_ui : {name}"
+        ))
+    })
+}
+
+fn parse_non_nil_uuid(name: &str) -> Result<Uuid, CliError> {
+    let raw = read_required_env(name)?;
+    let parsed = Uuid::parse_str(&raw)
+        .map_err(|_| CliError::InvalidArgument(format!("{name} n'est pas un UUID valide")))?;
+    if parsed.is_nil() {
+        return Err(CliError::InvalidArgument(format!(
+            "{name} ne doit pas être un UUID nul"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn validate_endpoint_url(raw: &str, name: &str, allow_loopback_http: bool) -> Result<(), CliError> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|err| CliError::InvalidArgument(format!("{name} URL invalide : {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CliError::InvalidArgument(format!(
+            "{name} ne doit contenir aucun identifiant (userinfo)"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CliError::InvalidArgument(format!(
+            "{name} ne doit contenir ni query ni fragment"
+        )));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let scheme_ok = parsed.scheme() == "https"
+        || (allow_loopback_http && parsed.scheme() == "http" && is_loopback);
+    if !scheme_ok {
+        return Err(CliError::InvalidArgument(format!(
+            "{name} doit utiliser strictement https://"
+        )));
+    }
+    Ok(())
+}
+
+fn sibling_daemon_bin() -> Result<PathBuf, CliError> {
+    let exe = std::env::current_exe().map_err(|err| {
+        CliError::InvalidArgument(format!(
+            "impossible de localiser le binaire courant : {err}"
+        ))
+    })?;
+    let name = format!("unleashd{}", std::env::consts::EXE_SUFFIX);
+    Ok(exe.with_file_name(name))
+}
+
+fn prepare_confined_state_dirs(state_dir: &Path) -> Result<PathBuf, CliError> {
+    let data_dir = state_dir.join("data");
+    for dir in [
+        state_dir.to_path_buf(),
+        data_dir.clone(),
+        state_dir.join("home"),
+        state_dir.join("config"),
+        state_dir.join("state"),
+    ] {
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CliError::InvalidArgument(format!(
+                "impossible de créer le répertoire d'état {} : {err}",
+                dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    CliError::InvalidArgument(format!(
+                        "chmod 0700 impossible sur {} : {err}",
+                        dir.display()
+                    ))
+                },
+            )?;
+        }
+    }
+    Ok(data_dir)
+}
+
+fn create_ephemeral_rdv_dir() -> Result<PathBuf, CliError> {
+    let base_tmp = read_env_trimmed("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let suffix = Uuid::new_v4().simple().to_string();
+    let rdv = base_tmp.join(format!(
+        "unleash-pui-{}-{}",
+        std::process::id(),
+        suffix.get(..8).unwrap_or(&suffix)
+    ));
+    ensure_private_rendezvous_dir(&rdv)?;
+    Ok(rdv)
+}
+
+fn spawn_confined_daemon(
+    cfg: &PersistentUiRuntimeConfig,
+    data_dir: &Path,
+    rdv_dir: &Path,
+) -> Result<Child, CliError> {
+    if !cfg.daemon_bin.is_file() {
+        return Err(CliError::InvalidArgument(format!(
+            "binaire unleashd introuvable : {}",
+            cfg.daemon_bin.display()
+        )));
+    }
+    let mut cmd = Command::new(&cfg.daemon_bin);
+    cmd.arg("--data-root")
+        .arg(data_dir)
+        .arg("--rendezvous-dir")
+        .arg(rdv_dir)
+        .args(["--foreground", "--ready-json", "--verify-integrity-on-boot"])
+        .env("HOME", cfg.state_dir.join("home"))
+        .env("XDG_CONFIG_HOME", cfg.state_dir.join("config"))
+        .env("XDG_STATE_HOME", cfg.state_dir.join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    if cfg.allow_loopback_http_guard {
+        cmd.env("UNLEASH_ALLOW_LOOPBACK_HTTP_GUARD", "1");
+    }
+    cmd.spawn().map_err(|err| {
+        CliError::InvalidArgument(format!(
+            "impossible de démarrer unleashd ({}) : {err}",
+            cfg.daemon_bin.display()
+        ))
+    })
+}
+
+async fn wait_daemon_ready(child: &mut Child, timeout: Duration) -> Result<PathBuf, CliError> {
+    let stdout = child.stdout.take().ok_or_else(|| {
+        CliError::InvalidArgument(String::from("stdout du daemon unleashd indisponible"))
+    })?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
+        .await
+        .map_err(|_| {
+            CliError::InvalidArgument(format!(
+                "unleashd n'a pas émis --ready-json en {} ms",
+                timeout.as_millis()
+            ))
+        })?
+        .map_err(|err| CliError::InvalidArgument(format!("lecture --ready-json : {err}")))?;
+    if n == 0 {
+        return Err(CliError::InvalidArgument(String::from(
+            "unleashd s'est arrêté avant d'être prêt (vérifier PRAGMA integrity_check / permissions)",
+        )));
+    }
+    let parsed: Value = serde_json::from_str(line.trim())
+        .map_err(|err| CliError::InvalidArgument(format!("ligne --ready-json invalide : {err}")))?;
+    let sock_str = parsed
+        .get("socket_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::InvalidArgument(String::from("socket_path absent dans --ready-json"))
+        })?;
+    // Conserver le flux ouvert sur une tâche de drain discrète afin qu'unleashd n'obtienne jamais EPIPE.
+    tokio::spawn(async move {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).await.ok().unwrap_or(0) > 0 {
+            sink.clear();
+        }
+    });
+    Ok(PathBuf::from(sock_str))
+}
+
+async fn bootstrap_guard_and_c14(
+    socket_path: &Path,
+    cfg: &PersistentUiRuntimeConfig,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let client_cfg = ClientConfig::new(
+        socket_path.to_path_buf(),
+        ClientKind::Cli,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_timeouts(timeout, timeout);
+    let mut client = UnleashClient::connect(client_cfg).await?;
+    ensure_guard_required(&mut client, cfg).await?;
+    ensure_c14_relay_profile(&mut client, cfg).await?;
+    Ok(())
+}
+
+async fn ensure_guard_required(
+    client: &mut UnleashClient,
+    cfg: &PersistentUiRuntimeConfig,
+) -> Result<(), CliError> {
+    let auth_gen = client.hello().authority_generation;
+    let policy_resp = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(Uuid::new_v4()),
+            query_type: String::from("ReadPolicySummary"),
+            project_id: None,
+            payload: Map::new(),
+        })
+        .await?;
+    let current_guard = policy_resp.result.get("guard_config");
+    let current_guard_mode = current_guard
+        .and_then(|g| g.get("guard_mode"))
+        .and_then(Value::as_str);
+    let current_guard_endpoint = current_guard
+        .and_then(|g| g.get("endpoint"))
+        .and_then(Value::as_str);
+    let current_guard_profile = current_guard
+        .and_then(|g| g.get("guard_mapping_profile"))
+        .and_then(Value::as_str);
+    let current_guard_rev = current_guard
+        .and_then(|g| g.get("revision"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let guard_already_aligned = current_guard_mode == Some("guard_required")
+        && current_guard_endpoint == Some(cfg.guard_url.as_str())
+        && current_guard_profile == Some(APPROVAL_V1_MAPPING_PROFILE);
+    if guard_already_aligned {
+        return Ok(());
+    }
+
+    let has_mtls_certs = cfg
+        .mtls_dir
+        .as_ref()
+        .is_some_and(|dir| dir.join("tls.crt").is_file() && dir.join("tls.key").is_file());
+    let transport = if cfg.guard_url.starts_with("http://") {
+        "http"
+    } else if has_mtls_certs {
+        "https_mtls"
+    } else {
+        "https_tls"
+    };
+    let mut guard_payload = Map::new();
+    guard_payload.insert(
+        String::from("config"),
+        json!({
+            "config_id": "default",
+            "guard_mode": "guard_required",
+            "endpoint": cfg.guard_url,
+            "transport": transport,
+            "secret_ref_id": null,
+            "evaluate_timeout_ms": 5000,
+            "health_check_interval_s": 30,
+            "decision_cache_max_age_s": 0,
+            "fallback_policy_ref": null,
+            "guard_mapping_profile": APPROVAL_V1_MAPPING_PROFILE,
+            "reason": "persistent_confined_ui mandatory GuardPort v1.1 (fail-closed)"
+        }),
+    );
+    let receipt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(Uuid::new_v4()),
+            command_id: CommandId::from_uuid(Uuid::new_v4()),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            command_type: String::from("ConfigureGuard"),
+            project_id: None,
+            aggregate_id: auth_gen.as_uuid(),
+            expected_revision: Revision::new(current_guard_rev),
+            payload: guard_payload,
+        })
+        .await?;
+    if !matches!(
+        receipt.state,
+        unleash_protocol::ReceiptState::Accepted | unleash_protocol::ReceiptState::Completed
+    ) {
+        return Err(CliError::InvalidArgument(format!(
+            "ConfigureGuard refusé en mode persistent_confined_ui : {:?}",
+            receipt.state
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_c14_relay_profile(
+    client: &mut UnleashClient,
+    cfg: &PersistentUiRuntimeConfig,
+) -> Result<(), CliError> {
+    let auth_gen = client.hello().authority_generation;
+    let list_resp = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(Uuid::new_v4()),
+            query_type: String::from("ListProviderProfiles"),
+            project_id: None,
+            payload: Map::new(),
+        })
+        .await?;
+    let existing_items = list_resp
+        .result
+        .get("profiles")
+        .or_else(|| list_resp.result.get("items"))
+        .and_then(Value::as_array);
+    let c14_already_present = existing_items.is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("provider_kind").and_then(Value::as_str) == Some("aifm_relay")
+                && item.get("endpoint").and_then(Value::as_str) == Some(cfg.c14_relay_url.as_str())
+                && item.get("model").and_then(Value::as_str) == Some(cfg.model_profile_id.as_str())
+        })
+    });
+    if c14_already_present {
+        return Ok(());
+    }
+
+    let mut payload = Map::new();
+    payload.insert("provider_kind".into(), json!("aifm_relay"));
+    payload.insert(
+        "dialect".into(),
+        json!({ "kind": "openai_chat_completions", "version": 1 }),
+    );
+    payload.insert("placement_class".into(), json!("self_hosted_private"));
+    payload.insert("endpoint".into(), json!(cfg.c14_relay_url));
+    payload.insert("model".into(), json!(cfg.model_profile_id));
+    payload.insert("locality".into(), json!("approved_remote"));
+    payload.insert("server_management".into(), json!("user_managed"));
+    payload.insert("auth".into(), json!({ "kind": "none" }));
+    payload.insert(
+        "limits".into(),
+        json!({
+            "max_inflight": 4,
+            "connect_timeout_ms": 2000,
+            "queue_timeout_ms": 1000,
+            "load_timeout_ms": 5000,
+            "first_token_timeout_ms": 10000,
+            "generation_timeout_ms": 60000
+        }),
+    );
+    payload.insert("declared_capabilities".into(), json!(["text"]));
+    payload.insert("pricing".into(), json!({ "kind": "none_local" }));
+    if let Some(ref mtls_dir) = cfg.mtls_dir {
+        let ca = mtls_dir.join("ca.crt");
+        let cert = mtls_dir.join("tls.crt");
+        let key = mtls_dir.join("tls.key");
+        let mut tls_obj = Map::new();
+        if ca.is_file() {
+            tls_obj.insert("ca_cert_path".into(), json!(ca.to_string_lossy()));
+        }
+        if cert.is_file() && key.is_file() {
+            tls_obj.insert("client_cert_path".into(), json!(cert.to_string_lossy()));
+            tls_obj.insert("client_key_path".into(), json!(key.to_string_lossy()));
+        }
+        if !tls_obj.is_empty() {
+            payload.insert("tls".into(), Value::Object(tls_obj));
+        }
+    }
+    let receipt = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(Uuid::new_v4()),
+            command_id: CommandId::from_uuid(Uuid::new_v4()),
+            authority_generation: auth_gen,
+            actor_ref: None,
+            command_type: String::from("SetProviderProfile"),
+            project_id: None,
+            aggregate_id: Uuid::new_v4(),
+            expected_revision: Revision::new(0),
+            payload,
+        })
+        .await?;
+    if !matches!(
+        receipt.state,
+        unleash_protocol::ReceiptState::Accepted | unleash_protocol::ReceiptState::Completed
+    ) {
+        return Err(CliError::InvalidArgument(format!(
+            "SetProviderProfile C14 refusé en mode persistent_confined_ui : {:?}",
+            receipt.state
+        )));
+    }
+    Ok(())
+}
+
+async fn stop_daemon_gracefully(socket_path: &Path, child: &mut Child) {
+    let stop_timeout = Duration::from_millis(1_500);
+    let client_cfg = ClientConfig::new(
+        socket_path.to_path_buf(),
+        ClientKind::Cli,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_timeouts(stop_timeout, stop_timeout);
+    if let Ok(mut client) = UnleashClient::connect(client_cfg).await {
+        let auth_gen = client.hello().authority_generation;
+        let daemon_rev = client
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_uuid(Uuid::new_v4()),
+                query_type: String::from("GetDaemonStatus"),
+                project_id: None,
+                payload: Map::new(),
+            })
+            .await
+            .ok()
+            .and_then(|resp| resp.result.get("revision").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let mut stop_payload = Map::new();
+        stop_payload.insert(
+            String::from("reason"),
+            Value::String(String::from("persistent_confined_ui SIGTERM pause")),
+        );
+        stop_payload.insert(String::from("drain_timeout_ms"), Value::from(1_500_u64));
+        let _ = client
+            .send_command(&CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_uuid(Uuid::new_v4()),
+                command_id: CommandId::from_uuid(Uuid::new_v4()),
+                authority_generation: auth_gen,
+                actor_ref: None,
+                command_type: String::from("StopDaemon"),
+                project_id: None,
+                aggregate_id: auth_gen.as_uuid(),
+                expected_revision: Revision::new(daemon_rev),
+                payload: stop_payload,
+            })
+            .await;
+    }
+    terminate_child_gracefully(child).await;
+}
+
+async fn terminate_child_gracefully(child: &mut Child) {
+    if tokio::time::timeout(Duration::from_millis(2_200), child.wait())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_secret_env_rejects_llm_api_keys_and_accepts_aiguard_vars() {
+        let ok_vars = vec![
+            ("UNLEASH_MODE", "persistent_confined_ui"),
+            ("UNLEASH_GUARD_MODE", "required_fail_closed"),
+            (
+                "AIGUARD_PROXY_AUTH_KEY_FILE",
+                "/run/secrets/ui-proxy-hmac.key",
+            ),
+            ("OPENAI_API_KEY", ""),
+        ];
+        assert!(enforce_zero_secret_env(ok_vars).is_ok());
+
+        for bad_name in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "CUSTOM_PROVIDER_API_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            let err = enforce_zero_secret_env(vec![(bad_name, "sk-forbidden-value")])
+                .expect_err("secret env var must be refused");
+            assert!(
+                err.to_string().contains("Zero-Secret"),
+                "expected Zero-Secret error for {bad_name}, got: {err}"
+            );
+        }
+    }
+}

@@ -41,7 +41,25 @@ impl StaticAssets {
     ///
     /// # Errors
     /// Retourne [`HttpApiError`] (`400` ou `403` sur traversée, `404` si absent ou hors dist).
+    #[cfg(test)]
     pub(crate) fn resolve(&self, raw_path: &str) -> Result<StaticAssetResponse, HttpApiError> {
+        self.resolve_with_base_path(raw_path, None)
+    }
+
+    /// Résout un chemin URI HTTP avec prise en charge d'un préfixe inverse-proxy `base_path`
+    /// (ex. `/ui-proxy/workspaces/<uuid>`).
+    ///
+    /// Pour `index.html`, lorsque `base_path` est défini, injecte `<meta name="unleash-base-path">`
+    /// et réécrit les URLs d'assets/favicons afin de rester 100 % compatible avec `base-uri 'none'`
+    /// et `script-src 'self'` (zéro balise `<base>`, zéro script inline).
+    ///
+    /// # Errors
+    /// Retourne [`HttpApiError`] (`400` ou `403` sur traversée, `404` si absent ou hors dist).
+    pub(crate) fn resolve_with_base_path(
+        &self,
+        raw_path: &str,
+        base_path: Option<&str>,
+    ) -> Result<StaticAssetResponse, HttpApiError> {
         let Some(root) = &self.canonical_root else {
             return Err(HttpApiError::not_found(
                 "Assets statiques indisponibles (dist_dir non configuré).",
@@ -52,7 +70,9 @@ impl StaticAssets {
 
         let trimmed = raw_path.trim_start_matches('/');
         if trimmed.is_empty() {
-            return read_confined_asset(root, Path::new("index.html"), false);
+            let mut resp = read_confined_asset(root, Path::new("index.html"), false)?;
+            apply_base_path_to_html(&mut resp, base_path);
+            return Ok(resp);
         }
 
         let rel = Path::new(trimmed);
@@ -72,16 +92,45 @@ impl StaticAssets {
         let candidate = root.join(rel);
         if candidate.is_file() {
             let is_immutable = trimmed.starts_with("assets/");
-            return read_confined_asset(root, rel, is_immutable);
+            let mut resp = read_confined_asset(root, rel, is_immutable)?;
+            if resp.content_type.starts_with("text/html") {
+                apply_base_path_to_html(&mut resp, base_path);
+            }
+            return Ok(resp);
         }
 
         // Fallback SPA contrôlé uniquement hors `/api/*` et sans extension de fichier.
         if !trimmed.starts_with("api/") && trimmed != "api" && !has_file_extension(trimmed) {
-            return read_confined_asset(root, Path::new("index.html"), false);
+            let mut resp = read_confined_asset(root, Path::new("index.html"), false)?;
+            apply_base_path_to_html(&mut resp, base_path);
+            return Ok(resp);
         }
 
         Err(HttpApiError::not_found("Ressource statique introuvable."))
     }
+}
+
+fn apply_base_path_to_html(resp: &mut StaticAssetResponse, base_path: Option<&str>) {
+    let Some(prefix) = base_path.filter(|p| !p.is_empty() && *p != "/") else {
+        return;
+    };
+    let Ok(html) = String::from_utf8(resp.bytes.clone()) else {
+        return;
+    };
+    let rewritten = html
+        .replace("src=\"/assets/", &format!("src=\"{prefix}/assets/"))
+        .replace("href=\"/assets/", &format!("href=\"{prefix}/assets/"))
+        .replace("src=\"./assets/", &format!("src=\"{prefix}/assets/"))
+        .replace("href=\"./assets/", &format!("href=\"{prefix}/assets/"))
+        .replace("href=\"./favicon.", &format!("href=\"{prefix}/favicon."))
+        .replace("href=\"/favicon.", &format!("href=\"{prefix}/favicon."));
+    let meta_tag = format!("    <meta name=\"unleash-base-path\" content=\"{prefix}\" />\n");
+    let with_meta = if rewritten.contains("</head>") {
+        rewritten.replacen("</head>", &format!("{meta_tag}</head>"), 1)
+    } else {
+        rewritten
+    };
+    resp.bytes = with_meta.into_bytes();
 }
 
 fn validate_raw_asset_uri_path(raw_path: &str) -> Result<(), HttpApiError> {

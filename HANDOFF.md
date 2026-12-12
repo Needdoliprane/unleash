@@ -4,14 +4,47 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T02:33:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T03:35:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (`main` intouché)
-- **SHA Git de départ (`g0035-claude-audit-remediation`)** : `56949026`
-- **SHA Git courant** : `b1c6bc25` (+ alignement overlays K8s DEV/QA `sha-b1c6bc25@sha256:97c47037…` & clôture `g0035`)
-- **État `git status`** : propre après commit/push final sur `dev` (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **Branche active** : `goal/g0036-persistent-confined-ui` (créée depuis `dev@ea3021d1`, `main` intouché)
+- **SHA Git de départ (`g0036-persistent-confined-ui`)** : `ea3021d1`
+- **SHA Git courant** : `ea3021d1` (+ Lots 1, 2, 3 & gates locales Lot 4 DONE — prêt pour intégration `dev` + CI OCI)
+- **État `git status`** : travaux `g0036` prêts au commit (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0ab. **`2026-12-12T03:35:00+01:00` — `[DONE]` Lot 3 & Qualification locale complète Lot 4 (`g0036-persistent-confined-ui`) — `[EN COURS]` Intégration `dev`, CI OCI `dolicorp/unleash` & miroir Harbor DEV** :
+     - **Lot 3 (`[DONE]`)** — `apps/gui-renderer` :
+       - `src/ipc/webBridge.ts` : `WebAuthMode` inclut `"persistent_confined_ui"`, `PersistentWorkspaceStatus` aligné 1:1 avec `crates/unleash-web/src/auth/mod.rs` (`return_url` filtrée strictement `https://`), `sanitizeWebBasePath()` / `readWebBasePath()` lisant `<meta name="unleash-base-path">` pour préfixer automatiquement 100 % des appels API et flux SSE (`createWebTransportAdapter`).
+       - `src/components/PersistentWorkspaceBanner.tsx` + `src/styles/app.css` + `src/App.tsx` + `src/components/TopBar.tsx` + `src/components/RemoteAuthGate.tsx` + `src/components/ui/{HumanUserChip,humanIdentity}.*` + `src/components/wizards/RemoteAccessWizard.tsx` : bandeau « Workspace persistant · Confiné par AI-Guard · Modèles via AIFM », nom humain du workspace, pilules `GuardPort v1.1 actif` & `Relais AIFM C14 · <model>`, lien `Retour vers Hector / AIFM` (`https://`, `rel="noopener noreferrer"`), suppression du bouton logout autonome en mode `persistent_confined_ui`.
+       - `src/components/ProviderProfilesPanel.tsx` & `src/spaces/settings/NativeSecretsSettings.tsx` : masquage propre des formulaires/wizards de clés API locales lorsque `allowLocalApiKeys === false` avec encart clair « Modèles gérés par votre organisation via AIFM ».
+       - **Preuves Frontend** : `pnpm run format:check` **OK**, `pnpm run typecheck` **0 erreur**, `pnpm run lint` (`--max-warnings 0`) **0 erreur / 0 warning**, `pnpm run test` (**`67/67 suites, 545/545 tests PASS`**, incluant `persistentConfinedUi.test.tsx`), `pnpm run build` (**4.90s**).
+     - **Qualification Playwright réelle (`[DONE]`)** — `apps/gui-renderer/e2e/persistent-confined-ui.spec.ts` contre vrais binaires `unleash` + `unleashd` + `apps/gui-renderer/dist` derrière un reverse-proxy reproduisant exactement `ai-guard/src/api/ui_proxy.rs` (préfixe `/ui-proxy/workspaces/<uuid>`, HMAC `aiguard.ui_proxy.identity.v1\0`, strip `Cookie`/`Set-Cookie`, CSP `base-uri 'none'; script-src 'self'`) : **`1 passed (3.2s)`** (**0 HTTP >= 400**, **0 404**, **0 erreur console**, **0 violation CSP**, **0 balise `<base>`**, SSE actif sous préfixe, masquage clés locales + profil C14 visible, projet créé + survie `SIGTERM` pause `< 3 s` exit `0` + resume + rechargement navigateur).
+     - **Portes workspace complètes (`[DONE]`)** :
+       - `cargo fmt --all -- --check` **OK**,
+       - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` **0 warning**,
+       - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` **0 warning**,
+       - `cargo deny check` (**advisories ok, bans ok, licenses ok, sources ok** — zéro nouvelle dépendance externe),
+       - `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test -p unleash-web -p unleash-gui-core -p unleash-gui -p unleash-store -p unleash-cli -p unleash-daemon --all-features --locked -- --test-threads=4` (**`184 suites, 1 335 passed, 0 failed, 101 ignored`** + doctests **OK**),
+       - `python3 -B -m unittest tools/test_container_hardening.py tools/test_k8s_persistence.py tools/test_docs_and_examples.py -v` (**`20/20 OK`**),
+       - `python3 -B tools/generate_sbom.py --check-spdx` (**`1264/1264, missing: 0`**) & `--check` (**OK**).
+     - **Étape suivante (`[EN COURS]`)** : commit sur `goal/g0036-persistent-confined-ui`, merge `--no-ff` sur `dev`, push `origin/dev`, suivi CI `ci.yml` + `container-image.yml` (`docker.io/dolicorp/unleash:sha-<short>@sha256:...` + Docker Scout `0C/0H fixable`) et miroir Harbor DEV.
+
+0aa. **`2026-12-12T03:02:30+01:00` — `[DONE]` Lots 1 & 2 Mandat 42 (`g0036-persistent-confined-ui`) & `[EN COURS]` Lot 3 (`apps/gui-renderer`)** :
+     - **Lot 1 (`[DONE]`)** — `unleash-web` (`AuthMode::PersistentConfinedUi`, `auth/aiguard_proxy.rs`, `config.rs`, `assets.rs`, `security.rs`, `server.rs`), `unleash-gui-core/src/state.rs`, `unleash-daemon/src/auth.rs` :
+       - Vérification HMAC-SHA256 temps constant `aiguard.ui_proxy.identity.v1\0` (`401` sans signature / signature invalide / horodatage expiré, `403` mauvais `owner_principal_id` / `tenant_id` / `workspace_id`), CSRF stateless par boot (`X-Unleash-CSRF`, compatible suppression `Cookie`/`Set-Cookie` par `ai-guard`), imputation acteur `aiguard:<owner>` (`AUD-UNL-022`), préfixe `UNLEASH_WEB_BASE_PATH` (support chemins préfixés ET dépouillés), injection `<meta name="unleash-base-path">` + réécriture assets sans balise `<base>` (compatibilité CSP `base-uri 'none'`).
+       - **Preuves** : `cargo clippy -p unleash-web --all-targets --all-features --locked -- -D warnings` (**0 warning**), `cargo test -p unleash-web --all-features --locked -- --test-threads=4` (**43/43 PASS** dont `persistent_confined_ui`), `cargo test -p unleash-gui-core --all-features --locked -- --test-threads=4` (**11/11 PASS**).
+     - **Lot 2 (`[DONE]`)** — `unleash-store/src/persist_sync.rs`, `unleash-daemon/src/main.rs` (`--verify-integrity-on-boot`), `unleash-cli/src/{persistent_ui,lib,main}.rs` (`worker persistent-ui` + `auto-entrypoint`), `deploy/k8s/Dockerfile` (`CMD ["auto-entrypoint"]`) :
+       - Contrôle pré-vol Zero-Secret (`OPENAI_API_KEY`, etc. refusés avant boot) & GuardPort obligatoire (`UNLEASH_GUARD_MODE=required_fail_closed`, refus `guard_optional`), initialisation `0700` de `/workspace/.unleash-state` + `PRAGMA integrity_check` fail-closed au boot, configuration idempotente `ConfigureGuard` (`guard_required` + `unleash.guard_mapping.approval_v1`) et `SetProviderProfile` (`aifm_relay` Zero-Secret), arrêt gracieux `SIGTERM` (`StopDaemon` + checkpoint WAL + exit `0`).
+       - **Preuves** : `cargo clippy -p unleash-store -p unleash-daemon -p unleash-cli --all-targets --all-features --locked -- -D warnings` (**0 warning**), `cargo test -p unleash-cli --lib persistent_ui --locked` (**1/1 PASS**), `cargo test -p unleash-cli --test persistent_ui_lifecycle --locked -- --nocapture` (**1/1 PASS en 1.97s** : refus `OPENAI_API_KEY`, refus `guard_optional`, `0700`, `guard_required` + `approval_v1`, `aifm_relay`, `CreateProject` imputé `aiguard:alice-ent-a` + `/workspace/tache-x.txt`, `SIGTERM` pause en **92 ms** / **50 ms** exit `0`, resume `PRAGMA integrity_check` `existing_db_verified=true` + persistance totale, refus fail-closed DB corrompue), `python3 -B -m unittest tools/test_container_hardening.py -v` (**11/11 OK**).
+     - **Lot 3 (`[EN COURS]`)** — `apps/gui-renderer` : `readWebBasePath()` / `sanitizeWebBasePath()` + `persistent_workspace` dans `webBridge.ts`, `PersistentWorkspaceBanner.tsx`, masquage des clés API locales dans `ProviderProfilesPanel.tsx` & `NativeSecretsSettings.tsx`, tests `persistentConfinedUi.test.tsx` en cours de validation (`typecheck`/`lint`/`vitest`/`build`).
+
+0z. **`2026-12-12T02:42:00+01:00` — `[EN COURS]` Démarrage Mandat 42 (`g0036-persistent-confined-ui`) — Lot 1 (`unleash-web` mode `persistent_confined_ui`, HMAC `x-aiguard-*`, préfixe `UNLEASH_WEB_BASE_PATH`)** :
+    - Reconnaissance en lecture seule du contrat canonique `aifm.persistent-workspace.v1` livré dans `ai-guard` (`src/api/ui_proxy.rs`, `src/aifm/persistent_workspaces.rs`) et des mandats coordonnés `41`/`43`/`44` (`ovtp-ops/mandates/backlog-features/`) :
+      - Signature HMAC-SHA256 `aiguard.ui_proxy.identity.v1\0` sur `(tenant_id, owner_principal_id, owner_display_name, workspace_id, generation, ts_unix)` via clé hexadécimale `0400` dans `AIGUARD_PROXY_AUTH_KEY_FILE=/run/secrets/ui-proxy-hmac.key`.
+      - En-têtes injectés `x-aiguard-{tenant-id,owner-principal,owner-display-name,workspace-id,generation,auth-ts,auth-sig}` ; `ai-guard` retire `Cookie`/`Set-Cookie` et applique `base-uri 'none'; script-src 'self'` (d'où CSRF sans cookie + `<meta name="unleash-base-path">` + réécriture directe des assets dans `index.html`, sans balise `<base>`).
+      - Variables d'environnement Zero-Secret exactes (`UNLEASH_MODE=persistent_confined_ui`, `UNLEASH_WEB_BASE_PATH`, `UNLEASH_WEB_PORT`, `UNLEASH_STATE_DIR=/workspace/.unleash-state`, `UNLEASH_GUARD_URL`, `UNLEASH_GUARD_MODE=required_fail_closed`, `UNLEASH_C14_RELAY_URL`, `UNLEASH_MODEL_PROFILE`, `UNLEASH_RETURN_URL`, `AIGUARD_{WORKSPACE_ID,TENANT_ID,OWNER_PRINCIPAL_ID,PROXY_AUTH_KEY_FILE}`).
+    - Branche locale `goal/g0036-persistent-confined-ui` créée depuis `dev@ea3021d1`, fiche `.claude/state/goals/g0036-persistent-confined-ui/goal.md` initialisée. Démarrage immédiat du Lot 1 (TDD RED → GREEN).
 
 0y. **`2026-12-12T02:33:00+01:00` — `[DONE]` Clôture Mandat 33 (`g0035-claude-audit-remediation`) — Publication OCI `sha-b1c6bc25` & Qualification Live K8s DEV + QA (incluant Hard-Kill SQLite)** :
     - **CI `container-image` (`48911218872` sur `dev@b1c6bc25`)** : **SUCCESS (`12m22s`)**, index OCI immuable `linux/amd64` + SBOM + SLSA `mode=max` publié sur Docker Hub public (`docker.io/dolicorp/unleash:sha-b1c6bc25@sha256:97c47037e1ac7e72a00418b695b45ff213461adc8dcea8f702b30bff3c92dbfd`) et GHCR (`ghcr.io/needdoliprane/unleash:sha-b1c6bc25@sha256:97c47037…`), Docker Scout **`0C 1H 1M 53L` (`0 Critical / 0 High fixable`, PASS)**.

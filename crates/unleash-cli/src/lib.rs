@@ -38,6 +38,7 @@ use uuid::Uuid;
 pub mod configuration;
 pub mod conversation;
 pub mod dev_seed;
+pub mod persistent_ui;
 pub mod provider;
 pub mod terminal;
 pub mod update;
@@ -275,6 +276,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: web::WebCommand,
     },
+    /// Point d'entrée OCI interne : bascule vers `worker persistent-ui` si `UNLEASH_MODE=persistent_confined_ui`.
+    #[command(hide = true)]
+    AutoEntrypoint,
 }
 
 /// Sous-commandes `unleash worker`.
@@ -294,6 +298,8 @@ pub enum WorkerCommand {
     LlmRelay(WorkerLlmRelayArgs),
     /// Pipeline batch par shards ADR-26 (`/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
     Batch(WorkerBatchArgs),
+    /// Superviseur Zero-Config `unleashd` + `unleash-web` confiné pour `ai-guard` (`Mandat 42`).
+    PersistentUi(persistent_ui::WorkerPersistentUiArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -471,6 +477,16 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Web { action } => {
             return web::run_web_command(action, cli.socket.as_deref(), timeout).await;
         }
+        Commands::AutoEntrypoint => {
+            if persistent_ui::is_persistent_confined_ui_env_enabled() {
+                return Box::pin(persistent_ui::run_persistent_ui(
+                    &persistent_ui::WorkerPersistentUiArgs::default(),
+                    timeout,
+                ))
+                .await;
+            }
+            return Ok(json!({ "status": "help_requested" }));
+        }
         Commands::Provider {
             action: ProviderCommand::Presets,
         } => {
@@ -536,6 +552,9 @@ async fn run_worker_command(
         WorkerCommand::Pair(args) => worker_bootstrap::run_pair(args, socket).await,
         WorkerCommand::LlmRelay(args) => worker_bootstrap::run_llm_relay(args, socket).await,
         WorkerCommand::Batch(args) => worker_bootstrap::run_batch(args, socket).await,
+        WorkerCommand::PersistentUi(args) => {
+            Box::pin(persistent_ui::run_persistent_ui(args, timeout)).await
+        }
     }
 }
 
@@ -614,11 +633,12 @@ async fn dispatch_connected_command(
         Commands::Mission { action } => run_mission_command(client, action).await,
         Commands::Daemon { action } => run_daemon_command(client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
-        // L'amorçage, les mises à jour, le bootstrap worker et l'hôte Web sont dispatchés avant connexion.
+        // L'amorçage, les mises à jour, le bootstrap worker, l'hôte Web et auto-entrypoint sont dispatchés avant connexion.
         Commands::Dev { .. }
         | Commands::Update { .. }
         | Commands::Worker { .. }
-        | Commands::Web { .. } => Err(CliError::InvalidArgument(String::from(
+        | Commands::Web { .. }
+        | Commands::AutoEntrypoint => Err(CliError::InvalidArgument(String::from(
             "sous-commande hors ligne inattendue",
         ))),
     }

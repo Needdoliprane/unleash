@@ -30,15 +30,19 @@ pub mod server;
 pub mod session;
 pub mod sse;
 
-pub use auth::{AuthRuntime, WebAuthStatus, WebCapabilities, WebLoginPayload, WebLogoutResult};
+pub use auth::{
+    AuthRuntime, PersistentWorkspaceStatus, WebAuthStatus, WebCapabilities, WebLoginPayload,
+    WebLogoutResult,
+};
 pub use config::{
-    AuthMode, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_CONCURRENT_SSE_GLOBAL,
-    DEFAULT_MAX_CONCURRENT_SSE_PER_SESSION, DEFAULT_ONE_TIME_CODE_TTL_SECS,
-    DEFAULT_SESSION_IDLE_TIMEOUT_SECS, DEFAULT_SESSION_TTL_SECS, LoadedTlsMaterial,
-    MAX_CONFIG_FILE_BYTES, MAX_PUBLIC_PEM_FILE_BYTES, MAX_SECRET_FILE_BYTES, NormalizedOrigin,
-    OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig, TrustedProxyConfig, ValidatedConfig,
-    WebAuthConfig, WebConfig, WebConfigFile, WebTlsConfig, read_confined_secret_bytes,
-    read_confined_secret_string,
+    AuthMode, DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS, DEFAULT_LISTEN_ADDR,
+    DEFAULT_MAX_CONCURRENT_SSE_GLOBAL, DEFAULT_MAX_CONCURRENT_SSE_PER_SESSION,
+    DEFAULT_ONE_TIME_CODE_TTL_SECS, DEFAULT_SESSION_IDLE_TIMEOUT_SECS, DEFAULT_SESSION_TTL_SECS,
+    LoadedTlsMaterial, MAX_CONFIG_FILE_BYTES, MAX_PUBLIC_PEM_FILE_BYTES, MAX_SECRET_FILE_BYTES,
+    NormalizedOrigin, OidcAuthConfig, OneTimeCodeConfig, PasswordAuthConfig,
+    PersistentConfinedUiConfig, TrustedProxyConfig, ValidatedConfig, WebAuthConfig, WebConfig,
+    WebConfigFile, WebTlsConfig, read_confined_secret_bytes, read_confined_secret_string,
+    validate_https_return_url, validate_web_base_path,
 };
 pub use error::WebError;
 pub use secrets::{
