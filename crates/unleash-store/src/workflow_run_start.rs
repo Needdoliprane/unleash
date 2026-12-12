@@ -654,9 +654,17 @@ fn record_mechanical_start(
             now.as_i64(),
         ],
     )?;
-    let step_due = match mech.timeout_seconds {
-        Some(action_secs) => deadline(now, start.entry.max_duration_seconds.min(action_secs))?,
-        None => due,
+    // For a non-loop mechanical step, arm `step_timeout` at `min(run_deadline, action_timeout)`
+    // so an action with a shorter budget than the run expires on its own timeout.
+    // For a `for_each` loop, `action.timeout_seconds` applies per item rather than across
+    // all iterations, so the loop step itself is bounded by `run_deadline` (`due`).
+    let step_due = if mech.has_for_each {
+        due
+    } else {
+        match mech.timeout_seconds {
+            Some(action_secs) => deadline(now, start.entry.max_duration_seconds.min(action_secs))?,
+            None => due,
+        }
     };
     arm_timer(tx, config, id, None, "run_deadline", due)?;
     arm_timer(tx, config, id, Some(step_id), "step_timeout", step_due)?;

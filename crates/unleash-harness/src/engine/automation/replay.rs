@@ -1098,6 +1098,7 @@ enum ExecutionFrame {
     },
     AfterBatch {
         summary: BatchSummary,
+        batch_key_digest: Sha256Digest,
         is_composite_after: bool,
         nested_suffix: String,
     },
@@ -1129,10 +1130,12 @@ impl ExecutionFrame {
             },
             Self::AfterBatch {
                 summary,
+                batch_key_digest,
                 is_composite_after,
                 nested_suffix,
             } => Self::AfterBatch {
                 summary: summary.clone(),
+                batch_key_digest: *batch_key_digest,
                 is_composite_after: *is_composite_after,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
             },
@@ -1149,13 +1152,10 @@ impl ExecutionFrame {
                 ..
             } => format!("{wf_id}:{leaf_id}:{item_digest}:{occurrence}{nested_suffix}"),
             Self::AfterBatch {
-                summary,
+                batch_key_digest,
                 nested_suffix,
                 ..
-            } => format!(
-                "{wf_id}:{leaf_id}:batch:{}{nested_suffix}",
-                summary.item_results_digest
-            ),
+            } => format!("{wf_id}:{leaf_id}:batch:{batch_key_digest}{nested_suffix}"),
         }
     }
 }
@@ -1613,6 +1613,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let start_index = ctx.batch_idx * ctx.batch_size;
         let end_exclusive = start_index + chunk.len();
         let mut batch_digests = Vec::with_capacity(chunk.len());
+        let mut batch_input_digests = Vec::with_capacity(chunk.len());
 
         for (offset, (item, (item_digest, occ))) in chunk.iter().zip(meta_chunk.iter()).enumerate()
         {
@@ -1646,9 +1647,11 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             if ctx.is_top_level {
                 self.total_completed = self.total_completed.saturating_add(1);
             }
+            batch_input_digests.push(canonical_jcs_digest(&(item_index, item))?);
             batch_digests.push(canonical_jcs_digest(&(item_index, item, &step_out))?);
         }
 
+        let batch_key_digest = canonical_jcs_digest(&batch_input_digests)?;
         let summary = BatchSummary {
             start_index,
             end_exclusive,
@@ -1672,6 +1675,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             );
             let after_frame = ExecutionFrame::AfterBatch {
                 summary: summary.clone(),
+                batch_key_digest,
                 is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
                 nested_suffix: ctx.parent_nested_suffix.to_owned(),
             };

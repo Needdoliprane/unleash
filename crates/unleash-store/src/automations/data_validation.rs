@@ -156,6 +156,8 @@ struct CsvValidationChecks {
     _normalized_digest: unleash_domain::Sha256Digest,
     #[serde(rename = "parameters")]
     _parameters: Option<Map<String, Value>>,
+    #[serde(default, rename = "row_id_column")]
+    _row_id_column: Option<String>,
 }
 
 fn retained_report_projection(

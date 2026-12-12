@@ -112,10 +112,14 @@ OVPT Unleash (open source, licence `Apache-2.0`) suit l'architecture 2 niveaux v
      kubectl --context dev -n unleash get pods,pvc,certificate,ingressroute
    ```
 
-4. Qualifier de bout en bout (TLS strict, OIDC PKCE S256, RBAC fail-closed, API/SQLite NFS, SSE, logout, zéro fuite de secret) :
+4. Qualifier de bout en bout (TLS strict, OIDC PKCE S256, RBAC fail-closed, API/SQLite NFS, SSE, logout, survie au hard-kill, zéro fuite de secret) :
 
    ```bash
-   python3 -B tools/e2e/verify_k8s_unleash.py --env dev
+   python3 -B tools/e2e/verify_k8s_unleash.py --env dev \
+     --expected-digest sha256:<digest-oci-index>
+   # Optionnel : contrôle témoin séparé avant/après perte de pod
+   # python3 -B tools/e2e/verify_k8s_unleash.py --env dev --snapshot-project witness
+   # python3 -B tools/e2e/verify_k8s_unleash.py --env dev --snapshot-project witness --after-pod-loss
    ```
 
 ## 5. Promotion par digest immuable DEV → QA (`--context qa`, Docker Hub public `dolicorp/unleash`)
@@ -152,7 +156,8 @@ On promeut uniquement l'artefact qualifié en DEV — **jamais** les secrets, ni
 4. Qualifier QA et contrôler la parité de digest + l'isolation des sessions entre DEV et QA :
 
    ```bash
-   python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev
+   python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev \
+     --expected-digest sha256:<digest-oci-index>
    ```
 
 5. En cas d'incident sur QA, retour arrière immédiat sur la révision précédente :

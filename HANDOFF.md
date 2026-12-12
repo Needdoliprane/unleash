@@ -4,21 +4,42 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T19:57:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T20:47:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, Lot 1 `01d67814`, Lot 2 `89a16fd1`, Lot 3 prêt au commit ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
+- **Branche active** : `dev` (intégration de `fix/astra63-p1-remediation` — Lots 1 à 4 `[DONE]` localement ; `main@b760ba0a` retenue en **NO GO** tant que CI `ci.yml` + `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`) + recette K8s DEV/QA sur le nouveau digest OCI ne sont pas 100 % PASS)
 - **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
-- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
-- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lots 1, 2, 3 `[DONE]`, démarrage Lot 4 Qualification Globale (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — à promouvoir vers le digest du nouveau HEAD `dev` après CI verte)
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 11 — 100 % des portes locales & E2E verts, intégration sur `dev`, en attente des pipelines GitHub Actions (`ci.yml` + `container-image.yml`) avant miroir Harbor DEV, déploiement/recette K8s DEV+QA et promotion conditionnelle `main` (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
 
 ### Runs CI / Pipelines asynchrones
-- `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `EN ATTENTE CI` (polling passif stoppé conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 11) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `DONE` (`completed / success`).
 - `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
 - `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
 
 ## 2. Journal chronologique des actions
 
-0ar. **`2026-12-12T19:57:00+01:00` — `[DONE]` Lot 3 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 4 (Qualification Globale Locale + Sync Dossier + Merge `dev`)** :
+0as. **`2026-12-12T20:47:00+01:00` — `[DONE]` Lot 4 Qualification Globale Locale + Alignements Régression + Sync Docs/Dossier (`g0039-astra63-p1-remediation`) ; `[EN ATTENTE CI]` Pipelines `dev` → K8s DEV/QA → Promotion conditionnelle `main`** :
+     - **3 régressions de compatibilité détectées et résolues lors du sweep complet `--workspace --all-features`** :
+       1. `crates/unleash-store/src/automations/data_validation.rs` : ajout du champ optionnel `#[serde(default, rename = "row_id_column")]` dans `CsvValidationChecks` (`deny_unknown_fields` préservé) → `t_v1_ipc_3b_c` **`10/10 PASS`**.
+       2. `crates/unleash-harness/src/engine/automation/replay.rs` : séparation propre entre `batch_key_digest` (entrées du lot, stable à travers crash/pause/reprise pour `ExecutionFrame::item_barrier_key`) et `BatchSummary.item_results_digest` (sorties observées `(item_index, item, &step_out)`) → `t_f019_automations` **`27/27 PASS`**, `t_m11_lot2_replay_engine` **`3/3 PASS`**, `t_audit_w3f_bughunt` reprise/pause sans doublon **PASS**.
+       3. `crates/unleash-store/src/workflow_run_start.rs` : distinction boucle `for_each` (`step_timeout = run_deadline`, le `timeout_seconds` d'une action étant par itération) vs étape mono-action (`step_timeout = min(run_deadline, action_timeout)`) → `t_g0011_a01_302_urgent_control_admitted_during_active_replay` **`1/1 PASS (23.51s)`**, `t_m11_lot1_deadlines_and_foreach` **`3/3 PASS (3.15s)`**.
+       4. `crates/unleash-daemon/tests/e2e_v1_acceptance.rs:1457` : alignement de l'assertion héritée sur `v11_root_fail_workflow_doc` (`WorkflowSimulationStatus::Failed` attendu pour un nœud racine `fail`) → `e2e_v1_acceptance` **`4/4 PASS`**.
+     - **Synchronisation documentation** : `docs/workflows.md` (échéances transactionnelles `min(run_deadline, action_timeout)`, `GUARD_UNKNOWN`, `LOOP_EXHAUSTED`, `STALE_EVIDENCE`), `deploy/k8s/README.md` (`--expected-digest`, `--snapshot-project` / `--after-pod-loss`).
+     - **Preuves Portes Locales & E2E 100 % Vertes** :
+       - `cargo fmt --all -- --check` : **OK**
+       - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` : **0 warning (`1m 36s`)**
+       - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` : **0 warning (`1m 32s`)**
+       - `cargo deny check` : **`advisories ok, bans ok, licenses ok, sources ok`**
+       - `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4` + re-runs post-alignement (`t_f019_automations` 27/27, `e2e_v1_acceptance` 4/4, `t_v1_ipc_3b_c` 10/10, `t_audit_w3f_bughunt` 22/22, `t_m11_lot1_deadlines_and_foreach` 3/3, `t_m11_lot2_replay_engine` 3/3, `t_m11_lot2_sim_qualif_csv` 3/3, `t_m11_2_3_reconcile` 1/1) : **100 % PASS (22 crates + doctests)**
+       - Frontend (`apps/gui-renderer`) : `format:check`, `typecheck`, `lint --max-warnings 0`, Vitest **`68/68` fichiers (`549/549` tests)**, `vite build` (**`3.98s`**) : **100 % PASS**
+       - Playwright E2E Web (`UNLEASH_LIVE_TESTS=0 pnpm test:e2e`, Keycloak `ovtp-ops` live + `persistent-confined-ui.spec.ts` `SIGTERM`) : **`16/16 PASS`** (`15/15` en `26.1s` + `1/1` en `4.5s`)
+       - Python `tools` (`python3 -B -m unittest discover -s tools -v`) : **`73/73 OK` (`skipped=1`, `280.1s`)**
+       - `make examples-check` : **`8/8 OK`** ; SPDX **`1274/1274 (missing 0)`** & SBOM `--check` : **OK**
+       - Dossier `.claude/` (`sync.py` + `current_state.py` + `regen.py` + `validate.py`) : **`0 errors, 0 warnings`**
+     - **Promotion Git** : merge `--no-ff` de `fix/astra63-p1-remediation` sur `dev`, suppression de la branche locale temporaire, push sur `origin/dev`. `main@b760ba0a` reste strictement retenue jusqu'à validation complète de `ci.yml`, `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`), miroir Harbor DEV et recette E2E K8s DEV + QA sur le nouveau digest OCI.
+
+0ar. **`2026-12-12T19:57:00+01:00` — `[DONE]` Lot 3 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `f6aa258a`)** :
      - **Lot 3.1 — Matrice E2E sans faux verts (`tools/e2e/run_deployments_matrix.py`, `tools/test_deployments_matrix.py`)** :
        - Élimination des 9 faux verts : `parse_only_indices` rejette `--only` vide/inconnu/hors plage (`exit 2`), `evaluate_compose_output` exige `N/N >= 23/23` sans `[FAIL]` (jamais `1/23 PASS`), `evaluate_mysql_boundary` exige `passed >= 1, failed == 0, ignored == 0` (jamais `0 passed / 4 ignored`), `verify_sse_resume_chunk` exige `seq > prev_seq` ET `project_id` correspondant, `evaluate_k8s_parity` valide `--expected-digest` exact (`sha256:`), suites Cargo exigent `passed >= 1`.
        - Preuve : `python3 -B -m unittest tools/test_deployments_matrix.py -v` (**`9/9 OK`**).
