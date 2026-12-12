@@ -327,11 +327,11 @@ pub struct WorkflowExecutionC14RelayV1 {
     pub zero_secret: bool,
 }
 
-/// Politique GuardPort v1.1 embarquée dans le bundle d'exécution.
+/// Politique `GuardPort` v1.1 embarquée dans le bundle d'exécution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowExecutionGuardPortV1 {
-    /// Version du protocole GuardPort (`v1.1`).
+    /// Version du protocole `GuardPort` (`v1.1`).
     pub version: String,
     /// Approbation humaine obligatoire pour tout effet externe.
     pub require_approval_for_external_effects: bool,
@@ -364,12 +364,17 @@ pub struct WorkflowExecutionBundleV1 {
     pub attachments: Vec<WorkflowExecutionAttachmentV1>,
     /// Configuration du relais LLM C14 Zero-Secret.
     pub c14_relay: WorkflowExecutionC14RelayV1,
-    /// Politique GuardPort v1.1 d'approbation humaine 4-yeux.
+    /// Politique `GuardPort` v1.1 d'approbation humaine 4-yeux.
     pub guardport: WorkflowExecutionGuardPortV1,
 }
 
 impl WorkflowExecutionBundleV1 {
     /// Valide strictement les invariants CDR / Zero-Secret du bundle avant exécution du DAG.
+    ///
+    /// # Errors
+    ///
+    /// Retourne une erreur si la version de schéma, le `trust_mode`, l'invariant Zero-Secret,
+    /// le statut CDR ou le type MIME d'une page assainie viole le contrat.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_WORKFLOW_EXECUTION_V1 {
             return Err(format!("schema_version inattendu: {}", self.schema_version));
@@ -406,6 +411,11 @@ impl WorkflowExecutionBundleV1 {
     }
 
     /// Vérifie qu'une page PNG téléchargée depuis C12 correspond exactement au digest SHA-256 annoncé.
+    ///
+    /// # Errors
+    ///
+    /// Retourne une erreur si l'identifiant de pièce jointe ou le numéro de page est inconnu,
+    /// si les octets ne commencent pas par la signature PNG ou si le digest SHA-256 diverge.
     pub fn verify_sanitized_page_bytes(
         &self,
         attachment_id: &str,

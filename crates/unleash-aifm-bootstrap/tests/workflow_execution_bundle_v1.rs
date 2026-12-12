@@ -2,6 +2,16 @@
 //! Mandat 08: Vérification stricte de consommation du bundle `aifm.workflow-execution.v1`
 //! (pièces jointes assainies CDR / trusted, zéro original brut, intégrité SHA-256 des pages PNG).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::indexing_slicing
+)]
+
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -26,7 +36,7 @@ use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-fn sample_manifest_with_bundle(bundle: serde_json::Value) -> serde_json::Value {
+fn sample_manifest_with_bundle(bundle: &serde_json::Value) -> serde_json::Value {
     let wf_bytes = b"version = 1\nname = \"analyse-candidature-rh\"\n";
     let wf_digest = prefixed_sha256(wf_bytes);
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, wf_bytes);
@@ -69,7 +79,7 @@ fn consumes_valid_cdr_sanitized_bundle_and_verifies_page_sha256() {
     let wf_sha = "sha256:4a9c3b8e0d1274f9e2b65a1c8d7e9f0123456789abcdef0123456789abcdef01";
     let att_id = "99999999-9999-4999-8999-999999999999";
 
-    let raw = sample_manifest_with_bundle(json!({
+    let raw = sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -132,7 +142,7 @@ fn consumes_valid_cdr_sanitized_bundle_and_verifies_page_sha256() {
 #[test]
 fn rejects_unsanitized_untrusted_attachment_or_non_zero_secret_relay() {
     let wf_sha = "sha256:4a9c3b8e0d1274f9e2b65a1c8d7e9f0123456789abcdef0123456789abcdef01";
-    let bad_unsanitized = sample_manifest_with_bundle(json!({
+    let bad_unsanitized = sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -153,7 +163,7 @@ fn rejects_unsanitized_untrusted_attachment_or_non_zero_secret_relay() {
     }));
     assert!(serde_json::from_value::<WorkerMissionManifest>(bad_unsanitized).is_err());
 
-    let bad_zero_secret = sample_manifest_with_bundle(json!({
+    let bad_zero_secret = sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -180,7 +190,7 @@ fn decodes_and_verifies_webhook_attachment_page_wire_contract() {
     let req = WorkerWebhookAttachmentPageRequest::new(mission_uuid, attempt_uuid, att_uuid, 1);
     assert_eq!(req.schema_version, SCHEMA_ATTACHMENT_PAGE_REQUEST_V1);
 
-    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(json!({
+    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -463,7 +473,7 @@ async fn materializes_verified_sanitized_png_pages_over_mtls_and_never_loads_raw
         spawn_mock_mtls_c12_page_server(resp_json.to_string().into_bytes());
     let client = AifmHttpClient::new(&trust, &material).expect("client");
 
-    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(json!({
+    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -554,7 +564,7 @@ async fn materialization_fails_closed_on_tampered_png_or_raw_pdf_and_writes_zero
         spawn_mock_mtls_c12_page_server(evil_resp.to_string().into_bytes());
     let client = AifmHttpClient::new(&trust, &material).expect("client");
 
-    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(json!({
+    let manifest: WorkerMissionManifest = serde_json::from_value(sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -603,7 +613,7 @@ async fn materialization_fails_closed_on_tampered_png_or_raw_pdf_and_writes_zero
     );
 
     // Bundle containing quarantine_s3_key MUST be rejected by deny_unknown_fields
-    let bad_quarantine = sample_manifest_with_bundle(json!({
+    let bad_quarantine = sample_manifest_with_bundle(&json!({
         "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1,
         "event_uid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "trigger_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
