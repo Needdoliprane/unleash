@@ -66,6 +66,61 @@ impl Drop for OwnedChild {
     }
 }
 
+/// Attend l’adresse mTLS publiée sur stdout par AI-Guard et draine les événements suivants.
+///
+/// # Errors
+/// La sortie doit être capturée et annoncer un listener local sous 15 secondes.
+pub fn wait_for_aiguard_listener(
+    child: &mut Child,
+) -> std::io::Result<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind, Read};
+    use std::sync::mpsc;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::other("stdout AI-Guard absent"))?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let drain = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        for line in reader.by_ref().lines().map_while(Result::ok) {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if event.get("service").and_then(serde_json::Value::as_str) == Some("ai-guard-gateway")
+                && event.get("message").and_then(serde_json::Value::as_str)
+                    == Some("service.started")
+                && event
+                    .get("guard_v1_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && let Some(addr) = event
+                    .get("listen")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                && addr.ip() == std::net::Ipv4Addr::LOCALHOST
+                && addr.port() != 0
+            {
+                let _ = tx.send(addr);
+                break;
+            }
+        }
+        drop(tx);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
+    let addr = rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => {
+                Error::new(ErrorKind::TimedOut, "écoute AI-Guard non annoncée")
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                Error::new(ErrorKind::UnexpectedEof, "arrêt avant écoute AI-Guard")
+            }
+        })?;
+    Ok((addr, drain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::OwnedChild;

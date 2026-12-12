@@ -21,12 +21,11 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -368,45 +367,12 @@ fn spawn_aiguard_gateway(
             .arg("--guard-v1-config")
             .arg(&guard_cfg_file)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()?,
     );
 
-    let stderr = child.stderr.take().ok_or("stderr agentsandbox absent")?;
-    let (tx, rx) = mpsc::channel::<Result<SocketAddr, String>>();
-    let drain_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        let mut reported = false;
-        let mut boot_logs = Vec::new();
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                break;
-            };
-            if !reported {
-                if let Some(addr_str) = line
-                    .strip_prefix("Gateway ")
-                    .and_then(|tail| tail.split_whitespace().next())
-                    && let Ok(addr) = addr_str.parse::<SocketAddr>()
-                {
-                    let _ = tx.send(Ok(addr));
-                    reported = true;
-                    continue;
-                }
-                if boot_logs.len() < 24 {
-                    boot_logs.push(line);
-                }
-            }
-        }
-        if !reported {
-            let _ = tx.send(Err(boot_logs.join(" | ")));
-        }
-    });
-
-    let addr = rx
-        .recv_timeout(Duration::from_secs(15))
-        .map_err(|_| "timeout attente écoute agentsandbox gateway")?
-        .map_err(|diag| format!("agentsandbox gateway arrêté avant écoute : {diag}"))?;
+    let (addr, drain_handle) = unleash_testkit::process::wait_for_aiguard_listener(&mut child)?;
 
     Ok(RunningAiGuardGateway {
         _child: child,
