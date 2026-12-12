@@ -1249,6 +1249,53 @@ mod tests {
     }
 
     #[test]
+    fn adr26_m16_reopened_breaker_matches_uninterrupted_shard() {
+        let dir = unleash_testkit::local_test_dir("cb-resume").unwrap();
+        let path = dir.path().join("cb.json");
+        let spec = make_micro_batch_spec(15);
+        let execute = |item: &BatchShardItem| match item.item_index {
+            0 | 9 => ItemDisposition::FailedDlq {
+                error_code: "WF_BUG".into(),
+                reason: "invalid row".into(),
+            },
+            _ => ItemDisposition::Succeeded {
+                result_sha256: prefixed_sha256(b"ok"),
+            },
+        };
+        let run = |cursor, state: &mut BatchCircuitBreakerState| {
+            execute_batch_shard_with_state(
+                &spec,
+                TEST_MISSION_ID,
+                TEST_ATTEMPT_ID,
+                cursor,
+                state,
+                execute,
+                || 1_796_590_301,
+            )
+            .unwrap()
+        };
+        let mut final_state = BatchCircuitBreakerState::default();
+        let full = run(None, &mut final_state);
+        assert_eq!(full.skipped_circuit_open_count, 5);
+        let mut prefix = BatchCircuitBreakerState::default();
+        for (index, item) in full.items.iter().take(10).enumerate() {
+            prefix.record_executed(&item.disposition, &spec);
+            crate::journal::save_private_json_state(&path, &prefix, "test ADR-26").unwrap();
+            let raw = crate::journal::read_verified_private_state_file(&path)
+                .unwrap()
+                .unwrap();
+            let mut restored = serde_json::from_str(&raw).unwrap();
+            let resumed = run(Some(item.item_index), &mut restored);
+            assert_eq!(
+                resumed.items,
+                full.items.get(index + 1..).unwrap(),
+                "after {index}"
+            );
+            assert_eq!(restored, final_state);
+        }
+    }
+
+    #[test]
     fn adr26_crash_resume_never_reexecutes_previously_committed_items() {
         let spec = make_micro_batch_spec(20);
         let ok_digest = prefixed_sha256(b"ok");
