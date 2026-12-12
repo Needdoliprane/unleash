@@ -71,3 +71,5 @@ Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worke
 Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
 
 Le délai d’une action démarre à son envoi. À l’échéance du run ou de l’action, le moteur refuse une réussite tardive. Un effet incertain conserve sa place et son bail jusqu’à réconciliation. Le balayage suivant clôt le run en échec avec `DEADLINE_EXCEEDED`.
+
+Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.

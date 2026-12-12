@@ -1480,41 +1480,56 @@ impl SimExplorer {
             self.unexplored_branches
                 .push(format!("{node_id}:for_each_cap"));
         }
+        let row_count = rows.len();
+        let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
         let rows: Vec<_> = rows.iter().take(cap).cloned().collect();
+        let mut start = 0;
         for (index, value) in rows.into_iter().enumerate() {
-            if self.steps.len() >= self.max_paths {
-                self.unexplored_branches.push(node_id.to_owned());
-                break;
-            }
             let Ok(digest) = unleash_protocol::canonical_sha256(&value) else {
                 self.unexplored_branches
                     .push(format!("{node_id}:item_digest"));
                 break;
             };
-            let scope = self.fixtures.entry("items").or_insert_with(|| json!({}));
-            let Some(items) = scope.as_object_mut() else {
-                self.unexplored_branches.push(node_id.to_owned());
+            let row = json!({"index":index,"value":value,"item_digest":digest});
+            if !self.visit_scoped(node_id, row, fe.body(), depth + 1) {
                 break;
-            };
-            let previous = items.insert(
-                node_id.to_owned(),
-                json!({"index":index,"value":value,"item_digest":digest}),
-            );
-            self.visit(fe.body(), depth + 1);
-            if let Some(items) = self
-                .fixtures
-                .get_mut("items")
-                .and_then(Value::as_object_mut)
-            {
-                items.remove(node_id);
-                if let Some(old) = previous {
-                    items.insert(node_id.to_owned(), old);
-                }
             }
-            if self.failed {
-                break;
+            let end = index + 1;
+            if end - start == batch_size || end == row_count {
+                if let Some(hook) = fe.after_batch() {
+                    let batch = json!({"batch": {
+                        "start_index": start, "end_exclusive": end,
+                        "completed_count": end - start, "is_last": end == row_count
+                    }});
+                    if !self.visit_scoped(node_id, batch, hook, depth + 1) {
+                        break;
+                    }
+                }
+                start = end;
             }
         }
+    }
+
+    fn visit_scoped(&mut self, node_id: &str, scope: Value, node: &Node, depth: usize) -> bool {
+        let before = self.unexplored_branches.len();
+        let items = self.fixtures.entry("items").or_insert_with(|| json!({}));
+        let Some(items) = items.as_object_mut() else {
+            self.unexplored_branches.push(node_id.to_owned());
+            return false;
+        };
+        let previous = items.insert(node_id.to_owned(), scope);
+        self.visit_child(node, depth);
+        if let Some(items) = self
+            .fixtures
+            .get_mut("items")
+            .and_then(Value::as_object_mut)
+        {
+            items.remove(node_id);
+            if let Some(old) = previous {
+                items.insert(node_id.to_owned(), old);
+            }
+        }
+        !self.failed && self.unexplored_branches.len() == before
     }
 }
 
@@ -2257,4 +2272,86 @@ fn t_f006_008_m16_unknown_does_not_win_join() {
     assert_eq!(out.trace.pointer("/steps/0/node_id").unwrap(), "fallback");
     assert_eq!(out.trace.get("completion_satisfied").unwrap(), false);
     assert_eq!(out.status, StoreSimStatus::BoundedPartial);
+}
+
+#[cfg(test)]
+pub(super) fn m16_batch_body() -> Value {
+    let action = |id: &str| {
+        json!({"id":id,"kind":"action","operation":{"id":"demo.data.observe","version":1},
+        "contract_profile":{"id":"demo.contract.observe","version":1},"scope_key":"selected.exports",
+        "inputs":{},"timeout_seconds":5,"max_attempts":1,"retry_policy":"never"})
+    };
+    let choose = json!({"id":"summary","kind":"choice","cases":[
+        {"when":{"op":"eq","path":"/items/rows/batch/is_last","value":false},"then":action("more")},
+        {"when":{"op":"eq","path":"/items/rows/batch/completed_count","value":1},"then":action("tail")}
+    ],"otherwise":action("full")});
+    json!({"id":"rows","kind":"for_each","items":{"source":"path","path":"/input/rows"},
+           "max_items":4,"batch_size":2,"body":action("row"),"after_batch":choose})
+}
+
+#[cfg(test)]
+pub(super) fn m16_simulated_actions(document: &Value, inputs: &Map<String, Value>) -> Vec<String> {
+    let def = unleash_harness::ast::decode(&serde_json::to_vec(document).unwrap()).unwrap();
+    let out = simulate_ast_paths(
+        &def,
+        &Map::from_iter([("input".into(), json!(inputs))]),
+        0,
+        8,
+    );
+    assert_eq!(out.status, StoreSimStatus::Completed);
+    assert_eq!(out.trace.get("completion_satisfied").unwrap(), true);
+    out.trace
+        .get("steps")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.get("node_id").unwrap().as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn t_f006_008_m16_after_batch_uses_each_closed_batch() {
+    let body = m16_batch_body();
+    let simulate = |rows: Value, node: &Value, cap| {
+        let def = m16_definition(node, &json!({"op":"exists","path":"/input/rows"}));
+        simulate_ast_paths(
+            &def,
+            &Map::from_iter([("input".into(), json!({"rows":rows}))]),
+            0,
+            cap,
+        )
+    };
+    for (rows, steps) in [
+        (json!([]), vec![]),
+        (json!([1, 2]), vec!["row", "row", "full"]),
+        (json!([1, 2, 3]), vec!["row", "row", "more", "row", "tail"]),
+        (
+            json!([1, 2, 3, 4]),
+            vec!["row", "row", "more", "row", "row", "full"],
+        ),
+    ] {
+        let out = simulate(rows, &body, 8);
+        let ids: Vec<_> = out
+            .trace
+            .get("steps")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.get("node_id").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(ids, steps);
+        assert_eq!(out.status, StoreSimStatus::Completed);
+    }
+    let mut fail = body.clone();
+    *fail.get_mut("after_batch").unwrap() =
+        json!({"id":"stop","kind":"fail","code":"STOP","message":"stop"});
+    let stopped = simulate(json!([1, 2, 3]), &fail, 8);
+    assert_eq!(stopped.status, StoreSimStatus::Failed);
+    assert_eq!(stopped.trace.pointer("/steps/2/node_id").unwrap(), "stop");
+    assert!(stopped.trace.pointer("/steps/3").is_none());
+    let partial = simulate(json!([1, 2, 3]), &body, 2);
+    assert_eq!(partial.status, StoreSimStatus::BoundedPartial);
+    assert!(partial.trace.pointer("/steps/2").is_none());
 }

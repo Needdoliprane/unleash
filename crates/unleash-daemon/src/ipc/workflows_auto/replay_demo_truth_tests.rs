@@ -460,3 +460,49 @@ fn t_f005_m16_deadline_beats_driver_failure() {
     assert_eq!(ended.run_state, "failed");
     assert!(ended.actions.is_empty());
 }
+
+#[test]
+fn t_f019_m16_after_batch_matches_sqlite_replay() {
+    use super::super::workflows::{m16_batch_body, m16_simulated_actions};
+
+    let mut def = demo_truth_definition(
+        "demo.data.observe",
+        &json!({"op":"exists","path":"/input/rows"}),
+    );
+    *def.get_mut("body").unwrap() = m16_batch_body();
+    let inputs = serde_json::Map::from_iter([("rows".to_owned(), json!([1, 2, 3]))]);
+    let simulated = m16_simulated_actions(&def, &inputs);
+    assert_eq!(simulated, ["row", "row", "more", "row", "tail"]);
+
+    let dir = local_test_dir("m16-batch-parity").unwrap();
+    let cfg = StoreConfig::new(dir.path());
+    let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(def));
+    let run = RunId::from_u128(0xD019_1612);
+    bench.create_and_start_run_with_inputs(run, Some(inputs));
+    let _ = bench.admit_worker(run);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(drive_mechanical_run_once(&bench.runtime, run));
+    let store = &bench.runtime.store;
+    let after = store.inspect_mechanical_replay_state(run).unwrap();
+    assert_eq!(after.run_state, "succeeded");
+    assert_eq!(after.worker.state, "ended");
+    let cursor = after.cursor.unwrap();
+    assert_eq!(
+        (cursor.next_index, cursor.batch_start, cursor.phase.as_str()),
+        (3, 3, "body")
+    );
+    let snap = store.get_run_snapshot(run, bench.project, None).unwrap();
+    let actual: Vec<_> = snap
+        .value
+        .replay_actions
+        .iter()
+        .map(|action| {
+            assert_eq!(action.state, "observed_success");
+            action.definition_node_id.as_deref().unwrap()
+        })
+        .collect();
+    assert_eq!(actual, simulated);
+}
