@@ -2675,7 +2675,7 @@ const PROVIDER_PRESET_TABLE: &[(&str, ProviderProfilePreset)] = &[
         "aifm_relay",
         self_hosted_preset(
             "openai_chat_completions",
-            "https://aifm-c14.internal/internal/v1/worker-missions/llm-relay",
+            "https://aifm-c14.internal/v1",
             2,
             "aifm-managed",
         ),

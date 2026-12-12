@@ -44,14 +44,15 @@ use crate::wire::{
 };
 use crate::wire_v2::{
     ERR_IDEMPOTENCY_CONFLICT, ERR_TOOL_PROXY_OUTCOME_UNKNOWN, HEADER_CORRELATION_ID,
-    HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_DIGEST, MAX_ARTIFACT_RECEIPT_BYTES,
-    MAX_ARTIFACT_REQUEST_BYTES, MAX_CHECKPOINT_REQUEST_BYTES, MAX_EVENT_REQUEST_BYTES,
-    MAX_LLM_RELAY_REQUEST_BYTES, MAX_LLM_RELAY_RESPONSE_BYTES, MAX_RESUME_CONTEXT_BYTES,
-    MAX_RESUME_CONTEXT_REQUEST_BYTES, MAX_TOOL_PROXY_BYTES, ToolProxyExecuteRequest,
-    ToolProxyExecuteResponse, WorkerArtifactReceipt, WorkerArtifactRequest,
-    WorkerCheckpointReceipt, WorkerCheckpointRequest, WorkerEventReceipt, WorkerEventRequest,
-    WorkerLlmRelayRequest, WorkerLlmRelayResponse, WorkerResumeContext, WorkerResumeContextRequest,
-    decode_artifact_receipt_strict, decode_checkpoint_receipt_strict, decode_event_receipt_strict,
+    HEADER_IDEMPOTENCY_KEY, HEADER_REQUEST_DIGEST, HEADER_REQUEST_DIGEST_MODE,
+    MAX_ARTIFACT_RECEIPT_BYTES, MAX_ARTIFACT_REQUEST_BYTES, MAX_CHECKPOINT_REQUEST_BYTES,
+    MAX_EVENT_REQUEST_BYTES, MAX_LLM_RELAY_REQUEST_BYTES, MAX_LLM_RELAY_RESPONSE_BYTES,
+    MAX_RESUME_CONTEXT_BYTES, MAX_RESUME_CONTEXT_REQUEST_BYTES, MAX_TOOL_PROXY_BYTES,
+    REQUEST_DIGEST_MODE_RAW_BYTES_V1, ToolProxyExecuteRequest, ToolProxyExecuteResponse,
+    WorkerArtifactReceipt, WorkerArtifactRequest, WorkerCheckpointReceipt, WorkerCheckpointRequest,
+    WorkerEventReceipt, WorkerEventRequest, WorkerLlmRelayRequest, WorkerLlmRelayResponse,
+    WorkerResumeContext, WorkerResumeContextRequest, decode_artifact_receipt_strict,
+    decode_checkpoint_receipt_strict, decode_event_receipt_strict,
     decode_llm_relay_response_strict, decode_resume_context_strict,
     decode_tool_proxy_response_strict, decode_v2_error_strict, validate_idempotency_key,
     validate_strict_https_endpoint_url,
@@ -1444,7 +1445,8 @@ impl AifmHttpClient {
             .header(CONTENT_LENGTH, content_len)
             .header(HEADER_CORRELATION_ID, correlation_str.as_str())
             .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
-            .header(HEADER_REQUEST_DIGEST, request_digest.as_str());
+            .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
+            .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1);
         if let Some(ref token) = dynamic_token {
             builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
         }

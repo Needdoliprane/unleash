@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# Strict Ingress NetworkPolicy for `unleash-web` (Piste 2 — AUD-UNL §6):
+# Prevents arbitrary cluster pods from bypassing Traefik and forging X-Forwarded-* headers
+# directly against Service/unleash-web:7432. Only Traefik ingress pods in namespace `traefik`
+# may connect to TCP 7432 (kubelet probes originate from the host node and are permitted by CNI).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: unleash-web-ingress-netpol
+  namespace: unleash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: unleash
+      app.kubernetes.io/component: remote-web-ui
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 7432

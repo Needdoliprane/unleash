@@ -1226,10 +1226,9 @@ pub fn canonical_ascii_json_bytes(value: &Value) -> Result<Vec<u8>, BootstrapErr
     Ok(out.into_bytes())
 }
 
-/// Sérialise une valeur JSON au format UTF-8 canonique strict RFC 8785 (`sort_keys=True`,
-/// sans espaces, `ensure_ascii=False`, identique à `worker_missions_v2_schema.py::canonical_json_bytes`).
-///
-/// Utilisé pour le calcul de l'en-tête `X-Request-Digest` sur les 9 routes `worker-missions.v2`.
+/// Sérialise une valeur JSON au format UTF-8 compact trié par ordre d'octets UTF-8 avec flottants
+/// `serde_json`/ryu (aligné 1:1 avec AIFM C12 Rust, `AUD-X-010` ; sur le fil, `client.rs` émet
+/// également `X-Request-Digest-Mode: raw-bytes-v1` selon l'arbitrage A14 = B).
 ///
 /// # Errors
 /// Retourne [`BootstrapError::IntegrityViolation`] si l'imbrication dépasse `128` niveaux ou si un
@@ -1261,7 +1260,16 @@ fn write_canonical_json(
             } else if let Some(u) = num.as_u64() {
                 let _ = write!(out, "{u}");
             } else if let Some(f) = num.as_f64() {
-                format_cpython_float(f, out)?;
+                if ensure_ascii {
+                    format_cpython_float(f, out)?;
+                } else {
+                    let ryu_num = serde_json::Number::from_f64(f).ok_or_else(|| {
+                        BootstrapError::IntegrityViolation {
+                            reason: String::from("nombre non fini interdit en JSON canonique"),
+                        }
+                    })?;
+                    out.push_str(&ryu_num.to_string());
+                }
             } else {
                 return Err(BootstrapError::IntegrityViolation {
                     reason: format!("représentation numérique JSON non supportée : {num}"),

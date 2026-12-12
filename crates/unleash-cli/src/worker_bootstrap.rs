@@ -4,6 +4,7 @@
 //! Ne sont invoquées que sur demande explicite de l'opérateur ou d'un Pod worker ; le
 //! fonctionnement autonome par défaut d'`unleash` et d'`unleashd` reste inchangé à 100 %.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,12 +13,14 @@ use clap::Args;
 use serde::Deserialize;
 use serde_json::Value;
 use unleash_aifm_bootstrap::{
-    ArtifactInputSpec, ArtifactKind, BootstrapError, BootstrapOptions, MAX_ARTIFACT_PAYLOAD_BYTES,
-    PendingApprovalSpec, RedactedPairingRef, ReviewReportInput, ReviewRunOptions,
-    WorkerBootstrapConfig, WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision,
+    ArtifactInputSpec, ArtifactKind, BootstrapError, BootstrapOptions, ItemDisposition,
+    LlmRelayCapability, MAX_ARTIFACT_PAYLOAD_BYTES, PendingApprovalSpec, RedactedPairingRef,
+    ReviewReportInput, ReviewRunOptions, WorkerBatchOptions, WorkerBootstrapConfig,
+    WorkerLlmRelayOptions, WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision,
     WorkerStepOutput, WorkerV2RunOptions, read_confined_cli_input_file, read_hector_intent_file,
     read_hector_intent_stdin, read_verified_review_report_file, resume_worker_review_with_options,
-    run_worker_bootstrap_v2_with_options, run_worker_claim_start_v2_with_options, run_worker_pair,
+    run_worker_batch_shard, run_worker_bootstrap_v2_with_options,
+    run_worker_claim_start_v2_with_options, run_worker_llm_relay, run_worker_pair,
     run_worker_pipeline_with_options, run_worker_resume_with_options, run_worker_v2_with_options,
     validate_artifact_filename, validate_git_revision_40, validate_run_observe_timeout_ms,
     validate_sanitized_action_payload, validate_step_identifier,
@@ -157,6 +160,51 @@ pub struct WorkerPairArgs {
     /// Certificat CA racine PEM optionnel pour épinglage TLS (environnement privé/tests).
     #[arg(long)]
     pub ca_pem: Option<PathBuf>,
+}
+
+/// Options CLI de `unleash worker llm-relay` (Relais LLM Zero-Secret C14, `AUD-UNL-009`).
+#[derive(Debug, Clone, Args)]
+pub struct WorkerLlmRelayArgs {
+    /// Chemin du fichier JSON de configuration d'amorçage worker AIFM v2.
+    #[arg(long)]
+    pub aifm_config: PathBuf,
+    /// Identifiant d'étape fermé (`^[a-zA-Z0-9._:-]{1,64}$`).
+    #[arg(long, default_value = "llm-step")]
+    pub step_id: String,
+    /// Capacité demandée au relais C14 (`generate`, `embed`, `rerank`, `judge_jev`).
+    #[arg(long, default_value = "generate")]
+    pub capability: String,
+    /// Chemin d'un fichier UTF-8 (hors `.claude/`) contenant le prompt à relayer.
+    #[arg(long)]
+    pub prompt_file: PathBuf,
+    /// Plafond optionnel de jetons de sortie (`1..=8192`).
+    #[arg(long)]
+    pub max_output_tokens: Option<u32>,
+    /// Identifiant fournisseur optionnel demandé au relais C14.
+    #[arg(long)]
+    pub provider_id: Option<String>,
+}
+
+/// Options CLI de `unleash worker batch` (pipeline ADR-26 `/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
+#[derive(Debug, Clone, Args)]
+pub struct WorkerBatchArgs {
+    /// Chemin du fichier JSON de configuration d'amorçage worker AIFM v2.
+    #[arg(long)]
+    pub aifm_config: PathBuf,
+    /// UUID canonique du shard à traiter.
+    #[arg(long)]
+    pub shard_id: Uuid,
+    /// Identifiant `pod_uid` optionnel du worker (`^[A-Za-z0-9._:-]{8,128}$`).
+    #[arg(long)]
+    pub pod_uid: Option<String>,
+    /// Index optionnel déjà commité localement (reprise monotone at-most-once).
+    #[arg(long)]
+    pub resume_after_index: Option<u32>,
+    /// Fichier JSON optionnel (hors `.claude/`) décrivant les dispositions par `item_index`
+    /// (`{"0": {"status": "succeeded", "artifact_ref": "..."}}`). Par défaut chaque item est exécuté
+    /// en `succeeded` déterministe.
+    #[arg(long)]
+    pub item_outcomes_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -579,6 +627,128 @@ pub async fn run_pair(
         server_ca_pem_path: args.ca_pem.clone(),
     };
     let outcome = run_worker_pair(&req, current_unix_secs).await?;
+    Ok(serde_json::to_value(&outcome)?)
+}
+
+/// Exécute `unleash worker llm-relay` (`POST /internal/v1/worker-missions/llm-relay`, `AUD-UNL-009`).
+///
+/// # Errors
+/// Retourne [`CliError::InvalidArgument`] si `capability` ou le fichier prompt est invalide, ou
+/// [`CliError::Bootstrap`] en cas d'interdiction souveraine (`allow_external=false`), d'erreur
+/// transport ou de violation d'intégrité.
+pub async fn run_llm_relay(
+    args: &WorkerLlmRelayArgs,
+    explicit_socket: Option<&Path>,
+) -> Result<Value, CliError> {
+    if explicit_socket.is_some() {
+        return Err(CliError::InvalidArgument(String::from(
+            "--socket ne s'applique pas à `unleash worker llm-relay` (relais HTTPS mTLS C14 uniquement)",
+        )));
+    }
+    assert_not_under_claude(&args.aifm_config)?;
+    assert_not_under_claude(&args.prompt_file)?;
+    let capability = match args.capability.as_str() {
+        "generate" => LlmRelayCapability::Generate,
+        "embed" => LlmRelayCapability::Embed,
+        "rerank" => LlmRelayCapability::Rerank,
+        "judge_jev" => LlmRelayCapability::JudgeJev,
+        other => {
+            return Err(CliError::InvalidArgument(format!(
+                "capability llm-relay invalide '{other}' (attendu : generate|embed|rerank|judge_jev)"
+            )));
+        }
+    };
+    let prompt_bytes = read_confined_cli_input_file(
+        &args.prompt_file,
+        unleash_aifm_bootstrap::MAX_LLM_RELAY_REQUEST_BYTES,
+        "prompt_file",
+    )?;
+    let prompt = String::from_utf8(prompt_bytes).map_err(|_| {
+        CliError::InvalidArgument(String::from(
+            "prompt_file doit être un fichier UTF-8 valide",
+        ))
+    })?;
+    let cfg = WorkerBootstrapConfig::load_from_path(&args.aifm_config)?;
+    let outcome = run_worker_llm_relay(
+        &cfg,
+        WorkerLlmRelayOptions {
+            step_id: args.step_id.clone(),
+            capability,
+            prompt,
+            documents: None,
+            max_output_tokens: args.max_output_tokens,
+            provider_id: args.provider_id.clone(),
+        },
+    )
+    .await?;
+    Ok(serde_json::to_value(&outcome)?)
+}
+
+/// Exécute `unleash worker batch` (`ADR-26` : `/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
+///
+/// # Errors
+/// Retourne [`CliError::InvalidArgument`] si un argument ou fichier d'issues est invalide, ou
+/// [`CliError::Bootstrap`] en cas d'échec réseau ou contractuel.
+pub async fn run_batch(
+    args: &WorkerBatchArgs,
+    explicit_socket: Option<&Path>,
+) -> Result<Value, CliError> {
+    if explicit_socket.is_some() {
+        return Err(CliError::InvalidArgument(String::from(
+            "--socket ne s'applique pas à `unleash worker batch` (pipeline HTTPS mTLS C12 uniquement)",
+        )));
+    }
+    assert_not_under_claude(&args.aifm_config)?;
+    let outcomes_map: BTreeMap<u32, ItemDisposition> = match args.item_outcomes_file {
+        Some(ref path) => {
+            assert_not_under_claude(path)?;
+            let raw = read_confined_cli_input_file(
+                path,
+                MAX_STEP_ACTION_FILE_BYTES,
+                "item_outcomes_file",
+            )?;
+            let text = String::from_utf8(raw).map_err(|_| {
+                CliError::InvalidArgument(String::from(
+                    "item_outcomes_file doit être un JSON UTF-8 valide",
+                ))
+            })?;
+            let parsed: BTreeMap<String, ItemDisposition> =
+                from_json_str_strict(&text).map_err(|err| {
+                    CliError::InvalidArgument(format!("item_outcomes_file invalide : {err}"))
+                })?;
+            let mut mapped = BTreeMap::new();
+            for (k, v) in parsed {
+                let idx = k.parse::<u32>().map_err(|_| {
+                    CliError::InvalidArgument(format!(
+                        "clé item_index invalide dans item_outcomes_file : '{k}'"
+                    ))
+                })?;
+                mapped.insert(idx, v);
+            }
+            mapped
+        }
+        None => BTreeMap::new(),
+    };
+
+    let cfg = WorkerBootstrapConfig::load_from_path(&args.aifm_config)?;
+    let outcome = run_worker_batch_shard(
+        &cfg,
+        WorkerBatchOptions {
+            shard_id: args.shard_id,
+            pod_uid: args.pod_uid.clone(),
+            resume_after_index: args.resume_after_index,
+        },
+        |item| {
+            outcomes_map
+                .get(&item.item_index)
+                .cloned()
+                .unwrap_or_else(|| ItemDisposition::Succeeded {
+                    result_sha256: item.payload_sha256.clone(),
+                })
+        },
+        current_unix_secs,
+    )
+    .await?;
     Ok(serde_json::to_value(&outcome)?)
 }
 

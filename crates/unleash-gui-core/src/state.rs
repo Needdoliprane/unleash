@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Map;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -314,6 +314,44 @@ impl PresentationCore {
             }
         }
         res.map_err(PresentationError::from)
+    }
+
+    /// Exécute une sonde de santé IPC bornée (`Hello` + `GetDaemonStatus`) sur une connexion dédiée
+    /// sans bloquer ni consommer la connexion principale (`AUD-UNL-020`).
+    ///
+    /// # Errors
+    /// Retourne [`PresentationError`] si la configuration client est absente, si le daemon est
+    /// injoignable, ou s'il ne répond pas avant `timeout`.
+    pub async fn probe_daemon_health(&self, timeout: Duration) -> Result<(), PresentationError> {
+        let mut cfg = {
+            let guard = self.client_config.read().await;
+            guard.clone().ok_or(PresentationError::ClientNotConnected)?
+        };
+        cfg.connect_timeout = timeout;
+        cfg.request_timeout = timeout;
+        let envelope = QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: self.next_request_id(),
+            query_type: String::from("GetDaemonStatus"),
+            project_id: None,
+            payload: Map::new(),
+        };
+        let fut = async move {
+            let mut client = UnleashClient::connect(cfg)
+                .await
+                .map_err(PresentationError::from)?;
+            client
+                .query(&envelope)
+                .await
+                .map_err(PresentationError::from)?;
+            Ok(())
+        };
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(PresentationError::Host(String::from(
+                "Sonde de santé daemon expirée",
+            ))),
+        }
     }
 
     /// Soumet une commande mutante exposée via la file de corrélation de `unleash-client`.

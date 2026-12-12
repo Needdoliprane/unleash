@@ -324,10 +324,10 @@ static PROVIDER_PRESETS: &[ProviderPresetSpec] = &[
     },
     ProviderPresetSpec {
         provider_kind: ProviderKind::AifmRelay,
-        label: "Relais AIFM C14 (Zero-Secret)",
+        label: "Relais AIFM C14 (passerelle OpenAI /v1 ; worker via unleash worker llm-relay)",
         default_dialect: ProviderDialectKind::OpenaiChatCompletions,
         default_placement: PlacementClass::SelfHostedPrivate,
-        default_endpoint: "https://aifm-c14.internal/internal/v1/worker-missions/llm-relay",
+        default_endpoint: "https://aifm-c14.internal/v1",
         default_max_inflight: 2,
         requires_auth_by_default: false,
         allows_custom_model_id: true,

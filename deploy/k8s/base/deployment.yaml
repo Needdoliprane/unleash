@@ -36,18 +36,25 @@ spec:
         - name: init-unleashd-dirs
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # Least privilege + REQ-CORE-001: prepares local disk-backed emptyDir (/var/lib/unleash,
-          # Talos XFS for SQLite WAL), hydrates from TrueNAS NFS PVC (/var/lib/unleash-persist/data)
-          # if present, and creates UID-1000 rendezvous dir stripping S_ISGID (exact 0700).
-          # Never chmods mountpoints (/var/lib/unleash, /var/lib/unleash-persist, /run/unleash-rdv).
+          # Least privilege + REQ-CORE-001 + AUD-UNL-003 (A11): prepares local disk-backed emptyDir
+          # (/var/lib/unleash, Talos XFS for SQLite WAL), runs fail-closed SQLite hydration from
+          # TrueNAS NFS PVC (/var/lib/unleash-persist via atomic `current` symlink + PRAGMA integrity_check),
+          # merges system CA roots with OVPT CA for cloud + internal TLS, and creates UID-1000
+          # rendezvous dir stripping S_ISGID (exact 0700).
           command:
             - /bin/sh
             - -eu
             - -c
             - |
-              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
-              if [ -d /var/lib/unleash-persist/data ] && [ -n "$(ls -A /var/lib/unleash-persist/data 2>/dev/null)" ]; then
-                cp -R /var/lib/unleash-persist/data/. /var/lib/unleash/data/
+              mkdir -p /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /var/lib/unleash-persist/backups /run/unleash-rdv/rdv
+              /usr/local/bin/unleashd \
+                --hydrate-only \
+                --data-root /var/lib/unleash/data \
+                --persist-sync-dir /var/lib/unleash-persist
+              if [ -f /etc/ssl/certs/ca-certificates.crt ] && [ -f /etc/ovtp-pki/ca.crt ]; then
+                cat /etc/ssl/certs/ca-certificates.crt /etc/ovtp-pki/ca.crt > /var/lib/unleash/config/ca-bundle.crt
+              elif [ -f /etc/ovtp-pki/ca.crt ]; then
+                cp /etc/ovtp-pki/ca.crt /var/lib/unleash/config/ca-bundle.crt
               fi
               mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
               chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
@@ -71,6 +78,9 @@ spec:
               mountPath: /var/lib/unleash-persist
             - name: unleash-rdv
               mountPath: /run/unleash-rdv
+            - name: ovtp-ca
+              mountPath: /etc/ovtp-pki
+              readOnly: true
         - name: init-unleash-web-secrets
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
@@ -106,59 +116,24 @@ spec:
         - name: unleashd
           image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
           imagePullPolicy: IfNotPresent
-          # INV-032 + REQ-CORE-001: zero TCP port exposed by unleashd; Unix socket 0600 only inside
-          # /run/unleash-rdv/rdv; SQLite WAL runs on local XFS (/var/lib/unleash/data) and syncs
-          # atomically to TrueNAS NFS (/var/lib/unleash-persist/data) after clean SIGTERM WAL checkpoint.
+          # INV-032 + REQ-CORE-001 + AUD-UNL-003 (A11): zero TCP port exposed by unleashd; Unix
+          # socket 0600 only inside /run/unleash-rdv/rdv; SQLite WAL runs on local XFS
+          # (/var/lib/unleash/data), backups live directly on PVC (/var/lib/unleash-persist/backups),
+          # and periodic hot online backups (rusqlite::backup::Backup + PRAGMA integrity_check +
+          # fsync + atomic symlink swap `current -> gen-*`) sync every 3s plus final sync on SIGTERM.
           command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              DAEMON_PID=""
-              SHUTDOWN_REQUESTED=0
-              sync_to_persist() {
-                if [ -d /var/lib/unleash/data ]; then
-                  STAGE="/var/lib/unleash-persist/data.next.$$"
-                  OLD="/var/lib/unleash-persist/data.old.$$"
-                  rm -rf "$STAGE" "$OLD"
-                  mkdir -p "$STAGE"
-                  cp -R /var/lib/unleash/data/. "$STAGE/"
-                  if [ -d /var/lib/unleash-persist/data ]; then
-                    mv /var/lib/unleash-persist/data "$OLD"
-                  fi
-                  mv "$STAGE" /var/lib/unleash-persist/data
-                  rm -rf "$OLD"
-                fi
-              }
-              on_term() {
-                SHUTDOWN_REQUESTED=1
-                if [ -n "$DAEMON_PID" ]; then
-                  kill -TERM "$DAEMON_PID" 2>/dev/null || true
-                fi
-              }
-              trap on_term TERM INT
-              /usr/local/bin/unleashd \
-                --data-root /var/lib/unleash/data \
-                --rendezvous-dir /run/unleash-rdv/rdv \
-                --foreground &
-              DAEMON_PID=$!
-              RC=0
-              while true; do
-                if wait "$DAEMON_PID"; then
-                  RC=0
-                  break
-                else
-                  RC=$?
-                  if kill -0 "$DAEMON_PID" 2>/dev/null; then
-                    continue
-                  fi
-                  break
-                fi
-              done
-              if [ "$SHUTDOWN_REQUESTED" -eq 1 ] || [ "$RC" -eq 0 ]; then
-                sync_to_persist
-              fi
-              exit "$RC"
+            - /usr/local/bin/unleashd
+            - --data-root
+            - /var/lib/unleash/data
+            - --backups-dir
+            - /var/lib/unleash-persist/backups
+            - --persist-sync-dir
+            - /var/lib/unleash-persist
+            - --persist-sync-interval-secs
+            - "3"
+            - --rendezvous-dir
+            - /run/unleash-rdv/rdv
+            - --foreground
           env:
             - name: HOME
               value: /var/lib/unleash/home
@@ -171,7 +146,7 @@ spec:
             - name: XDG_CACHE_HOME
               value: /tmp/unleash-cache
             - name: SSL_CERT_FILE
-              value: /etc/ovtp-pki/ca.crt
+              value: /var/lib/unleash/config/ca-bundle.crt
             - name: UNLEASH_LIVE_TESTS
               value: "0"
           securityContext:
@@ -183,30 +158,39 @@ spec:
           startupProbe:
             exec:
               command:
-                - /bin/sh
-                - -c
-                - test -S /run/unleash-rdv/rdv/daemon.sock
+                - /usr/local/bin/unleash
+                - --socket
+                - /run/unleash-rdv/rdv/daemon.sock
+                - --timeout-ms
+                - "2000"
+                - status
             initialDelaySeconds: 1
             periodSeconds: 2
-            timeoutSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             exec:
               command:
-                - /bin/sh
-                - -c
-                - test -S /run/unleash-rdv/rdv/daemon.sock
+                - /usr/local/bin/unleash
+                - --socket
+                - /run/unleash-rdv/rdv/daemon.sock
+                - --timeout-ms
+                - "2000"
+                - status
             periodSeconds: 10
-            timeoutSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 3
           livenessProbe:
             exec:
               command:
-                - /bin/sh
-                - -c
-                - test -S /run/unleash-rdv/rdv/daemon.sock
+                - /usr/local/bin/unleash
+                - --socket
+                - /run/unleash-rdv/rdv/daemon.sock
+                - --timeout-ms
+                - "2000"
+                - status
             periodSeconds: 20
-            timeoutSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 3
           resources:
             requests:
@@ -251,8 +235,6 @@ spec:
               value: /tmp
             - name: UNLEASH_SOCKET_PATH
               value: /run/unleash-rdv/rdv/daemon.sock
-            - name: SSL_CERT_FILE
-              value: /etc/ovtp-pki/ca.crt
             - name: UNLEASH_LIVE_TESTS
               value: "0"
           securityContext:
@@ -263,7 +245,7 @@ spec:
                 - ALL
           startupProbe:
             httpGet:
-              path: /api/v1/auth/status
+              path: /api/v1/healthz
               port: http
               httpHeaders:
                 - name: Host
@@ -274,7 +256,7 @@ spec:
             failureThreshold: 30
           readinessProbe:
             httpGet:
-              path: /api/v1/auth/status
+              path: /api/v1/healthz
               port: http
               httpHeaders:
                 - name: Host
@@ -284,7 +266,7 @@ spec:
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /api/v1/auth/status
+              path: /api/v1/healthz
               port: http
               httpHeaders:
                 - name: Host

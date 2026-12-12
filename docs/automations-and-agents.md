@@ -30,3 +30,8 @@ make example-05-automation
 
 - Tout terminal interactif (`PTY`) est isolé dans le binaire dédié `unleash-process-host`, supervisé avec jetons de contrôle issus du générateur aléatoire du système (`getrandom`), récupération propre après redémarrage et nettoyage sans processus zombies.
 - La politique projet/globale (`SetPolicy` : `standard` ou `strict`) et AI-Guard (`ConfigureGuard`) vérifient chaque effet externe avant exécution ; un effet à issue inconnue bascule en réconciliation (`InspectRecovery`), jamais en succès silencieux ni retry aveugle.
+
+## 4. Runtime navigateur (`unleash-browser`) & frontière d'image K8s
+
+- Le daemon expose [`DaemonBrowserRuntime`](../crates/unleash-daemon/src/browser_runtime.rs) raccordant l'adaptateur WebDriver W3C `FantocciniBrowserAdapter` (`BrowserPort`) et le proxy d'egress loopback confiné `EgressProxy` (`EgressPolicy` fail-closed + anti-SSRF + `model_policy = forbidden`).
+- Les binaires `Chrome for Testing` + `chromedriver` sont **opt-in côté poste hôte** (inventoriés passivement par `GetHealth` ; jamais téléchargés implicitement et absents par conception de l'image conteneur minimale `debian:13-slim` de Kubernetes).

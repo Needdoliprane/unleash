@@ -48,7 +48,10 @@ use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 use update::UpdateCommand;
-use worker_bootstrap::{WorkerBootstrapArgs, WorkerPairArgs, WorkerResumeArgs, WorkerRunArgs};
+use worker_bootstrap::{
+    WorkerBatchArgs, WorkerBootstrapArgs, WorkerLlmRelayArgs, WorkerPairArgs, WorkerResumeArgs,
+    WorkerRunArgs,
+};
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -287,6 +290,10 @@ pub enum WorkerCommand {
     Resume(WorkerResumeArgs),
     /// Appaire en sortie HTTPS exclusive un worker personnel `Hector Local Pro` (`allow_external=false`, `0600`).
     Pair(WorkerPairArgs),
+    /// Relais LLM Zero-Secret C14 (`POST /internal/v1/worker-missions/llm-relay`, `AUD-UNL-009`).
+    LlmRelay(WorkerLlmRelayArgs),
+    /// Pipeline batch par shards ADR-26 (`/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
+    Batch(WorkerBatchArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -459,7 +466,7 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
     match &cli.command {
         Commands::Update { action } => return update::run_update_command(action, timeout).await,
         Commands::Worker { action } => {
-            return run_worker_command(action, cli.socket.as_deref(), timeout).await;
+            return Box::pin(run_worker_command(action, cli.socket.as_deref(), timeout)).await;
         }
         Commands::Web { action } => {
             return web::run_web_command(action, cli.socket.as_deref(), timeout).await;
@@ -523,8 +530,12 @@ async fn run_worker_command(
             worker_bootstrap::run_claim_start(args, socket, timeout).await
         }
         WorkerCommand::Run(args) => worker_bootstrap::run_pipeline(args, socket, timeout).await,
-        WorkerCommand::Resume(args) => worker_bootstrap::run_resume(args, socket, timeout).await,
+        WorkerCommand::Resume(args) => {
+            Box::pin(worker_bootstrap::run_resume(args, socket, timeout)).await
+        }
         WorkerCommand::Pair(args) => worker_bootstrap::run_pair(args, socket).await,
+        WorkerCommand::LlmRelay(args) => worker_bootstrap::run_llm_relay(args, socket).await,
+        WorkerCommand::Batch(args) => worker_bootstrap::run_batch(args, socket).await,
     }
 }
 
@@ -1280,7 +1291,7 @@ mod tests {
                 "--no-color",
             ])
             .expect("parse tui");
-            let err = run_cli(&parsed)
+            let err = Box::pin(run_cli(&parsed))
                 .await
                 .expect_err("`unleash tui` doit refuser un terminal non-TTY");
             assert!(matches!(

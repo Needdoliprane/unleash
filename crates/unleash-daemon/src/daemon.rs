@@ -2107,6 +2107,9 @@ fn apply_store_overrides(cfg: &mut StoreConfig, daemon_cfg: &DaemonConfig) {
     if let Some(ref probe) = ov.disk_space_probe {
         cfg.disk_space_probe = Arc::clone(probe);
     }
+    if let Some(ref backups_dir) = ov.backups_dir {
+        cfg.backups_dir.clone_from(backups_dir);
+    }
 }
 
 async fn probe_live_daemon_hello(socket_path: &Path) -> Result<HelloResponse, DaemonError> {

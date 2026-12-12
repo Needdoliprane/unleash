@@ -601,6 +601,7 @@ fn build_guard_adapter_config_builder(
     let mut builder = GuardAdapterConfig::builder(endpoint)
         .allow_loopback_http(allow_loopback_http)
         .require_mtls(is_mtls)
+        .require_hmac_off_loopback(true)
         .mapping_profile(mapping_profile.clone())
         .timeout(Duration::from_millis(timeout_ms));
     if matches!(
@@ -1616,6 +1617,22 @@ mod tests {
     #[test]
     fn t_sec01_guard_runtime_enables_v1_1_and_approval_v1_only_for_async_approval_profile() {
         let approval_enabled = parse_mapping_profile(APPROVAL_V1_PROFILE_ID).unwrap();
+        // AUD-X-011: sans clé HMAC sur un endpoint hors loopback, le builder échoue fail-closed.
+        let missing_hmac = build_guard_adapter_config_builder(
+            "https://ai-guard.internal.test",
+            false,
+            false,
+            2_500,
+            &approval_enabled,
+        )
+        .build();
+        assert!(
+            missing_hmac.is_err(),
+            "AUD-X-011: off-loopback guard config without hmac_key must fail closed"
+        );
+
+        let test_hmac =
+            || secrecy::SecretString::from("test-hmac-key-for-v1-1-guard-runtime".to_owned());
         let cfg_v1_1 = build_guard_adapter_config_builder(
             "https://ai-guard.internal.test",
             false,
@@ -1623,6 +1640,7 @@ mod tests {
             2_500,
             &approval_enabled,
         )
+        .hmac_key(test_hmac())
         .build()
         .expect("valid v1.1 config");
         assert!(
@@ -1648,6 +1666,7 @@ mod tests {
             2_500,
             &approval_sync_only,
         )
+        .hmac_key(test_hmac())
         .build()
         .expect("valid sync config");
         assert!(!cfg_sync.allow_approval_v1());
@@ -1660,6 +1679,7 @@ mod tests {
             2_500,
             &GuardMappingProfile::NoneAccepted,
         )
+        .hmac_key(test_hmac())
         .build()
         .expect("valid none_accepted config");
         assert!(!cfg_none.allow_approval_v1());
