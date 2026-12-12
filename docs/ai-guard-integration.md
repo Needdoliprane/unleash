@@ -76,3 +76,5 @@ Après un résultat connu du proxy, le journal conserve l’événement final et
 Pour une page CDR, `X-AIFM-Receipt-SHA256` couvre la réponse JSON. Le manifeste engage séparément les octets PNG décodés. Les deux contrôles doivent réussir.
 
 La réponse `shard-context` doit contenir `resume_after_index`. C12 indique explicitement `null` pour une première exécution. Si le champ manque, le worker refuse le contexte avant de traiter le lot.
+
+Si C12 acquitte un élément mais signale un curseur plus avancé, le worker séquentiel arrête la passe avant l’élément suivant et le rapport final. Réconciliez l’élément déjà invoqué et le curseur côté C12 avant toute reprise.

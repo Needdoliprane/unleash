@@ -41,7 +41,8 @@ use crate::journal::{
 };
 use crate::v2::{
     BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition, WorkerBatchReportReceipt,
-    WorkerBatchReportRequest, WorkerItemCommitRequest, WorkerShardContextRequest,
+    WorkerBatchReportRequest, WorkerItemCommitReceipt, WorkerItemCommitRequest,
+    WorkerShardContextRequest,
 };
 use crate::wire::{
     AppliedWorkflowReport, ERR_REVIEW_REPORT_CONFLICT, ERR_REVIEW_REPORT_NOT_RECORDED, MissionKind,
@@ -3635,6 +3636,37 @@ pub struct WorkerBatchOutcome {
     pub receipt: WorkerBatchReportReceipt,
 }
 
+fn sequential_commit_index(receipt: &WorkerItemCommitReceipt) -> Result<u32, BootstrapError> {
+    if receipt.last_committed_index != receipt.item_index {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "curseur C12 {} divergent de l’item séquentiel {}. Réconciliation requise avant reprise",
+                receipt.last_committed_index, receipt.item_index
+            ),
+        });
+    }
+    Ok(receipt.last_committed_index)
+}
+
+#[test]
+fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
+    for last in [1, 3, 999] {
+        let wire = serde_json::to_vec(&json!({
+            "schema_version": crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": "11111111-1111-4111-8111-111111111111",
+            "shard_id": "22222222-2222-4222-8222-222222222222",
+            "item_index": 1, "last_committed_index": last,
+        }))
+        .unwrap();
+        let receipt = crate::v2::decode_item_commit_receipt_strict(&wire).unwrap();
+        assert_eq!(
+            sequential_commit_index(&receipt).is_ok(),
+            last == 1,
+            "last={last}"
+        );
+    }
+}
+
 /// Orchestre le pipeline complet `ADR-26` sur les 3 routes mTLS `worker-missions.v2` :
 /// 1. `POST /internal/v1/worker-missions/shard-context` ;
 /// 2. exécution item par item strictement après `resume_after_index` (avec coupe-circuit et
@@ -3783,7 +3815,7 @@ where
         let commit_rcpt = http_client
             .commit_shard_item(&commit_idem, &commit_req)
             .await?;
-        last_committed_index = Some(commit_rcpt.last_committed_index);
+        last_committed_index = Some(sequential_commit_index(&commit_rcpt)?);
         committed_items = committed_items.saturating_add(1);
         outcomes.push(item_outcome);
     }
