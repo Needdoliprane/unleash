@@ -693,6 +693,18 @@ class ContainerHardeningTests(unittest.TestCase):
         ):
             self.assertIn(required, lines, f".dockerignore missing hygiene rule: {required}")
 
+    def test_container_workflow_ci_gate_enforced_for_all_triggers(self) -> None:
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("push:", text)
+        self.assertIn("release:", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertRegex(text, r"(?m)^  ci-gate:\n[\s\S]*?uses:\s+\./\.github/workflows/ci\.yml")
+        self.assertRegex(text, r"(?m)^  build-and-push:\n[\s\S]*?needs:\s*\[ci-gate\]")
+        self.assertNotIn("actions/runs", text)
+        top_section = text.split("jobs:", 1)[0]
+        self.assertIn("contents: read", top_section)
+        self.assertNotIn("packages: write", top_section)
+
 
 if __name__ == "__main__":
     unittest.main()

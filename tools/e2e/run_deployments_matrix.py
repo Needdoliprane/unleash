@@ -1009,9 +1009,170 @@ def check_c4_oidc(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
         daemon.stop()
 
 
+SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+CARGO_TEST_RESULT_RE = re.compile(
+    r"test result: ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+COMPOSE_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+VALID_CONDITION_INDICES = frozenset(range(1, 11))
+
+
+def parse_only_indices(raw: str | None, valid: frozenset[int] = VALID_CONDITION_INDICES) -> set[int] | None:
+    """Parse --only strictly; reject empty, non-integer, or out-of-range indices fail-closed."""
+    if raw is None:
+        return None
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError("--only ne peut pas être vide (attendu des indices 1..10, ex: 1,2,10)")
+    parsed: set[int] = set()
+    for tok in tokens:
+        try:
+            idx = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"Indice --only invalide : {tok!r}") from exc
+        if idx not in valid:
+            raise ValueError(
+                f"Indice --only hors plage autorisée ({min(valid)}..{max(valid)}) : {idx}"
+            )
+        parsed.add(idx)
+    return parsed
+
+
+def parse_cargo_test_counts(output: str) -> tuple[int, int, int] | None:
+    """Sum (passed, failed, ignored) across all `test result: ok.` lines in Cargo output."""
+    matches = CARGO_TEST_RESULT_RE.findall(output)
+    if not matches:
+        return None
+    passed = sum(int(m[0]) for m in matches)
+    failed = sum(int(m[1]) for m in matches)
+    ignored = sum(int(m[2]) for m in matches)
+    return passed, failed, ignored
+
+
+def evaluate_compose_output(rc: int, out: str, *, min_expected_checks: int = 23) -> tuple[bool, str]:
+    """Require exit 0, zero [FAIL]/FAILED lines, and full N/N passed count >= min_expected_checks."""
+    if rc != 0:
+        return False, f"FAIL (rc={rc})"
+    if re.search(r"\[FAIL\]|\bFAILED\b|\bFAIL:", out):
+        return False, "FAIL (échec détecté dans la sortie verify_quick_test_pack)"
+    fracs = COMPOSE_FRACTION_RE.findall(out)
+    if not fracs:
+        return False, "FAIL (compteur N/M absent de la sortie verify_quick_test_pack)"
+    passed_cnt, total_cnt = int(fracs[-1][0]), int(fracs[-1][1])
+    if total_cnt < min_expected_checks or passed_cnt != total_cnt:
+        return False, f"FAIL ({passed_cnt}/{total_cnt} contrôles, attendu >={min_expected_checks}/{min_expected_checks})"
+    return True, f"PASS ({passed_cnt}/{total_cnt} contrôles OK)"
+
+
+def evaluate_mysql_boundary(
+    rc_barrier: int,
+    out_barrier: str,
+    rc_list: int,
+    out_list: str,
+    has_fail_closed_mysql: bool,
+) -> tuple[bool, int, int, int]:
+    """Fail-closed: barrier suite must execute >=1 passing test with 0 failed and 0 ignored."""
+    counts = parse_cargo_test_counts(out_barrier) if rc_barrier == 0 else None
+    mysql_list_lines = [ln for ln in out_list.splitlines() if ln.strip().endswith(": test")]
+    if counts is None:
+        return False, 0, 0, len(mysql_list_lines)
+    passed_cnt, failed_cnt, ignored_cnt = counts
+    passed = (
+        rc_barrier == 0
+        and rc_list == 0
+        and has_fail_closed_mysql
+        and passed_cnt >= 1
+        and failed_cnt == 0
+        and ignored_cnt == 0
+        and len(mysql_list_lines) >= 1
+    )
+    return passed, passed_cnt, ignored_cnt, len(mysql_list_lines)
+
+
+def verify_sse_resume_chunk(
+    chunk: str,
+    stream_id: str,
+    prev_seq: int,
+    expected_project_id: str,
+) -> int:
+    """Verify SSE resume delivered a strictly newer event (> prev_seq) for expected_project_id."""
+    frames = re.split(r"\r?\n\r?\n", chunk)
+    for frame in frames:
+        m_id = re.search(r"(?m)^id:\s*([0-9a-fA-F-]+):(\d+)\s*$", frame)
+        if not m_id:
+            continue
+        frame_stream, frame_seq = m_id.group(1), int(m_id.group(2))
+        if frame_stream != stream_id or frame_seq <= prev_seq:
+            continue
+        data_lines = [
+            ln[5:].strip()
+            for ln in frame.splitlines()
+            if ln.startswith("data:")
+        ]
+        for raw_data in data_lines:
+            try:
+                evt = json.loads(raw_data)
+            except json.JSONDecodeError:
+                continue
+            if _sse_event_mentions_project(evt, expected_project_id):
+                return frame_seq
+    raise AssertionError(
+        f"SSE resume n'a livré aucun événement plus récent (seq > {prev_seq}) pour le projet {expected_project_id} : {chunk[:300]!r}"
+    )
+
+
+def _sse_event_mentions_project(evt: Any, project_id: str) -> bool:
+    if not isinstance(evt, dict):
+        return False
+    if evt.get("aggregate_id") == project_id or evt.get("project_id") == project_id:
+        return True
+    payload = evt.get("payload")
+    if isinstance(payload, dict) and (
+        payload.get("project_id") == project_id or payload.get("aggregate_id") == project_id
+    ):
+        return True
+    events = evt.get("events")
+    if isinstance(events, list):
+        return any(_sse_event_mentions_project(item, project_id) for item in events)
+    return False
+
+
+def evaluate_k8s_parity(
+    rc_ins: int,
+    kv: dict[str, str],
+    expected_digest: str | None = None,
+) -> tuple[bool, str, str]:
+    """Validate DEV/QA digest parity, PSS restricted, NFS storage classes, QA pull secrets, and optional candidate digest."""
+    dev_img = kv.get("DEV_IMG", "")
+    qa_img = kv.get("QA_IMG", "")
+    dev_digest = dev_img.split("@", 1)[1].strip() if "@" in dev_img else ""
+    qa_digest = qa_img.split("@", 1)[1].strip() if "@" in qa_img else ""
+    digests_valid = bool(SHA256_DIGEST_RE.match(dev_digest) and SHA256_DIGEST_RE.match(qa_digest))
+    candidate_match = True
+    if expected_digest is not None:
+        norm_expected = expected_digest.strip()
+        candidate_match = (
+            bool(SHA256_DIGEST_RE.match(norm_expected))
+            and dev_digest == norm_expected
+            and qa_digest == norm_expected
+        )
+    parity_ok = (
+        rc_ins == 0
+        and digests_valid
+        and dev_digest == qa_digest
+        and candidate_match
+        and kv.get("DEV_PSS") == "restricted"
+        and kv.get("QA_PSS") == "restricted"
+        and kv.get("DEV_SC") == "truenas-nfs-dev"
+        and kv.get("QA_SC") == "truenas-nfs-qa"
+        and kv.get("QA_SECRETS", "").strip() == ""
+    )
+    return parity_ok, dev_digest, qa_digest
+
+
 def check_c5_docker_compose() -> ConditionResult:
     rc, out = run_cmd_checked(["python3", "-B", "tools/e2e/verify_quick_test_pack.py", "--env", "local"], cwd=REPO_ROOT, timeout=180)
-    passed = rc == 0 and ("PASS" in out or "OK" in out)
+    passed, summary = evaluate_compose_output(rc, out)
     tail = [line for line in out.strip().splitlines()[-6:] if line.strip()]
     return ConditionResult(
         5,
@@ -1020,7 +1181,7 @@ def check_c5_docker_compose() -> ConditionResult:
         "SQLite isolés (:17432 / :17434 / :17435)",
         "verify_quick_test_pack.py --env local (Principale, Entreprise A, Entreprise B)",
         passed,
-        "PASS (23/23 contrôles OK)" if passed else f"FAIL (rc={rc})",
+        summary,
         [f"Sortie `verify_quick_test_pack.py --env local` (exit `{rc}`) : " + (" | ".join(tail[-2:]) if tail else "ok")],
     )
 
@@ -1111,10 +1272,9 @@ def check_c7_mysql() -> ConditionResult:
     daemon_rs = (REPO_ROOT / "crates/unleash-daemon/src/daemon.rs").read_text(encoding="utf-8")
     has_fail_closed_mysql = "config.storage_backend != StorageBackend::Sqlite" in daemon_rs and "StorageBackendUnavailable" in daemon_rs
 
-    passed = rc_barrier == 0 and rc_list == 0 and has_fail_closed_mysql
-    summary_m = re.search(r"test result: ok\. (\d+) passed", out_barrier)
-    barrier_passed = summary_m.group(1) if summary_m else "?"
-    mysql_list_lines = [ln for ln in out_list.splitlines() if ln.strip().endswith(": test")]
+    passed, barrier_passed, barrier_ignored, mysql_list_count = evaluate_mysql_boundary(
+        rc_barrier, out_barrier, rc_list, out_list, has_fail_closed_mysql
+    )
     return ConditionResult(
         7,
         "Stockage MySQL (ADR-21 — frontière implémentée)",
@@ -1122,11 +1282,15 @@ def check_c7_mysql() -> ConditionResult:
         "SQLite seul actif V1 (MySQL 8.4 derrière feature mysql)",
         "t_f001_006_startup_barrier + inspection daemon.rs + feature mysql",
         passed,
-        f"PASS frontière V1 ({barrier_passed}/4 barrier tests OK; {len(mysql_list_lines)} tests feature mysql exigeant serveur MySQL 8.4 TLS)",
+        (
+            f"PASS frontière V1 ({barrier_passed} barrier tests OK, 0 ignored; {mysql_list_count} tests feature mysql exigeant serveur MySQL 8.4 TLS)"
+            if passed
+            else f"FAIL (barrier_rc={rc_barrier}, passed={barrier_passed}, ignored={barrier_ignored}, mysql_listed={mysql_list_count})"
+        ),
         [
             "`crates/unleash-daemon/src/daemon.rs:811-815` : `StorageBackend::MySql` retourne `DaemonError::StorageBackendUnavailable` avant toute ouverture SQLite (`t_f002_001_explicit_mysql_does_not_open_sqlite` PASS).",
-            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, `0` failed.",
-            f"`crates/unleash-daemon/src/daemon/mysql_startup.rs` (`#[cfg(all(test, feature = \"mysql\"))]`) : `{len(mysql_list_lines)}` tests compilables (`EXT-MYSQL`, non exécutables sans serveur MySQL 8.4 TLS dédié ; statut ADR-21 : proposé hors périmètre runtime V1).",
+            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, `0` failed, `{barrier_ignored}` ignored.",
+            f"`crates/unleash-daemon/src/daemon/mysql_startup.rs` (`#[cfg(all(test, feature = \"mysql\"))]`) : `{mysql_list_count}` tests compilables (`EXT-MYSQL`, non exécutables sans serveur MySQL 8.4 TLS dédié ; statut ADR-21 : proposé hors périmètre runtime V1).",
         ],
     )
 
@@ -1171,15 +1335,17 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
         st_cp, _, _ = client.request("POST", "/api/v1/command/CreateProject", {"project_id": p_id, "aggregate_id": p_id, "command_id": str(uuid.uuid4()), "expected_revision": 0, "payload": {"name": "Matrix C8 SSE"}}, csrf=csrf)
         assert st_cp == 200
 
-        # Reconnect with Last-Event-ID
+        # Reconnect with Last-Event-ID and require a strictly newer event matching exact project_id
         st2, second_chunk = read_first_sse_events(
             "127.0.0.1",
             port,
             "/api/v1/events",
             {**sse_hdrs, "Last-Event-ID": f"{stream_id}:{seq1}"},
+            want_substrings=("id:", "data:", p_id),
         )
         assert st2 == 200, f"SSE resume HTTP {st2}: {second_chunk[:200]}"
-        assert p_id in second_chunk or f"{stream_id}:" in second_chunk, second_chunk[:200]
+        resumed_seq = verify_sse_resume_chunk(second_chunk, stream_id, seq1, p_id)
+        assert resumed_seq > seq1, (resumed_seq, seq1)
 
         # Probe ResyncRequired -> lazy automatic SnapshotLoaded resync on mismatched stream_id
         bogus_stream = str(uuid.uuid4())
@@ -1224,9 +1390,9 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
     except Exception as exc:
         aifm_probe = f"erreur ({type(exc).__name__})"
 
-    passed = rc_batch == 0
-    m_b = re.search(r"test result: ok\. (\d+) passed", out_batch)
-    b_cnt = m_b.group(1) if m_b else "?"
+    batch_counts = parse_cargo_test_counts(out_batch) if rc_batch == 0 else None
+    passed = batch_counts is not None and batch_counts[0] >= 1 and batch_counts[1] == 0
+    b_cnt = str(batch_counts[0]) if batch_counts is not None else "0"
     return ConditionResult(
         8,
         "Bus d'événements NATS (ADR-26)",
@@ -1244,12 +1410,13 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
     )
 
 
-def check_c9_k8s() -> ConditionResult:
+def check_c9_k8s(expected_digest: str | None = None) -> ConditionResult:
+    digest_arg = f" --expected-digest '{expected_digest}'" if expected_digest else ""
     cmds = [
         ("verify-k8s-keycloak --env dev", f"source '{HOMELAB_ENV_SH}' && python3 -B '{OVPT_OPS_ROOT}/scripts/verify-k8s-keycloak.py' --env dev"),
         ("verify-k8s-keycloak --env qa --compare-dev", f"source '{HOMELAB_ENV_SH}' && python3 -B '{OVPT_OPS_ROOT}/scripts/verify-k8s-keycloak.py' --env qa --compare-dev"),
-        ("verify_k8s_unleash --env dev", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_k8s_unleash.py --env dev"),
-        ("verify_k8s_unleash --env qa --compare-dev", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev"),
+        ("verify_k8s_unleash --env dev", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_k8s_unleash.py --env dev{digest_arg}"),
+        ("verify_k8s_unleash --env qa --compare-dev", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev{digest_arg}"),
         ("verify_quick_test_pack --env dev", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_quick_test_pack.py --env dev"),
         ("verify_quick_test_pack --env qa", f"source '{HOMELAB_ENV_SH}' && python3 -B tools/e2e/verify_quick_test_pack.py --env qa"),
     ]
@@ -1262,7 +1429,7 @@ def check_c9_k8s() -> ConditionResult:
         last = next((ln for ln in reversed(out.splitlines()) if ln.strip()), f"rc={rc}")
         details.append(f"`{label}` : **{'PASS' if ok else 'FAIL'}** (`{last[:110]}`)")
 
-    # Verify DEV == QA digest + PSS restricted + truenas-nfs + zero imagePullSecrets in QA
+    # Verify DEV == QA digest + PSS restricted + truenas-nfs + zero imagePullSecrets in QA (+ candidate digest if provided)
     inspect_cmd = (
         f"source '{HOMELAB_ENV_SH}' && "
         "echo DEV_IMG=$(kubectl --context dev -n unleash get deploy unleash -o jsonpath='{.spec.template.spec.containers[0].image}') && "
@@ -1275,21 +1442,10 @@ def check_c9_k8s() -> ConditionResult:
     )
     rc_ins, out_ins = run_cmd_checked(["zsh", "-c", inspect_cmd], cwd=REPO_ROOT, timeout=60)
     kv = dict(line.split("=", 1) for line in out_ins.splitlines() if "=" in line)
-    dev_digest = kv.get("DEV_IMG", "").split("@")[-1]
-    qa_digest = kv.get("QA_IMG", "").split("@")[-1]
-    parity_ok = (
-        rc_ins == 0
-        and bool(dev_digest)
-        and dev_digest == qa_digest
-        and kv.get("DEV_PSS") == "restricted"
-        and kv.get("QA_PSS") == "restricted"
-        and kv.get("DEV_SC") == "truenas-nfs-dev"
-        and kv.get("QA_SC") == "truenas-nfs-qa"
-        and kv.get("QA_SECRETS", "").strip() == ""
-    )
+    parity_ok, dev_digest, qa_digest = evaluate_k8s_parity(rc_ins, kv, expected_digest)
     all_ok = all_ok and parity_ok
     details.append(
-        f"Invariants cluster : digest `{dev_digest[:22]}...` (`DEV==QA`={dev_digest == qa_digest}), PSS `{kv.get('DEV_PSS')}/{kv.get('QA_PSS')}`, PVC `{kv.get('DEV_SC')}/{kv.get('QA_SC')}`, `imagePullSecrets` QA vide (`{kv.get('QA_SECRETS', '') == ''}`)."
+        f"Invariants cluster : digest `{dev_digest[:22]}...` (`DEV==QA`={dev_digest == qa_digest}, candidate={expected_digest or 'non-spécifié'}), PSS `{kv.get('DEV_PSS')}/{kv.get('QA_PSS')}`, PVC `{kv.get('DEV_SC')}/{kv.get('QA_SC')}`, `imagePullSecrets` QA vide (`{kv.get('QA_SECRETS', '') == ''}`)."
     )
     return ConditionResult(
         9,
@@ -1579,10 +1735,11 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
     suite_summaries = []
     for label, cmd in cargo_suites:
         rc, out = run_cmd_checked(cmd, cwd=REPO_ROOT, env=env, timeout=240)
-        cargo_ok = cargo_ok and (rc == 0)
-        m = re.search(r"test result: ok\. (\d+) passed", out)
-        cnt = m.group(1) if m else "?"
-        suite_summaries.append(f"`{label}` ({'PASS' if rc == 0 else 'FAIL'} {cnt})")
+        counts = parse_cargo_test_counts(out) if rc == 0 else None
+        suite_ok = counts is not None and counts[0] >= 1 and counts[1] == 0
+        cargo_ok = cargo_ok and suite_ok
+        cnt = str(counts[0]) if counts is not None else "0"
+        suite_summaries.append(f"`{label}` ({'PASS' if suite_ok else 'FAIL'} {cnt})")
     details.append("**10c Appairé AIFM / Hector Local Pro (`worker-missions.v2`) & contrat Guard** : " + ", ".join(suite_summaries) + ".")
 
     return ConditionResult(
@@ -1627,17 +1784,25 @@ def render_markdown(results: list[ConditionResult], git_sha: str, generated_at: 
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Exécute la matrice E2E des 10 conditions de déploiement Unleash.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--bins-dir", type=Path, default=DEFAULT_BINS_DIR)
     parser.add_argument("--dist-dir", type=Path, default=None)
     parser.add_argument("--only", type=str, default=None, help="Liste d'indices à tester (ex: 1,2,10), n'écrase pas --output par défaut.")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--expected-digest",
+        type=str,
+        default=None,
+        help="Empreinte OCI candidate exacte (sha256:...) exigée sur DEV et QA en condition 9.",
+    )
+    args = parser.parse_args(argv)
 
-    only_set: set[int] | None = None
-    if args.only:
-        only_set = {int(x.strip()) for x in args.only.split(",") if x.strip()}
+    try:
+        only_set = parse_only_indices(args.only)
+    except ValueError as exc:
+        print(f"[MATRIX] ERREUR --only : {exc}", file=sys.stderr)
+        return 2
 
     for bin_name in ("unleashd", "unleash", "unleash-process-host"):
         p = args.bins_dir / bin_name
@@ -1661,7 +1826,7 @@ def main() -> int:
             ("6 SQLite", lambda: check_c6_sqlite(args.bins_dir, dist_dir, tmp_root)),
             ("7 MySQL ADR-21", check_c7_mysql),
             ("8 NATS ADR-26", lambda: check_c8_nats(args.bins_dir, dist_dir, tmp_root)),
-            ("9 K8s DEV/QA", check_c9_k8s),
+            ("9 K8s DEV/QA", lambda: check_c9_k8s(args.expected_digest)),
             ("10 Integrations", lambda: check_c10_integrations(args.bins_dir, dist_dir, tmp_root)),
         ]
         for label, fn in checks:
@@ -1675,6 +1840,10 @@ def main() -> int:
                 res = ConditionResult(idx, label, "error", "error", label, False, f"EXCEPTION: {type(exc).__name__}: {exc}", [str(exc)])
             results.append(res)
             print(f"[MATRIX] {label} -> {'PASS' if res.passed else 'FAIL'}: {res.summary}", flush=True)
+
+    if not results:
+        print("[MATRIX] ERREUR : aucune condition exécutée.", file=sys.stderr)
+        return 1
 
     if only_set is None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

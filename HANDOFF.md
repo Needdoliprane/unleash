@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T19:34:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T19:57:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, Lot 1 committé `01d67814`, Lot 2 prêt au commit ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
+- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, Lot 1 `01d67814`, Lot 2 `89a16fd1`, Lot 3 prêt au commit ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
 - **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
 - **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
-- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lot 1 `[DONE]` (`01d67814`), Lot 2 `[DONE]`, démarrage Lot 3 (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lots 1, 2, 3 `[DONE]`, démarrage Lot 4 Qualification Globale (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
 
 ### Runs CI / Pipelines asynchrones
 - `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `EN ATTENTE CI` (polling passif stoppé conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
@@ -18,7 +18,22 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 2. Journal chronologique des actions
 
-0aq. **`2026-12-12T19:34:00+01:00` — `[DONE]` Lot 2 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 3 (Matrice E2E 9 contre-exemples, CI `container-image`, GUI `WorkflowRunPanel`, portages sélectifs `372a1048`/`e8b6bc9c`)** :
+0ar. **`2026-12-12T19:57:00+01:00` — `[DONE]` Lot 3 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 4 (Qualification Globale Locale + Sync Dossier + Merge `dev`)** :
+     - **Lot 3.1 — Matrice E2E sans faux verts (`tools/e2e/run_deployments_matrix.py`, `tools/test_deployments_matrix.py`)** :
+       - Élimination des 9 faux verts : `parse_only_indices` rejette `--only` vide/inconnu/hors plage (`exit 2`), `evaluate_compose_output` exige `N/N >= 23/23` sans `[FAIL]` (jamais `1/23 PASS`), `evaluate_mysql_boundary` exige `passed >= 1, failed == 0, ignored == 0` (jamais `0 passed / 4 ignored`), `verify_sse_resume_chunk` exige `seq > prev_seq` ET `project_id` correspondant, `evaluate_k8s_parity` valide `--expected-digest` exact (`sha256:`), suites Cargo exigent `passed >= 1`.
+       - Preuve : `python3 -B -m unittest tools/test_deployments_matrix.py -v` (**`9/9 OK`**).
+     - **Lot 3.2 — CI `container-image.yml` (`tools/test_container_hardening.py`)** :
+       - Vérifié que `ci-gate: uses: ./.github/workflows/ci.yml` + `needs: [ci-gate]` s'exécute sur le SHA exact pour `push`, `release` et `workflow_dispatch` (zéro lookup inter-branche `actions/runs`, moindre privilège top-level `contents: read`).
+       - Preuve : `tools/test_container_hardening.py` (**`13/13 OK`** dont `test_container_workflow_ci_gate_enforced_for_all_triggers`).
+     - **Lot 3.3 — GUI React (`apps/gui-renderer/src/components/WorkflowRunPanel.tsx`, `apps/gui-renderer/src/__tests__/workflowRunPanelM11.test.tsx`)** :
+       - Transmission explicite de `expected_preview_digest`, gestion dédiée `STALE_EVIDENCE` / `after_refresh` (rafraîchissement + reprise immédiate même à révision identique avec la nouvelle empreinte), filtrage des états terminaux `ended`/`failed`/`fenced` hors du compteur `Workers de replay actifs`.
+       - Preuves : `pnpm run format:check && typecheck && lint` (**0 warning**), Vitest (**`68/68` fichiers, `549/549` tests PASS** dont `3/3` dans `workflowRunPanelM11.test.tsx`), `pnpm run build` (**`3.19s` PASS**).
+     - **Lot 3.4 — Contrôle portages sélectifs `372a1048` & `e8b6bc9c` (`tools/make/daemon.sh`)** :
+       - `deploy/k8s/base/deployment.yaml` disposait déjà des sondes IPC bornées (`unleash --socket ... --timeout-ms 2000 status`).
+       - Ajout refus lien symbolique (`DATA_ROOT` / `runtime`) et partage de `check_reset_target` sur `make seed RESET=1` dans `tools/make/daemon.sh` (`tools/test_docs_and_examples.py` **`6/6 OK`**).
+     - **Enchaînement** : Démarrage immédiat du **Lot 4** (portes complètes workspace Rust + `cargo deny` + `examples-check` + SPDX/SBOM + `validate.py 0 err / 0 warn` + merge `dev`).
+
+0aq. **`2026-12-12T19:34:00+01:00` — `[DONE]` Lot 2 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `89a16fd1`)** :
      - **Lot 2.1 — Simulateur & Moteur AST (`workflows.rs`, `replay.rs`, `automation/mod.rs`)** :
        - Simulateur : `NodeKind::Fail` arrête immédiatement la visite, retourne `StoreSimStatus::Failed`, `completion_satisfied=false` et `failure_code` ; `visit_for_each` injecte `/items/<node_id>` (et alias `/items/<tail>`) par élément pour évaluer les gardes par ligne.
        - Moteur : `Sequence` et `Repeat` désenveloppent `outputs` (plus de double `outputs/outputs/`) ; gardes indéterminées (`ChoiceSelection::Suspended`, `Repeat` `GuardTruth::Unknown`) retournent `AutomationError::GuardUnknown` (`GUARD_UNKNOWN`) ; `Repeat` épuisé retourne `AutomationError::LoopExhausted` (`LOOP_EXHAUSTED`).
