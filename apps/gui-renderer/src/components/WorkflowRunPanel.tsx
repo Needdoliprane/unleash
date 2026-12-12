@@ -370,7 +370,9 @@ function RunDetail({
       project_id: target.projectId,
       aggregate_id: target.runId,
       expected_revision: verified.revision,
-      payload: {},
+      payload: typeof verified.snapshot.preview_digest === "string"
+        ? { expected_preview_digest: verified.snapshot.preview_digest }
+        : {},
     };
     sending.current = true;
     setFeedback({ kind: "submitting" });
@@ -388,7 +390,13 @@ function RunDetail({
       if (typeof error === "object" && error !== null) {
         const code = "code" in error ? error.code : null;
         const retryClass = "retry_class" in error ? error.retry_class : null;
-        if (code === "RevisionConflict") {
+        if (
+          code === "RevisionConflict" ||
+          (code === "ContractViolation" &&
+            "reason_code" in error &&
+            error.reason_code === "STALE_EVIDENCE" &&
+            retryClass === "after_refresh")
+        ) {
           setFeedback({ kind: "conflict" });
           refresh();
           return;

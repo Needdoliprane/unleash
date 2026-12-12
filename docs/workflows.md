@@ -59,3 +59,5 @@ Pour les payloads complets et prêts à l'emploi, consultez :
 - [`examples/04-workflow-complete-multi-agents/`](../examples/04-workflow-complete-multi-agents/README.md)
 
 ![Atelier Workflows jusqu'à 26 étapes](assets/workflow-26-steps-workbench.png)
+
+La fiche joint l’empreinte de l’aperçu à `StartRun`. Si le serveur répond `STALE_EVIDENCE`, elle relit le run et attend votre confirmation avant tout nouvel envoi.

@@ -373,7 +373,7 @@ fn prepare_start(
         )?;
         if expected_preview != actual_preview {
             return Err(StoreError::ContractViolation {
-                reason: None,
+                reason: Some(unleash_protocol::ReasonCode::StaleEvidence),
                 message: format!(
                     "expected_preview_digest ({expected_preview}) diverge de l'aperçu préparé du run ({actual_preview})"
                 ),

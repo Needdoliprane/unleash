@@ -1369,3 +1369,48 @@ for (const [op, requestLabel] of [
     },
   );
 }
+
+it("T-F005-001 M16 — relit un aperçu périmé avant confirmation explicite", async () => {
+  const digest = () => "sha256:" + String(revision).repeat(64);
+  const attempts: GuiCommandInput[] = [];
+  let revision = 1;
+  const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    if (command === "op_get_daemon_status") return Promise.resolve(response({ mode: "ready" }));
+    if (command === "op_list_runs")
+      return Promise.resolve(runListPage(input.project_id ?? projectId, [], null));
+    switch (command) {
+      case "op_list_projects":
+        return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
+      case "op_get_run":
+        expect(input).toEqual({ project_id: projectId, payload: { run_id: runId } });
+        return Promise.resolve(response({ ...prepared, revision, automation: { automation_version_id: "a", data_revision_id: "d", automation_mode: "replay" }, preview_digest: digest() }));
+      case "op_start_run":
+        attempts.push(input as GuiCommandInput);
+        revision = 2;
+        return Promise.reject(
+          Object.assign(new Error("Révision périmée"), {
+            code: "ContractViolation", reason_code: "STALE_EVIDENCE",
+            retry_class: "after_refresh",
+          }),
+        );
+      default:
+        throw new Error(`Opération inattendue : ${command}`);
+    }
+  });
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  const user = userEvent.setup();
+  render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+  await consultRun(user);
+  await user.click(await screen.findByRole("button", { name: "Démarrer le run" }));
+
+  const detail = await openTechnicalRunDetails(user);
+  expect(await detail.findByText("2")).toBeVisible();
+  expect(detail.getByText("Préparé")).toBeVisible();
+  expect(detail.getByRole("alert")).toHaveTextContent("Les données du run ont changé.");
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]?.payload).toEqual({ expected_preview_digest: "sha256:" + "1".repeat(64) });
+  await user.click(await screen.findByRole("button", { name: "Démarrer le run" }));
+  expect(attempts[1]?.payload).toEqual({ expected_preview_digest: digest() });
+  expect(attempts[1]?.command_id).not.toEqual(attempts[0]?.command_id);
+});

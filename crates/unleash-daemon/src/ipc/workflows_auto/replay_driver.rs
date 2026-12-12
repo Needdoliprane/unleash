@@ -1896,6 +1896,11 @@ mod tests {
             run_id: RunId,
             inputs: Option<serde_json::Map<String, Value>>,
         ) -> Revision {
+            self.prepare_run(run_id, inputs);
+            self.start_prepared(run_id)
+        }
+
+        fn prepare_run(&mut self, run_id: RunId, inputs: Option<serde_json::Map<String, Value>>) {
             let create_seq = self.alloc_seq();
             let mut create_body = json!({
                 "mission_id": self.mission,
@@ -1922,7 +1927,9 @@ mod tests {
                 .store
                 .create_prepared_workflow_run(create_env, self.caller.clone())
                 .unwrap();
+        }
 
+        fn start_prepared(&mut self, run_id: RunId) -> Revision {
             let start_seq = self.alloc_seq();
             let start_env = self.make_env(
                 start_seq,
@@ -2146,6 +2153,36 @@ mod tests {
             .inspect_mechanical_replay_state(run_p)
             .unwrap();
         assert_eq!(done_p.run_state, "succeeded");
+    }
+
+    #[test]
+    fn t_f005_m16_stale_preview_requires_refresh() {
+        let mut bench = DriverTestBench::new("m16-preview");
+        let run = RunId::from_u128(0xD005_8002);
+        bench.prepare_run(run, None);
+        let seq = bench.alloc_seq();
+        let cmd = bench.make_env(
+            seq,
+            run.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({"expected_preview_digest":Sha256Digest::from_bytes(b"stale")}),
+        );
+        let err = bench
+            .runtime
+            .store
+            .start_prepared_workflow_run(cmd, bench.caller.clone())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.reason_code(),
+            Some(unleash_protocol::ReasonCode::StaleEvidence)
+        );
+        assert_eq!(
+            err.retry_class(),
+            unleash_protocol::RetryClass::AfterRefresh
+        );
+        bench.start_prepared(run);
     }
 
     #[test]
