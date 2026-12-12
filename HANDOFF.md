@@ -796,3 +796,99 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (Up, `/work/` vide et nettoyé, caches partagés `/cargo-target/shared` et `/cargo-home`, 4 binaires release Linux ARM64 `g0028` à jour : `unleash` `933dbda4…`, `unleashd` `f243ea5e…`, `unleash-process-host` `6677af2c…`, `unleash-agent-worker` `52b63719…`).
 - **Caches hôte SSD APFS (`tools/bench/env.sh`)** : `/Volumes/Home/MacStudioData/Caches/unleash-cargo-target`, `/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer`, `/Volumes/Home/MacStudioData/Caches/pnpm-store` (0 `node_modules` ni `target/` créé sur SMB).
 - **Artefacts captures navigateur AVANT / APRÈS / AFTER-P3 / AFTER-V2** : `/Users/louis/.gemini/antigravity/brain/12e27931-a073-4513-8f91-2f50e551363c/screenshots/{before,after,after-p3,after-v2}/` (51 AVANT + 50 APRÈS `g0025` + 50 AFTER-P3 `g0026` + 25 AFTER-V2 `g0028`).
+
+## Mandat 16 · Unleash · reprise Neon · 2026-12-12T17:05:24Z
+
+- Worktree `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-unleash`, branche locale `fix/codex-v2-audit-unleash`. Base `origin/dev` à `db2cdc2293cb8d511d60376c5979e36a06019169`. Création après `git fetch --no-tags origin`, puis `git pull --no-tags --ff-only origin dev` et actualisation finale par `git pull --no-tags --rebase origin dev`.
+- Dernier correctif `b6b077361af17d426ebfa8e058aa6883bdee45b5`. Arbre produit testé `c26cff579e563051b8655b6ab43ffe187cca50e7` identique après regroupement. Le commit qui ajoute cette section termine la remise. Son SHA exact est consigné dans le rapport externe après commit. `git status --porcelain` vide avant ajout de cette section.
+- Rapport `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-unleash.md`. Aucun push, tag ni changement de branche partagée. Conserver ce worktree pour Neon jusqu’à intégration et vérification. Pas de modification du dossier de conception, validation non exécutée.
+- Codex, parent `/root` (01a26afc-de5a-7e30-b604-a350035571bf), seul auteur. Appuis de lecture `/root/store`, `/root/driver`, `/root/worker`, `/root/gui` terminés, UUID enfants non exposés par l’outil. Revue indépendante puis corrections sur la même branche. Aucun autre checkout attribué.
+- Résultat natif macOS, 347 tests Rust réussis, 548 Vitest et 1 unittest Python réussis, zéro échec final. Rustfmt et Clippy strict réussis. Les 21 tests ignorés par le daemon nécessitent des binaires dédiés ou des fixtures à lancement réservé. Les 23 tests hors sélection du worker n’ont pas été lancés, notamment pour éviter toute écriture de clé.
+- Les tests vérifient les opérations locales. L’échéance est testée à 4 999 puis 5 000 ms avec résolution simulée dans SQLite. Le reçu perdu est simulé en mémoire. La copie des objets est bornée en lecture, sans mesure de mémoire globale ni preuve de résistance du volume à un crash.
+- Trois changements de protocole exigent plus de 60 lignes de code produit. Il faut relier journal et accusé C12, traiter échéance et réconciliation dans la transaction du Store, et coordonner publication, repli et rétention des instantanés. Ces transitions traversent plusieurs fonctions et dépassent le format des correctifs standards. Aucune nouvelle dépendance.
+
+### Quinze causes P1 sur la base de départ
+
+| Commit | Défaut et correction | Témoin permanent, nom ou fragment | Rouge → vert |
+| --- | --- | --- | --- |
+| `42886f48` | `NOT_EXECUTED` annoncé terminé, corrigé en `RUN_FAILED` avec zéro effet | `t_adr25_m16_terminal_event_reports_only_executed_steps` | workerred → bfull |
+| `aa6434d5` | Démarrage sur aperçu périmé, refus `STALE_EVIDENCE`, relecture et confirmation manuelle | `t_f005_m16_stale_preview_requires_refresh + Vitest M16 aperçu` | daemonred3, guired2 → native3, vitstable |
+| `e57564c8` | Séquence poursuivie après `fail`, branche partielle prise pour un succès | `t_f006_008_m16_stop_on_fail + m16_unknown_does_not_win_join` | daemonred3, edgesred2 → native3 |
+| `2b937437` | Échantillon CSV limité à l’en-tête accepté comme ligne | `t_f019_m16_empty_sample_is_not_a_synthetic_row` | daemonred3 → native3 |
+| `42ef0098` | Empreinte aveugle aux sorties, clé de reprise du crochet conservée sur les entrées | `t_f019_m16_item_digest_binds_observed_output` | hashred → native3 |
+| `fb1aa570` | Matrice au vert sans test Cargo exécuté. Contrôle commun C7, C8 et C10, témoin direct C7 | `test_mysql_frontier_requires_executed_barrier_and_nonempty_inventory` | matrixred → matrixgreen |
+| `1e8bdea7` | `any_success` sans boucle laissait run et place actifs. Retrait limité au curseur intact sans boucle visitée | `t_f019_007_m16_any_success_releases_skipped_loop` | daemonred3 → native3 |
+| `6dcd2511` | Deux vues comptaient les workers terminés comme actifs. Libellé « observés » | `Vitest T-F005-001 M16 worker terminé` | guired2 → vitstable |
+| `ffca855c` | Reprise `executed` bloquée après reçu perdu. Seul l’événement final reste réémissible jusqu’au reçu C12 | `t_adr25_m16_republish_terminal_after_lost_ack` | lostred → bfull |
+| `1a30544a` | Décodeur acceptant un index hors shard, déjà refusé plus tard par le runner | `adr26_m16_resume_is_bounded_by_actual_shard` | boundred → bfull |
+| `1c24369f` | Objet altéré republié après contrôle. Vérification taille et SHA durant copie par blocs de 8 Kio avant renommage | `t_f002_m16_restore_rechecks_contents_before_publication` | hashred → finalstore |
+| `31d702b5` | Régression de `(epoch, seq)` sous `current` pour un même flux. Verrou par volume et repli si base ou marqueur corrompu | `t_f002_m16_current_never_moves_back_within_a_stream` | storered, recoverred, markerred → finalstore |
+| `2b545184` | Choix simulé sans la valeur de la ligne courante | `t_f006_008_m16_choice_sees_each_row` | daemonred3 → native3 |
+| `050a5d76` | Rendu indisponible qualifié à tort quand l’opération est atteinte | `t_f019_m16_render_is_not_qualified_without_a_producer` | daemonred3 → native3 |
+| `b6b07736` | Expiration absente ou remplacée par une erreur générique. À 5 000 ms, bail et place restent réservés si effet inconnu, puis échec après résolution | `t_f005_m16_deadline_retains_inflight_capacity + m16_deadline_beats_driver_failure` | daemonred3, timeoutred2, edgesred2 → native3 |
+
+### Comparaison des contrats publics en lecture seule
+
+- AI-Guard `bfcaea5c57830a96dd9272038940ea8ab7eec85a` à la pointe distante. `docs/unleash-guard-v1.md` et `crates/unleash-guard-adapter/src/adapter.rs` concordent sur `unleash.guard.v1.1`, `/v1/evaluate` et `x-unleash-guard-key-id`. Les fichiers `guard-v1-jcs-hmac-vectors.json` des schémas publics et des fixtures Unleash sont identiques, 13 vecteurs v2. Comparaison de fichiers, sans exécution cryptographique.
+- La phase 2 relie `approval_resolution` à l’évaluation précédente dans `runner.rs`. `docs/engineering/PERSISTENT_WORKSPACES_V1.md`, `unleash-web/src/config.rs` et `auth/aiguard_proxy.rs` prévoient le préfixe `/ui-proxy/workspaces/…`, `UNLEASH_WEB_BASE_PATH` et les en-têtes `x-aiguard-*`. Échange réel non exécuté.
+- AIFM `4e50209a5dd39a3098338f62b33f1aca012974a4` à la pointe distante. Le bootstrap conserve `/fetch` (v1/v2) et `/claim-start` du socle AIFM-023. Les neuf POST supplémentaires de `infra/orchestration/worker-missions-v2.openapi.yaml` couvrent notamment checkpoint, resume-context, événements, shard-context, item-commit, batch-report et relais C14. Le client vérifie `X-AIFM-Receipt-SHA256` pour les reçus.
+- Écart CDR à arbitrer par C12. `docs/attachments-cdr-policy.md` et `docs/webhooks-triggers.md` décrivent les pages PNG assainies de `aifm.workflow-execution.v1`. Le POST `webhook-attachment-page` de `client.rs` est absent de cette spécification v2. `bootstrap.rs` contrôle les pages avant matérialisation. La consommation jusqu’au workflow reste à établir, la création locale du run utilise `inputs: None`.
+- Reprise ADR-26 à arbitrer par C12. Le contexte fermé donne le shard et le curseur, sans compteurs durables du coupe-circuit. `runner.rs` remet les compteurs locaux à zéro. Définir avec le producteur la restitution de l’historique avant de revendiquer une continuité entre Pods. Aucun champ inventé.
+- OVTP Ops, fichiers publics disponibles sans SHA Git local. `docs/logging-contract.md` et `unleash-platform/src/logging.rs` concordent sur stdout JSON, timestamp UTC Z, niveau minuscule, service et message. `docs/oidc-mfa-contract.md` vise AIFM/Hector. Le rôle local `unleash-viewer` suit `docs/web-and-oidc.md`, `auth/oidc.rs` et `server.rs` pour la lecture seule. La politique MFA effective relève de l’issuer.
+- CSV à vérifier sur données réelles. `workflows_auto/data.rs` accepte `row_id_column`. `replay_driver.rs::build_items_for_replay` réimporte sans schéma et `replay_reconcile.rs` lit la source droite lors de l’exécution. La stabilité de l’identité métier et l’épinglage complet des deux sources restent à démontrer.
+- CI lue dans `.github/workflows/container-image.yml`. Le job image dépend de `ci-gate`. Sans configuration Docker Hub, la CI prévoit Trivy bloquant. Ce chemin ne donne aucun résultat Scout.
+
+### À QUALIFIER PAR NEON (DOCKER/K8S)
+
+1. Récupérer la branche locale à la pointe indiquée, actualiser `origin/dev`, réconcilier les nouveaux correctifs puis intégrer sur `dev` sous la responsabilité de Neon. Surveiller en particulier `docs/ai-guard-integration.md` aussi touché par la branche distincte `fix/codex-v2-cablage`, et préserver le travail parallèle sur `HANDOFF.md` du checkout principal.
+2. Rejouer les suites complètes du dépôt, tests CLI et binaires empaquetés, matrice réelle, MySQL 8.4 TLS et sauvegarde sur volumes de référence avec publications concurrentes et interruptions. Contrôler identité CSV, double source et reprise de lot après redémarrage.
+3. En DEV puis QA, croiser C12, C14, C15, NATS JetStream et AI-Guard réels. Vérifier perte du reçu puis deuxième reprise après accusé, décision humaine, CDR jusqu’à la consommation, reprise de shard et seuil du coupe-circuit. Vérifier sous Playwright connecté la relecture d’aperçu, les workers, le viewer OIDC et le proxy de workspace.
+4. Vérifier sur le SHA intégré les suites complètes, `ci-gate`, Scout effectivement exécuté et les résultats DEV/QA. Promotion `dev → main` uniquement après tests et QA PASS. Zéro tag `v*` sans accord de Louis. Aucune publication, intégration ou CI lancée par cet audit.
+
+### Exécutions natives et résultats, y compris les tentatives en échec
+
+Dans le worktree ci-dessus, chaque commande passe par `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/louis/.local/bin /opt/homebrew/bin/rtk proxy /bin/sh -c`. Préambule commun `export CARGO_TARGET_DIR=/Volumes/Home/MacStudioData/Caches/unleash-cargo-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 TMPDIR="$PWD/.claude/evidence/mandat16/native"; cargo=/Users/louis/.cargo/bin/cargo;`
+Les résultats indiquent réussites/exécutés. Pour reproduire, recréer les deux dossiers temporaires avec `mkdir -p .claude/evidence/mandat16/native .m16` et remettre les liens du cache partagé. Les filtres et exclusions restent séparés. Le dernier changement du Store est couvert par finalstore après native3. Les commandes identiques s’appliquent aux étapes successives du correctif. Les deux liens temporaires `apps/gui-renderer/{dist,node_modules}` visaient le cache APFS `/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer/apps/gui-renderer/`. Liens et répertoire de tests `.m16` retirés. Les journaux détaillés sont remplacés après examen par les résultats ci-dessous.
+- workerred · `$cargo test --locked -p unleash-aifm-bootstrap --lib m16` → 0/1, 45 filtrés. RUN_COMPLETED sur refus.
+- daemonred · `$cargo test --locked -p unleash-daemon --lib m16` → compilation refusée, frontendDist absent avant lien du cache partagé.
+- guired · `cd apps/gui-renderer && node_modules/.bin/vitest run src/__tests__/workflowRun.test.tsx -t M16` → 0/2, 32 filtrés, fixture incomplète.
+- guired2 · `cd apps/gui-renderer && node_modules/.bin/vitest run src/__tests__/workflowRun.test.tsx -t M16` → 0/2, 32 filtrés, deux assertions métier.
+- daemonred2 · `$cargo test --locked -p unleash-daemon --lib m16` → 0/5, 236 filtrés, dont trois définitions sans name.
+- daemonred3 · `$cargo test --locked -p unleash-daemon --lib m16` → 0/7, 236 filtrés, fixtures corrigées.
+- matrixred · `python3 -B -m unittest tools.e2e.test_deployments_matrix` → 0/1, 3 sous-cas échoués.
+- storered · `$cargo test --locked -p unleash-store --lib m16` → 0/1, 79 filtrés, régression de séquence.
+- lostred · `$cargo test --locked -p unleash-aifm-bootstrap --lib m16` → 0/2, 45 filtrés.
+- hashred · `$cargo test --locked -p unleash-harness -p unleash-store --lib --no-fail-fast m16` → harness 0/1, 17 filtrés et store 0/2, 78 filtrés.
+- guistale · `cd apps/gui-renderer && node_modules/.bin/vitest run src/__tests__/workflowRun.test.tsx -t M16` → 1/1, 32 filtrés.
+- firstgreen · `$cargo test --locked -p unleash-daemon -p unleash-harness --lib m16 -- --skip any_success_releases` → daemon 3/3, 237 filtrés et harness 1/1, 17 filtrés.
+- matrixgreen · `python3 -B -m unittest tools.e2e.test_deployments_matrix` → 1/1, doubles locaux.
+- workergreen · `$cargo test --locked -p unleash-aifm-bootstrap --lib m16` → 1/1, 45 filtrés.
+- storegreen · `$cargo test --locked -p unleash-store --lib m16` → compilation E0308 sur conversion.
+- storegreen2 · `$cargo test --locked -p unleash-store --lib m16` → 2/2, 78 filtrés.
+- guigreen · `cd apps/gui-renderer && node_modules/.bin/vitest run src/__tests__/workflowRun.test.tsx` → 34/34.
+- lostgreen · `$cargo test --locked -p unleash-aifm-bootstrap --lib m16` → 2/2, 45 filtrés.
+- drivergreen · `$cargo test --locked -p unleash-daemon --lib m16` → 6/6, 236 filtrés.
+- clippy1 · `$cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → échec, 4 indexations worker, 2 découpes et 1 import store.
+- boundred · `$cargo test --locked -p unleash-aifm-bootstrap --lib adr26_m16` → 0/1, 47 filtrés.
+- boundgreen · `$cargo test --locked -p unleash-aifm-bootstrap --lib m16` → 3/3, 45 filtrés.
+- clippy2 · `$cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → échec, 1 terminaison, 2 conversions, 2 passages par valeur.
+- timeoutred · `$cargo test --locked -p unleash-daemon --lib m16_deadline` → compilation E0277 sur MonotonicClockPort.
+- timeoutred2 · `$cargo test --locked -p unleash-daemon --lib m16_deadline` → 0/1, 242 filtrés.
+- timeoutgreen · `$cargo test --locked -p unleash-daemon --lib m16_deadline` → 1/1, 242 filtrés.
+- native · `$cargo test --locked -p unleash-daemon -p unleash-store -p unleash-harness --lib --no-fail-fast` → daemon 219/222, 21 ignorés (délais fun001_restore_step3, bug_p1_6, t_f011_003_connect), harness 18/18, store 78/80 (q13b, q14 refusent .claude).
+- clippy3 · `$cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → OK sur état intermédiaire.
+- vitall · `cd apps/gui-renderer && node_modules/.bin/vitest run` → 547/548 en 67 fichiers, attente de Terminaux dans accessibility.test.tsx.
+- vitstable · `cd apps/gui-renderer && node_modules/.bin/vitest run --maxWorkers=3` → 548/548 en 67 fichiers, zéro ignoré.
+- recoverred · `$cargo test --locked -p unleash-store --lib m16_current` → 0/1, 79 filtrés, current SQLite corrompu.
+- edgesred · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-daemon --lib -- m16_deadline_beats m16_unknown_does` → compilation E0277 sur u64 SQLite.
+- edgesred2 · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-daemon --lib -- m16_deadline_beats m16_unknown_does` → 0/2, 243 filtrés, jointure inconnue et expiration prioritaire.
+- bfull · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-aifm-bootstrap --lib -- runner:: v2::tests:: wire::tests::` → 25/25, 23 filtrés.
+- native2 · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-daemon -p unleash-store -p unleash-harness --lib --no-fail-fast -- --test-threads=3` → compilation E0425/E0282, paramètre de bail manquant.
+- clippy4 · `export TMPDIR="$PWD/.m16"; $cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → échec E0425/E0282, même paramètre.
+- fmtcheck1 · `$cargo fmt --check -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap` → OK sur état intermédiaire.
+- native3 · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-daemon -p unleash-store -p unleash-harness --lib --no-fail-fast -- --test-threads=3` → daemon 224/224, 21 ignorés, harness 18/18 et store 80/80, zéro échec.
+- clippy5 · `export TMPDIR="$PWD/.m16"; $cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → OK après rétablissement du paramètre.
+- markerred · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-store --lib m16_current` → 0/1, 79 filtrés, marqueur corrompu et base lisible.
+- finalstore · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-store --lib -- --test-threads=3` → 80/80, zéro ignoré, repli sur base et marqueur inclus.
+- clippy6 · `export TMPDIR="$PWD/.m16"; $cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets -- -D warnings` → OK sur les quatre crates finales.
+- fmtfinal · `$cargo fmt --check -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap` → OK sur les quatre crates finales.
