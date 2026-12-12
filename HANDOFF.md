@@ -819,3 +819,25 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - **Banc Docker Unleash** : `unleash-bench-m4b-20261125` (Up, `/work/` vide et nettoyé, caches partagés `/cargo-target/shared` et `/cargo-home`, 4 binaires release Linux ARM64 `g0028` à jour : `unleash` `933dbda4…`, `unleashd` `f243ea5e…`, `unleash-process-host` `6677af2c…`, `unleash-agent-worker` `52b63719…`).
 - **Caches hôte SSD APFS (`tools/bench/env.sh`)** : `/Volumes/Home/MacStudioData/Caches/unleash-cargo-target`, `/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer`, `/Volumes/Home/MacStudioData/Caches/pnpm-store` (0 `node_modules` ni `target/` créé sur SMB).
 - **Artefacts captures navigateur AVANT / APRÈS / AFTER-P3 / AFTER-V2** : `/Users/louis/.gemini/antigravity/brain/12e27931-a073-4513-8f91-2f50e551363c/screenshots/{before,after,after-p3,after-v2}/` (51 AVANT + 50 APRÈS `g0025` + 50 AFTER-P3 `g0026` + 25 AFTER-V2 `g0028`).
+
+
+---
+
+## Mandat Actif 06 (GLOBAL) — Câblage Système & Qualification (`2026-12-12T20:52:00+01:00`)
+
+- **Branche / Worktree** : `fix/system-wiring-e2e` (`/Volumes/Home/MacStudioData/tmp/ovpt-worktrees/wt-wiring-unleash`, base `origin/dev@dabd18a3`)
+- **Commits intégrés** :
+  - `eb233adc` : `fix(web): preserve signed UTF-8 workspace display names [REQ-PERSIST-010]`
+  - `af24f0e3` : `fix(guard): propagate OVPT request ID alongside GuardPort correlation [REQ-SEC-009]`
+  - `3a1d92e8` : `fix(cli): reject help-only completion for ephemeral missions [REQ-WF-006]`
+  - `9e68a524` : `test(guard): parse AI-Guard NDJSON startup log and enforce v1.1 local human approval` (conforme `-D clippy::indexing-slicing`)
+- **Preuves vérifiées (100 % PASS)** :
+  - `cargo fmt --all -- --check` : **PASS**
+  - `cargo clippy --package unleash-web --package unleash-cli --package unleash-guard-adapter --package unleash-testkit --all-targets -- -D warnings` : **PASS**
+  - **Couture 3 live contre binaire réel `agentsandbox` (`ai-guard@1a46f203`)** :
+    - `t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations` : **PASS**
+    - `t_aiguard_live_cross_v1_1_daemon_phase1_human_decision_and_phase2_approval` : **PASS** (Phase 1 `require_approval` → décision humaine réelle dans `ai-guard` → Phase 2 `allow` dispatch unique ; refus/sans approbation `dispatch_count == 0`)
+  - `unleash-guard-adapter` (`t_fv3_13_pinned_ai_guard_jcs_hmac_vectors_match_byte_for_byte`, `t_pnc_g11_hmac_kid`, `t_adr25_guard_v1_1`, `t_f017_guard_adapter`, `redteam_guard_fail_closed`) : **25/25 PASS**
+  - `unleash-web` (dont `persistent_confined_ui`, proxy signé `x-aiguard-*`, UTF-8 display names, 403 IDOR) : **45/45 PASS**
+  - **Couture 4** (`unleash-aifm-bootstrap` : `worker_missions_v2` 12/12, `worker_missions_v2_batch` 2/2, `workflow_execution_bundle_v1` 5/5, `cpython_numeric_limits`, `redteam_bootstrap_ssrf`, unit 45/45) : **66/66 PASS**
+- **Blocage promotion `main`** : en attente de CI GitHub Actions verte + images OCI CI + parcours QA live (dépendants du `RuntimeClass` Talos et des secrets interconnect `ai-guard`).
