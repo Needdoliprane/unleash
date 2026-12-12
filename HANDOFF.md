@@ -4,16 +4,96 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T18:00:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T20:47:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (prête pour promotion fast-forward `dev` → `main`, zéro tag `v*`)
-- **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git de l'image OCI qualifiée** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
-- **État `git status`** : Clôture intégrale Mandat 58 (Lots 1–4 + CI `ci.yml` & `container-image.yml` 100 % verts + Docker Scout `0C/0H fixable` + K8s DEV & QA E2E 100 % PASS, `core.fileMode = false`, zéro secret exposé `INV-052`)
+- **Branche active** : `dev` (intégration de `fix/astra63-p1-remediation` — Lots 1 à 4 `[DONE]` localement ; `main@b760ba0a` retenue en **NO GO** tant que CI `ci.yml` + `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`) + recette K8s DEV/QA sur le nouveau digest OCI ne sont pas 100 % PASS)
+- **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
+- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — à promouvoir vers le digest du nouveau HEAD `dev` après CI verte)
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 11 — 100 % des portes locales & E2E verts, intégration sur `dev`, en attente des pipelines GitHub Actions (`ci.yml` + `container-image.yml`) avant miroir Harbor DEV, déploiement/recette K8s DEV+QA et promotion conditionnelle `main` (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+
+### Runs CI / Pipelines asynchrones
+- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 11) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `DONE` (`completed / success`).
+- `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
+- `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
 
 ## 2. Journal chronologique des actions
 
-0an. **`2026-12-12T18:00:00+01:00` — `[DONE]` Clôture complète Mandat 58 (`g0038-consolidated-claude-codex`) — CI GitHub Actions (`ci.yml` + `container-image.yml` bloquée par `ci-gate`), Docker Scout `0C / 0H fixable`, Miroir Harbor DEV & Qualification E2E K8s DEV + QA 100 % PASS ; Promotion `dev` → `main`** :
+0as. **`2026-12-12T20:47:00+01:00` — `[DONE]` Lot 4 Qualification Globale Locale + Alignements Régression + Sync Docs/Dossier (`g0039-astra63-p1-remediation`) ; `[EN ATTENTE CI]` Pipelines `dev` → K8s DEV/QA → Promotion conditionnelle `main`** :
+     - **3 régressions de compatibilité détectées et résolues lors du sweep complet `--workspace --all-features`** :
+       1. `crates/unleash-store/src/automations/data_validation.rs` : ajout du champ optionnel `#[serde(default, rename = "row_id_column")]` dans `CsvValidationChecks` (`deny_unknown_fields` préservé) → `t_v1_ipc_3b_c` **`10/10 PASS`**.
+       2. `crates/unleash-harness/src/engine/automation/replay.rs` : séparation propre entre `batch_key_digest` (entrées du lot, stable à travers crash/pause/reprise pour `ExecutionFrame::item_barrier_key`) et `BatchSummary.item_results_digest` (sorties observées `(item_index, item, &step_out)`) → `t_f019_automations` **`27/27 PASS`**, `t_m11_lot2_replay_engine` **`3/3 PASS`**, `t_audit_w3f_bughunt` reprise/pause sans doublon **PASS**.
+       3. `crates/unleash-store/src/workflow_run_start.rs` : distinction boucle `for_each` (`step_timeout = run_deadline`, le `timeout_seconds` d'une action étant par itération) vs étape mono-action (`step_timeout = min(run_deadline, action_timeout)`) → `t_g0011_a01_302_urgent_control_admitted_during_active_replay` **`1/1 PASS (23.51s)`**, `t_m11_lot1_deadlines_and_foreach` **`3/3 PASS (3.15s)`**.
+       4. `crates/unleash-daemon/tests/e2e_v1_acceptance.rs:1457` : alignement de l'assertion héritée sur `v11_root_fail_workflow_doc` (`WorkflowSimulationStatus::Failed` attendu pour un nœud racine `fail`) → `e2e_v1_acceptance` **`4/4 PASS`**.
+     - **Synchronisation documentation** : `docs/workflows.md` (échéances transactionnelles `min(run_deadline, action_timeout)`, `GUARD_UNKNOWN`, `LOOP_EXHAUSTED`, `STALE_EVIDENCE`), `deploy/k8s/README.md` (`--expected-digest`, `--snapshot-project` / `--after-pod-loss`).
+     - **Preuves Portes Locales & E2E 100 % Vertes** :
+       - `cargo fmt --all -- --check` : **OK**
+       - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` : **0 warning (`1m 36s`)**
+       - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` : **0 warning (`1m 32s`)**
+       - `cargo deny check` : **`advisories ok, bans ok, licenses ok, sources ok`**
+       - `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4` + re-runs post-alignement (`t_f019_automations` 27/27, `e2e_v1_acceptance` 4/4, `t_v1_ipc_3b_c` 10/10, `t_audit_w3f_bughunt` 22/22, `t_m11_lot1_deadlines_and_foreach` 3/3, `t_m11_lot2_replay_engine` 3/3, `t_m11_lot2_sim_qualif_csv` 3/3, `t_m11_2_3_reconcile` 1/1) : **100 % PASS (22 crates + doctests)**
+       - Frontend (`apps/gui-renderer`) : `format:check`, `typecheck`, `lint --max-warnings 0`, Vitest **`68/68` fichiers (`549/549` tests)**, `vite build` (**`3.98s`**) : **100 % PASS**
+       - Playwright E2E Web (`UNLEASH_LIVE_TESTS=0 pnpm test:e2e`, Keycloak `ovtp-ops` live + `persistent-confined-ui.spec.ts` `SIGTERM`) : **`16/16 PASS`** (`15/15` en `26.1s` + `1/1` en `4.5s`)
+       - Python `tools` (`python3 -B -m unittest discover -s tools -v`) : **`73/73 OK` (`skipped=1`, `280.1s`)**
+       - `make examples-check` : **`8/8 OK`** ; SPDX **`1274/1274 (missing 0)`** & SBOM `--check` : **OK**
+       - Dossier `.claude/` (`sync.py` + `current_state.py` + `regen.py` + `validate.py`) : **`0 errors, 0 warnings`**
+     - **Promotion Git** : merge `--no-ff` de `fix/astra63-p1-remediation` sur `dev`, suppression de la branche locale temporaire, push sur `origin/dev`. `main@b760ba0a` reste strictement retenue jusqu'à validation complète de `ci.yml`, `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`), miroir Harbor DEV et recette E2E K8s DEV + QA sur le nouveau digest OCI.
+
+0ar. **`2026-12-12T19:57:00+01:00` — `[DONE]` Lot 3 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `f6aa258a`)** :
+     - **Lot 3.1 — Matrice E2E sans faux verts (`tools/e2e/run_deployments_matrix.py`, `tools/test_deployments_matrix.py`)** :
+       - Élimination des 9 faux verts : `parse_only_indices` rejette `--only` vide/inconnu/hors plage (`exit 2`), `evaluate_compose_output` exige `N/N >= 23/23` sans `[FAIL]` (jamais `1/23 PASS`), `evaluate_mysql_boundary` exige `passed >= 1, failed == 0, ignored == 0` (jamais `0 passed / 4 ignored`), `verify_sse_resume_chunk` exige `seq > prev_seq` ET `project_id` correspondant, `evaluate_k8s_parity` valide `--expected-digest` exact (`sha256:`), suites Cargo exigent `passed >= 1`.
+       - Preuve : `python3 -B -m unittest tools/test_deployments_matrix.py -v` (**`9/9 OK`**).
+     - **Lot 3.2 — CI `container-image.yml` (`tools/test_container_hardening.py`)** :
+       - Vérifié que `ci-gate: uses: ./.github/workflows/ci.yml` + `needs: [ci-gate]` s'exécute sur le SHA exact pour `push`, `release` et `workflow_dispatch` (zéro lookup inter-branche `actions/runs`, moindre privilège top-level `contents: read`).
+       - Preuve : `tools/test_container_hardening.py` (**`13/13 OK`** dont `test_container_workflow_ci_gate_enforced_for_all_triggers`).
+     - **Lot 3.3 — GUI React (`apps/gui-renderer/src/components/WorkflowRunPanel.tsx`, `apps/gui-renderer/src/__tests__/workflowRunPanelM11.test.tsx`)** :
+       - Transmission explicite de `expected_preview_digest`, gestion dédiée `STALE_EVIDENCE` / `after_refresh` (rafraîchissement + reprise immédiate même à révision identique avec la nouvelle empreinte), filtrage des états terminaux `ended`/`failed`/`fenced` hors du compteur `Workers de replay actifs`.
+       - Preuves : `pnpm run format:check && typecheck && lint` (**0 warning**), Vitest (**`68/68` fichiers, `549/549` tests PASS** dont `3/3` dans `workflowRunPanelM11.test.tsx`), `pnpm run build` (**`3.19s` PASS**).
+     - **Lot 3.4 — Contrôle portages sélectifs `372a1048` & `e8b6bc9c` (`tools/make/daemon.sh`)** :
+       - `deploy/k8s/base/deployment.yaml` disposait déjà des sondes IPC bornées (`unleash --socket ... --timeout-ms 2000 status`).
+       - Ajout refus lien symbolique (`DATA_ROOT` / `runtime`) et partage de `check_reset_target` sur `make seed RESET=1` dans `tools/make/daemon.sh` (`tools/test_docs_and_examples.py` **`6/6 OK`**).
+     - **Enchaînement** : Démarrage immédiat du **Lot 4** (portes complètes workspace Rust + `cargo deny` + `examples-check` + SPDX/SBOM + `validate.py 0 err / 0 warn` + merge `dev`).
+
+0aq. **`2026-12-12T19:34:00+01:00` — `[DONE]` Lot 2 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `89a16fd1`)** :
+     - **Lot 2.1 — Simulateur & Moteur AST (`workflows.rs`, `replay.rs`, `automation/mod.rs`)** :
+       - Simulateur : `NodeKind::Fail` arrête immédiatement la visite, retourne `StoreSimStatus::Failed`, `completion_satisfied=false` et `failure_code` ; `visit_for_each` injecte `/items/<node_id>` (et alias `/items/<tail>`) par élément pour évaluer les gardes par ligne.
+       - Moteur : `Sequence` et `Repeat` désenveloppent `outputs` (plus de double `outputs/outputs/`) ; gardes indéterminées (`ChoiceSelection::Suspended`, `Repeat` `GuardTruth::Unknown`) retournent `AutomationError::GuardUnknown` (`GUARD_UNKNOWN`) ; `Repeat` épuisé retourne `AutomationError::LoopExhausted` (`LOOP_EXHAUSTED`).
+     - **Lot 2.2 — Qualification fidèle (`automations.rs`)** :
+       - Zéro ligne synthétique `dry-run-0` lorsqu'une révision CSV explicite (`spec.sample_dr.is_some()`) contient 0 ligne ; vérification `replay_action_executable` et `V12DryRunPort::validate_action_implementation` refusant `demo.data.render` (aucun producteur local) dès la qualification.
+     - **Lot 2.3 — Identité CSV, épinglage `right_source` & vrai `item_results_digest` (`workflow_run_plan.rs`, `mechanical_replay.rs`, `data.rs`, `replay_driver.rs`, `replay_reconcile.rs`, `replay.rs`)** :
+       - Préservation de `row_id_column` (`ValidateAutomationData` → `evaluation_reports.required_checks` → `MechanicalAutomationInputs` → `build_items_for_replay`, ex. `INV-42` au lieu de `row-000000`).
+       - Épinglage SHA-256 de `right_source` dans `RunAutomationPlan.pinned_project_sources` (inclus dans `effective_bundle_hash` / `preview_digest`) et vérification fail-closed `STALE_EVIDENCE` dans `replay_reconcile.rs` si `right.csv` dérive avant exécution.
+       - `BatchSummary.item_results_digest` calculé sur `(item_index, item, &step_out)` avec `target_id`/`business_identity`/`mutation_count` observés.
+     - **Lot 2.4 — Circuit-breaker ADR-26 & `resume_after_index` (`v2.rs`, `runner.rs`)** :
+       - `decode_shard_context_strict` rejette `resume_after_index >= shard.items.len()` ; `BatchCircuitBreakerState` + `execute_batch_shard_with_state` et persistance `0600` côté `run_worker_batch_shard` conservent les compteurs cumulés à travers une reprise.
+     - **Preuves Lot 2 réellement exécutées** :
+       - `cargo test --locked -p unleash-harness --test t_m11_lot2_replay_engine` : **`3/3 PASS (0.00s)`**
+       - `cargo test --locked -p unleash-aifm-bootstrap --test worker_missions_v2_batch` : **`3/3 PASS (0.30s)`**
+       - `cargo test --locked -p unleash-daemon --lib t_f019_015` : **`4/4 PASS (1.42s)`** ; `t_m11_2_3_reconcile` : **`1/1 PASS (0.33s)`**
+       - `cargo test --locked -p unleash-daemon --test t_m11_lot2_sim_qualif_csv` : **`3/3 PASS (2.40s)`**
+     - **Enchaînement** : Démarrage immédiat du **Lot 3** (`[EN COURS]`).
+
+0ap. **`2026-12-12T18:59:00+01:00` — `[DONE]` Lot 1 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `01d67814`)** :
+     - **Lot 1.1 — Monotonie atomique sauvegardes + restauration streaming `< 128 MiB` + reprise idempotente + témoin K8s NFS (`cf673da0`)** :
+       - `crates/unleash-store/src/{backup.rs,persist_sync.rs}`, `crates/unleash-daemon/src/main.rs`, `tools/e2e/verify_k8s_unleash.py`, `tools/test_container_hardening.py` : verrou exclusif `.publish.lock`, `ensure_monotonic_snapshot` (refus `StaleFence` si `(daemon_epoch, last_event_sequence)` régresse ou lignée diverge), copie streaming sans `fs::read` sur les objets (`160 MiB < 128 MiB` RSS prouvé), reprise idempotente de `restore_snapshot`, drapeaux `--snapshot-project` / `--after-pod-loss` compatibles `--persist-sync-dir` et `--snapshot-dir`.
+       - Preuves exécutées : `cargo test --locked -p unleash-daemon --test t_k8s_snapshot` (**`3/3 PASS`**), `python3 -B -m unittest tools/test_container_hardening.py -v` (**`12/12 OK`**).
+     - **Lot 1.2 — Expiration transactionnelle des échéances & timeouts individuels d'action** :
+       - `crates/unleash-store/src/{workflow_run_plan.rs,workflow_run_start.rs,mechanical_replay.rs}` : `step_timeout` armé à `min(run_deadline, action_timeout)`, contrôle transactionnel `tx_enforce_run_deadlines_or_expire` dans `begin_mechanical_replay_action`, `finish_mechanical_item_action_result`, `finish_mechanical_after_batch_action` et `complete_mechanical_replay_run_with_guard_options`, correction état worker `'reconciling'` (ex-`'checkpointed'` invalide en `CHECK` SQLite) lors d'une expiration avec action en vol.
+       - Preuves exécutées : `t_m11_1_2_transactional_run_deadline_999_ok_1000_and_1001_rejected` (**PASS**), `t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expires_at_5001ms` (**PASS**), `t_cdx_lot2a_workflows_catalog` (**`3/3 PASS`**).
+     - **Lot 1.3 — Clôture rejeu & libération réservations sur `for_each` non sélectionné + propagation `/input/<champ>`** :
+       - `crates/unleash-harness/src/engine/automation/replay.rs` (`execute_mechanical_replay_with_inputs` lisant `CreateRun.inputs` dans `/input/...`), `crates/unleash-store/src/mechanical_replay.rs` (`allow_unactivated_for_each` uniquement si `for_each` est conditionnellement gardé), `crates/unleash-daemon/src/ipc/workflows_auto/replay_driver.rs` (`for_each_entered` suivi + échec `complete_run_and_notify` libérant explicitement worker/bail/réservation).
+       - Preuve exécutée : `t_m11_1_3_choice_for_each_both_selected_and_unselected_close_and_release_worker` (**PASS** : branches `direct` et `loop` en `succeeded`, worker `ended`, `0` réservation retenue).
+     - **Lot 1.4 — Cohérence Worker AIFM (`NotExecuted -> RunFailed`, récupération rapport manquant après `Stage::Executed`, v1.2 `forbidden`)** :
+       - `crates/unleash-aifm-bootstrap/src/{journal.rs,runner.rs}`, `crates/unleash-cli/tests/worker_v2_cli.rs` : `NotExecuted` émet `RunFailed` (`status=not_executed`, `progress_percent=0`, `tool_calls=0`), journalisation `report_published` permettant la republication idempotente du seul événement terminal manquant avec `0` nouvel appel Tool Proxy, `worker_v2_cli.rs` aligné sur `model_policy: "forbidden"`.
+       - Preuves exécutées : `worker_missions_v2` (**`13/13 PASS`** dont `t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_missing_report`), `worker_v2_cli` (**`1/1 PASS`**).
+     - **Enchaînement** : Démarrage immédiat du **Lot 2** (`[EN COURS]`).
+
+0ao. **`2026-12-12T18:22:00+01:00` — `[DONE]` Initialisation Mandat Actif 11 (`g0039-astra63-p1-remediation`)** :
+     - Promotion `dev` → `main` suspendue (**NO GO** confirmé sur `db2cdc22` par la campagne 62 tests Astra 6.3).
+     - Branche dédiée `fix/astra63-p1-remediation` créée depuis `dev@dabd18a3` ; worktree de référence `/Volumes/Home/MacStudioData/tmp/codex-astra-63/wt-unleash` conservé intact en lecture seule.
+     - Démarrage Lot 1 en TDD RED → GREEN + portage sélectif `1a3d3994` / `e89dde3f` / `cf673da0`.
+
+0an. **`2026-12-12T18:00:00+01:00` — `[DONE]` Clôture complète Mandat 58 (`g0038-consolidated-claude-codex`) — CI GitHub Actions (`ci.yml` + `container-image.yml` bloquée par `ci-gate`), Docker Scout `0C / 0H fixable`, Miroir Harbor DEV & Qualification E2E K8s DEV + QA 100 % PASS ; Promotion `dev` → `main` retenue sur ouverture Mandat Actif 11** :
      - **Intégration `dev` & fix flake CI macOS** :
        - Lot 4 committé (`6e9a2f4c`) et mergé dans `dev` (`b1639953`), branche locale `fix/consolidated-claude-codex` supprimée.
        - Sur `b1639953`, `ci` ([run `48989191611`](https://github.com/Needdoliprane/unleash/actions/runs/48989191611)) a passé **5/5 `success`**, tandis que `container-image` ([run `48989191624`](https://github.com/Needdoliprane/unleash/actions/runs/48989191624)) a prouvé le blocage effectif de `ci-gate` sur un flake de deadline `2000ms` dans `provider_service_evaluation::tests::nominal_generation_adopts_owned_listener` sur runner macOS chargé.
@@ -820,6 +900,27 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 - **Caches hôte SSD APFS (`tools/bench/env.sh`)** : `/Volumes/Home/MacStudioData/Caches/unleash-cargo-target`, `/Volumes/Home/MacStudioData/Caches/unleash-gui-renderer`, `/Volumes/Home/MacStudioData/Caches/pnpm-store` (0 `node_modules` ni `target/` créé sur SMB).
 - **Artefacts captures navigateur AVANT / APRÈS / AFTER-P3 / AFTER-V2** : `/Users/louis/.gemini/antigravity/brain/12e27931-a073-4513-8f91-2f50e551363c/screenshots/{before,after,after-p3,after-v2}/` (51 AVANT + 50 APRÈS `g0025` + 50 AFTER-P3 `g0026` + 25 AFTER-V2 `g0028`).
 
+
+---
+
+## Mandat Actif 06 (GLOBAL) — Câblage Système & Qualification (`2026-12-12T20:52:00+01:00`)
+
+- **Branche / Worktree** : `fix/system-wiring-e2e` (`/Volumes/Home/MacStudioData/tmp/ovpt-worktrees/wt-wiring-unleash`, base `origin/dev@dabd18a3`)
+- **Commits intégrés** :
+  - `eb233adc` : `fix(web): preserve signed UTF-8 workspace display names [REQ-PERSIST-010]`
+  - `af24f0e3` : `fix(guard): propagate OVPT request ID alongside GuardPort correlation [REQ-SEC-009]`
+  - `3a1d92e8` : `fix(cli): reject help-only completion for ephemeral missions [REQ-WF-006]`
+  - `9e68a524` : `test(guard): parse AI-Guard NDJSON startup log and enforce v1.1 local human approval` (conforme `-D clippy::indexing-slicing`)
+- **Preuves vérifiées (100 % PASS)** :
+  - `cargo fmt --all -- --check` : **PASS**
+  - `cargo clippy --package unleash-web --package unleash-cli --package unleash-guard-adapter --package unleash-testkit --all-targets -- -D warnings` : **PASS**
+  - **Couture 3 live contre binaire réel `agentsandbox` (`ai-guard@1a46f203`)** :
+    - `t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations` : **PASS**
+    - `t_aiguard_live_cross_v1_1_daemon_phase1_human_decision_and_phase2_approval` : **PASS** (Phase 1 `require_approval` → décision humaine réelle dans `ai-guard` → Phase 2 `allow` dispatch unique ; refus/sans approbation `dispatch_count == 0`)
+  - `unleash-guard-adapter` (`t_fv3_13_pinned_ai_guard_jcs_hmac_vectors_match_byte_for_byte`, `t_pnc_g11_hmac_kid`, `t_adr25_guard_v1_1`, `t_f017_guard_adapter`, `redteam_guard_fail_closed`) : **25/25 PASS**
+  - `unleash-web` (dont `persistent_confined_ui`, proxy signé `x-aiguard-*`, UTF-8 display names, 403 IDOR) : **45/45 PASS**
+  - **Couture 4** (`unleash-aifm-bootstrap` : `worker_missions_v2` 12/12, `worker_missions_v2_batch` 2/2, `workflow_execution_bundle_v1` 5/5, `cpython_numeric_limits`, `redteam_bootstrap_ssrf`, unit 45/45) : **66/66 PASS**
+- **Blocage promotion `main`** : en attente de CI GitHub Actions verte + images OCI CI + parcours QA live (dépendants du `RuntimeClass` Talos et des secrets interconnect `ai-guard`).
 ## Mandat 16 · Unleash · reprise Neon · 2026-12-12T17:05:24Z
 
 - Worktree `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-unleash`, branche locale `fix/codex-v2-audit-unleash`. Base `origin/dev` à `db2cdc2293cb8d511d60376c5979e36a06019169`. Création après `git fetch --no-tags origin`, puis `git pull --no-tags --ff-only origin dev` et actualisation finale par `git pull --no-tags --rebase origin dev`.
@@ -1017,3 +1118,8 @@ Préfixe RTK canonique. Préambule `export CARGO_TARGET_DIR=/Volumes/Home/MacStu
 - fmtSim · `$cargo fmt --check -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap` → OK sur quatre crates.
 - strictSim · `export TMPDIR="$PWD/.m16"; $cargo clippy --locked -p unleash-daemon -p unleash-store -p unleash-harness -p unleash-aifm-bootstrap --all-targets --config profile.dev.package.unleash-store.codegen-units=32 --config profile.dev.package.unleash-harness.codegen-units=32 --config profile.dev.package.unleash-aifm-bootstrap.codegen-units=32 --config profile.dev.package.unleash-daemon.codegen-units=32 -- -D warnings` → OK sur quatre crates, toutes cibles et avertissements refusés.
 - simFull · `export TMPDIR="$PWD/.m16"; $cargo test --locked -p unleash-daemon -p unleash-store -p unleash-harness --lib --config profile.test.package.unleash-store.codegen-units=32 --config profile.test.package.unleash-harness.codegen-units=32 --config profile.test.package.unleash-aifm-bootstrap.codegen-units=32 --config profile.test.package.unleash-daemon.codegen-units=32 --no-fail-fast -- --test-threads=3` → daemon 230/230 et 21 ignorés, harness 18/18 et Store 81/81, aucun échec ni filtre.
+
+## Mandat 16 · Rapprochement de la publication du 12 décembre 2026 à 20:14 UTC
+
+- **EN COURS** sur le seul worktree `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-unleash`, branche `fix/codex-v2-audit-unleash`. Depuis `064889293fad1fae56393b379f342617a20083a3`, `git fetch --no-tags origin` puis `git pull --no-tags --no-rebase --no-edit origin dev` sur arbre propre. `origin/dev@09dedbce94fd5018606fc8cd2792cf5b6b662620` apporte 11 commits, dont les mandats 11 et 06. Fusion arrêtée avec 14 conflits, dont les deux journaux projet à préserver.
+- Codex `/root` seul auteur, appuis existants en lecture seule `/root/store` (échéances), `/root/driver` (CSV), `/root/worker` (reprise) et `/root/gui` (matrice et renderer), UUID enfants non exposés. Vérifier les témoins locaux et publiés compatibles, départager les contradictions par les contrats et conserver les résultats dans la reprise Neon. Même périmètre et même plafond initial de 15 causes. Aucune modification du checkout principal.

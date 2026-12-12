@@ -11,6 +11,10 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 | **Docker Compose OIDC** | `make up-oidc` | Volume dédié + réseau `ovtp-identity` | `https://unleash.ovpt.localhost:17432` | Recette SSO Keycloak multi-comptes |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | XFS local WAL + sync NFS (`PVC`) | Ingress TLS (`cert-manager` + Keycloak) | Environnement partagé DEV/QA |
 
+### Jobs éphémères AI-Guard
+
+Avec `AIGUARD_EXECUTION_MODE` défini, `auto-entrypoint` refuse de terminer sur l’aide (code 2). Une image de mission doit fournir une commande explicite `unleash worker run` ou `unleash worker resume`, la configuration `--aifm-config` et les entrées de l’étape attendue. La présence des seuls identifiants de mission ne déclenche aucun travail. Le mode UI persistant s’utilise sans `AIGUARD_EXECUTION_MODE`.
+
 ## 2. Frontière MySQL (`ADR-21`) en V1
 
 En V1, **SQLite WAL est l'unique moteur runtime sélectionnable** d'`unleashd` (writer unique dédié, sauvegarde à chaud via `RequestBackup`).
@@ -45,10 +49,10 @@ make up-nats
 
 Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL. Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
 
-La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 vérifie aussi la présence des tests MySQL et le refus explicite du backend. Elle ne qualifie pas un serveur MySQL.
+La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 exige au moins quatre réussites, dont le refus explicite du backend MySQL, zéro échec, zéro test ignoré et un inventaire MySQL non vide. Elle ne qualifie pas un serveur MySQL.
 
 Lors d’une sauvegarde ou restauration gérée, chaque objet est lu par blocs de 8 Kio. Sa taille et son SHA-256 sont vérifiés avant le renommage du fichier de destination.
 
-Pour un même flux SQLite, la publication de `current` compare le couple (époque, séquence) sous verrou de volume. L’ancien instantané reste courant en cas de régression. Si sa base ou son marqueur est corrompu, la comparaison reprend sur la génération intègre de repli.
+Pour un même flux SQLite, la publication de `current` compare le couple (époque, séquence) sous verrou de volume. L’ancien instantané reste courant en cas de régression ou de changement de lignée. Si sa base ou son marqueur est corrompu, la comparaison reprend sur la génération intègre de repli.
 
 La condition C5 exige le bilan final `23/23 PASS` du pack local, un code de sortie nul et aucune erreur signalée. Le pack compte les contrôles terminés. Une ligne isolée `OK` ou `[PASS]` ne valide plus la campagne.

@@ -2824,6 +2824,33 @@ fn evaluate_v1_2_static_checks(
         "status": if ast_fail_free { "pass" } else { "fail" },
     }));
 
+    let mut replay_actions_ok = true;
+    if exec_mode == ExecutionMode::DeterministicReplay {
+        for node in def.body().walk() {
+            if let NodeKind::Action(action) = node.kind()
+                && let Err(err) =
+                    super::replay_driver::validate_builtin_replay_action_implementation(
+                        action.operation().id.as_str(),
+                    )
+            {
+                replay_actions_ok = false;
+                checks.push(json!({
+                    "check_id": "replay_action_executable",
+                    "status": "fail",
+                    "node_id": node.id().as_str(),
+                    "operation": action.operation().id.as_str(),
+                    "detail": err.to_string(),
+                }));
+            }
+        }
+        if replay_actions_ok {
+            checks.push(json!({
+                "check_id": "replay_action_executable",
+                "status": "pass",
+            }));
+        }
+    }
+
     let budget_ok = spec
         .budget_micros
         .is_none_or(|limit| def.budget().max_cost_microusd().get() <= limit);
@@ -2833,8 +2860,13 @@ fn evaluate_v1_2_static_checks(
     }));
 
     V12StaticChecks {
-        all_passed: refs_ok && mode_policy_ok && bounds_ok && ast_fail_free && budget_ok,
-        replay_eligible: refs_ok && mode_policy_ok && bounds_ok,
+        all_passed: refs_ok
+            && mode_policy_ok
+            && bounds_ok
+            && ast_fail_free
+            && replay_actions_ok
+            && budget_ok,
+        replay_eligible: refs_ok && mode_policy_ok && bounds_ok && replay_actions_ok,
     }
 }
 
@@ -2872,6 +2904,7 @@ fn evaluate_v1_2_workflow(
         let dry_ok = execute_v1_2_replay_dry_run(
             &def,
             &items,
+            spec.sample_dr.is_some(),
             &mut checks,
             &mut denied_attempts,
             &mut executed_steps,
@@ -2914,10 +2947,6 @@ fn extract_v1_2_sample_items(
         checks.push(json!({ "check_id": "data_revision_csv", "status": "fail" }));
         return (Vec::new(), false);
     };
-    if rev.rows.is_empty() {
-        checks.push(json!({"check_id":"data_revision_csv","status":"fail","detail":"Échantillon CSV sans ligne de données"}));
-        return (Vec::new(), false);
-    }
     checks.push(json!({ "check_id": "data_revision_csv", "status": "pass" }));
     let items = rev
         .rows
@@ -2930,6 +2959,7 @@ fn extract_v1_2_sample_items(
 fn execute_v1_2_replay_dry_run(
     def: &ast::Definition,
     items: &[Value],
+    has_explicit_sample: bool,
     checks: &mut Vec<Value>,
     denied_attempts: &mut u64,
     executed_steps: &mut Vec<(String, bool)>,
@@ -2951,12 +2981,13 @@ fn execute_v1_2_replay_dry_run(
             .map_or(1, |c| usize::try_from(c.get()).unwrap_or(1).max(1)),
     };
     let synthetic_items;
-    let effective_items = if items.is_empty() && contains_root_input_for_each(def.body()) {
-        synthetic_items = [json!({ "row_id": "dry-run-0", "cells": {} })];
-        &synthetic_items[..]
-    } else {
-        items
-    };
+    let effective_items =
+        if !has_explicit_sample && items.is_empty() && contains_root_input_for_each(def.body()) {
+            synthetic_items = [json!({ "row_id": "dry-run-0", "cells": {} })];
+            &synthetic_items[..]
+        } else {
+            items
+        };
     let caps = builtin_replay_capabilities();
     let res = execute_mechanical_replay_with_capabilities(
         def,
@@ -4498,7 +4529,18 @@ fn t_f019_m16_empty_sample_is_not_a_synthetic_row() {
     };
     let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
     assert!(items.is_empty());
-    assert!(!ok, "a supplied header alone cannot qualify a replay");
+    assert!(ok);
+    for expected in [0, 1] {
+        let def = super::workflows::m16_definition(
+            &super::workflows::m16_batch_body(),
+            &json!({"op":"eq","path":"/results/rows/outputs/item_count","value":expected}),
+        );
+        let mut steps = Vec::new();
+        let qualified =
+            execute_v1_2_replay_dry_run(&def, &items, true, &mut vec![], &mut 0, &mut steps);
+        assert!(steps.is_empty());
+        assert_eq!(qualified, expected == 0);
+    }
 }
 
 #[test]
@@ -4509,7 +4551,7 @@ fn t_f019_m16_render_is_not_qualified_without_a_producer() {
     );
     let mut checks = vec![];
     assert!(
-        !execute_v1_2_replay_dry_run(&def, &[], &mut checks, &mut 0, &mut vec![]),
+        !execute_v1_2_replay_dry_run(&def, &[], false, &mut checks, &mut 0, &mut vec![]),
         "{checks:?}"
     );
     assert_eq!(

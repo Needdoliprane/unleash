@@ -14,6 +14,8 @@
 
 ## 2. Protections réseau & navigateur
 
+Avec `persistent_confined_ui`, le proxy AI-Guard transmet le nom affiché signé dans `x-aiguard-owner-display-name` en UTF-8 strict. Les autres en-têtes d’identité conservent leur décodage ASCII.
+
 - **Origine dédiée & assets construits** : en déploiement standard (`none`, `one_time_code`, `password`, `oidc`, `trusted_proxy`), `unleash-web` suppose une origine dédiée (ex. `https://unleash.example.com`) et nécessite le bundle compilé `apps/gui-renderer/dist` (`make build` ou `pnpm --dir apps/gui-renderer run build`). Pour un montage derrière préfixe de chemin (ex. `/ui-proxy/workspaces/<id>`), utiliser le profil opt-in `persistent_confined_ui` avec `UNLEASH_WEB_BASE_PATH` (injecte `<meta name="unleash-base-path">` consommé par `webBridge.ts`, les assets, l'API et le flux SSE).
 - **Santé & bootstrap** : `GET /api/v1/healthz` sonde le daemon `unleashd` par IPC borné (`200` sain / `503` si socket figé) ; `GET /api/v1/auth/status` retourne `200 OK` JSON (`auth_mode`, `csrf_token`, etc.).
 - **Anti-CSRF & DNS rebinding** : toute mutation/requête `POST /api/v1/{query,command}/...` valide `Host`, `Origin` (ou `Sec-Fetch-Site`), le cookie de session `HttpOnly` et l'en-tête `X-Unleash-CSRF`.

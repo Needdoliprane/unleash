@@ -18,13 +18,10 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use secrecy::SecretString;
@@ -358,45 +355,12 @@ fn spawn_aiguard_gateway(
             .arg("--guard-v1-config")
             .arg(&guard_cfg_file)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()?,
     );
 
-    let stderr = child.stderr.take().ok_or("stderr agentsandbox absent")?;
-    let (tx, rx) = mpsc::channel::<Result<SocketAddr, String>>();
-    let drain_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        let mut reported = false;
-        let mut boot_logs = Vec::new();
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                break;
-            };
-            if !reported {
-                if let Some(addr_str) = line
-                    .strip_prefix("Gateway ")
-                    .and_then(|tail| tail.split_whitespace().next())
-                    && let Ok(addr) = addr_str.parse::<SocketAddr>()
-                {
-                    let _ = tx.send(Ok(addr));
-                    reported = true;
-                    continue;
-                }
-                if boot_logs.len() < 16 {
-                    boot_logs.push(line);
-                }
-            }
-        }
-        if !reported {
-            let _ = tx.send(Err(boot_logs.join(" | ")));
-        }
-    });
-
-    let addr = rx
-        .recv_timeout(Duration::from_secs(15))
-        .map_err(|_| "timeout attente écoute agentsandbox gateway")?
-        .map_err(|diag| format!("agentsandbox gateway arrêté avant écoute : {diag}"))?;
+    let (addr, drain_handle) = unleash_testkit::process::wait_for_aiguard_listener(&mut child)?;
 
     Ok(RunningAiGuardGateway {
         _child: child,
@@ -424,6 +388,7 @@ fn build_mtls_adapter(
         .client_identity_pem(mtls.client_identity_pem.clone())
         .bearer_token(SecretString::from(RUNNER_TOKEN.to_owned()))
         .hmac_key(SecretString::from(HMAC_KEY.to_owned()))
+        .preferred_contract_version(unleash_guard_adapter::CONTRACT_VERSION_V1_1)
         .mapping_profile(profile)
         .timeout(timeout)
         .build()?;
@@ -479,6 +444,10 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
     assert_eq!(caps.protocol_version, GUARD_PORT_PROTOCOL_VERSION);
     assert!(caps.supports_revocation);
     assert!(caps.supports_remote_approval);
+    assert_eq!(
+        adapter.active_eval_contract_version(),
+        unleash_guard_adapter::CONTRACT_VERSION_V1_1
+    );
     assert!(caps.supports_policy_summary);
     assert!(caps.supports_audit_reference);
 
@@ -762,7 +731,9 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
         ));
     }
 
-    // 2e. Phase 1 RequireApproval -> Phase 2 Approve réel sur agentsandbox -> Allow + Audit.
+    // 2e. Sans décision locale AI-Guard, le seul accord Unleash doit échouer.
+    // Le scénario positif avec décision locale est couvert par t_aiguard_live_cross_v1_1.
+    let before_approval = spy.dispatch_count();
     let make_egress_approval_intent = |tag: &str| ActionIntent {
         action_id: ids.new_action_id(),
         subject: cached_subject.clone(),
@@ -786,52 +757,51 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
         provenance: ActionProvenance::EngineInternal,
     };
 
-    let p2_ok_intent = make_egress_approval_intent("phase2-approve");
-    let p2_ok_id = p2_ok_intent.action_id;
-    let p2_ok_digest = p2_ok_intent.payload_digest;
+    let pending_intent = make_egress_approval_intent("phase2-pending");
+    let pending_id = pending_intent.action_id;
+    let pending_digest = pending_intent.payload_digest;
     let AuthorizationOutcome::ApprovalRequired {
-        evaluation_id: eval_p1,
         approval_scope: phase1_scope,
         decision_ref: phase1_decision_ref,
         revision: phase1_revision,
         ..
     } = broker_a
-        .authorize_action(p2_ok_intent, &authority_remote)
+        .authorize_action(pending_intent, &authority_remote)
         .await?
     else {
         panic!("Phase 1 RequireApproval attendu sur sortie réseau non listée");
     };
-    let dec_p2 = broker_a
+    let pending_error = broker_a
         .resolve_action_approval(
             &admin,
             ResolveActionApprovalCommand {
                 decision_receipt_id: ReceiptId::from_u128(50_901),
                 decision_command_digest: Sha256Digest::from_bytes(b"e2e-approve"),
-                action_id: p2_ok_id,
+                action_id: pending_id,
                 approval_scope: phase1_scope,
-                payload_digest: p2_ok_digest,
+                payload_digest: pending_digest,
                 decision: ApprovalDecision::Approve,
                 expected_revision: phase1_revision,
                 reason: String::from("validation opérateur e2e"),
             },
         )
-        .await?;
-    assert_ne!(dec_p2.evaluation_id, eval_p1);
-    assert_ne!(dec_p2.decision_ref, phase1_decision_ref);
-    assert!(dec_p2.expiry.is_some());
-    broker_a
-        .execute_authorized(
-            p2_ok_id,
-            &dec_p2.decision_ref,
-            test_fence(),
-            &authority_remote,
-            spy.as_ref(),
-            secret_spy.as_ref(),
-        )
-        .await?;
-    assert_eq!(spy.dispatch_count(), 2);
+        .await
+        .unwrap_err();
+    let ActionBrokerError::GuardDenied {
+        reason_code,
+        decision_ref: Some(reference),
+        ..
+    } = pending_error
+    else {
+        panic!("Refus AI-Guard avec référence de décision attendu");
+    };
+    assert_eq!(reason_code, "APPROVAL_PENDING_LOCAL_HUMAN");
+    assert_eq!(broker_a.action_state(pending_id), Some(ActionState::Denied));
+    assert_eq!(spy.dispatch_count(), before_approval);
+    let pending_ref = GuardDecisionRef::new(reference)?;
+    assert_ne!(pending_ref, phase1_decision_ref);
     let p2_audit = adapter
-        .read_audit_reference(p2_ok_id, Some(&dec_p2.decision_ref))
+        .read_audit_reference(pending_id, Some(&pending_ref))
         .await?;
     assert!(p2_audit.audit_id.starts_with("audit:"));
     assert_eq!(p2_audit.status, "committed");
@@ -871,7 +841,7 @@ async fn t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations() -> Te
         ActionBrokerError::GuardDenied { ref reason_code, .. } if reason_code == "APPROVAL_DENIED"
     ));
     assert_eq!(broker_a.action_state(p2_deny_id), Some(ActionState::Denied));
-    assert_eq!(spy.dispatch_count(), 2);
+    assert_eq!(spy.dispatch_count(), before_approval);
 
     // 2g. Invalidation inter-brokers (Broker B met en cache `Allow`, Broker A révoque via
     //     journal partagé + POST /v1/revocations, Broker B rejette immédiatement `SubjectRevoked`).

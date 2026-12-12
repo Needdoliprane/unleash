@@ -12,7 +12,7 @@ class MatrixEvidence(unittest.TestCase):
     @patch.object(matrix, "load_bench_env", return_value={})
     @patch.object(matrix, "run_cmd_checked")
     def test_mysql_frontier_requires_executed_barrier_and_nonempty_inventory(self, run, _env):
-        good = (0, "test t_f002_001_explicit_mysql_does_not_open_sqlite ... ok\ntest result: ok. 4 passed; 0 failed; 0 ignored")
+        good = (0, "test t_f002_001_explicit_mysql_does_not_open_sqlite ... ok\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
         inventory = (0, "mysql::startup: test")
         for barrier, listing, expected in [
             ((0, "test result: ok. 0 passed; 0 failed"), inventory, False),
@@ -30,6 +30,7 @@ class MatrixEvidence(unittest.TestCase):
     def test_local_pack_requires_a_complete_final_count(self, run):
         for rc, message in [
             (0, "[PASS] one check OK"),
+            (0, "ALL CHECKS OK: 23/23 PASS"),
             (0, "=== Quick Test Pack (--env local) 1/23 PASS ==="),
             (0, "=== Quick Test Pack (--env local) 1/1 PASS ==="),
             (0, "[FAIL] check\n=== Quick Test Pack (--env local) 23/23 PASS ==="),

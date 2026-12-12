@@ -3738,15 +3738,42 @@ where
         });
     }
 
+    let cb_state_path = cfg
+        .state_file_path()
+        .and_then(Path::parent)
+        .or(Some(cfg.rendezvous_dir()))
+        .map(|dir| {
+            dir.join(format!(
+                "shard-cb-{}-{}.json",
+                validated.mission.mission_id.hyphenated(),
+                options.shard_id.hyphenated()
+            ))
+        });
+    let mut cb_state = if effective_resume.is_some()
+        && let Some(ref p) = cb_state_path
+        && p.exists()
+    {
+        let raw = std::fs::read(p).map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("lecture état coupe-circuit shard impossible : {err}"),
+        })?;
+        serde_json::from_slice::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("état coupe-circuit shard corrompu : {err}"),
+            }
+        })?
+    } else {
+        crate::v2::BatchCircuitBreakerState::default()
+    };
+    if cb_state.is_open_for(spec) {
+        cb_state.tripped = true;
+    }
+
     let mut outcomes: Vec<BatchItemOutcome> = Vec::with_capacity(spec.items.len());
     let mut succeeded_count: u32 = 0;
     let mut retryable_count: u32 = 0;
     let mut failed_dlq_count: u32 = 0;
     let mut outcome_unknown_count: u32 = 0;
     let mut skipped_circuit_open_count: u32 = 0;
-    let mut executed_samples: u32 = 0;
-    let mut hard_failures: u32 = 0;
-    let mut circuit_breaker_tripped = false;
     let mut last_committed_index = effective_resume;
     let mut committed_items = 0_usize;
 
@@ -3757,12 +3784,11 @@ where
             continue;
         }
         let observed_at = clock_unix_secs();
-        let disposition = if circuit_breaker_tripped {
+        let disposition = if cb_state.tripped {
             skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = item_executor(item);
-            executed_samples = executed_samples.saturating_add(1);
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);
@@ -3772,23 +3798,15 @@ where
                 }
                 ItemDisposition::FailedDlq { .. } => {
                     failed_dlq_count = failed_dlq_count.saturating_add(1);
-                    hard_failures = hard_failures.saturating_add(1);
                 }
                 ItemDisposition::OutcomeUnknown { .. } => {
                     outcome_unknown_count = outcome_unknown_count.saturating_add(1);
-                    hard_failures = hard_failures.saturating_add(1);
                 }
                 ItemDisposition::SkippedCircuitOpen => {
                     skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
                 }
             }
-            if executed_samples >= spec.circuit_breaker_min_samples {
-                let ratio_bps =
-                    u64::from(hard_failures).saturating_mul(10_000) / u64::from(executed_samples);
-                if ratio_bps >= u64::from(spec.circuit_breaker_failure_ratio_bps) {
-                    circuit_breaker_tripped = true;
-                }
-            }
+            cb_state.record_executed(&disp, spec);
             disp
         };
 
@@ -3818,6 +3836,18 @@ where
         last_committed_index = Some(sequential_commit_index(&commit_rcpt)?);
         committed_items = committed_items.saturating_add(1);
         outcomes.push(item_outcome);
+        if let Some(ref p) = cb_state_path
+            && let Ok(bytes) = serde_json::to_vec(&cb_state)
+        {
+            let tmp = p.with_extension("json.tmp");
+            let _ = std::fs::write(&tmp, &bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, p);
+        }
     }
 
     let report = BatchShardReport {
@@ -3832,7 +3862,7 @@ where
         failed_dlq_count,
         outcome_unknown_count,
         skipped_circuit_open_count,
-        circuit_breaker_tripped,
+        circuit_breaker_tripped: cb_state.tripped,
         last_committed_index,
         items: outcomes,
     };
@@ -3897,7 +3927,11 @@ fn resume_terminal_event(
         },
         step_id.unwrap_or_else(|| String::from("tool_proxy_execute")),
         String::from(status_str),
-        100,
+        if external_effects_executed == 1 {
+            100
+        } else {
+            0
+        },
         None,
         Some(counters_map(&[
             ("steps_completed", external_effects_executed),
@@ -3918,6 +3952,7 @@ fn t_adr25_m16_terminal_event_reports_only_executed_steps() {
         let event =
             resume_terminal_event(Uuid::new_v4(), Uuid::new_v4(), 4, None, status, count).unwrap();
         assert_eq!(event.event_kind, kind);
+        assert_eq!(event.progress_percent, if count == 0 { 0 } else { 100 });
         let counters = event.counters.unwrap();
         assert_eq!(counters.get("steps_completed"), Some(&count));
         assert_eq!(counters.get("tool_calls"), Some(&count));

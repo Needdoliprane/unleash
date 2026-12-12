@@ -4422,3 +4422,293 @@ async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin
         "0 HTTP call permitted when tool_proxy_endpoint origin is not allowlisted"
     );
 }
+
+#[tokio::test]
+async fn t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_missing_report() {
+    let pki = PkiBundle::generate();
+    let server = MockAifmV2Server::start(&pki, true).await;
+    let ipc = MockIpcDaemon::start();
+    let dir = local_test_dir("m11-lot1-worker-resume").unwrap();
+
+    let mission_id = next_v4();
+    let pod1_attempt = next_v4();
+    let project_id = next_v4();
+    let action_id = next_v4();
+    let approval_req_id = format!("appr_v1_{}", next_v4().simple());
+    let prev_eval_id = next_v4().hyphenated().to_string();
+    let action_digest =
+        unleash_protocol::canonical_sha256(&json!({ "connector": "slack", "channel": "#ops" }))
+            .unwrap()
+            .as_prefixed_str();
+    let guard_digest = unleash_protocol::canonical_sha256(&json!({ "guard": "require_approval" }))
+        .unwrap()
+        .as_prefixed_str();
+    let receipt_digest = unleash_protocol::canonical_sha256(&json!({ "receipt": "approved" }))
+        .unwrap()
+        .as_prefixed_str();
+
+    // 1. Pod 1 suspend (checkpoint)
+    register_mission(
+        &server,
+        mission_id,
+        pod1_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let pod1_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        pod1_attempt,
+        dir.path().join("pod1.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let req_id_c = approval_req_id.clone();
+    let prev_eval_c = prev_eval_id.clone();
+    let act_dig_c = action_digest.clone();
+    let guard_dig_c = guard_digest.clone();
+    let suspend_out = run_worker_v2_with_options(
+        &pod1_cfg,
+        WorkerV2RunOptions::default(),
+        |_ctx| async move {
+            Ok(WorkerStepDecision::RequireApproval(Box::new(
+                PendingApprovalSpec {
+                    approval_request_id: req_id_c,
+                    action_id,
+                    previous_evaluation_id: prev_eval_c,
+                    action_canonical_digest: act_dig_c,
+                    guard_approval_digest: Some(guard_dig_c),
+                    approval_expires_at: Some(now_unix_secs() + 900),
+                    connector_id: Some(String::from("slack")),
+                    step_id: String::from("step_notify"),
+                    action_verb: String::from("connector.notify"),
+                    target_scope: String::from("slack:#ops"),
+                    action_payload: json!({ "channel": "#ops" }),
+                    local_state_cursor: None,
+                },
+            )))
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap();
+    let WorkerV2Outcome::WaitingHumanApproval(suspend) = suspend_out else {
+        panic!("expected WaitingHumanApproval");
+    };
+    let saved_ckpt = server
+        .state
+        .lock()
+        .unwrap()
+        .checkpoints
+        .get(&mission_id.hyphenated().to_string())
+        .unwrap()
+        .clone();
+    let ckpt_b64 = saved_ckpt["checkpoint_payload_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ckpt_digest = suspend.checkpoint_digest.clone();
+
+    let make_approved_ctx = |attempt: Uuid, nonce: Uuid| {
+        json!({
+            "schema_version": SCHEMA_RESUME_CONTEXT_V2,
+            "correlation_id": next_v4().hyphenated().to_string(),
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": attempt.hyphenated().to_string(),
+            "checkpoint_state": "WAITING_HUMAN_APPROVAL",
+            "checkpoint_digest": ckpt_digest,
+            "checkpoint_payload_b64": ckpt_b64,
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_digest,
+            "approval_receipt_digest": receipt_digest,
+            "approval_resolution": {
+                "approval_id": next_v4().hyphenated().to_string(),
+                "previous_evaluation_id": prev_eval_id,
+                "decision": "approved",
+                "actor_id": "human:louis",
+                "decided_at_ms": 1_767_225_600_500_i64,
+                "approval_digest": guard_digest
+            },
+            "tool_proxy_execution_nonce": nonce.hyphenated().to_string()
+        })
+    };
+
+    // 2. Part A: ToolExecutionOutcome::NotExecuted MUST emit RUN_FAILED (progress=0, tool_calls=0), NEVER RUN_COMPLETED!
+    let not_exec_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        not_exec_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    server.state.lock().unwrap().resume_contexts.insert(
+        format!(
+            "{}:{}",
+            mission_id.hyphenated(),
+            not_exec_attempt.hyphenated()
+        ),
+        ResumeMockReply::Ok(make_approved_ctx(not_exec_attempt, next_v4())),
+    );
+    server.state.lock().unwrap().next_tool_proxy_outcome = Some(ToolExecutionOutcome::NotExecuted);
+    let not_exec_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        not_exec_attempt,
+        dir.path().join("pod2-not-exec.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let not_exec_out = run_worker_resume_with_options(
+        &not_exec_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-m11-not-exec")),
+            checkpoint_journal_path: Some(suspend.checkpoint_journal_path.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_exec_out.status, "not_executed");
+    assert_eq!(not_exec_out.external_effects_executed, 0);
+    {
+        let st = server.state.lock().unwrap();
+        let attempt_str = not_exec_attempt.hyphenated().to_string();
+        let attempt_events: Vec<&Value> = st
+            .events
+            .iter()
+            .filter(|e| e["attempt_id"] == attempt_str)
+            .collect();
+        assert!(
+            !attempt_events
+                .iter()
+                .any(|e| e["event_kind"] == "RUN_COMPLETED"),
+            "NotExecuted MUST NEVER emit RUN_COMPLETED: {attempt_events:?}"
+        );
+        let failed = attempt_events
+            .iter()
+            .find(|e| e["event_kind"] == "RUN_FAILED")
+            .expect("NotExecuted MUST emit RUN_FAILED");
+        assert_eq!(failed["status"], "not_executed");
+        assert_eq!(failed["progress_percent"], 0);
+        assert_eq!(failed["counters"]["tool_calls"], 0);
+    }
+
+    // 3. Part B: Crash after local stage="executed" (terminal publication pending) recovers idempotently with 0 extra Tool Proxy calls!
+    let recover_attempt = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        recover_attempt,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        Some(false),
+        Some(WorkerModelPolicy::LocalOnly),
+    );
+    let recover_state = dir.path().join("pod2-recover.json");
+    let recover_journal = dir.path().join("pod2-recover.resume.json");
+    std::fs::write(
+        &recover_journal,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": "unleash.aifm-resume-journal.v2",
+            "mission_id": mission_id.hyphenated().to_string(),
+            "attempt_id": recover_attempt.hyphenated().to_string(),
+            "pod_uid": "pod2-m11-recover",
+            "checkpoint_digest": ckpt_digest,
+            "stage": "executed",
+            "approval_request_id": approval_req_id,
+            "action_id": action_id.hyphenated().to_string(),
+            "action_canonical_digest": action_digest,
+            "connector_id": "slack",
+            "outcome": "EXECUTED",
+            "execution_id": "exec-m11-001",
+            "replayed": false,
+            "reconcilable": false,
+            "terminal_publication": ["m11-pending-event", WorkerEventRequest::new(
+                mission_id, recover_attempt, 2, WorkerEventKind::RunCompleted,
+                String::from("step_notify"), String::from("executed"), 100, None,
+                Some(std::collections::BTreeMap::from([
+                    ("steps_completed".to_owned(), 1), ("steps_total".to_owned(), 1),
+                    ("llm_calls".to_owned(), 0), ("artifacts_deposited".to_owned(), 0),
+                    ("tool_calls".to_owned(), 1),
+                ])),
+            ).unwrap()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&recover_journal, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let proxy_calls_before = server.state.lock().unwrap().tool_proxy_calls;
+    let recover_cfg = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        recover_attempt,
+        recover_state,
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let recovered = run_worker_resume_with_options(
+        &recover_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-m11-recover")),
+            checkpoint_digest: Some(ckpt_digest.clone()),
+            resume_journal_path: Some(recover_journal.clone()),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("stage=executed with terminal publication pending must republish missing final report");
+    assert_eq!(recovered.status, "executed");
+    assert_eq!(recovered.external_effects_executed, 1);
+    assert_eq!(
+        server.state.lock().unwrap().tool_proxy_calls,
+        proxy_calls_before,
+        "republishing missing final report must issue 0 extra Tool Proxy calls"
+    );
+    {
+        let st = server.state.lock().unwrap();
+        let attempt_str = recover_attempt.hyphenated().to_string();
+        assert!(
+            st.events
+                .iter()
+                .any(|e| e["attempt_id"] == attempt_str && e["event_kind"] == "RUN_COMPLETED"),
+            "missing RUN_COMPLETED event must be republished on recovery"
+        );
+    }
+    let third = run_worker_resume_with_options(
+        &recover_cfg,
+        WorkerResumeOptions {
+            pod_uid: Some(String::from("pod2-m11-recover")),
+            checkpoint_digest: Some(ckpt_digest),
+            resume_journal_path: Some(recover_journal),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(third, BootstrapError::UncertainStartState { .. }));
+}

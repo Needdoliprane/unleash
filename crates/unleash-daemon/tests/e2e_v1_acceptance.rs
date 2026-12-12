@@ -1454,7 +1454,8 @@ async fn e2e_v1_parcours_f_j_workflows_runs_discovery_roles_and_evidence_separat
         .await
         .unwrap(),
     );
-    assert_eq!(sim_proj.result_status, WorkflowSimulationStatus::Completed);
+    // v11_root_fail_workflow_doc has a root `fail` node; truthful simulation reports Failed.
+    assert_eq!(sim_proj.result_status, WorkflowSimulationStatus::Failed);
 
     let pub_wf_rcpt = cli
         .send_command(&cmd_env(

@@ -453,6 +453,44 @@ impl UnleashStore {
         })
     }
 
+    // L’expiration est un résultat durable. Les autres erreurs doivent annuler la transaction.
+    fn with_live_replay<T, F>(
+        &self,
+        worker: ReplayWorkerId,
+        lease: LeaseId,
+        fence: Fence,
+        operation: F,
+    ) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &Transaction<'_>,
+                TimestampMs,
+                DaemonStateRow,
+                StoreConfig,
+            ) -> Result<T, StoreError>
+            + Send
+            + 'static,
+    {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            validate_worker_lease_tx(tx, &daemon, worker, lease, fence)?;
+            let run: String = tx.query_row(
+                "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
+                [worker.to_string()],
+                |row| row.get(0),
+            )?;
+            let run_id = run.parse()?;
+            if replay_expired(tx, run_id, now)? {
+                tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?;
+                return Ok(Err(invalid("échéance du replay dépassée")));
+            }
+            let value = operation(tx, now, daemon, cfg)?;
+            Ok(Ok(value))
+        })?
+    }
+
     /// Ouvre durablement une action mécanique avant dispatch externe (`actions.state='dispatching'`),
     /// en dédupliquant les effets déjà `observed_success` et en bloquant toute action non résolue.
     ///
@@ -476,37 +514,39 @@ impl UnleashStore {
         req: BeginMechanicalActionRequest,
         timeout_seconds: Option<u64>,
     ) -> Result<BeginMechanicalActionOutcome, StoreError> {
-        let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            if daemon.mode != DaemonMode::Ready {
-                return Err(StoreError::RecoveryInProgress(
-                    "action replay refusée hors mode ready".to_owned(),
-                ));
-            }
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            require_live_replay(tx, req.run_id, now)?;
-            let outcome = tx_begin_replay_action(tx, &cfg, &daemon, now, &req)?;
-            if let (BeginMechanicalActionOutcome::Dispatched { action_id, .. }, Some(seconds)) =
-                (&outcome, timeout_seconds)
-            {
-                let seconds =
-                    u32::try_from(seconds).map_err(|_| invalid("timeout hors limites"))?;
-                let due = crate::workflow_run_start::deadline(now, seconds)?;
-                tx.execute(
-                    "INSERT INTO workflow_timers
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if daemon.mode != DaemonMode::Ready {
+                    return Err(StoreError::RecoveryInProgress(
+                        "action replay refusée hors mode ready".to_owned(),
+                    ));
+                }
+                require_live_replay(tx, req.run_id, now)?;
+                let outcome = tx_begin_replay_action(tx, &cfg, &daemon, now, &req)?;
+                if let (BeginMechanicalActionOutcome::Dispatched { action_id, .. }, Some(seconds)) =
+                    (&outcome, timeout_seconds)
+                {
+                    let seconds =
+                        u32::try_from(seconds).map_err(|_| invalid("timeout hors limites"))?;
+                    let due = crate::workflow_run_start::deadline(now, seconds)?;
+                    tx.execute(
+                        "INSERT INTO workflow_timers
                         (timer_id,run_id,step_id,timer_kind,due_at_ms,state,revision)
                      VALUES (?1,?2,?3,'action_timeout',?4,'armed',1)",
-                    params![
-                        action_id.to_string(),
-                        req.run_id.to_string(),
-                        req.step_id.to_string(),
-                        due
-                    ],
-                )?;
-            }
-            Ok(outcome)
-        })
+                        params![
+                            action_id.to_string(),
+                            req.run_id.to_string(),
+                            req.step_id.to_string(),
+                            due
+                        ],
+                    )?;
+                }
+                Ok(outcome)
+            },
+        )
     }
 
     /// Promeut atomiquement une action mécanique en `outcome_unknown` sous chemin critique (`Critical`)
@@ -644,53 +684,56 @@ impl UnleashStore {
         let pin = result
             .as_ref()
             .and_then(|(_, handle)| handle.as_ref().map(|handle| handle.pin_id.clone()));
-        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            if let Some((_, Some(handle))) = result.as_ref() {
-                tx_publish_owned_reference(
-                    tx,
-                    cfg.id_generator.as_ref(),
-                    now,
-                    &PublishObjectReferenceRequest {
-                        pin_id: handle.pin_id.clone(),
-                        object_hash: handle.object_hash,
-                        object_generation: handle.object_generation,
-                        owner_kind: "action".to_owned(),
-                        owner_id: req.action_id.to_string(),
-                        source_field: "outputs.report_content_hash".to_owned(),
-                    },
-                    daemon.authority_generation,
-                )?;
-            }
-            let meta = tx_mark_replay_action_finished(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                req.action_id,
-                req.replay_worker_id,
-                req.fence,
-                &req.outcome_state,
-                result.as_ref().map(|(outputs, _)| outputs),
-            )?;
-            let mut last_cursor = meta.cursor;
-            if req.outcome_state == "observed_success"
-                && let Some(adv) = &req.advance_item
-            {
-                last_cursor = advance_cursor_item_tx(
+        let outcome = self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if let Some((_, Some(handle))) = result.as_ref() {
+                    tx_publish_owned_reference(
+                        tx,
+                        cfg.id_generator.as_ref(),
+                        now,
+                        &PublishObjectReferenceRequest {
+                            pin_id: handle.pin_id.clone(),
+                            object_hash: handle.object_hash,
+                            object_generation: handle.object_generation,
+                            owner_kind: "action".to_owned(),
+                            owner_id: req.action_id.to_string(),
+                            source_field: "outputs.report_content_hash".to_owned(),
+                        },
+                        daemon.authority_generation,
+                    )?;
+                }
+                let meta = tx_mark_replay_action_finished(
                     tx,
                     &cfg,
                     &daemon,
                     now,
-                    meta.project,
-                    meta.run_id,
-                    meta.step_id,
-                    adv,
+                    req.action_id,
+                    req.replay_worker_id,
+                    req.fence,
+                    &req.outcome_state,
+                    result.as_ref().map(|(outputs, _)| outputs),
                 )?;
-            }
-            Ok(last_cursor)
-        });
+                let mut last_cursor = meta.cursor;
+                if req.outcome_state == "observed_success"
+                    && let Some(adv) = &req.advance_item
+                {
+                    last_cursor = advance_cursor_item_tx(
+                        tx,
+                        &cfg,
+                        &daemon,
+                        now,
+                        meta.project,
+                        meta.run_id,
+                        meta.step_id,
+                        adv,
+                    )?;
+                }
+                Ok(last_cursor)
+            },
+        );
         if outcome.is_err()
             && let Some(pin) = pin
         {
@@ -767,28 +810,30 @@ impl UnleashStore {
         req: FinishMechanicalAfterBatchRequest,
     ) -> Result<EventCursor, StoreError> {
         validate_terminal_action_outcome(&req.outcome_state)?;
-        let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            let meta = tx_mark_replay_action_finished(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                req.action_id,
-                req.replay_worker_id,
-                req.fence,
-                &req.outcome_state,
-                None,
-            )?;
-            if meta.step_id != req.step_id {
-                return Err(invalid(
-                    "step_id incoherent lors de la clôture d'action after_batch",
-                ));
-            }
-            Ok(meta.cursor)
-        })
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                let meta = tx_mark_replay_action_finished(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    req.action_id,
+                    req.replay_worker_id,
+                    req.fence,
+                    &req.outcome_state,
+                    None,
+                )?;
+                if meta.step_id != req.step_id {
+                    return Err(invalid(
+                        "step_id incoherent lors de la clôture d'action after_batch",
+                    ));
+                }
+                Ok(meta.cursor)
+            },
+        )
     }
 
     /// Referme durablement `for_each_cursors` (`phase = 'body'`, `batch_start = next_index`)
@@ -974,7 +1019,6 @@ impl UnleashStore {
             fence,
             GuardTruth::True,
             None,
-            false,
         )
     }
 
@@ -997,28 +1041,60 @@ impl UnleashStore {
         fence: Fence,
         done: GuardTruth,
         detail: Option<&str>,
+    ) -> Result<EventCursor, StoreError> {
+        self.complete_mechanical_replay_run_with_guard_options(
+            run_id,
+            replay_worker_id,
+            reservation_id,
+            lease_id,
+            fence,
+            done,
+            detail,
+            false,
+        )
+    }
+
+    /// Clôture avec attestation du pilote sur la branche effectivement visitée.
+    ///
+    /// # Errors
+    /// Même contrat de clôture. Seul un curseur préarmé vierge peut être écarté.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Clôture du run avec le constat du pilote"
+    )]
+    pub fn complete_mechanical_replay_run_with_guard_options(
+        &self,
+        run_id: RunId,
+        replay_worker_id: ReplayWorkerId,
+        reservation_id: ReservationId,
+        lease_id: LeaseId,
+        fence: Fence,
+        done: GuardTruth,
+        detail: Option<&str>,
         skipped_loop: bool,
     ) -> Result<EventCursor, StoreError> {
-        let cfg = self.config().clone();
         let detail_owned = detail.map(str::to_owned);
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
-            tx_complete_replay_run(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                run_id,
-                replay_worker_id,
-                reservation_id,
-                lease_id,
-                fence,
-                done,
-                detail_owned.as_deref(),
-                skipped_loop,
-            )
-        })
+        self.with_live_replay(
+            replay_worker_id,
+            lease_id,
+            fence,
+            move |tx, now, daemon, cfg| {
+                tx_complete_replay_run(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    run_id,
+                    replay_worker_id,
+                    reservation_id,
+                    lease_id,
+                    fence,
+                    done,
+                    detail_owned.as_deref(),
+                    skipped_loop,
+                )
+            },
+        )
     }
 
     /// Passe un run mécanique en échec (`failed`) ou blocage sur effet inconnu (`blocked`)
@@ -1253,7 +1329,7 @@ fn tx_expire_due_workflow_timers(
                         AND a.state IN ('dispatching','in_flight','cancel_requested','outcome_unknown') AND a.disposition IS NULL)))
                AND t.due_at_ms <= ?1 AND (?2 IS NULL OR r.run_id=?2)
                AND r.state IN ('running', 'blocked')
-             ORDER BY t.due_at_ms ASC, t.timer_id ASC",
+             ORDER BY t.due_at_ms ASC, (t.timer_kind = 'run_deadline') DESC, t.timer_id ASC",
         )?;
         let rows = stmt.query_map(
             params![now.as_i64(), only_run.map(|id| id.to_string())],

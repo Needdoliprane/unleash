@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -170,15 +170,12 @@ pub fn local_data_fingerprint(
     }))
 }
 
-fn ledger_position(path: &Path) -> Result<Option<(String, i64, i64)>, StoreError> {
+fn ledger_position(path: &Path) -> Result<Option<crate::backup::SnapshotLineage>, StoreError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if !db.table_exists(None, "daemon_state")? {
         return Ok(None);
     }
-    Ok(db.query_row(
-        "SELECT stream_id,daemon_epoch,(SELECT coalesce(max(sequence),0) FROM events) FROM daemon_state",
-        [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
-    ).optional()?)
+    crate::backup::read_snapshot_lineage(&db).map(Some)
 }
 
 /// Produit un instantané à chaud cohérent de `local_data_root` vers `persist_root` et promeut
@@ -254,15 +251,12 @@ pub fn sync_live_snapshot(
             }
         }
         if let Some(current) = current
-            && let Some((stream, epoch, seq)) =
-                ledger_position(&current.join(AUTHORITY_DB_FILENAME))?
-            && let Some((next_stream, next_epoch, next_seq)) = ledger_position(&dst_db_path)?
-            && stream == next_stream
-            && (next_epoch, next_seq) < (epoch, seq)
+            && let Some(previous) = ledger_position(&current.join(AUTHORITY_DB_FILENAME))?
         {
-            return Err(StoreError::RestoreIncomplete(
-                "publication antérieure au snapshot courant".into(),
-            ));
+            let candidate = ledger_position(&dst_db_path)?.ok_or_else(|| {
+                StoreError::RestoreIncomplete("instantané candidat sans lignée".to_owned())
+            })?;
+            crate::backup::ensure_monotonic_snapshot(&previous, &candidate, true)?;
         }
         let marker = PersistSnapshotMarker {
             schema_version: SNAPSHOT_MARKER_SCHEMA_VERSION.to_owned(),
@@ -911,8 +905,8 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
     let dest = tempfile::tempdir().unwrap();
     let db = Connection::open(source.path().join(AUTHORITY_DB_FILENAME)).unwrap();
     db.execute_batch(
-        "CREATE TABLE daemon_state(stream_id TEXT, daemon_epoch INTEGER);
-        INSERT INTO daemon_state VALUES('stream',3);
+        "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+        INSERT INTO daemon_state VALUES(1,'authority','stream',3);
         CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
     )
     .unwrap();
@@ -944,4 +938,49 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
         sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
         verify_generation_dir(&dest.path().join(current())).unwrap();
     }
+}
+
+#[test]
+fn t_f002_m16_racing_snapshots_keep_the_highest_position_and_lineage() {
+    let source = |seq: i64, stream: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        db.execute_batch("CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+                          CREATE TABLE events(sequence INTEGER);").unwrap();
+        db.execute("INSERT INTO daemon_state VALUES(1, 'a', ?1, 4)", [stream])
+            .unwrap();
+        db.execute("INSERT INTO events VALUES(?1)", [seq]).unwrap();
+        dir
+    };
+    let dest = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let earlier = source(5, "stream");
+    let later = source(6, "stream");
+    let publish = |root: &Path| {
+        barrier.wait();
+        sync_live_snapshot(root, dest.path(), 2)
+    };
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| publish(earlier.path()));
+        let newer = scope.spawn(|| publish(later.path()));
+        newer.join().unwrap().unwrap();
+        assert!(matches!(
+            older.join().unwrap(),
+            Ok(_) | Err(StoreError::StaleFence { .. })
+        ));
+    });
+    let current = dest.path().join(CURRENT_LINK_NAME);
+    let selected = fs::read_link(&current).unwrap();
+    assert!(matches!(
+        sync_live_snapshot(source(7, "other").path(), dest.path(), 2),
+        Err(StoreError::StaleFence { .. })
+    ));
+    assert_eq!(fs::read_link(&current).unwrap(), selected);
+    let recovered = tempfile::tempdir().unwrap();
+    hydrate_from_persist_root(dest.path(), recovered.path()).unwrap();
+    let latest = ledger_position(&recovered.path().join(AUTHORITY_DB_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.daemon_epoch, latest.last_event_sequence), (4, 6));
+    assert_eq!(latest.stream_id, "stream");
 }

@@ -1407,7 +1407,7 @@ it("T-F005-001 M16 — relit un aperçu périmé avant confirmation explicite", 
   const detail = await openTechnicalRunDetails(user);
   expect(await detail.findByText("2")).toBeVisible();
   expect(detail.getByText("Préparé")).toBeVisible();
-  expect(detail.getByRole("alert")).toHaveTextContent("Les données du run ont changé.");
+  expect(detail.getByRole("alert")).toHaveTextContent("L’aperçu préparé du run a changé.");
   expect(attempts).toHaveLength(1);
   expect(attempts[0]?.payload).toEqual({ expected_preview_digest: "sha256:" + "1".repeat(64) });
   await user.click(await screen.findByRole("button", { name: "Démarrer le run" }));

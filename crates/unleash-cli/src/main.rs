@@ -373,6 +373,22 @@ fn error_json(error: &CliError) -> Value {
     payload
 }
 
+fn auto_entrypoint_exit(persistent_ui: bool, mission: bool) -> Option<CliExit> {
+    if mission {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "AI-Guard mission requires an explicit worker run or worker resume with --aifm-config"
+        );
+        return Some(CliExit::Usage);
+    }
+    if persistent_ui {
+        return None;
+    }
+    let _ = Cli::command().print_help();
+    let _ = writeln!(std::io::stdout().lock());
+    Some(CliExit::Success)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut arguments = op::with_subcommand(Cli::command()).get_matches();
@@ -384,11 +400,12 @@ async fn main() -> ExitCode {
     }
     let cli = Cli::from_arg_matches_mut(&mut arguments).unwrap_or_else(|error| error.exit());
     if matches!(cli.command, Commands::AutoEntrypoint)
-        && !unleash_cli::persistent_ui::is_persistent_confined_ui_env_enabled()
+        && let Some(exit) = auto_entrypoint_exit(
+            unleash_cli::persistent_ui::is_persistent_confined_ui_env_enabled(),
+            std::env::var_os("AIGUARD_EXECUTION_MODE").is_some(),
+        )
     {
-        let _ = Cli::command().print_help();
-        let _ = writeln!(std::io::stdout().lock());
-        return CliExit::Success.into();
+        return exit.into();
     }
     let is_long_running_service = matches!(
         &cli.command,
@@ -480,6 +497,14 @@ mod tests {
     };
     use unleash_protocol::{EventCursor, RetryClass};
     use uuid::Uuid;
+
+    #[test]
+    fn auto_entrypoint_never_counts_help_as_a_mission() {
+        assert_eq!(auto_entrypoint_exit(false, false), Some(CliExit::Success));
+        assert_eq!(auto_entrypoint_exit(true, false), None);
+        assert_eq!(auto_entrypoint_exit(false, true), Some(CliExit::Usage));
+        assert_eq!(auto_entrypoint_exit(true, true), Some(CliExit::Usage));
+    }
 
     fn ipc_err(code: ErrorCode, reason_code: Option<ReasonCode>) -> IpcError {
         IpcError::new(code, reason_code, "refus fixture", RetryClass::Never)

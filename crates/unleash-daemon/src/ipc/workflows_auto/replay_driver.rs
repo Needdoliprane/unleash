@@ -23,7 +23,7 @@ use unleash_harness::engine::automation::csv::import_csv_revision;
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
     ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
-    execute_mechanical_replay_with_capabilities,
+    execute_mechanical_replay_with_inputs,
 };
 use unleash_harness::engine::automation::{
     AutomationError, ModelDispatchGate, NullModelPort, builtin_replay_capabilities,
@@ -853,9 +853,10 @@ fn run_blocking_ast_replay(
     };
     let caps = builtin_replay_capabilities();
 
-    match execute_mechanical_replay_with_capabilities(
+    match execute_mechanical_replay_with_inputs(
         &definition,
         &items,
+        state.pinned_inputs.as_ref(),
         &budget,
         &mut port,
         &mut gate,
@@ -1495,8 +1496,8 @@ async fn complete_run_and_notify(
     let res_id = active.reservation_id;
     let lease_id = active.lease_id;
     let fence = active.fence;
-    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
-        store.complete_mechanical_replay_run_with_guard(
+    let res = tokio::task::spawn_blocking(move || {
+        store.complete_mechanical_replay_run_with_guard_options(
             run_id,
             worker_id,
             res_id,
@@ -1507,11 +1508,42 @@ async fn complete_run_and_notify(
             skipped_loop,
         )
     })
-    .await
-    {
-        runtime.publish_cursor(cursor, 4).await;
-        stream_notify(runtime.stream_id).notify_waiters();
-        runtime.wake_scheduler();
+    .await;
+    match res {
+        Ok(Ok(cursor)) => {
+            runtime.publish_cursor(cursor, 4).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                %run_id,
+                %worker_id,
+                %err,
+                "Échec de clôture mécanique du run ; libération explicite du worker et de la réservation"
+            );
+            fail_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                active,
+                "REPLAY_COMPLETION_FAILED",
+                &err.to_string(),
+            )
+            .await;
+        }
+        Err(join_err) => {
+            tracing::error!(%run_id, %worker_id, %join_err, "Tâche de clôture mécanique interrompue");
+            fail_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                active,
+                "REPLAY_COMPLETION_FAILED",
+                &join_err.to_string(),
+            )
+            .await;
+        }
     }
 }
 

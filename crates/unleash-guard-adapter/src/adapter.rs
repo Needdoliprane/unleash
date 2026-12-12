@@ -22,6 +22,7 @@ use unleash_domain::{
     ActionId, ApprovalScopeId, ClockPort, IdGeneratorPort, ProjectId, Revision, Sha256Digest,
     TimestampMs,
 };
+use unleash_platform::logging;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -667,13 +668,9 @@ impl HttpGuardAdapter {
         request_id: &str,
         contract_version: &str,
     ) -> Result<BoundedHttpReply, GuardAdapterError> {
-        req_builder = req_builder
+        req_builder = with_request_ids(req_builder, request_id)
             .header(ACCEPT, "application/json")
-            .header(HEADER_CONTRACT_VERSION, contract_version)
-            .header(HEADER_REQUEST_ID, request_id);
-        if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
-            req_builder = req_builder.header("traceparent", trace_ctx.traceparent());
-        }
+            .header(HEADER_CONTRACT_VERSION, contract_version);
 
         if let Some(token) = self.config.bearer_token() {
             let value = Zeroizing::new(format!("Bearer {}", token.expose_secret()));
@@ -1078,6 +1075,17 @@ impl HttpGuardAdapter {
         self.set_active_eval_contract(next_contract);
         self.store_cached_capabilities(caps.clone());
         Ok(caps)
+    }
+}
+
+fn with_request_ids(builder: reqwest::RequestBuilder, request_id: &str) -> reqwest::RequestBuilder {
+    let builder = builder.header(HEADER_REQUEST_ID, request_id);
+    if let Some(ctx) = logging::current_trace_context() {
+        builder
+            .header(logging::HEADER_REQUEST_ID, ctx.request_id.as_str())
+            .header(logging::HEADER_TRACEPARENT, ctx.traceparent())
+    } else {
+        builder
     }
 }
 
@@ -2219,6 +2227,24 @@ impl GuardPort for HttpGuardAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn guard_keeps_both_request_ids() -> Result<(), reqwest::Error> {
+        use unleash_platform::logging::{TraceContext, scope_trace_context};
+
+        let ctx = TraceContext::from_incoming(Some("req-ovpt-123"), None, None);
+        let parent = ctx.traceparent();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let request = scope_trace_context(ctx, async {
+            with_request_ids(client.get("https://guard.invalid/v1/health"), "guard-123").build()
+        })
+        .await?;
+        let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header(HEADER_REQUEST_ID), Some("guard-123"));
+        assert_eq!(header("traceparent"), Some(parent.as_str()));
+        assert_eq!(header("x-request-id"), Some("req-ovpt-123"));
+        Ok(())
+    }
 
     #[test]
     fn endpoint_url_joins_cleanly_with_or_without_trailing_slash() {

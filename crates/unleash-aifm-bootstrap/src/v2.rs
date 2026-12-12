@@ -760,6 +760,50 @@ pub struct WorkerBatchReportReceipt {
     pub recorded_at_unix_secs: i64,
 }
 
+/// État cumulé du coupe-circuit ADR-26 conservé entre une passe initiale et une reprise de shard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchCircuitBreakerState {
+    /// Nombre total d'items exécutés sur ce shard (avant et après reprise).
+    pub executed_samples: u32,
+    /// Nombre cumulé d'échecs durs (`FailedDlq` + `OutcomeUnknown`).
+    pub hard_failures: u32,
+    /// Indique si le coupe-circuit est déjà ouvert.
+    pub tripped: bool,
+}
+
+impl BatchCircuitBreakerState {
+    /// Évalue si les compteurs cumulés atteignent le seuil du coupe-circuit du shard.
+    #[must_use]
+    pub fn is_open_for(&self, spec: &BatchShardSpec) -> bool {
+        if self.tripped {
+            return true;
+        }
+        if self.executed_samples >= spec.circuit_breaker_min_samples {
+            let failure_ratio_bps = u64::from(self.hard_failures)
+                .saturating_mul(10_000)
+                .checked_div(u64::from(self.executed_samples))
+                .unwrap_or(0);
+            return failure_ratio_bps >= u64::from(spec.circuit_breaker_failure_ratio_bps);
+        }
+        false
+    }
+
+    /// Comptabilise une disposition exécutée et met à jour l'état du coupe-circuit.
+    pub fn record_executed(&mut self, disp: &ItemDisposition, spec: &BatchShardSpec) {
+        self.executed_samples = self.executed_samples.saturating_add(1);
+        if matches!(
+            disp,
+            ItemDisposition::FailedDlq { .. } | ItemDisposition::OutcomeUnknown { .. }
+        ) {
+            self.hard_failures = self.hard_failures.saturating_add(1);
+        }
+        if self.is_open_for(spec) {
+            self.tripped = true;
+        }
+    }
+}
+
 /// Exécute de façon déterministe un shard validé `per_event` ou `micro_batch` (`ADR-26`).
 ///
 /// - Valide intégralement le shard avant toute exécution ([`BatchShardSpec::validate`]).
@@ -781,6 +825,36 @@ pub fn execute_batch_shard<F, C>(
     mission_id: &str,
     attempt_id: &str,
     resume_after_index: Option<u32>,
+    executor: F,
+    clock_unix_secs: C,
+) -> Result<BatchShardReport, BootstrapError>
+where
+    F: FnMut(&BatchShardItem) -> ItemDisposition,
+    C: Fn() -> i64,
+{
+    let mut cb_state = BatchCircuitBreakerState::default();
+    execute_batch_shard_with_state(
+        spec,
+        mission_id,
+        attempt_id,
+        resume_after_index,
+        &mut cb_state,
+        executor,
+        clock_unix_secs,
+    )
+}
+
+/// Variante de [`execute_batch_shard`] conservant et mettant à jour l'état cumulé
+/// [`BatchCircuitBreakerState`] à travers les reprises sur `resume_after_index`.
+///
+/// # Errors
+/// Identiques à [`execute_batch_shard`].
+pub fn execute_batch_shard_with_state<F, C>(
+    spec: &BatchShardSpec,
+    mission_id: &str,
+    attempt_id: &str,
+    resume_after_index: Option<u32>,
+    cb_state: &mut BatchCircuitBreakerState,
     mut executor: F,
     clock_unix_secs: C,
 ) -> Result<BatchShardReport, BootstrapError>
@@ -816,9 +890,9 @@ where
     let mut failed_dlq_count: u32 = 0;
     let mut outcome_unknown_count: u32 = 0;
     let mut skipped_circuit_open_count: u32 = 0;
-    let mut executed_samples: u32 = 0;
-    let mut hard_failures: u32 = 0;
-    let mut circuit_breaker_tripped = false;
+    if cb_state.is_open_for(spec) {
+        cb_state.tripped = true;
+    }
     let mut last_committed_index = resume_after_index;
 
     for item in &spec.items {
@@ -829,12 +903,11 @@ where
         }
 
         let observed_at = clock_unix_secs();
-        let disposition = if circuit_breaker_tripped {
+        let disposition = if cb_state.tripped {
             skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = executor(item);
-            executed_samples = executed_samples.saturating_add(1);
             last_committed_index = Some(item.item_index);
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
@@ -845,25 +918,15 @@ where
                 }
                 ItemDisposition::FailedDlq { .. } => {
                     failed_dlq_count = failed_dlq_count.saturating_add(1);
-                    hard_failures = hard_failures.saturating_add(1);
                 }
                 ItemDisposition::OutcomeUnknown { .. } => {
                     outcome_unknown_count = outcome_unknown_count.saturating_add(1);
-                    hard_failures = hard_failures.saturating_add(1);
                 }
                 ItemDisposition::SkippedCircuitOpen => {
                     skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
                 }
             }
-            if executed_samples >= spec.circuit_breaker_min_samples {
-                let failure_ratio_bps = u64::from(hard_failures)
-                    .saturating_mul(10_000)
-                    .checked_div(u64::from(executed_samples))
-                    .unwrap_or(0);
-                if failure_ratio_bps >= u64::from(spec.circuit_breaker_failure_ratio_bps) {
-                    circuit_breaker_tripped = true;
-                }
-            }
+            cb_state.record_executed(&disp, spec);
             disp
         };
 
@@ -888,7 +951,7 @@ where
         failed_dlq_count,
         outcome_unknown_count,
         skipped_circuit_open_count,
-        circuit_breaker_tripped,
+        circuit_breaker_tripped: cb_state.tripped,
         last_committed_index,
         items: outcomes,
     })
@@ -914,14 +977,15 @@ pub fn decode_shard_context_strict(
     }
     let _ = require_non_nil_canonical_uuid(&resp.correlation_id, "correlation_id")?;
     resp.shard.validate()?;
+    let total_items =
+        u32::try_from(resp.shard.items.len()).map_err(|_| BootstrapError::IntegrityViolation {
+            reason: String::from("taille de shard hors u32"),
+        })?;
     if let Some(idx) = resp.resume_after_index
-        && idx as usize >= resp.shard.items.len()
+        && idx >= total_items
     {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!(
-                "resume_after_index hors bornes ({idx} >= {})",
-                resp.shard.items.len()
-            ),
+            reason: format!("resume_after_index hors bornes ({idx} >= {total_items})"),
         });
     }
     Ok(resp)

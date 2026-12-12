@@ -319,7 +319,7 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
 fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
     let (bench, state, active) = reconciliation_bench("f019-reconciliation-missing-source");
     std::fs::remove_file(bench.dir.path().join("csv-sources/right.csv")).unwrap();
-    assert_reconciliation_input_failure(&bench, &state, &active);
+    assert_reconciliation_input_failure(&bench, &state, &active, "AUTOMATION_INPUT_INVALID");
 }
 
 #[test]
@@ -345,20 +345,19 @@ fn t_f019_m16_followup_right_source_changed_before_dispatch() {
     };
     assert_eq!(preview(state.run_id), preview(unchanged));
     assert_ne!(preview(state.run_id), preview(changed));
-    assert_reconciliation_input_failure(&bench, &state, &active);
+    assert_reconciliation_input_failure(&bench, &state, &active, "STALE_EVIDENCE");
 }
 
 fn assert_reconciliation_input_failure(
     bench: &DriverTestBench,
     state: &MechanicalReplayState,
     active: &unleash_store::ActiveMechanicalReservation,
+    expected: &str,
 ) {
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, state, active, &tx);
     while rx.try_recv().is_ok() {}
-    assert!(
-        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "AUTOMATION_INPUT_INVALID")
-    );
+    assert!(matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == expected));
     let after = bench
         .runtime
         .store
@@ -434,6 +433,30 @@ fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
                 .state,
             "observed_success"
         );
+    }
+}
+
+#[test]
+fn t_m11_2_3_reconcile_rejects_modified_right_source_after_pinning() {
+    let (bench, state, active) = reconciliation_bench("m11-reconcile-right-drift");
+    // Mutate right.csv on disk AFTER preview/pinning (CreateRun) and BEFORE execution!
+    let right_path = bench.dir.path().join("csv-sources").join("right.csv");
+    std::fs::write(&right_path, b"id,qty,currency\ninvoice-a,999,EUR\n").unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    match outcome {
+        BlockingReplayOutcome::Failed { code, message } => {
+            assert_eq!(
+                code, "STALE_EVIDENCE",
+                "modified right.csv must fail fail-closed with STALE_EVIDENCE, got {code}: {message}"
+            );
+            assert!(
+                message.contains("right.csv"),
+                "message must mention right.csv, got: {message}"
+            );
+        }
+        _ => panic!("expected Failed(STALE_EVIDENCE) when right.csv drifts after CreateRun"),
     }
 }
 

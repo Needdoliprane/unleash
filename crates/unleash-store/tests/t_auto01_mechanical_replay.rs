@@ -1527,7 +1527,6 @@ fn t_func_auto_done_02_store_guard_false_and_unknown_transitions() {
                 commit.lease.fence,
                 done,
                 Some("guard evaluation verdict"),
-                false,
             )
             .unwrap();
 

@@ -1319,6 +1319,7 @@ struct AstSimulationOutcome {
 
 struct SimExplorer {
     failed: bool,
+    failure_code: Option<String>,
     fixtures: Map<String, Value>,
     max_paths: usize,
     paths_visited: usize,
@@ -1340,6 +1341,7 @@ impl SimExplorer {
         match node.kind() {
             NodeKind::Fail(fail) => {
                 self.failed = true;
+                self.failure_code = Some(fail.code().to_owned());
                 self.push_leaf(json!({
                     "node_id": node.id().as_str(),
                     "kind": "fail",
@@ -1542,6 +1544,7 @@ fn simulate_ast_paths(
     let cap = usize::try_from(max_paths).unwrap_or(1).max(1);
     let mut explorer = SimExplorer {
         failed: false,
+        failure_code: None,
         fixtures: fixtures.clone(),
         max_paths: cap,
         paths_visited: 1,
@@ -1560,6 +1563,18 @@ fn simulate_ast_paths(
     let completion_satisfied = !explorer.failed
         && explorer.unexplored_branches.is_empty()
         && evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
+    let mut trace = json!({
+        "workflow_id": definition.workflow_id().as_str(),
+        "schema_version": definition.schema_version(),
+        "completion_satisfied": completion_satisfied,
+        "steps": explorer.steps,
+    });
+    if explorer.failed
+        && let Some(code) = explorer.failure_code
+        && let Some(fields) = trace.as_object_mut()
+    {
+        fields.insert("failure_code".into(), json!(code));
+    }
     AstSimulationOutcome {
         explored_paths_count: bounded_count,
         unexplored_branches: explorer.unexplored_branches,
@@ -1568,12 +1583,7 @@ fn simulate_ast_paths(
             "seed": seed,
             "fixture_keys": fixtures.keys().collect::<Vec<_>>(),
         }),
-        trace: json!({
-            "workflow_id": definition.workflow_id().as_str(),
-            "schema_version": definition.schema_version(),
-            "completion_satisfied": completion_satisfied,
-            "steps": explorer.steps,
-        }),
+        trace,
         limitations: vec![
             "Simulation déterministe pure sans exécution d'outil ni appel modèle.".to_owned(),
         ],
@@ -2231,6 +2241,7 @@ fn t_f006_008_m16_stop_on_fail() {
     assert_eq!(out.trace.get("steps").unwrap().as_array().unwrap().len(), 1);
     assert_eq!(out.trace.get("completion_satisfied").unwrap(), false);
     assert_eq!(out.status, StoreSimStatus::Failed);
+    assert_eq!(out.trace.get("failure_code").unwrap(), "STOP");
 }
 
 #[test]

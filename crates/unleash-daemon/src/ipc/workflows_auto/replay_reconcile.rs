@@ -178,6 +178,13 @@ impl DurableReplayPort<'_> {
         let right = if params.left_source == params.right_source {
             data.data_bytes.clone()
         } else {
+            let expected_right_digest =
+                expected_right.ok_or_else(|| AutomationError::StaleEvidence {
+                    reason: format!(
+                        "source CSV droite `{}` non épinglée dans l'aperçu avant StartRun",
+                        params.right_source
+                    ),
+                })?;
             // Existing confined project reader; this identifier only correlates a local diagnostic
             // to its initiating action and is never persisted as a command receipt.
             let bytes = super::super::data::read_project_relative_file(
@@ -191,10 +198,14 @@ impl DurableReplayPort<'_> {
                     error.message
                 ))
             })?;
-            if expected_right != Some(Sha256Digest::from_bytes(&bytes)) {
-                return Err(input_error(
-                    "source CSV droite différente de la préparation",
-                ));
+            let actual_right_digest = Sha256Digest::from_bytes(&bytes);
+            if actual_right_digest != expected_right_digest {
+                return Err(AutomationError::StaleEvidence {
+                    reason: format!(
+                        "empreinte de la source CSV droite `{}` divergente de l'aperçu épinglé (attendu {expected_right_digest}, observé {actual_right_digest})",
+                        params.right_source
+                    ),
+                });
             }
             bytes
         };

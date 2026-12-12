@@ -88,9 +88,11 @@ function runDetails(value: unknown, target: RunTarget | null) {
         ];
       })
     : [];
-  const replayWorkersCount = Array.isArray(fields.replay_workers)
-    ? fields.replay_workers.length
-    : 0;
+  const replayWorkersCount = Array.isArray(fields.replay_workers) ? fields.replay_workers.length : 0;
+  const previewDigest =
+    typeof fields.preview_digest === "string" && fields.preview_digest.length > 0
+      ? fields.preview_digest
+      : null;
   return {
     runId: target.runId,
     rawState: state,
@@ -102,6 +104,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
     workflowVersion: text(fields.workflow_version_id),
     definitionHash: text(fields.definition_hash),
     bundleHash: text(fields.effective_bundle_hash),
+    previewDigest,
     forEachCursors,
     replayWorkersCount,
     snapshot: fields,
@@ -120,6 +123,7 @@ type StartFeedback =
   | { kind: "observing"; previousRevision: number }
   | { kind: "retryable"; command: GuiCommandInput }
   | { kind: "conflict" | "refreshing" }
+  | { kind: "stale" }
   | { kind: "refused"; explanation: string | null };
 
 function ObservedCsvReports({ snapshot }: { snapshot: Record<string, unknown> }) {
@@ -266,7 +270,10 @@ function RunDetail({
     feedback?.kind === "observing" && !waiting ? feedback.previousRevision : null;
   const canStart = verified?.offersStart === true && !waiting && feedback?.kind !== "refused";
   const retry =
-    feedback?.kind === "retryable" && feedback.command.expected_revision === detail?.revision
+    feedback?.kind === "retryable" &&
+    detail !== null &&
+    feedback.command.expected_revision === detail.revision &&
+    (feedback.command.payload.expected_preview_digest ?? null) === detail.previewDigest
       ? feedback.command
       : null;
   const submitting = feedback?.kind === "submitting";
@@ -370,9 +377,7 @@ function RunDetail({
       project_id: target.projectId,
       aggregate_id: target.runId,
       expected_revision: verified.revision,
-      payload: typeof verified.snapshot.preview_digest === "string"
-        ? { expected_preview_digest: verified.snapshot.preview_digest }
-        : {},
+      payload: verified.previewDigest ? { expected_preview_digest: verified.previewDigest } : {},
     };
     sending.current = true;
     setFeedback({ kind: "submitting" });
@@ -389,14 +394,18 @@ function RunDetail({
     } catch (error) {
       if (typeof error === "object" && error !== null) {
         const code = "code" in error ? error.code : null;
+        const reasonCode = "reason_code" in error ? error.reason_code : null;
         const retryClass = "retry_class" in error ? error.retry_class : null;
         if (
-          code === "RevisionConflict" ||
-          (code === "ContractViolation" &&
-            "reason_code" in error &&
-            error.reason_code === "STALE_EVIDENCE" &&
-            retryClass === "after_refresh")
+          code === "ContractViolation" &&
+          reasonCode === "STALE_EVIDENCE" &&
+          retryClass === "after_refresh"
         ) {
+          setFeedback({ kind: "stale" });
+          refresh();
+          return;
+        }
+        if (code === "RevisionConflict") {
           setFeedback({ kind: "conflict" });
           refresh();
           return;
@@ -616,6 +625,11 @@ function RunDetail({
       />
       {submitting ? <p role="status">Demande de démarrage en cours…</p> : null}
       {waiting && read.state !== "loading" ? <p role="alert">Démarrage non confirmé.</p> : null}
+      {feedback?.kind === "stale" ? (
+        <p role="alert">
+          L’aperçu préparé du run a changé. Vérifiez la version relue puis relancez le démarrage.
+        </p>
+      ) : null}
       {feedback?.kind === "conflict" ? (
         <p role="alert">
           Les données du run ont changé. Une dépendance de portée ou la révision a pu évoluer :

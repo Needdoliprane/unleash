@@ -846,6 +846,38 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
     effect_barrier: &mut EffectBarrierRegistry,
     capabilities: &[OperationCapability],
 ) -> Result<ForEachExecutionResult, AutomationError> {
+    execute_mechanical_replay_with_inputs(
+        definition,
+        items,
+        None,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        capabilities,
+    )
+}
+
+/// Variante de [`execute_mechanical_replay_with_capabilities`] recevant les entrées épinglées
+/// (`CreateRun.inputs`) afin que les gardes `choice`/`repeat`/`completion` puissent évaluer
+/// `/input/<champ>` en plus de `/input/rows`.
+///
+/// # Errors
+/// Identiques à [`execute_mechanical_replay_with_capabilities`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Point d'entrée explicite du moteur mécanique avec entrées épinglées"
+)]
+pub fn execute_mechanical_replay_with_inputs<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    pinned_inputs: Option<&serde_json::Map<String, Value>>,
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
     let step_limit = preflight_mechanical_replay(
         definition,
         items,
@@ -859,6 +891,7 @@ pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: Model
         workflow_id: definition.workflow_id().as_str(),
         top_items: items,
         top_items_value: Value::Array(items.to_vec()),
+        pinned_inputs_value: pinned_inputs.cloned().map(Value::Object),
         budget,
         step_limit,
         steps_used: 0,
@@ -1160,6 +1193,7 @@ struct ReplayAstContext<'a, A: ReplayActionPort> {
     workflow_id: &'a str,
     top_items: &'a [Value],
     top_items_value: Value,
+    pinned_inputs_value: Option<Value>,
     budget: &'a ReplayExecutionBudget,
     step_limit: u64,
     steps_used: u64,
@@ -1193,12 +1227,23 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let (root_seg, suffix) = raw.split_once('/').unwrap_or((raw, ""));
         let base: Option<&Value> = match (path.root(), root_seg) {
             (Root::Input, "input") => {
+                if let Some(inputs) = self.pinned_inputs_value.as_ref() {
+                    if suffix.is_empty() {
+                        return ProjectionRead::Present(inputs);
+                    }
+                    if let Some(val) = resolve_json_pointer(inputs, suffix) {
+                        return ProjectionRead::Present(val);
+                    }
+                }
                 if suffix == "rows" {
                     return ProjectionRead::Present(&self.top_items_value);
                 }
                 if let Some(sub) = suffix.strip_prefix("rows/") {
                     return resolve_json_pointer(&self.top_items_value, sub)
                         .map_or(ProjectionRead::Absent, ProjectionRead::Present);
+                }
+                if self.pinned_inputs_value.is_some() {
+                    return ProjectionRead::Absent;
                 }
                 return ProjectionRead::Unknown;
             }
@@ -1241,7 +1286,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 for child in seq.steps() {
                     last_out = self.execute_node(child, frame)?;
                 }
-                let val = serde_json::json!({"status": "succeeded", "outputs": last_out});
+                let inner_outputs = last_out.get("outputs").cloned().unwrap_or(last_out);
+                let val = serde_json::json!({"status": "succeeded", "outputs": inner_outputs});
                 let _ = self
                     .results
                     .insert(node.id().as_str().to_owned(), val.clone());
@@ -1380,7 +1426,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let branch = match selection {
             ChoiceSelection::Selected(node) => node,
             ChoiceSelection::Suspended => {
-                return Err(AutomationError::ContractViolation {
+                return Err(AutomationError::GuardUnknown {
                     reason: format!("garde choice indéterminée pour `{node_id}`"),
                 });
             }
@@ -1405,11 +1451,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             let last_out = self.execute_node(repeat.body(), &iter_frame)?;
             match evaluate_guard(repeat.until(), &|path| self.read_projection(path)) {
                 Ok(GuardTruth::True) => {
+                    let inner_last = last_out.get("outputs").cloned().unwrap_or(last_out);
                     let out = serde_json::json!({
                         "status": "succeeded",
                         "outputs": {
                             "iterations": iter + 1,
-                            "last_outputs": last_out,
+                            "last_outputs": inner_last,
                         }
                     });
                     self.results = baseline_results;
@@ -1418,7 +1465,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
                 Ok(GuardTruth::False) => {}
                 Ok(GuardTruth::Unknown) => {
-                    return Err(AutomationError::ContractViolation {
+                    return Err(AutomationError::GuardUnknown {
                         reason: format!("garde repeat indéterminée pour `{node_id}`"),
                     });
                 }
@@ -1429,10 +1476,9 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
             }
         }
-        Err(AutomationError::BoundExceeded {
-            resource: "repeat_iterations",
-            actual: max_iter,
-            limit: max_iter,
+        Err(AutomationError::LoopExhausted {
+            node_id: node_id.to_owned(),
+            max_iterations: max_iter,
         })
     }
 
@@ -1805,9 +1851,20 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         match outcome.effect {
             EffectStatus::Succeeded => {
                 self.effect_barrier.mark_succeeded(key);
+                let fallback = match &outcome.target {
+                    TargetObservation::UniqueMatch {
+                        target_id,
+                        business_identity,
+                    } => serde_json::json!({
+                        "mutation_count": outcome.mutation_count,
+                        "target_id": target_id,
+                        "business_identity": business_identity,
+                    }),
+                    _ => serde_json::json!({ "mutation_count": outcome.mutation_count }),
+                };
                 let out = serde_json::json!({
                     "status": "succeeded",
-                    "outputs": self.action_outputs(key, serde_json::json!({ "mutation_count": outcome.mutation_count }))?,
+                    "outputs": self.action_outputs(key, fallback)?,
                 });
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 Ok(out)

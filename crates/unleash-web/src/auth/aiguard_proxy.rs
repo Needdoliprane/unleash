@@ -299,7 +299,12 @@ fn extract_single_header<'a>(
             "En-tête d'identité AI-Guard dupliqué refusé : {name}."
         )));
     }
-    let text = first.to_str().map_err(|_| {
+    let text = if name == HEADER_AIGUARD_OWNER_DISPLAY_NAME {
+        std::str::from_utf8(first.as_bytes()).ok()
+    } else {
+        first.to_str().ok()
+    }
+    .ok_or_else(|| {
         HttpApiError::unauthorized(format!(
             "En-tête d'identité AI-Guard non UTF-8/ASCII : {name}."
         ))
@@ -403,6 +408,25 @@ mod tests {
             HeaderValue::from_str(&sig).expect("hdr"),
         );
         map
+    }
+
+    #[test]
+    fn proxy_preserves_utf8_display_name() {
+        let (auth, key, tenant_id, workspace_id) = sample_authenticator();
+        let name = "Élodie Martin";
+        let headers = signed_headers(
+            &key,
+            tenant_id,
+            "user-alice",
+            name,
+            workspace_id,
+            7,
+            1_800_000_000,
+        );
+        let identity = auth
+            .verify_headers_at(&headers, 1_800_000_010)
+            .expect("signed UTF-8 display name");
+        assert_eq!(identity.display_name.as_deref(), Some(name));
     }
 
     #[test]

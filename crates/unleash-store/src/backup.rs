@@ -380,6 +380,86 @@ fn verify_object_stream(
     Ok(())
 }
 
+fn file_digest(path: &Path) -> Result<Sha256Digest, StoreError> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(Sha256Digest::from_raw_bytes(hash.finalize().into()))
+}
+
+/// Lignée monotone d'un instantané autonome (`authority_generation`, `stream_id`, `daemon_epoch`, `last_event_sequence`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotLineage {
+    /// Génération d'autorité de la base.
+    pub(crate) authority_generation: String,
+    /// Identifiant de flux du ledger.
+    pub(crate) stream_id: String,
+    /// Époque daemon monotone.
+    pub(crate) daemon_epoch: i64,
+    /// Dernière séquence d'événement engagée (`0` si aucun événement).
+    pub(crate) last_event_sequence: i64,
+}
+
+pub(crate) fn read_snapshot_lineage(conn: &Connection) -> Result<SnapshotLineage, StoreError> {
+    let (authority_generation, stream_id, daemon_epoch): (String, String, i64) = conn
+        .query_row(
+            "SELECT authority_generation, stream_id, daemon_epoch FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let last_event_sequence: i64 = conn
+        .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
+            r.get(0)
+        })
+        .map_err(StoreError::from_rusqlite)?;
+    Ok(SnapshotLineage {
+        authority_generation,
+        stream_id,
+        daemon_epoch,
+        last_event_sequence,
+    })
+}
+
+pub(crate) fn ensure_monotonic_snapshot(
+    existing: &SnapshotLineage,
+    candidate: &SnapshotLineage,
+    allow_equal: bool,
+) -> Result<(), StoreError> {
+    if candidate.authority_generation != existing.authority_generation
+        || candidate.stream_id != existing.stream_id
+    {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "lignée d'instantané divergente : candidat ({}/{}) vs publié ({}/{})",
+                candidate.authority_generation,
+                candidate.stream_id,
+                existing.authority_generation,
+                existing.stream_id
+            ),
+        });
+    }
+    let cand_pos = (candidate.daemon_epoch, candidate.last_event_sequence);
+    let prev_pos = (existing.daemon_epoch, existing.last_event_sequence);
+    let stale = if allow_equal {
+        cand_pos < prev_pos
+    } else {
+        cand_pos <= prev_pos
+    };
+    if stale {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "instantané non monotone refusé : candidat (epoch={}, seq={}) <= publié (epoch={}, seq={})",
+                candidate.daemon_epoch,
+                candidate.last_event_sequence,
+                existing.daemon_epoch,
+                existing.last_event_sequence
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn copy_and_verify_backup_objects(
     artifacts_dir: &Path,
     backup_objects_dir: &Path,
@@ -388,6 +468,7 @@ fn copy_and_verify_backup_objects(
     fs::create_dir_all(backup_objects_dir)?;
     set_dir_permissions_0700(backup_objects_dir)?;
 
+    let mut parents = std::collections::BTreeSet::new();
     for entry in entries {
         let src = safe_artifact_path(artifacts_dir, &entry.relative_path)?;
         if !src.exists() {
@@ -397,9 +478,129 @@ fn copy_and_verify_backup_objects(
             )));
         }
         let dst = safe_artifact_path(backup_objects_dir, &entry.relative_path)?;
-        copy_verified_object(&src, &dst, entry)?;
+        if fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_file())
+            && file_digest(&dst)? == entry.object_hash
+        {
+            verify_object_stream(&src, &mut std::io::sink(), entry)?;
+        } else {
+            copy_verified_object(&src, &dst, entry)?;
+        }
+        for parent in dst.ancestors().skip(1) {
+            if !parent.starts_with(backup_objects_dir) {
+                break;
+            }
+            parents.insert(parent.to_owned());
+        }
+    }
+    for parent in parents.iter().rev() {
+        sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// Publie le ledger local autonome après ses objets immuables en flux et sous garde monotone.
+///
+/// # Errors
+/// Refuse toute erreur de lecture, de vérification, de régression d'époque/séquence ou de publication durable.
+pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
+    let local = StoreConfig::new(root);
+    let stage = StagingFileGuard::snapshot(&local, root)?;
+    let source = Connection::open_with_flags(&local.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.execute(
+        "VACUUM INTO ?1",
+        [stage
+            .path
+            .to_str()
+            .ok_or_else(|| StoreError::RestoreIncomplete("chemin non UTF-8".into()))?],
+    )?;
+    drop(source);
+
+    let candidate_conn =
+        Connection::open_with_flags(&stage.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    schema::require_current(&candidate_conn)?;
+    let _ = verify_sqlite_integrity_and_fks(&candidate_conn)?;
+    let candidate_lineage = read_snapshot_lineage(&candidate_conn)?;
+    drop(candidate_conn);
+
+    let remote = volume.join("data");
+    fs::create_dir_all(&remote)?;
+    set_dir_permissions_0700(&remote)?;
+    sync_dir(volume)?;
+
+    let lock_path = remote.join(".publish.lock");
+    let lock_file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+
+    let published_db = remote.join("db.sqlite");
+    if fs::symlink_metadata(&published_db).is_ok_and(|meta| meta.is_file()) {
+        let existing_conn =
+            Connection::open_with_flags(&published_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let existing_lineage = read_snapshot_lineage(&existing_conn)?;
+        drop(existing_conn);
+        ensure_monotonic_snapshot(&existing_lineage, &candidate_lineage, false)?;
+    }
+
+    let snapshot = inspect_backup_snapshot(&stage.path)?;
+    copy_and_verify_backup_objects(
+        &local.artifacts_dir,
+        &remote.join("objects"),
+        &snapshot.included_objects,
+    )?;
+    let mut pending = StagingFileGuard::snapshot(&local, &remote)?;
+    pending.copy_from(&stage.path)?;
+    fs::rename(&pending.path, &published_db)?;
+    pending.active = false;
+    sync_dir(&remote)
+}
+
+/// Restauration d'init uniquement, sur disque local vide ou après interruption de cet init.
+/// Copie les objets en flux sous la limite mémoire d'init (`< 128 MiB`).
+///
+/// # Errors
+/// Tout instantané absent, incomplet, corrompu ou divergent bloque le démarrage.
+pub fn restore_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
+    let local = StoreConfig::new(root);
+    let exists = local.db_path.try_exists()?;
+    if fs::read_dir(volume)?.next().transpose()?.is_none() && !exists {
+        return Ok(());
+    }
+    let remote = volume.join("data");
+    ensure_standalone_snapshot(&remote)?;
+    let mut stage = StagingFileGuard::snapshot(&local, root)?;
+    stage.copy_from(&remote.join("db.sqlite"))?;
+    if exists {
+        for suffix in ["db-wal", "db-shm", "db-journal"] {
+            if local.db_path.with_extension(suffix).try_exists()? {
+                return Err(StoreError::RestoreIncomplete("ledger local actif".into()));
+            }
+        }
+        if !fs::symlink_metadata(&local.db_path)?.is_file()
+            || file_digest(&local.db_path)? != file_digest(&stage.path)?
+        {
+            return Err(StoreError::RestoreIncomplete(
+                "ledger local divergent".into(),
+            ));
+        }
+    }
+    verify_and_copy_snapshot(&stage.path, &remote.join("objects"), &local.artifacts_dir)?;
+    if !exists {
+        fs::rename(&stage.path, &local.db_path)?;
+        stage.active = false;
+    }
+    sync_dir(root)
+}
+
+fn verify_and_copy_snapshot(db: &Path, src: &Path, dst: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    schema::require_current(&conn)?;
+    let _ = verify_sqlite_integrity_and_fks(&conn)?;
+    let snapshot = inspect_backup_snapshot(db)?;
+    copy_and_verify_backup_objects(src, dst, &snapshot.included_objects)
 }
 
 fn remove_backup_dir_for_rotation(
@@ -1116,6 +1317,28 @@ pub(crate) fn validate_backup_dir(
 struct StagingFileGuard {
     path: PathBuf,
     active: bool,
+}
+
+impl StagingFileGuard {
+    fn snapshot(local: &StoreConfig, dir: &Path) -> Result<Self, StoreError> {
+        let path = dir.join(format!(".snapshot-{}", local.id_generator.new_uuid()));
+        let file = File::create_new(&path)?;
+        let stage = Self { path, active: true };
+        crate::fs_sync::set_file_permissions(&file, 0o600)?;
+        Ok(stage)
+    }
+
+    fn copy_from(&self, source: &Path) -> Result<(), StoreError> {
+        if !fs::symlink_metadata(source)?.is_file() {
+            return Err(StoreError::RestoreIncomplete(
+                "instantané non régulier".into(),
+            ));
+        }
+        let mut dest = File::options().write(true).open(&self.path)?;
+        std::io::copy(&mut File::open(source)?, &mut dest)?;
+        dest.sync_all()?;
+        Ok(())
+    }
 }
 
 impl Drop for StagingFileGuard {

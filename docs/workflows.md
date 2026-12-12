@@ -29,7 +29,7 @@ flowchart LR
 | `repeat` | Boucle bornée avec garde de sortie | `body`, `until`, `max_iterations` (`1..=100`) |
 | `fail` | Échec explicite typé | `code`, `message` |
 
-Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Les échéances `budget.max_duration_seconds` sont armées en base (`workflow_timers`) et consommées de façon déterministe (`RunEvent::DeadlineExceeded`).
+Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Le moteur enregistre dans `workflow_timers` la limite du run (`budget.max_duration_seconds`) au démarrage et le délai de chaque action (`timeout_seconds`) à son envoi. Une action ignorée ne raccourcit pas le run. Une garde de `choice`/`repeat` indéterminée renvoie `GUARD_UNKNOWN`, une boucle `repeat` épuisée renvoie `LOOP_EXHAUSTED`. Une empreinte d’aperçu périmée à `StartRun` exige une nouvelle lecture avant confirmation. Le moteur vérifie aussi les fichiers de rapprochement à leur première utilisation.
 
 ### Règle critique sur les pointeurs de projection (`ProjectionPath`)
 
@@ -70,6 +70,6 @@ Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worke
 
 Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
 
-Le délai d’une action démarre à son envoi. À l’échéance du run ou de l’action, le moteur refuse une réussite tardive. Un effet incertain conserve sa place et son bail jusqu’à réconciliation. Le balayage suivant clôt le run en échec avec `DEADLINE_EXCEEDED`.
+Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration dans la transaction qui refuse une admission, une observation ou une clôture tardive. Sans effet en attente, le run échoue avec `DEADLINE_EXCEEDED`. Un effet incertain bloque le run et conserve sa place et son bail jusqu’à réconciliation.
 
 Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.

@@ -4,6 +4,8 @@ AI-Guard forme avec Unleash une frontière de contrôle fail-closed sur les effe
 
 ## 1. Architecture et canal sécurisé
 
+Quand un contexte de trace OVPT est actif, l’adaptateur transmet `X-Request-ID` et `traceparent` à AI-Guard. Il conserve séparément `x-unleash-request-id`, propre à l’appel GuardPort.
+
 - **Transport** : HTTPS TLS 1.2+ avec authentification mutuelle (**`https_mtls`**) et signature canonique **HMAC-SHA256** (RFC 8785) sur `/v1/health`, `/v1/capabilities` et `/v1/evaluate` (obligatoire lorsque le profil Guard configure une clé HMAC ou rotation multi-clés par `kid` ; 13 vecteurs officiels épinglés SHA-256 dans `crates/unleash-guard-adapter/tests/fixtures/guard-v1-jcs-hmac-vectors.json`).
 - **Zéro redirection / zéro proxy implicite** : `HttpGuardAdapter` désactive redirections, proxies et retries automatiques sur effet incertain.
 - **Modes `ConfigureGuard`** :
@@ -67,7 +69,7 @@ Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,cl
 - les appels modèles passent par le relais mTLS `C14` (`worker-missions.v2`) ;
 - sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
 
-En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
+En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec une progression de 0 %, zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
 
 Après un résultat connu du proxy, le journal conserve l’événement final et sa clé jusqu’à l’accusé de réception. La reprise du même Pod peut renvoyer cet événement à C12 sans rappeler le proxy. Une issue incertaine exige toujours une réconciliation.
 

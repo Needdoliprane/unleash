@@ -15,8 +15,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use unleash_daemon::{DaemonConfig, DaemonStartOutcome, StoreOverrides, UnleashDaemon};
 use unleash_store::persist_sync::{
-    DEFAULT_RETAINED_GENERATIONS, HydrationOutcome, hydrate_from_persist_root,
-    local_data_fingerprint, sync_live_snapshot,
+    DEFAULT_RETAINED_GENERATIONS, HydrationOutcome, LocalDataFingerprint,
+    hydrate_from_persist_root, local_data_fingerprint, sync_live_snapshot,
 };
 
 #[derive(Debug, Parser)]
@@ -41,6 +41,12 @@ struct Args {
     /// Hydrate `--data-root` fail-closed from `--persist-sync-dir` and exit without starting the daemon.
     #[arg(long)]
     hydrate_only: bool,
+    /// Periodically publish a standalone ledger and its referenced objects.
+    #[arg(long, requires = "data_root", conflicts_with = "attach")]
+    snapshot_dir: Option<PathBuf>,
+    /// Restore the published snapshot into an empty local data root, then exit.
+    #[arg(long, requires = "data_root", conflicts_with_all = ["attach", "snapshot_dir", "foreground", "ready_json", "hydrate_only"])]
+    restore_snapshot_from: Option<PathBuf>,
     /// Verify `PRAGMA integrity_check` on any existing authority database under `--data-root` before startup.
     #[arg(long)]
     verify_integrity_on_boot: bool,
@@ -78,6 +84,13 @@ async fn main() -> ExitCode {
 
     if args.hydrate_only {
         return run_hydrate_only(&args);
+    }
+    if let (Some(root), Some(volume)) = (&args.data_root, &args.restore_snapshot_from) {
+        if let Err(error) = unleash_store::backup::restore_snapshot(root, volume) {
+            tracing::error!(error_code = "SNAPSHOT_RESTORE_FAILED", %error, "Restauration refusée");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
     if args.verify_integrity_on_boot
         && let Some(ref data_root) = args.data_root
@@ -202,7 +215,7 @@ async fn main() -> ExitCode {
             );
 
             let _ = args.foreground;
-            wait_for_stop_or_signal(&handle).await;
+            let exit_code = wait_and_snapshot(&handle, args.snapshot_dir).await;
             if let Some(guard) = persist_sync_guard {
                 guard.stop_and_final_sync().await;
             }
@@ -211,7 +224,7 @@ async fn main() -> ExitCode {
                 daemon_epoch = handle.daemon_epoch().as_u64(),
                 "Daemon OVPT Unleash arrêté proprement"
             );
-            ExitCode::SUCCESS
+            exit_code
         }
         Ok(DaemonStartOutcome::Diagnostic(handle)) => {
             tracing::warn!(
@@ -469,4 +482,60 @@ fn spawn_persist_sync_task(
         data_root,
         persist_dir,
     }
+}
+
+async fn wait_and_snapshot(
+    handle: &unleash_daemon::DaemonHandle,
+    snapshot_dir: Option<PathBuf>,
+) -> ExitCode {
+    let stop = wait_for_stop_or_signal(handle);
+    let Some(volume) = snapshot_dir else {
+        stop.await;
+        return ExitCode::SUCCESS;
+    };
+    tokio::pin!(stop);
+    let mut timer = tokio::time::interval(Duration::from_secs(30));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_fp: Option<LocalDataFingerprint> = None;
+    loop {
+        let shutdown = tokio::select! {
+            () = &mut stop => true,
+            _ = timer.tick() => false,
+        };
+        let root = handle.data_root().to_owned();
+        let dest = volume.clone();
+        let prev_fp = last_fp.clone();
+        let publish_fut = tokio::task::spawn_blocking(move || {
+            let fp = local_data_fingerprint(&root)?;
+            let exists = dest.join("data/db.sqlite").is_file();
+            if exists && fp.is_some() && fp == prev_fp {
+                return Ok::<_, unleash_store::StoreError>(fp);
+            }
+            match unleash_store::backup::publish_snapshot(&root, &dest) {
+                Ok(()) => Ok(fp),
+                Err(unleash_store::StoreError::StaleFence { .. }) if exists => Ok(fp),
+                Err(err) => Err(err),
+            }
+        });
+        let result = if shutdown {
+            tokio::time::timeout(Duration::from_secs(20), publish_fut)
+                .await
+                .map_err(|_| "délai de publication finale d'instantané dépassé (20 s)")
+        } else {
+            Ok(publish_fut.await)
+        };
+        match result {
+            Ok(Ok(Ok(fp))) => last_fp = fp,
+            other => {
+                tracing::error!(?other, "Publication de l'instantané en échec");
+                if shutdown {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+    }
+    ExitCode::SUCCESS
 }
