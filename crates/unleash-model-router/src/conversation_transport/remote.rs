@@ -116,6 +116,25 @@ async fn execute_inner(
         rate_limited,
     })
 }
+fn apply_extra_headers(
+    builder: reqwest::ClientBuilder,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Result<reqwest::ClientBuilder, ()> {
+    if extra_headers.is_empty() {
+        return Ok(builder);
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (raw_name, raw_val) in extra_headers {
+        if unleash_protocol::is_forbidden_extra_header_name(raw_name) {
+            return Err(());
+        }
+        let name = reqwest::header::HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| ())?;
+        let val = reqwest::header::HeaderValue::from_str(raw_val).map_err(|_| ())?;
+        headers.insert(name, val);
+    }
+    Ok(builder.default_headers(headers))
+}
+
 struct RemoteExecutor<'a> {
     request: FrozenRemoteConversationRequest,
     action: ActionId,
@@ -235,6 +254,8 @@ impl RemoteExecutor<'_> {
             builder =
                 crate::tls::apply_provider_tls_to_builder(builder, tls).map_err(|_| denied())?;
         }
+        builder =
+            apply_extra_headers(builder, &self.request.extra_headers).map_err(|()| denied())?;
         #[cfg(test)]
         let builder = if let Some(ca) = &self.ca {
             builder.tls_certs_only([ca.clone()])

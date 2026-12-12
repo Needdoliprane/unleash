@@ -5,6 +5,7 @@
 //! La décision n'appartient à aucun client : le writer la déduit de l'état durable (profil
 //! versionné, mandat actif, contexte figé) et l'engage avec l'éligibilité de la sonde.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -13,8 +14,8 @@ use unleash_domain::{
     ActionState, DataLocality, ProviderProbeId, ReceiptId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProviderAuthentication, ProviderServerManagement, canonical_sha256,
-    canonicalize_to_vec,
+    CommandEnvelope, PlacementClass, ProviderAuthentication, ProviderKind,
+    ProviderServerManagement, ProviderTlsConfig, canonical_sha256, canonicalize_to_vec,
     provider_probe::{
         RemoteProbeDialect, RemoteProbePlacement, RemoteProbeRequestBinding,
         admitted_remote_probe_digest, remote_probe_body,
@@ -186,6 +187,14 @@ pub struct RemoteProbeTransport {
     pub secret_ref: SecretRef,
     /// Nom d'en-tête personnalisé si `ProviderAuthentication::CustomHeader` est configuré.
     pub custom_auth_header: Option<String>,
+    /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`, `CDX-UNL-020`).
+    pub use_bearer_auth: bool,
+    /// Configuration TLS/mTLS optionnelle du profil (CA privée PEM et identité client, `CDX-UNL-020`).
+    pub tls: Option<ProviderTlsConfig>,
+    /// En-têtes HTTP non-secrets optionnels déclarés sur le profil validé (`CDX-UNL-020`).
+    pub extra_headers: BTreeMap<String, String>,
+    /// Classe de placement effective du profil (`CDX-UNL-020`).
+    pub placement: PlacementClass,
 }
 
 /// Entrées validées d'une sonde distante admise, portées par la place d'exécution.
@@ -254,6 +263,14 @@ pub(crate) struct RemoteQualification {
     pub(crate) secret_ref: SecretRef,
     /// Nom d'en-tête HTTP d'authentification personnalisé si déclaré.
     pub(crate) custom_auth_header: Option<String>,
+    /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`).
+    pub(crate) use_bearer_auth: bool,
+    /// Configuration TLS/mTLS optionnelle du profil.
+    pub(crate) tls: Option<ProviderTlsConfig>,
+    /// En-têtes HTTP non-secrets optionnels du profil.
+    pub(crate) extra_headers: BTreeMap<String, String>,
+    /// Classe de placement effective du profil.
+    pub(crate) placement: PlacementClass,
 }
 
 /// Transport distant qualifié d'un profil pour une localité demandée, s'il en existe un.
@@ -273,12 +290,17 @@ pub(crate) fn qualification(
         return None;
     }
     let dialect = RemoteProbeDialect::qualified(payload.dialect())?;
-    let (secret_ref, custom_auth_header) = match payload.auth() {
-        ProviderAuthentication::SecretRef { secret_ref } => (secret_ref, None),
+    let (secret_ref, custom_auth_header, use_bearer_auth) = match payload.auth() {
+        ProviderAuthentication::SecretRef { secret_ref } => (
+            secret_ref,
+            None,
+            dialect == RemoteProbeDialect::GoogleGeminiNative
+                && payload.provider_kind() == ProviderKind::GoogleVertex,
+        ),
         ProviderAuthentication::CustomHeader {
             header_name,
             secret_ref,
-        } => (secret_ref, Some(header_name.clone())),
+        } => (secret_ref, Some(header_name.clone()), false),
         _ => return None,
     };
     let destination = payload.endpoint_destination().ok()?;
@@ -289,6 +311,10 @@ pub(crate) fn qualification(
         route,
         secret_ref: secret_ref.clone(),
         custom_auth_header,
+        use_bearer_auth,
+        tls: payload.tls().filter(|cfg| !cfg.is_empty()).cloned(),
+        extra_headers: payload.extra_headers().clone(),
+        placement: payload.effective_placement_class(),
     })
 }
 
@@ -712,6 +738,10 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         dialect: qualification.dialect,
         secret_ref: qualification.secret_ref.clone(),
         custom_auth_header: qualification.custom_auth_header,
+        use_bearer_auth: qualification.use_bearer_auth,
+        tls: qualification.tls,
+        extra_headers: qualification.extra_headers,
+        placement: qualification.placement,
     };
     Ok(AdmittedRemoteProbeInputs {
         probe,

@@ -10,6 +10,7 @@
 
 mod exchange;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use unleash_protocol::provider_probe::{
     REMOTE_PROBE_RATE_LIMITED, REMOTE_PROBE_RATE_LIMITED_UNMAPPED, RemoteProbeDialect,
     RemoteProbePlacement, RemoteProbeRequestBinding, admitted_remote_probe_digest,
 };
+use unleash_protocol::{PlacementClass, ProviderTlsConfig};
 use zeroize::Zeroizing;
 
 use crate::provider_answer::{ModelDivergence, RefusedByProvider};
@@ -89,6 +91,10 @@ pub struct FrozenProbeRequest {
     dialect: RemoteProbeDialect,
     secret_ref: SecretRef,
     custom_auth_header: Option<String>,
+    use_bearer_auth: bool,
+    tls: Option<ProviderTlsConfig>,
+    extra_headers: BTreeMap<String, String>,
+    placement: PlacementClass,
     connect_ms: u64,
     total_ms: u64,
     digest: Sha256Digest,
@@ -174,6 +180,10 @@ impl FrozenProbeRequest {
             dialect,
             secret_ref,
             custom_auth_header: None,
+            use_bearer_auth: false,
+            tls: None,
+            extra_headers: BTreeMap::new(),
+            placement: PlacementClass::ExternalCloud,
             connect_ms: limits.connect_ms,
             total_ms: limits.total_ms,
             digest,
@@ -199,6 +209,49 @@ impl FrozenProbeRequest {
         }
         self.custom_auth_header = Some(trimmed.to_owned());
         Ok(self)
+    }
+
+    /// Force `Authorization: Bearer <secret>` authentication (e.g. Vertex AI `OAuth2` Bearer
+    /// on [`RemoteProbeDialect::GoogleGeminiNative`], aligned with conversation and inventory;
+    /// `CDX-UNL-020`).
+    #[must_use]
+    pub const fn with_bearer_auth(mut self, use_bearer: bool) -> Self {
+        self.use_bearer_auth = use_bearer;
+        self
+    }
+
+    /// Attach profile private CA PEM / mTLS client identity configuration (`ADR-28`, `CDX-UNL-020`).
+    #[must_use]
+    pub fn with_tls_config(mut self, tls: ProviderTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Attach non-secret extra HTTP headers from the validated provider profile (`CDX-UNL-020`).
+    ///
+    /// # Errors
+    /// Rejects forbidden secret/framing/proxy-spoofing header names or syntactically invalid headers.
+    pub fn with_extra_headers(
+        mut self,
+        headers: BTreeMap<String, String>,
+    ) -> Result<Self, TransportError> {
+        for (name, val) in &headers {
+            if unleash_protocol::is_forbidden_extra_header_name(name)
+                || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || reqwest::header::HeaderValue::from_str(val).is_err()
+            {
+                return Err(TransportError::InvalidRequest);
+            }
+        }
+        self.extra_headers = headers;
+        Ok(self)
+    }
+
+    /// Set the effective placement class for placement-aware DNS/TLS checks (`CDX-UNL-020`).
+    #[must_use]
+    pub const fn with_placement_class(mut self, placement: PlacementClass) -> Self {
+        self.placement = placement;
+        self
     }
 
     /// Digest binding the native request, the placement and the durable admission.
@@ -318,18 +371,6 @@ impl ProbeTlsRoots {
 
     pub(crate) fn pinned_certs(&self) -> &[reqwest::Certificate] {
         &self.pinned
-    }
-
-    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        if self.pinned.is_empty() {
-            builder
-        } else {
-            builder
-                .tls_certs_only(self.pinned.iter().cloned())
-                .dns_resolver(Arc::new(crate::transport::RemoteHttpsDnsResolver {
-                    allow_loopback: true,
-                }))
-        }
     }
 }
 
@@ -554,6 +595,8 @@ impl ProbeExecutor<'_> {
     fn credential(&self, secret: &ResolvedSecret) -> Option<reqwest::header::HeaderValue> {
         let value = Zeroizing::new(if self.request.custom_auth_header.is_some() {
             secret.expose_for_transport().to_owned()
+        } else if self.request.use_bearer_auth {
+            format!("Bearer {}", secret.expose_for_transport())
         } else {
             match self.request.dialect {
                 RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
@@ -670,6 +713,10 @@ impl ProbeExecutor<'_> {
                     body: &self.request.body,
                     credential,
                     custom_auth_header: self.request.custom_auth_header.as_deref(),
+                    use_bearer_auth: self.request.use_bearer_auth,
+                    tls: self.request.tls.as_ref(),
+                    extra_headers: &self.request.extra_headers,
+                    placement: self.request.placement,
                     connect_ms: self.request.connect_ms,
                     total_ms: self.request.total_ms,
                 },

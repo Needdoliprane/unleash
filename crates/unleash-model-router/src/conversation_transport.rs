@@ -8,6 +8,7 @@ use crate::transport::{ProfileRef, TransportError, parse_https_gemini_route, par
 pub use remote::execute_remote;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt;
 use unleash_action_broker::{ActionBrokerError, ActionReceipt, BoxFuture, NormalizedResourceRef};
 use unleash_domain::{ActionId, DataLocality, DispatchId, SecretRef, Sha256Digest, TimestampMs};
@@ -162,6 +163,7 @@ pub struct FrozenRemoteConversationRequest {
     custom_auth_header: Option<String>,
     use_bearer_auth: Option<bool>,
     tls: Option<ProviderTlsConfig>,
+    extra_headers: BTreeMap<String, String>,
     body: Value,
     encoded: Vec<u8>,
     limits: ConversationLimits,
@@ -262,6 +264,7 @@ impl FrozenRemoteConversationRequest {
             custom_auth_header: None,
             use_bearer_auth: None,
             tls: None,
+            extra_headers: BTreeMap::new(),
             body,
             encoded,
             limits,
@@ -301,6 +304,26 @@ impl FrozenRemoteConversationRequest {
     pub fn with_tls_config(mut self, tls: ProviderTlsConfig) -> Self {
         self.tls = Some(tls);
         self
+    }
+
+    /// Attach non-secret extra HTTP headers from the validated provider profile (`CDX-UNL-020`).
+    ///
+    /// # Errors
+    /// Rejects forbidden secret/framing/proxy-spoofing header names or syntactically invalid headers.
+    pub fn with_extra_headers(
+        mut self,
+        headers: BTreeMap<String, String>,
+    ) -> Result<Self, TransportError> {
+        for (name, val) in &headers {
+            if unleash_protocol::is_forbidden_extra_header_name(name)
+                || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || reqwest::header::HeaderValue::from_str(val).is_err()
+            {
+                return Err(TransportError::InvalidRequest);
+            }
+        }
+        self.extra_headers = headers;
+        Ok(self)
     }
     /// Canonical native body, without secret material.
     pub fn request_body(&self) -> Value {

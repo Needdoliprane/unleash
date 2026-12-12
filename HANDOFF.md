@@ -4,14 +4,34 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T14:55:30+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T15:02:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
 - **Branche active** : `fix/consolidated-claude-codex` (créée depuis `dev@e9ca6874` ; `main@b760ba0a`)
 - **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git courant** : `981abaf4` (+ Lot 2 Mandat 58 vérifié & prêt à committer, Lot 3 en cours)
-- **État `git status`** : Lot 1 (`981abaf4`) + Lot 2 committés sur `fix/consolidated-claude-codex`, Lot 3 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `c148e634` (+ Lot 3 Mandat 58 vérifié & prêt à committer, Lot 4 en cours)
+- **État `git status`** : Lot 1 (`981abaf4`) + Lot 2 (`c148e634`) + Lot 3 committés sur `fix/consolidated-claude-codex`, Lot 4 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0al. **`2026-12-12T15:02:30+01:00` — `[DONE]` Lot 3 Mandat 58 (`g0038-consolidated-claude-codex`) — Transports Modèles Unifiés (`CDX-UNL-020/021`), Sécurité Locale & Résilience K8s (`CDX-UNL-006/007/010/017/018/019`) & Pistes `UNL-PNC-1..12` ; `[EN COURS]` Lot 4** :
+     - **`CDX-UNL-020`** (`crates/unleash-model-router/src/{probe_transport.rs,probe_transport/exchange.rs,conversation_transport.rs,conversation_transport/remote.rs}`, `crates/unleash-store/src/provider_probe_generation/placement/remote.rs`, `crates/unleash-daemon/src/{provider_probe_generation_service/decision.rs,conversation_service.rs}`) :
+       - Propagation unifiée entre inventaire étendu, conversation distante et sonde de génération distante : schéma Vertex AI `Authorization: Bearer` sur `GoogleGeminiNative + SecretRef` (`use_bearer_auth`), CA privée PEM & identité mTLS client (`ProviderTlsConfig` + `build_provider_http_client_with_fixture_roots`), classe de placement (`PlacementClass`) et en-têtes non-secrets `extra_headers` (filtrés par `is_forbidden_extra_header_name`).
+       - Test RED → GREEN `t_cdx_unl_020_vertex_bearer_extra_headers_and_private_ca_pem` sur vrai serveur `rustls` avec `ProbeTlsRoots::platform()` (valide `Authorization: Bearer`, absence de `x-goog-api-key`, `x-title`/`http-referer`, CA privée PEM acceptée et mauvaise CA privée PEM refusée fail-closed).
+     - **Vérifications au HEAD confirmées (`CDX-UNL-006`, `007`, `010`, `017`, `018`, `019`, `021`, `UNL-PNC-1..12`)** :
+       - `CDX-UNL-006` : `deploy/k8s/base/deployment.yaml` (pointeur atomique NFS + restauration fail-closed) vérifié par `tools/test_k8s_persistence.py` (**`3/3 OK`**).
+       - `CDX-UNL-007` : `/api/v1/healthz` (sonde IPC bornée vers `unleashd`) vérifié par `healthz_daemon_probe` (**`2/2 PASS`** : `200` sain / `503` socket figé).
+       - `CDX-UNL-019` (`AUD-UNL-014`) : `isolated_child_tmp_dir` (`child-tmp/<host_id>`) séparé de `process-hosts/<host_id>/control.secret`, vérifié par `explicit_environment` (**`8/8 PASS`**).
+       - `CDX-UNL-021` : contrôle strict hôte vs `effective_placement_class` (y compris lorsque `placement_class` est omis) vérifié dans `unleash-protocol provider_profile`.
+       - `UNL-PNC-2` (`trusted_proxies` K8s) : déjà restreint aux CIDRs exacts des pods Traefik (`10.110.0.0/16` DEV, `10.120.0.0/16` QA) ; `UNL-PNC-5` (`tool_proxy_endpoint` vs `allowed_bootstrap_origins`) et `UNL-PNC-10` (canonicalisation `ryu` + `raw-bytes-v1`) déjà fermés au HEAD ; disposition complète `UNL-PNC-1..12` portée en matrice de clôture Lot 4.
+     - **Preuves Lot 3 réellement exécutées** :
+       - `cargo clippy -p unleash-model-router -p unleash-store -p unleash-daemon --all-targets --all-features --locked -- -D warnings` : **0 warning**.
+       - `cargo test -p unleash-model-router probe_transport_tests --locked` : **`13/13 PASS (1.47s)`** (dont `t_cdx_unl_020_vertex_bearer_extra_headers_and_private_ca_pem`).
+       - `cargo test -p unleash-model-router --test adr28_selfhosted_tls_mtls_and_sovereignty --test t_f012_conversation_transport --locked` : **100 % PASS**.
+       - `cargo test -p unleash-protocol provider_profile --locked` : **100 % PASS**.
+       - `cargo test -p unleash-process-host --test explicit_environment --locked` : **`8/8 PASS (0.72s)`**.
+       - `cargo test -p unleash-web --test healthz_daemon_probe --locked` : **`2/2 PASS (1.52s)`**.
+       - `python3 -B -m unittest tools/test_k8s_persistence.py -v` : **`3/3 OK (0.719s)`**.
+     - **Lot 4 (`[EN COURS]`)** : CI bloquante (`CDX-UNL-009` / `NEW-UNL-CI` : `workflow_call` + `ci-gate`), honnêteté scripts/tests (`CDX-UNL-026..033`), synchronisation docs (`CDX-UNL-034..037`), portes complètes workspace + front, merge `dev`, CI + Scout `0C/0H fixable`, K8s DEV & QA E2E, matrice de clôture exhaustive et promotion `dev → main` (sans tag `v*`).
 
 0ak. **`2026-12-12T14:55:30+01:00` — `[DONE]` Lot 2 Mandat 58 (`g0038-consolidated-claude-codex`) — Workflows/Harness/Catalogue (`CDX-UNL-013/015/022/023/024/025`) & Worker v2 / CLI / Pairing (`CDX-UNL-004/005/011/012/014/029/030`, `CDX-SYS-005..007/010`) ; `[EN COURS]` Lot 3** :
      - **Lot 2A — Workflows, Harness, Store & Catalogue** :
