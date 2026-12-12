@@ -53,6 +53,8 @@ pub struct StoreOverrides {
     pub fault_injector: Option<Arc<dyn StorageFaultInjector>>,
     /// Sonde d'espace disque injectée.
     pub disk_space_probe: Option<Arc<dyn DiskSpaceProbe>>,
+    /// Répertoire explicite des sauvegardes (permet de stocker `backups/` hors `emptyDir`, `AUD-UNL-003`).
+    pub backups_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StoreOverrides {

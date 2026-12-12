@@ -43,10 +43,15 @@ pub const MIN_HMAC_KEY_BYTES: usize = 16;
 /// Les secrets (`bearer_token`, `hmac_key` et `client_identity_pem`) sont encapsulés avec
 /// zéroïsation automatique à la libération et strictement masqués dans `Debug` et `Display`.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Indicateurs indépendants de politique transport et contrat GuardPort"
+)]
 pub struct GuardAdapterConfig {
     endpoint: Url,
     allow_loopback_http: bool,
     require_mtls: bool,
+    require_hmac_off_loopback: bool,
     contract_version: String,
     preferred_contract_version: Option<String>,
     allow_approval_v1: bool,
@@ -66,6 +71,7 @@ impl fmt::Debug for GuardAdapterConfig {
             .field("endpoint", &self.endpoint.as_str())
             .field("allow_loopback_http", &self.allow_loopback_http)
             .field("require_mtls", &self.require_mtls)
+            .field("require_hmac_off_loopback", &self.require_hmac_off_loopback)
             .field("contract_version", &self.contract_version)
             .field(
                 "preferred_contract_version",
@@ -136,10 +142,15 @@ impl fmt::Display for GuardAdapterConfig {
 
 /// Constructeur progressif de [`GuardAdapterConfig`].
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Indicateurs indépendants de politique transport et contrat GuardPort"
+)]
 pub struct GuardAdapterConfigBuilder {
     endpoint: String,
     allow_loopback_http: bool,
     require_mtls: bool,
+    require_hmac_off_loopback: bool,
     contract_version: String,
     preferred_contract_version: Option<String>,
     allow_approval_v1: bool,
@@ -158,6 +169,7 @@ impl fmt::Debug for GuardAdapterConfigBuilder {
         f.debug_struct("GuardAdapterConfigBuilder")
             .field("allow_loopback_http", &self.allow_loopback_http)
             .field("require_mtls", &self.require_mtls)
+            .field("require_hmac_off_loopback", &self.require_hmac_off_loopback)
             .field("contract_version", &self.contract_version)
             .field(
                 "preferred_contract_version",
@@ -180,6 +192,7 @@ impl GuardAdapterConfigBuilder {
             endpoint: endpoint.into(),
             allow_loopback_http: false,
             require_mtls: false,
+            require_hmac_off_loopback: false,
             contract_version: String::from(DEFAULT_CONTRACT_VERSION),
             preferred_contract_version: None,
             allow_approval_v1: false,
@@ -205,6 +218,13 @@ impl GuardAdapterConfigBuilder {
     #[must_use]
     pub const fn require_mtls(mut self, require: bool) -> Self {
         self.require_mtls = require;
+        self
+    }
+
+    /// Exige strictement une clé HMAC lorsque l'endpoint AI-Guard est hors loopback (`AUD-X-011`).
+    #[must_use]
+    pub const fn require_hmac_off_loopback(mut self, require: bool) -> Self {
+        self.require_hmac_off_loopback = require;
         self
     }
 
@@ -310,6 +330,7 @@ impl GuardAdapterConfigBuilder {
             endpoint,
             allow_loopback_http: self.allow_loopback_http,
             require_mtls: self.require_mtls,
+            require_hmac_off_loopback: self.require_hmac_off_loopback,
             contract_version: self.contract_version.trim().to_owned(),
             preferred_contract_version: self
                 .preferred_contract_version
@@ -400,6 +421,10 @@ impl GuardAdapterConfig {
             });
         }
 
+        self.validate_auth_and_tls()
+    }
+
+    fn validate_auth_and_tls(&self) -> Result<(), GuardAdapterError> {
         if let Some(token) = &self.bearer_token {
             let raw = token.expose_secret();
             if raw.trim().is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
@@ -421,6 +446,20 @@ impl GuardAdapterConfig {
             return Err(GuardAdapterError::InvalidConfig {
                 reason: format!(
                     "hmac_key trop courte (minimum {MIN_HMAC_KEY_BYTES} octets requis)"
+                ),
+            });
+        }
+
+        if self.require_hmac_off_loopback
+            && self.hmac_key.is_none()
+            && self
+                .endpoint
+                .host_str()
+                .is_none_or(|host| !is_strict_loopback_host(host))
+        {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from(
+                    "hmac_key obligatoire pour tout endpoint AI-Guard hors loopback (AUD-X-011)",
                 ),
             });
         }

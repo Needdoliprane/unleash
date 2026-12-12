@@ -48,6 +48,7 @@ mod model_selection_bindings;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 pub mod objects;
+pub mod persist_sync;
 pub mod policies_secrets;
 pub mod projects_settings;
 pub mod provider_probe_connect;

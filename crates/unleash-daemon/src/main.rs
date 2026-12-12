@@ -7,18 +7,40 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
-use unleash_daemon::{DaemonConfig, DaemonStartOutcome, UnleashDaemon};
+use tokio::sync::watch;
+use unleash_daemon::{DaemonConfig, DaemonStartOutcome, StoreOverrides, UnleashDaemon};
+use unleash_store::persist_sync::{
+    DEFAULT_RETAINED_GENERATIONS, HydrationOutcome, hydrate_from_persist_root,
+    local_data_fingerprint, sync_live_snapshot,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "unleashd", version, about = "OVPT Unleash user daemon")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Flags CLI indépendants exposés par `unleashd` (--hydrate-only, --foreground, --attach, --ready-json)"
+)]
 struct Args {
     /// Explicit data root directory.
     #[arg(long)]
     data_root: Option<PathBuf>,
+    /// Explicit backups directory (offloads backups from ephemeral `emptyDir` in K8s).
+    #[arg(long)]
+    backups_dir: Option<PathBuf>,
+    /// Optional persistent sync root for periodic atomic `SQLite` snapshots (K8s NFS PVC).
+    #[arg(long)]
+    persist_sync_dir: Option<PathBuf>,
+    /// Interval in seconds between periodic `SQLite` snapshot checks when `--persist-sync-dir` is set.
+    #[arg(long, default_value_t = 3)]
+    persist_sync_interval_secs: u64,
+    /// Hydrate `--data-root` fail-closed from `--persist-sync-dir` and exit without starting the daemon.
+    #[arg(long)]
+    hydrate_only: bool,
     /// Explicit private rendezvous directory (test/isolation use).
     #[arg(long)]
     rendezvous_dir: Option<PathBuf>,
@@ -34,19 +56,41 @@ struct Args {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Point d'entrée unique de cycle de vie du daemon (hydratation, démarrage, sync périodique, arrêt propre)"
+)]
 async fn main() -> ExitCode {
     let args = Args::parse();
     unleash_platform::logging::init_stderr_tracing(unleash_platform::logging::LogLevel::Info);
+
+    if args.hydrate_only {
+        return run_hydrate_only(&args);
+    }
+    if args.persist_sync_dir.is_some() && !(1..=3600).contains(&args.persist_sync_interval_secs) {
+        let mut err_out = std::io::stderr().lock();
+        let _ = writeln!(
+            err_out,
+            "--persist-sync-interval-secs doit être compris entre 1 et 3600"
+        );
+        return ExitCode::FAILURE;
+    }
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         attach = args.attach,
         "Démarrage du daemon OVPT Unleash"
     );
+    let store_overrides = StoreOverrides {
+        backups_dir: args.backups_dir.clone(),
+        ..StoreOverrides::default()
+    };
     let cfg = DaemonConfig {
-        data_root: args.data_root,
+        data_root: args.data_root.clone(),
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
         provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
+        store_overrides,
         ..DaemonConfig::default()
     };
 
@@ -84,6 +128,13 @@ async fn main() -> ExitCode {
                     "Chemin du binaire unleashd illisible ; aucun worker d'invocation sélectionné, le tour automatique reste sans exécuteur"
                 ),
             }
+            let persist_sync_guard = args.persist_sync_dir.clone().map(|persist_dir| {
+                spawn_persist_sync_task(
+                    handle.data_root().to_path_buf(),
+                    persist_dir,
+                    Duration::from_secs(args.persist_sync_interval_secs),
+                )
+            });
             tracing::info!(
                 authority_generation = %handle.authority_generation(),
                 daemon_epoch = handle.daemon_epoch().as_u64(),
@@ -105,6 +156,9 @@ async fn main() -> ExitCode {
 
             let _ = args.foreground;
             wait_for_stop_or_signal(&handle).await;
+            if let Some(guard) = persist_sync_guard {
+                guard.stop_and_final_sync().await;
+            }
             tracing::info!(
                 authority_generation = %handle.authority_generation(),
                 daemon_epoch = handle.daemon_epoch().as_u64(),
@@ -188,5 +242,158 @@ async fn wait_sigterm(sig: &mut Option<tokio::signal::unix::Signal>) {
             let _ = s.recv().await;
         }
         None => std::future::pending::<()>().await,
+    }
+}
+
+fn run_hydrate_only(args: &Args) -> ExitCode {
+    let Some(ref data_root) = args.data_root else {
+        let mut err_out = std::io::stderr().lock();
+        let _ = writeln!(err_out, "--hydrate-only exige --data-root");
+        return ExitCode::FAILURE;
+    };
+    let Some(ref persist_dir) = args.persist_sync_dir else {
+        let mut err_out = std::io::stderr().lock();
+        let _ = writeln!(err_out, "--hydrate-only exige --persist-sync-dir");
+        return ExitCode::FAILURE;
+    };
+    match hydrate_from_persist_root(persist_dir, data_root) {
+        Ok(HydrationOutcome::FreshEmpty) => {
+            tracing::info!(
+                persist_dir = %persist_dir.display(),
+                data_root = %data_root.display(),
+                "Volume persistant vierge : démarrage initial propre autorisé"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(HydrationOutcome::Restored {
+            source_dir,
+            source_kind,
+            db_sha256,
+        }) => {
+            tracing::info!(
+                source_dir = %source_dir.display(),
+                ?source_kind,
+                db_sha256 = %db_sha256,
+                data_root = %data_root.display(),
+                "Hydratation SQLite vérifiée terminée avec succès"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let mut err_out = std::io::stderr().lock();
+            let _ = writeln!(err_out, "Hydratation fail-closed refusée : {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct PersistSyncGuard {
+    stop_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    data_root: PathBuf,
+    persist_dir: PathBuf,
+}
+
+impl PersistSyncGuard {
+    async fn stop_and_final_sync(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.task.await;
+        let data_root = self.data_root;
+        let persist_dir = self.persist_dir;
+        match tokio::task::spawn_blocking(move || {
+            sync_live_snapshot(&data_root, &persist_dir, DEFAULT_RETAINED_GENERATIONS)
+        })
+        .await
+        {
+            Ok(Ok(outcome)) => tracing::info!(
+                generation = %outcome.generation_name,
+                db_bytes = outcome.db_bytes,
+                db_sha256 = %outcome.db_sha256,
+                "Instantané SQLite final synchronisé atomiquement avant arrêt"
+            ),
+            Ok(Err(err)) => tracing::error!(
+                %err,
+                "Échec de synchronisation SQLite finale vers le volume persistant"
+            ),
+            Err(err) => tracing::error!(
+                %err,
+                "Tâche de synchronisation SQLite finale interrompue"
+            ),
+        }
+    }
+}
+
+fn spawn_persist_sync_task(
+    data_root: PathBuf,
+    persist_dir: PathBuf,
+    interval: Duration,
+) -> PersistSyncGuard {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let loop_data_root = data_root.clone();
+    let loop_persist_dir = persist_dir.clone();
+    let task = tokio::spawn(async move {
+        let mut last_synced_fp = None;
+        loop {
+            let dr = loop_data_root.clone();
+            let pd = loop_persist_dir.clone();
+            let prev_fp = last_synced_fp.clone();
+            let step = tokio::task::spawn_blocking(move || {
+                let fp = local_data_fingerprint(&dr)?;
+                let current_exists = pd.join("current").exists();
+                let should_sync = match (&fp, &prev_fp) {
+                    (None, _) => false,
+                    (Some(_), None) => !current_exists || prev_fp.is_none(),
+                    (Some(cur), Some(prev)) => cur != prev || !current_exists,
+                };
+                if should_sync {
+                    let outcome = sync_live_snapshot(&dr, &pd, DEFAULT_RETAINED_GENERATIONS)?;
+                    Ok::<_, unleash_store::StoreError>((fp, Some(outcome)))
+                } else {
+                    Ok((fp, None))
+                }
+            })
+            .await;
+
+            match step {
+                Ok(Ok((fp, Some(outcome)))) => {
+                    last_synced_fp = fp;
+                    tracing::debug!(
+                        generation = %outcome.generation_name,
+                        db_bytes = outcome.db_bytes,
+                        pruned = outcome.pruned_generations,
+                        "Instantané SQLite périodique synchronisé atomiquement"
+                    );
+                }
+                Ok(Ok((fp, None))) => {
+                    if last_synced_fp.is_none() {
+                        last_synced_fp = fp;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        %err,
+                        "Échec transitoire de synchronisation SQLite périodique ; nouvelle tentative au cycle suivant"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Erreur interne de la tâche de synchronisation périodique");
+                }
+            }
+
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    PersistSyncGuard {
+        stop_tx,
+        task,
+        data_root,
+        persist_dir,
     }
 }

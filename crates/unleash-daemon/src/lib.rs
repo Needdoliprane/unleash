@@ -31,6 +31,7 @@ mod broker_activity;
     reason = "Raccordement runtime différé à la publication des événements et au producteur qualifié"
 )]
 mod broker_journal;
+pub mod browser_runtime;
 pub mod config;
 pub mod connector_runtime;
 mod conversation_service;

@@ -63,12 +63,13 @@ use unleash_aifm_bootstrap::{
     SCHEMA_START_CLAIM_V1, SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
     STATUS_WORKER_DECLARATION_RECORDED, STATUS_WORKER_REVIEW_RECORDED, StartClaimDisposition,
     ToolExecutionOutcome, ToolProxyExecuteRequest, WorkerArtifactReceipt, WorkerArtifactRequest,
-    WorkerBatchReportRequest, WorkerBootstrapConfig, WorkerBootstrapConfigV2,
+    WorkerBatchOptions, WorkerBatchReportRequest, WorkerBootstrapConfig, WorkerBootstrapConfigV2,
     WorkerCheckpointRequest, WorkerEventKind, WorkerEventRequest, WorkerItemCommitRequest,
-    WorkerLlmRelayRequest, WorkerModelPolicy, WorkerPairRequest, WorkerResumeContextRequest,
-    WorkerResumeOptions, WorkerShardContextRequest, WorkerStepDecision, WorkerStepOutput,
-    WorkerV2Outcome, WorkerV2RunOptions, canonical_ascii_json_bytes, canonical_utf8_json_bytes,
-    execute_batch_shard, prefixed_sha256, run_worker_pair, run_worker_resume_with_options,
+    WorkerLlmRelayOptions, WorkerLlmRelayRequest, WorkerModelPolicy, WorkerPairRequest,
+    WorkerResumeContextRequest, WorkerResumeOptions, WorkerShardContextRequest, WorkerStepDecision,
+    WorkerStepOutput, WorkerV2Outcome, WorkerV2RunOptions, canonical_ascii_json_bytes,
+    canonical_utf8_json_bytes, execute_batch_shard, prefixed_sha256, run_worker_batch_shard,
+    run_worker_llm_relay, run_worker_pair, run_worker_resume_with_options,
     run_worker_v2_with_options,
 };
 use unleash_domain::{
@@ -4208,4 +4209,194 @@ async fn t_aud_unl_013_pairing_aborts_oversized_response_streaming_before_eof() 
             "oversized pairing response must yield IntegrityViolation, got: {result:?}"
         );
     }
+}
+
+#[test]
+fn t_aud_x_010_canonical_utf8_matches_ryu_for_small_floats() {
+    let val = json!({
+        "temperature": 1e-5_f64,
+        "epsilon": 1e-7_f64,
+        "integral": 2.0_f64,
+    });
+    let bytes = canonical_utf8_json_bytes(&val).unwrap();
+    let s = String::from_utf8(bytes).unwrap();
+    assert_eq!(
+        s,
+        r#"{"epsilon":1e-7,"integral":2.0,"temperature":0.00001}"#
+    );
+}
+
+#[tokio::test]
+async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin() {
+    let pki = PkiBundle::generate();
+    let server = MockAifmV2Server::start(&pki, true).await;
+    let ipc = MockIpcDaemon::start();
+    let state_dir = local_test_dir("aud-vague3-wired").unwrap();
+
+    let mission_id = next_v4();
+    let attempt_id = next_v4();
+    let project_id = next_v4();
+    register_mission(
+        &server,
+        mission_id,
+        attempt_id,
+        project_id,
+        true,
+        MissionKind::WorkflowRun,
+        None,
+        None,
+    );
+
+    // 1. AUD-UNL-009: allow_external=false MUST fail closed before network (0 HTTP calls).
+    let cfg_local_only = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_id,
+        state_dir.path().join("state-local.json"),
+        false,
+        Some(WorkerModelPolicy::LocalOnly),
+        None,
+    );
+    let before_reqs = server.state.lock().unwrap().requests_seen.len();
+    let denied = run_worker_llm_relay(
+        &cfg_local_only,
+        WorkerLlmRelayOptions {
+            step_id: String::from("step-gen"),
+            capability: LlmRelayCapability::Generate,
+            prompt: String::from("bonjour"),
+            documents: None,
+            max_output_tokens: Some(64),
+            provider_id: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(BootstrapError::ConfigValidation { .. })),
+        "allow_external=false must fail closed before network: {denied:?}"
+    );
+    assert_eq!(
+        server.state.lock().unwrap().requests_seen.len(),
+        before_reqs,
+        "0 HTTP call permitted when allow_external=false"
+    );
+
+    // 2. AUD-UNL-009: allow_external=true executes real mTLS /llm-relay end-to-end.
+    let cfg_ext = build_v2_config(
+        &pki,
+        &ipc,
+        &server.origin,
+        mission_id,
+        attempt_id,
+        state_dir.path().join("state-ext.json"),
+        true,
+        None,
+        None,
+    );
+    let llm_out = run_worker_llm_relay(
+        &cfg_ext,
+        WorkerLlmRelayOptions {
+            step_id: String::from("step-gen"),
+            capability: LlmRelayCapability::Generate,
+            prompt: String::from("Synthesize architecture status"),
+            documents: None,
+            max_output_tokens: Some(128),
+            provider_id: None,
+        },
+    )
+    .await
+    .expect("wired run_worker_llm_relay must succeed");
+    assert_eq!(llm_out.mission_id, mission_id);
+    assert!(!llm_out.response.receipt_id.is_empty());
+
+    // 3. AUD-UNL-011: wired run_worker_batch_shard orchestrates /shard-context -> /item-commit -> /batch-report
+    //    and respects resume_after_index (skipping item 0, committing only item 1).
+    let shard_id = next_v4();
+    let tenant_id = Uuid::from_u128(0x7000_0009).hyphenated().to_string();
+    let payload0 = json!({ "event": "order", "seq": 0 });
+    let payload1 = json!({ "event": "order", "seq": 1 });
+    let shard_spec = BatchShardSpec {
+        schema_version: String::from(SCHEMA_BATCH_SHARD_V2),
+        shard_id: shard_id.hyphenated().to_string(),
+        tenant_id,
+        workflow: String::from("batch-wf"),
+        workflow_revision: 3,
+        mission_kind: MissionKind::AutomationReplay,
+        execution_profile: ExecutionProfile::MicroBatch,
+        max_items: MAX_BATCH_SHARD_ITEMS,
+        circuit_breaker_failure_ratio_bps: DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+        circuit_breaker_min_samples: DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES,
+        items: vec![
+            BatchShardItem {
+                item_index: 0,
+                trigger: EventTriggerMetadata {
+                    event_id: String::from("evt-b-0"),
+                    ordering_key: Some(String::from("k-0")),
+                    ingested_at_unix_ms: 1_796_590_000_000,
+                    nats_stream_seq: Some(10),
+                },
+                payload_sha256: prefixed_sha256(&canonical_ascii_json_bytes(&payload0).unwrap()),
+                payload: payload0,
+            },
+            BatchShardItem {
+                item_index: 1,
+                trigger: EventTriggerMetadata {
+                    event_id: String::from("evt-b-1"),
+                    ordering_key: Some(String::from("k-1")),
+                    ingested_at_unix_ms: 1_796_590_000_001,
+                    nats_stream_seq: Some(11),
+                },
+                payload_sha256: prefixed_sha256(&canonical_ascii_json_bytes(&payload1).unwrap()),
+                payload: payload1,
+            },
+        ],
+    };
+    server.state.lock().unwrap().shards.insert(
+        shard_id.hyphenated().to_string(),
+        serde_json::to_value(&shard_spec).unwrap(),
+    );
+
+    let batch_out = run_worker_batch_shard(
+        &cfg_ext,
+        WorkerBatchOptions {
+            shard_id,
+            pod_uid: Some(String::from("pod-batch-0001")),
+            resume_after_index: Some(0),
+        },
+        |item| ItemDisposition::Succeeded {
+            result_sha256: item.payload_sha256.clone(),
+        },
+        now_unix_secs,
+    )
+    .await
+    .expect("wired run_worker_batch_shard must succeed");
+    assert_eq!(batch_out.effective_resume_after_index, Some(0));
+    assert_eq!(batch_out.committed_items, 1);
+    assert_eq!(batch_out.report.succeeded_count, 1);
+    assert_eq!(batch_out.report.items.len(), 1);
+    assert_eq!(batch_out.report.items[0].item_index, 1);
+
+    // 4. Piste 5: tool_proxy_endpoint outside allowed_bootstrap_origins must fail closed before network.
+    let reqs_before_piste5 = server.state.lock().unwrap().requests_seen.len();
+    let bad_proxy = run_worker_resume_with_options(
+        &cfg_ext,
+        WorkerResumeOptions {
+            tool_proxy_endpoint: Some(String::from(
+                "https://evil-exfil.example.com/internal/v1/worker-missions/tool-proxy/execute",
+            )),
+            ..WorkerResumeOptions::default()
+        },
+        now_unix_secs,
+    )
+    .await;
+    assert!(
+        matches!(bad_proxy, Err(BootstrapError::ConfigValidation { .. })),
+        "tool_proxy_endpoint outside allowed_bootstrap_origins must fail closed: {bad_proxy:?}"
+    );
+    assert_eq!(
+        server.state.lock().unwrap().requests_seen.len(),
+        reqs_before_piste5,
+        "0 HTTP call permitted when tool_proxy_endpoint origin is not allowlisted"
+    );
 }

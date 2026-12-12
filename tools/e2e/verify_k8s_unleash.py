@@ -895,7 +895,8 @@ def verify_api_csrf_and_persistence(
         f"ListProjects did not include created project {proj_name}"
     )
 
-    # Confirm non-empty SQLite database file on local FS (/var/lib/unleash/data) inside unleashd
+    # Confirm non-empty SQLite database file on local FS (/var/lib/unleash/data) AND
+    # durable atomic snapshot on TrueNAS NFS (/var/lib/unleash-persist/current/COMPLETE.json).
     db_probe = kubectl(
         homelab_dir,
         env,
@@ -913,11 +914,186 @@ def verify_api_csrf_and_persistence(
     db_files = [ln.strip() for ln in db_probe.stdout.splitlines() if ln.strip()]
     assert db_files, f"[{env}] No non-empty SQLite DB file found under /var/lib/unleash/data"
 
+    # Wait up to 15s for periodic hot snapshot on NFS PVC (/var/lib/unleash-persist/current).
+    nfs_marker: dict[str, Any] | None = None
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        nfs_probe = kubectl(
+            homelab_dir,
+            env,
+            "-n",
+            "unleash",
+            "exec",
+            pod_name,
+            "-c",
+            "unleashd",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -L /var/lib/unleash-persist/current "
+            "&& test -s /var/lib/unleash-persist/current/unleash-authority.db "
+            "&& cat /var/lib/unleash-persist/current/COMPLETE.json",
+            check=False,
+        )
+        if nfs_probe.returncode == 0 and nfs_probe.stdout.strip():
+            cand = json.loads(nfs_probe.stdout.strip())
+            if cand.get("db_bytes", 0) > 0 and len(cand.get("db_sha256", "")) == 64:
+                nfs_marker = cand
+                break
+        time.sleep(1.0)
+    assert nfs_marker is not None, (
+        f"[{env}] AUD-UNL-019: missing atomic NFS snapshot /var/lib/unleash-persist/current/COMPLETE.json"
+    )
+    # Allow one more periodic interval (4s) after CreateProject so the new project row is guaranteed flushed to NFS.
+    time.sleep(4.0)
+    nfs_probe_after = kubectl(
+        homelab_dir,
+        env,
+        "-n",
+        "unleash",
+        "exec",
+        pod_name,
+        "-c",
+        "unleashd",
+        "--",
+        "cat",
+        "/var/lib/unleash-persist/current/COMPLETE.json",
+    )
+    nfs_marker_after = json.loads(nfs_probe_after.stdout.strip())
+    assert nfs_marker_after.get("db_bytes", 0) > 0
+
     print(
-        f"  [PASS] Check 07 (API/CSRF/SQLite): CSRF/Origin/SFS rejections (403), "
-        f"ListProjects->CreateProject({proj_name})->GetProject OK, SQLite DB active ({db_files[0]})"
+        f"  [PASS] Check 07 (API/CSRF/SQLite/NFS): CSRF/Origin/SFS rejections (403), "
+        f"ListProjects->CreateProject({proj_name})->GetProject OK, "
+        f"local DB ({db_files[0]}) + atomic NFS snapshot ({nfs_marker_after.get('generation_name')}, "
+        f"{nfs_marker_after.get('db_bytes')} B)"
     )
     return proj_id
+
+
+def verify_healthz_and_hard_kill_persistence(
+    homelab_dir: Path,
+    env: str,
+    pod_name: str,
+    ssl_ctx: ssl.SSLContext,
+    host_ip_map: dict[str, str],
+    web_base: str,
+    web_host: str,
+    sso_issuer: str,
+    operator_password: str,
+    proj_id: str,
+) -> str:
+    """Check 10b (AUD-UNL-003/019/020): Real /api/v1/healthz RPC probe + SIGKILL pod delete persistence."""
+    probe_opener, _ = make_opener(ssl_ctx, host_ip_map)
+    st_hz, hdrs_hz, body_hz = req_raw(probe_opener, "GET", f"{web_base}/api/v1/healthz")
+    assert st_hz == 200, f"[{env}] GET /api/v1/healthz expected 200, got {st_hz}: {body_hz[:200]!r}"
+    assert "set-cookie" not in hdrs_hz, f"[{env}] /api/v1/healthz must not emit Set-Cookie"
+    hz_doc = json.loads(body_hz.decode("utf-8"))
+    assert hz_doc.get("status") == "ok" and hz_doc.get("daemon") == "reachable", (
+        f"[{env}] Unexpected /api/v1/healthz payload: {hz_doc!r}"
+    )
+
+    # Confirm live pod uses real RPC probes (unleash ... status + /api/v1/healthz), not `test -S`.
+    pod_json = json.loads(
+        kubectl(homelab_dir, env, "-n", "unleash", "get", "pod", pod_name, "-o", "json").stdout
+    )
+    containers_by_name = {c["name"]: c for c in pod_json["spec"]["containers"]}
+    d_liveness = containers_by_name["unleashd"]["livenessProbe"]["exec"]["command"]
+    assert "status" in d_liveness and "/usr/local/bin/unleash" in d_liveness, (
+        f"[{env}] AUD-UNL-020: unleashd livenessProbe must run RPC status, got {d_liveness!r}"
+    )
+    w_liveness = containers_by_name["unleash-web"]["livenessProbe"]["httpGet"]["path"]
+    assert w_liveness == "/api/v1/healthz", (
+        f"[{env}] AUD-UNL-020: unleash-web livenessProbe must hit /api/v1/healthz, got {w_liveness!r}"
+    )
+
+    # Hard SIGKILL (--force --grace-period=0) simulating sudden node/pod loss (AUD-UNL-003 / AUD-UNL-019).
+    kubectl(
+        homelab_dir,
+        env,
+        "-n",
+        "unleash",
+        "delete",
+        "pod",
+        pod_name,
+        "--grace-period=0",
+        "--force",
+    )
+
+    # Wait for replacement pod to reach 2/2 Ready.
+    new_pod_name = ""
+    deadline = time.monotonic() + 180.0
+    while time.monotonic() < deadline:
+        pods_doc = json.loads(
+            kubectl(
+                homelab_dir,
+                env,
+                "-n",
+                "unleash",
+                "get",
+                "pods",
+                "-l",
+                "app.kubernetes.io/name=unleash",
+                "-o",
+                "json",
+            ).stdout
+        )
+        for item in pods_doc.get("items", []):
+            cand_name = item["metadata"]["name"]
+            if cand_name == pod_name:
+                continue
+            statuses = item.get("status", {}).get("containerStatuses", [])
+            if (
+                item.get("status", {}).get("phase") == "Running"
+                and len(statuses) == 2
+                and all(cs.get("ready") is True for cs in statuses)
+            ):
+                new_pod_name = cand_name
+                break
+        if new_pod_name:
+            break
+        time.sleep(2.0)
+    assert new_pod_name, f"[{env}] Replacement unleash pod did not become 2/2 Ready after hard kill"
+
+    # Re-authenticate on the replacement pod and confirm the pre-SIGKILL project survived on NFS!
+    post_opener, post_jar = make_opener(ssl_ctx, host_ip_map)
+    _, post_csrf, _ = verify_operator_oidc_login(
+        post_opener, post_jar, web_base, web_host, sso_issuer, operator_password
+    )
+    get_body = json.dumps({"project_id": proj_id, "payload": {}}).encode("utf-8")
+    st_gp, _, body_gp = req_raw(
+        post_opener,
+        "POST",
+        f"{web_base}/api/v1/query/GetProject",
+        headers={
+            "Origin": web_base,
+            "Sec-Fetch-Site": "same-origin",
+            "X-Unleash-CSRF": post_csrf,
+            "Content-Type": "application/json",
+        },
+        body=get_body,
+    )
+    assert st_gp == 200 and proj_id in body_gp.decode("utf-8"), (
+        f"[{env}] AUD-UNL-003/019 FAILURE: project {proj_id} LOST after hard SIGKILL "
+        f"(status={st_gp}, body={body_gp[:200]!r})"
+    )
+    # Cleanly log out post-kill verification session.
+    req_raw(
+        post_opener,
+        "POST",
+        f"{web_base}/api/v1/auth/logout",
+        headers={
+            "Origin": web_base,
+            "Sec-Fetch-Site": "same-origin",
+            "X-Unleash-CSRF": post_csrf,
+        },
+    )
+    print(
+        f"  [PASS] Check 10b (AUD-UNL-003/019/020 Hard-Kill & RPC Probes): "
+        f"/api/v1/healthz 200 OK, RPC probes active, project {proj_id[:8]} survived "
+        f"`kubectl delete pod --force --grace-period=0` ({pod_name} -> {new_pod_name})"
+    )
+    return new_pod_name
 
 
 def verify_sse_stream(
@@ -1355,7 +1531,9 @@ def verify_environment(
     verify_viewer_rbac_refused(ssl_ctx, host_ip_map, web_base, sso_issuer, users["unleash-viewer"])
 
     # Check 07: Authenticated API + SQLite/NFS persistence + CSRF/Origin rejections
-    verify_api_csrf_and_persistence(homelab_dir, env, pod_name, opener, web_base, csrf_token)
+    created_proj_id = verify_api_csrf_and_persistence(
+        homelab_dir, env, pod_name, opener, web_base, csrf_token
+    )
 
     # Check 08: Real SSE stream + clean disconnect
     verify_sse_stream(homelab_dir, env, pod_name, opener, web_base, csrf_token)
@@ -1379,6 +1557,20 @@ def verify_environment(
     if oauth_code:
         canaries["oauth_code_value"] = oauth_code
     verify_zero_secret_logs(homelab_dir, env, pod_name, canaries)
+
+    # Check 10b (AUD-UNL-003/019/020): Real /api/v1/healthz + hard SIGKILL pod delete persistence
+    verify_healthz_and_hard_kill_persistence(
+        homelab_dir,
+        env,
+        pod_name,
+        ssl_ctx,
+        host_ip_map,
+        web_base,
+        web_host,
+        sso_issuer,
+        users["unleash-operator"],
+        created_proj_id,
+    )
 
     # Check 11: Optional --compare-dev on QA
     if compare_dev:

@@ -25,7 +25,10 @@ use crate::bootstrap::{
     verify_pinned_workflow_readback_matches_report, wait_before_503_retry,
 };
 use crate::client::{AifmHttpClient, EndpointOutcome};
-use crate::config::{AifmBootstrapConfig, ValidatedAifmBootstrapConfig, WorkerBootstrapConfig};
+use crate::config::{
+    AifmBootstrapConfig, ValidatedAifmBootstrapConfig, WorkerBootstrapConfig,
+    normalize_strict_https_origin,
+};
 use crate::error::BootstrapError;
 use crate::journal::{
     BootstrapStage, CheckpointJournalStage, PersistedBootstrapState, PersistedCheckpointState,
@@ -35,6 +38,10 @@ use crate::journal::{
     default_review_journal_path, load_bootstrap_state, load_checkpoint_state,
     load_resume_dispatch_state, load_review_state, save_bootstrap_state, save_checkpoint_state,
     save_resume_dispatch_state, save_review_state,
+};
+use crate::v2::{
+    BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition, WorkerBatchReportReceipt,
+    WorkerBatchReportRequest, WorkerItemCommitRequest, WorkerShardContextRequest,
 };
 use crate::wire::{
     AppliedWorkflowReport, ERR_REVIEW_REPORT_CONFLICT, ERR_REVIEW_REPORT_NOT_RECORDED, MissionKind,
@@ -70,6 +77,12 @@ pub const SCHEMA_WORKER_V2_COMPLETION_V2: &str = "unleash.aifm-worker-v2-complet
 
 /// Version de schéma de la sortie structurée de reprise Pod 2 (`unleash worker resume`).
 pub const SCHEMA_WORKER_RESUME_OUTCOME_V2: &str = "unleash.aifm-worker-resume-outcome.v2";
+
+/// Version de schéma de la sortie structurée du relais LLM Zero-Secret (`unleash worker llm-relay`).
+pub const SCHEMA_WORKER_LLM_RELAY_OUTCOME_V2: &str = "unleash.aifm-worker-llm-relay-outcome.v2";
+
+/// Version de schéma de la sortie structurée d'un shard batch ADR-26 (`unleash worker batch`).
+pub const SCHEMA_WORKER_BATCH_OUTCOME_V2: &str = "unleash.aifm-worker-batch-outcome.v2";
 
 /// Intervalle de scrutation `GetRun` sur `unleashd`.
 const RUN_OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -2759,11 +2772,25 @@ pub async fn run_worker_resume_with_options(
     clock_now_secs: impl Fn() -> i64,
 ) -> Result<WorkerResumeOutcome, BootstrapError> {
     let state_path = require_state_file_path_v2(cfg)?;
+    let (validated_for_origins, material_for_origins) = cfg.validate_and_load()?;
+    drop(material_for_origins);
     let cli_proxy_override = match options.tool_proxy_endpoint {
-        Some(ref url) => Some(validate_strict_https_endpoint_url(
-            url,
-            "tool_proxy_endpoint",
-        )?),
+        Some(ref url) => {
+            let validated_url = validate_strict_https_endpoint_url(url, "tool_proxy_endpoint")?;
+            let origin = extract_origin_from_https_url(&validated_url, "tool_proxy_endpoint")?;
+            if !validated_for_origins
+                .trust
+                .allowed_bootstrap_origins
+                .contains(&origin)
+            {
+                return Err(BootstrapError::ConfigValidation {
+                    reason: format!(
+                        "tool_proxy_endpoint hors allowed_bootstrap_origins : origine '{origin}' refusée"
+                    ),
+                });
+            }
+            Some(validated_url)
+        }
         None => None,
     };
     if let Some(ref ckpt_override) = options.checkpoint_journal_path {
@@ -3398,4 +3425,376 @@ pub fn format_worker_resume_human_summary(outcome: &WorkerResumeOutcome) -> Stri
         outcome.external_effects_executed,
     );
     out
+}
+
+fn extract_origin_from_https_url(
+    url: &str,
+    field_name: &'static str,
+) -> Result<String, BootstrapError> {
+    let parsed = reqwest::Url::parse(url).map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!("{field_name} invalide : {err}"),
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| BootstrapError::ConfigValidation {
+            reason: format!("{field_name} sans hôte"),
+        })?;
+    let raw_origin = match parsed.port() {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    };
+    normalize_strict_https_origin(&raw_origin, field_name)
+}
+
+/// Options d'exécution du relais LLM Zero-Secret C14 (`unleash worker llm-relay`, `AUD-UNL-009`).
+#[derive(Debug, Clone)]
+pub struct WorkerLlmRelayOptions {
+    /// Identifiant d'étape fermé (`^[a-zA-Z0-9._:-]{1,64}$`).
+    pub step_id: String,
+    /// Capacité demandée (`generate`, `embed`, `rerank`, `judge_jev`).
+    pub capability: LlmRelayCapability,
+    /// Prompt texte à relayer au moteur C14 (1..=32 768 octets UTF-8).
+    pub prompt: String,
+    /// Documents optionnels (pour `rerank`/`embed`).
+    pub documents: Option<Vec<String>>,
+    /// Plafond optionnel de jetons de sortie (`1..=8192`).
+    pub max_output_tokens: Option<u32>,
+    /// Fournisseur optionnel ciblé par le relais C14.
+    pub provider_id: Option<String>,
+}
+
+/// Sortie structurée de `unleash worker llm-relay` (`AUD-UNL-009`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerLlmRelayOutcome {
+    /// Version de schéma (`unleash.aifm-worker-llm-relay-outcome.v2`).
+    pub schema_version: String,
+    /// UUID de mission.
+    pub mission_id: Uuid,
+    /// UUID de tentative.
+    pub attempt_id: Uuid,
+    /// Identifiant d'étape relayée.
+    pub step_id: String,
+    /// Capacité exécutée.
+    pub capability: LlmRelayCapability,
+    /// Réponse vérifiée par `X-AIFM-Receipt-SHA256` retournée par C12/C14.
+    pub response: WorkerLlmRelayResponse,
+}
+
+/// Exécute un appel relais LLM Zero-Secret C14 (`POST /internal/v1/worker-missions/llm-relay`)
+/// sur le chemin produit `unleash worker llm-relay` (`AUD-UNL-009`).
+///
+/// Refuse fail-closed **avant tout appel réseau** si `allow_external=false` ou si la politique
+/// modèle du worker est `forbidden` ou `local_only`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] sur interdiction souveraine, ou [`BootstrapError`]
+/// en cas d'échec de validation, de transport ou d'intégrité de reçu.
+pub async fn run_worker_llm_relay(
+    cfg: &WorkerBootstrapConfig,
+    options: WorkerLlmRelayOptions,
+) -> Result<WorkerLlmRelayOutcome, BootstrapError> {
+    if !cfg.allow_external()
+        || matches!(
+            cfg.model_policy(),
+            Some(WorkerModelPolicy::Forbidden | WorkerModelPolicy::LocalOnly)
+        )
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from(
+                "relais LLM externe /llm-relay interdit par la politique worker (allow_external=false ou local_only/forbidden)",
+            ),
+        });
+    }
+    validate_step_identifier(&options.step_id, "step_id")?;
+    let (validated, material) = cfg.validate_and_load()?;
+    let http_client = AifmHttpClient::new(&validated.trust, &material)?;
+    drop(material);
+    let idem_key = derive_v2_idempotency_key(
+        "llm",
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        &[options.step_id.as_bytes()],
+    );
+    let req = WorkerLlmRelayRequest::new(
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        options.step_id.clone(),
+        options.capability,
+        options.prompt,
+        options.documents,
+        options.max_output_tokens,
+        options.provider_id,
+        true,
+    )
+    .map_err(|err| BootstrapError::IntegrityViolation {
+        reason: err.to_string(),
+    })?;
+    let response = http_client.relay_llm(&idem_key, &req).await?;
+    Ok(WorkerLlmRelayOutcome {
+        schema_version: String::from(SCHEMA_WORKER_LLM_RELAY_OUTCOME_V2),
+        mission_id: validated.mission.mission_id,
+        attempt_id: validated.mission.attempt_id,
+        step_id: options.step_id,
+        capability: options.capability,
+        response,
+    })
+}
+
+/// Formate un résumé humain concis pour `unleash worker llm-relay` (zéro secret affiché).
+#[must_use]
+pub fn format_worker_llm_relay_human_summary(outcome: &WorkerLlmRelayOutcome) -> String {
+    format!(
+        "AIFM worker llm-relay ok: mission={} attempt={} step={} receipt={} accounting={:?} egress={:?}\n",
+        outcome.mission_id,
+        outcome.attempt_id,
+        outcome.step_id,
+        outcome.response.receipt_id,
+        outcome.response.accounting_status,
+        outcome.response.egress_class,
+    )
+}
+
+/// Options d'exécution d'un shard batch ADR-26 (`unleash worker batch`, `AUD-UNL-011`).
+#[derive(Debug, Clone)]
+pub struct WorkerBatchOptions {
+    /// UUID canonique du shard à consommer via `/shard-context`.
+    pub shard_id: Uuid,
+    /// Identifiant `pod_uid` optionnel (`^[A-Za-z0-9._:-]{8,128}$`).
+    pub pod_uid: Option<String>,
+    /// Index optionnel déjà commité localement (combiné de manière monotone avec celui de C12).
+    pub resume_after_index: Option<u32>,
+}
+
+/// Sortie structurée de `unleash worker batch` (`AUD-UNL-011` / `ADR-26`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerBatchOutcome {
+    /// Version de schéma (`unleash.aifm-worker-batch-outcome.v2`).
+    pub schema_version: String,
+    /// UUID de mission.
+    pub mission_id: Uuid,
+    /// UUID de tentative.
+    pub attempt_id: Uuid,
+    /// UUID du shard traité.
+    pub shard_id: Uuid,
+    /// Identifiant `pod_uid` du worker.
+    pub pod_uid: String,
+    /// Index de reprise effectif appliqué (items `<= resume_after_index` ignorés at-most-once).
+    pub effective_resume_after_index: Option<u32>,
+    /// Nombre d'items effectivement commités via `/item-commit` lors de cette passe.
+    pub committed_items: usize,
+    /// Rapport consolidé transmis à `/batch-report`.
+    pub report: BatchShardReport,
+    /// Reçu vérifié retourné par `/batch-report`.
+    pub receipt: WorkerBatchReportReceipt,
+}
+
+/// Orchestre le pipeline complet `ADR-26` sur les 3 routes mTLS `worker-missions.v2` :
+/// 1. `POST /internal/v1/worker-missions/shard-context` ;
+/// 2. exécution item par item strictement après `resume_after_index` (avec coupe-circuit et
+///    interdiction de réessayer `OutcomeUnknown`) + `POST /internal/v1/worker-missions/item-commit` ;
+/// 3. `POST /internal/v1/worker-missions/batch-report` avec vérification `X-AIFM-Receipt-SHA256`.
+///
+/// # Errors
+/// Retourne [`BootstrapError`] si la configuration, le shard, un commit d'item ou le rapport final
+/// échoue ou viole un invariant contractuel.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestration séquentielle ADR-26 (shard-context -> item-commit idempotent + circuit-breaker -> batch-report)"
+)]
+pub async fn run_worker_batch_shard<F, C>(
+    cfg: &WorkerBootstrapConfig,
+    options: WorkerBatchOptions,
+    mut item_executor: F,
+    clock_unix_secs: C,
+) -> Result<WorkerBatchOutcome, BootstrapError>
+where
+    F: FnMut(&BatchShardItem) -> ItemDisposition,
+    C: Fn() -> i64,
+{
+    let (validated, material) = cfg.validate_and_load()?;
+    let pod_uid = options
+        .pod_uid
+        .clone()
+        .or_else(|| cfg.pod_uid().map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("pod-{}", validated.mission.attempt_id.hyphenated()));
+    validate_pod_uid(&pod_uid, "pod_uid")?;
+
+    let http_client = AifmHttpClient::new(&validated.trust, &material)?;
+    drop(material);
+    let shard_req = WorkerShardContextRequest::new(
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        options.shard_id,
+        pod_uid.clone(),
+    )?;
+    let shard_idem = derive_v2_idempotency_key(
+        "shard-ctx",
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        &[options.shard_id.as_bytes()],
+    );
+    let shard_ctx = http_client
+        .fetch_shard_context(&shard_idem, &shard_req)
+        .await?;
+
+    let effective_resume = match (shard_ctx.resume_after_index, options.resume_after_index) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let spec = &shard_ctx.shard;
+    let total_items =
+        u32::try_from(spec.items.len()).map_err(|_| BootstrapError::IntegrityViolation {
+            reason: String::from("taille de shard hors u32"),
+        })?;
+    if let Some(resume_idx) = effective_resume
+        && resume_idx >= total_items
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "resume_after_index ({resume_idx}) hors bornes pour un shard de {total_items} item(s)"
+            ),
+        });
+    }
+
+    let mut outcomes: Vec<BatchItemOutcome> = Vec::with_capacity(spec.items.len());
+    let mut succeeded_count: u32 = 0;
+    let mut retryable_count: u32 = 0;
+    let mut failed_dlq_count: u32 = 0;
+    let mut outcome_unknown_count: u32 = 0;
+    let mut skipped_circuit_open_count: u32 = 0;
+    let mut executed_samples: u32 = 0;
+    let mut hard_failures: u32 = 0;
+    let mut circuit_breaker_tripped = false;
+    let mut last_committed_index = effective_resume;
+    let mut committed_items = 0_usize;
+
+    for item in &spec.items {
+        if let Some(resume_idx) = effective_resume
+            && item.item_index <= resume_idx
+        {
+            continue;
+        }
+        let observed_at = clock_unix_secs();
+        let disposition = if circuit_breaker_tripped {
+            skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
+            ItemDisposition::SkippedCircuitOpen
+        } else {
+            let disp = item_executor(item);
+            executed_samples = executed_samples.saturating_add(1);
+            match &disp {
+                ItemDisposition::Succeeded { .. } => {
+                    succeeded_count = succeeded_count.saturating_add(1);
+                }
+                ItemDisposition::RetryableError { .. } => {
+                    retryable_count = retryable_count.saturating_add(1);
+                }
+                ItemDisposition::FailedDlq { .. } => {
+                    failed_dlq_count = failed_dlq_count.saturating_add(1);
+                    hard_failures = hard_failures.saturating_add(1);
+                }
+                ItemDisposition::OutcomeUnknown { .. } => {
+                    outcome_unknown_count = outcome_unknown_count.saturating_add(1);
+                    hard_failures = hard_failures.saturating_add(1);
+                }
+                ItemDisposition::SkippedCircuitOpen => {
+                    skipped_circuit_open_count = skipped_circuit_open_count.saturating_add(1);
+                }
+            }
+            if executed_samples >= spec.circuit_breaker_min_samples {
+                let ratio_bps =
+                    u64::from(hard_failures).saturating_mul(10_000) / u64::from(executed_samples);
+                if ratio_bps >= u64::from(spec.circuit_breaker_failure_ratio_bps) {
+                    circuit_breaker_tripped = true;
+                }
+            }
+            disp
+        };
+
+        let item_outcome = BatchItemOutcome {
+            item_index: item.item_index,
+            event_id: item.trigger.event_id.clone(),
+            ordering_key: item.trigger.ordering_key.clone(),
+            disposition,
+            observed_at_unix_secs: observed_at,
+        };
+        let commit_req = WorkerItemCommitRequest::new(
+            validated.mission.mission_id,
+            validated.mission.attempt_id,
+            options.shard_id,
+            pod_uid.clone(),
+            item_outcome.clone(),
+        )?;
+        let commit_idem = derive_v2_idempotency_key(
+            "item-commit",
+            validated.mission.mission_id,
+            validated.mission.attempt_id,
+            &[options.shard_id.as_bytes(), &item.item_index.to_be_bytes()],
+        );
+        let commit_rcpt = http_client
+            .commit_shard_item(&commit_idem, &commit_req)
+            .await?;
+        last_committed_index = Some(commit_rcpt.last_committed_index);
+        committed_items = committed_items.saturating_add(1);
+        outcomes.push(item_outcome);
+    }
+
+    let report = BatchShardReport {
+        shard_id: spec.shard_id.clone(),
+        mission_id: validated.mission.mission_id.hyphenated().to_string(),
+        attempt_id: validated.mission.attempt_id.hyphenated().to_string(),
+        tenant_id: spec.tenant_id.clone(),
+        workflow: spec.workflow.clone(),
+        workflow_revision: spec.workflow_revision,
+        succeeded_count,
+        retryable_count,
+        failed_dlq_count,
+        outcome_unknown_count,
+        skipped_circuit_open_count,
+        circuit_breaker_tripped,
+        last_committed_index,
+        items: outcomes,
+    };
+    let report_req = WorkerBatchReportRequest::from_report(report.clone())?;
+    let report_idem = derive_v2_idempotency_key(
+        "batch-report",
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+        &[options.shard_id.as_bytes()],
+    );
+    let receipt = http_client
+        .submit_batch_report(&report_idem, &report_req)
+        .await?;
+
+    Ok(WorkerBatchOutcome {
+        schema_version: String::from(SCHEMA_WORKER_BATCH_OUTCOME_V2),
+        mission_id: validated.mission.mission_id,
+        attempt_id: validated.mission.attempt_id,
+        shard_id: options.shard_id,
+        pod_uid,
+        effective_resume_after_index: effective_resume,
+        committed_items,
+        report,
+        receipt,
+    })
+}
+
+/// Formate un résumé humain concis pour `unleash worker batch` (zéro secret affiché).
+#[must_use]
+pub fn format_worker_batch_human_summary(outcome: &WorkerBatchOutcome) -> String {
+    format!(
+        "AIFM worker batch ok: mission={} attempt={} shard={} committed={} succeeded={} retryable={} dlq={} unknown={} skipped={} circuit_open={}\n",
+        outcome.mission_id,
+        outcome.attempt_id,
+        outcome.shard_id,
+        outcome.committed_items,
+        outcome.report.succeeded_count,
+        outcome.report.retryable_count,
+        outcome.report.failed_dlq_count,
+        outcome.report.outcome_unknown_count,
+        outcome.report.skipped_circuit_open_count,
+        outcome.report.circuit_breaker_tripped,
+    )
 }

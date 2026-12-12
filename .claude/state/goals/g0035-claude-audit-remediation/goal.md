@@ -1,9 +1,8 @@
-# g0035-claude-audit-remediation — Remédiation Audit Claude Unleash (Mandat 33 : Phase A Vague 0 + Vague 1)
+# g0035-claude-audit-remediation — Remédiation Audit Claude Unleash (Mandat 33 : Vagues 0, 1, 2 & 3 + 12 pistes)
 
-- Statut : done
+- Statut : in_progress
 - Demandé : 2026-12-11T15:34:54Z par l'utilisateur ; outil : Antigravity
-- Branche : goal/g0035-claude-audit-vague-0-1 ; base : dev@56949026
-- Worktree isolé : `.claude/worktrees/g0035-claude-audit-vague-0-1` (retiré à l'intégration `--no-ff` sur `dev`)
+- Branches : `goal/g0035-claude-audit-vague-0-1` (Phase A intégrée sur `dev@b003433b`), `goal/g0035-phase-b-vague-2-3` (Phase B en cours) ; base : `dev@56949026`
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
@@ -42,3 +41,6 @@ Jalon : Remédiation Audit Claude (Phase A : Vague 0 + Vague 1) — Features : F
 | T2 | Vague 1 (`AUD-UNL-001`, `004`, `005`, `006`, `007`, `008`, `022`, `021`) + test croisé `ai-guard` + `HANDOFF.md` post-Vague 1 | `crates/unleash-{action-broker,guard-adapter,store,daemon,model-router,protocol,gui-core,web,platform}/`, `apps/gui-renderer/` | T1 | `implementer` | `frontier` | RED→GREEN ciblés + live `agentsandbox` `t_aiguard_live_cross_v1_1` & `t_f017_aiguard_bin` | done |
 | T3 | Vérification complète Phase A, dossier, `HANDOFF.md` final & intégration `dev` | `HANDOFF.md`, `.claude/**`, `qualification/packaging/` | T2 | `verifier` | `frontier` | Toutes gates vertes (`324 suites, 2 435 passed, 0 failed`), merge `--no-ff` & push | done |
 | T4 | Revue critique indépendante & remédiation (`AUD-UNL-002`, `015`, `022`) | `crates/unleash-{aifm-bootstrap,cli,platform,tui,gui-core,web}/`, `HANDOFF.md`, `.claude/state/` | T3 | `verifier` | `frontier` | RED→GREEN + `324 suites, 2 439 passed, 0 failed`, `agentsandbox` `2/2`, frontend `539/539`, `design-package` `0 errors` | done |
+| T5 | Vague 2 (`AUD-UNL-003` ≡ `AUD-X-016`, `AUD-UNL-019`, `AUD-UNL-020`, Piste 12) | `crates/unleash-{store,daemon,gui-core,web}/`, `deploy/k8s/base/deployment.yaml`, `tools/{test_k8s_persistence.py,e2e/verify_k8s_unleash.py}` | T4 | `implementer` | `frontier` | `t_aud_unl_003_persist_sync` 5/5, `healthz_daemon_probe` 2/2, `test_k8s_persistence.py` 3/3 (vrai `unleashd` + SIGKILL) | done |
+| T6 | Vague 3 (`AUD-UNL-009`, `010`, `011`, `018`, `AUD-X-010`, `AUD-X-011`, Pistes 1–12) | `crates/unleash-{aifm-bootstrap,cli,model-router,guard-adapter,daemon,tui}/`, `deploy/k8s/base/networkpolicy.yaml`, `docs/automations-and-agents.md` | T5 | `implementer` | `frontier` | `t_aud_unl_010_c14_preset` 2/2, `t_aud_x_011_hmac_off_loopback` 2/2, `t_aud_unl_018_browser_wiring` 1/1, `worker_missions_v2` 12/12, `cli_binary` 15/15 | done |
+| T7 | Gates finales, intégration `--no-ff` `dev`, build OCI & E2E K8s DEV/QA (`--force --grace-period=0`) | `HANDOFF.md`, `.claude/state/`, `deploy/k8s/overlays/{dev,qa}/` | T6 | `verifier` | `frontier` | `fmt`/`clippy`/`doc`/`deny`/CI + `verify_k8s_unleash.py --env dev` & `--env qa --compare-dev` | in_progress |

@@ -1075,9 +1075,10 @@ async fn t_adr25_lot1_closed_schema_correlation_mid_drop_and_http_errors() -> Te
 }
 
 #[test]
-fn t_adr25_canonical_utf8_json_matches_cpython_floats_and_unicode() -> TestResult {
+fn t_adr25_canonical_utf8_json_uses_serde_json_ryu_floats_and_unicode() -> TestResult {
     let val = serde_json::json!({
         "small": 1e-5_f64,
+        "tiny": 1e-7_f64,
         "large16": 1e16_f64,
         "large20": 1e20_f64,
         "neg_zero": -0.0_f64,
@@ -1089,7 +1090,7 @@ fn t_adr25_canonical_utf8_json_matches_cpython_floats_and_unicode() -> TestResul
     let text = std::str::from_utf8(&bytes)?;
     assert_eq!(
         text,
-        "{\"accent\":\"é\",\"del\":\"\u{007f}\",\"emoji\":\"🚀\",\"large16\":1e+16,\"large20\":1e+20,\"neg_zero\":-0.0,\"small\":1e-05}"
+        "{\"accent\":\"é\",\"del\":\"\u{007f}\",\"emoji\":\"🚀\",\"large16\":1e+16,\"large20\":1e+20,\"neg_zero\":-0.0,\"small\":0.00001,\"tiny\":1e-7}"
     );
     Ok(())
 }

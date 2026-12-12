@@ -45,8 +45,14 @@ pub const HEADER_CORRELATION_ID: &str = "X-Correlation-Id";
 /// Mandatory v2 idempotency key header (`^[!-~]{1,128}$`).
 pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 
-/// Mandatory v2 canonical RFC 8785 request digest header (`^sha256:[0-9a-f]{64}$`).
+/// Mandatory v2 request digest header (`^sha256:[0-9a-f]{64}$`).
 pub const HEADER_REQUEST_DIGEST: &str = "X-Request-Digest";
+
+/// Versioned request digest mode header (`raw-bytes-v1` per arbitrage A14 = B / `AUD-X-010`).
+pub const HEADER_REQUEST_DIGEST_MODE: &str = "X-Request-Digest-Mode";
+
+/// Canonical value of [`HEADER_REQUEST_DIGEST_MODE`] hashing the exact transmitted body bytes.
+pub const REQUEST_DIGEST_MODE_RAW_BYTES_V1: &str = "raw-bytes-v1";
 
 /// Mandatory v2 receipt SHA-256 header emitted on all 2xx responses (`^sha256:[0-9a-f]{64}$`).
 pub const HEADER_RECEIPT_SHA256: &str = "X-AIFM-Receipt-SHA256";
@@ -991,6 +997,7 @@ impl AifmC14RelayTransport {
                 .header(HEADER_CORRELATION_ID, correlation_str.as_str())
                 .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
                 .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
+                .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1)
                 .body(body_bytes)
                 .send()
                 .await
@@ -1133,8 +1140,9 @@ pub fn prefixed_sha256_bytes(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// Serialize a value to canonical compact UTF-8 JSON bytes (`sort_keys=True`, `separators=(",",":")`,
-/// `ensure_ascii=False`, matching RFC 8785 and `worker_missions_v2_schema.py::canonical_json_bytes`).
+/// Serialize a value to compact UTF-8 JSON bytes sorted by UTF-8 key order with `serde_json`/ryu
+/// float representation (aligned with AIFM C12 Rust; `AUD-X-010`, arbitrage A14 = B uses
+/// `X-Request-Digest-Mode: raw-bytes-v1` over the exact transmitted wire bytes).
 ///
 /// # Errors
 /// Returns [`AifmRelayError::InvalidRequest`] if serialization fails or contains non-finite numbers.
@@ -1167,7 +1175,12 @@ fn write_canonical_utf8_json(
             } else if let Some(u) = num.as_u64() {
                 let _ = write!(out, "{u}");
             } else if let Some(f) = num.as_f64() {
-                format_cpython_float(f, out)?;
+                let ryu_num = serde_json::Number::from_f64(f).ok_or_else(|| {
+                    AifmRelayError::InvalidRequest {
+                        reason: String::from("non-finite float forbidden in canonical JSON"),
+                    }
+                })?;
+                out.push_str(&ryu_num.to_string());
             } else {
                 return Err(AifmRelayError::InvalidRequest {
                     reason: String::from("unsupported JSON number"),
@@ -1413,120 +1426,6 @@ fn classify_error_reply(status: StatusCode, headers: &HeaderMap, body: &str) -> 
             retryable: parsed.is_some_and(|env| env.retryable),
         },
     }
-}
-
-fn extract_shortest_decimal(abs_f: f64) -> Result<(String, i32), AifmRelayError> {
-    let abs_num =
-        serde_json::Number::from_f64(abs_f).ok_or_else(|| AifmRelayError::InvalidRequest {
-            reason: String::from("non-finite float forbidden in canonical JSON"),
-        })?;
-    let serialized = abs_num.to_string();
-    let (mantissa, explicit_exp) = match serialized.split_once('e') {
-        Some((m, e)) => (
-            m,
-            e.parse::<i32>()
-                .map_err(|_| AifmRelayError::InvalidRequest {
-                    reason: format!("invalid decimal exponent in float: {e}"),
-                })?,
-        ),
-        None => (serialized.as_str(), 0),
-    };
-    let mut raw_digits = String::with_capacity(20);
-    let mut dot_pos: Option<usize> = None;
-    for ch in mantissa.chars() {
-        if ch == '.' {
-            dot_pos = Some(raw_digits.len());
-        } else {
-            raw_digits.push(ch);
-        }
-    }
-    let int_digits = dot_pos.unwrap_or(raw_digits.len());
-    let first_nz =
-        raw_digits
-            .find(|ch: char| ch != '0')
-            .ok_or_else(|| AifmRelayError::InvalidRequest {
-                reason: format!("float mantissa has no non-zero digit: {serialized}"),
-            })?;
-    let sig_slice = raw_digits
-        .get(first_nz..)
-        .unwrap_or_default()
-        .trim_end_matches('0');
-    let digits = if sig_slice.is_empty() {
-        String::from("0")
-    } else {
-        sig_slice.to_owned()
-    };
-    let int_i32 = i32::try_from(int_digits).map_err(|_| AifmRelayError::InvalidRequest {
-        reason: String::from("float mantissa length out of bounds"),
-    })?;
-    let nz_i32 = i32::try_from(first_nz).map_err(|_| AifmRelayError::InvalidRequest {
-        reason: String::from("float mantissa offset out of bounds"),
-    })?;
-    Ok((digits, explicit_exp + (int_i32 - nz_i32 - 1)))
-}
-
-fn format_cpython_float(f: f64, out: &mut String) -> Result<(), AifmRelayError> {
-    if !f.is_finite() {
-        return Err(AifmRelayError::InvalidRequest {
-            reason: String::from("non-finite float forbidden in canonical JSON"),
-        });
-    }
-    if f == 0.0 {
-        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
-        return Ok(());
-    }
-    if f.is_sign_negative() {
-        out.push('-');
-    }
-
-    let (digits, exp10) = extract_shortest_decimal(f.abs())?;
-    let Some(first_digit) = digits.chars().next() else {
-        return Err(AifmRelayError::InvalidRequest {
-            reason: String::from("empty float mantissa"),
-        });
-    };
-
-    if !(-4..16).contains(&exp10) {
-        out.push(first_digit);
-        if let Some(rest) = digits.get(1..)
-            && !rest.is_empty()
-        {
-            out.push('.');
-            out.push_str(rest);
-        }
-        out.push('e');
-        out.push(if exp10 >= 0 { '+' } else { '-' });
-        let _ = write!(out, "{:02}", exp10.unsigned_abs());
-        return Ok(());
-    }
-
-    if exp10 < 0 {
-        let zero_count = usize::try_from(-1 - exp10).unwrap_or(0);
-        out.push_str("0.");
-        for _ in 0..zero_count {
-            out.push('0');
-        }
-        out.push_str(&digits);
-        return Ok(());
-    }
-
-    let decpt = usize::try_from(exp10 + 1).unwrap_or(1);
-    if decpt >= digits.len() {
-        out.push_str(&digits);
-        for _ in 0..(decpt - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(".0");
-    } else if let (Some(int_part), Some(frac_part)) = (digits.get(..decpt), digits.get(decpt..)) {
-        out.push_str(int_part);
-        out.push('.');
-        out.push_str(frac_part);
-    } else {
-        return Err(AifmRelayError::InvalidRequest {
-            reason: format!("unable to split decimal float: {digits}"),
-        });
-    }
-    Ok(())
 }
 
 fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {

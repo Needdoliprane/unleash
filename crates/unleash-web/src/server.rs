@@ -573,7 +573,11 @@ async fn handle_request(
 
     // 2. Politique HTTPS obligatoire hors loopback / public_origin HTTPS.
     if state.https_required && !peer.is_secure {
-        // Exception sonde de santé kubelet/HAProxy : GET /api/v1/auth/status -> 200 JSON sans Set-Cookie.
+        // Exception sondes de santé kubelet/HAProxy : GET /api/v1/healthz (ping daemon borné)
+        // et GET /api/v1/auth/status -> JSON sans Set-Cookie.
+        if method == Method::GET && path == "/api/v1/healthz" {
+            return handle_healthz(&state, false).await;
+        }
         if method == Method::GET && path == "/api/v1/auth/status" {
             let status = build_auth_status(&state, false, None, None, None);
             return build_json_response(StatusCode::OK, &status, false, &[], false);
@@ -632,6 +636,7 @@ async fn route_request(
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     match (method, path) {
+        (Method::GET, "/api/v1/healthz") => handle_healthz(state, peer.is_secure).await,
         (Method::GET, "/api/v1/auth/status") => handle_auth_status(req.headers(), peer, state),
         (Method::POST, "/api/v1/auth/login") => handle_auth_login(req, peer, state).await,
         (Method::GET, "/api/v1/auth/oidc/login") => handle_oidc_login(peer, state).await,
@@ -669,7 +674,8 @@ async fn route_request(
 fn is_known_api_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/auth/status"
+        "/api/v1/healthz"
+            | "/api/v1/auth/status"
             | "/api/v1/auth/login"
             | "/api/v1/auth/oidc/login"
             | "/api/v1/auth/oidc/callback"
@@ -679,6 +685,42 @@ fn is_known_api_path(path: &str) -> bool {
             | "/api/v1/events"
     ) || path.starts_with("/api/v1/query/")
         || path.starts_with("/api/v1/command/")
+}
+
+async fn handle_healthz(
+    state: &WebAppState,
+    is_secure: bool,
+) -> Response<BoxBody<Bytes, std::io::Error>> {
+    const HEALTHZ_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+    match state
+        .core
+        .probe_daemon_health(HEALTHZ_DAEMON_PROBE_TIMEOUT)
+        .await
+    {
+        Ok(()) => build_json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "status": "ok",
+                "daemon": "reachable",
+            }),
+            is_secure,
+            &[],
+            false,
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, "Sonde /api/v1/healthz en échec : daemon injoignable ou figé");
+            build_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({
+                    "status": "degraded",
+                    "daemon": "unavailable",
+                }),
+                is_secure,
+                &[],
+                false,
+            )
+        }
+    }
 }
 
 fn is_local_none_off_loopback(

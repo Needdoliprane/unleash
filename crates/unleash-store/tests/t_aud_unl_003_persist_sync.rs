@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tests de régression `AUD-UNL-003` (≡ `AUD-X-016`, arbitrage `A11 = A`) :
+//! synchronisation périodique atomique `SQLite` WAL → volume persistant et hydratation fail-closed.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::match_wildcard_for_single_variants
+)]
+
+use std::fs;
+use std::path::Path;
+
+use rusqlite::Connection;
+use tempfile::tempdir;
+use unleash_store::persist_sync::{
+    AUTHORITY_DB_FILENAME, COMPLETE_MARKER_NAME, CURRENT_LINK_NAME, HydrationOutcome,
+    HydrationSourceKind, hydrate_from_persist_root, local_data_fingerprint, sync_live_snapshot,
+};
+
+fn create_wal_ledger(dir: &Path, rows: &[&str]) {
+    fs::create_dir_all(dir.join("artifacts")).expect("create artifacts");
+    fs::create_dir_all(dir.join("backups")).expect("create backups");
+    let db_path = dir.join(AUTHORITY_DB_FILENAME);
+    let conn = Connection::open(&db_path).expect("open wal db");
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA user_version = 42;
+         CREATE TABLE IF NOT EXISTS ledger_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+    )
+    .expect("init wal schema");
+    for label in rows {
+        conn.execute("INSERT INTO ledger_items(label) VALUES (?1)", [label])
+            .expect("insert row");
+    }
+    // Ne pas fermer avant appel si on teste à chaud ; ici la fonction ferme proprement.
+}
+
+fn read_ledger_rows(dir: &Path) -> Vec<String> {
+    let conn = Connection::open(dir.join(AUTHORITY_DB_FILENAME)).expect("open hydrated db");
+    let mut stmt = conn
+        .prepare("SELECT label FROM ledger_items ORDER BY id ASC")
+        .expect("prepare");
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect()
+}
+
+#[test]
+fn t_aud_unl_003_hot_online_backup_during_active_wal_writes_and_excludes_backups_dir() {
+    let tmp = tempdir().expect("tempdir");
+    let local = tmp.path().join("local");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+
+    fs::create_dir_all(local.join("artifacts/sub")).expect("artifacts");
+    fs::create_dir_all(local.join("backups/heavy")).expect("backups");
+    fs::write(local.join("artifacts/sub/blob.txt"), b"artifact-payload").expect("write artifact");
+    fs::write(local.join("backups/heavy/huge.bin"), b"never-copied").expect("write backup");
+
+    // Garde une connexion WAL active ouverte pendant le snapshot à chaud (simule unleashd vivant).
+    let live_conn = Connection::open(local.join(AUTHORITY_DB_FILENAME)).expect("open live wal");
+    live_conn
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA user_version = 7;
+             CREATE TABLE ledger_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+             INSERT INTO ledger_items(label) VALUES ('write-1'), ('write-2'), ('write-3');",
+        )
+        .expect("seed live wal");
+
+    let fp1 = local_data_fingerprint(&local)
+        .expect("fp1")
+        .expect("some fp1");
+    let out1 = sync_live_snapshot(&local, &persist, 2).expect("hot sync 1");
+    assert!(out1.generation_dir.join(COMPLETE_MARKER_NAME).is_file());
+    assert!(persist.join(CURRENT_LINK_NAME).exists());
+    // backups/ ne doit jamais être dupliqué dans la génération.
+    assert!(!out1.generation_dir.join("backups").exists());
+
+    // Nouvelle écriture dans le WAL sans checkpoint puis 2e snapshot.
+    live_conn
+        .execute("INSERT INTO ledger_items(label) VALUES ('write-4')", [])
+        .expect("insert write-4");
+    let fp2 = local_data_fingerprint(&local)
+        .expect("fp2")
+        .expect("some fp2");
+    assert_ne!(fp1, fp2, "WAL mutation must change local fingerprint");
+
+    let out2 = sync_live_snapshot(&local, &persist, 2).expect("hot sync 2");
+    assert_ne!(out1.generation_name, out2.generation_name);
+
+    // Simule un SIGKILL brutal : on lâche `live_conn` sans checkpoint, puis on hydrate un emptyDir vierge.
+    drop(live_conn);
+    let outcome = hydrate_from_persist_root(&persist, &restored).expect("hydrate");
+    match outcome {
+        HydrationOutcome::Restored {
+            source_kind,
+            db_sha256,
+            ..
+        } => {
+            assert_eq!(source_kind, HydrationSourceKind::CurrentSymlink);
+            assert_eq!(db_sha256, out2.db_sha256);
+        }
+        other => panic!("expected Restored from CurrentSymlink, got {other:?}"),
+    }
+    assert_eq!(
+        read_ledger_rows(&restored),
+        vec!["write-1", "write-2", "write-3", "write-4"]
+    );
+    assert_eq!(
+        fs::read(restored.join("artifacts/sub/blob.txt")).expect("read restored artifact"),
+        b"artifact-payload"
+    );
+}
+
+#[test]
+fn t_aud_unl_003_corrupt_current_falls_back_to_previous_verified_generation() {
+    let tmp = tempdir().expect("tempdir");
+    let local = tmp.path().join("local");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+
+    create_wal_ledger(&local, &["gen1-a", "gen1-b"]);
+    let g1 = sync_live_snapshot(&local, &persist, 2).expect("sync g1");
+
+    {
+        let conn = Connection::open(local.join(AUTHORITY_DB_FILENAME)).expect("open");
+        conn.execute("INSERT INTO ledger_items(label) VALUES ('gen2-c')", [])
+            .expect("insert");
+    }
+    let g2 = sync_live_snapshot(&local, &persist, 2).expect("sync g2");
+
+    // Corrompt la génération pointée par `current` (g2) : le démarrage doit basculer sur g1 intègre.
+    fs::write(g2.generation_dir.join(AUTHORITY_DB_FILENAME), b"corrupted").expect("corrupt g2");
+
+    let outcome = hydrate_from_persist_root(&persist, &restored).expect("fallback to g1");
+    match outcome {
+        HydrationOutcome::Restored {
+            source_kind,
+            db_sha256,
+            ..
+        } => {
+            assert_eq!(source_kind, HydrationSourceKind::CompleteGenerationFallback);
+            assert_eq!(db_sha256, g1.db_sha256);
+        }
+        other => panic!("expected CompleteGenerationFallback, got {other:?}"),
+    }
+    assert_eq!(read_ledger_rows(&restored), vec!["gen1-a", "gen1-b"]);
+}
+
+#[test]
+fn t_aud_unl_003_orphan_data_old_recovered_after_legacy_mv_crash() {
+    let tmp = tempdir().expect("tempdir");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+
+    // Simule exactement le PoC AUD-UNL-003 : kill -KILL entre `mv data data.old` et `mv data.next data`.
+    let orphan_old = persist.join("data.old.39710");
+    let orphan_next = persist.join("data.next.39710");
+    create_wal_ledger(&orphan_old, &["legacy-row-1", "legacy-row-2"]);
+    fs::create_dir_all(&orphan_next).expect("incomplete next");
+    fs::write(orphan_next.join(AUTHORITY_DB_FILENAME), b"truncated").expect("truncated next");
+
+    let outcome = hydrate_from_persist_root(&persist, &restored).expect("recover orphan_old");
+    match outcome {
+        HydrationOutcome::Restored {
+            source_dir,
+            source_kind,
+            ..
+        } => {
+            assert_eq!(source_kind, HydrationSourceKind::LegacyOrphanDir);
+            assert_eq!(source_dir, orphan_old);
+        }
+        other => panic!("expected LegacyOrphanDir, got {other:?}"),
+    }
+    assert_eq!(
+        read_ledger_rows(&restored),
+        vec!["legacy-row-1", "legacy-row-2"]
+    );
+}
+
+#[test]
+fn t_aud_unl_003_fail_closed_never_hydrates_empty_when_all_persist_candidates_corrupt() {
+    let tmp = tempdir().expect("tempdir");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+
+    let corrupt_gen = persist.join("gen-000000000000001-1-000001");
+    fs::create_dir_all(&corrupt_gen).expect("mkdir");
+    fs::write(corrupt_gen.join(AUTHORITY_DB_FILENAME), b"not-a-sqlite-db").expect("write");
+
+    let err = hydrate_from_persist_root(&persist, &restored)
+        .expect_err("must fail closed instead of booting empty ledger");
+    assert!(
+        err.to_string().contains("fail-closed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn t_aud_unl_003_fresh_empty_persist_root_allows_clean_bootstrap() {
+    let tmp = tempdir().expect("tempdir");
+    let persist = tmp.path().join("persist");
+    let restored = tmp.path().join("restored");
+    fs::create_dir_all(persist.join("backups")).expect("backups dir only");
+
+    let outcome = hydrate_from_persist_root(&persist, &restored).expect("fresh empty");
+    assert_eq!(outcome, HydrationOutcome::FreshEmpty);
+}
