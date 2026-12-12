@@ -39,3 +39,5 @@ make example-05-automation
 Pour qualifier un workflow v1.2 avec un échantillon CSV, fournissez au moins une ligne de données en plus de l’en-tête.
 
 L’empreinte de lot inclut la projection des résultats observés après chaque ligne. À entrées identiques, une sortie différente change cette empreinte. La clé de reprise du crochet reste liée aux entrées.
+
+Le replay de qualification v1.2 vérifie les opérations atteintes avec la même règle que le driver. `demo.data.render` ne peut pas valider un rendu sans producteur.

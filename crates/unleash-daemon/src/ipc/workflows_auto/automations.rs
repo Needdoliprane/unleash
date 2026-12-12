@@ -2708,12 +2708,27 @@ fn validate_oracles_for_q20(
     None
 }
 
-#[derive(Default)]
-struct V12DryRunPort {
+struct V12DryRunPort<'a> {
+    definition: &'a ast::Definition,
     executed_steps: Vec<(String, bool)>,
 }
 
-impl ReplayActionPort for V12DryRunPort {
+impl ReplayActionPort for V12DryRunPort<'_> {
+    fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
+        if let Some(node) = self
+            .definition
+            .body()
+            .walk()
+            .find(|node| node.id().as_str() == leaf_id)
+            && let NodeKind::Action(action) = node.kind()
+        {
+            super::replay_driver::validate_builtin_replay_action_implementation(
+                action.operation().id.as_str(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn execute_item(
         &mut self,
         step_id: &str,
@@ -2907,7 +2922,10 @@ fn execute_v1_2_replay_dry_run(
     denied_attempts: &mut u64,
     executed_steps: &mut Vec<(String, bool)>,
 ) -> bool {
-    let mut port = V12DryRunPort::default();
+    let mut port = V12DryRunPort {
+        definition: def,
+        executed_steps: Vec::new(),
+    };
     let mut null_port = NullModelPort;
     let mut gate = ModelDispatchGate::forbidden(&mut null_port);
     let mut barrier = EffectBarrierRegistry::default();
@@ -4468,4 +4486,21 @@ fn t_f019_m16_empty_sample_is_not_a_synthetic_row() {
     let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
     assert!(items.is_empty());
     assert!(!ok, "a supplied header alone cannot qualify a replay");
+}
+
+#[test]
+fn t_f019_m16_render_is_not_qualified_without_a_producer() {
+    let def = super::workflows::m16_definition(
+        &json!({"id":"probe","kind":"action","operation":{"id":"demo.data.render","version":1},"contract_profile":{"id":"demo.contract.render","version":1},"scope_key":"selected.exports","inputs":{},"timeout_seconds":5,"max_attempts":1,"retry_policy":"never"}),
+        &json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+    );
+    let mut checks = vec![];
+    assert!(
+        !execute_v1_2_replay_dry_run(&def, &[], &mut checks, &mut 0, &mut vec![]),
+        "{checks:?}"
+    );
+    assert_eq!(
+        checks.first().unwrap().get("reason_code").unwrap(),
+        "CONTRACT_REJECTED"
+    );
 }
