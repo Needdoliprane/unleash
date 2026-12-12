@@ -4,14 +4,22 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T03:35:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T04:31:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `goal/g0036-persistent-confined-ui` (créée depuis `dev@ea3021d1`, `main` intouché)
+- **Branche active** : `dev` (`main` intouché)
 - **SHA Git de départ (`g0036-persistent-confined-ui`)** : `ea3021d1`
-- **SHA Git courant** : `ea3021d1` (+ Lots 1, 2, 3 & gates locales Lot 4 DONE — prêt pour intégration `dev` + CI OCI)
-- **État `git status`** : travaux `g0036` prêts au commit (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `d7879cd9` (+ clôture `HANDOFF.md` / `goal.md` / `current-state.md`)
+- **État `git status`** : propre hors `.claude/worktree/` externe (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0ac. **`2026-12-12T04:31:00+01:00` — `[DONE]` Clôture Mandat 42 (`g0036-persistent-confined-ui`) — CI 100 % Verte (`dev@d7879cd9`), OCI Public `dolicorp/unleash` & Miroir Harbor DEV** :
+     - **Intégration `dev`** : `goal/g0036-persistent-confined-ui` (`3db92183`) fusionnée `--no-ff` dans `dev@d7879cd9`, branche locale supprimée, poussée sur `origin/dev`.
+     - **CI `container-image` (`48920378868`)** : **SUCCESS**, index OCI `linux/amd64` + SBOM + SLSA `mode=max` publié et vérifié par **Docker Scout (`0 Critical / 0 High fixable`, PASS pré-push & post-push)** :
+       - Docker Hub public : `docker.io/dolicorp/unleash:sha-d7879cd9@sha256:fd362265a34b8b221cf62ab6c306f51da50a570e28c166f05750fbd38c3fa26c` (`linux/amd64` manifest `sha256:4d8e7f384069f62e9e61365ced9604e7121867b22c6d8400f47b367b8af17e8e` + attestation `sha256:4455d2a3…`).
+       - Miroir Harbor DEV bit-à-bit (`docker buildx imagetools create`, `4.7s`) : `registry.k8s.home.arpa/dev/unleash:sha-d7879cd9@sha256:fd362265a34b8b221cf62ab6c306f51da50a570e28c166f05750fbd38c3fa26c`.
+     - **CI `.github/workflows/ci.yml` (`48920378947`)** : **5/5 jobs `success`** (`Dossier de conception` `validate.py .` `0 errors`, `Dépendances (cargo-deny)`, `GUI Renderer (React/TypeScript)`, `Rust (ubuntu-latest)` + `Rust (macos-latest)` incluant `cargo test --workspace`, `cargo doc`, binaires de fixture et `0` dérive `ts-rs`).
+     - **Statut `g0036-persistent-confined-ui`** : **`done`** (`4/4` lots implémentés, prouvés en réel et publiés).
 
 0ab. **`2026-12-12T03:35:00+01:00` — `[DONE]` Lot 3 & Qualification locale complète Lot 4 (`g0036-persistent-confined-ui`) — `[EN COURS]` Intégration `dev`, CI OCI `dolicorp/unleash` & miroir Harbor DEV** :
      - **Lot 3 (`[DONE]`)** — `apps/gui-renderer` :
