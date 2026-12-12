@@ -29,7 +29,7 @@ flowchart LR
 | `repeat` | Boucle bornée avec garde de sortie | `body`, `until`, `max_iterations` (`1..=100`) |
 | `fail` | Échec explicite typé | `code`, `message` |
 
-Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Les échéances `budget.max_duration_seconds` et les timeouts individuels d'action `timeout_seconds` sont armés en base (`workflow_timers`, `min(run_deadline, action_timeout)`) et vérifiés transactionnellement à chaque admission, observation et clôture (`RunEvent::DeadlineExceeded`). Une garde de `choice`/`repeat` indéterminée renvoie `GUARD_UNKNOWN`, une boucle `repeat` épuisée renvoie `LOOP_EXHAUSTED`, et toute dérive des sources épinglées avant `StartRun` renvoie `STALE_EVIDENCE` (rafraîchissement d'aperçu avec la nouvelle `expected_preview_digest`).
+Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Le moteur enregistre dans `workflow_timers` la limite du run (`budget.max_duration_seconds`) au démarrage et le délai de chaque action (`timeout_seconds`) à son envoi. Une action ignorée ne raccourcit pas le run. Une garde de `choice`/`repeat` indéterminée renvoie `GUARD_UNKNOWN`, une boucle `repeat` épuisée renvoie `LOOP_EXHAUSTED`. Une empreinte d’aperçu périmée à `StartRun` exige une nouvelle lecture avant confirmation. Le moteur vérifie aussi les fichiers de rapprochement à leur première utilisation.
 
 ### Règle critique sur les pointeurs de projection (`ProjectionPath`)
 
@@ -59,3 +59,19 @@ Pour les payloads complets et prêts à l'emploi, consultez :
 - [`examples/04-workflow-complete-multi-agents/`](../examples/04-workflow-complete-multi-agents/README.md)
 
 ![Atelier Workflows jusqu'à 26 étapes](assets/workflow-26-steps-workbench.png)
+
+La fiche joint l’empreinte de l’aperçu à `StartRun`. Si le serveur répond `STALE_EVIDENCE`, elle relit le run et attend votre confirmation avant tout nouvel envoi.
+
+Un nœud `fail` interrompt sa séquence simulée. La règle de jonction détermine si une branche parallèle en échec fait échouer la simulation.
+
+Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worker et sa réservation sans compter de ligne fictive. Un curseur déjà avancé reste soumis aux contrôles de fin.
+
+« Workers de replay observés » inclut aussi les workers terminés. Le détail de chaque état reste dans la projection du run.
+
+Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
+
+Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration dans la transaction qui refuse une admission, une observation ou une clôture tardive. Sans effet en attente, le run échoue avec `DEADLINE_EXCEEDED`. Un effet incertain bloque le run et conserve sa place et son bail jusqu’à réconciliation.
+
+Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.
+
+Quand une opération tardive déclenche l’expiration, le pilote diffuse l’événement déjà enregistré aux abonnés. Ils peuvent observer le blocage ou la fin du run sans attendre une nouvelle écriture.

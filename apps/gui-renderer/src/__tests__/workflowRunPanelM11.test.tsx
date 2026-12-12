@@ -127,9 +127,12 @@ describe("WorkflowRunPanel Mandat Actif 11 Lot 3.3", () => {
 
     await screen.findByTestId("workflow-run-state");
     expect(screen.queryByText("Workers de replay actifs")).toBeNull();
+    expect(screen.getByText("Workers de replay observés").nextElementSibling?.textContent).toBe(
+      "3",
+    );
   });
 
-  it("counts only non-terminal replay_workers as active", async () => {
+  it("reports all observed workers without labelling queued or ended workers active", async () => {
     const transport = makeTransport(
       [
         makeRunPayload({
@@ -149,7 +152,8 @@ describe("WorkflowRunPanel Mandat Actif 11 Lot 3.3", () => {
     render(<WorkflowRunViewer transport={transport} projectId={PROJECT_ID} runId={RUN_ID} />);
 
     await screen.findByTestId("workflow-run-state");
-    const label = screen.getByText("Workers de replay actifs");
-    expect(label.nextElementSibling?.textContent).toBe("2");
+    expect(screen.queryByText("Workers de replay actifs")).toBeNull();
+    const label = screen.getByText("Workers de replay observés");
+    expect(label.nextElementSibling?.textContent).toBe("4");
   });
 });

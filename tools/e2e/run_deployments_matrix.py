@@ -1013,7 +1013,6 @@ SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 CARGO_TEST_RESULT_RE = re.compile(
     r"test result: ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
 )
-COMPOSE_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 VALID_CONDITION_INDICES = frozenset(range(1, 11))
 
 
@@ -1050,17 +1049,18 @@ def parse_cargo_test_counts(output: str) -> tuple[int, int, int] | None:
 
 
 def evaluate_compose_output(rc: int, out: str, *, min_expected_checks: int = 23) -> tuple[bool, str]:
-    """Require exit 0, zero [FAIL]/FAILED lines, and full N/N passed count >= min_expected_checks."""
+    """Require exit 0, zero [FAIL]/FAILED lines, and exact final local count."""
     if rc != 0:
         return False, f"FAIL (rc={rc})"
     if re.search(r"\[FAIL\]|\bFAILED\b|\bFAIL:", out):
         return False, "FAIL (échec détecté dans la sortie verify_quick_test_pack)"
-    fracs = COMPOSE_FRACTION_RE.findall(out)
-    if not fracs:
-        return False, "FAIL (compteur N/M absent de la sortie verify_quick_test_pack)"
-    passed_cnt, total_cnt = int(fracs[-1][0]), int(fracs[-1][1])
-    if total_cnt < min_expected_checks or passed_cnt != total_cnt:
-        return False, f"FAIL ({passed_cnt}/{total_cnt} contrôles, attendu >={min_expected_checks}/{min_expected_checks})"
+    final = out.strip().splitlines()[-1:] or [""]
+    match = re.fullmatch(r"=== Quick Test Pack \(--env local\) (\d+)/(\d+) PASS ===", final[0])
+    if not match:
+        return False, "FAIL (bilan final du pack local absent)"
+    passed_cnt, total_cnt = map(int, match.groups())
+    if total_cnt != min_expected_checks or passed_cnt != total_cnt:
+        return False, f"FAIL ({passed_cnt}/{total_cnt} contrôles, attendu {min_expected_checks})"
     return True, f"PASS ({passed_cnt}/{total_cnt} contrôles OK)"
 
 
@@ -1071,7 +1071,7 @@ def evaluate_mysql_boundary(
     out_list: str,
     has_fail_closed_mysql: bool,
 ) -> tuple[bool, int, int, int]:
-    """Fail-closed: barrier suite must execute >=1 passing test with 0 failed and 0 ignored."""
+    """Fail-closed: require the named MySQL barrier and >=4 passing tests with 0 failed and 0 ignored."""
     counts = parse_cargo_test_counts(out_barrier) if rc_barrier == 0 else None
     mysql_list_lines = [ln for ln in out_list.splitlines() if ln.strip().endswith(": test")]
     if counts is None:
@@ -1081,7 +1081,8 @@ def evaluate_mysql_boundary(
         rc_barrier == 0
         and rc_list == 0
         and has_fail_closed_mysql
-        and passed_cnt >= 1
+        and passed_cnt >= 4
+        and 't_f002_001_explicit_mysql_does_not_open_sqlite ... ok' in out_barrier
         and failed_cnt == 0
         and ignored_cnt == 0
         and len(mysql_list_lines) >= 1
@@ -1182,7 +1183,7 @@ def check_c5_docker_compose() -> ConditionResult:
         "verify_quick_test_pack.py --env local (Principale, Entreprise A, Entreprise B)",
         passed,
         summary,
-        [f"Sortie `verify_quick_test_pack.py --env local` (exit `{rc}`) : " + (" | ".join(tail[-2:]) if tail else "ok")],
+        [f"Sortie `verify_quick_test_pack.py --env local` (exit `{rc}`) : " + (" | ".join(tail[-2:]) if tail else "aucune sortie")],
     )
 
 
@@ -1288,8 +1289,8 @@ def check_c7_mysql() -> ConditionResult:
             else f"FAIL (barrier_rc={rc_barrier}, passed={barrier_passed}, ignored={barrier_ignored}, mysql_listed={mysql_list_count})"
         ),
         [
-            "`crates/unleash-daemon/src/daemon.rs:811-815` : `StorageBackend::MySql` retourne `DaemonError::StorageBackendUnavailable` avant toute ouverture SQLite (`t_f002_001_explicit_mysql_does_not_open_sqlite` PASS).",
-            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, `0` failed, `{barrier_ignored}` ignored.",
+            "`crates/unleash-daemon/src/daemon.rs:811-815` : `StorageBackend::MySql` retourne `DaemonError::StorageBackendUnavailable` avant toute ouverture SQLite (`t_f002_001_explicit_mysql_does_not_open_sqlite`).",
+            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, `{barrier_ignored}` ignored, exit `{rc_barrier}`.",
             f"`crates/unleash-daemon/src/daemon/mysql_startup.rs` (`#[cfg(all(test, feature = \"mysql\"))]`) : `{mysql_list_count}` tests compilables (`EXT-MYSQL`, non exécutables sans serveur MySQL 8.4 TLS dédié ; statut ADR-21 : proposé hors périmètre runtime V1).",
         ],
     )
@@ -1400,7 +1401,7 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
         "SSE Last-Event-ID + contrats per_event/micro_batch",
         "SSE reprise/ResyncRequired + Cargo.toml clean + worker_missions_v2_batch + sonde AIFM :8443",
         passed,
-        f"PASS (SSE reprise & resync SnapshotLoaded OK; worker_missions_v2_batch {b_cnt} passed; AIFM :8443 {aifm_probe})",
+        f"{'PASS' if passed else 'FAIL'} (SSE reprise & resync SnapshotLoaded OK; worker_missions_v2_batch {b_cnt} passed; AIFM :8443 {aifm_probe})",
         [
             "Zéro dépendance NATS/PostgreSQL dans `unleash-daemon/Cargo.toml` et `unleash-web/Cargo.toml`.",
             f"Flux SSE `/api/v1/events` : reprise par `Last-Event-ID` après reconnexion sans arrêt `unleashd` + resynchronisation automatique `SnapshotLoaded` (`resync_reason={resync_reason_val}`) sur curseur étranger.",

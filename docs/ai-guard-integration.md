@@ -65,6 +65,26 @@ UNLEASH_TEST_AIGUARD_BIN=/chemin/vers/agentsandbox \
 
 ## 4. Mode Worker opt-in Zero-Secret (`ADR-25`)
 
+Le relais C12/C14 compte les octets UTF-8 avant envoi. Le plafond du prompt est de 16 384 pour `generate`, 4 096 pour `judge_jev`, 2 048 pour `rerank` et 4 096 pour `embed` sans documents. Avec documents, `embed` transmet ceux-ci à la place du prompt (plafond C12 du prompt de 32 768 octets). Chaque document est limité à 4 096 octets, avec 8 documents au plus pour `embed` et 32 pour `rerank`.
+
 Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,claim-start,run,resume,pair}`), **aucune clé LLM ni jeton OAuth** ne réside dans le pod worker :
 - les appels modèles passent par le relais mTLS `C14` (`worker-missions.v2`) ;
 - sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
+
+En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec une progression de 0 %, zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
+
+Après un résultat connu du proxy, le journal conserve l’événement final et sa clé jusqu’à l’accusé de réception. La reprise du même Pod peut renvoyer cet événement à C12 sans rappeler le proxy. Une issue incertaine exige toujours une réconciliation.
+
+`resume_after_index` désigne un élément du shard reçu. Dès le décodage, un index supérieur ou égal à sa longueur est refusé.
+
+Pour une page CDR, `X-AIFM-Receipt-SHA256` couvre la réponse JSON. Le manifeste engage séparément les octets PNG décodés. Les deux contrôles doivent réussir.
+
+La réponse `shard-context` doit contenir `resume_after_index`. C12 indique explicitement `null` pour une première exécution. Si le champ manque, le worker refuse le contexte avant de traiter le lot.
+
+Si C12 acquitte un élément mais signale un curseur plus avancé, le worker séquentiel arrête la passe avant l’élément suivant et le rapport final. Réconciliez l’élément déjà invoqué et le curseur côté C12 avant toute reprise.
+
+Si C12 a reçu l’événement final mais que sa confirmation locale échoue, la reprise sur le même journal réémet cet événement avec le même identifiant. Une fois la confirmation enregistrée, une nouvelle ouverture ne publie rien.
+
+Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Un autre Pod sans ce fichier ne peut pas retrouver les compteurs à partir du seul curseur.
+
+Pour reprendre une simulation de shard avec ses compteurs, passez l’état conservé à `execute_batch_shard_with_state`. La variante `execute_batch_shard` repart avec des compteurs nuls. Le test `adr26_m16_reopened_breaker_matches_uninterrupted_shard` compare le suffixe et l’état final après dix points de reprise locale.

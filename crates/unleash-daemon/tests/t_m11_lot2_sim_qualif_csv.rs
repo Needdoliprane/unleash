@@ -149,6 +149,7 @@ async fn import_csv_upload(
                 "sha256": Sha256Digest::from_bytes(csv_bytes).as_prefixed_str()
             },
             "parser_profile": "rfc4180",
+            "schema_ref": json!({"columns": [], "row_id_column":"invoice_id"}).to_string(),
             "max_rows": 10_000
         }),
     );
@@ -874,10 +875,6 @@ async fn t_m11_2_3_csv_row_id_column_preserved_in_mechanical_replay_items() {
                     {
                         "when": { "op": "eq", "path": "/items/fe_inv/value/row_id", "value": "INV-42" },
                         "then": action_node("ok_inv", "demo.data.observe", "demo.contract.observe")
-                    },
-                    {
-                        "when": { "op": "eq", "path": "/items/fe_inv/value/row_id", "value": "dry-run-0" },
-                        "then": action_node("ok_dry", "demo.data.observe", "demo.contract.observe")
                     }
                 ],
                 "otherwise": { "id": "wrong_id", "kind": "fail", "code": "WRONG_ROW_ID", "message": "row_id was overwritten" }
@@ -947,6 +944,7 @@ async fn t_m11_2_3_csv_row_id_column_preserved_in_mechanical_replay_items() {
                 "model_policy": "forbidden",
                 "target": "fixture",
                 "target_ref": "fixture://rowid",
+                "data_revision_id": dr_id,
                 "dry_run": true,
                 "explicit_real_target_confirmed": false,
                 "oracles": ["dry_run"],

@@ -72,7 +72,7 @@ pub const MAX_RELAY_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum size in bytes of a structured non-200 error body (16 KiB).
 const MAX_RELAY_ERROR_BYTES: usize = 16 * 1024;
 
-/// Maximum prompt length in Unicode characters (`1..=32768`).
+/// `OpenAPI` character ceiling. The C12/C14 byte limit depends on the capability.
 pub const MAX_RELAY_PROMPT_CHARS: usize = 32_768;
 
 /// Maximum number of documents for `rerank` capability (`1..=32`).
@@ -149,9 +149,9 @@ pub struct AifmLlmRelayRequest {
     pub step_id: String,
     /// Closed inference capability (`generate`, `embed`, `rerank`, `judge_jev`).
     pub capability: LlmRelayCapability,
-    /// Prompt text (`1..=32768` chars, redacted from `Debug` output).
+    /// Prompt text subject to per-capability UTF-8 byte limits, redacted from `Debug`.
     pub prompt: String,
-    /// Optional documents list (`1..=32` strings of `1..=4096` chars; required for `rerank`).
+    /// Documents (up to 8 for `embed`, 32 for `rerank`, 4096 UTF-8 bytes each).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<Vec<String>>,
     /// Maximum generation output tokens (`1..=8192`; required for `generate` and `judge_jev`).
@@ -269,10 +269,17 @@ impl AifmLlmRelayRequest {
                 reason: String::from("step_id must match ^[a-z0-9][a-z0-9._-]{0,63}$"),
             });
         }
-        let prompt_len = self.prompt.chars().count();
-        if prompt_len == 0 || prompt_len > MAX_RELAY_PROMPT_CHARS {
+        // C12 checks UTF-8 bytes. C14 embeds the prompt only when no texts were supplied.
+        let max_prompt_bytes = match self.capability {
+            LlmRelayCapability::Generate => 16_384,
+            LlmRelayCapability::JudgeJev => 4_096,
+            LlmRelayCapability::Rerank => 2_048,
+            LlmRelayCapability::Embed if self.documents.is_none() => 4_096,
+            LlmRelayCapability::Embed => 32_768,
+        };
+        if self.prompt.is_empty() || self.prompt.len() > max_prompt_bytes {
             return Err(AifmRelayError::InvalidRequest {
-                reason: String::from("prompt length outside 1..=32768 characters"),
+                reason: format!("prompt must contain 1..={max_prompt_bytes} UTF-8 bytes"),
             });
         }
         if let Some(ref provider) = self.provider_id
@@ -303,18 +310,24 @@ impl AifmLlmRelayRequest {
         }
         match &self.documents {
             Some(docs) => {
-                if docs.is_empty() || docs.len() > MAX_RELAY_DOCUMENTS {
+                let max_docs = if self.capability == LlmRelayCapability::Embed {
+                    8
+                } else {
+                    MAX_RELAY_DOCUMENTS
+                };
+                if docs.is_empty() || docs.len() > max_docs {
                     return Err(AifmRelayError::InvalidRequest {
-                        reason: String::from("documents count outside 1..=32"),
+                        reason: format!("documents count outside 1..={max_docs}"),
                     });
                 }
                 for doc in docs {
-                    let doc_len = doc.chars().count();
-                    if doc_len == 0 || doc_len > MAX_RELAY_DOCUMENT_CHARS {
+                    let too_long = match self.capability {
+                        LlmRelayCapability::Embed | LlmRelayCapability::Rerank => doc.len() > 4_096,
+                        _ => doc.chars().count() > MAX_RELAY_DOCUMENT_CHARS,
+                    };
+                    if doc.is_empty() || too_long {
                         return Err(AifmRelayError::InvalidRequest {
-                            reason: String::from(
-                                "document entry length outside 1..=4096 characters",
-                            ),
+                            reason: String::from("document empty or over capability limit"),
                         });
                     }
                 }
@@ -1592,6 +1605,50 @@ mod tests {
             zero_bytes.validate(),
             Err(AifmRelayError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn relay_matches_c14_utf8_input_limits() {
+        use LlmRelayCapability::{Embed, Generate, JudgeJev, Rerank};
+        let check = |capability, prompt: String, documents| {
+            AifmLlmRelayRequest::new(
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+                String::from("step-1"),
+                capability,
+                prompt,
+                documents,
+                Some(32),
+                None,
+                true,
+            )
+        };
+        for (capability, bytes) in [
+            (Generate, 16_384),
+            (JudgeJev, 4_096),
+            (Rerank, 2_048),
+            (Embed, 4_096),
+        ] {
+            let docs = (capability == Rerank).then(|| vec![String::from("document")]);
+            let text = "é".repeat(bytes / 2);
+            assert!(check(capability, text.clone(), docs.clone()).is_ok());
+            assert!(matches!(
+                check(capability, text + "a", docs),
+                Err(AifmRelayError::InvalidRequest { .. })
+            ));
+        }
+        for (capability, count) in [(Embed, 8), (Rerank, 32)] {
+            let send = |size, n| {
+                check(
+                    capability,
+                    String::from("q"),
+                    Some(vec!["é".repeat(size); n]),
+                )
+            };
+            assert!(send(2_048, count).is_ok());
+            assert!(send(2_049, 1).is_err());
+            assert!(send(1, count + 1).is_err());
+        }
     }
 
     #[test]

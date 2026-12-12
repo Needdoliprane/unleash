@@ -373,7 +373,7 @@ fn prepare_start(
         )?;
         if expected_preview != actual_preview {
             return Err(StoreError::ContractViolation {
-                reason: None,
+                reason: Some(unleash_protocol::ReasonCode::StaleEvidence),
                 message: format!(
                     "expected_preview_digest ({expected_preview}) diverge de l'aperçu préparé du run ({actual_preview})"
                 ),
@@ -654,20 +654,8 @@ fn record_mechanical_start(
             now.as_i64(),
         ],
     )?;
-    // For a non-loop mechanical step, arm `step_timeout` at `min(run_deadline, action_timeout)`
-    // so an action with a shorter budget than the run expires on its own timeout.
-    // For a `for_each` loop, `action.timeout_seconds` applies per item rather than across
-    // all iterations, so the loop step itself is bounded by `run_deadline` (`due`).
-    let step_due = if mech.has_for_each {
-        due
-    } else {
-        match mech.timeout_seconds {
-            Some(action_secs) => deadline(now, start.entry.max_duration_seconds.min(action_secs))?,
-            None => due,
-        }
-    };
     arm_timer(tx, config, id, None, "run_deadline", due)?;
-    arm_timer(tx, config, id, Some(step_id), "step_timeout", step_due)?;
+    arm_timer(tx, config, id, Some(step_id), "step_timeout", due)?;
     run_event(
         "NodeActivated",
         envelope,
@@ -783,7 +771,7 @@ fn run_event(
     })
 }
 
-fn deadline(now: TimestampMs, seconds: u32) -> Result<i64, StoreError> {
+pub(crate) fn deadline(now: TimestampMs, seconds: u32) -> Result<i64, StoreError> {
     now.as_i64()
         .checked_add(i64::from(seconds) * 1000)
         .ok_or_else(|| invalid("workflow deadline outside the storage range"))

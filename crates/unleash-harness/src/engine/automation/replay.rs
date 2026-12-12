@@ -1097,8 +1097,8 @@ enum ExecutionFrame {
         nested_suffix: String,
     },
     AfterBatch {
+        input_digest: Sha256Digest,
         summary: BatchSummary,
-        batch_key_digest: Sha256Digest,
         is_composite_after: bool,
         nested_suffix: String,
     },
@@ -1129,13 +1129,13 @@ impl ExecutionFrame {
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
             },
             Self::AfterBatch {
+                input_digest,
                 summary,
-                batch_key_digest,
                 is_composite_after,
                 nested_suffix,
             } => Self::AfterBatch {
+                input_digest: *input_digest,
                 summary: summary.clone(),
-                batch_key_digest: *batch_key_digest,
                 is_composite_after: *is_composite_after,
                 nested_suffix: format!("{nested_suffix}{suffix_part}"),
             },
@@ -1152,10 +1152,10 @@ impl ExecutionFrame {
                 ..
             } => format!("{wf_id}:{leaf_id}:{item_digest}:{occurrence}{nested_suffix}"),
             Self::AfterBatch {
-                batch_key_digest,
+                input_digest,
                 nested_suffix,
                 ..
-            } => format!("{wf_id}:{leaf_id}:batch:{batch_key_digest}{nested_suffix}"),
+            } => format!("{wf_id}:{leaf_id}:batch:{input_digest}{nested_suffix}"),
         }
     }
 }
@@ -1552,10 +1552,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 ..
             } => format!("@parent:{item_digest}:{occurrence}{nested_suffix}"),
             ExecutionFrame::AfterBatch {
-                summary,
+                input_digest,
                 nested_suffix,
                 ..
-            } => format!("@after:{}{nested_suffix}", summary.item_results_digest),
+            } => format!("@after:{input_digest}{nested_suffix}"),
         };
 
         let item_meta = prepare_for_each_item_meta(&loop_items)?;
@@ -1613,7 +1613,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let start_index = ctx.batch_idx * ctx.batch_size;
         let end_exclusive = start_index + chunk.len();
         let mut batch_digests = Vec::with_capacity(chunk.len());
-        let mut batch_input_digests = Vec::with_capacity(chunk.len());
+        let mut inputs = Vec::new();
 
         for (offset, (item, (item_digest, occ))) in chunk.iter().zip(meta_chunk.iter()).enumerate()
         {
@@ -1637,7 +1637,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             };
             let step_res = self.execute_node(ctx.fe.body(), &item_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
-            let step_out = step_res?;
+            step_res?;
             self.action_port.on_for_each_item_completed(
                 ctx.loop_id,
                 item_index,
@@ -1647,11 +1647,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             if ctx.is_top_level {
                 self.total_completed = self.total_completed.saturating_add(1);
             }
-            batch_input_digests.push(canonical_jcs_digest(&(item_index, item))?);
-            batch_digests.push(canonical_jcs_digest(&(item_index, item, &step_out))?);
+            if ctx.fe.after_batch().is_some() {
+                inputs.push(canonical_jcs_digest(&(item_index, item))?);
+            }
+            batch_digests.push(item_result_digest(item_index, item, &self.results)?);
         }
 
-        let batch_key_digest = canonical_jcs_digest(&batch_input_digests)?;
         let summary = BatchSummary {
             start_index,
             end_exclusive,
@@ -1674,8 +1675,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }),
             );
             let after_frame = ExecutionFrame::AfterBatch {
+                input_digest: canonical_jcs_digest(&inputs)?,
                 summary: summary.clone(),
-                batch_key_digest,
                 is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
                 nested_suffix: ctx.parent_nested_suffix.to_owned(),
             };
@@ -2511,4 +2512,48 @@ fn parse_minor_i128(raw: &str, col: &str) -> Result<i128, AutomationError> {
         .map_err(|_| AutomationError::InputInvalid {
             message: format!("montant entier invalide `{raw}` dans la colonne `{col}`"),
         })
+}
+
+fn item_result_digest(
+    index: usize,
+    item: &Value,
+    results: &BTreeMap<String, Value>,
+) -> Result<Sha256Digest, AutomationError> {
+    canonical_jcs_digest(&(index, item, results))
+}
+
+#[test]
+fn t_f019_m16_item_digest_binds_observed_output() {
+    let digest = |value| {
+        item_result_digest(
+            0,
+            &serde_json::json!({"row_id":"a"}),
+            &BTreeMap::from([(
+                "probe".to_owned(),
+                serde_json::json!({"status":"succeeded","outputs":{"value":value}}),
+            )]),
+        )
+        .unwrap()
+    };
+    assert_ne!(digest(1), digest(2));
+    assert_eq!(digest(1), digest(1));
+    let input_digest = Sha256Digest::from_bytes(b"same input");
+    let key = |result| {
+        ExecutionFrame::AfterBatch {
+            input_digest,
+            summary: BatchSummary {
+                start_index: 0,
+                end_exclusive: 1,
+                completed_count: 1,
+                is_last: true,
+                item_results_digest: digest(result),
+            },
+            is_composite_after: false,
+            nested_suffix: String::new(),
+        }
+        .with_repeat_iter(2)
+        .item_barrier_key("wf", "hook")
+    };
+    assert_eq!(key(1), format!("wf:hook:batch:{input_digest}@r2"));
+    assert_eq!(key(1), key(2));
 }

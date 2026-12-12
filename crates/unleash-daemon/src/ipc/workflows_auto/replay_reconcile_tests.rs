@@ -87,9 +87,6 @@ fn reconciliation_bench_with_guard(
         "content_hash",
     );
     let profile_hash = Sha256Digest::from_bytes(b"rfc4180");
-    let right_digest = Sha256Digest::from_bytes(b"id,qty,currency\ninvoice-a,3,EUR\n");
-    let mut pinned_project_sources = BTreeMap::new();
-    pinned_project_sources.insert("right.csv".to_owned(), right_digest);
     state.automation = Some(unleash_store::MechanicalAutomationInputs {
         automation_version_id: "fixture.reconciliation:v1".to_owned(),
         data_revision_id: "repaired-left".to_owned(),
@@ -99,8 +96,6 @@ fn reconciliation_bench_with_guard(
         parser_profile_hash: profile_hash,
         row_count: 1,
         data_bytes: left,
-        row_id_column: Some("id".to_owned()),
-        pinned_project_sources,
     });
     (bench, state, active)
 }
@@ -324,12 +319,45 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
 fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
     let (bench, state, active) = reconciliation_bench("f019-reconciliation-missing-source");
     std::fs::remove_file(bench.dir.path().join("csv-sources/right.csv")).unwrap();
+    assert_reconciliation_input_failure(&bench, &state, &active, "AUTOMATION_INPUT_INVALID");
+}
+
+#[test]
+fn t_f019_m16_followup_right_source_changed_before_dispatch() {
+    let (mut bench, state, active) = reconciliation_bench("m16-source-change");
+    let unchanged = RunId::from_u128(0xD019_1502);
+    bench.prepare_run(unchanged, None);
+    std::fs::write(
+        bench.dir.path().join("csv-sources/right.csv"),
+        b"id,qty,currency\ninvoice-a,2,EUR\n",
+    )
+    .unwrap();
+    let changed = RunId::from_u128(0xD019_1503);
+    bench.prepare_run(changed, None);
+    let preview = |run| {
+        bench
+            .runtime
+            .store
+            .get_run_snapshot(run, bench.project, None)
+            .unwrap()
+            .value
+            .preview_digest
+    };
+    assert_eq!(preview(state.run_id), preview(unchanged));
+    assert_ne!(preview(state.run_id), preview(changed));
+    assert_reconciliation_input_failure(&bench, &state, &active, "STALE_EVIDENCE");
+}
+
+fn assert_reconciliation_input_failure(
+    bench: &DriverTestBench,
+    state: &MechanicalReplayState,
+    active: &unleash_store::ActiveMechanicalReservation,
+    expected: &str,
+) {
     let (tx, mut rx) = mpsc::channel(16);
-    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    let outcome = run_blocking_ast_replay(&bench.runtime, state, active, &tx);
     while rx.try_recv().is_ok() {}
-    assert!(
-        matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "AUTOMATION_INPUT_INVALID")
-    );
+    assert!(matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == expected));
     let after = bench
         .runtime
         .store
@@ -433,3 +461,63 @@ fn t_m11_2_3_reconcile_rejects_modified_right_source_after_pinning() {
 }
 
 include!("replay_demo_truth_tests.rs");
+
+#[test]
+fn t_f019_m16_followup_business_id() {
+    use unleash_harness::engine::automation::csv::CsvSchema;
+    use unleash_store::automations::{AutomationDataContent, ImportAutomationDataRequest};
+    let (bench, state, _active) = reconciliation_bench("m16-stable-row-id");
+    let store = &bench.runtime.store;
+    let project = bench.project;
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO source_bindings VALUES ('billing',?1,'file','left.csv','active',1,0)",
+                [project.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let schema = CsvSchema {
+        columns: vec![],
+        row_id_column: Some("id".into()),
+    };
+    let bytes = canonicalize_to_vec(&schema).unwrap();
+    let input = state.automation.as_ref().unwrap();
+    let req = ImportAutomationDataRequest {
+        command_id: CommandId::from_u128(0xd019_3030),
+        request_id: RequestId::from_u128(0xd019_3031),
+        actor_id: bench.caller.actor_id.clone(),
+        authority_generation: store.active_authority_generation().unwrap(),
+        data_revision_id: input.data_revision_id.clone(),
+        source_binding_id: "billing".into(),
+        parent_data_revision_id: None,
+        correction_provenance_ref: None,
+        schema_hash: Sha256Digest::from_bytes(&bytes),
+        parser_profile_hash: input.parser_profile_hash,
+        content: AutomationDataContent::ExistingLiveObject {
+            content_hash: input.data_content_hash,
+        },
+        row_count: 1,
+    };
+    for replayed in [false, true] {
+        assert_eq!(
+            store
+                .import_automation_data_with_schema(req.clone(), Some(bytes.clone()))
+                .unwrap()
+                .replayed,
+            replayed
+        );
+    }
+    assert!(matches!(
+        store.import_automation_data(req.clone()),
+        Err(unleash_store::StoreError::IdempotencyConflict { .. })
+    ));
+    let def = ast::decode(&serde_json::to_vec(&state.workflow_json).unwrap()).unwrap();
+    let items = build_items_for_replay(store, &state, &def).unwrap();
+    assert_eq!(items.first().unwrap().get("row_id").unwrap(), "invoice-a");
+    store
+        .tombstone_object_references(req.schema_hash, "test")
+        .unwrap();
+    assert!(build_items_for_replay(store, &state, &def).is_err());
+}

@@ -3711,6 +3711,7 @@ fn t_auto03_semicolon_and_comma_replay_rows_produce_identical_dry_run_and_bounds
             requested_model_policy: ModelPolicy::Forbidden,
             expected_compiled_digest: None,
             sample_data: EvaluationSampleData::ReplayRowsProfiled {
+                schema: None,
                 rows_csv: comma_csv.into_bytes(),
                 profile: CsvParseProfile {
                     separator: CsvSeparator::Comma,
@@ -3730,6 +3731,7 @@ fn t_auto03_semicolon_and_comma_replay_rows_produce_identical_dry_run_and_bounds
             requested_model_policy: ModelPolicy::Forbidden,
             expected_compiled_digest: None,
             sample_data: EvaluationSampleData::ReplayRowsProfiled {
+                schema: None,
                 rows_csv: semi_csv.into_bytes(),
                 profile: CsvParseProfile {
                     separator: CsvSeparator::Semicolon,

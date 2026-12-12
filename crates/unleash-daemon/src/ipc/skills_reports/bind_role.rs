@@ -455,6 +455,8 @@ struct BindRunPlan {
     scope_manifest_hash: Sha256Digest,
     #[expect(dead_code, reason = "Désérialisation stricte du plan engagé")]
     scopes: BTreeMap<String, BindExecutionScope>,
+    #[serde(default, rename = "reconciliation_sources")]
+    _reconciliation_sources: BTreeMap<String, Sha256Digest>,
     bindings: BTreeMap<String, BindRunBinding>,
 }
 

@@ -217,8 +217,6 @@ pub(crate) struct RunAutomationPlan {
     pub driver_manifest_hash: Sha256Digest,
     pub contract_manifest_hash: Sha256Digest,
     pub data_content_hash: Sha256Digest,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pinned_project_sources: BTreeMap<String, Sha256Digest>,
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +232,7 @@ pub(crate) struct ResolvedAutomationRun {
 }
 
 impl ResolvedAutomationRun {
-    fn to_plan(&self, pinned_project_sources: BTreeMap<String, Sha256Digest>) -> RunAutomationPlan {
+    fn to_plan(&self) -> RunAutomationPlan {
         RunAutomationPlan {
             automation_version_id: self.automation_version_id.clone(),
             data_revision_id: self.data_revision_id.clone(),
@@ -243,7 +241,6 @@ impl ResolvedAutomationRun {
             driver_manifest_hash: self.driver_manifest_hash,
             contract_manifest_hash: self.contract_manifest_hash,
             data_content_hash: self.data_content_hash,
-            pinned_project_sources,
         }
     }
 }
@@ -259,6 +256,8 @@ pub(crate) struct RunPlan {
     pub scope_manifest_hash: Sha256Digest,
     scopes: BTreeMap<String, ExecutionScope>,
     bindings: BTreeMap<String, RunBinding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reconciliation_sources: BTreeMap<String, Sha256Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<RunAutomationPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,7 +279,7 @@ pub(crate) fn resolve(
     conn: &Connection,
     config: &StoreConfig,
     source: &PlanSource<'_>,
-) -> Result<RunPlan, StoreError> {
+) -> Result<(RunPlan, BTreeMap<String, String>), StoreError> {
     let definition_hash = workflow_hash(conn, source.workflow_version_id, false)?;
     let scope_id = source.mission_id.to_string();
     require_reference(
@@ -320,7 +319,7 @@ pub(crate) fn resolve(
     ) {
         return Err(invalid("unsupported published workflow definition"));
     }
-    verify_task_coordinates(&workflow, &scopes)?;
+    let sources = resolve_node_inputs(&workflow, &scopes)?;
     let resolve_version = |kind: &str, reference: &VersionRef| match &catalogue {
         Some(catalogue) => catalogue.resolve_version(conn, source.project_id, kind, reference),
         None => registry_version(conn, source.project_id, kind, reference),
@@ -343,12 +342,7 @@ pub(crate) fn resolve(
         };
         bindings.insert(id, binding);
     }
-    let pinned_project_sources = if source.automation.is_some() {
-        pin_reconcile_right_sources(conn, source.project_id, &workflow.body)?
-    } else {
-        BTreeMap::new()
-    };
-    Ok(RunPlan {
+    let plan = RunPlan {
         schema_version: 1,
         workflow_version_id: source.workflow_version_id.to_owned(),
         definition_hash,
@@ -357,99 +351,18 @@ pub(crate) fn resolve(
         scope_manifest_hash: source.scope_manifest_hash,
         scopes: scopes.scopes,
         bindings,
-        automation: source
-            .automation
-            .map(|auto| auto.to_plan(pinned_project_sources)),
+        automation: source.automation.map(ResolvedAutomationRun::to_plan),
         inputs: source.inputs.cloned(),
-    })
-}
-
-fn pin_reconcile_right_sources(
-    conn: &Connection,
-    project_id: ProjectId,
-    body: &Value,
-) -> Result<BTreeMap<String, Sha256Digest>, StoreError> {
-    let mut right_paths = Vec::new();
-    let mut pending = vec![body];
-    while let Some(node) = pending.pop() {
-        if node.get("kind").and_then(Value::as_str) == Some("action")
-            && node
-                .get("operation")
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_str)
-                == Some("demo.data.reconcile")
-            && let Some(inputs) = node.get("inputs").and_then(Value::as_object)
-        {
-            let left = inputs.get("left_source").and_then(Value::as_str);
-            let right = inputs.get("right_source").and_then(Value::as_str);
-            if let Some(r) = right
-                && left != Some(r)
-                && !right_paths.iter().any(|existing: &String| existing == r)
-            {
-                right_paths.push(r.to_owned());
-            }
-        }
-        push_workflow_children(&mut pending, node);
-    }
-    if right_paths.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let root_opt: Option<String> = conn
-        .query_row(
-            "SELECT primary_root_path FROM projects WHERE project_id = ?1",
-            [project_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(root_str) = root_opt.filter(|s| !s.trim().is_empty()) else {
-        return Err(invalid(
-            "racine projet requise pour épingler les sources CSV secondaires",
-        ));
+        reconciliation_sources: BTreeMap::new(),
     };
-    let root_canon = std::fs::canonicalize(&root_str)
-        .map_err(|_| invalid("racine projet inaccessible pour épingler les sources CSV"))?;
-    let mut pinned = BTreeMap::new();
-    for rel in right_paths {
-        let rel_path = std::path::Path::new(&rel);
-        if rel_path.is_absolute()
-            || rel_path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
-                )
-            })
-        {
-            return Err(invalid(
-                "chemin de source CSV secondaire hors périmètre projet",
-            ));
-        }
-        let target_canon = std::fs::canonicalize(root_canon.join(rel_path)).map_err(|_| {
-            invalid("source CSV secondaire introuvable pour épinglage avant StartRun")
-        })?;
-        if !target_canon.starts_with(&root_canon) {
-            return Err(invalid(
-                "source CSV secondaire hors périmètre projet (lien symbolique refusé)",
-            ));
-        }
-        let meta = std::fs::metadata(&target_canon)
-            .map_err(|_| invalid("métadonnées source CSV secondaire inaccessibles"))?;
-        if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
-            return Err(invalid(
-                "source CSV secondaire invalide ou supérieure à 10 Mio",
-            ));
-        }
-        let bytes = std::fs::read(&target_canon)
-            .map_err(|_| invalid("lecture source CSV secondaire impossible"))?;
-        pinned.insert(rel, Sha256Digest::from_bytes(&bytes));
-    }
-    Ok(pinned)
+    Ok((plan, sources))
 }
 
-fn verify_task_coordinates(
+fn resolve_node_inputs(
     workflow: &Definition,
     scopes: &MissionScopes,
-) -> Result<(), StoreError> {
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut sources = BTreeMap::new();
     let mut pending = vec![&workflow.body];
     while let Some(node) = pending.pop() {
         if node.get("kind").and_then(Value::as_str) == Some("task") {
@@ -467,9 +380,45 @@ fn verify_task_coordinates(
                 ));
             }
         }
+        if node.get("kind").and_then(Value::as_str) == Some("action")
+            && node.pointer("/operation/id").and_then(Value::as_str) == Some("demo.data.reconcile")
+            && node.pointer("/operation/version").and_then(Value::as_u64) == Some(1)
+            && node.pointer("/contract_profile/id").and_then(Value::as_str)
+                == Some("demo.contract.reconciliation")
+            && node
+                .pointer("/contract_profile/version")
+                .and_then(Value::as_u64)
+                == Some(1)
+        {
+            let literal = |key: &str| {
+                node.get("inputs")
+                    .and_then(|i| i.get(key))
+                    .filter(|v| v.get("source").and_then(Value::as_str) == Some("literal"))
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("reconciliation requires literal CSV sources"))
+            };
+            let right = literal("right_source")?;
+            if right != literal("left_source")? {
+                let id = node
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("missing reconciliation id"))?;
+                if !node
+                    .get("scope_key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| scopes.scopes.contains_key(k))
+                    || sources.insert(id.to_owned(), right.to_owned()).is_some()
+                {
+                    return Err(invalid(
+                        "ambiguous reconciliation identity or undeclared scope",
+                    ));
+                }
+            }
+        }
         push_workflow_children(&mut pending, node);
     }
-    Ok(())
+    Ok(sources)
 }
 
 pub(crate) fn resolve_role(
@@ -1639,7 +1588,6 @@ pub(crate) struct EntryMechanicalReplay {
     pub item_count: u64,
     pub has_for_each: bool,
     pub scope_ids: Vec<String>,
-    pub timeout_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -2079,34 +2027,14 @@ impl RunPlan {
             None => (self.definition_hash, 0_u64),
         };
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
-        let timeout_seconds = min_action_timeout_seconds(body);
         Ok(EntryMechanicalReplay {
             node_id,
             data_digest,
             item_count,
             has_for_each,
             scope_ids,
-            timeout_seconds,
         })
     }
-}
-
-fn min_action_timeout_seconds(root: &Value) -> Option<u32> {
-    let mut best: Option<u32> = None;
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.get("kind").and_then(Value::as_str) == Some("action")
-            && let Some(secs) = node
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0)
-        {
-            best = Some(best.map_or(secs, |cur| cur.min(secs)));
-        }
-        push_workflow_children(&mut pending, node);
-    }
-    best
 }
 
 fn ast_contains_task_node(root: &Value) -> bool {
@@ -2669,6 +2597,31 @@ mod tests {
     use serde_json::{Value, json};
     use unleash_domain::ModelPolicy;
     use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
+
+    #[test]
+    fn t_f010_m16_followup_observe_is_not_a_csv_source() {
+        let workflow = super::Definition {
+            schema_version: "unleash.workflow.v1.2".into(),
+            bindings: super::BTreeMap::new(),
+            body: json!({
+                "kind": "action", "id": "validate_semantic", "scope_key": "implementation",
+                "operation": {"id": "demo.data.reconcile", "version": 1},
+                "contract_profile": {"id": "demo.contract.observe", "version": 1},
+                "inputs": {"command": {"source": "literal", "value": "rustc --crate-type lib src/lib.rs"}}
+            }),
+        };
+        let scopes = super::MissionScopes {
+            schema_version: 1,
+            mission_id: super::MissionId::from_u128(10),
+            mission_revision: super::Revision::new(1),
+            scopes: super::BTreeMap::new(),
+        };
+        assert!(
+            super::resolve_node_inputs(&workflow, &scopes)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     // T-F005-001 / T-F007-007 — le binding consomme le contrat du skill R7 engagé.
     #[test]

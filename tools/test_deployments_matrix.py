@@ -49,7 +49,7 @@ class DeploymentsMatrixHonestyTests(unittest.TestCase):
         self.assertEqual(self.mtx.main(["--only", "1,foo"]), 2)
 
     def test_04_docker_compose_partial_1_of_23_never_passes(self) -> None:
-        passed, summary = self.mtx.evaluate_compose_output(0, "Summary: 1/23 PASS\n")
+        passed, summary = self.mtx.evaluate_compose_output(0, "=== Quick Test Pack (--env local) 1/23 PASS ===\n")
         self.assertFalse(passed, f"1/23 must NEVER pass: {summary}")
         self.assertNotIn("PASS", summary)
         self.assertIn("1/23", summary)
@@ -58,7 +58,7 @@ class DeploymentsMatrixHonestyTests(unittest.TestCase):
         self.assertFalse(passed2, f"22/23 with [FAIL] must NEVER pass: {summary2}")
 
     def test_05_docker_compose_full_23_of_23_passes_with_observed_counts(self) -> None:
-        passed, summary = self.mtx.evaluate_compose_output(0, "ALL CHECKS OK: 23/23 PASS\n")
+        passed, summary = self.mtx.evaluate_compose_output(0, "=== Quick Test Pack (--env local) 23/23 PASS ===\n")
         self.assertTrue(passed, summary)
         self.assertIn("23/23", summary)
 
@@ -77,7 +77,12 @@ class DeploymentsMatrixHonestyTests(unittest.TestCase):
         passed_ok, passed_cnt2, ignored_cnt2, _ = self.mtx.evaluate_mysql_boundary(
             0, out_ok, 0, out_list, True
         )
-        self.assertTrue(passed_ok)
+        self.assertFalse(passed_ok, "the named MySQL test is missing")
+        named = "test t_f002_001_explicit_mysql_does_not_open_sqlite ... ok\n" + out_ok
+        for trace, expected in [(named, True), (named.replace("4 passed", "1 passed"), False),
+                                (named.replace("0 ignored", "1 ignored"), False)]:
+            with self.subTest(trace=trace):
+                self.assertEqual(self.mtx.evaluate_mysql_boundary(0, trace, 0, out_list, True)[0], expected)
         self.assertEqual(passed_cnt2, 4)
         self.assertEqual(ignored_cnt2, 0)
 

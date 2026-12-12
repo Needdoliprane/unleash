@@ -574,7 +574,7 @@ async fn t_m11_1_2_transactional_run_deadline_999_ok_1000_and_1001_rejected() {
 }
 
 #[tokio::test]
-async fn t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expires_at_5001ms() {
+async fn t_m11_1_2_action_timeout_5000ms_in_60000ms_run_expires_5000ms_after_dispatch() {
     let t0 = 1_850_000_000_000_i64;
     let (data, pid, run_id, run_rev, start_seq) =
         prepare_run_store_on_disk("act5s", 60, 5, 30).await;
@@ -602,16 +602,17 @@ async fn t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expi
             timers,
             vec![
                 ("run_deadline".to_owned(), t0 + 60_000),
-                ("step_timeout".to_owned(), t0 + 5_000),
+                ("step_timeout".to_owned(), t0 + 60_000),
             ],
-            "step_timeout MUST be armed at min(run_deadline, action_timeout) = t0 + 5_000"
+            "An action not yet dispatched must not shorten the whole run"
         );
 
         let (commit, state) = admit_and_start_replay(&store, run_id);
         let lease_id = commit.lease.lease_id;
         let fence = commit.lease.fence;
+        clock.set(t0 + 1_000);
         let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = store
-            .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            .begin_timed_replay_action(BeginMechanicalActionRequest {
                 definition_node_id: Some("obs".to_owned()),
                 run_id,
                 step_id: state.step_id,
@@ -622,13 +623,18 @@ async fn t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expi
                 scope_key: "selected.exports".to_owned(),
                 provider_idempotency_key: "m11:5001".to_owned(),
                 payload_hash: Sha256Digest::from_bytes(b"ok"),
-            })
-            .expect("admit at t0")
+            }, Some(5))
+            .expect("admit at t0 + 1000ms")
         else {
             panic!("expected Dispatched");
         };
 
-        clock.set(t0 + 5_001);
+        let due: i64 = store.read_snapshot(move |conn, _| Ok(conn.query_row(
+            "SELECT due_at_ms FROM workflow_timers WHERE run_id=?1 AND timer_kind='action_timeout' AND state='armed'",
+            [run_id.to_string()], |r| r.get(0),
+        )?)).expect("armed action");
+        assert_eq!(due, t0 + 6_000);
+        clock.set(due + 1);
         let err = store
             .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
                 action_id,
@@ -641,8 +647,9 @@ async fn t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expi
             .expect_err("observed_success at 5_001ms MUST be refused on 5_000ms action timeout");
         assert!(err.to_string().contains("échéance"), "got: {err}");
         let after = store.inspect_mechanical_replay_state(run_id).expect("after");
-        assert_ne!(after.run_state, "succeeded");
-        assert_ne!(after.run_state, "running");
+        assert_eq!(after.run_state, "blocked");
+        assert_eq!(after.worker.state, "reconciling");
+        assert_eq!(after.actions.first().expect("action").state, "outcome_unknown");
     })
     .await
     .expect("join");

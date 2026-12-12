@@ -4608,7 +4608,7 @@ async fn t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_mis
         assert_eq!(failed["counters"]["tool_calls"], 0);
     }
 
-    // 3. Part B: Crash after local stage="executed" (report_published=false) recovers idempotently with 0 extra Tool Proxy calls!
+    // 3. Part B: Crash after local stage="executed" (terminal publication pending) recovers idempotently with 0 extra Tool Proxy calls!
     let recover_attempt = next_v4();
     register_mission(
         &server,
@@ -4639,11 +4639,15 @@ async fn t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_mis
             "execution_id": "exec-m11-001",
             "replayed": false,
             "reconcilable": false,
-            "claim_id": next_v4().hyphenated().to_string(),
-            "done_event_seq": 2,
-            "done_step_id": "step_notify",
-            "summary": { "ok": true },
-            "report_published": false
+            "terminal_publication": ["m11-pending-event", WorkerEventRequest::new(
+                mission_id, recover_attempt, 2, WorkerEventKind::RunCompleted,
+                String::from("step_notify"), String::from("executed"), 100, None,
+                Some(std::collections::BTreeMap::from([
+                    ("steps_completed".to_owned(), 1), ("steps_total".to_owned(), 1),
+                    ("llm_calls".to_owned(), 0), ("artifacts_deposited".to_owned(), 0),
+                    ("tool_calls".to_owned(), 1),
+                ])),
+            ).unwrap()]
         }))
         .unwrap(),
     )
@@ -4676,7 +4680,7 @@ async fn t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_mis
         now_unix_secs,
     )
     .await
-    .expect("stage=executed with report_published=false must republish missing final report");
+    .expect("stage=executed with terminal publication pending must republish missing final report");
     assert_eq!(recovered.status, "executed");
     assert_eq!(recovered.external_effects_executed, 1);
     assert_eq!(

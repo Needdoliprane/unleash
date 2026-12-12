@@ -88,13 +88,8 @@ function runDetails(value: unknown, target: RunTarget | null) {
         ];
       })
     : [];
-  const TERMINAL_WORKER_STATES = new Set(["ended", "failed", "fenced"]);
   const replayWorkersCount = Array.isArray(fields.replay_workers)
-    ? fields.replay_workers.filter((entry) => {
-        const worker = asOptionalRecord(entry);
-        const workerState = typeof worker?.state === "string" ? worker.state : "";
-        return !TERMINAL_WORKER_STATES.has(workerState);
-      }).length
+    ? fields.replay_workers.length
     : 0;
   const previewDigest =
     typeof fields.preview_digest === "string" && fields.preview_digest.length > 0
@@ -130,7 +125,7 @@ type StartFeedback =
   | { kind: "observing"; previousRevision: number }
   | { kind: "retryable"; command: GuiCommandInput }
   | { kind: "conflict" | "refreshing" }
-  | { kind: "stale"; staleDigest: string | null }
+  | { kind: "stale" }
   | { kind: "refused"; explanation: string | null };
 
 function ObservedCsvReports({ snapshot }: { snapshot: Record<string, unknown> }) {
@@ -404,11 +399,11 @@ function RunDetail({
         const reasonCode = "reason_code" in error ? error.reason_code : null;
         const retryClass = "retry_class" in error ? error.retry_class : null;
         if (
-          code === "StaleEvidence" ||
-          reasonCode === "STALE_EVIDENCE" ||
-          (retryClass === "after_refresh" && code !== "RevisionConflict")
+          code === "ContractViolation" &&
+          reasonCode === "STALE_EVIDENCE" &&
+          retryClass === "after_refresh"
         ) {
-          setFeedback({ kind: "stale", staleDigest: verified.previewDigest });
+          setFeedback({ kind: "stale" });
           refresh();
           return;
         }
@@ -515,7 +510,7 @@ function RunDetail({
             ) : null}
             {detail.replayWorkersCount > 0 ? (
               <>
-                <dt>Workers de replay actifs</dt>
+                <dt>Workers de replay observés</dt>
                 <dd>{String(detail.replayWorkersCount)}</dd>
               </>
             ) : null}
@@ -700,7 +695,7 @@ function RunDetail({
             { label: "Usage", value: detail.purpose },
             { label: "Révision", value: String(detail.revision) },
             { label: "Étapes suivies", value: String(detail.forEachCursors.length) },
-            { label: "Workers de replay actifs", value: String(detail.replayWorkersCount) },
+            { label: "Workers de replay observés", value: String(detail.replayWorkersCount) },
           ]}
           rawData={detail.snapshot}
         />

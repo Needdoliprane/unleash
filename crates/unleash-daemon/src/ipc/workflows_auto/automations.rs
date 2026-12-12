@@ -14,7 +14,7 @@ use unleash_harness::ast::{self, Join, Node, NodeKind};
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
 use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
-    CsvParseProfile, MAX_CSV_ROWS, import_csv_revision,
+    AutomationDataRevision, CsvParseProfile, CsvSchema, MAX_CSV_ROWS, import_csv_revision,
 };
 use unleash_harness::engine::automation::evaluator::{
     AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
@@ -2041,8 +2041,15 @@ fn resolve_eval_mode_and_policy(
 }
 
 struct LoadedEvalDataSample {
+    schema: Option<CsvSchema>,
     bytes: Vec<u8>,
     profile: CsvParseProfile,
+}
+
+impl LoadedEvalDataSample {
+    fn parse(&self) -> Result<AutomationDataRevision, AutomationError> {
+        import_csv_revision(&self.bytes, &self.profile, self.schema.as_ref(), 1, None)
+    }
 }
 
 async fn load_eval_project_and_data(
@@ -2089,7 +2096,15 @@ async fn load_eval_project_and_data(
                 }
             })?;
         let bytes = store_ref.read_verified_object_bytes(dr.content_hash)?;
-        Ok((project, Some(LoadedEvalDataSample { bytes, profile })))
+        let schema = super::data::retained_csv_schema(&store_ref, &dr_id)?;
+        Ok((
+            project,
+            Some(LoadedEvalDataSample {
+                schema,
+                bytes,
+                profile,
+            }),
+        ))
     })
     .await
     .map_err(|_| internal_ipc_error("Lecture contexte évaluation interrompue", Some(cid)))?
@@ -2650,9 +2665,7 @@ fn build_q20_sample_and_claims(
             )
         }
         GuidedTemplateId::ReplayRows => {
-            if let Err(err) =
-                import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None)
-            {
+            if let Err(err) = sample_dr.parse() {
                 extra_checks.push(json!({
                     "check_id": "data_revision_csv",
                     "status": "fail",
@@ -2664,15 +2677,14 @@ fn build_q20_sample_and_claims(
                 EvaluationSampleData::ReplayRowsProfiled {
                     rows_csv: sample_dr.bytes.clone(),
                     profile: sample_dr.profile.clone(),
+                    schema: sample_dr.schema.clone(),
                 },
                 None,
                 true,
             )
         }
         _ => {
-            if let Err(err) =
-                import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None)
-            {
+            if let Err(err) = sample_dr.parse() {
                 extra_checks.push(json!({
                     "check_id": "data_revision_csv",
                     "status": "fail",
@@ -2708,34 +2720,23 @@ fn validate_oracles_for_q20(
     None
 }
 
-#[derive(Default)]
-struct V12DryRunPort {
-    node_operations: std::collections::BTreeMap<String, String>,
+struct V12DryRunPort<'a> {
+    definition: &'a ast::Definition,
     executed_steps: Vec<(String, bool)>,
 }
 
-impl V12DryRunPort {
-    fn for_definition(def: &ast::Definition) -> Self {
-        let mut node_operations = std::collections::BTreeMap::new();
-        for node in def.body().walk() {
-            if let NodeKind::Action(action) = node.kind() {
-                node_operations.insert(
-                    node.id().as_str().to_owned(),
-                    action.operation().id.as_str().to_owned(),
-                );
-            }
-        }
-        Self {
-            node_operations,
-            executed_steps: Vec::new(),
-        }
-    }
-}
-
-impl ReplayActionPort for V12DryRunPort {
+impl ReplayActionPort for V12DryRunPort<'_> {
     fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
-        if let Some(op) = self.node_operations.get(leaf_id) {
-            super::replay_driver::validate_builtin_replay_action_implementation(op)?;
+        if let Some(node) = self
+            .definition
+            .body()
+            .walk()
+            .find(|node| node.id().as_str() == leaf_id)
+            && let NodeKind::Action(action) = node.kind()
+        {
+            super::replay_driver::validate_builtin_replay_action_implementation(
+                action.operation().id.as_str(),
+            )?;
         }
         Ok(())
     }
@@ -2942,7 +2943,7 @@ fn extract_v1_2_sample_items(
     let Some(sample_dr) = sample_dr else {
         return (Vec::new(), true);
     };
-    let Ok(rev) = import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None) else {
+    let Ok(rev) = sample_dr.parse() else {
         checks.push(json!({ "check_id": "data_revision_csv", "status": "fail" }));
         return (Vec::new(), false);
     };
@@ -2963,7 +2964,10 @@ fn execute_v1_2_replay_dry_run(
     denied_attempts: &mut u64,
     executed_steps: &mut Vec<(String, bool)>,
 ) -> bool {
-    let mut port = V12DryRunPort::for_definition(def);
+    let mut port = V12DryRunPort {
+        definition: def,
+        executed_steps: Vec::new(),
+    };
     let mut null_port = NullModelPort;
     let mut gate = ModelDispatchGate::forbidden(&mut null_port);
     let mut barrier = EffectBarrierRegistry::default();
@@ -4514,4 +4518,59 @@ fn normalize_supported_modes(
         }
     }
     Ok(out)
+}
+
+#[test]
+fn t_f019_m16_empty_sample_is_not_a_synthetic_row() {
+    let sample = LoadedEvalDataSample {
+        schema: None,
+        bytes: b"id,name\n".to_vec(),
+        profile: CsvParseProfile::default(),
+    };
+    let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
+    assert!(items.is_empty());
+    assert!(ok);
+    for expected in [0, 1] {
+        let def = super::workflows::m16_definition(
+            &super::workflows::m16_batch_body(),
+            &json!({"op":"eq","path":"/results/rows/outputs/item_count","value":expected}),
+        );
+        let mut steps = Vec::new();
+        let qualified =
+            execute_v1_2_replay_dry_run(&def, &items, true, &mut vec![], &mut 0, &mut steps);
+        assert!(steps.is_empty());
+        assert_eq!(qualified, expected == 0);
+    }
+}
+
+#[test]
+fn t_f019_m16_render_is_not_qualified_without_a_producer() {
+    let def = super::workflows::m16_definition(
+        &json!({"id":"probe","kind":"action","operation":{"id":"demo.data.render","version":1},"contract_profile":{"id":"demo.contract.render","version":1},"scope_key":"selected.exports","inputs":{},"timeout_seconds":5,"max_attempts":1,"retry_policy":"never"}),
+        &json!({"op":"eq","path":"/results/probe/status","value":"succeeded"}),
+    );
+    let mut checks = vec![];
+    assert!(
+        !execute_v1_2_replay_dry_run(&def, &[], false, &mut checks, &mut 0, &mut vec![]),
+        "{checks:?}"
+    );
+    assert_eq!(
+        checks.first().unwrap().get("reason_code").unwrap(),
+        "CONTRACT_REJECTED"
+    );
+}
+
+#[test]
+fn t_f019_m16_followup_sample_uses_business_id() {
+    let sample = LoadedEvalDataSample {
+        bytes: b"id,qty\ninvoice-a,2\n".to_vec(),
+        profile: CsvParseProfile::default(),
+        schema: Some(CsvSchema {
+            columns: vec![],
+            row_id_column: Some("id".into()),
+        }),
+    };
+    let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
+    assert!(ok);
+    assert_eq!(items.first().unwrap().get("row_id").unwrap(), "invoice-a");
 }

@@ -170,6 +170,14 @@ pub fn local_data_fingerprint(
     }))
 }
 
+fn ledger_position(path: &Path) -> Result<Option<crate::backup::SnapshotLineage>, StoreError> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "daemon_state")? {
+        return Ok(None);
+    }
+    crate::backup::read_snapshot_lineage(&db).map(Some)
+}
+
 /// Produit un instantané à chaud cohérent de `local_data_root` vers `persist_root` et promeut
 /// atomiquement le lien symbolique `current`.
 ///
@@ -195,15 +203,14 @@ pub fn sync_live_snapshot(
     }
     fs::create_dir_all(persist_root)?;
 
-    let lock_path = persist_root.join(".publish.lock");
-    let lock_file = File::options()
+    // La rétention supprime les générations incomplètes. Sérialiser toute la copie pour ce seul volume.
+    let lock = File::options()
         .create(true)
         .truncate(false)
-        .read(true)
         .write(true)
-        .open(&lock_path)?;
-    lock_file.lock()?;
-
+        .open(persist_root.join(".publish.lock"))?;
+    lock.lock()?;
+    let mut published = false;
     let created_at_ms = current_unix_ms();
     let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -215,28 +222,6 @@ pub fn sync_live_snapshot(
         let dst_db_path = generation_dir.join(AUTHORITY_DB_FILENAME);
         let sqlite_user_version = backup_sqlite_online(&src_db_path, &dst_db_path)?;
 
-        // Monotonie atomique sous verrou : un ancien producteur (époque/séquence inférieure) ne peut
-        // jamais écraser une génération déjà publiée par un producteur plus récent.
-        if let Some(current_target) = resolve_current_symlink(persist_root, &mut Vec::new()) {
-            let existing_db = current_target.join(AUTHORITY_DB_FILENAME);
-            if existing_db.is_file() {
-                let existing_conn =
-                    Connection::open_with_flags(&existing_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let candidate_conn =
-                    Connection::open_with_flags(&dst_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                if let (Ok(existing_lineage), Ok(candidate_lineage)) = (
-                    crate::backup::read_snapshot_lineage(&existing_conn),
-                    crate::backup::read_snapshot_lineage(&candidate_conn),
-                ) {
-                    crate::backup::ensure_monotonic_snapshot(
-                        &existing_lineage,
-                        &candidate_lineage,
-                        true,
-                    )?;
-                }
-            }
-        }
-
         let (db_sha256, db_bytes) = hash_and_sync_file(&dst_db_path)?;
         set_path_permissions(&dst_db_path, 0o600)?;
 
@@ -246,6 +231,33 @@ pub fn sync_live_snapshot(
             copy_dir_durable(&src_artifacts, &dst_artifacts)?;
         }
 
+        let mut rejections = Vec::new();
+        let mut current = resolve_current_symlink(persist_root, &mut rejections);
+        if !rejections.is_empty() {
+            return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
+        }
+        if let Some(dir) = &current
+            && generation_digest(dir)?.is_none()
+        {
+            // Après un repli, comparer au même snapshot intègre que l’hydratation.
+            current = scan_persist_inventory(persist_root)?
+                .generations_newest_first
+                .into_iter()
+                .find(|path| verify_generation_dir(path).is_ok());
+            if current.is_none() {
+                return Err(StoreError::RestoreIncomplete(
+                    "aucune génération valide".into(),
+                ));
+            }
+        }
+        if let Some(current) = current
+            && let Some(previous) = ledger_position(&current.join(AUTHORITY_DB_FILENAME))?
+        {
+            let candidate = ledger_position(&dst_db_path)?.ok_or_else(|| {
+                StoreError::RestoreIncomplete("instantané candidat sans lignée".to_owned())
+            })?;
+            crate::backup::ensure_monotonic_snapshot(&previous, &candidate, true)?;
+        }
         let marker = PersistSnapshotMarker {
             schema_version: SNAPSHOT_MARKER_SCHEMA_VERSION.to_owned(),
             generation_name: generation_name.clone(),
@@ -261,6 +273,8 @@ pub fn sync_live_snapshot(
         sync_dir(&generation_dir)?;
 
         swap_current_symlink_atomic(persist_root, &generation_name)?;
+        published = true;
+        sync_dir(persist_root)?;
 
         let pruned_generations = prune_old_generations(
             persist_root,
@@ -277,7 +291,7 @@ pub fn sync_live_snapshot(
         })
     })();
 
-    if sync_result.is_err() {
+    if sync_result.is_err() && !published {
         let _ = fs::remove_dir_all(&generation_dir);
     }
     sync_result
@@ -514,32 +528,31 @@ fn resolve_current_symlink(persist_root: &Path, rejections: &mut Vec<String>) ->
     Some(resolved)
 }
 
-fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
-    let marker_path = gen_dir.join(COMPLETE_MARKER_NAME);
-    let marker_raw = fs::read(&marker_path)
-        .map_err(|err| format!("marqueur {COMPLETE_MARKER_NAME} illisible ({err})"))?;
-    let marker: PersistSnapshotMarker = serde_json::from_slice(&marker_raw)
-        .map_err(|err| format!("marqueur {COMPLETE_MARKER_NAME} invalide ({err})"))?;
+fn generation_digest(dir: &Path) -> Result<Option<String>, StoreError> {
+    let marker_path = dir.join(COMPLETE_MARKER_NAME);
+    let db_path = dir.join(AUTHORITY_DB_FILENAME);
+    if !marker_path.try_exists()? || !db_path.try_exists()? {
+        return Ok(None);
+    }
+    let Ok(marker) = serde_json::from_slice::<PersistSnapshotMarker>(&fs::read(marker_path)?)
+    else {
+        return Ok(None);
+    };
     if marker.schema_version != SNAPSHOT_MARKER_SCHEMA_VERSION {
-        return Err(format!(
-            "schema_version inattendue dans {COMPLETE_MARKER_NAME} : {}",
-            marker.schema_version
-        ));
+        return Ok(None);
     }
-    let db_path = gen_dir.join(AUTHORITY_DB_FILENAME);
-    if !db_path.is_file() {
-        return Err(format!("{AUTHORITY_DB_FILENAME} absent"));
-    }
-    let (actual_sha256, actual_bytes) =
-        hash_file(&db_path).map_err(|err| format!("calcul SHA-256 impossible ({err})"))?;
-    if actual_bytes != marker.db_bytes || actual_sha256 != marker.db_sha256 {
-        return Err(format!(
-            "empreinte divergente (attendu {} / {} B, lu {} / {} B)",
-            marker.db_sha256, marker.db_bytes, actual_sha256, actual_bytes
-        ));
-    }
-    verify_sqlite_file_integrity(&db_path, true)?;
-    Ok(actual_sha256)
+    let (digest, bytes) = hash_file(&db_path)?;
+    Ok((digest == marker.db_sha256 && bytes == marker.db_bytes).then_some(digest))
+}
+
+fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
+    let digest = generation_digest(gen_dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!("{COMPLETE_MARKER_NAME} ou base absent, invalide ou empreinte divergente")
+        })?;
+    verify_sqlite_file_integrity(&gen_dir.join(AUTHORITY_DB_FILENAME), true)?;
+    Ok(digest)
 }
 
 fn verify_legacy_dir(dir: &Path) -> Result<String, String> {
@@ -722,7 +735,6 @@ fn swap_current_symlink_atomic(persist_root: &Path, target_name: &str) -> Result
     }
     std::os::unix::fs::symlink(target_name, &tmp_link)?;
     fs::rename(&tmp_link, &final_link)?;
-    sync_dir(persist_root)?;
     Ok(())
 }
 
@@ -885,4 +897,90 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+#[test]
+fn t_f002_m16_current_never_moves_back_within_a_stream() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let db = Connection::open(source.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+        INSERT INTO daemon_state VALUES(1,'authority','stream',3);
+        CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
+    )
+    .unwrap();
+    let publish = || sync_live_snapshot(source.path(), dest.path(), 3);
+    publish().unwrap();
+    let current = || fs::read_link(dest.path().join("current")).unwrap();
+    let first = current();
+    db.execute_batch("UPDATE events SET sequence=19").unwrap();
+    assert!(publish().is_err());
+    assert_eq!(current(), first);
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=2;UPDATE events SET sequence=21")
+        .unwrap();
+    assert!(publish().is_err());
+    assert_eq!(current(), first);
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=3")
+        .unwrap();
+    for target in [AUTHORITY_DB_FILENAME, COMPLETE_MARKER_NAME] {
+        publish().unwrap();
+        assert_ne!(current(), first);
+        fs::write(dest.path().join(current()).join(target), b"broken").unwrap();
+        let local = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            hydrate_from_persist_root(dest.path(), local.path()).unwrap(),
+            HydrationOutcome::Restored {
+                source_kind: HydrationSourceKind::CompleteGenerationFallback,
+                ..
+            }
+        ));
+        sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
+        verify_generation_dir(&dest.path().join(current())).unwrap();
+    }
+}
+
+#[test]
+fn t_f002_m16_racing_snapshots_keep_the_highest_position_and_lineage() {
+    let source = |seq: i64, stream: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+        db.execute_batch("CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+                          CREATE TABLE events(sequence INTEGER);").unwrap();
+        db.execute("INSERT INTO daemon_state VALUES(1, 'a', ?1, 4)", [stream])
+            .unwrap();
+        db.execute("INSERT INTO events VALUES(?1)", [seq]).unwrap();
+        dir
+    };
+    let dest = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let earlier = source(5, "stream");
+    let later = source(6, "stream");
+    let publish = |root: &Path| {
+        barrier.wait();
+        sync_live_snapshot(root, dest.path(), 2)
+    };
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| publish(earlier.path()));
+        let newer = scope.spawn(|| publish(later.path()));
+        newer.join().unwrap().unwrap();
+        assert!(matches!(
+            older.join().unwrap(),
+            Ok(_) | Err(StoreError::StaleFence { .. })
+        ));
+    });
+    let current = dest.path().join(CURRENT_LINK_NAME);
+    let selected = fs::read_link(&current).unwrap();
+    assert!(matches!(
+        sync_live_snapshot(source(7, "other").path(), dest.path(), 2),
+        Err(StoreError::StaleFence { .. })
+    ));
+    assert_eq!(fs::read_link(&current).unwrap(), selected);
+    let recovered = tempfile::tempdir().unwrap();
+    hydrate_from_persist_root(dest.path(), recovered.path()).unwrap();
+    let latest = ledger_position(&recovered.path().join(AUTHORITY_DB_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.daemon_epoch, latest.last_event_sequence), (4, 6));
+    assert_eq!(latest.stream_id, "stream");
 }

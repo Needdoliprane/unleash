@@ -19,7 +19,7 @@ use unleash_domain::{
     Sha256Digest, StepId, StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
-use unleash_harness::engine::automation::csv::{CsvSchema, import_csv_revision};
+use unleash_harness::engine::automation::csv::import_csv_revision;
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
     ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
@@ -754,10 +754,15 @@ async fn execute_replay_body(
     };
 
     match outcome {
+        BlockingReplayOutcome::Expired(cursor) => {
+            runtime.publish_cursor(cursor, 4).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+        }
         BlockingReplayOutcome::Completed {
             done,
             detail,
-            for_each_entered,
+            skipped_loop,
         } => {
             complete_run_and_notify(
                 runtime,
@@ -766,7 +771,7 @@ async fn execute_replay_body(
                 &active,
                 done,
                 detail,
-                !for_each_entered,
+                skipped_loop,
             )
             .await;
         }
@@ -790,10 +795,11 @@ async fn execute_replay_body(
 }
 
 enum BlockingReplayOutcome {
+    Expired(EventCursor),
     Completed {
+        skipped_loop: bool,
         done: GuardTruth,
         detail: Option<String>,
-        for_each_entered: bool,
     },
     Interrupted {
         pause_requested: bool,
@@ -829,7 +835,7 @@ fn run_blocking_ast_replay(
             };
         }
     };
-    let items = match build_items_for_replay(state, &definition) {
+    let items = match build_items_for_replay(&runtime.store, state, &definition) {
         Ok(items) => items,
         Err(msg) => {
             return BlockingReplayOutcome::Failed {
@@ -853,7 +859,7 @@ fn run_blocking_ast_replay(
     };
     let caps = builtin_replay_capabilities();
 
-    match execute_mechanical_replay_with_inputs(
+    let result = execute_mechanical_replay_with_inputs(
         &definition,
         &items,
         state.pinned_inputs.as_ref(),
@@ -862,11 +868,15 @@ fn run_blocking_ast_replay(
         &mut gate,
         &mut barrier,
         &caps,
-    ) {
+    );
+    if let Some(cursor) = port.expiration {
+        return BlockingReplayOutcome::Expired(cursor);
+    }
+    match result {
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::True,
             detail: None,
-            for_each_entered: port.for_each_entered,
         },
         Err(_) if port.interrupted => BlockingReplayOutcome::Interrupted {
             pause_requested: port.pause_requested,
@@ -878,14 +888,14 @@ fn run_blocking_ast_replay(
             }
         }
         Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::False,
             detail: Some(reason),
-            for_each_entered: port.for_each_entered,
         },
         Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::Unknown,
             detail: Some(reason),
-            for_each_entered: port.for_each_entered,
         },
         Err(err) => BlockingReplayOutcome::Failed {
             code: err.reason_code().to_owned(),
@@ -909,6 +919,7 @@ fn find_first_for_each_items_path(node: &ast::Node) -> Option<&str> {
 }
 
 fn build_items_for_replay(
+    store: &UnleashStore,
     state: &MechanicalReplayState,
     definition: &Definition,
 ) -> Result<Vec<Value>, String> {
@@ -916,10 +927,8 @@ fn build_items_for_replay(
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
         let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
             .ok_or_else(|| "profil CSV de la révision de données inconnu".to_owned())?;
-        let schema = auto.row_id_column.as_ref().map(|col| CsvSchema {
-            columns: Vec::new(),
-            row_id_column: Some(col.clone()),
-        });
+        let schema = super::data::retained_csv_schema(store, &auto.data_revision_id)
+            .map_err(|e| e.to_string())?;
         let rev = import_csv_revision(&auto.data_bytes, &profile, schema.as_ref(), 1, None)
             .map_err(|err| err.to_string())?;
         return Ok(rev
@@ -998,8 +1007,8 @@ struct DurableReplayPort<'a> {
     worker_id: ReplayWorkerId,
     lease_id: LeaseId,
     fence: Fence,
-    top_for_each_id: Option<String>,
-    for_each_entered: bool,
+    visited_loop: bool,
+    loop_ids: Vec<String>,
     next_cursor_index: u64,
     batch_start_index: u64,
     project_id: ProjectId,
@@ -1007,10 +1016,12 @@ struct DurableReplayPort<'a> {
     reconciliation_nodes: BTreeMap<String, ActionNode>,
     observed_outputs: HashMap<String, Value>,
     node_operations: BTreeMap<String, String>,
+    node_timeouts: BTreeMap<String, u64>,
     node_scopes: BTreeMap<String, String>,
     confirmed_keys: HashSet<String>,
     abandoned_keys: HashSet<String>,
     ev_tx: &'a mpsc::Sender<EventCursor>,
+    expiration: Option<EventCursor>,
     interrupted: bool,
     pause_requested: bool,
 }
@@ -1024,17 +1035,22 @@ impl<'a> DurableReplayPort<'a> {
         ev_tx: &'a mpsc::Sender<EventCursor>,
     ) -> Self {
         let mut node_operations = BTreeMap::new();
+        let mut node_timeouts = BTreeMap::new();
         let mut reconciliation_nodes = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
-        let mut top_for_each_id = None;
+        let mut loop_ids = Vec::new();
         for node in definition.body().walk() {
-            if top_for_each_id.is_none() && matches!(node.kind(), NodeKind::ForEach(_)) {
-                top_for_each_id = Some(node.id().as_str().to_owned());
+            if matches!(node.kind(), NodeKind::ForEach(_)) {
+                loop_ids.push(node.id().as_str().to_owned());
             }
             if let NodeKind::Action(action) = node.kind() {
                 if action.operation().id.as_str() == "demo.data.reconcile" {
                     reconciliation_nodes.insert(node.id().as_str().to_owned(), action.clone());
                 }
+                node_timeouts.insert(
+                    node.id().as_str().to_owned(),
+                    action.timeout_seconds().get(),
+                );
                 node_operations.insert(
                     node.id().as_str().to_owned(),
                     action.operation().id.as_str().to_owned(),
@@ -1077,8 +1093,8 @@ impl<'a> DurableReplayPort<'a> {
             worker_id: state.worker.replay_worker_id,
             lease_id: active.lease_id,
             fence: active.fence,
-            top_for_each_id,
-            for_each_entered: next_cursor_index > 0 || batch_start_index > 0,
+            visited_loop: false,
+            loop_ids,
             next_cursor_index,
             batch_start_index,
             project_id: state.project_id,
@@ -1095,10 +1111,12 @@ impl<'a> DurableReplayPort<'a> {
                 })
                 .collect(),
             node_operations,
+            node_timeouts,
             node_scopes,
             confirmed_keys,
             abandoned_keys,
             ev_tx,
+            expiration: None,
             interrupted: false,
             pause_requested: false,
         }
@@ -1110,6 +1128,10 @@ impl<'a> DurableReplayPort<'a> {
     ) -> Result<T, AutomationError> {
         match res {
             Ok(v) => Ok(v),
+            Err(err @ StoreError::ReplayExpired { cursor }) => {
+                self.expiration = Some(cursor);
+                Err(map_store_err_to_automation(err))
+            }
             Err(err) => {
                 self.checkpoint_poll()?;
                 Err(map_store_err_to_automation(err))
@@ -1124,6 +1146,7 @@ impl<'a> DurableReplayPort<'a> {
     ) -> Result<EventCursor, AutomationError> {
         match res {
             Ok(cursor) => Ok(cursor),
+            Err(StoreError::ReplayExpired { .. }) => self.check_interrupted_on_err(res),
             Err(err) => {
                 tracing::error!(
                     run_id = %self.run_id,
@@ -1189,7 +1212,10 @@ impl<'a> DurableReplayPort<'a> {
             provider_idempotency_key: effect_key.to_owned(),
             payload_hash: Sha256Digest::from_bytes(payload_bytes),
         };
-        let res = self.runtime.store.begin_mechanical_replay_action(req);
+        let res = self
+            .runtime
+            .store
+            .begin_timed_replay_action(req, self.node_timeouts.get(leaf_id).copied());
         self.check_interrupted_on_err(res)
     }
 }
@@ -1207,6 +1233,10 @@ pub(super) fn validate_builtin_replay_action_implementation(
 }
 
 impl ReplayActionPort for DurableReplayPort<'_> {
+    fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
+        self.visited_loop |= self.loop_ids.iter().any(|id| id == node_id);
+    }
+
     fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
         if let Some(operation) = self.node_operations.get(leaf_id) {
             validate_builtin_replay_action_implementation(operation)?;
@@ -1348,14 +1378,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         batch_size: usize,
         has_after_batch: bool,
     ) -> Result<(), AutomationError> {
-        if self
-            .top_for_each_id
-            .as_deref()
-            .is_some_and(|top| top != loop_id)
-        {
+        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
             return Ok(());
         }
-        self.for_each_entered = true;
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
         if idx_u64 < self.next_cursor_index {
             return Ok(());
@@ -1436,14 +1461,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         loop_id: &str,
         batch: &BatchSummary,
     ) -> Result<(), AutomationError> {
-        if self
-            .top_for_each_id
-            .as_deref()
-            .is_some_and(|top| top != loop_id)
-        {
+        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
             return Ok(());
         }
-        self.for_each_entered = true;
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
         if end_exclusive <= self.batch_start_index {
             return Ok(());
@@ -1487,7 +1507,7 @@ async fn complete_run_and_notify(
     active: &unleash_store::ActiveMechanicalReservation,
     done: GuardTruth,
     detail: Option<String>,
-    allow_unactivated_for_each: bool,
+    skipped_loop: bool,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
@@ -1502,12 +1522,12 @@ async fn complete_run_and_notify(
             fence,
             done,
             detail.as_deref(),
-            allow_unactivated_for_each,
+            skipped_loop,
         )
     })
     .await;
     match res {
-        Ok(Ok(cursor)) => {
+        Ok(Ok(cursor) | Err(StoreError::ReplayExpired { cursor })) => {
             runtime.publish_cursor(cursor, 4).await;
             stream_notify(runtime.stream_id).notify_waiters();
             runtime.wake_scheduler();
@@ -1955,6 +1975,11 @@ mod tests {
             run_id: RunId,
             inputs: Option<serde_json::Map<String, Value>>,
         ) -> Revision {
+            self.prepare_run(run_id, inputs);
+            self.start_prepared(run_id)
+        }
+
+        fn prepare_run(&mut self, run_id: RunId, inputs: Option<serde_json::Map<String, Value>>) {
             let create_seq = self.alloc_seq();
             let mut create_body = json!({
                 "mission_id": self.mission,
@@ -1977,11 +2002,15 @@ mod tests {
                 "CreateRun",
                 create_body,
             );
-            self.runtime
-                .store
-                .create_prepared_workflow_run(create_env, self.caller.clone())
-                .unwrap();
+            super::super::prepare_run_with_sources(
+                &self.runtime.store,
+                create_env,
+                self.caller.clone(),
+            )
+            .unwrap();
+        }
 
+        fn start_prepared(&mut self, run_id: RunId) -> Revision {
             let start_seq = self.alloc_seq();
             let start_env = self.make_env(
                 start_seq,
@@ -2205,6 +2234,36 @@ mod tests {
             .inspect_mechanical_replay_state(run_p)
             .unwrap();
         assert_eq!(done_p.run_state, "succeeded");
+    }
+
+    #[test]
+    fn t_f005_m16_stale_preview_requires_refresh() {
+        let mut bench = DriverTestBench::new("m16-preview");
+        let run = RunId::from_u128(0xD005_8002);
+        bench.prepare_run(run, None);
+        let seq = bench.alloc_seq();
+        let cmd = bench.make_env(
+            seq,
+            run.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({"expected_preview_digest":Sha256Digest::from_bytes(b"stale")}),
+        );
+        let err = bench
+            .runtime
+            .store
+            .start_prepared_workflow_run(cmd, bench.caller.clone())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.reason_code(),
+            Some(unleash_protocol::ReasonCode::StaleEvidence)
+        );
+        assert_eq!(
+            err.retry_class(),
+            unleash_protocol::RetryClass::AfterRefresh
+        );
+        bench.start_prepared(run);
     }
 
     #[test]

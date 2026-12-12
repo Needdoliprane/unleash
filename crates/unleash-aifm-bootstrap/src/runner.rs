@@ -41,7 +41,8 @@ use crate::journal::{
 };
 use crate::v2::{
     BatchItemOutcome, BatchShardItem, BatchShardReport, ItemDisposition, WorkerBatchReportReceipt,
-    WorkerBatchReportRequest, WorkerItemCommitRequest, WorkerShardContextRequest,
+    WorkerBatchReportRequest, WorkerItemCommitReceipt, WorkerItemCommitRequest,
+    WorkerShardContextRequest,
 };
 use crate::wire::{
     AppliedWorkflowReport, ERR_REVIEW_REPORT_CONFLICT, ERR_REVIEW_REPORT_NOT_RECORDED, MissionKind,
@@ -2848,94 +2849,20 @@ pub async fn run_worker_resume_with_options(
     }
 
     let _resume_lock = acquire_lock_blocking(&resume_journal_path).await?;
-    if let Some(mut prev) =
+    if let Some(prev) =
         load_resume_dispatch_state(&resume_journal_path, cfg.mission_id(), cfg.attempt_id())?
     {
-        if matches!(
-            prev.stage,
-            ResumeDispatchStage::Executed | ResumeDispatchStage::NotExecuted
-        ) && !prev.report_published
-        {
-            let claim_id = prev.claim_id.as_deref().unwrap_or(prev.pod_uid.as_str());
-            let done_seq = prev.done_event_seq.unwrap_or(2);
-            let done_step_id = prev
-                .done_step_id
-                .clone()
-                .unwrap_or_else(|| String::from("tool_proxy_execute"));
-            let (event_kind, status_str, progress_pct, steps_completed, external_effects_executed) =
-                match prev.stage {
-                    ResumeDispatchStage::Executed => (
-                        WorkerEventKind::RunCompleted,
-                        "executed",
-                        100_u8,
-                        1_u64,
-                        1_u64,
-                    ),
-                    _ => (
-                        WorkerEventKind::RunFailed,
-                        "not_executed",
-                        0_u8,
-                        0_u64,
-                        0_u64,
-                    ),
-                };
-            let done_event = WorkerEventRequest::new(
-                cfg.mission_id(),
-                cfg.attempt_id(),
-                done_seq,
-                event_kind,
-                done_step_id,
-                String::from(status_str),
-                progress_pct,
-                None,
-                Some(counters_map(&[
-                    ("steps_completed", steps_completed),
-                    ("steps_total", 1),
-                    ("llm_calls", 0),
-                    ("artifacts_deposited", 0),
-                    ("tool_calls", external_effects_executed),
-                ])),
-            )?;
-            let ev2_idem = derive_v2_idempotency_key(
-                "event",
-                cfg.mission_id(),
-                cfg.attempt_id(),
-                &[claim_id.as_bytes(), &done_seq.to_be_bytes()],
-            );
-            let _ev2 = pre_http_client
-                .publish_event(&ev2_idem, &done_event)
-                .await?;
-            prev.report_published = true;
-            save_resume_dispatch_state(&resume_journal_path, &prev)?;
-            return Ok(WorkerResumeOutcome {
-                schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
-                status: String::from(status_str),
-                mission_id: cfg.mission_id(),
-                attempt_id: cfg.attempt_id(),
-                pod_uid: prev.pod_uid,
-                claim_start: None,
-                checkpoint_state: CheckpointState::WaitingHumanApproval,
-                checkpoint_digest: prev.checkpoint_digest,
-                approval_request_id: prev.approval_request_id,
-                approval_resolution: None,
-                action_id: prev.action_id.and_then(|s| Uuid::parse_str(&s).ok()),
-                action_canonical_digest: prev.action_canonical_digest,
-                connector_id: prev.connector_id,
-                external_effects_executed,
-                outcome: prev.outcome,
-                execution_id: prev.execution_id,
-                replayed: prev.replayed,
-                reconcilable: prev.reconcilable,
-                summary: prev.summary,
-                rejection_code: prev.rejection_code,
-            });
-        }
-        return Err(BootstrapError::UncertainStartState {
-            stage: prev.stage.as_str().to_owned(),
-            reason: String::from(
-                "reprise Pod 2 déjà engagée ou terminée pour cette tentative ; aucun réenvoi Tool Proxy autorisé",
-            ),
-        });
+        return republish_terminal(
+            prev,
+            |saved| save_resume_dispatch_state(&resume_journal_path, saved),
+            &pod_uid,
+            options
+                .checkpoint_digest
+                .as_deref()
+                .or(cfg.checkpoint_digest()),
+            async |key, event| pre_http_client.publish_event(key, event).await.map(|_| ()),
+        )
+        .await;
     }
 
     let saved_ckpt = load_checkpoint_state(&checkpoint_journal_path, cfg.mission_id())?;
@@ -2993,6 +2920,7 @@ pub async fn run_worker_resume_with_options(
                 pod_uid: pod_uid.clone(),
                 checkpoint_digest: expected_checkpoint_digest.clone(),
                 stage: ResumeDispatchStage::DeniedOrRevoked,
+                terminal_publication: None,
                 approval_request_id: saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
                 approval_id: None,
                 previous_evaluation_id: saved_ckpt
@@ -3010,11 +2938,6 @@ pub async fn run_worker_resume_with_options(
                 replayed: None,
                 reconcilable: None,
                 rejection_code: Some(code.clone()),
-                claim_id: None,
-                done_event_seq: None,
-                done_step_id: None,
-                summary: None,
-                report_published: true,
             };
             save_resume_dispatch_state(&resume_journal_path, &terminal_journal)?;
 
@@ -3293,11 +3216,6 @@ pub async fn run_worker_resume_with_options(
     );
     let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
 
-    let done_step_id = blob
-        .step_id
-        .clone()
-        .unwrap_or_else(|| String::from("tool_proxy_execute"));
-
     // Écrire le marqueur Dispatching AVANT tout envoi réseau vers Tool Proxy C15 (at-most-once strict).
     let mut dispatch_state = PersistedResumeDispatchState {
         schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
@@ -3306,6 +3224,7 @@ pub async fn run_worker_resume_with_options(
         pod_uid: pod_uid.clone(),
         checkpoint_digest: resume_ctx.checkpoint_digest.clone(),
         stage: ResumeDispatchStage::Dispatching,
+        terminal_publication: None,
         approval_request_id: Some(approval_request_id.clone()),
         approval_id: Some(approval_resolution.approval_id.clone()),
         previous_evaluation_id: Some(approval_resolution.previous_evaluation_id.clone()),
@@ -3319,11 +3238,6 @@ pub async fn run_worker_resume_with_options(
         replayed: None,
         reconcilable: None,
         rejection_code: None,
-        claim_id: Some(claim_start.claim_id.to_string()),
-        done_event_seq: Some(done_seq),
-        done_step_id: Some(done_step_id.clone()),
-        summary: None,
-        report_published: false,
     };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
@@ -3363,69 +3277,49 @@ pub async fn run_worker_resume_with_options(
     dispatch_state.execution_id = Some(proxy_resp.execution_id.clone());
     dispatch_state.replayed = Some(proxy_resp.replayed);
     dispatch_state.reconcilable = Some(proxy_resp.reconcilable);
-    dispatch_state.summary = Some(proxy_resp.summary.clone());
 
-    let (done_kind, status_str, progress_pct, steps_completed, external_effects_executed) =
-        match proxy_resp.outcome {
-            ToolExecutionOutcome::Unknown => {
-                dispatch_state.stage = ResumeDispatchStage::Unknown;
-                save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
-                return Err(BootstrapError::UncertainStartState {
-                    stage: ResumeDispatchStage::Unknown.as_str().to_owned(),
-                    reason: format!(
-                        "Tool Proxy C15 retourne outcome=UNKNOWN (execution_id={}, reconcilable={}) ; jamais considéré comme succès ni réessayé (INV-035)",
-                        proxy_resp.execution_id, proxy_resp.reconcilable
-                    ),
-                });
-            }
-            ToolExecutionOutcome::Executed => {
-                dispatch_state.stage = ResumeDispatchStage::Executed;
-                (
-                    WorkerEventKind::RunCompleted,
-                    "executed",
-                    100_u8,
-                    1_u64,
-                    1_u64,
-                )
-            }
-            ToolExecutionOutcome::NotExecuted => {
-                dispatch_state.stage = ResumeDispatchStage::NotExecuted;
-                (
-                    WorkerEventKind::RunFailed,
-                    "not_executed",
-                    0_u8,
-                    0_u64,
-                    0_u64,
-                )
-            }
-        };
-    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
-
-    let done_event = WorkerEventRequest::new(
+    let (status_str, external_effects_executed) = match proxy_resp.outcome {
+        ToolExecutionOutcome::Unknown => {
+            dispatch_state.stage = ResumeDispatchStage::Unknown;
+            save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
+            return Err(BootstrapError::UncertainStartState {
+                stage: ResumeDispatchStage::Unknown.as_str().to_owned(),
+                reason: format!(
+                    "Tool Proxy C15 retourne outcome=UNKNOWN (execution_id={}, reconcilable={}) ; jamais considéré comme succès ni réessayé (INV-035)",
+                    proxy_resp.execution_id, proxy_resp.reconcilable
+                ),
+            });
+        }
+        ToolExecutionOutcome::Executed => {
+            dispatch_state.stage = ResumeDispatchStage::Executed;
+            ("executed", 1_u64)
+        }
+        ToolExecutionOutcome::NotExecuted => {
+            dispatch_state.stage = ResumeDispatchStage::NotExecuted;
+            ("not_executed", 0_u64)
+        }
+    };
+    let done_event = resume_terminal_event(
         claim_start.mission_id,
         claim_start.attempt_id,
         done_seq,
-        done_kind,
-        done_step_id,
-        String::from(status_str),
-        progress_pct,
-        None,
-        Some(counters_map(&[
-            ("steps_completed", steps_completed),
-            ("steps_total", 1),
-            ("llm_calls", 0),
-            ("artifacts_deposited", 0),
-            ("tool_calls", external_effects_executed),
-        ])),
-    )?;
+        blob.step_id,
+        status_str,
+        external_effects_executed,
+    )
+    .inspect_err(|_| {
+        let _ = save_resume_dispatch_state(&resume_journal_path, &dispatch_state);
+    })?;
     let ev2_idem = derive_v2_idempotency_key(
         "event",
         claim_start.mission_id,
         claim_start.attempt_id,
         &[claim_start.claim_id.as_bytes(), &done_seq.to_be_bytes()],
     );
-    let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
-    dispatch_state.report_published = true;
+    dispatch_state.terminal_publication = Some((ev2_idem.clone(), done_event.clone()));
+    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
+    http_client.publish_event(&ev2_idem, &done_event).await?;
+    dispatch_state.terminal_publication = None;
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
     Ok(WorkerResumeOutcome {
@@ -3742,6 +3636,76 @@ pub struct WorkerBatchOutcome {
     pub receipt: WorkerBatchReportReceipt,
 }
 
+fn checkpoint_shard_commit(
+    receipt: &WorkerItemCommitReceipt,
+    path: &Path,
+    cb_state: &crate::v2::BatchCircuitBreakerState,
+) -> Result<u32, BootstrapError> {
+    if receipt.last_committed_index != receipt.item_index {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "curseur C12 {} divergent de l’item séquentiel {}. Réconciliation requise avant reprise",
+                receipt.last_committed_index, receipt.item_index
+            ),
+        });
+    }
+    crate::journal::save_private_json_state(path, cb_state, "coupe-circuit du shard")?;
+    Ok(receipt.last_committed_index)
+}
+
+#[test]
+fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
+    let dir = unleash_testkit::local_test_dir("cb-order").unwrap();
+    let state = crate::v2::BatchCircuitBreakerState::default();
+    for last in [1, 3, 999] {
+        let path = dir.path().join(format!("{last}.json"));
+        let wire = serde_json::to_vec(&json!({
+            "schema_version": crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": "11111111-1111-4111-8111-111111111111",
+            "shard_id": "22222222-2222-4222-8222-222222222222",
+            "item_index": 1, "last_committed_index": last,
+        }))
+        .unwrap();
+        let receipt = crate::v2::decode_item_commit_receipt_strict(&wire).unwrap();
+        assert_eq!(
+            checkpoint_shard_commit(&receipt, &path, &state).is_ok(),
+            last == 1,
+            "last={last}"
+        );
+        assert_eq!(path.exists(), last == 1);
+    }
+}
+
+#[test]
+fn adr26_m16_checkpoint_requires_durable_breaker_state() {
+    let dir = unleash_testkit::local_test_dir("cb-fault").unwrap();
+    let path = dir.path().join("cb.json");
+    let receipt = crate::v2::decode_item_commit_receipt_strict(
+        &serde_json::to_vec(&json!({
+            "schema_version": crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": "11111111-1111-4111-8111-111111111111",
+            "shard_id": "22222222-2222-4222-8222-222222222222",
+            "item_index": 9, "last_committed_index": 9,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let state = crate::v2::BatchCircuitBreakerState {
+        executed_samples: 10,
+        hard_failures: 10,
+        tripped: true,
+    };
+    std::fs::create_dir(&path).unwrap();
+    assert!(checkpoint_shard_commit(&receipt, &path, &state).is_err());
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(checkpoint_shard_commit(&receipt, &path, &state).unwrap(), 9);
+    let raw = crate::journal::read_verified_private_state_file(&path)
+        .unwrap()
+        .unwrap();
+    let restored: crate::v2::BatchCircuitBreakerState = serde_json::from_str(&raw).unwrap();
+    assert_eq!(restored, state);
+}
+
 /// Orchestre le pipeline complet `ADR-26` sur les 3 routes mTLS `worker-missions.v2` :
 /// 1. `POST /internal/v1/worker-missions/shard-context` ;
 /// 2. exécution item par item strictement après `resume_after_index` (avec coupe-circuit et
@@ -3816,22 +3780,16 @@ where
     let cb_state_path = cfg
         .state_file_path()
         .and_then(Path::parent)
-        .or(Some(cfg.rendezvous_dir()))
-        .map(|dir| {
-            dir.join(format!(
-                "shard-cb-{}-{}.json",
-                validated.mission.mission_id.hyphenated(),
-                options.shard_id.hyphenated()
-            ))
-        });
+        .unwrap_or_else(|| cfg.rendezvous_dir())
+        .join(format!(
+            "shard-cb-{}-{}.json",
+            validated.mission.mission_id.hyphenated(),
+            options.shard_id.hyphenated()
+        ));
     let mut cb_state = if effective_resume.is_some()
-        && let Some(ref p) = cb_state_path
-        && p.exists()
+        && let Some(raw) = crate::journal::read_verified_private_state_file(&cb_state_path)?
     {
-        let raw = std::fs::read(p).map_err(|err| BootstrapError::IntegrityViolation {
-            reason: format!("lecture état coupe-circuit shard impossible : {err}"),
-        })?;
-        serde_json::from_slice::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
+        serde_json::from_str::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
             BootstrapError::IntegrityViolation {
                 reason: format!("état coupe-circuit shard corrompu : {err}"),
             }
@@ -3908,21 +3866,13 @@ where
         let commit_rcpt = http_client
             .commit_shard_item(&commit_idem, &commit_req)
             .await?;
-        last_committed_index = Some(commit_rcpt.last_committed_index);
+        last_committed_index = Some(checkpoint_shard_commit(
+            &commit_rcpt,
+            &cb_state_path,
+            &cb_state,
+        )?);
         committed_items = committed_items.saturating_add(1);
         outcomes.push(item_outcome);
-        if let Some(ref p) = cb_state_path
-            && let Ok(bytes) = serde_json::to_vec(&cb_state)
-        {
-            let tmp = p.with_extension("json.tmp");
-            let _ = std::fs::write(&tmp, &bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, p);
-        }
     }
 
     let report = BatchShardReport {
@@ -3981,4 +3931,261 @@ pub fn format_worker_batch_human_summary(outcome: &WorkerBatchOutcome) -> String
         outcome.report.skipped_circuit_open_count,
         outcome.report.circuit_breaker_tripped,
     )
+}
+
+fn resume_terminal_event(
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    done_seq: u64,
+    step_id: Option<String>,
+    status_str: &str,
+    external_effects_executed: u64,
+) -> Result<WorkerEventRequest, BootstrapError> {
+    WorkerEventRequest::new(
+        mission_id,
+        attempt_id,
+        done_seq,
+        if external_effects_executed == 1 {
+            WorkerEventKind::RunCompleted
+        } else {
+            WorkerEventKind::RunFailed
+        },
+        step_id.unwrap_or_else(|| String::from("tool_proxy_execute")),
+        String::from(status_str),
+        if external_effects_executed == 1 {
+            100
+        } else {
+            0
+        },
+        None,
+        Some(counters_map(&[
+            ("steps_completed", external_effects_executed),
+            ("steps_total", 1),
+            ("llm_calls", 0),
+            ("artifacts_deposited", 0),
+            ("tool_calls", external_effects_executed),
+        ])),
+    )
+}
+
+#[test]
+fn t_adr25_m16_terminal_event_reports_only_executed_steps() {
+    for (status, count, kind) in [
+        ("not_executed", 0, WorkerEventKind::RunFailed),
+        ("executed", 1, WorkerEventKind::RunCompleted),
+    ] {
+        let event =
+            resume_terminal_event(Uuid::new_v4(), Uuid::new_v4(), 4, None, status, count).unwrap();
+        assert_eq!(event.event_kind, kind);
+        assert_eq!(event.progress_percent, if count == 0 { 0 } else { 100 });
+        let counters = event.counters.unwrap();
+        assert_eq!(counters.get("steps_completed"), Some(&count));
+        assert_eq!(counters.get("tool_calls"), Some(&count));
+    }
+}
+
+async fn republish_terminal(
+    mut prev: PersistedResumeDispatchState,
+    acknowledge: impl FnOnce(&PersistedResumeDispatchState) -> Result<(), BootstrapError>,
+    pod: &str,
+    digest: Option<&str>,
+    publish: impl AsyncFnOnce(&str, &WorkerEventRequest) -> Result<(), BootstrapError>,
+) -> Result<WorkerResumeOutcome, BootstrapError> {
+    let uncertain = || BootstrapError::UncertainStartState {
+        stage: prev.stage.as_str().to_owned(),
+        reason:
+            "Aucun événement terminal confirmé pour cette reprise. Réémission Tool Proxy interdite."
+                .into(),
+    };
+    let (key, event) = prev.terminal_publication.as_ref().ok_or_else(uncertain)?;
+    let count = match (prev.stage, prev.outcome) {
+        (ResumeDispatchStage::Executed, Some(ToolExecutionOutcome::Executed)) => 1,
+        (ResumeDispatchStage::NotExecuted, Some(ToolExecutionOutcome::NotExecuted)) => 0,
+        _ => return Err(uncertain()),
+    };
+    let mission_id = Uuid::parse_str(&prev.mission_id).map_err(|_| uncertain())?;
+    let attempt_id = Uuid::parse_str(&prev.attempt_id).map_err(|_| uncertain())?;
+    if prev.pod_uid != pod
+        || digest.is_some_and(|d| d != prev.checkpoint_digest)
+        || *event
+            != resume_terminal_event(
+                mission_id,
+                attempt_id,
+                event.sequence,
+                Some(event.step_id.clone()),
+                prev.stage.as_str(),
+                count,
+            )?
+    {
+        return Err(uncertain());
+    }
+    publish(key, event).await?;
+    prev.terminal_publication = None;
+    acknowledge(&prev)?;
+    Ok(WorkerResumeOutcome {
+        schema_version: SCHEMA_WORKER_RESUME_OUTCOME_V2.into(),
+        status: prev.stage.as_str().into(),
+        mission_id,
+        attempt_id,
+        pod_uid: prev.pod_uid,
+        claim_start: None,
+        checkpoint_state: CheckpointState::WaitingHumanApproval,
+        checkpoint_digest: prev.checkpoint_digest,
+        approval_request_id: prev.approval_request_id,
+        approval_resolution: None,
+        action_id: prev.action_id.and_then(|id| Uuid::parse_str(&id).ok()),
+        action_canonical_digest: prev.action_canonical_digest,
+        connector_id: prev.connector_id,
+        external_effects_executed: count,
+        outcome: prev.outcome,
+        execution_id: prev.execution_id,
+        replayed: prev.replayed,
+        reconcilable: prev.reconcilable,
+        summary: None,
+        rejection_code: None,
+    })
+}
+
+#[tokio::test]
+async fn t_adr25_m16_republish_terminal_after_lost_ack() {
+    let (mission, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = resume_terminal_event(mission, attempt, 4, None, "executed", 1).unwrap();
+    let mut snapshot = serde_json::json!({"schema_version":SCHEMA_RESUME_JOURNAL_V2,"mission_id":mission,"attempt_id":attempt,
+        "pod_uid":"pod","checkpoint_digest":"checkpoint","stage":"executed","outcome":ToolExecutionOutcome::Executed});
+    let previous = serde_json::from_value(snapshot.clone()).unwrap();
+    assert!(
+        republish_terminal(previous, |_| panic!(), "pod", None, async |_, _| panic!())
+            .await
+            .is_err()
+    );
+    snapshot.as_object_mut().unwrap().insert(
+        "terminal_publication".into(),
+        serde_json::json!(["idem", event]),
+    );
+    let mut calls = vec![];
+    for lost in [true, false] {
+        let saved = serde_json::from_value(snapshot.clone()).unwrap();
+        let mut acked = false;
+        let reply = republish_terminal(
+            saved,
+            |confirmed| {
+                assert!(confirmed.terminal_publication.is_none());
+                acked = true;
+                Ok(())
+            },
+            "pod",
+            Some("checkpoint"),
+            async |key, body| {
+                calls.push((key.to_owned(), body.clone()));
+                if lost {
+                    Err(BootstrapError::IntegrityViolation {
+                        reason: "ack lost".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(acked, !lost);
+        if lost {
+            assert!(reply.is_err());
+        } else {
+            assert_eq!(reply.unwrap().external_effects_executed, 1);
+        }
+    }
+    assert_eq!(calls, vec![("idem".to_owned(), event); 2]);
+    *snapshot.get_mut("stage").unwrap() = serde_json::json!("unknown");
+    let unknown = serde_json::from_value(snapshot).unwrap();
+    assert!(
+        republish_terminal(unknown, |_| panic!(), "pod", None, async |_, _| panic!())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn t_adr25_m16_reopen_after_receipt_before_local_commit() {
+    let dir = unleash_testkit::local_test_dir("m16-ack").unwrap();
+    let path = dir.path().join("resume.json");
+    for (stage, outcome, count) in [
+        ("executed", ToolExecutionOutcome::Executed, 1),
+        ("not_executed", ToolExecutionOutcome::NotExecuted, 0),
+    ] {
+        let (mission, attempt, claim) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let seq = 7_u64;
+        let key = derive_v2_idempotency_key(
+            "event",
+            mission,
+            attempt,
+            &[claim.as_bytes(), &seq.to_be_bytes()],
+        );
+        let event = resume_terminal_event(
+            mission,
+            attempt,
+            seq,
+            Some("approve_invoice".into()),
+            stage,
+            count,
+        )
+        .unwrap();
+        let pending = serde_json::from_value(json!({
+            "schema_version": SCHEMA_RESUME_JOURNAL_V2, "mission_id": mission,
+            "attempt_id": attempt, "pod_uid": "pod-test", "checkpoint_digest": "checkpoint",
+            "stage": stage, "outcome": outcome, "terminal_publication": [key, event]
+        }))
+        .unwrap();
+        save_resume_dispatch_state(&path, &pending).unwrap();
+        let reopen = || {
+            load_resume_dispatch_state(&path, mission, attempt)
+                .unwrap()
+                .unwrap()
+        };
+        let mut sent = vec![];
+        for interrupted in [true, false] {
+            let result = republish_terminal(
+                reopen(),
+                |state| {
+                    if interrupted {
+                        return Err(BootstrapError::StatePersistence {
+                            path: path.display().to_string(),
+                            reason: "interruption avant confirmation locale".into(),
+                        });
+                    }
+                    save_resume_dispatch_state(&path, state)
+                },
+                "pod-test",
+                Some("checkpoint"),
+                async |id, body| {
+                    sent.push((id.to_owned(), body.clone()));
+                    Ok(())
+                },
+            )
+            .await;
+            if interrupted {
+                assert!(matches!(
+                    result,
+                    Err(BootstrapError::StatePersistence { .. })
+                ));
+                assert_eq!(reopen(), pending);
+            } else {
+                let confirmed = result.unwrap();
+                assert_eq!(confirmed.external_effects_executed, count);
+                assert_eq!(confirmed.outcome, Some(outcome));
+                assert!(reopen().terminal_publication.is_none());
+            }
+        }
+        assert_eq!(sent, vec![(key, event); 2]);
+        assert!(
+            republish_terminal(
+                reopen(),
+                |_| panic!(),
+                "pod-test",
+                None,
+                async |_, _| panic!()
+            )
+            .await
+            .is_err()
+        );
+    }
 }

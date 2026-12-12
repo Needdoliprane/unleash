@@ -333,6 +333,53 @@ fn inspect_backup_snapshot(snapshot_db: &Path) -> Result<SnapshotInspection, Sto
     })
 }
 
+pub(crate) fn copy_verified_object(
+    src: &Path,
+    dst: &Path,
+    entry: &BackupObjectEntry,
+) -> Result<(), StoreError> {
+    crate::fs_sync::write_atomic_with(dst, 0o600, |file| verify_object_stream(src, file, entry))
+}
+
+fn verify_object_stream(
+    src: &Path,
+    out: &mut impl Write,
+    entry: &BackupObjectEntry,
+) -> Result<(), StoreError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input = File::open(src)?;
+    let mut buffer = [0; 8192];
+    let mut hash = Sha256::new();
+    let mut len = 0u64;
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        len += n as u64;
+        if len > entry.byte_length {
+            break;
+        }
+        let chunk = buffer.split_at(n).0;
+        hash.update(chunk);
+        out.write_all(chunk)?;
+    }
+    if len != entry.byte_length {
+        return Err(StoreError::RestoreIncomplete(format!(
+            "taille objet divergente pour {}",
+            entry.relative_path
+        )));
+    }
+    if Sha256Digest::from_raw_bytes(hash.finalize().into()) != entry.object_hash {
+        return Err(StoreError::StorageCorrupt(format!(
+            "empreinte SHA-256 corrompue pour {}",
+            entry.relative_path
+        )));
+    }
+    Ok(())
+}
+
 fn file_digest(path: &Path) -> Result<Sha256Digest, StoreError> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -414,7 +461,6 @@ pub(crate) fn ensure_monotonic_snapshot(
 }
 
 fn copy_and_verify_backup_objects(
-    config: &StoreConfig,
     artifacts_dir: &Path,
     backup_objects_dir: &Path,
     entries: &[BackupObjectEntry],
@@ -431,41 +477,13 @@ fn copy_and_verify_backup_objects(
                 entry.relative_path
             )));
         }
-        let actual_len = fs::symlink_metadata(&src)?.len();
-        if actual_len != entry.byte_length {
-            return Err(StoreError::RestoreIncomplete(format!(
-                "taille objet divergente pour {} ({actual_len} vs {})",
-                entry.relative_path, entry.byte_length
-            )));
-        }
         let dst = safe_artifact_path(backup_objects_dir, &entry.relative_path)?;
-        let staged = if fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_file())
+        if fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_file())
             && file_digest(&dst)? == entry.object_hash
         {
-            None
+            verify_object_stream(&src, &mut std::io::sink(), entry)?;
         } else {
-            let parent = dst
-                .parent()
-                .ok_or_else(|| StoreError::RestoreIncomplete("objet sans répertoire".into()))?;
-            fs::create_dir_all(parent)?;
-            set_dir_permissions_0700(parent)?;
-            let tmp = StagingFileGuard::snapshot(config, parent)?;
-            tmp.copy_from(&src)?;
-            Some(tmp)
-        };
-        let verified_digest = match staged.as_ref() {
-            Some(tmp) => file_digest(&tmp.path)?,
-            None => file_digest(&src)?,
-        };
-        if verified_digest != entry.object_hash {
-            return Err(StoreError::StorageCorrupt(format!(
-                "empreinte SHA-256 corrompue pour {}",
-                entry.relative_path
-            )));
-        }
-        if let Some(mut tmp) = staged {
-            fs::rename(&tmp.path, &dst)?;
-            tmp.active = false;
+            copy_verified_object(&src, &dst, entry)?;
         }
         for parent in dst.ancestors().skip(1) {
             if !parent.starts_with(backup_objects_dir) {
@@ -529,7 +547,6 @@ pub fn publish_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
 
     let snapshot = inspect_backup_snapshot(&stage.path)?;
     copy_and_verify_backup_objects(
-        &local,
         &local.artifacts_dir,
         &remote.join("objects"),
         &snapshot.included_objects,
@@ -570,12 +587,7 @@ pub fn restore_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
             ));
         }
     }
-    verify_and_copy_snapshot(
-        &local,
-        &stage.path,
-        &remote.join("objects"),
-        &local.artifacts_dir,
-    )?;
+    verify_and_copy_snapshot(&stage.path, &remote.join("objects"), &local.artifacts_dir)?;
     if !exists {
         fs::rename(&stage.path, &local.db_path)?;
         stage.active = false;
@@ -583,17 +595,12 @@ pub fn restore_snapshot(root: &Path, volume: &Path) -> Result<(), StoreError> {
     sync_dir(root)
 }
 
-fn verify_and_copy_snapshot(
-    config: &StoreConfig,
-    db: &Path,
-    src: &Path,
-    dst: &Path,
-) -> Result<(), StoreError> {
+fn verify_and_copy_snapshot(db: &Path, src: &Path, dst: &Path) -> Result<(), StoreError> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     schema::require_current(&conn)?;
     let _ = verify_sqlite_integrity_and_fks(&conn)?;
     let snapshot = inspect_backup_snapshot(db)?;
-    copy_and_verify_backup_objects(config, src, dst, &snapshot.included_objects)
+    copy_and_verify_backup_objects(src, dst, &snapshot.included_objects)
 }
 
 fn remove_backup_dir_for_rotation(
@@ -1153,7 +1160,6 @@ fn continue_backup_from_barrier(
 
     let objects_dir = req.destination_dir.join("objects");
     copy_and_verify_backup_objects(
-        config,
         &config.artifacts_dir,
         &objects_dir,
         &snapshot.included_objects,
@@ -1295,19 +1301,7 @@ pub(crate) fn validate_backup_dir(
                 entry.relative_path
             )));
         }
-        let len_u64 = fs::symlink_metadata(&obj_path)?.len();
-        if len_u64 != entry.byte_length {
-            return Err(StoreError::RestoreIncomplete(format!(
-                "taille objet altérée dans la sauvegarde : {}",
-                entry.relative_path
-            )));
-        }
-        if file_digest(&obj_path)? != entry.object_hash {
-            return Err(StoreError::StorageCorrupt(format!(
-                "empreinte SHA-256 altérée dans la sauvegarde : {}",
-                entry.relative_path
-            )));
-        }
+        verify_object_stream(&obj_path, &mut std::io::sink(), entry)?;
         verified_count += 1;
     }
 

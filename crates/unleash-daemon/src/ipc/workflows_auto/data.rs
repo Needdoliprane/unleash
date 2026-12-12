@@ -284,6 +284,18 @@ pub(super) fn parse_profile_for_hash(
     }
 }
 
+pub(super) fn retained_csv_schema(
+    store: &UnleashStore,
+    id: &str,
+) -> Result<Option<CsvSchema>, StoreError> {
+    let Some(bytes) = store.automation_schema_bytes(id)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| StoreError::StorageCorrupt("schéma CSV retenu invalide".into()))
+}
+
 fn parse_schema_ref_spec(
     schema_ref: Option<&str>,
     cid: CommandId,
@@ -473,20 +485,29 @@ fn persist_imported_automation_data(
     };
     let row_count = u64::try_from(csv_rev.rows.len()).unwrap_or(0);
     let actor_for_wire = params_in.actor_id.clone();
-    let res = store.import_automation_data(ImportAutomationDataRequest {
-        command_id: cid,
-        request_id: params_in.req_id,
-        authority_generation: params_in.auth,
-        actor_id: params_in.actor_id,
-        data_revision_id: params_in.data_revision_id,
-        source_binding_id,
-        parent_data_revision_id: params_in.parent_opt,
-        correction_provenance_ref: params_in.corr_ref,
-        schema_hash: params_in.schema_hash,
-        parser_profile_hash,
-        content,
-        row_count,
-    });
+    let schema = params_in
+        .parsed_schema
+        .as_ref()
+        .map(unleash_protocol::canonicalize_to_vec)
+        .transpose()
+        .map_err(|_| internal_ipc_error("Encodage du schéma CSV impossible", Some(cid)))?;
+    let res = store.import_automation_data_with_schema(
+        ImportAutomationDataRequest {
+            command_id: cid,
+            request_id: params_in.req_id,
+            authority_generation: params_in.auth,
+            actor_id: params_in.actor_id,
+            data_revision_id: params_in.data_revision_id,
+            source_binding_id,
+            parent_data_revision_id: params_in.parent_opt,
+            correction_provenance_ref: params_in.corr_ref,
+            schema_hash: params_in.schema_hash,
+            parser_profile_hash,
+            content,
+            row_count,
+        },
+        schema,
+    );
     match res {
         Ok(commit) => {
             if !commit.replayed {
@@ -1623,10 +1644,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sec005_upload_memory_reservation_held_across_parse_and_sqlite_persistence_and_released_on_drop()
-     {
-        let dir = local_test_dir("sec005-upload-budget").unwrap();
+    fn csv_import_store(
+        label: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<UnleashStore>,
+        AuthenticatedSession,
+        ProjectId,
+        AuthorityGeneration,
+    ) {
+        let dir = local_test_dir(label).unwrap();
         let store =
             Arc::new(UnleashStore::open(unleash_store::StoreConfig::new(dir.path())).unwrap());
         let auth = store.active_authority_generation().unwrap();
@@ -1646,6 +1673,44 @@ mod tests {
             })
             .unwrap();
 
+        (dir, store, session, project_id, auth)
+    }
+
+    #[test]
+    fn t_f019_m16_followup_schema_retained_with_import() {
+        let (_dir, store, session, project_id, auth) = csv_import_store("m16-schema");
+        let bytes = b"id,qty\ninvoice-a,2\n";
+        let cid = CommandId::from_u128(0x5ec5_4001);
+        let mut uploads = ConnectionUploads::new(
+            session.actor_id.clone(),
+            UploadMemoryBudget::new(1024),
+            CLIENT_UPLOAD_TTL,
+        );
+        let now = Instant::now();
+        uploads
+            .push_segment(
+                &session,
+                &ClientUploadSegment::from_bytes(cid, 0, 1, 0, bytes).unwrap(),
+                now,
+            )
+            .unwrap();
+        let slot = uploads
+            .take_for_command(&session.actor_id, cid, now)
+            .unwrap();
+        let mut params = test_import_params(auth, &session, project_id, cid, bytes, slot);
+        (params.parsed_schema, params.schema_hash) =
+            parse_schema_ref_spec(Some(r#"{"columns":[],"row_id_column":"id"}"#), cid).unwrap();
+        let commit = import_automation_data_blocking(&store, params).unwrap();
+        let schema = retained_csv_schema(&store, &commit.revision.data_revision_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema.row_id_column.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn sec005_upload_memory_reservation_held_across_parse_and_sqlite_persistence_and_released_on_drop()
+     {
+        let (_dir, store, session, project_id, auth) = csv_import_store("sec005-upload-budget");
         let csv_bytes = b"id,amount\n1,42\n";
         let budget = UploadMemoryBudget::new(20);
         let mut uploads =

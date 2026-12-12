@@ -432,6 +432,7 @@ pub(crate) fn reconcile_recovered_actions_after_restart_tx(
 
 fn resolve_blocked_run_tx(
     tx: &Transaction<'_>,
+    now_ms: TimestampMs,
     run_id: RunId,
     action_id: ActionId,
     project_id: Option<ProjectId>,
@@ -460,7 +461,15 @@ fn resolve_blocked_run_tx(
             .map_err(StoreError::from_rusqlite)?;
 
         let next_run_rev = run_rev.saturating_add(1);
-        let next_run_state = if remaining_blocking == 0 && run_state == "blocked" {
+        let expired = crate::mechanical_replay::replay_expired(tx, run_id, now_ms)?;
+        if !expired {
+            tx.execute(
+                "UPDATE workflow_timers SET state='cancelled', revision=revision+1
+             WHERE timer_id=?1 AND timer_kind='action_timeout' AND state='armed'",
+                [action_id.to_string()],
+            )?;
+        }
+        let next_run_state = if remaining_blocking == 0 && run_state == "blocked" && !expired {
             "running"
         } else {
             run_state.as_str()
@@ -738,6 +747,7 @@ pub(crate) fn tx_reconcile_action(
     if is_terminal_resolved && let Some(rid) = run_id {
         resolve_blocked_run_tx(
             tx,
+            now_ms,
             rid,
             action_id,
             project_id,
@@ -874,6 +884,7 @@ pub(crate) fn tx_resolve_action_outcome(
     if let Some(rid) = run_id {
         resolve_blocked_run_tx(
             tx,
+            now_ms,
             rid,
             action_id,
             project_id,

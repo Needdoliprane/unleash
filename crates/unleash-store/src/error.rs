@@ -182,6 +182,13 @@ pub enum StoreError {
         account_id: String,
     },
 
+    /// Le délai a expiré dans la transaction qui a refusé la commande du pilote.
+    #[error("échéance du replay dépassée")]
+    ReplayExpired {
+        /// Dernier événement engagé à diffuser aux abonnés.
+        cursor: EventCursor,
+    },
+
     /// Une activation dépasserait le plafond cumulatif du run.
     #[error("Budget d’activations du workflow épuisé")]
     WorkflowActivationBudgetExhausted,
@@ -444,6 +451,7 @@ impl StoreError {
             Self::ProtocolIncompatible { .. } => ErrorCode::ProtocolIncompatible,
 
             Self::InvalidArgument { reason: None, .. }
+            | Self::ReplayExpired { .. }
             | Self::ControlReserveIncoherent(_)
             | Self::SuccessorExists
             | Self::TxWalGrowthExceeded { .. }

@@ -6,8 +6,6 @@
 //! et fences (`resource_leases`), au curseur durable `for_each_cursors` et au journal
 //! des effets `actions` (`origin_kind='replay'`), sans aucun appel modèle.
 
-use std::collections::BTreeMap;
-
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
@@ -62,10 +60,6 @@ pub struct MechanicalAutomationInputs {
     pub row_count: u64,
     /// Octets bruts vérifiés du dataset.
     pub data_bytes: Vec<u8>,
-    /// Colonne d'identité métier déclarée par le schéma CSV (`row_id_column` / `join_key`).
-    pub row_id_column: Option<String>,
-    /// Empreintes SHA-256 épinglées des fichiers CSV secondaires du projet (ex. `right_source`).
-    pub pinned_project_sources: BTreeMap<String, Sha256Digest>,
 }
 
 /// État durable du worker de replay attaché à un step mécanique.
@@ -459,6 +453,48 @@ impl UnleashStore {
         })
     }
 
+    // L’expiration est un résultat durable. Les autres erreurs doivent annuler la transaction.
+    fn with_live_replay<T, F>(
+        &self,
+        worker: ReplayWorkerId,
+        lease: LeaseId,
+        fence: Fence,
+        operation: F,
+    ) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &Transaction<'_>,
+                TimestampMs,
+                DaemonStateRow,
+                StoreConfig,
+            ) -> Result<T, StoreError>
+            + Send
+            + 'static,
+    {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            validate_worker_lease_tx(tx, &daemon, worker, lease, fence)?;
+            let run: String = tx.query_row(
+                "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
+                [worker.to_string()],
+                |row| row.get(0),
+            )?;
+            let run_id = run.parse()?;
+            if replay_expired(tx, run_id, now)? {
+                let Some((_, cursor)) =
+                    tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?.pop()
+                else {
+                    return Err(invalid("échéance du replay dépassée"));
+                };
+                return Ok(Err(StoreError::ReplayExpired { cursor }));
+            }
+            let value = operation(tx, now, daemon, cfg)?;
+            Ok(Ok(value))
+        })?
+    }
+
     /// Ouvre durablement une action mécanique avant dispatch externe (`actions.state='dispatching'`),
     /// en dédupliquant les effets déjà `observed_success` et en bloquant toute action non résolue.
     ///
@@ -470,22 +506,51 @@ impl UnleashStore {
         &self,
         req: BeginMechanicalActionRequest,
     ) -> Result<BeginMechanicalActionOutcome, StoreError> {
-        let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            if daemon.mode != DaemonMode::Ready {
-                return Err(StoreError::RecoveryInProgress(
-                    "action replay refusée hors mode ready".to_owned(),
-                ));
-            }
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            if let Some(expired_err) =
-                tx_enforce_run_deadlines_or_expire(tx, &cfg, now, req.run_id)?
-            {
-                return Ok(Err(expired_err));
-            }
-            Ok(tx_begin_replay_action(tx, &cfg, &daemon, now, &req))
-        })?
+        self.begin_timed_replay_action(req, None)
+    }
+
+    /// Arme le délai de la feuille épinglée à partir de son dispatch effectif.
+    ///
+    /// # Errors
+    /// Refuse une échéance dépassée ou une ouverture invalide sans engager l'action.
+    pub fn begin_timed_replay_action(
+        &self,
+        req: BeginMechanicalActionRequest,
+        timeout_seconds: Option<u64>,
+    ) -> Result<BeginMechanicalActionOutcome, StoreError> {
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if daemon.mode != DaemonMode::Ready {
+                    return Err(StoreError::RecoveryInProgress(
+                        "action replay refusée hors mode ready".to_owned(),
+                    ));
+                }
+                require_live_replay(tx, req.run_id, now)?;
+                let outcome = tx_begin_replay_action(tx, &cfg, &daemon, now, &req)?;
+                if let (BeginMechanicalActionOutcome::Dispatched { action_id, .. }, Some(seconds)) =
+                    (&outcome, timeout_seconds)
+                {
+                    let seconds =
+                        u32::try_from(seconds).map_err(|_| invalid("timeout hors limites"))?;
+                    let due = crate::workflow_run_start::deadline(now, seconds)?;
+                    tx.execute(
+                        "INSERT INTO workflow_timers
+                        (timer_id,run_id,step_id,timer_kind,due_at_ms,state,revision)
+                     VALUES (?1,?2,?3,'action_timeout',?4,'armed',1)",
+                        params![
+                            action_id.to_string(),
+                            req.run_id.to_string(),
+                            req.step_id.to_string(),
+                            due
+                        ],
+                    )?;
+                }
+                Ok(outcome)
+            },
+        )
     }
 
     /// Promeut atomiquement une action mécanique en `outcome_unknown` sous chemin critique (`Critical`)
@@ -623,64 +688,56 @@ impl UnleashStore {
         let pin = result
             .as_ref()
             .and_then(|(_, handle)| handle.as_ref().map(|handle| handle.pin_id.clone()));
-        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            if req.outcome_state == "observed_success"
-                && let Some(run_id) = lookup_worker_run_id_tx(tx, req.replay_worker_id)?
-                && let Some(expired_err) =
-                    tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)?
-            {
-                return Ok(Err(expired_err));
-            }
-            if let Some((_, Some(handle))) = result.as_ref() {
-                tx_publish_owned_reference(
-                    tx,
-                    cfg.id_generator.as_ref(),
-                    now,
-                    &PublishObjectReferenceRequest {
-                        pin_id: handle.pin_id.clone(),
-                        object_hash: handle.object_hash,
-                        object_generation: handle.object_generation,
-                        owner_kind: "action".to_owned(),
-                        owner_id: req.action_id.to_string(),
-                        source_field: "outputs.report_content_hash".to_owned(),
-                    },
-                    daemon.authority_generation,
-                )?;
-            }
-            let meta = tx_mark_replay_action_finished(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                req.action_id,
-                req.replay_worker_id,
-                req.fence,
-                &req.outcome_state,
-                result.as_ref().map(|(outputs, _)| outputs),
-            )?;
-            let mut last_cursor = meta.cursor;
-            if req.outcome_state == "observed_success"
-                && let Some(adv) = &req.advance_item
-            {
-                last_cursor = advance_cursor_item_tx(
+        let outcome = self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                if let Some((_, Some(handle))) = result.as_ref() {
+                    tx_publish_owned_reference(
+                        tx,
+                        cfg.id_generator.as_ref(),
+                        now,
+                        &PublishObjectReferenceRequest {
+                            pin_id: handle.pin_id.clone(),
+                            object_hash: handle.object_hash,
+                            object_generation: handle.object_generation,
+                            owner_kind: "action".to_owned(),
+                            owner_id: req.action_id.to_string(),
+                            source_field: "outputs.report_content_hash".to_owned(),
+                        },
+                        daemon.authority_generation,
+                    )?;
+                }
+                let meta = tx_mark_replay_action_finished(
                     tx,
                     &cfg,
                     &daemon,
                     now,
-                    meta.project,
-                    meta.run_id,
-                    meta.step_id,
-                    adv,
+                    req.action_id,
+                    req.replay_worker_id,
+                    req.fence,
+                    &req.outcome_state,
+                    result.as_ref().map(|(outputs, _)| outputs),
                 )?;
-            }
-            Ok(Ok(last_cursor))
-        });
-        let outcome = match outcome {
-            Ok(inner) => inner,
-            Err(err) => Err(err),
-        };
+                let mut last_cursor = meta.cursor;
+                if req.outcome_state == "observed_success"
+                    && let Some(adv) = &req.advance_item
+                {
+                    last_cursor = advance_cursor_item_tx(
+                        tx,
+                        &cfg,
+                        &daemon,
+                        now,
+                        meta.project,
+                        meta.run_id,
+                        meta.step_id,
+                        adv,
+                    )?;
+                }
+                Ok(last_cursor)
+            },
+        );
         if outcome.is_err()
             && let Some(pin) = pin
         {
@@ -757,35 +814,30 @@ impl UnleashStore {
         req: FinishMechanicalAfterBatchRequest,
     ) -> Result<EventCursor, StoreError> {
         validate_terminal_action_outcome(&req.outcome_state)?;
-        let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            if req.outcome_state == "observed_success"
-                && let Some(run_id) = lookup_worker_run_id_tx(tx, req.replay_worker_id)?
-                && let Some(expired_err) =
-                    tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)?
-            {
-                return Ok(Err(expired_err));
-            }
-            let meta = tx_mark_replay_action_finished(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                req.action_id,
-                req.replay_worker_id,
-                req.fence,
-                &req.outcome_state,
-                None,
-            )?;
-            if meta.step_id != req.step_id {
-                return Err(invalid(
-                    "step_id incoherent lors de la clôture d'action after_batch",
-                ));
-            }
-            Ok(Ok(meta.cursor))
-        })?
+        self.with_live_replay(
+            req.replay_worker_id,
+            req.lease_id,
+            req.fence,
+            move |tx, now, daemon, cfg| {
+                let meta = tx_mark_replay_action_finished(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    req.action_id,
+                    req.replay_worker_id,
+                    req.fence,
+                    &req.outcome_state,
+                    None,
+                )?;
+                if meta.step_id != req.step_id {
+                    return Err(invalid(
+                        "step_id incoherent lors de la clôture d'action after_batch",
+                    ));
+                }
+                Ok(meta.cursor)
+            },
+        )
     }
 
     /// Referme durablement `for_each_cursors` (`phase = 'body'`, `batch_start = next_index`)
@@ -1006,15 +1058,13 @@ impl UnleashStore {
         )
     }
 
-    /// Clôt durablement le corps d'un run mécanique en précisant si un `for_each` conditionnel
-    /// (`choice` / `repeat`) n'a jamais été activé par la branche exécutée.
+    /// Clôture avec attestation du pilote sur la branche effectivement visitée.
     ///
     /// # Errors
-    /// Refuse la clôture si l'échéance est dépassée, si un curseur `for_each` activé ou inconditionnel
-    /// n'est pas achevé, ou si une action échoue/bloque.
+    /// Même contrat de clôture. Seul un curseur préarmé vierge peut être écarté.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Clôture atomique mécanique portant la garde finale évaluée et le mode for_each conditionnel"
+        reason = "Clôture du run avec le constat du pilote"
     )]
     pub fn complete_mechanical_replay_run_with_guard_options(
         &self,
@@ -1025,31 +1075,30 @@ impl UnleashStore {
         fence: Fence,
         done: GuardTruth,
         detail: Option<&str>,
-        allow_unactivated_for_each: bool,
+        skipped_loop: bool,
     ) -> Result<EventCursor, StoreError> {
-        let cfg = self.config().clone();
         let detail_owned = detail.map(str::to_owned);
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
-            if let Some(expired_err) = tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)? {
-                return Ok(Err(expired_err));
-            }
-            Ok(tx_complete_replay_run(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                run_id,
-                replay_worker_id,
-                reservation_id,
-                lease_id,
-                fence,
-                done,
-                detail_owned.as_deref(),
-                allow_unactivated_for_each,
-            ))
-        })?
+        self.with_live_replay(
+            replay_worker_id,
+            lease_id,
+            fence,
+            move |tx, now, daemon, cfg| {
+                tx_complete_replay_run(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    run_id,
+                    replay_worker_id,
+                    reservation_id,
+                    lease_id,
+                    fence,
+                    done,
+                    detail_owned.as_deref(),
+                    skipped_loop,
+                )
+            },
+        )
     }
 
     /// Passe un run mécanique en échec (`failed`) ou blocage sur effet inconnu (`blocked`)
@@ -1077,6 +1126,17 @@ impl UnleashStore {
         self.execute_in_writer_tx(criticality, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
+            validate_optional_worker_res_lease_tx(
+                tx,
+                &daemon,
+                replay_worker_id,
+                reservation_lease,
+            )?;
+            if let Some((_, cursor)) =
+                tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?.pop()
+            {
+                return Ok(cursor);
+            }
             if block_on_unknown {
                 tx_block_replay_on_unknown(
                     tx,
@@ -1203,7 +1263,7 @@ impl UnleashStore {
     pub fn expire_due_workflow_timers(&self) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            tx_expire_due_workflow_timers(tx, &cfg, now)
+            tx_expire_due_workflow_timers(tx, &cfg, now, None)
         })
     }
 }
@@ -1221,70 +1281,44 @@ struct DueWorkflowTimerRow {
     project_id_str: String,
 }
 
-fn lookup_worker_run_id_tx(
+fn require_live_replay(
     tx: &Transaction<'_>,
-    replay_worker_id: ReplayWorkerId,
-) -> Result<Option<RunId>, StoreError> {
-    tx.query_row(
-        "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
-        [replay_worker_id.to_string()],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|s| s.parse::<RunId>().map_err(StoreError::from))
-    .transpose()
-}
-
-fn tx_enforce_run_deadlines_or_expire(
-    tx: &Transaction<'_>,
-    cfg: &StoreConfig,
-    now: TimestampMs,
     run_id: RunId,
-) -> Result<Option<StoreError>, StoreError> {
-    let run_str = run_id.to_string();
-    let due_kind: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT timer_kind, due_at_ms
-             FROM workflow_timers
-             WHERE run_id = ?1 AND state = 'armed' AND due_at_ms <= ?2
-             ORDER BY due_at_ms ASC, timer_id ASC LIMIT 1",
-            params![run_str, now.as_i64()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((timer_kind, due_at_ms)) = due_kind else {
-        return Ok(None);
-    };
-    let _ = tx_expire_due_workflow_timers_inner(tx, cfg, now, Some(run_id))?;
-    Ok(Some(invalid(&format!(
-        "échéance `{timer_kind}` dépassée (due_at_ms={due_at_ms}, now_ms={})",
-        now.as_i64()
-    ))))
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    if replay_expired(tx, run_id, now)? {
+        return Err(invalid("échéance du replay dépassée"));
+    }
+    Ok(())
 }
 
-fn tx_expire_due_workflow_timers(
+pub(crate) fn replay_expired(
     tx: &Transaction<'_>,
-    cfg: &StoreConfig,
+    run_id: RunId,
     now: TimestampMs,
-) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
-    tx_expire_due_workflow_timers_inner(tx, cfg, now, None)
+) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_timers
+        WHERE run_id=?1 AND (state='fired' OR (state='armed' AND due_at_ms<=?2)))",
+        params![run_id.to_string(), now.as_i64()],
+        |r| r.get(0),
+    )?)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Expiration atomique des workflow_timers avec transition unique et libération des workers/baux"
 )]
-fn tx_expire_due_workflow_timers_inner(
+fn tx_expire_due_workflow_timers(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
     now: TimestampMs,
-    only_run_id: Option<RunId>,
+    only_run: Option<RunId>,
 ) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
     let daemon = read_daemon_state_conn(tx)?;
     if daemon.mode != DaemonMode::Ready {
         return Ok(Vec::new());
     }
-    let only_run_str = only_run_id.map(|id| id.to_string());
     let due_rows: Vec<DueWorkflowTimerRow> = {
         let mut stmt = tx.prepare(
             "SELECT t.timer_id, t.run_id, t.timer_kind, t.due_at_ms,
@@ -1294,26 +1328,30 @@ fn tx_expire_due_workflow_timers_inner(
              JOIN workflow_runs r ON r.run_id = t.run_id
              JOIN missions m ON m.mission_id = r.mission_id
              JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
-             WHERE t.state = 'armed'
-               AND t.due_at_ms <= ?1
+             WHERE (t.state = 'armed' OR (t.state='fired' AND r.state='blocked'
+                    AND NOT EXISTS(SELECT 1 FROM actions a WHERE a.run_id=r.run_id
+                        AND a.state IN ('dispatching','in_flight','cancel_requested','outcome_unknown') AND a.disposition IS NULL)))
+               AND t.due_at_ms <= ?1 AND (?2 IS NULL OR r.run_id=?2)
                AND r.state IN ('running', 'blocked')
-               AND (?2 IS NULL OR t.run_id = ?2)
-             ORDER BY t.due_at_ms ASC, t.timer_id ASC",
+             ORDER BY t.due_at_ms ASC, (t.timer_kind = 'run_deadline') DESC, t.timer_id ASC",
         )?;
-        let rows = stmt.query_map(params![now.as_i64(), only_run_str], |r| {
-            Ok(DueWorkflowTimerRow {
-                timer_id: r.get(0)?,
-                run_id_str: r.get(1)?,
-                timer_kind: r.get(2)?,
-                due_at_ms: r.get(3)?,
-                run_state: r.get(4)?,
-                run_rev: r.get(5)?,
-                workflow_version_id: r.get(6)?,
-                def_hash: r.get(7)?,
-                bundle_hash: r.get(8)?,
-                project_id_str: r.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![now.as_i64(), only_run.map(|id| id.to_string())],
+            |r| {
+                Ok(DueWorkflowTimerRow {
+                    timer_id: r.get(0)?,
+                    run_id_str: r.get(1)?,
+                    timer_kind: r.get(2)?,
+                    due_at_ms: r.get(3)?,
+                    run_state: r.get(4)?,
+                    run_rev: r.get(5)?,
+                    workflow_version_id: r.get(6)?,
+                    def_hash: r.get(7)?,
+                    bundle_hash: r.get(8)?,
+                    project_id_str: r.get(9)?,
+                })
+            },
+        )?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
@@ -1327,22 +1365,12 @@ fn tx_expire_due_workflow_timers_inner(
         let run_id: RunId = due.run_id_str.parse()?;
         let project_id: ProjectId = due.project_id_str.parse()?;
         let cur_state = parse_run_state(&due.run_state)?;
-        let has_unresolved_actions: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM actions
-                WHERE run_id = ?1
-                  AND state IN ('dispatching', 'in_flight', 'outcome_unknown', 'cancel_requested')
-                  AND disposition IS NULL
-            )",
-            [&due.run_id_str],
-            |r| r.get(0),
-        )?;
-        let activities_closed = !has_unresolved_actions;
+        let activities_closed = has_unresolved_actions_for_run_tx(tx, run_id)?.is_none();
         let target_state =
             transition_run(cur_state, RunEvent::DeadlineExceeded { activities_closed })?;
         let next_run_rev = Revision::new(u64::try_from(due.run_rev).unwrap_or(0).saturating_add(1));
 
-        // Libérer les réservations et baux de tout worker replay actif sur ce run.
+        // Un effet ouvert conserve sa place et son bail jusqu’à réconciliation.
         let active_workers: Vec<(String, Option<String>, Option<String>)> = {
             let mut wstmt = tx.prepare(
                 "SELECT rw.replay_worker_id, cr.reservation_id, rl.lease_id
@@ -1350,13 +1378,13 @@ fn tx_expire_due_workflow_timers_inner(
                  LEFT JOIN capacity_reservations cr
                    ON cr.owner_type = 'replay_worker'
                   AND cr.owner_id = rw.replay_worker_id
-                  AND cr.state = 'held'
+                  AND cr.state IN ('held','reconciling')
                  LEFT JOIN resource_leases rl
                    ON rl.owner_type = 'replay_worker'
                   AND rl.owner_id = rw.replay_worker_id
                   AND rl.state IN ('held', 'suspect', 'reconciling')
                  WHERE rw.run_id = ?1
-                   AND rw.state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable')",
+                   AND rw.state IN ('queued','admitted','running','checkpointing','waiting_durable','reconciling')",
             )?;
             let wrows =
                 wstmt.query_map([&due.run_id_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -1373,6 +1401,19 @@ fn tx_expire_due_workflow_timers_inner(
                  WHERE replay_worker_id = ?2",
                 params![worker_target, worker_id_str],
             )?;
+            if !activities_closed {
+                let row = load_replay_run_worker_row_tx(tx, run_id, worker_id_str.parse()?)?;
+                tx_promote_open_run_actions_to_unknown(tx, cfg, &daemon, now, &row)?;
+                tx.execute(
+                    "UPDATE resource_leases SET state='reconciling' WHERE lease_id=?1",
+                    [lease_opt],
+                )?;
+                tx.execute(
+                    "UPDATE capacity_reservations SET state='reconciling' WHERE reservation_id=?1",
+                    [res_opt],
+                )?;
+                continue;
+            }
             if let Some(lease_str) = lease_opt {
                 let lease_id: LeaseId = lease_str.parse()?;
                 tx_release_lease(tx, lease_id)?;
@@ -1386,7 +1427,7 @@ fn tx_expire_due_workflow_timers_inner(
         if activities_closed {
             tx.execute(
                 "UPDATE step_instances SET state = 'failed', revision = revision + 1
-                 WHERE run_id = ?1 AND state IN ('pending', 'ready', 'running', 'waiting', 'blocked')",
+                 WHERE run_id = ?1 AND state IN ('queued','ready','running','waiting_evidence','awaiting_decision','blocked')",
                 [&due.run_id_str],
             )?;
             tx.execute(
@@ -1455,7 +1496,7 @@ fn tx_expire_due_workflow_timers_inner(
         tx.execute(
             "UPDATE workflow_timers
              SET state = 'fired', fired_event_id = ?1, revision = revision + 1
-             WHERE timer_id = ?2",
+             WHERE timer_id = ?2 AND state='armed'",
             params![fired_event_id, &due.timer_id],
         )?;
         tx.execute(
@@ -2112,6 +2153,14 @@ fn tx_mark_replay_action_finished(
             message: "fence d'action replay obsolète".to_owned(),
         });
     }
+    if outcome_state != "outcome_unknown" {
+        require_live_replay(tx, run_str.parse()?, now)?;
+        tx.execute(
+            "UPDATE workflow_timers SET state='cancelled', revision=revision+1
+            WHERE timer_id=?1 AND timer_kind='action_timeout' AND state='armed'",
+            [action_id.to_string()],
+        )?;
+    }
     let next_rev = Revision::new(u64::try_from(rev_i64).unwrap_or(0).saturating_add(1));
     tx.execute(
         "UPDATE actions SET state = ?1, revision = ?2, updated_at_ms = ?3
@@ -2227,6 +2276,9 @@ fn tx_commit_replay_checkpoint(
     obs: &ExecutionCheckpointObservation,
     staged: &StagedReplayEvidence,
 ) -> Result<EventCursor, StoreError> {
+    if pause_requested {
+        require_live_replay(tx, run_id, now)?;
+    }
     let active_actions: bool = tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM actions
@@ -3914,21 +3966,24 @@ fn tx_complete_replay_run(
     fence: Fence,
     done: GuardTruth,
     detail: Option<&str>,
-    allow_unactivated_for_each: bool,
+    skipped_loop: bool,
 ) -> Result<EventCursor, StoreError> {
+    require_live_replay(tx, run_id, now)?;
     let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
     let run_str = run_id.to_string();
     let worker_str = replay_worker_id.to_string();
     let cur_run_state = parse_run_state(&row.run_state)?;
     let target_run_state = transition_run(cur_run_state, RunEvent::BodyClosed { done })?;
-    tx_verify_complete_replay_preconditions(
-        tx,
-        cfg,
-        &run_str,
-        &row.step_id,
-        &row.def_hash,
-        allow_unactivated_for_each,
-    )?;
+    if skipped_loop {
+        // Seule la boucle préarmée, jamais visitée et sans progression, peut être écartée.
+        tx.execute(
+            "DELETE FROM for_each_cursors WHERE step_id=?1 AND run_id=?2
+             AND item_count>0 AND next_index=0 AND batch_start=0 AND phase='body'
+             AND item_results_ref IS NULL AND revision=1",
+            params![row.step_id, run_str],
+        )?;
+    }
+    tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
 
     let next_worker_rev =
         Revision::new(u64::try_from(row.worker_rev).unwrap_or(0).saturating_add(1));
@@ -4034,13 +4089,15 @@ fn tx_promote_open_run_actions_to_unknown(
     let mut stmt = tx.prepare(
         "SELECT action_id, state
          FROM actions
-         WHERE run_id = ?1
+         WHERE run_id = ?1 AND replay_worker_id = ?2
            AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
            AND disposition IS NULL
          ORDER BY rowid ASC",
     )?;
     let open_rows: Vec<(String, String)> = stmt
-        .query_map([&run_str], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![run_str, row.replay_worker_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
@@ -4092,7 +4149,6 @@ fn tx_block_replay_on_unknown(
     code: &str,
     message: &str,
 ) -> Result<EventCursor, StoreError> {
-    validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
     let _ = tx_promote_open_run_actions_to_unknown(tx, cfg, daemon, now, row)?;
     let cur_state = parse_run_state(&row.run_state)?;
     let blocked = transition_run(cur_state, RunEvent::EffectUnknown)?;
@@ -4167,7 +4223,6 @@ fn tx_fail_replay_run(
     code: &str,
     message: &str,
 ) -> Result<EventCursor, StoreError> {
-    validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
     // REQ-AUTO-011 / Q15 : interdiction absolue de terminer en failed ni de libérer
     // la place tant qu'une action du run reste ouverte ou outcome_unknown sans disposition.
     if let Some(open_action_id) = tx_promote_open_run_actions_to_unknown(tx, cfg, daemon, now, row)?
@@ -4511,143 +4566,58 @@ fn read_replay_run_header_conn(
     })
 }
 
-struct RawReplayAutomationRow {
-    automation_version_id: String,
-    data_revision_id: String,
-    automation_mode: String,
-    model_policy: String,
-    data_hash_str: String,
-    profile_hash_str: String,
-    row_count_i64: i64,
-    validation_report_id: Option<String>,
-    av_hash_str: String,
-    bundle_hash_str: String,
-}
-
 fn read_replay_automation_inputs_conn(
     conn: &Connection,
     cfg: &StoreConfig,
     run_str: &str,
 ) -> Result<Option<MechanicalAutomationInputs>, StoreError> {
-    let auto_row: Option<RawReplayAutomationRow> = conn
+    let auto_row: Option<(String, String, String, String, String, String, i64)> = conn
         .query_row(
             "SELECT ar.automation_version_id, ar.data_revision_id, ar.automation_mode,
-                    ar.model_policy, adr.content_hash, adr.parser_profile_hash, adr.row_count,
-                    adr.validation_report_id, av.content_hash, wr.effective_bundle_hash
+                    ar.model_policy, adr.content_hash, adr.parser_profile_hash, adr.row_count
              FROM automation_runs ar
              JOIN automation_data_revisions adr ON adr.data_revision_id = ar.data_revision_id
-             JOIN automation_versions av ON av.automation_version_id = ar.automation_version_id
-             JOIN workflow_runs wr ON wr.run_id = ar.run_id
              WHERE ar.run_id = ?1",
             [run_str],
             |r| {
-                Ok(RawReplayAutomationRow {
-                    automation_version_id: r.get(0)?,
-                    data_revision_id: r.get(1)?,
-                    automation_mode: r.get(2)?,
-                    model_policy: r.get(3)?,
-                    data_hash_str: r.get(4)?,
-                    profile_hash_str: r.get(5)?,
-                    row_count_i64: r.get(6)?,
-                    validation_report_id: r.get(7)?,
-                    av_hash_str: r.get(8)?,
-                    bundle_hash_str: r.get(9)?,
-                })
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             },
         )
         .optional()?;
     auto_row
-        .map(|row| {
-            let data_content_hash = parse_hash(&row.data_hash_str)?;
-            let data_bytes = read_verified_object_bytes_conn(conn, cfg, data_content_hash)?;
-            let row_id_column = resolve_automation_row_id_column_conn(
-                conn,
-                cfg,
-                row.validation_report_id.as_deref(),
-                &row.av_hash_str,
-            )?;
-            let pinned_project_sources =
-                read_pinned_project_sources_from_bundle_conn(conn, cfg, &row.bundle_hash_str)?;
-            Ok(MechanicalAutomationInputs {
-                automation_version_id: row.automation_version_id,
-                data_revision_id: row.data_revision_id,
-                automation_mode: row.automation_mode,
-                model_policy: row.model_policy,
-                data_content_hash,
-                parser_profile_hash: parse_hash(&row.profile_hash_str)?,
-                row_count: u64::try_from(row.row_count_i64).unwrap_or(0),
-                data_bytes,
-                row_id_column,
-                pinned_project_sources,
-            })
-        })
+        .map(
+            |(
+                automation_version_id,
+                data_revision_id,
+                automation_mode,
+                model_policy,
+                data_hash_str,
+                profile_hash_str,
+                row_count_i64,
+            )| {
+                let data_content_hash = parse_hash(&data_hash_str)?;
+                let data_bytes = read_verified_object_bytes_conn(conn, cfg, data_content_hash)?;
+                Ok(MechanicalAutomationInputs {
+                    automation_version_id,
+                    data_revision_id,
+                    automation_mode,
+                    model_policy,
+                    data_content_hash,
+                    parser_profile_hash: parse_hash(&profile_hash_str)?,
+                    row_count: u64::try_from(row_count_i64).unwrap_or(0),
+                    data_bytes,
+                })
+            },
+        )
         .transpose()
-}
-
-fn extract_row_id_column_from_json(doc: &Value) -> Option<String> {
-    if let Some(col) = doc.get("row_id_column").and_then(Value::as_str)
-        && !col.trim().is_empty()
-    {
-        return Some(col.to_owned());
-    }
-    if let Some(params) = doc.get("parameters").and_then(Value::as_object) {
-        if let Some(col) = params.get("row_id_column").and_then(Value::as_str)
-            && !col.trim().is_empty()
-        {
-            return Some(col.to_owned());
-        }
-        if let Some(jk) = params.get("join_key").and_then(Value::as_str)
-            && !jk.trim().is_empty()
-        {
-            return Some(jk.to_owned());
-        }
-    }
-    None
-}
-
-fn resolve_automation_row_id_column_conn(
-    conn: &Connection,
-    cfg: &StoreConfig,
-    validation_report_id: Option<&str>,
-    av_hash_str: &str,
-) -> Result<Option<String>, StoreError> {
-    if let Some(report_id) = validation_report_id {
-        let checks_str: Option<String> = conn
-            .query_row(
-                "SELECT required_checks FROM evaluation_reports WHERE evaluation_report_id = ?1",
-                [report_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = checks_str
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(col) = extract_row_id_column_from_json(&val)
-        {
-            return Ok(Some(col));
-        }
-    }
-    if let Ok(av_hash) = parse_hash(av_hash_str)
-        && let Ok(av_bytes) = read_verified_object_bytes_conn(conn, cfg, av_hash)
-        && let Ok(av_val) = serde_json::from_slice::<Value>(&av_bytes)
-        && let Some(col) = extract_row_id_column_from_json(&av_val)
-    {
-        return Ok(Some(col));
-    }
-    Ok(None)
-}
-
-fn read_pinned_project_sources_from_bundle_conn(
-    conn: &Connection,
-    cfg: &StoreConfig,
-    bundle_hash_str: &str,
-) -> Result<BTreeMap<String, Sha256Digest>, StoreError> {
-    let bundle_hash = parse_hash(bundle_hash_str)?;
-    let bytes = read_verified_object_bytes_conn(conn, cfg, bundle_hash)?;
-    let plan: crate::workflow_run_plan::RunPlan = serde_json::from_slice(&bytes)?;
-    Ok(plan
-        .automation
-        .map(|a| a.pinned_project_sources)
-        .unwrap_or_default())
 }
 
 fn read_replay_worker_row_conn(
@@ -4824,42 +4794,10 @@ fn read_replay_actions_conn(
         .collect()
 }
 
-fn has_unconditional_for_each(node: &Value) -> bool {
-    match node.get("kind").and_then(Value::as_str) {
-        Some("for_each") => true,
-        Some("sequence") => node
-            .get("steps")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| steps.iter().any(has_unconditional_for_each)),
-        Some("parallel") => node
-            .get("branches")
-            .and_then(Value::as_array)
-            .is_some_and(|branches| branches.iter().any(has_unconditional_for_each)),
-        _ => false,
-    }
-}
-
-fn for_each_is_conditionally_gated_tx(
-    tx: &Transaction<'_>,
-    cfg: &StoreConfig,
-    def_hash_str: &str,
-) -> Result<bool, StoreError> {
-    let def_hash = parse_hash(def_hash_str)?;
-    let def_bytes = read_verified_object_bytes_conn(tx, cfg, def_hash)?;
-    let workflow: Value = serde_json::from_slice(&def_bytes)?;
-    let Some(body) = workflow.get("body") else {
-        return Ok(false);
-    };
-    Ok(!has_unconditional_for_each(body))
-}
-
 fn tx_verify_complete_replay_preconditions(
     tx: &Transaction<'_>,
-    cfg: &StoreConfig,
     run_str: &str,
     step_id: &str,
-    def_hash_str: &str,
-    allow_unactivated_for_each: bool,
 ) -> Result<(), StoreError> {
     if let Some((item_count, next_index, batch_start, phase)) = tx
         .query_row(
@@ -4878,16 +4816,9 @@ fn tx_verify_complete_replay_preconditions(
         .optional()?
         && (next_index != item_count || batch_start != item_count || phase != "body")
     {
-        let unactivated_conditional = allow_unactivated_for_each
-            && next_index == 0
-            && batch_start == 0
-            && phase == "body"
-            && for_each_is_conditionally_gated_tx(tx, cfg, def_hash_str)?;
-        if !unactivated_conditional {
-            return Err(invalid(
-                "clôture du run refusée : le curseur for_each n'est pas terminé",
-            ));
-        }
+        return Err(invalid(
+            "clôture du run refusée : le curseur for_each n'est pas terminé",
+        ));
     }
     let bad_actions: bool = tx.query_row(
         "SELECT EXISTS(
