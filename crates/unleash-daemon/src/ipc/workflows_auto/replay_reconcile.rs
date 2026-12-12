@@ -35,7 +35,7 @@ impl DurableReplayPort<'_> {
             .ok_or_else(|| {
                 input_error("action de rapprochement absente de la définition engagée")
             })?;
-        let project = self.authorize_reconciliation(&node)?;
+        let (project, expected_right) = self.authorize_reconciliation(leaf_id, &node)?;
         let action_id = match self.begin_action(leaf_id, node.scope_key().as_str(), effect_key)? {
             BeginMechanicalActionOutcome::Dispatched { action_id, .. } => action_id,
             BeginMechanicalActionOutcome::AlreadyConfirmed { action_id } => {
@@ -67,17 +67,18 @@ impl DurableReplayPort<'_> {
             outcome_state: "observed_success".to_owned(),
             advance_item: None,
         };
-        let (outputs, report) = match self.produce_reconciliation(&node, action_id, &project) {
-            Ok(result) => result,
-            Err(error) => {
-                let mut failed = request;
-                "observed_failure".clone_into(&mut failed.outcome_state);
-                let result = self.runtime.store.finish_mechanical_item_action(failed);
-                let cursor = self.handle_finish_action_result(action_id, result)?;
-                let _ = self.ev_tx.blocking_send(cursor);
-                return Err(error);
-            }
-        };
+        let (outputs, report) =
+            match self.produce_reconciliation(&node, action_id, &project, expected_right) {
+                Ok(result) => result,
+                Err(error) => {
+                    let mut failed = request;
+                    "observed_failure".clone_into(&mut failed.outcome_state);
+                    let result = self.runtime.store.finish_mechanical_item_action(failed);
+                    let cursor = self.handle_finish_action_result(action_id, result)?;
+                    let _ = self.ev_tx.blocking_send(cursor);
+                    return Err(error);
+                }
+            };
         let result = self
             .runtime
             .store
@@ -92,8 +93,9 @@ impl DurableReplayPort<'_> {
 
     fn authorize_reconciliation(
         &self,
+        leaf_id: &str,
         node: &ActionNode,
-    ) -> Result<unleash_store::ProjectRecord, AutomationError> {
+    ) -> Result<(unleash_store::ProjectRecord, Option<Sha256Digest>), AutomationError> {
         let project = self
             .runtime
             .store
@@ -129,7 +131,12 @@ impl DurableReplayPort<'_> {
                     .to_owned(),
             });
         }
-        Ok(project)
+        let right = plan
+            .get("reconciliation_sources")
+            .and_then(|sources| sources.get(leaf_id))
+            .and_then(Value::as_str)
+            .and_then(|digest| digest.parse().ok());
+        Ok((project, right))
     }
 
     fn produce_reconciliation(
@@ -137,6 +144,7 @@ impl DurableReplayPort<'_> {
         node: &ActionNode,
         action_id: ActionId,
         project: &unleash_store::ProjectRecord,
+        expected_right: Option<Sha256Digest>,
     ) -> Result<(Value, Value), AutomationError> {
         let data = self
             .reconciliation_inputs
@@ -172,7 +180,7 @@ impl DurableReplayPort<'_> {
         } else {
             // Existing confined project reader; this identifier only correlates a local diagnostic
             // to its initiating action and is never persisted as a command receipt.
-            super::super::data::read_project_relative_file(
+            let bytes = super::super::data::read_project_relative_file(
                 project,
                 params.right_source.as_str(),
                 CommandId::from_uuid(action_id.as_uuid()),
@@ -182,7 +190,13 @@ impl DurableReplayPort<'_> {
                     "source CSV droite indisponible ou refusée : {}",
                     error.message
                 ))
-            })?
+            })?;
+            if expected_right != Some(Sha256Digest::from_bytes(&bytes)) {
+                return Err(input_error(
+                    "source CSV droite différente de la préparation",
+                ));
+            }
+            bytes
         };
         let config = ReconcileCsvConfig {
             left_profile,

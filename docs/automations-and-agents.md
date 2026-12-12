@@ -43,3 +43,5 @@ L’empreinte de lot inclut la projection des résultats observés après chaque
 Le replay de qualification v1.2 vérifie les opérations atteintes avec la même règle que le driver. `demo.data.render` ne peut pas valider un rendu sans producteur.
 
 Pour conserver les identifiants métier, indiquez `row_id_column` dans le schéma JSON de `schema_ref` dès l’import. La révision conserve ce schéma avec les données. La qualification et le rejeu relisent les mêmes identifiants. Réimportez les CSV dont le schéma n’avait pas été conservé.
+
+Pour `demo.contract.reconciliation@1`, la préparation du run lie l’aperçu à l’empreinte de chaque fichier droit distinct. Gardez ces fichiers accessibles et inchangés jusqu’au calcul. Une disparition ou un remplacement provoque `AUTOMATION_INPUT_INVALID` sans rapport. Pour accepter une nouvelle version, préparez un nouveau run. Après confirmation, la reprise réutilise le rapport retenu.

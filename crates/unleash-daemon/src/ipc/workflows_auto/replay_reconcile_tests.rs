@@ -319,8 +319,42 @@ fn t_f019_015_repaired_csv_produces_real_report_for_completion() {
 fn t_f019_015_reconcile_missing_source_is_not_observed_success() {
     let (bench, state, active) = reconciliation_bench("f019-reconciliation-missing-source");
     std::fs::remove_file(bench.dir.path().join("csv-sources/right.csv")).unwrap();
+    assert_reconciliation_input_failure(&bench, &state, &active);
+}
+
+#[test]
+fn t_f019_m16_followup_right_source_changed_before_dispatch() {
+    let (mut bench, state, active) = reconciliation_bench("m16-source-change");
+    let unchanged = RunId::from_u128(0xD019_1502);
+    bench.prepare_run(unchanged, None);
+    std::fs::write(
+        bench.dir.path().join("csv-sources/right.csv"),
+        b"id,qty,currency\ninvoice-a,2,EUR\n",
+    )
+    .unwrap();
+    let changed = RunId::from_u128(0xD019_1503);
+    bench.prepare_run(changed, None);
+    let preview = |run| {
+        bench
+            .runtime
+            .store
+            .get_run_snapshot(run, bench.project, None)
+            .unwrap()
+            .value
+            .preview_digest
+    };
+    assert_eq!(preview(state.run_id), preview(unchanged));
+    assert_ne!(preview(state.run_id), preview(changed));
+    assert_reconciliation_input_failure(&bench, &state, &active);
+}
+
+fn assert_reconciliation_input_failure(
+    bench: &DriverTestBench,
+    state: &MechanicalReplayState,
+    active: &unleash_store::ActiveMechanicalReservation,
+) {
     let (tx, mut rx) = mpsc::channel(16);
-    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    let outcome = run_blocking_ast_replay(&bench.runtime, state, active, &tx);
     while rx.try_recv().is_ok() {}
     assert!(
         matches!(outcome, BlockingReplayOutcome::Failed { ref code, .. } if code == "AUTOMATION_INPUT_INVALID")

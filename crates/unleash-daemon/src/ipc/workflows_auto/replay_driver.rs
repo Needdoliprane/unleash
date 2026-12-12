@@ -1953,10 +1953,12 @@ mod tests {
                 "CreateRun",
                 create_body,
             );
-            self.runtime
-                .store
-                .create_prepared_workflow_run(create_env, self.caller.clone())
-                .unwrap();
+            super::super::prepare_run_with_sources(
+                &self.runtime.store,
+                create_env,
+                self.caller.clone(),
+            )
+            .unwrap();
         }
 
         fn start_prepared(&mut self, run_id: RunId) -> Revision {

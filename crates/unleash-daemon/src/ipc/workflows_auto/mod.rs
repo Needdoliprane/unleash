@@ -264,6 +264,22 @@ async fn query_workflow_validation(
     query_projection_response(query.request_id, projection)
 }
 
+fn prepare_run_with_sources(
+    store: &UnleashStore,
+    command: CommandEnvelope,
+    caller: CallerAuthority,
+) -> Result<CommitOutcome, StoreError> {
+    let id = command.command_id;
+    store.create_prepared_workflow_run_with_sources(command, caller, |project, path| {
+        data::read_project_relative_file(project, path, id)
+            .map(|bytes| Sha256Digest::from_bytes(&bytes))
+            .map_err(|_| StoreError::InvalidArgument {
+                reason: Some(ReasonCode::AutomationInputInvalid),
+                message: "source de rapprochement indisponible".to_owned(),
+            })
+    })
+}
+
 async fn commit_workflow_run(
     store: Arc<UnleashStore>,
     availability: ExecutionVersionsAvailability,
@@ -292,9 +308,7 @@ async fn commit_workflow_run(
     };
     tokio::task::spawn_blocking(move || {
         if creating {
-            store
-                .create_prepared_workflow_run(command, caller)
-                .map(|outcome| (outcome, 1))
+            prepare_run_with_sources(&store, command, caller).map(|outcome| (outcome, 1))
         } else {
             validate_prepared_run_pinned_execution_versions(&store, &command, &availability)?;
             store.start_prepared_workflow_run_with_contract(command, caller, move |evidence| {

@@ -188,8 +188,23 @@ impl UnleashStore {
     /// version, conflicting identity, or stale mission or daemon state.
     pub fn create_prepared_workflow_run(
         &self,
+        envelope: CommandEnvelope,
+        caller: CallerAuthority,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.create_prepared_workflow_run_with_sources(envelope, caller, |_, _| {
+            Err(invalid("a project reader is required for reconciliation"))
+        })
+    }
+
+    /// Bind each distinct right-hand CSV to the effective plan before publishing the preview.
+    ///
+    /// # Errors
+    /// Also refuses a missing or unauthorized project source.
+    pub fn create_prepared_workflow_run_with_sources(
+        &self,
         mut envelope: CommandEnvelope,
         caller: CallerAuthority,
+        read_source: impl Fn(&crate::ProjectRecord, &str) -> Result<Sha256Digest, StoreError>,
     ) -> Result<CommitOutcome, StoreError> {
         envelope
             .actor_ref
@@ -200,7 +215,7 @@ impl UnleashStore {
         let (inputs, plan, epoch, source_provenance) = if let Some(receipt) = replay()? {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         } else {
-            match self.resolve_run_plan(&envelope, &caller, &request) {
+            match self.resolve_run_plan(&envelope, &caller, &request, read_source) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     return replay()?.map_or(Err(error), |receipt| {
@@ -312,6 +327,7 @@ impl UnleashStore {
         envelope: &CommandEnvelope,
         caller: &CallerAuthority,
         request: &Request,
+        read_source: impl Fn(&crate::ProjectRecord, &str) -> Result<Sha256Digest, StoreError>,
     ) -> Result<
         (
             Inputs,
@@ -338,7 +354,7 @@ impl UnleashStore {
                 project,
                 &inputs.workflow_version_id,
             )?;
-            let plan = workflow_run_plan::resolve(
+            let (mut plan, sources) = workflow_run_plan::resolve(
                 conn,
                 self.config(),
                 &PlanSource {
@@ -352,6 +368,14 @@ impl UnleashStore {
                     inputs: inputs.pinned_parameters.as_ref(),
                 },
             )?;
+            if !sources.is_empty() {
+                require_run_access(conn, project, caller)?;
+                let record = source_project(conn, project, &plan, envelope)?;
+                for (id, path) in sources {
+                    plan.reconciliation_sources
+                        .insert(id, read_source(&record, &path)?);
+                }
+            }
             Ok((inputs, plan, daemon.daemon_epoch, source_provenance))
         })
     }
@@ -472,6 +496,31 @@ fn verify_target(
     Ok((project, current))
 }
 
+fn source_project(
+    conn: &Connection,
+    project: ProjectId,
+    plan: &RunPlan,
+    envelope: &CommandEnvelope,
+) -> Result<crate::ProjectRecord, StoreError> {
+    let record = crate::projects_settings::get_project_conn(conn, project)?;
+    plan.require_current_project_scopes(project, record.revision, envelope.command_id)?;
+    Ok(record)
+}
+
+fn require_run_access(
+    conn: &Connection,
+    project: ProjectId,
+    caller: &CallerAuthority,
+) -> Result<(), StoreError> {
+    ensure_scope_not_frozen_tx(conn, Some(project), None, None)?;
+    ensure_subject_not_blocked_tx(
+        conn,
+        SubjectKind::Actor,
+        caller.actor_id.as_str(),
+        Some(project),
+    )
+}
+
 pub(crate) fn commit_tx(
     tx: &Transaction<'_>,
     (config, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
@@ -493,13 +542,10 @@ pub(crate) fn commit_tx(
             message: "prepared run crosses daemon epochs".to_owned(),
         });
     }
-    ensure_scope_not_frozen_tx(tx, Some(project), None, None)?;
-    ensure_subject_not_blocked_tx(
-        tx,
-        SubjectKind::Actor,
-        publication.caller.actor_id.as_str(),
-        Some(project),
-    )?;
+    require_run_access(tx, project, &publication.caller)?;
+    if !publication.plan.reconciliation_sources.is_empty() {
+        source_project(tx, project, &publication.plan, envelope)?;
+    }
     workflow_publication::revalidate_run_provenance(
         tx,
         project,
