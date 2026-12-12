@@ -32,15 +32,17 @@ use crate::v2::{
     decode_item_commit_receipt_strict, decode_shard_context_strict,
 };
 use crate::wire::{
-    AifmErrorCode, HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES,
-    MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES, MAX_REVIEW_BYTES, WorkerAcknowledgementReadRequest,
-    WorkerAcknowledgementReceipt, WorkerAcknowledgementRequest, WorkerMissionManifest,
-    WorkerMissionRequest, WorkerReviewContext, WorkerReviewContextRequest,
+    AifmErrorCode, HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_ATTACHMENT_PAGE_BYTES,
+    MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES, MAX_REVIEW_BYTES,
+    WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt, WorkerAcknowledgementRequest,
+    WorkerMissionManifest, WorkerMissionRequest, WorkerReviewContext, WorkerReviewContextRequest,
     WorkerReviewReportReadRequest, WorkerReviewReportReceipt, WorkerReviewReportRequest,
-    WorkerStartClaim, WorkerStartClaimRequest, decode_error_strict, decode_manifest_strict,
-    decode_receipt_strict, decode_review_context_strict, decode_review_report_strict,
-    decode_start_claim_strict, encode_bounded_request_with_limit,
-    encode_bounded_utf8_request_with_limit, prefixed_sha256, verify_sha256_header,
+    WorkerStartClaim, WorkerStartClaimRequest, WorkerWebhookAttachmentPageRequest,
+    WorkerWebhookAttachmentPageResponse, WorkflowExecutionBundleV1, decode_error_strict,
+    decode_manifest_strict, decode_receipt_strict, decode_review_context_strict,
+    decode_review_report_strict, decode_start_claim_strict, decode_webhook_attachment_page_strict,
+    encode_bounded_request_with_limit, encode_bounded_utf8_request_with_limit, prefixed_sha256,
+    verify_sha256_header,
 };
 use crate::wire_v2::{
     ERR_IDEMPOTENCY_CONFLICT, ERR_TOOL_PROXY_OUTCOME_UNKNOWN, HEADER_CORRELATION_ID,
@@ -59,6 +61,7 @@ use crate::wire_v2::{
 };
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
+const WEBHOOK_ATTACHMENT_PAGE_PATH: &str = "/internal/v1/worker-missions/webhook-attachment-page";
 
 /// Résolveur DNS anti-SSRF / anti-IMDS partagé par les clients sortants `unleash-aifm-bootstrap`.
 ///
@@ -260,6 +263,57 @@ impl AifmHttpClient {
                 last_status: Some(status),
                 code: Some(code),
                 reason: String::from("réponse 503 reçue sur /fetch"),
+            }),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/webhook-attachment-page` pour télécharger une
+    /// page rasterisée CDR propre (PNG) et vérifie sa signature PNG ainsi que son empreinte SHA-256
+    /// contre le bundle `aifm.workflow-execution.v1`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP (`403`/`404`/`503`),
+    /// dépassement de taille ou divergence de digest SHA-256 / PNG.
+    pub async fn fetch_webhook_attachment_page(
+        &self,
+        req: &WorkerWebhookAttachmentPageRequest,
+        bundle: &WorkflowExecutionBundleV1,
+    ) -> Result<(WorkerWebhookAttachmentPageResponse, Vec<u8>), BootstrapError> {
+        bundle
+            .validate()
+            .map_err(|reason| BootstrapError::IntegrityViolation { reason })?;
+        match self
+            .post_v1_json(
+                "webhook-attachment-page",
+                WEBHOOK_ATTACHMENT_PAGE_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_ATTACHMENT_PAGE_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                let resp = decode_webhook_attachment_page_strict(&bytes)?;
+                if resp.attachment_id != req.attachment_id || resp.page_number != req.page_number {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from(
+                            "réponse /webhook-attachment-page divergente de (attachment_id, page_number)",
+                        ),
+                    });
+                }
+                let png_bytes = resp.decode_and_verify_png(bundle)?;
+                Ok((resp, png_bytes))
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /webhook-attachment-page"),
             }),
         }
     }

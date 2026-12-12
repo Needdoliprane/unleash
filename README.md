@@ -98,7 +98,7 @@ flowchart LR
   - [`docs/providers.md`](docs/providers.md) — OpenAI, Anthropic, Google Gemini (`x-goog-api-key`), Ollama, LM Studio, `llama.cpp`, MLX, vLLM & endpoints mTLS
   - [`docs/automations-and-agents.md`](docs/automations-and-agents.md) — Automatisations F019 déterministes, hiérarchie `N+2`/`N+1`/`N`, PTY & frontière Q-21
   - [`docs/web-and-oidc.md`](docs/web-and-oidc.md) — `unleash-web` (`unleash web serve`), 5 profils d'authentification, Keycloak OIDC & reverse proxy
-  - [`docs/ai-guard-integration.md`](docs/ai-guard-integration.md) — `GuardPort v1.1`, approbation humaine, kill-switch & mode Worker Zero-Secret
+  - [`docs/ai-guard-integration.md`](docs/ai-guard-integration.md) — `GuardPort v1.1`, approbation humaine, kill-switch & mode Worker Zero-Secret (inclut la consommation des pièces jointes assainies CDR via le bundle `aifm.workflow-execution.v1` dans `unleash-aifm-bootstrap`)
   - [`docs/deployment.md`](docs/deployment.md) — Comparatif Local, Compose, SQLite/MySQL ADR-21, SSE/NATS ADR-26 & Kubernetes DEV/QA
   - [`docs/troubleshooting.md`](docs/troubleshooting.md) — Dépannage ports, `/run/user/<uid>`, montage réseau, trousseau OS & `make reset CONFIRM=1`
 - **8 exemples exécutables** : [`examples/README.md`](examples/README.md) (`make examples-check` et `make examples-all`)

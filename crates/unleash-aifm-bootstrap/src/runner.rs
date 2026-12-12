@@ -19,10 +19,10 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use crate::bootstrap::{
-    BootstrapOptions, DaemonBootstrapIdentity, PinnedWorkflowBinding, UnavailableStatus,
-    connect_and_preflight_daemon, derive_uuid, execute_bootstrap_to_ack_confirmed_with_manifest,
-    extract_daemon_identity, object_from_value, send_checked_command,
-    verify_pinned_workflow_readback_matches_report, wait_before_503_retry,
+    BootstrapOptions, DaemonBootstrapIdentity, MaterializedWorkflowBundleV1, PinnedWorkflowBinding,
+    UnavailableStatus, connect_and_preflight_daemon, derive_uuid,
+    execute_bootstrap_to_ack_confirmed_with_manifest, extract_daemon_identity, object_from_value,
+    send_checked_command, verify_pinned_workflow_readback_matches_report, wait_before_503_retry,
 };
 use crate::client::{AifmHttpClient, EndpointOutcome};
 use crate::config::{
@@ -243,6 +243,7 @@ struct ClaimStartInternal {
     effective_allow_external: bool,
     effective_model_policy: Option<WorkerModelPolicy>,
     effective_egress_profile: Option<String>,
+    materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
 }
 
 #[expect(
@@ -489,6 +490,7 @@ async fn run_worker_claim_start_internal(
         effective_allow_external,
         effective_model_policy,
         effective_egress_profile,
+        materialized_bundle: state.materialized_bundle,
     })
 }
 
@@ -1810,6 +1812,8 @@ pub struct WorkerV2StepContext {
     pub egress_profile: Option<String>,
     /// Contexte figé de revue lorsque `mission_kind == MissionKind::CommitReview`.
     pub review_context: Option<WorkerReviewContext>,
+    /// Bundle webhook `aifm.workflow-execution.v1` matérialisé (pages PNG assainies + entrées), si présent.
+    pub materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
     next_event_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -2263,6 +2267,7 @@ where
         model_policy: internal.effective_model_policy,
         egress_profile: internal.effective_egress_profile,
         review_context: None,
+        materialized_bundle: internal.materialized_bundle,
         next_event_seq: std::sync::Arc::clone(&next_event_seq),
     };
 
@@ -2392,6 +2397,7 @@ where
         model_policy,
         egress_profile,
         review_context: Some(context.clone()),
+        materialized_bundle: None,
         next_event_seq,
     };
     let decision = step_fn(step_ctx).await?;
