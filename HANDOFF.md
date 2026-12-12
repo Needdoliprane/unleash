@@ -4,22 +4,44 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T23:41:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-13T00:06:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (intégration de `fix/m19-codex-v2-integration` portant `fix/codex-v2-audit-unleash@7b3590b4` + `fix/codex-v2-cablage@82d44a72` + correctif flake CI macOS `#49019831220` + alignements ; `main@b760ba0a` retenue en **NO GO** tant que CI `ci.yml` + `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`) + déploiement/recette K8s DEV/QA sur le nouveau digest OCI ne sont pas 100 % PASS)
-- **SHA Git de départ (Mandat Actif 19)** : `09dedbce`
-- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — à promouvoir vers le digest du nouveau HEAD `dev` après CI verte)
-- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 19 — 100 % des portes locales, front, Python, Playwright OIDC, MySQL/NATS, AI-Guard/AIFM et K8s DEV/QA verts, intégration sur `dev`, en attente asynchrone des pipelines GitHub Actions (`ci.yml` + `container-image.yml`) avant bascule image DEV/QA et promotion conditionnelle `main` (`core.fileMode = false`, zéro secret exposé `INV-052`, worktrees `codex-audit-v2` conservés intacts en lecture seule)
+- **Branche active** : `dev` (intégration de `feat/m23-k8s-ha` — Mandat Actif 23 §1.4 Haute Disponibilité K8s `HA-Warm-Recovery` + `HA-Active` ; `main@b760ba0a` retenue en **NO GO** tant que la CI du nouveau HEAD `dev` (`ci.yml` + `container-image.yml` `ci-gate` + Docker Scout `0C/0H fixable`) et le déploiement du nouvel artefact OCI sur QA ne sont pas 100 % PASS)
+- **SHA Git de départ (Mandat Actif 23)** : `1a432692`
+- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — manifests `HA-Warm-Recovery` déjà déployés et qualifiés sur DEV & QA ; bascule digest vers le nouveau HEAD `dev` après CI verte)
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 23 §1.4 — 100 % des portes locales, tests HA-Active Rust (`ha_multi_pod`, `t_ha_leader_election`), Kustomize (`dev`/`qa`/`prod-ha`), docs/SPDX/validate et qualification HA QA live (`verify-k8s-ha.py --audit-only` `0 GAP` sur `unleash` + `--pod-kill --target unleash` **PASS** RTO ~6s + `verify_k8s_unleash.py --env qa --compare-dev` **11/11 PASS**) verts, en attente asynchrone des pipelines CI `dev` (règle #8, zéro attente passive)
 
 ### Runs CI / Pipelines asynchrones
-- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 19) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
-- `ci` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831220 — `DONE (failure)` diagnostiquée et corrigée (4/5 jobs verts ; unique échec sur `Rust (macos-latest)` : deadline serrée `30_000` ms sur `t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall`, portée à `60_000` ms = plafond `FrozenConnectRequest`).
+- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 23) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293860 — `EN ATTENTE CI`.
+- `container-image` sur `dev@1a432692` : https://github.com/Needdoliprane/unleash/actions/runs/49036293878 — `EN ATTENTE CI`.
+- `ci` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831220 — `DONE (failure)` diagnostiquée et corrigée dans Mandat 19 (`1a432692`).
 - `container-image` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831324 — `DONE` (`completed / success`, `CI Gate` 5/5 + image `linux/amd64` Scout/SBOM/SLSA).
-- `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `DONE` (`completed / success`).
 - `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
 - `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
 
 ## 2. Journal chronologique des actions
+
+0au. **`2026-12-13T00:06:00+01:00` — `[DONE]` Mandat Actif 23 (§1.4 Unleash) : Haute Disponibilité Interne Kubernetes (`HA-Warm-Recovery` DEV/QA + `HA-Active` `prod-ha` multi-Pod & `Lease` K8s) ; `[EN ATTENTE CI]` Pipelines `dev` → bascule digest OCI DEV/QA → promotion conditionnelle `main`** :
+     - **Profil `HA-Warm-Recovery` (`deploy/k8s/base/deployment.yaml`, overlays `dev` & `qa`)** :
+       - Annotations d'exemption explicites (`ovpt.io/ha-tier: "HA-Warm-Recovery"`, `ovpt.io/ha-exemption-reason`, `ovpt.io/ha-rpo-graceful: "0s"`, `ovpt.io/ha-rpo-sigkill: "3s"`, `ovpt.io/ha-rto-target: "30s"`).
+       - Ajout label `app: unleash` sur `metadata.labels` et `spec.template.metadata.labels` (sans altérer `spec.selector.matchLabels` immuable) pour compatibilité directe avec `verify-k8s-ha.py --pod-kill --env qa --target unleash`.
+       - Sondes finement calibrées (`startupProbe 1s / failureThreshold 30`, `readinessProbe 5s`, `livenessProbe 15s`) + `lifecycle.preStop` (`sleep 5`) sur `unleash-web` + `terminationGracePeriodSeconds: 60` (drain gracieux + flush WAL/snapshot atomique monotone final sur `SIGTERM`).
+     - **Profil `HA-Active` (prêt pour production HA)** :
+       - **Sessions OIDC/Web multi-Pod (`crates/unleash-web/src/{config,session,server}.rs`)** : clé partagée opt-in `session_signing_key_file` (`0400`/`0600`, `>= 32` octets hex, zéroïsée, `INV-052`, zéro nouvelle dépendance) émettant des cookies signés **HMAC-SHA256** (`u1.<payload>.<sig>`, zéro jeton OIDC conservé) validables sur tous les réplicas `unleash-web` + révocation immédiate par `session_id` au logout.
+       - **Élection de leader `coordination.k8s.io/v1` `Lease` (`crates/unleash-daemon/src/ha_leader.rs`)** : `LeaseTiming` validé fail-closed (`15s / 10s / 2s` conforme à `ha-contract.md` §2.2), `LeaderElector` avec clôture monotone `fence = lease_transitions` (`LeaseError::StaleFence` contre tout ancien leader ralenti), bascule `< 15 s` sur perte brutale et libération volontaire immédiate sur `SIGTERM`.
+       - **Overlay Kustomize `deploy/k8s/overlays/prod-ha/`** (`kustomization.yaml`, `deployment-web-ha.yaml`, `deployment-daemon-ha.yaml`, `pdb.yaml`, `rbac-lease.yaml`, `unleash-web.toml`) : `unleash-web` (`replicas: 2`, `RollingUpdate maxUnavailable: 0`, `topologySpreadConstraints`, `PDB minAvailable: 1`, `preStop`, `session_signing_key_file`), `unleash-daemon` (`replicas: 2` actif-passif, `Role` minimal sur `Lease/unleash-scheduler-leader`, `PDB minAvailable: 1`, MySQL ADR-21 + NATS ADR-26), 100 % `PodSecurity restricted`.
+     - **Documentation & tests permanents** :
+       - Nouveau guide [`docs/deployment-ha.md`](docs/deployment-ha.md) + liens synchronisés dans `docs/deployment.md` et `deploy/k8s/README.md` (`0` lien mort, `0` chemin personnel).
+       - Tests Rust : `crates/unleash-web/tests/ha_multi_pod.rs` (**1/1 PASS** en `1.21s` : 2 réplicas `unleash-web`, arrêt Pod A en pleine rafale → **0x 5xx / 0x 401**, rejet `401` sur cookie altéré/mauvaise clé/logout) + `crates/unleash-daemon/tests/t_ha_leader_election.rs` (**1/1 PASS** en `0.00s` : **0** double exécution sur 20 ticks, bascule `< 15 s`, `StaleFence`, libération `SIGTERM`).
+       - Tests Python : `tools/test_k8s_persistence.py` (**4/4 OK** dont `test_prod_ha_overlay_declares_active_web_and_lease_coordinator`), `tools/test_container_hardening.py` (**13/13 OK**), `tools/test_docs_and_examples.py` (**6/6 OK**), `kubectl kustomize` **`3/3` (`dev`, `qa`, `prod-ha`) OK**, `generate_sbom.py --check-spdx --check` **OK (`1278/1278`, `missing: 0`)**, `validate.py .` (JSON Schema actif) **`0 errors, 0 warnings`**.
+       - Portes Rust : `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` (**0 warning**), `cargo deny check` (**OK**), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` (**0 warning**).
+     - **Qualification Live K8s DEV & QA (`HA-Warm-Recovery`)** :
+       - Rollout DEV (`unleash-57cb65fbb9-84tzz`) & QA (`unleash-68968fc949-sqsrc`) 100 % OK.
+       - `verify-k8s-ha.py --audit-only --env qa` : `unleash Dep/unleash` **`PRB=Y · DRN=Y · EXEMPT (HA-Warm-Recovery) · 0 GAP`**.
+       - `verify-k8s-ha.py --pod-kill --env qa --target unleash` : **`PASS`** (`total=225, ok=195, 5xx=30, conn_err=0` → **RTO mesuré ~6 s**, Pod recréé `Ready` sur `qa-worker-01`, 0 erreur de connexion).
+       - `verify_k8s_unleash.py --env qa --compare-dev` : **`ALL 11 K8S UNLEASH E2E CHECKS PASSED`** (dont SSE `75 ms` + hard-kill `6rbgj -> jtq8w` survie projet `51cca685` sans corruption ni régression `(epoch, seq)`).
+     - **Promotion Git** : merge `--no-ff` de `feat/m23-k8s-ha` sur `dev` + push `origin/dev` ; `main@b760ba0a` retenue jusqu'à CI verte + bascule digest OCI DEV/QA + recette QA sur le nouveau digest (zéro tag `v*`).
 
 0at. **`2026-12-12T23:41:00+01:00` — `[DONE]` Mandat Actif 19 (Reprise Neon 2/4) : Intégration Codex V2 Audit M16 (`7b3590b4`) + Câblage M17 (`82d44a72`) + Correctif CI macOS `#49019831220` + Qualification Complète ; `[EN ATTENTE CI]` Pipelines `dev` → K8s DEV/QA → Promotion conditionnelle `main`** :
      - **Intégration Git sans doublon ni conflit** :

@@ -5,8 +5,15 @@ metadata:
   name: unleash
   namespace: unleash
   labels:
+    app: unleash
     app.kubernetes.io/name: unleash
     app.kubernetes.io/component: remote-web-ui
+  annotations:
+    ovpt.io/ha-tier: "HA-Warm-Recovery"
+    ovpt.io/ha-exemption-reason: "Single-writer SQLite WAL on local emptyDir with atomic monotonic NFS sync (INV-032, REQ-CORE-001)"
+    ovpt.io/ha-rpo-graceful: "0s"
+    ovpt.io/ha-rpo-sigkill: "3s"
+    ovpt.io/ha-rto-target: "30s"
 spec:
   replicas: 1
   strategy:
@@ -19,8 +26,11 @@ spec:
   template:
     metadata:
       labels:
+        app: unleash
         app.kubernetes.io/name: unleash
         app.kubernetes.io/component: remote-web-ui
+      annotations:
+        ovpt.io/ha-tier: "HA-Warm-Recovery"
     spec:
       serviceAccountName: unleash
       automountServiceAccountToken: false
@@ -174,8 +184,8 @@ spec:
                 - "2000"
                 - status
             initialDelaySeconds: 1
-            periodSeconds: 2
-            timeoutSeconds: 3
+            periodSeconds: 1
+            timeoutSeconds: 2
             failureThreshold: 30
           readinessProbe:
             exec:
@@ -186,8 +196,8 @@ spec:
                 - --timeout-ms
                 - "2000"
                 - status
-            periodSeconds: 10
-            timeoutSeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
             exec:
@@ -198,8 +208,8 @@ spec:
                 - --timeout-ms
                 - "2000"
                 - status
-            periodSeconds: 20
-            timeoutSeconds: 3
+            periodSeconds: 15
+            timeoutSeconds: 2
             failureThreshold: 3
           resources:
             requests:
@@ -256,6 +266,13 @@ spec:
             capabilities:
               drop:
                 - ALL
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
           startupProbe:
             httpGet:
               path: /api/v1/healthz
@@ -263,9 +280,9 @@ spec:
               httpHeaders:
                 - name: Host
                   value: unleash.base.k8s.home.arpa
-            initialDelaySeconds: 2
-            periodSeconds: 2
-            timeoutSeconds: 3
+            initialDelaySeconds: 1
+            periodSeconds: 1
+            timeoutSeconds: 2
             failureThreshold: 30
           readinessProbe:
             httpGet:
@@ -274,8 +291,8 @@ spec:
               httpHeaders:
                 - name: Host
                   value: unleash.base.k8s.home.arpa
-            periodSeconds: 10
-            timeoutSeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
             httpGet:
@@ -284,8 +301,8 @@ spec:
               httpHeaders:
                 - name: Host
                   value: unleash.base.k8s.home.arpa
-            periodSeconds: 20
-            timeoutSeconds: 3
+            periodSeconds: 15
+            timeoutSeconds: 2
             failureThreshold: 3
           resources:
             requests:

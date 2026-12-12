@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use ring::hmac;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -23,6 +26,78 @@ use crate::error::WebError;
 
 /// Plafond maximal de sessions simultanées conservées en mémoire.
 pub const MAX_ACTIVE_SESSIONS: usize = 4_096;
+
+const SIGNED_SESSION_PREFIX: &str = "u1.";
+const SIGNED_SESSION_DOMAIN: &[u8] = b"unleash.web.session.v1\0";
+const MAX_SIGNED_COOKIE_BYTES: usize = 3_072;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedSessionPayload {
+    v: u8,
+    sid: String,
+    act: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dn: Option<String>,
+    #[serde(default)]
+    ro: bool,
+    csrf: String,
+    iat: i64,
+    exp: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
+}
+
+fn sign_session_payload(
+    signing_key: &[u8],
+    payload: &SignedSessionPayload,
+) -> Result<Zeroizing<String>, WebError> {
+    let json = serde_json::to_vec(payload)
+        .map_err(|err| WebError::Server(format!("sérialisation session signée : {err}")))?;
+    let body_b64 = URL_SAFE_NO_PAD.encode(&json);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, signing_key);
+    let mut msg = Vec::with_capacity(SIGNED_SESSION_DOMAIN.len() + body_b64.len());
+    msg.extend_from_slice(SIGNED_SESSION_DOMAIN);
+    msg.extend_from_slice(body_b64.as_bytes());
+    let tag = hmac::sign(&key, &msg);
+    let sig_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    Ok(Zeroizing::new(format!(
+        "{SIGNED_SESSION_PREFIX}{body_b64}.{sig_b64}"
+    )))
+}
+
+fn verify_signed_session_payload(
+    signing_key: &[u8],
+    raw_token: &str,
+    now_unix: i64,
+) -> Option<SignedSessionPayload> {
+    if raw_token.len() > MAX_SIGNED_COOKIE_BYTES {
+        return None;
+    }
+    let rest = raw_token.strip_prefix(SIGNED_SESSION_PREFIX)?;
+    let (body_b64, sig_b64) = rest.split_once('.')?;
+    if body_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {
+        return None;
+    }
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, signing_key);
+    let mut msg = Vec::with_capacity(SIGNED_SESSION_DOMAIN.len() + body_b64.len());
+    msg.extend_from_slice(SIGNED_SESSION_DOMAIN);
+    msg.extend_from_slice(body_b64.as_bytes());
+    hmac::verify(&key, &msg, &sig_bytes).ok()?;
+    let json_bytes = URL_SAFE_NO_PAD.decode(body_b64).ok()?;
+    let payload: SignedSessionPayload = serde_json::from_slice(&json_bytes).ok()?;
+    if payload.v != 1
+        || payload.sid.is_empty()
+        || payload.act.is_empty()
+        || payload.csrf.len() < 32
+        || payload.exp <= now_unix
+        || payload.iat > payload.exp
+    {
+        return None;
+    }
+    Some(payload)
+}
 
 /// Génère un jeton aléatoire cryptographique de 256 bits encodé en base64url sans padding.
 ///
@@ -150,21 +225,30 @@ impl fmt::Debug for RevokedSession {
 }
 
 /// Magasin en mémoire borné des sessions authentifiées d'`unleash-web`.
+///
+/// Lorsque `signing_key` est renseigné (`HA-Active`, `replicas >= 2`), les jetons cookie sont
+/// signés en HMAC-SHA256 afin que tout réplica partageant la même clé valide immédiatement
+/// une session ouverte sur un autre Pod sans état partagé supplémentaire.
 pub struct SessionStore {
     ttl: Duration,
     idle_timeout: Duration,
     max_sessions: usize,
+    signing_key: Option<Zeroizing<Vec<u8>>>,
     sessions: Mutex<HashMap<[u8; 32], SessionEntry>>,
+    revoked: Mutex<HashMap<String, i64>>,
 }
 
 impl fmt::Debug for SessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.sessions.lock().map(|g| g.len()).unwrap_or(0);
+        let revoked_count = self.revoked.lock().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("SessionStore")
             .field("ttl", &self.ttl)
             .field("idle_timeout", &self.idle_timeout)
             .field("max_sessions", &self.max_sessions)
+            .field("multi_pod_signed", &self.signing_key.is_some())
             .field("active_count", &count)
+            .field("revoked_count", &revoked_count)
             .finish()
     }
 }
@@ -179,12 +263,32 @@ impl SessionStore {
     /// Crée un magasin de sessions avec une capacité maximale explicite (`>= 1`).
     #[must_use]
     pub fn with_capacity(ttl: Duration, idle_timeout: Duration, max_sessions: usize) -> Self {
+        Self::with_capacity_and_signing_key(ttl, idle_timeout, max_sessions, None)
+    }
+
+    /// Crée un magasin de sessions avec capacité maximale et clé HMAC-SHA256 optionnelle
+    /// pour la compatibilité multi-Pod (`HA-Active`).
+    #[must_use]
+    pub fn with_capacity_and_signing_key(
+        ttl: Duration,
+        idle_timeout: Duration,
+        max_sessions: usize,
+        signing_key: Option<Zeroizing<Vec<u8>>>,
+    ) -> Self {
         Self {
             ttl,
             idle_timeout,
             max_sessions: max_sessions.max(1),
+            signing_key,
             sessions: Mutex::new(HashMap::new()),
+            revoked: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Indique si le mode sessions signées multi-Pod (`HA-Active`) est actif.
+    #[must_use]
+    pub const fn is_multi_pod_signed(&self) -> bool {
+        self.signing_key.is_some()
     }
 
     /// Retourne la durée de vie maximale absolue configurée en secondes.
@@ -248,9 +352,28 @@ impl SessionStore {
         read_only: bool,
         oidc_end_session_endpoint: Option<String>,
     ) -> Result<SessionCreateOutcome, WebError> {
-        let cookie_token = generate_random_token_256()?;
         let csrf_token = generate_random_token_256()?;
         let session_id = generate_session_id()?;
+        let now_unix = Utc::now().timestamp();
+        let ttl_secs = i64::try_from(self.ttl.as_secs()).unwrap_or(28_800);
+        let cookie_token = if let Some(ref signing_key) = self.signing_key {
+            sign_session_payload(
+                signing_key,
+                &SignedSessionPayload {
+                    v: 1,
+                    sid: session_id.clone(),
+                    act: actor_label.clone(),
+                    dn: display_name.clone(),
+                    ro: read_only,
+                    csrf: csrf_token.to_string(),
+                    iat: now_unix,
+                    exp: now_unix.saturating_add(ttl_secs),
+                    end: oidc_end_session_endpoint.clone(),
+                },
+            )?
+        } else {
+            generate_random_token_256()?
+        };
         let key = sha256_digest(cookie_token.as_bytes());
         let now = Instant::now();
 
@@ -261,7 +384,17 @@ impl SessionStore {
 
         let replaced_session_id = previous_token.and_then(|old| {
             let old_key = sha256_digest(old.as_bytes());
-            guard.remove(&old_key).map(|entry| entry.session_id)
+            if let Some(entry) = guard.remove(&old_key) {
+                self.record_revoked_id(&entry.session_id, now_unix.saturating_add(ttl_secs));
+                Some(entry.session_id)
+            } else if let Some(ref signing_key) = self.signing_key {
+                verify_signed_session_payload(signing_key, old, now_unix).map(|p| {
+                    self.record_revoked_id(&p.sid, p.exp);
+                    p.sid
+                })
+            } else {
+                None
+            }
         });
 
         self.purge_expired_locked(&mut guard, now);
@@ -329,41 +462,125 @@ impl SessionStore {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expired = match guard.get(&key) {
-            Some(entry) => self.is_expired(entry, now),
-            None => return None,
-        };
-        if expired {
-            guard.remove(&key);
+        if let Some(entry) = guard.get(&key) {
+            if self.is_expired(entry, now) {
+                guard.remove(&key);
+                return None;
+            }
+            let entry = guard.get_mut(&key)?;
+            entry.last_seen = now;
+            return Some(SessionSnapshot {
+                session_id: entry.session_id.clone(),
+                actor_label: entry.actor_label.clone(),
+                display_name: entry.display_name.clone(),
+                read_only: entry.read_only,
+                csrf_token: entry.csrf_token.clone(),
+            });
+        }
+
+        // Repli multi-Pod (`HA-Active`) : validation cryptographique HMAC-SHA256 d'un cookie
+        // émis par un autre réplica partageant `session_signing_key_file`.
+        let signing_key = self.signing_key.as_ref()?;
+        let now_unix = Utc::now().timestamp();
+        let payload = verify_signed_session_payload(signing_key, raw_token, now_unix)?;
+        if self.is_revoked_id(&payload.sid, now_unix) {
             return None;
         }
-        let entry = guard.get_mut(&key)?;
-        entry.last_seen = now;
-        Some(SessionSnapshot {
-            session_id: entry.session_id.clone(),
-            actor_label: entry.actor_label.clone(),
-            display_name: entry.display_name.clone(),
-            read_only: entry.read_only,
-            csrf_token: entry.csrf_token.clone(),
-        })
+        self.purge_expired_locked(&mut guard, now);
+        if guard.len() >= self.max_sessions
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_key);
+        }
+        let csrf_token = Zeroizing::new(payload.csrf);
+        let snapshot = SessionSnapshot {
+            session_id: payload.sid.clone(),
+            actor_label: payload.act.clone(),
+            display_name: payload.dn.clone(),
+            read_only: payload.ro,
+            csrf_token: csrf_token.clone(),
+        };
+        guard.insert(
+            key,
+            SessionEntry {
+                session_id: payload.sid,
+                actor_label: payload.act,
+                display_name: payload.dn,
+                read_only: payload.ro,
+                csrf_token,
+                created_at: now,
+                last_seen: now,
+                oidc_end_session_endpoint: payload.end,
+            },
+        );
+        Some(snapshot)
     }
 
-    /// Révoque immédiatement la session associée au jeton cookie opaque.
+    /// Révoque immédiatement la session associée au jeton cookie opaque ou signé.
     #[must_use]
     pub fn revoke(&self, raw_token: &str) -> Option<RevokedSession> {
         if raw_token.is_empty() {
             return None;
         }
         let key = sha256_digest(raw_token.as_bytes());
+        let now_unix = Utc::now().timestamp();
+        let ttl_secs = i64::try_from(self.ttl.as_secs()).unwrap_or(28_800);
         let mut guard = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&key).map(|entry| RevokedSession {
-            session_id: entry.session_id,
-            actor_label: entry.actor_label,
-            oidc_end_session_endpoint: entry.oidc_end_session_endpoint,
+        if let Some(entry) = guard.remove(&key) {
+            self.record_revoked_id(&entry.session_id, now_unix.saturating_add(ttl_secs));
+            return Some(RevokedSession {
+                session_id: entry.session_id,
+                actor_label: entry.actor_label,
+                oidc_end_session_endpoint: entry.oidc_end_session_endpoint,
+            });
+        }
+        let signing_key = self.signing_key.as_ref()?;
+        let payload = verify_signed_session_payload(signing_key, raw_token, now_unix)?;
+        if self.is_revoked_id(&payload.sid, now_unix) {
+            return None;
+        }
+        self.record_revoked_id(&payload.sid, payload.exp);
+        Some(RevokedSession {
+            session_id: payload.sid,
+            actor_label: payload.act,
+            oidc_end_session_endpoint: payload.end,
         })
+    }
+
+    fn record_revoked_id(&self, session_id: &str, expires_at_unix: i64) {
+        if self.signing_key.is_none() {
+            return;
+        }
+        let now_unix = Utc::now().timestamp();
+        let mut revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        revoked.retain(|_, exp| *exp > now_unix);
+        if revoked.len() >= self.max_sessions
+            && let Some(oldest_sid) = revoked
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            revoked.remove(&oldest_sid);
+        }
+        revoked.insert(session_id.to_owned(), expires_at_unix);
+    }
+
+    fn is_revoked_id(&self, session_id: &str, now_unix: i64) -> bool {
+        let mut revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        revoked.retain(|_, exp| *exp > now_unix);
+        revoked.contains_key(session_id)
     }
 
     /// Indique si `session_id` correspond encore à une session active et non expirée.

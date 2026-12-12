@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: unleash
+
+resources:
+  - rbac-lease.yaml
+  - deployment-web-ha.yaml
+  - deployment-daemon-ha.yaml
+  - pdb.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ovpt-unleash
+      app.kubernetes.io/environment: prod-ha
+    includeSelectors: false
+    includeTemplates: true
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: unleash-web-ha-config
+    files:
+      - unleash-web.toml
+
+images:
+  - name: ghcr.io/needdoliprane/unleash
+    newName: docker.io/dolicorp/unleash
+    newTag: sha-db2cdc22
+    digest: sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec

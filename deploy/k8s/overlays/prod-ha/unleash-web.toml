@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Configuration HA-Active (replicas: 2) pour unleash-web derrière Traefik TLS.
+# Les sessions OIDC utilisent la clé partagée HMAC-SHA256 montée en 0400 RAM tmpfs.
+
+[web]
+listen_addr = "0.0.0.0:7432"
+public_origin = "https://unleash.prod.k8s.home.arpa"
+dist_dir = "/usr/share/unleash-web/dist"
+auth_mode = "oidc"
+allow_unauthenticated_remote = false
+allow_insecure_http_remote = false
+allow_web_secret_write_only = false
+trusted_proxies = ["10.120.0.0/16"]
+session_ttl_secs = 28800
+session_idle_timeout_secs = 3600
+session_signing_key_file = "/run/unleash/secrets/session_signing_key.hex"
+max_concurrent_sse_per_session = 8
+max_concurrent_sse_global = 64
+
+[web.auth.oidc]
+issuer_url = "https://sso.prod.k8s.home.arpa/realms/unleash"
+client_id = "unleash-web"
+client_secret_file = "/run/unleash/secrets/unleash_oidc_client_secret"
+ca_cert_file = "/etc/ovtp-pki/ca.crt"
+scopes = ["openid", "profile", "email"]
+allowed_roles = ["unleash-operator"]

@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+# HA-Active Level 1 (HA-Stateless): unleash-web active-active (replicas: 2)
+# with shared HMAC-SHA256 session signing key (0400 RAM tmpfs), zero-downtime RollingUpdate,
+# topologySpreadConstraints across distinct workers, and graceful preStop drain.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unleash-web
+  namespace: unleash
+  labels:
+    app: unleash-web
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+  annotations:
+    ovpt.io/ha-tier: "HA-Stateless"
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-web
+      app.kubernetes.io/component: remote-web-ui
+  template:
+    metadata:
+      labels:
+        app: unleash-web
+        app.kubernetes.io/name: unleash-web
+        app.kubernetes.io/component: remote-web-ui
+      annotations:
+        ovpt.io/ha-tier: "HA-Stateless"
+    spec:
+      serviceAccountName: unleash-web
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: unleash-web
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-unleash-web-secrets
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              cp /var/run/oidc-secret-src/OIDC_CLIENT_SECRET /run/unleash/secrets/unleash_oidc_client_secret
+              cp /var/run/session-key-src/SESSION_SIGNING_KEY_HEX /run/unleash/secrets/session_signing_key.hex
+              chmod 0400 /run/unleash/secrets/unleash_oidc_client_secret /run/unleash/secrets/session_signing_key.hex
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: oidc-secret-src
+              mountPath: /var/run/oidc-secret-src
+              readOnly: true
+            - name: session-key-src
+              mountPath: /var/run/session-key-src
+              readOnly: true
+            - name: unleash-web-secret-ram
+              mountPath: /run/unleash/secrets
+      containers:
+        - name: unleash-web
+          image: ghcr.io/needdoliprane/unleash:PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/unleash
+            - web
+            - serve
+            - --config
+            - /etc/unleash-web/unleash-web.toml
+          ports:
+            - name: http
+              containerPort: 7432
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: UNLEASH_LIVE_TESTS
+              value: "0"
+            - name: UNLEASH_LOG_FORMAT
+              value: json
+            - name: UNLEASH_LOG_SERVICE
+              value: unleash-web
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
+          startupProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.prod.k8s.home.arpa
+            initialDelaySeconds: 1
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.prod.k8s.home.arpa
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: unleash.prod.k8s.home.arpa
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: unleash-web-config
+              mountPath: /etc/unleash-web
+              readOnly: true
+            - name: unleash-web-secret-ram
+              mountPath: /run/unleash/secrets
+              readOnly: true
+            - name: ovtp-ca
+              mountPath: /etc/ovtp-pki
+              readOnly: true
+            - name: tmp-unleash-web
+              mountPath: /tmp
+      volumes:
+        - name: unleash-web-secret-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp-unleash-web
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: unleash-web-config
+          configMap:
+            name: unleash-web-ha-config
+            defaultMode: 292
+        - name: oidc-secret-src
+          secret:
+            secretName: ovtp-identity-oidc-secret
+            defaultMode: 288
+            items:
+              - key: OIDC_CLIENT_SECRET
+                path: OIDC_CLIENT_SECRET
+        - name: session-key-src
+          secret:
+            secretName: unleash-web-session-signing-key
+            defaultMode: 288
+            items:
+              - key: SESSION_SIGNING_KEY_HEX
+                path: SESSION_SIGNING_KEY_HEX
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-identity-config
+            defaultMode: 292
+            items:
+              - key: ca.crt
+                path: ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: unleash-web
+  namespace: unleash
+  labels:
+    app.kubernetes.io/name: unleash-web
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: unleash-web
+    app.kubernetes.io/component: remote-web-ui
+  ports:
+    - name: http
+      port: 7432
+      targetPort: http
+      protocol: TCP

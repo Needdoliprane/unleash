@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: unleash-web
+  namespace: unleash
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-web
+      app.kubernetes.io/component: remote-web-ui
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: unleash-daemon
+  namespace: unleash
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: unleash-daemon
+      app.kubernetes.io/component: scheduler-authority

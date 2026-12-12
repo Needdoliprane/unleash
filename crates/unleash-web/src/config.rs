@@ -170,6 +170,11 @@ pub struct WebConfig {
     /// Délai maximal d'inactivité d'une session (`60..=session_ttl_secs`, défaut `3600`).
     #[serde(default = "default_session_idle_timeout_secs")]
     pub session_idle_timeout_secs: u64,
+    /// Chemin optionnel vers une clé partagée HMAC-SHA256 hexadécimale (`>= 32` octets, mode `0400`/`0600`)
+    /// activant les cookies de session signés multi-Pod (`HA-Active`, `replicas >= 2`).
+    /// Lorsque omis (`None`), les sessions restent purement opaques en mémoire locale.
+    #[serde(default)]
+    pub session_signing_key_file: Option<PathBuf>,
     /// Plafond de flux SSE simultanés par session (`1..=64`, défaut `8`).
     #[serde(default = "default_max_concurrent_sse_per_session")]
     pub max_concurrent_sse_per_session: usize,
@@ -198,6 +203,7 @@ impl Default for WebConfig {
             trusted_proxies: default_trusted_proxies(),
             session_ttl_secs: default_session_ttl_secs(),
             session_idle_timeout_secs: default_session_idle_timeout_secs(),
+            session_signing_key_file: None,
             max_concurrent_sse_per_session: default_max_concurrent_sse_per_session(),
             max_concurrent_sse_global: default_max_concurrent_sse_global(),
             tls: None,
@@ -526,6 +532,8 @@ pub struct ValidatedConfig {
     pub oidc_ca_pem: Option<Vec<u8>>,
     /// Clé HMAC-SHA256 `ai-guard` décodée (`>= 32` octets) si `auth_mode == AuthMode::PersistentConfinedUi`.
     pub aiguard_proxy_hmac_key: Option<Zeroizing<Vec<u8>>>,
+    /// Clé partagée HMAC-SHA256 multi-Pod (`>= 32` octets) si `session_signing_key_file` est configuré.
+    pub session_signing_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for ValidatedConfig {
@@ -550,6 +558,10 @@ impl fmt::Debug for ValidatedConfig {
             .field(
                 "aiguard_proxy_hmac_key",
                 &self.aiguard_proxy_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "session_signing_key",
+                &self.session_signing_key.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
     }
@@ -708,6 +720,24 @@ impl WebConfig {
         // 6. Validation du mode d'authentification actif et lecture des secrets requis.
         let auth_secrets = self.validate_active_auth()?;
 
+        // 6b. Lecture optionnelle de la clé de signature de session multi-Pod (`HA-Active`).
+        let session_signing_key = if let Some(ref key_path) = self.session_signing_key_file {
+            let raw_hex = read_confined_secret_string(key_path, "web.session_signing_key_file")?;
+            let decoded = hex::decode(raw_hex.trim()).map_err(|_| WebError::SecretFile {
+                field: "web.session_signing_key_file",
+                reason: String::from("clé HMAC hexadécimale invalide"),
+            })?;
+            if decoded.len() < 32 {
+                return Err(WebError::SecretFile {
+                    field: "web.session_signing_key_file",
+                    reason: String::from("clé HMAC trop courte (attendu >= 32 octets / 64 hex)"),
+                });
+            }
+            Some(Zeroizing::new(decoded))
+        } else {
+            None
+        };
+
         // 7. Résolution de `dist_dir` (défaut `./apps/gui-renderer/dist` si présent).
         let dist_dir = if let Some(path) = &self.dist_dir {
             Some(path.clone())
@@ -728,11 +758,15 @@ impl WebConfig {
             oidc_client_secret: auth_secrets.oidc_client_secret,
             oidc_ca_pem: auth_secrets.oidc_ca_pem,
             aiguard_proxy_hmac_key: auth_secrets.aiguard_proxy_hmac_key,
+            session_signing_key,
         })
     }
 
     fn validate_no_claude_paths(&self) -> Result<(), WebError> {
         if let Some(ref p) = self.dist_dir {
+            assert_not_under_claude(p)?;
+        }
+        if let Some(ref p) = self.session_signing_key_file {
             assert_not_under_claude(p)?;
         }
         if let Some(ref tls) = self.tls {

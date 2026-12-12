@@ -291,10 +291,11 @@ impl WebServer {
             CommandCorrelationQueue::in_memory(),
             stream_limits,
         ));
-        let sessions = SessionStore::with_capacity(
+        let sessions = SessionStore::with_capacity_and_signing_key(
             Duration::from_secs(validated.config.session_ttl_secs),
             Duration::from_secs(validated.config.session_idle_timeout_secs),
             options.max_active_sessions,
+            validated.session_signing_key,
         );
         let rate_limiter = AuthRateLimiter::new(
             options.rate_limit_max_failures,
