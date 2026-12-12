@@ -35,3 +35,5 @@ make example-05-automation
 
 - Le daemon expose [`DaemonBrowserRuntime`](../crates/unleash-daemon/src/browser_runtime.rs) raccordant l'adaptateur WebDriver W3C `FantocciniBrowserAdapter` (`BrowserPort`) et le proxy d'egress loopback confiné `EgressProxy` (`EgressPolicy` fail-closed + anti-SSRF + `model_policy = forbidden`).
 - Les binaires `Chrome for Testing` + `chromedriver` sont **opt-in côté poste hôte** (inventoriés passivement par `GetHealth` ; jamais téléchargés implicitement et absents par conception de l'image conteneur minimale `debian:13-slim` de Kubernetes).
+
+Pour qualifier un workflow v1.2 avec un échantillon CSV, fournissez au moins une ligne de données en plus de l’en-tête.

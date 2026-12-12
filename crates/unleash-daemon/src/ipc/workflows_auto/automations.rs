@@ -2887,6 +2887,10 @@ fn extract_v1_2_sample_items(
         checks.push(json!({ "check_id": "data_revision_csv", "status": "fail" }));
         return (Vec::new(), false);
     };
+    if rev.rows.is_empty() {
+        checks.push(json!({"check_id":"data_revision_csv","status":"fail","detail":"Échantillon CSV sans ligne de données"}));
+        return (Vec::new(), false);
+    }
     checks.push(json!({ "check_id": "data_revision_csv", "status": "pass" }));
     let items = rev
         .rows
@@ -4453,4 +4457,15 @@ fn normalize_supported_modes(
         }
     }
     Ok(out)
+}
+
+#[test]
+fn t_f019_m16_empty_sample_is_not_a_synthetic_row() {
+    let sample = LoadedEvalDataSample {
+        bytes: b"id,name\n".to_vec(),
+        profile: CsvParseProfile::default(),
+    };
+    let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
+    assert!(items.is_empty());
+    assert!(!ok, "a supplied header alone cannot qualify a replay");
 }
