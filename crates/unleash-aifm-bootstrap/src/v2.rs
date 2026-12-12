@@ -494,6 +494,7 @@ pub struct WorkerShardContextResponse {
     /// Spécification du shard alignée 1:1 sur [`BatchShardSpec`].
     pub shard: BatchShardSpec,
     /// Dernier `item_index` déjà commité avant reprise (`None` si aucun).
+    #[serde(deserialize_with = "Option::deserialize")]
     pub resume_after_index: Option<u32>,
 }
 
@@ -1220,6 +1221,25 @@ mod tests {
                 "{idx}"
             );
         }
+    }
+
+    #[test]
+    fn adr26_m16_missing_cursor_is_not_an_explicit_fresh_start() {
+        let mut response = json!({
+            "schema_version": SCHEMA_SHARD_CONTEXT_V2, "correlation_id": TEST_CORR_ID,
+            "shard": make_micro_batch_spec(2), "resume_after_index": null
+        });
+        let decode =
+            |value: &Value| decode_shard_context_strict(&serde_json::to_vec(value).unwrap());
+        assert_eq!(decode(&response).unwrap().resume_after_index, None);
+        response
+            .as_object_mut()
+            .unwrap()
+            .remove("resume_after_index");
+        assert!(matches!(
+            decode(&response),
+            Err(BootstrapError::IntegrityViolation { .. })
+        ));
     }
 
     #[test]
