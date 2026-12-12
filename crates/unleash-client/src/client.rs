@@ -82,6 +82,7 @@ impl UnleashClient {
         &mut self,
         envelope: &CommandEnvelope,
     ) -> Result<CommandReceipt, ClientError> {
+        self.conn.send_active_trace_context().await?;
         self.conn
             .send_json_frame(envelope, "CommandEnvelope")
             .await?;
@@ -216,6 +217,7 @@ impl UnleashClient {
     /// # Errors
     /// Retourne [`ClientError::CorrelationMismatch`] si `request_id` diffère, ou erreur IPC/réseau.
     pub async fn query(&mut self, query: &QueryEnvelope) -> Result<QueryResponse, ClientError> {
+        self.conn.send_active_trace_context().await?;
         self.conn.send_json_frame(query, "QueryEnvelope").await?;
         let resp: QueryResponse = self.conn.read_json_response("QueryResponse").await?;
         if resp.request_id != query.request_id {

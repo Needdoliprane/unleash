@@ -12,14 +12,14 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::header::{
     ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    HeaderName, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE,
+    HeaderName, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -34,6 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
+use tracing::Instrument as _;
 use unleash_client::{ClientConfig, CommandCorrelationQueue};
 use unleash_gui_core::{
     FORBIDDEN_GUI_OPERATIONS, GuiCommandInput, GuiMarkdownInput, GuiQueryInput,
@@ -42,6 +43,7 @@ use unleash_gui_core::{
 };
 use unleash_platform::KeyringPort;
 use unleash_platform::keyring::OsNativeKeyring;
+use unleash_platform::logging::{TraceContext, scope_trace_context, strip_query_string};
 use unleash_protocol::{OperationKind, OperationName};
 use zeroize::Zeroizing;
 
@@ -525,7 +527,205 @@ async fn serve_single_connection(
     }
 }
 
+const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const HEADER_TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+
 async fn handle_request(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    state: Arc<WebAppState>,
+) -> Response<BoxBody<Bytes, std::io::Error>> {
+    let started = Instant::now();
+    let method_str = req.method().as_str().to_owned();
+    let clean_path = strip_query_string(req.uri().path()).to_owned();
+    let stripped_path = strip_configured_base_path(&clean_path, state.base_path.as_deref());
+
+    let incoming_req_id = req
+        .headers()
+        .get(&HEADER_X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let incoming_traceparent = req
+        .headers()
+        .get(&HEADER_TRACEPARENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let is_kube_probe = req
+        .headers()
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("kube-probe/"));
+    let incoming_tenant_id = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(_) => req
+            .headers()
+            .get("x-aiguard-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        _ => None,
+    };
+    let actor_type = resolve_http_actor_type(req.headers(), &state, is_kube_probe);
+
+    let trace_ctx = TraceContext::from_incoming(
+        incoming_req_id.as_deref(),
+        incoming_traceparent.as_deref(),
+        incoming_tenant_id.as_deref(),
+    );
+    let is_untraced_kube_probe_healthz = is_kube_probe
+        && method_str == "GET"
+        && stripped_path == "/api/v1/healthz"
+        && incoming_req_id.is_none()
+        && incoming_traceparent.is_none();
+
+    let span = tracing::info_span!(
+        "http.request",
+        request_id = trace_ctx.request_id.as_str(),
+        trace_id = trace_ctx.trace_id.as_str(),
+        span_id = trace_ctx.span_id.as_str(),
+        parent_span_id = tracing::field::Empty,
+        tenant_id = tracing::field::Empty,
+    );
+    if let Some(ref parent_span) = trace_ctx.parent_span_id {
+        span.record("parent_span_id", parent_span.as_str());
+    }
+    if let Some(ref tenant_id) = trace_ctx.tenant_id {
+        span.record("tenant_id", tenant_id.as_str());
+    }
+
+    let mut response = if is_untraced_kube_probe_healthz {
+        handle_request_inner(req, peer_addr, state)
+            .instrument(span.clone())
+            .await
+    } else {
+        scope_trace_context(
+            trace_ctx.clone(),
+            handle_request_inner(req, peer_addr, state),
+        )
+        .instrument(span.clone())
+        .await
+    };
+
+    if let Ok(val) = HeaderValue::from_str(&trace_ctx.request_id) {
+        response.headers_mut().insert(HEADER_X_REQUEST_ID, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&trace_ctx.traceparent()) {
+        response.headers_mut().insert(HEADER_TRACEPARENT, val);
+    }
+
+    let status = response.status().as_u16();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    span.in_scope(|| {
+        emit_http_request_completed_log(
+            &method_str,
+            &clean_path,
+            status,
+            duration_ms,
+            actor_type,
+            is_untraced_kube_probe_healthz,
+        );
+    });
+
+    response
+}
+
+fn emit_http_request_completed_log(
+    http_method: &str,
+    http_path: &str,
+    http_status: u16,
+    duration_ms: u64,
+    actor_type: &'static str,
+    is_untraced_kube_probe_healthz: bool,
+) {
+    if http_status >= 500 {
+        tracing::error!(
+            http_method,
+            http_path,
+            http_status,
+            duration_ms,
+            actor_type,
+            error_code = http_status_error_code(http_status),
+            "http.request.completed"
+        );
+    } else if http_status >= 400 {
+        tracing::warn!(
+            http_method,
+            http_path,
+            http_status,
+            duration_ms,
+            actor_type,
+            error_code = http_status_error_code(http_status),
+            "http.request.completed"
+        );
+    } else if is_untraced_kube_probe_healthz {
+        tracing::debug!(
+            http_method,
+            http_path,
+            http_status,
+            duration_ms,
+            actor_type,
+            "http.request.completed"
+        );
+    } else {
+        tracing::info!(
+            http_method,
+            http_path,
+            http_status,
+            duration_ms,
+            actor_type,
+            "http.request.completed"
+        );
+    }
+}
+
+fn resolve_http_actor_type(
+    headers: &HeaderMap,
+    state: &WebAppState,
+    is_kube_probe: bool,
+) -> &'static str {
+    if is_kube_probe {
+        return "service";
+    }
+    match &state.auth {
+        AuthRuntime::PersistentConfinedUi(_) => {
+            if headers.contains_key("x-aiguard-owner-principal") {
+                "user"
+            } else {
+                "anonymous"
+            }
+        }
+        AuthRuntime::None { .. } => "user",
+        _ => {
+            let has_session_cookie = extract_cookie(headers, session_cookie_name(true)).is_some()
+                || extract_cookie(headers, session_cookie_name(false)).is_some();
+            if has_session_cookie {
+                "user"
+            } else {
+                "anonymous"
+            }
+        }
+    }
+}
+
+const fn http_status_error_code(status: u16) -> &'static str {
+    match status {
+        400 => "HTTP_BAD_REQUEST",
+        401 => "HTTP_UNAUTHORIZED",
+        403 => "HTTP_FORBIDDEN",
+        404 => "HTTP_NOT_FOUND",
+        405 => "HTTP_METHOD_NOT_ALLOWED",
+        408 => "HTTP_REQUEST_TIMEOUT",
+        409 => "HTTP_CONFLICT",
+        413 => "HTTP_PAYLOAD_TOO_LARGE",
+        426 => "HTTP_UPGRADE_REQUIRED",
+        429 => "HTTP_TOO_MANY_REQUESTS",
+        502 => "HTTP_BAD_GATEWAY",
+        503 => "HTTP_SERVICE_UNAVAILABLE",
+        504 => "HTTP_GATEWAY_TIMEOUT",
+        500..=599 => "HTTP_INTERNAL_ERROR",
+        _ => "HTTP_CLIENT_ERROR",
+    }
+}
+
+async fn handle_request_inner(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     state: Arc<WebAppState>,

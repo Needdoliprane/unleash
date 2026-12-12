@@ -509,6 +509,39 @@ pub struct HelloResponse {
 /// Capability offered by clients which understand a separate offline diagnostic handshake.
 pub const READ_ONLY_RECOVERY_CAPABILITY: &str = "read_only_recovery_v1";
 
+/// Capacité IPC négociée indiquant que le daemon accepte une trame de corrélation
+/// [`IpcTraceContextFrame`] immédiatement avant une requête, commande ou souscription.
+pub const TRACE_CONTEXT_CAPABILITY: &str = "trace_context_v1";
+
+/// Contexte de corrélation bout-en-bout (`X-Request-ID` + W3C `traceparent`) transmis sur le socket Unix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcTraceContext {
+    /// Identifiant de corrélation applicatif (`X-Request-ID`).
+    pub request_id: String,
+    /// Identifiant de trace W3C (32 caractères hexadécimaux minuscules).
+    pub trace_id: String,
+    /// Identifiant du span courant de l'émetteur (16 caractères hexadécimaux minuscules).
+    pub span_id: String,
+    /// Identifiant du span parent de l'émetteur, le cas échéant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    /// Identifiant tenant non-PII (UUID ou slug), le cas échéant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+}
+
+/// Trame IPC opt-in propagée en pipeline avant `QueryEnvelope`, `CommandEnvelope` ou
+/// `SubscribeEventsRequest` lorsque `HelloResponse.capabilities` annonce [`TRACE_CONTEXT_CAPABILITY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcTraceContextFrame {
+    /// Version du protocole IPC (`unleash.ipc.v2`).
+    pub protocol_version: ProtocolVersion,
+    /// Contexte de corrélation actif de la requête en cours.
+    pub trace_context: IpcTraceContext,
+}
+
 /// Only mode served when durable identity cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

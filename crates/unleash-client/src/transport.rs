@@ -12,8 +12,9 @@ use tokio::net::UnixStream;
 use unleash_domain::{AuthorityGeneration, StreamId};
 use unleash_platform::{read_admin_credential, validate_socket_file, verify_same_uid_peer};
 use unleash_protocol::{
-    AdminProof, ClientKind, HelloRequest, HelloResponse, IpcError, MAX_FRAME_BYTES, ProtocolError,
-    ProtocolVersion, from_json_str_strict,
+    AdminProof, ClientKind, HelloRequest, HelloResponse, IpcError, IpcTraceContext,
+    IpcTraceContextFrame, MAX_FRAME_BYTES, ProtocolError, ProtocolVersion,
+    TRACE_CONTEXT_CAPABILITY, from_json_str_strict,
 };
 
 use crate::errors::ClientError;
@@ -228,6 +229,34 @@ impl IpcConnection {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
             Ok(_) | Err(_) => true,
         }
+    }
+
+    /// Envoie en pipeline une trame [`IpcTraceContextFrame`] si un contexte de corrélation
+    /// (`X-Request-ID` / W3C `traceparent`) est actif sur la tâche courante ET si le daemon a
+    /// annoncé la capacité [`TRACE_CONTEXT_CAPABILITY`] dans `HelloResponse`.
+    pub(crate) async fn send_active_trace_context(&mut self) -> Result<(), ClientError> {
+        if !self
+            .hello
+            .capabilities
+            .iter()
+            .any(|cap| cap == TRACE_CONTEXT_CAPABILITY)
+        {
+            return Ok(());
+        }
+        let Some(ctx) = unleash_platform::logging::current_trace_context() else {
+            return Ok(());
+        };
+        let frame = IpcTraceContextFrame {
+            protocol_version: ProtocolVersion,
+            trace_context: IpcTraceContext {
+                request_id: ctx.request_id,
+                trace_id: ctx.trace_id,
+                span_id: ctx.span_id,
+                parent_span_id: ctx.parent_span_id,
+                tenant_id: ctx.tenant_id,
+            },
+        };
+        self.send_json_frame(&frame, "IpcTraceContextFrame").await
     }
 
     /// Envoie une trame JSON typée sur le socket avec vérification stricte de taille `<= 8 MiB`.

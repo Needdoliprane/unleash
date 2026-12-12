@@ -987,7 +987,7 @@ impl AifmC14RelayTransport {
 
         let redacted_url = redact_url_for_audit(self.relay_url.as_str());
         let fut = async {
-            let mut response = self
+            let mut req_builder = self
                 .client
                 .post(self.relay_url.clone())
                 .header(ACCEPT, "application/json")
@@ -997,7 +997,13 @@ impl AifmC14RelayTransport {
                 .header(HEADER_CORRELATION_ID, correlation_str.as_str())
                 .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
                 .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
-                .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1)
+                .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1);
+            if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
+                req_builder = req_builder
+                    .header("x-request-id", trace_ctx.request_id.as_str())
+                    .header("traceparent", trace_ctx.traceparent());
+            }
+            let mut response = req_builder
                 .body(body_bytes)
                 .send()
                 .await

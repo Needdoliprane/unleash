@@ -678,6 +678,9 @@ impl HttpGuardAdapter {
             .header(ACCEPT, "application/json")
             .header(HEADER_CONTRACT_VERSION, contract_version)
             .header(HEADER_REQUEST_ID, request_id);
+        if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
+            req_builder = req_builder.header("traceparent", trace_ctx.traceparent());
+        }
 
         if let Some(token) = self.config.bearer_token() {
             let value = Zeroizing::new(format!("Bearer {}", token.expose_secret()));

@@ -6207,6 +6207,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "unleash-aifm-bootstrap",
  "unleash-client",
  "unleash-domain",
@@ -6337,6 +6338,7 @@ dependencies = [
  "tracing",
  "unleash-action-broker",
  "unleash-domain",
+ "unleash-platform",
  "unleash-protocol",
  "unleash-testkit",
  "url",
@@ -6444,6 +6446,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "crossterm",
+ "getrandom 0.3.4",
  "http",
  "http-body-util",
  "hyper",

@@ -1397,6 +1397,11 @@ impl AifmHttpClient {
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, content_len);
+        if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
+            builder = builder
+                .header("x-request-id", trace_ctx.request_id.as_str())
+                .header("traceparent", trace_ctx.traceparent());
+        }
         if let Some(ref token) = dynamic_token {
             builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
         }
@@ -1501,6 +1506,11 @@ impl AifmHttpClient {
             .header(HEADER_IDEMPOTENCY_KEY, idempotency_key)
             .header(HEADER_REQUEST_DIGEST, request_digest.as_str())
             .header(HEADER_REQUEST_DIGEST_MODE, REQUEST_DIGEST_MODE_RAW_BYTES_V1);
+        if let Some(trace_ctx) = unleash_platform::logging::current_trace_context() {
+            builder = builder
+                .header("x-request-id", trace_ctx.request_id.as_str())
+                .header("traceparent", trace_ctx.traceparent());
+        }
         if let Some(ref token) = dynamic_token {
             builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
         }

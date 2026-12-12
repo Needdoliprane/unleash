@@ -22,6 +22,7 @@ http.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 url.workspace = true
+getrandom.workspace = true
 tracing.workspace = true
 crossterm.workspace = true
 serde.workspace = true

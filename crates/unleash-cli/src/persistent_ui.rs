@@ -18,7 +18,6 @@
 //!    `unleashd` (`StopDaemon` → checkpoint WAL `SQLite` + arrêt enfants/terminaux), nettoie le
 //!    socket éphémère et quitte en `< 3 s` avec le code `0`.
 
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -249,12 +248,13 @@ pub async fn run_persistent_ui(
         };
 
     let bound_addr = server.local_addr();
-    let _ = writeln!(
-        std::io::stderr(),
-        "unleash persistent-ui prêt sur http://{bound_addr}{} (workspace_id={}, guard_mode={REQUIRED_GUARD_MODE}, model_profile={})",
-        cfg.base_path.as_deref().unwrap_or(""),
-        cfg.workspace_id,
-        cfg.model_profile_id
+    tracing::info!(
+        listen_addr = %bound_addr,
+        base_path = cfg.base_path.as_deref().unwrap_or(""),
+        workspace_id = %cfg.workspace_id,
+        guard_mode = REQUIRED_GUARD_MODE,
+        model_profile = cfg.model_profile_id.as_str(),
+        "persistent-ui.ready"
     );
 
     // Sert jusqu'à réception SIGTERM/SIGINT ou sortie prématurée d'`unleashd`.
@@ -276,9 +276,10 @@ pub async fn run_persistent_ui(
     }
     let _ = std::fs::remove_dir_all(&rdv_dir);
     let shutdown_ms = shutdown_started.elapsed().as_millis();
-    let _ = writeln!(
-        std::io::stderr(),
-        "unleash persistent-ui arrêté proprement en {shutdown_ms} ms (daemon_exited_early={daemon_exited_early})"
+    tracing::info!(
+        shutdown_ms = u64::try_from(shutdown_ms).unwrap_or(u64::MAX),
+        daemon_exited_early,
+        "persistent-ui.stopped"
     );
 
     serve_result?;
