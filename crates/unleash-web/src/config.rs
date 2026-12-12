@@ -266,6 +266,9 @@ pub struct OidcAuthConfig {
     /// Liste blanche optionnelle de rôles/groupes autorisés (fail-closed si non vide).
     #[serde(default)]
     pub allowed_roles: Vec<String>,
+    /// Rôles OIDC explicitement cantonnés à la lecture seule (en plus des rôles viewer standards, `CDX-UNL-008`).
+    #[serde(default)]
+    pub read_only_roles: Vec<String>,
     /// Liste blanche optionnelle de sujets (`sub` ou `email` vérifié, fail-closed si non vide).
     #[serde(default)]
     pub allowed_subjects: Vec<String>,
@@ -283,6 +286,7 @@ impl fmt::Debug for OidcAuthConfig {
             .field("ca_cert_file", &self.ca_cert_file)
             .field("scopes", &self.scopes)
             .field("allowed_roles", &self.allowed_roles)
+            .field("read_only_roles", &self.read_only_roles)
             .field("allowed_subjects", &self.allowed_subjects)
             .finish()
     }

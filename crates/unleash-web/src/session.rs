@@ -67,6 +67,7 @@ struct SessionEntry {
     session_id: String,
     actor_label: String,
     display_name: Option<String>,
+    read_only: bool,
     csrf_token: Zeroizing<String>,
     created_at: Instant,
     last_seen: Instant,
@@ -82,6 +83,8 @@ pub struct SessionSnapshot {
     pub actor_label: String,
     /// Nom d'affichage humain non technique (`None` si non disponible).
     pub display_name: Option<String>,
+    /// `true` lorsque la session est cantonnée à la lecture seule (`viewer`, `CDX-UNL-008`).
+    pub read_only: bool,
     /// Jeton CSRF associé à cette session (envoyé au navigateur dans `/api/v1/auth/status`).
     pub csrf_token: Zeroizing<String>,
 }
@@ -92,6 +95,7 @@ impl fmt::Debug for SessionSnapshot {
             .field("session_id", &self.session_id)
             .field("actor_label", &self.actor_label)
             .field("display_name", &self.display_name)
+            .field("read_only", &self.read_only)
             .field("csrf_token", &"[REDACTED]")
             .finish()
     }
@@ -223,6 +227,27 @@ impl SessionStore {
         display_name: Option<String>,
         oidc_end_session_endpoint: Option<String>,
     ) -> Result<SessionCreateOutcome, WebError> {
+        self.create_or_rotate_with_access(
+            previous_token,
+            actor_label,
+            display_name,
+            false,
+            oidc_end_session_endpoint,
+        )
+    }
+
+    /// Crée ou fait tourner une session avec son niveau d'accès (`read_only` pour `viewer`, `CDX-UNL-008`).
+    ///
+    /// # Errors
+    /// Retourne [`WebError::Server`] si l'aléa cryptographique échoue.
+    pub fn create_or_rotate_with_access(
+        &self,
+        previous_token: Option<&str>,
+        actor_label: String,
+        display_name: Option<String>,
+        read_only: bool,
+        oidc_end_session_endpoint: Option<String>,
+    ) -> Result<SessionCreateOutcome, WebError> {
         let cookie_token = generate_random_token_256()?;
         let csrf_token = generate_random_token_256()?;
         let session_id = generate_session_id()?;
@@ -256,6 +281,7 @@ impl SessionStore {
             session_id: session_id.clone(),
             actor_label: actor_label.clone(),
             display_name: display_name.clone(),
+            read_only,
             csrf_token: csrf_token.clone(),
         };
 
@@ -265,6 +291,7 @@ impl SessionStore {
                 session_id,
                 actor_label,
                 display_name,
+                read_only,
                 csrf_token,
                 created_at: now,
                 last_seen: now,
@@ -316,6 +343,7 @@ impl SessionStore {
             session_id: entry.session_id.clone(),
             actor_label: entry.actor_label.clone(),
             display_name: entry.display_name.clone(),
+            read_only: entry.read_only,
             csrf_token: entry.csrf_token.clone(),
         })
     }

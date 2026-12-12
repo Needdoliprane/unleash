@@ -2164,6 +2164,20 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         h.replay_admin(&cmd_set).await.receipt_id,
         set_rcpt.receipt_id
     );
+    // CDX-UNL-031 : la session BeginSecretImport associée est durablement clôturée en 'completed'.
+    {
+        let ro = Connection::open_with_flags(h.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open db ro for secret_import_sessions");
+        let (import_state, linked_ref): (String, Option<String>) = ro
+            .query_row(
+                "SELECT state, secret_ref_id FROM secret_import_sessions WHERE import_session_id = ?1",
+                [import_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("secret_import_sessions row");
+        assert_eq!(import_state, "completed");
+        assert_eq!(linked_ref.as_deref(), Some(sref_uuid.to_string().as_str()));
+    }
 
     let cmd_overwrite_global = h.build_cmd(
         "SetSecretReference",

@@ -61,6 +61,8 @@ pub struct GuardAdapterConfig {
     max_response_bytes: usize,
     bearer_token: Option<SecretString>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
+    hmac_key_id: Option<String>,
+    previous_hmac_keys: Vec<(String, Zeroizing<Vec<u8>>)>,
     client_identity_pem: Option<Zeroizing<Vec<u8>>>,
     tls_root_certs_pem: Option<Vec<u8>>,
 }
@@ -98,6 +100,8 @@ impl fmt::Debug for GuardAdapterConfig {
                     &"<none>"
                 },
             )
+            .field("hmac_key_id", &self.hmac_key_id)
+            .field("previous_hmac_keys_count", &self.previous_hmac_keys.len())
             .field(
                 "client_identity_pem",
                 if self.client_identity_pem.is_some() {
@@ -160,6 +164,8 @@ pub struct GuardAdapterConfigBuilder {
     max_response_bytes: usize,
     bearer_token: Option<SecretString>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
+    hmac_key_id: Option<String>,
+    previous_hmac_keys: Vec<(String, Zeroizing<Vec<u8>>)>,
     client_identity_pem: Option<Zeroizing<Vec<u8>>>,
     tls_root_certs_pem: Option<Vec<u8>>,
 }
@@ -202,6 +208,8 @@ impl GuardAdapterConfigBuilder {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             bearer_token: None,
             hmac_key: None,
+            hmac_key_id: None,
+            previous_hmac_keys: Vec::new(),
             client_identity_pem: None,
             tls_root_certs_pem: None,
         }
@@ -302,6 +310,26 @@ impl GuardAdapterConfigBuilder {
         self
     }
 
+    /// Fixe la clé HMAC-SHA256 active avec son identifiant `kid` (`x-unleash-guard-key-id`, `PNC-G11`).
+    #[must_use]
+    pub fn hmac_key_with_id(mut self, key_id: impl Into<String>, key: impl Into<Vec<u8>>) -> Self {
+        self.hmac_key_id = Some(key_id.into());
+        self.hmac_key = Some(Zeroizing::new(key.into()));
+        self
+    }
+
+    /// Ajoute une clé HMAC-SHA256 précédente associée à son `kid` pour la rotation sans coupure (`PNC-G11`).
+    #[must_use]
+    pub fn add_previous_hmac_key(
+        mut self,
+        key_id: impl Into<String>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.previous_hmac_keys
+            .push((key_id.into(), Zeroizing::new(key.into())));
+        self
+    }
+
     /// Fixe l'identité cliente PEM (chaîne cert + clé privée) pour mTLS.
     #[must_use]
     pub fn client_identity_pem(mut self, pem: Vec<u8>) -> Self {
@@ -342,6 +370,12 @@ impl GuardAdapterConfigBuilder {
             max_response_bytes: self.max_response_bytes,
             bearer_token: self.bearer_token,
             hmac_key: self.hmac_key,
+            hmac_key_id: self.hmac_key_id.map(|k| k.trim().to_owned()),
+            previous_hmac_keys: self
+                .previous_hmac_keys
+                .into_iter()
+                .map(|(kid, key)| (kid.trim().to_owned(), key))
+                .collect(),
             client_identity_pem: self.client_identity_pem,
             tls_root_certs_pem: self.tls_root_certs_pem,
         };
@@ -449,6 +483,7 @@ impl GuardAdapterConfig {
                 ),
             });
         }
+        self.validate_hmac_key_ring()?;
 
         if self.require_hmac_off_loopback
             && self.hmac_key.is_none()
@@ -595,16 +630,12 @@ impl GuardAdapterConfig {
             }
         }
         if let Some(key) = &self.hmac_key
-            && !key.is_empty()
+            && key_material_in_text(key.as_slice(), text)
         {
-            if let Ok(key_str) = std::str::from_utf8(key.as_slice())
-                && !key_str.is_empty()
-                && text.contains(key_str)
-            {
-                return true;
-            }
-            let hex_key = Zeroizing::new(hex::encode(key.as_slice()));
-            if text.contains(hex_key.as_str()) {
+            return true;
+        }
+        for (_, prev_key) in &self.previous_hmac_keys {
+            if key_material_in_text(prev_key.as_slice(), text) {
                 return true;
             }
         }
@@ -628,6 +659,93 @@ impl GuardAdapterConfig {
 
     pub(crate) fn hmac_key_bytes(&self) -> Option<&[u8]> {
         self.hmac_key.as_deref().map(Vec::as_slice)
+    }
+
+    /// Résout la ou les clés HMAC autorisées pour un identifiant `kid` (`x-unleash-guard-key-id`).
+    ///
+    /// - Si aucune clé HMAC n'est configurée : retourne un vecteur vide.
+    /// - Si `kid` est fourni et que l'adaptateur connaît des identifiants `kid` (`hmac_key_id` ou
+    ///   `previous_hmac_keys`), seule la clé correspondante est retournée ; tout `kid` inconnu
+    ///   échoue en mode fail-closed (`InvalidSignature`, zéro repli).
+    /// - Si `kid` est absent, la clé active puis les clés précédentes sont candidates.
+    pub(crate) fn resolve_hmac_candidates<'a>(
+        &'a self,
+        kid: Option<&str>,
+    ) -> Result<Vec<&'a [u8]>, GuardAdapterError> {
+        let Some(active) = self.hmac_key_bytes() else {
+            return Ok(Vec::new());
+        };
+        if let Some(raw_kid) = kid {
+            let trimmed = raw_kid.trim();
+            if !is_valid_hmac_key_id(trimmed) {
+                return Err(GuardAdapterError::Unauthorized {
+                    reason: String::from("en-tête x-unleash-guard-key-id (kid) invalide"),
+                });
+            }
+            if self.hmac_key_id.as_deref() == Some(trimmed) {
+                return Ok(vec![active]);
+            }
+            if let Some((_, prev)) = self.previous_hmac_keys.iter().find(|(id, _)| id == trimmed) {
+                return Ok(vec![prev.as_slice()]);
+            }
+            if self.hmac_key_id.is_none() && self.previous_hmac_keys.is_empty() {
+                return Ok(vec![active]);
+            }
+            return Err(GuardAdapterError::Unauthorized {
+                reason: String::from(
+                    "identifiant de clé HMAC (kid) inconnu ou non autorisé (fail-closed)",
+                ),
+            });
+        }
+
+        let mut candidates = Vec::with_capacity(1 + self.previous_hmac_keys.len());
+        candidates.push(active);
+        for (_, prev) in &self.previous_hmac_keys {
+            candidates.push(prev.as_slice());
+        }
+        Ok(candidates)
+    }
+
+    fn validate_hmac_key_ring(&self) -> Result<(), GuardAdapterError> {
+        let mut seen_kids = std::collections::BTreeSet::new();
+        if let Some(kid) = &self.hmac_key_id {
+            if self.hmac_key.is_none() {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("hmac_key_id exige une hmac_key active"),
+                });
+            }
+            if !is_valid_hmac_key_id(kid) {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("hmac_key_id invalide (1..=64 ASCII [A-Za-z0-9._:-])"),
+                });
+            }
+            seen_kids.insert(kid.as_str());
+        }
+        if !self.previous_hmac_keys.is_empty() && self.hmac_key.is_none() {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("previous_hmac_keys exige une hmac_key active"),
+            });
+        }
+        for (kid, key) in &self.previous_hmac_keys {
+            if !is_valid_hmac_key_id(kid) {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("previous_hmac_keys contient un kid invalide"),
+                });
+            }
+            if key.len() < MIN_HMAC_KEY_BYTES {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: format!(
+                        "clé HMAC précédente trop courte (minimum {MIN_HMAC_KEY_BYTES} octets requis)"
+                    ),
+                });
+            }
+            if !seen_kids.insert(kid.as_str()) {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("identifiant de clé HMAC (kid) dupliqué"),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, GuardAdapterError> {
@@ -826,6 +944,28 @@ fn validate_parsed_url(url: &Url, allow_loopback_http: bool) -> Result<(), Guard
             reason: String::from("schéma d'endpoint non supporté (HTTPS requis)"),
         }),
     }
+}
+
+fn is_valid_hmac_key_id(kid: &str) -> bool {
+    !kid.is_empty()
+        && kid.len() <= 64
+        && kid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn key_material_in_text(key: &[u8], text: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    if let Ok(key_str) = std::str::from_utf8(key)
+        && !key_str.is_empty()
+        && text.contains(key_str)
+    {
+        return true;
+    }
+    let hex_key = Zeroizing::new(hex::encode(key));
+    text.contains(hex_key.as_str())
 }
 
 #[cfg(test)]

@@ -700,6 +700,7 @@ async fn t_adr27_oidc_pkce_jwks_full_flow_three_algs_negative_cases_and_canary_i
                     String::from("email"),
                 ],
                 allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
                 allowed_subjects: vec![
                     String::from("user-42"),
                     String::from("allowed@example.com"),
@@ -1117,6 +1118,7 @@ async fn t_adr27_b1_oidc_allowed_subjects_email_verified_fail_closed() {
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![String::from("openid"), String::from("email")],
                 allowed_roles: Vec::new(),
+                read_only_roles: Vec::new(),
                 allowed_subjects: vec![String::from("operator@example.com")],
             }),
             ..WebAuthConfig::default()
@@ -1210,6 +1212,7 @@ async fn t_adr27_m3_oidc_login_flood_rate_limited_per_ip_without_blocking_other_
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![String::from("openid")],
                 allowed_roles: Vec::new(),
+                read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
             }),
             ..WebAuthConfig::default()
@@ -1321,6 +1324,7 @@ async fn t_adr27_sec03_and_ui02_oidc_rfc9207_iss_and_browser_html_error_page() {
                     String::from("email"),
                 ],
                 allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
                 allowed_subjects: Vec::new(),
             }),
             ..WebAuthConfig::default()
@@ -1648,6 +1652,7 @@ async fn rt_sec_oidc_discovery_refuses_302_redirect_without_hitting_sentinel() {
                 ca_cert_file: Some(pki.ca_cert_path.clone()),
                 scopes: vec![String::from("openid")],
                 allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
                 allowed_subjects: vec![],
             }),
             ..WebAuthConfig::default()
@@ -1717,6 +1722,7 @@ async fn web_approval_records_oidc_operator_identity() {
                     String::from("email"),
                 ],
                 allowed_roles: vec![String::from("unleash-operator")],
+                read_only_roles: Vec::new(),
                 allowed_subjects: vec![String::from("alice"), String::from("bob")],
             }),
             ..WebAuthConfig::default()
@@ -1874,6 +1880,300 @@ async fn web_approval_records_oidc_operator_identity() {
             st.received_hellos
         );
     }
+
+    server.shutdown().await;
+}
+
+/// CDX-UNL-008 + CDX-UNL-031 :
+/// 1. Un utilisateur OIDC admis avec le seul rôle `unleash-viewer` obtient `read_only = true` :
+///    les lectures (`GET /api/v1/operations`, `POST /api/v1/query/ListProjects`) réussissent (`200`),
+///    tandis que toute mutation (`POST /api/v1/command/*`) et tout import secret
+///    (`POST /api/v1/secrets/import-write-only`) sont refusés `403 Forbidden` sans toucher le daemon.
+/// 2. Un opérateur (`unleash-operator`) exécute `BeginSecretImport` puis un second opérateur ne peut
+///    pas consommer sa session d'import (`403 Forbidden`), alors que le propriétaire la consomme (`200`).
+#[tokio::test]
+async fn t_cdx_unl_008_and_031_oidc_viewer_readonly_and_secret_import_owner_binding() {
+    let pki = TestPki::generate();
+    let client_id = "unleash-web-viewer-test";
+    let client_secret = "oidc-viewer-secret-0123456789abcdef";
+    let idp = LocalHttpsIdp::start(&pki, client_id, client_secret).await;
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x0008_0031));
+
+    let secret_dir = local_test_dir("oidc-viewer-secret").expect("secret dir");
+    let secret_path = secret_dir.path().join("oidc_viewer_secret");
+    std::fs::write(&secret_path, format!("{client_secret}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let cfg = WebConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        auth_mode: AuthMode::Oidc,
+        allow_web_secret_write_only: true,
+        tls: Some(WebTlsConfig {
+            cert_file: pki.server_cert_path.clone(),
+            key_file: pki.server_key_path.clone(),
+        }),
+        auth: WebAuthConfig {
+            oidc: Some(OidcAuthConfig {
+                issuer_url: idp.issuer.clone(),
+                client_id: client_id.to_owned(),
+                client_secret_file: Some(secret_path),
+                ca_cert_file: Some(pki.ca_cert_path.clone()),
+                scopes: vec![
+                    String::from("openid"),
+                    String::from("profile"),
+                    String::from("email"),
+                ],
+                allowed_roles: vec![
+                    String::from("unleash-operator"),
+                    String::from("unleash-viewer"),
+                ],
+                read_only_roles: Vec::new(),
+                allowed_subjects: Vec::new(),
+            }),
+            ..WebAuthConfig::default()
+        },
+        ..WebConfig::default()
+    };
+
+    let keyring = std::sync::Arc::new(unleash_platform::LocalSecureKeyring::new());
+    let server = RunningWebServer::start(
+        cfg,
+        daemon.client_config(),
+        WebServerOptions {
+            keyring: Some(keyring as std::sync::Arc<dyn unleash_platform::KeyringPort>),
+            ..WebServerOptions::default()
+        },
+    )
+    .await;
+    let web_base = format!("https://{}", server.addr);
+    let client = pki.https_client();
+
+    // --- 1. Viewer admis -> lecture OK, mutations et import secrets refusés 403 sans toucher le daemon ---
+    idp.set_behavior(TokenBehavior {
+        alg: SigningAlg::EdDsa,
+        sub: String::from("viewer-user"),
+        preferred_username: Some(String::from("viewer")),
+        access_realm_roles: vec![String::from("unleash-viewer")],
+        ..TokenBehavior::default()
+    });
+    let (cb_viewer, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+    assert_eq!(cb_viewer.status(), 302);
+    let (viewer_tok, _) =
+        extract_set_cookie_pair(&cb_viewer, SECURE_SESSION_COOKIE_NAME).expect("viewer cookie");
+    let viewer_cookie = format!("{SECURE_SESSION_COOKIE_NAME}={viewer_tok}");
+
+    let status_resp = client
+        .get(format!("{web_base}/api/v1/auth/status"))
+        .header("cookie", &viewer_cookie)
+        .send()
+        .await
+        .expect("viewer status");
+    assert_eq!(status_resp.status(), 200);
+    let viewer_status: WebAuthStatus = recv_json(status_resp).await;
+    assert!(viewer_status.authenticated);
+    assert!(
+        viewer_status.read_only,
+        "unleash-viewer doit être marqué read_only=true"
+    );
+    assert!(
+        !viewer_status.capabilities.secret_write_only,
+        "secret_write_only doit être false pour un viewer"
+    );
+    let viewer_csrf = viewer_status.csrf_token.expect("viewer csrf");
+
+    let ops_resp = client
+        .get(format!("{web_base}/api/v1/operations"))
+        .header("cookie", &viewer_cookie)
+        .send()
+        .await
+        .expect("viewer operations");
+    assert_eq!(ops_resp.status(), 200);
+
+    let query_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/query/ListProjects"))
+            .header("cookie", &viewer_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", &viewer_csrf),
+        &json!({ "project_id": null, "payload": {} }),
+    )
+    .send()
+    .await
+    .expect("viewer query");
+    assert_eq!(query_resp.status(), 200);
+
+    let viewer_cmd_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/command/CreateProject"))
+            .header("cookie", &viewer_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", &viewer_csrf),
+        &json!({
+            "project_id": null,
+            "aggregate_id": uuid::Uuid::from_u128(0x0008_0001),
+            "expected_revision": 0,
+            "command_id": uuid::Uuid::from_u128(0x0008_0002),
+            "payload": { "name": "viewer-must-not-create" }
+        }),
+    )
+    .send()
+    .await
+    .expect("viewer create project");
+    assert_eq!(
+        viewer_cmd_resp.status(),
+        403,
+        "CDX-UNL-008: un viewer ne doit jamais pouvoir exécuter une mutation"
+    );
+
+    let viewer_secret_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/secrets/import-write-only"))
+            .header("cookie", &viewer_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", &viewer_csrf),
+        &json!({
+            "import_session_id": "00000000-0000-0000-0000-000000000099",
+            "secret_ref_id": "provider-openai",
+            "purpose": "api_key",
+            "secret_value": "viewer-secret-refused"
+        }),
+    )
+    .send()
+    .await
+    .expect("viewer secret import");
+    assert_eq!(
+        viewer_secret_resp.status(),
+        403,
+        "CDX-UNL-008: un viewer ne doit jamais pouvoir importer un secret"
+    );
+    assert!(
+        daemon
+            .state
+            .lock()
+            .expect("lock")
+            .received_commands
+            .is_empty(),
+        "aucune commande ne doit atteindre le daemon depuis un viewer"
+    );
+
+    // --- 2. Opérateur A crée une session BeginSecretImport ; Opérateur B est refusé 403 (CDX-UNL-031) ---
+    let mut sessions = Vec::new();
+    for sub in ["op-alice", "op-bob"] {
+        idp.set_behavior(TokenBehavior {
+            alg: SigningAlg::EdDsa,
+            sub: sub.to_owned(),
+            preferred_username: Some(sub.to_owned()),
+            access_realm_roles: vec![String::from("unleash-operator")],
+            ..TokenBehavior::default()
+        });
+        let (cb, _, _, _) = run_oidc_login_and_callback(&client, &web_base, &idp).await;
+        assert_eq!(cb.status(), 302);
+        let (tok, _) = extract_set_cookie_pair(&cb, SECURE_SESSION_COOKIE_NAME).expect("op cookie");
+        let cookie = format!("{SECURE_SESSION_COOKIE_NAME}={tok}");
+        let st: WebAuthStatus = recv_json(
+            client
+                .get(format!("{web_base}/api/v1/auth/status"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .expect("op status"),
+        )
+        .await;
+        assert!(!st.read_only);
+        sessions.push((cookie, st.csrf_token.expect("op csrf")));
+    }
+    let (alice_cookie, alice_csrf) = &sessions[0];
+    let (bob_cookie, bob_csrf) = &sessions[1];
+
+    let import_agg_id = uuid::Uuid::from_u128(0x0031_0001);
+    let begin_resp = with_json(
+        client
+            .post(format!("{web_base}/api/v1/command/BeginSecretImport"))
+            .header("cookie", alice_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", alice_csrf),
+        &json!({
+            "project_id": null,
+            "aggregate_id": import_agg_id,
+            "expected_revision": 0,
+            "command_id": uuid::Uuid::from_u128(0x0031_0002),
+            "payload": {
+                "target_id": "provider-openai-alice",
+                "purpose": "api_key"
+            }
+        }),
+    )
+    .send()
+    .await
+    .expect("alice BeginSecretImport");
+    assert_eq!(begin_resp.status(), 200);
+
+    // Bob tente de consommer la session d'Alice -> 403 Forbidden.
+    let bob_steal = with_json(
+        client
+            .post(format!("{web_base}/api/v1/secrets/import-write-only"))
+            .header("cookie", bob_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", bob_csrf),
+        &json!({
+            "import_session_id": import_agg_id.to_string(),
+            "secret_ref_id": "provider-openai-alice",
+            "purpose": "api_key",
+            "secret_value": "bob-injected-value"
+        }),
+    )
+    .send()
+    .await
+    .expect("bob steal import");
+    assert_eq!(
+        bob_steal.status(),
+        403,
+        "CDX-UNL-031: un autre opérateur ne doit pas pouvoir consommer la session d'import d'Alice"
+    );
+
+    // Alice consomme légitimement sa session -> 200 Completed ; un rejeu est ensuite rejeté 400.
+    let alice_import = with_json(
+        client
+            .post(format!("{web_base}/api/v1/secrets/import-write-only"))
+            .header("cookie", alice_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", alice_csrf),
+        &json!({
+            "import_session_id": import_agg_id.to_string(),
+            "secret_ref_id": "provider-openai-alice",
+            "purpose": "api_key",
+            "secret_value": "alice-legit-secret"
+        }),
+    )
+    .send()
+    .await
+    .expect("alice import");
+    assert_eq!(alice_import.status(), 200);
+
+    let alice_replay = with_json(
+        client
+            .post(format!("{web_base}/api/v1/secrets/import-write-only"))
+            .header("cookie", alice_cookie)
+            .header("origin", &web_base)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-unleash-csrf", alice_csrf),
+        &json!({
+            "import_session_id": import_agg_id.to_string(),
+            "secret_ref_id": "provider-openai-alice",
+            "purpose": "api_key",
+            "secret_value": "alice-replay-secret"
+        }),
+    )
+    .send()
+    .await
+    .expect("alice replay import");
+    assert_eq!(alice_replay.status(), 400);
 
     server.shutdown().await;
 }

@@ -4,14 +4,36 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T13:57:30+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T14:19:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (Mandat 45 `g0037-ovpt-json-logging-trace` intégré, déployé et qualifié en live sur K8s DEV & QA ; `main` inchangé à `b760ba0a`)
-- **SHA Git de départ (`g0037-ovpt-json-logging-trace`)** : `b760ba0a`
-- **SHA Git courant** : `62547824` (+ commit final promotion overlays K8s DEV/QA + clôture `g0037`)
-- **État `git status`** : clôture `g0037` en cours de commit sur `dev` (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **Branche active** : `fix/consolidated-claude-codex` (créée depuis `dev@e9ca6874` ; `main@b760ba0a`)
+- **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
+- **SHA Git courant** : `e9ca6874` (+ Lot 1 Mandat 58 vérifié & committé, Lot 2 en cours)
+- **État `git status`** : Lot 1 committé sur `fix/consolidated-claude-codex`, Lot 2 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0aj. **`2026-12-12T14:19:00+01:00` — `[DONE]` Lot 1 Mandat 58 (`g0038-consolidated-claude-codex`) — GuardPort v1.1 (13 vecteurs JCS/HMAC + `kid`), Cross-Test `ai-guard` Réel, OIDC `viewer` Read-Only & Import Secrets Durable ; `[EN COURS]` Lot 2** :
+     - **`FV-3` / `AUD-GUARD-009` / `AUD-X-011` / `PNC-G11` / `CDX-SYS-020`** :
+       - Copie épinglée SHA-256 (`0734f9061f3507cd08a768d6374dbb6f1fc21c0060bbe8f1e263c3a29d181b9d`) des 13 vecteurs JCS/HMAC v2 de `ai-guard` dans `crates/unleash-guard-adapter/tests/fixtures/guard-v1-jcs-hmac-vectors.json`.
+       - Support rotation multi-clés HMAC par `kid` (`x-unleash-guard-key-id`) fail-closed (`crates/unleash-guard-adapter/src/{config,adapter}.rs`) + suite dédiée `crates/unleash-guard-adapter/tests/t_guard_jcs_hmac_vectors_v2.rs`.
+     - **`CDX-UNL-001` / `002` / `003` / `CDX-SYS-008` / `AUD-UNL-001..006`** :
+       - Vérification au HEAD `e9ca6874` contre le **vrai binaire `agentsandbox` (`/Volumes/personal_folder/ai-guard/target/debug/agentsandbox`)** : `UNLEASH_TEST_AIGUARD_BIN=/Volumes/personal_folder/ai-guard/target/debug/agentsandbox cargo test -p unleash-daemon --test t_aiguard_live_cross_v1_1 --locked -- --ignored --nocapture` — **`1/1 PASS (20.84s)`** (Phase 1 `RequireApproval` → décision humaine réelle `/api/v1/human/approvals/{id}/decide` → `ResolveActionApproval` → Phase 2 `POST /v1/evaluate` `approval_v1` ; Approve ⇒ `dispatch_count == 1`, Deny ⇒ `dispatch_count == 0` même sur `ResolveActionApproval(approve)` local).
+       - `unleash-action-broker` : **100 % PASS** (`GuardOptional` ne replie jamais sur `Unauthorized`).
+     - **`CDX-UNL-008` / `016` / `031` (`AUD-UNL-022`)** :
+       - `crates/unleash-web/src/{config,auth/oidc,auth/mod,session,server}.rs` : rôle OIDC `viewer` strictement en lecture seule (`read_only_roles` + détection standard `viewer`/`unleash-viewer`/`readonly` sans rôle opérateur ; `403 Forbidden` sur `POST /api/v1/command/*` et `POST /api/v1/secrets/import-write-only` sans toucher `unleashd`, lectures `GET /api/v1/operations`, `POST /api/v1/query/*`, `GET /api/v1/events` SSE conservées).
+       - `crates/unleash-web/src/{secrets,server}.rs` & `crates/unleash-daemon/src/ipc/security_recovery.rs` : liaison stricte `owner_actor` + expiration ancrée sur `receipt.accepted_at` (non rallongée sur rejeu) + clôture durable `store.complete_secret_import(...)` (`secret_import_sessions.state == 'completed'`) sur `SetSecretReference`.
+     - **Preuves Lot 1 réellement exécutées** :
+       - `cargo clippy -p unleash-guard-adapter -p unleash-web -p unleash-daemon --all-targets --all-features --locked -- -D warnings` : **0 warning**.
+       - `cargo test -p unleash-guard-adapter --all-features --locked` : **38/38 PASS** (dont `t_fv3_13_pinned_ai_guard_jcs_hmac_vectors_match_byte_for_byte` et `t_pnc_g11_hmac_kid_multi_key_rotation_and_fail_closed_rejections`).
+       - `cargo test -p unleash-web -p unleash-action-broker --all-features --locked` : **100 % PASS** (dont `t_cdx_unl_008_and_031_oidc_viewer_readonly_and_secret_import_owner_binding` et `web_approval_records_oidc_operator_identity`).
+       - `cargo test -p unleash-daemon --test t_v1_ipc_3b_a secret --locked` : **`2/2 PASS (1.45s)`** (vérification directe SQLite `secret_import_sessions.state == 'completed'`).
+     - **Lot 2 (`[EN COURS]`)** : Worker v2 (`CDX-UNL-004/005/011/012/014/029/030`, `CDX-SYS-005..007/010`) + Workflows/Harness/Catalogue (`CDX-UNL-013/015/022/023/024/025`).
+
+0ai. **`2026-12-12T14:02:00+01:00` — `[DONE]` Cadrage & Démarrage Mandat 58 (`g0038-consolidated-claude-codex`) — Clôture Consolidée Audits Claude (04/06) + Codex (52 & 53)** :
+     - Lecture complète en lecture seule des 4 sources de référence : `04-AUDIT-UNLEASH.md`, `06-VERIFICATION-CLOTURE-REMEDIATION.md`, `04-REVUE-UNLEASH.md` (`CDX-UNL-001..037`), `05-REVUE-SYSTEME-COMPLET.md` (`CDX-SYS-005..008`, `010..012`, `016`, `020`).
+     - Branche dédiée `fix/consolidated-claude-codex` créée depuis `dev@e9ca6874`, fiche `.claude/state/goals/g0038-consolidated-claude-codex/goal.md` initialisée.
+     - **Lot 1 (`[EN COURS]`)** : audit au HEAD `e9ca6874` et remédiation RED → GREEN de `FV-3`/`PNC-G11`/`CDX-SYS-020` (13 vecteurs JCS/HMAC épinglés SHA-256 + `kid` multi-clés), `CDX-UNL-001..003`/`CDX-SYS-008` (vérification Phase 2 + vrai binaire `ai-guard`), `CDX-UNL-008` (rôle Web OIDC `viewer` strictement lecture seule `403`), `CDX-UNL-016` (vérification imputation OIDC) et `CDX-UNL-031` (clôture durable + liaison acteur de l'import secrets Web opt-in).
 
 0ah. **`2026-12-12T13:57:30+01:00` — `[DONE]` Clôture Mandat 45 (`g0037-ovpt-json-logging-trace`) — CI 100 % Verte (`dev@62547824`), OCI `dolicorp/unleash`, K8s DEV & QA & Preuves Live VictoriaLogs** :
      - **Portes locales & intégration `dev@62547824`** :
