@@ -1318,6 +1318,7 @@ struct AstSimulationOutcome {
 }
 
 struct SimExplorer<'a> {
+    failed: bool,
     fixtures: &'a Map<String, Value>,
     max_paths: usize,
     paths_visited: usize,
@@ -1337,11 +1338,14 @@ impl SimExplorer<'_> {
             return;
         }
         match node.kind() {
-            NodeKind::Fail(fail) => self.push_leaf(json!({
-                "node_id": node.id().as_str(),
-                "kind": "fail",
-                "code": fail.code(),
-            })),
+            NodeKind::Fail(fail) => {
+                self.failed = true;
+                self.push_leaf(json!({
+                    "node_id": node.id().as_str(),
+                    "kind": "fail",
+                    "code": fail.code(),
+                }))
+            }
             NodeKind::Task(task) => self.push_leaf(json!({
                 "node_id": node.id().as_str(),
                 "kind": "task",
@@ -1357,12 +1361,28 @@ impl SimExplorer<'_> {
             NodeKind::Sequence(seq) => {
                 for step in seq.steps() {
                     self.visit_child(step, depth + 1);
+                    if self.failed {
+                        break;
+                    }
                 }
             }
             NodeKind::Parallel(par) => {
+                use unleash_harness::ast::Join;
+                let required = match par.join() {
+                    Join::All => par.branches().len(),
+                    Join::AnySuccess => 1,
+                    Join::Quorum => par.required_successes().map_or(1, |n| n.get() as usize),
+                };
+                let mut successes = 0;
                 for branch in par.branches() {
+                    self.failed = false;
                     self.visit_child(branch, depth + 1);
+                    successes += usize::from(!self.failed);
+                    if successes >= required {
+                        break;
+                    }
                 }
+                self.failed = successes < required;
             }
             NodeKind::Choice(choice) => self.visit_choice(node.id().as_str(), choice, depth),
             NodeKind::Repeat(rep) => self.visit_repeat(node.id().as_str(), rep, depth),
@@ -1417,6 +1437,9 @@ impl SimExplorer<'_> {
                 return;
             }
             self.visit(rep.body(), depth + 1);
+            if self.failed {
+                return;
+            }
             match evaluate_guard_with_fixtures(rep.until(), self.fixtures) {
                 Some(true) => return,
                 Some(false) => {}
@@ -1451,6 +1474,9 @@ impl SimExplorer<'_> {
                 break;
             }
             self.visit(fe.body(), depth + 1);
+            if self.failed {
+                break;
+            }
         }
     }
 }
@@ -1463,6 +1489,7 @@ fn simulate_ast_paths(
 ) -> AstSimulationOutcome {
     let cap = usize::try_from(max_paths).unwrap_or(1).max(1);
     let mut explorer = SimExplorer {
+        failed: false,
         fixtures,
         max_paths: cap,
         paths_visited: 1,
@@ -1471,13 +1498,15 @@ fn simulate_ast_paths(
     };
     explorer.visit(definition.body(), 0);
     let bounded_count = u64::try_from(explorer.paths_visited.min(cap)).unwrap_or(1);
-    let status = if explorer.unexplored_branches.is_empty() {
+    let status = if explorer.failed {
+        StoreSimStatus::Failed
+    } else if explorer.unexplored_branches.is_empty() {
         StoreSimStatus::Completed
     } else {
         StoreSimStatus::BoundedPartial
     };
-    let completion_satisfied =
-        evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
+    let completion_satisfied = !explorer.failed
+        && evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
     AstSimulationOutcome {
         explored_paths_count: bounded_count,
         unexplored_branches: explorer.unexplored_branches,
@@ -2121,4 +2150,32 @@ fn check_accept_step_evidences(
         }
     }
     Ok(has_obs_or_judgment)
+}
+
+#[cfg(test)]
+pub(super) fn m16_definition(body: Value, guard: Value) -> unleash_harness::ast::Definition {
+    unleash_harness::ast::decode(&serde_json::to_vec(&json!({
+        "schema_version":"unleash.workflow.v1.2","workflow_id":"wf.test","version":1,"name":"Fixture","description":"M16",
+        "model_policy":"forbidden","bindings":{},
+        "budget":{"max_duration_seconds":60,"max_step_activations":20,"max_llm_calls":0,"max_output_tokens":0,"max_cost_microusd":0,"max_agent_executions":0,"max_concurrent_action_executions":1},
+        "body":body,"completion":{"success_when":guard}
+    })).unwrap()).unwrap()
+}
+
+#[test]
+fn t_f006_008_m16_stop_on_fail() {
+    let fail = |id: &str| json!({"kind":"fail","id":id,"code":"STOP","message":"stop"});
+    let def = m16_definition(
+        json!({"id":"seq","kind":"sequence","steps":[fail("first"),fail("second")]}),
+        json!({"op":"exists","path":"/input/ok"}),
+    );
+    let out = simulate_ast_paths(
+        &def,
+        &Map::from_iter([("input".to_owned(), json!({"ok":true}))]),
+        0,
+        8,
+    );
+    assert_eq!(out.trace["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(out.trace["completion_satisfied"], false);
+    assert_eq!(out.status, StoreSimStatus::Failed);
 }
