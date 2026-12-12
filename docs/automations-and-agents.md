@@ -41,3 +41,5 @@ Pour qualifier un workflow v1.2 avec un échantillon CSV, fournissez au moins un
 L’empreinte de lot inclut la projection des résultats observés après chaque ligne. À entrées identiques, une sortie différente change cette empreinte. La clé de reprise du crochet reste liée aux entrées.
 
 Le replay de qualification v1.2 vérifie les opérations atteintes avec la même règle que le driver. `demo.data.render` ne peut pas valider un rendu sans producteur.
+
+Pour conserver les identifiants métier, indiquez `row_id_column` dans le schéma JSON de `schema_ref` dès l’import. La révision conserve ce schéma avec les données. La qualification et le rejeu relisent les mêmes identifiants. Réimportez les CSV dont le schéma n’avait pas été conservé.

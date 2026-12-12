@@ -14,7 +14,7 @@ use unleash_harness::ast::{self, Join, Node, NodeKind};
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
 use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
-    CsvParseProfile, MAX_CSV_ROWS, import_csv_revision,
+    AutomationDataRevision, CsvParseProfile, CsvSchema, MAX_CSV_ROWS, import_csv_revision,
 };
 use unleash_harness::engine::automation::evaluator::{
     AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
@@ -2041,8 +2041,15 @@ fn resolve_eval_mode_and_policy(
 }
 
 struct LoadedEvalDataSample {
+    schema: Option<CsvSchema>,
     bytes: Vec<u8>,
     profile: CsvParseProfile,
+}
+
+impl LoadedEvalDataSample {
+    fn parse(&self) -> Result<AutomationDataRevision, AutomationError> {
+        import_csv_revision(&self.bytes, &self.profile, self.schema.as_ref(), 1, None)
+    }
 }
 
 async fn load_eval_project_and_data(
@@ -2089,7 +2096,15 @@ async fn load_eval_project_and_data(
                 }
             })?;
         let bytes = store_ref.read_verified_object_bytes(dr.content_hash)?;
-        Ok((project, Some(LoadedEvalDataSample { bytes, profile })))
+        let schema = super::data::retained_csv_schema(&store_ref, &dr_id)?;
+        Ok((
+            project,
+            Some(LoadedEvalDataSample {
+                schema,
+                bytes,
+                profile,
+            }),
+        ))
     })
     .await
     .map_err(|_| internal_ipc_error("Lecture contexte évaluation interrompue", Some(cid)))?
@@ -2650,9 +2665,7 @@ fn build_q20_sample_and_claims(
             )
         }
         GuidedTemplateId::ReplayRows => {
-            if let Err(err) =
-                import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None)
-            {
+            if let Err(err) = sample_dr.parse() {
                 extra_checks.push(json!({
                     "check_id": "data_revision_csv",
                     "status": "fail",
@@ -2664,15 +2677,14 @@ fn build_q20_sample_and_claims(
                 EvaluationSampleData::ReplayRowsProfiled {
                     rows_csv: sample_dr.bytes.clone(),
                     profile: sample_dr.profile.clone(),
+                    schema: sample_dr.schema.clone(),
                 },
                 None,
                 true,
             )
         }
         _ => {
-            if let Err(err) =
-                import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None)
-            {
+            if let Err(err) = sample_dr.parse() {
                 extra_checks.push(json!({
                     "check_id": "data_revision_csv",
                     "status": "fail",
@@ -2898,7 +2910,7 @@ fn extract_v1_2_sample_items(
     let Some(sample_dr) = sample_dr else {
         return (Vec::new(), true);
     };
-    let Ok(rev) = import_csv_revision(&sample_dr.bytes, &sample_dr.profile, None, 1, None) else {
+    let Ok(rev) = sample_dr.parse() else {
         checks.push(json!({ "check_id": "data_revision_csv", "status": "fail" }));
         return (Vec::new(), false);
     };
@@ -4480,6 +4492,7 @@ fn normalize_supported_modes(
 #[test]
 fn t_f019_m16_empty_sample_is_not_a_synthetic_row() {
     let sample = LoadedEvalDataSample {
+        schema: None,
         bytes: b"id,name\n".to_vec(),
         profile: CsvParseProfile::default(),
     };
@@ -4503,4 +4516,19 @@ fn t_f019_m16_render_is_not_qualified_without_a_producer() {
         checks.first().unwrap().get("reason_code").unwrap(),
         "CONTRACT_REJECTED"
     );
+}
+
+#[test]
+fn t_f019_m16_followup_sample_uses_business_id() {
+    let sample = LoadedEvalDataSample {
+        bytes: b"id,qty\ninvoice-a,2\n".to_vec(),
+        profile: CsvParseProfile::default(),
+        schema: Some(CsvSchema {
+            columns: vec![],
+            row_id_column: Some("id".into()),
+        }),
+    };
+    let (items, ok) = extract_v1_2_sample_items(Some(&sample), &mut vec![]);
+    assert!(ok);
+    assert_eq!(items.first().unwrap().get("row_id").unwrap(), "invoice-a");
 }

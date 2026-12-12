@@ -1528,6 +1528,18 @@ impl UnleashStore {
         &self,
         req: ImportAutomationDataRequest,
     ) -> Result<AutomationDataRevisionCommit, StoreError> {
+        self.import_automation_data_with_schema(req, None)
+    }
+
+    /// Publie le schéma CSV en ligne dans la même transaction que sa révision.
+    ///
+    /// # Errors
+    /// Refuse aussi des octets divergents de l’empreinte déclarée à l’import.
+    pub fn import_automation_data_with_schema(
+        &self,
+        req: ImportAutomationDataRequest,
+        schema: Option<Vec<u8>>,
+    ) -> Result<AutomationDataRevisionCommit, StoreError> {
         require_non_empty(&req.data_revision_id, "data_revision_id")?;
         require_non_empty(&req.source_binding_id, "source_binding_id")?;
         if req.parent_data_revision_id.as_deref() == Some(req.data_revision_id.as_str()) {
@@ -1537,43 +1549,62 @@ impl UnleashStore {
                     .to_owned(),
             });
         }
-        let (content_hash, staged_handle) = prepare_automation_data_content(self, &req)?;
-        let digest = compute_idempotent_command_digest(
-            "ImportAutomationData",
-            req.authority_generation,
-            &json!({
-                "command_id": req.command_id,
-                "authority_generation": req.authority_generation,
-                "actor_id": req.actor_id,
-                "data_revision_id": req.data_revision_id,
-                "source_binding_id": req.source_binding_id,
-                "parent_data_revision_id": req.parent_data_revision_id,
-                "correction_provenance_ref": req.correction_provenance_ref,
-                "schema_hash": req.schema_hash,
-                "parser_profile_hash": req.parser_profile_hash,
-                "content_hash": content_hash,
-                "row_count": req.row_count,
-            }),
-        )?;
-        let cleanup_pin = staged_handle.as_ref().map(|h| h.pin_id.clone());
-        let cfg = self.config().clone();
-        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            import_automation_data_tx(
-                tx,
-                &cfg,
-                now,
+        let mut staged = Vec::new();
+        let outcome = (|| {
+            let content_hash = prepare_automation_data_content(
+                self,
                 &req,
-                content_hash,
-                staged_handle.as_ref(),
-                digest,
-            )
-        });
-        if outcome.is_err()
-            && let Some(pin_id) = cleanup_pin
-        {
-            let _ = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
-                tx_release_pin(tx, now, &pin_id)
-            });
+                &req.content,
+                "content_hash",
+                &mut staged,
+            )?;
+            let inline_schema = schema.is_some();
+            if let Some(bytes) = schema {
+                if Sha256Digest::from_bytes(&bytes) != req.schema_hash {
+                    return Err(StoreError::InvalidArgument {
+                        reason: Some(ReasonCode::AutomationInputInvalid),
+                        message: "empreinte du schéma CSV divergente".into(),
+                    });
+                }
+                prepare_automation_data_content(
+                    self,
+                    &req,
+                    &AutomationDataContent::RawBytes {
+                        bytes,
+                        media_type: "application/json".into(),
+                    },
+                    "schema_hash",
+                    &mut staged,
+                )?;
+            }
+            let digest = compute_idempotent_command_digest(
+                "ImportAutomationData",
+                req.authority_generation,
+                &json!({
+                    "command_id": req.command_id,
+                    "authority_generation": req.authority_generation,
+                    "actor_id": req.actor_id,
+                    "data_revision_id": req.data_revision_id,
+                    "source_binding_id": req.source_binding_id,
+                    "parent_data_revision_id": req.parent_data_revision_id,
+                    "correction_provenance_ref": req.correction_provenance_ref,
+                    "schema_hash": req.schema_hash,
+                    "inline_schema": inline_schema,
+                    "parser_profile_hash": req.parser_profile_hash,
+                    "content_hash": content_hash,
+                    "row_count": req.row_count,
+                }),
+            )?;
+            let cfg = self.config().clone();
+            let handles = staged.clone();
+            self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                import_automation_data_tx(tx, &cfg, now, &req, content_hash, &handles, digest)
+            })
+        })();
+        if outcome.is_err() {
+            for (_, handle) in staged {
+                let _ = self.release_pin(&handle.pin_id);
+            }
         }
         outcome
     }
@@ -1930,6 +1961,30 @@ impl UnleashStore {
     ) -> Result<SnapshotProjection<AutomationVersionRecord>, StoreError> {
         let id = automation_version_id.to_owned();
         self.project_snapshot(move |conn| read_automation_version_conn(conn, &id))
+    }
+
+    /// Relit le schéma publié avec la révision CSV, si fourni en ligne.
+    ///
+    /// # Errors
+    /// Refuse une référence retirée ou un contenu divergent de son empreinte.
+    pub fn automation_schema_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let sql = "SELECT r.object_hash,r.state FROM automation_data_revisions d
+                     JOIN object_references r ON r.owner_kind='automation_data_revision'
+                       AND r.owner_id=d.data_revision_id AND r.source_field='schema_hash'
+                       AND r.object_hash=d.schema_hash WHERE d.data_revision_id=?1";
+            let retained: Option<(String, String)> = conn
+                .query_row(sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((hash, state)) = retained else {
+                return Ok(None);
+            };
+            if state != "live" {
+                return Err(StoreError::EvidenceUnavailable("schéma CSV retiré".into()));
+            }
+            crate::objects::read_verified_object_bytes_conn(conn, self.config(), hash.parse()?)
+                .map(Some)
+        })
     }
 
     /// Lit une révision de données immuable (`GetAutomationDataRevision`).
@@ -2946,9 +3001,12 @@ fn insert_published_automation_rows_tx(
 fn prepare_automation_data_content(
     store: &UnleashStore,
     req: &ImportAutomationDataRequest,
-) -> Result<(Sha256Digest, Option<PreparedObjectHandle>), StoreError> {
-    match &req.content {
-        AutomationDataContent::ExistingLiveObject { content_hash } => Ok((*content_hash, None)),
+    content: &AutomationDataContent,
+    field: &'static str,
+    staged: &mut Vec<(&'static str, PreparedObjectHandle)>,
+) -> Result<Sha256Digest, StoreError> {
+    match content {
+        AutomationDataContent::ExistingLiveObject { content_hash } => Ok(*content_hash),
         AutomationDataContent::RawBytes { bytes, media_type } => {
             require_non_empty(media_type, "media_type")?;
             if bytes.len() > MAX_AUTOMATION_DATA_BYTES {
@@ -2977,11 +3035,12 @@ fn prepare_automation_data_content(
                 owner_kind: "automation_data_revision".to_owned(),
                 owner_id: req.data_revision_id.clone(),
             })?;
+            staged.push((field, handle.clone()));
             if !handle.already_live && handle.is_physical_writer {
                 store.write_prepared_object_bytes(&handle, bytes)?;
             }
             verify_object_file_before_publish(store.config(), &handle.relative_path, hash)?;
-            Ok((hash, Some(handle)))
+            Ok(hash)
         }
     }
 }
@@ -2992,7 +3051,7 @@ fn import_automation_data_tx(
     now: TimestampMs,
     req: &ImportAutomationDataRequest,
     content_hash: Sha256Digest,
-    staged_handle: Option<&PreparedObjectHandle>,
+    staged: &[(&str, PreparedObjectHandle)],
     digest: Sha256Digest,
 ) -> Result<AutomationDataRevisionCommit, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
@@ -3004,7 +3063,7 @@ fn import_automation_data_tx(
         req.authority_generation,
         digest,
     )? {
-        if let Some(handle) = staged_handle {
+        for (_, handle) in staged {
             tx_release_pin(tx, now, &handle.pin_id)?;
         }
         let revision = read_automation_data_revision_conn(tx, &req.data_revision_id)?;
@@ -3029,7 +3088,7 @@ fn import_automation_data_tx(
             )));
         }
     }
-    if let Some(handle) = staged_handle {
+    for (field, handle) in staged {
         tx_publish_object_reference(
             tx,
             cfg.id_generator.as_ref(),
@@ -3040,7 +3099,7 @@ fn import_automation_data_tx(
                 object_generation: handle.object_generation,
                 owner_kind: "automation_data_revision".to_owned(),
                 owner_id: req.data_revision_id.clone(),
-                source_field: "content_hash".to_owned(),
+                source_field: (*field).to_owned(),
             },
         )?;
     }

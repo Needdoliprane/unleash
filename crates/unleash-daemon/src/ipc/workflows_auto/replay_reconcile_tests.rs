@@ -404,3 +404,63 @@ fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
 }
 
 include!("replay_demo_truth_tests.rs");
+
+#[test]
+fn t_f019_m16_followup_business_id() {
+    use unleash_harness::engine::automation::csv::CsvSchema;
+    use unleash_store::automations::{AutomationDataContent, ImportAutomationDataRequest};
+    let (bench, state, _active) = reconciliation_bench("m16-stable-row-id");
+    let store = &bench.runtime.store;
+    let project = bench.project;
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO source_bindings VALUES ('billing',?1,'file','left.csv','active',1,0)",
+                [project.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let schema = CsvSchema {
+        columns: vec![],
+        row_id_column: Some("id".into()),
+    };
+    let bytes = canonicalize_to_vec(&schema).unwrap();
+    let input = state.automation.as_ref().unwrap();
+    let req = ImportAutomationDataRequest {
+        command_id: CommandId::from_u128(0xd019_3030),
+        request_id: RequestId::from_u128(0xd019_3031),
+        actor_id: bench.caller.actor_id.clone(),
+        authority_generation: store.active_authority_generation().unwrap(),
+        data_revision_id: input.data_revision_id.clone(),
+        source_binding_id: "billing".into(),
+        parent_data_revision_id: None,
+        correction_provenance_ref: None,
+        schema_hash: Sha256Digest::from_bytes(&bytes),
+        parser_profile_hash: input.parser_profile_hash,
+        content: AutomationDataContent::ExistingLiveObject {
+            content_hash: input.data_content_hash,
+        },
+        row_count: 1,
+    };
+    for replayed in [false, true] {
+        assert_eq!(
+            store
+                .import_automation_data_with_schema(req.clone(), Some(bytes.clone()))
+                .unwrap()
+                .replayed,
+            replayed
+        );
+    }
+    assert!(matches!(
+        store.import_automation_data(req.clone()),
+        Err(unleash_store::StoreError::IdempotencyConflict { .. })
+    ));
+    let def = ast::decode(&serde_json::to_vec(&state.workflow_json).unwrap()).unwrap();
+    let items = build_items_for_replay(store, &state, &def).unwrap();
+    assert_eq!(items.first().unwrap().get("row_id").unwrap(), "invoice-a");
+    store
+        .tombstone_object_references(req.schema_hash, "test")
+        .unwrap();
+    assert!(build_items_for_replay(store, &state, &def).is_err());
+}

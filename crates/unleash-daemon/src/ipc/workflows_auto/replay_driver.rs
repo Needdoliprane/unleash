@@ -829,7 +829,7 @@ fn run_blocking_ast_replay(
             };
         }
     };
-    let items = match build_items_for_replay(state, &definition) {
+    let items = match build_items_for_replay(&runtime.store, state, &definition) {
         Ok(items) => items,
         Err(msg) => {
             return BlockingReplayOutcome::Failed {
@@ -908,6 +908,7 @@ fn find_first_for_each_items_path(node: &ast::Node) -> Option<&str> {
 }
 
 fn build_items_for_replay(
+    store: &UnleashStore,
     state: &MechanicalReplayState,
     definition: &Definition,
 ) -> Result<Vec<Value>, String> {
@@ -915,7 +916,9 @@ fn build_items_for_replay(
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
         let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
             .ok_or_else(|| "profil CSV de la révision de données inconnu".to_owned())?;
-        let rev = import_csv_revision(&auto.data_bytes, &profile, None, 1, None)
+        let schema = super::data::retained_csv_schema(store, &auto.data_revision_id)
+            .map_err(|e| e.to_string())?;
+        let rev = import_csv_revision(&auto.data_bytes, &profile, schema.as_ref(), 1, None)
             .map_err(|err| err.to_string())?;
         return Ok(rev
             .rows

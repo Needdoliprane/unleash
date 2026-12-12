@@ -14,7 +14,7 @@ use crate::templates::{
     validate_template_params,
 };
 
-use super::csv::{CsvParseProfile, import_csv_revision};
+use super::csv::{CsvParseProfile, CsvSchema, import_csv_revision};
 use super::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus, ReconcileCsvConfig,
     ReplayActionPort, ReplayExecutionBudget, TargetObservation, execute_for_each_replay,
@@ -92,6 +92,9 @@ pub enum EvaluationSampleData {
         rows_csv: Vec<u8>,
         /// Profil de parsing explicite (sans auto-détection).
         profile: CsvParseProfile,
+        /// Schéma de la révision utilisée par le replay mécanique.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<CsvSchema>,
     },
     /// Simulation dry-run d'une séquence de blocs supervisés avec observations/décisions de fixture.
     SupervisedSample {
@@ -654,12 +657,24 @@ fn run_dry_run_sample(
                 compiled,
                 rows_csv,
                 &CsvParseProfile::default(),
+                None,
                 checks,
                 counters,
             );
         }
-        EvaluationSampleData::ReplayRowsProfiled { rows_csv, profile } => {
-            run_replay_rows_dry_run(compiled, rows_csv, profile, checks, counters);
+        EvaluationSampleData::ReplayRowsProfiled {
+            rows_csv,
+            profile,
+            schema,
+        } => {
+            run_replay_rows_dry_run(
+                compiled,
+                rows_csv,
+                profile,
+                schema.as_ref(),
+                checks,
+                counters,
+            );
         }
         EvaluationSampleData::SupervisedSample {
             blocks,
@@ -762,10 +777,11 @@ fn run_replay_rows_dry_run(
     compiled: &crate::templates::CompiledTemplateWorkflow,
     rows_csv: &[u8],
     profile: &CsvParseProfile,
+    schema: Option<&CsvSchema>,
     checks: &mut Vec<EvaluationCheckVerdict>,
     counters: &mut DryRunCounters,
 ) {
-    let rev = match import_csv_revision(rows_csv, profile, None, 1, None) {
+    let rev = match import_csv_revision(rows_csv, profile, schema, 1, None) {
         Ok(rev) => rev,
         Err(err) => {
             checks.push(check_fail(
