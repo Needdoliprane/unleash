@@ -914,10 +914,13 @@ pub fn decode_shard_context_strict(
     let _ = require_non_nil_canonical_uuid(&resp.correlation_id, "correlation_id")?;
     resp.shard.validate()?;
     if let Some(idx) = resp.resume_after_index
-        && idx >= MAX_BATCH_SHARD_ITEMS
+        && idx as usize >= resp.shard.items.len()
     {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!("resume_after_index hors bornes ({idx} >= 1000)"),
+            reason: format!(
+                "resume_after_index hors bornes ({idx} >= {})",
+                resp.shard.items.len()
+            ),
         });
     }
     Ok(resp)
@@ -1204,6 +1207,19 @@ mod tests {
         assert_eq!(report.succeeded_count, 10);
         assert_eq!(report.items.len(), 10);
         assert_eq!(report.last_committed_index, Some(19));
+    }
+
+    #[test]
+    fn adr26_m16_resume_is_bounded_by_actual_shard() {
+        for idx in [1, 2, 999] {
+            let bytes=serde_json::to_vec(&json!({"schema_version":SCHEMA_SHARD_CONTEXT_V2,
+                "correlation_id":TEST_CORR_ID,"shard":make_micro_batch_spec(2),"resume_after_index":idx})).unwrap();
+            assert_eq!(
+                decode_shard_context_strict(&bytes).is_ok(),
+                idx == 1,
+                "{idx}"
+            );
+        }
     }
 
     #[test]
