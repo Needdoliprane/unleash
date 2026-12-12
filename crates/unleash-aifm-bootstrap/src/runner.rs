@@ -696,8 +696,25 @@ pub async fn resume_worker_review_with_options(
     clock_now_secs: impl Fn() -> i64,
 ) -> Result<WorkerRunOutcome, BootstrapError> {
     let unified = WorkerBootstrapConfig::V1(cfg.clone());
+    resume_worker_review_v2_with_options(&unified, options, clock_now_secs).await
+}
+
+/// Variante unifiée (`v1` ou `v2`) de [`resume_worker_review_with_options`] (`CDX-UNL-029`).
+///
+/// Réconcilie un journal de revue interrompu (y compris pour les configurations `v2`
+/// `commit_review`) via `/review-report/read` et/ou `/review-report` sans jamais relancer
+/// `claim-start`, `CreateRun` ou le callback métier de revue.
+///
+/// # Errors
+/// Retourne [`BootstrapError::UncertainStartState`] si le journal est resté bloqué en `reviewing`,
+/// si le reçu diverge, ou si la réconciliation reste impossible.
+pub async fn resume_worker_review_v2_with_options(
+    cfg: &WorkerBootstrapConfig,
+    options: ReviewRunOptions,
+    clock_now_secs: impl Fn() -> i64,
+) -> Result<WorkerRunOutcome, BootstrapError> {
     let (http_client, review_journal_path, expected) =
-        prepare_review_session(&unified, &options, false, &clock_now_secs).await?;
+        prepare_review_session(cfg, &options, false, &clock_now_secs).await?;
 
     let _review_lock = acquire_lock_blocking(&review_journal_path).await?;
     let mut review_state = load_review_state(&review_journal_path, &expected.binding_key)?
@@ -1135,6 +1152,7 @@ async fn create_and_start_pinned_run(
             pinned_workflow.workflow_id, aifm_revision, pinned_workflow.local_version
         ),
         scope_ref,
+        inputs: None,
     };
     let create_payload_val =
         serde_json::to_value(create_payload).map_err(|err| BootstrapError::IntegrityViolation {
@@ -2047,8 +2065,10 @@ pub struct WorkerResumeOutcome {
     pub attempt_id: Uuid,
     /// Identifiant `pod_uid` du Pod 2.
     pub pod_uid: String,
-    /// Preuve `claim-start` fraîche (`emit_once`) du Pod 2.
-    pub claim_start: ClaimStartOutcome,
+    /// Preuve `claim-start` fraîche (`emit_once`) du Pod 2 (`None` si `/resume-context` refuse
+    /// avant tout engagement local, `CDX-UNL-005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_start: Option<ClaimStartOutcome>,
     /// État du checkpoint restauré (`WAITING_HUMAN_APPROVAL` ou `PAUSED_RETRYABLE`).
     pub checkpoint_state: CheckpointState,
     /// Digest vérifié du checkpoint restauré.
@@ -2779,6 +2799,7 @@ pub async fn run_worker_resume_with_options(
 ) -> Result<WorkerResumeOutcome, BootstrapError> {
     let state_path = require_state_file_path_v2(cfg)?;
     let (validated_for_origins, material_for_origins) = cfg.validate_and_load()?;
+    let pre_http_client = AifmHttpClient::new(&validated_for_origins.trust, &material_for_origins)?;
     drop(material_for_origins);
     let cli_proxy_override = match options.tool_proxy_endpoint {
         Some(ref url) => {
@@ -2850,33 +2871,31 @@ pub async fn run_worker_resume_with_options(
             ),
         })?;
 
-    let internal = run_worker_claim_start_internal(cfg, options.bootstrap, &clock_now_secs).await?;
-    let claim_start = internal.claim_outcome;
-    let http_client = internal.http_client;
-
-    // Interroger /resume-context AVANT d'émettre l'événement RESUMED :
-    // 1. Sur 403 MISSION_REVOKED ou 403 APPROVAL_DENIED_OR_REVOKED, aucun RESUMED erroné n'est
-    //    émis et le journal local DeniedOrRevoked est persisté proprement ;
-    // 2. Sur 200 OK, Pod 2 récupère `last_event_sequence` depuis le blob checkpoint (même sans
-    //    journal local Pod 1) afin de respecter la stricte monotonie par mission de C12.
+    // CDX-UNL-005 : interroger et valider cryptographiquement `/resume-context` AVANT tout
+    // `/claim-start`, `CreateRun` ou `StartRun` local sur `unleashd`.
+    // En cas de refus (403 APPROVAL_DENIED_OR_REVOKED / MISSION_REVOKED), de conflit
+    // (409 POD1_NOT_TERMINATED) ou de falsification du checkpoint, ZERO travail local n'est engagé.
+    let mission_id = cfg.mission_id();
+    let attempt_id = cfg.attempt_id();
     let resume_req = WorkerResumeContextRequest::new(
-        claim_start.mission_id,
-        claim_start.attempt_id,
+        mission_id,
+        attempt_id,
         pod_uid.clone(),
         expected_checkpoint_digest.clone(),
     )?;
     let resume_idem = derive_v2_idempotency_key(
         "resume",
-        claim_start.mission_id,
-        claim_start.attempt_id,
-        &[claim_start.claim_id.as_bytes(), pod_uid.as_bytes()],
+        mission_id,
+        attempt_id,
+        &[pod_uid.as_bytes(), expected_checkpoint_digest.as_bytes()],
     );
+    let pre_retry_deadline = clock_now_secs().saturating_add(300);
 
     let resume_ctx = match fetch_resume_context_with_retry(
-        &http_client,
+        &pre_http_client,
         &resume_idem,
         &resume_req,
-        claim_start.aifm_report.expires_at,
+        pre_retry_deadline,
         &options.bootstrap,
         &clock_now_secs,
     )
@@ -2890,8 +2909,8 @@ pub async fn run_worker_resume_with_options(
         }) if code == ERR_APPROVAL_DENIED_OR_REVOKED || code == ERR_MISSION_REVOKED => {
             let terminal_journal = PersistedResumeDispatchState {
                 schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
-                mission_id: claim_start.mission_id.hyphenated().to_string(),
-                attempt_id: claim_start.attempt_id.hyphenated().to_string(),
+                mission_id: mission_id.hyphenated().to_string(),
+                attempt_id: attempt_id.hyphenated().to_string(),
                 pod_uid: pod_uid.clone(),
                 checkpoint_digest: expected_checkpoint_digest.clone(),
                 stage: ResumeDispatchStage::DeniedOrRevoked,
@@ -2926,8 +2945,8 @@ pub async fn run_worker_resume_with_options(
                 .unwrap_or(2)
                 .saturating_add(1);
             if let Ok(end_event) = WorkerEventRequest::new(
-                claim_start.mission_id,
-                claim_start.attempt_id,
+                mission_id,
+                attempt_id,
                 revoked_seq,
                 WorkerEventKind::RunRevoked,
                 saved_ckpt
@@ -2940,11 +2959,13 @@ pub async fn run_worker_resume_with_options(
             ) {
                 let ev_rev_idem = derive_v2_idempotency_key(
                     "event",
-                    claim_start.mission_id,
-                    claim_start.attempt_id,
-                    &[claim_start.claim_id.as_bytes(), &revoked_seq.to_be_bytes()],
+                    mission_id,
+                    attempt_id,
+                    &[pod_uid.as_bytes(), &revoked_seq.to_be_bytes()],
                 );
-                let _ = http_client.publish_event(&ev_rev_idem, &end_event).await;
+                let _ = pre_http_client
+                    .publish_event(&ev_rev_idem, &end_event)
+                    .await;
             }
 
             let saved_action_id = saved_ckpt
@@ -2953,10 +2974,10 @@ pub async fn run_worker_resume_with_options(
             return Ok(WorkerResumeOutcome {
                 schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
                 status: String::from(status_label),
-                mission_id: claim_start.mission_id,
-                attempt_id: claim_start.attempt_id,
+                mission_id,
+                attempt_id,
                 pod_uid,
-                claim_start,
+                claim_start: None,
                 checkpoint_state: CheckpointState::WaitingHumanApproval,
                 checkpoint_digest: expected_checkpoint_digest,
                 approval_request_id: saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
@@ -2980,6 +3001,14 @@ pub async fn run_worker_resume_with_options(
 
     if resume_ctx.checkpoint_state == CheckpointState::PausedRetryable {
         let raw = resume_ctx.validate_envelope()?;
+        let internal = Box::pin(run_worker_claim_start_internal(
+            cfg,
+            options.bootstrap,
+            &clock_now_secs,
+        ))
+        .await?;
+        let claim_start = internal.claim_outcome;
+        let http_client = internal.http_client;
         let base_seq = saved_ckpt
             .as_ref()
             .and_then(|c| c.last_event_sequence)
@@ -3035,7 +3064,7 @@ pub async fn run_worker_resume_with_options(
             mission_id: claim_start.mission_id,
             attempt_id: claim_start.attempt_id,
             pod_uid,
-            claim_start,
+            claim_start: Some(claim_start),
             checkpoint_state: CheckpointState::PausedRetryable,
             checkpoint_digest: resume_ctx.checkpoint_digest,
             approval_request_id: None,
@@ -3123,6 +3152,16 @@ pub async fn run_worker_resume_with_options(
 
     let sanitized_payload = sanitize_empty_action_payload(blob.action_payload);
     validate_sanitized_action_payload(&sanitized_payload)?;
+
+    // Checkpoint, approbation et paramètres Tool Proxy intégralement validés -> engager Pod 2.
+    let internal = Box::pin(run_worker_claim_start_internal(
+        cfg,
+        options.bootstrap,
+        &clock_now_secs,
+    ))
+    .await?;
+    let claim_start = internal.claim_outcome;
+    let http_client = internal.http_client;
 
     let proxy_req = ToolProxyExecuteRequest::new(
         claim_start.mission_id,
@@ -3286,7 +3325,7 @@ pub async fn run_worker_resume_with_options(
         mission_id: claim_start.mission_id,
         attempt_id: claim_start.attempt_id,
         pod_uid,
-        claim_start,
+        claim_start: Some(claim_start),
         checkpoint_state: CheckpointState::WaitingHumanApproval,
         checkpoint_digest: resume_ctx.checkpoint_digest,
         approval_request_id: Some(approval_request_id),

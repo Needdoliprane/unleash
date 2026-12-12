@@ -4,8 +4,8 @@
 mod catalogue;
 mod history;
 
-pub(crate) use catalogue::Manifest;
 pub use catalogue::qualified_local_workflow_actions;
+pub(crate) use catalogue::{Manifest, is_replay_executable_local_action};
 
 use std::collections::HashSet;
 

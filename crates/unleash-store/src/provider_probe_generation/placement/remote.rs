@@ -442,7 +442,10 @@ fn engaged(
     }))
 }
 
-fn refresh_budget_waiting_remote_probes(tx: &Transaction<'_>) -> Result<(), StoreError> {
+fn refresh_budget_waiting_remote_probes(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+) -> Result<(), StoreError> {
     let budget_waiting: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT probe_id FROM provider_probes
@@ -457,6 +460,7 @@ fn refresh_budget_waiting_remote_probes(tx: &Transaction<'_>) -> Result<(), Stor
             && record.context.remote_endpoint.is_some()
             && let Ok(worst_case) = crate::provider_probes::remote_probe_worst_case_micros(
                 tx,
+                config,
                 &record.context.preparation,
             )
             && crate::provider_probes::ensure_remote_probe_budget_available_tx(
@@ -490,7 +494,7 @@ pub(crate) fn refresh_waiting_remote_probes(
     let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
         return Ok(());
     };
-    refresh_budget_waiting_remote_probes(tx)?;
+    refresh_budget_waiting_remote_probes(tx, config)?;
     let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let daemon = read_daemon_state_conn(tx)?;
     for candidate in &snapshot.queued {
@@ -872,6 +876,7 @@ impl UnleashStore {
         &self,
         probe: ProviderProbeId,
     ) -> Result<Option<BudgetReservationRequest>, StoreError> {
+        let config = self.config().clone();
         self.read_snapshot(move |conn, _| {
             let Some(record) = crate::provider_probes::read_context(conn, probe)? else {
                 return Ok(None);
@@ -882,6 +887,7 @@ impl UnleashStore {
             }
             let pricing_status = crate::provider_probes::remote_pricing_status(
                 conn,
+                &config,
                 &context.preparation,
                 context.deadline.as_i64(),
             )?;
@@ -921,6 +927,7 @@ impl UnleashStore {
             }
             let max_micros = crate::provider_probes::remote_probe_worst_case_micros(
                 conn,
+                &config,
                 &context.preparation,
             )?;
             if max_micros > context.preparation.limits.max_cost_usd_micros {

@@ -2682,6 +2682,7 @@ fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
         predecessor_run_id: None,
         selection_reason: String::from("Déclenchement replay mécanique"),
         scope_ref: sample_digest(),
+        inputs: None,
     };
     assert_roundtrip_and_reject_unknown(&auto_run);
 }

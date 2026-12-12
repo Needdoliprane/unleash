@@ -142,6 +142,8 @@ pub struct MechanicalReplayState {
     pub max_step_activations: u64,
     /// Définition workflow JSON épinglée et vérifiée depuis le CAS.
     pub workflow_json: Value,
+    /// Entrées structurées épinglées dans `effective_bundle_hash` (`CreateRun.inputs`, `CDX-UNL-023`).
+    pub pinned_inputs: Option<serde_json::Map<String, Value>>,
     /// Métadonnées dataset si issu d'une `AutomationVersion`.
     pub automation: Option<MechanicalAutomationInputs>,
     /// Step actif ou préparé du run mécanique.
@@ -1119,6 +1121,235 @@ impl UnleashStore {
         }
         res
     }
+
+    /// Consomme les échéances `workflow_timers` armées et dépassées (`due_at_ms <= now`) dans une
+    /// transition unique par run (`CDX-UNL-013`).
+    ///
+    /// - Sans effet externe incertain en cours (`activities_closed = true`), le run transite via
+    ///   `RunEvent::DeadlineExceeded { activities_closed: true }` vers `failed`, libère ses workers
+    ///   et réservations de capacité, marque le timer déclenché `'fired'` avec `fired_event_id`
+    ///   et annule les autres timers armés du run (aucune prolongation ni succès fictif).
+    /// - En présence d'une action ouverte/inconnue (`activities_closed = false`), le run transite
+    ///   vers `blocked` en préservant la réconciliation obligatoire des effets engagés.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la transaction `SQLite` échoue.
+    pub fn expire_due_workflow_timers(&self) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            tx_expire_due_workflow_timers(tx, &cfg, now)
+        })
+    }
+}
+
+struct DueWorkflowTimerRow {
+    timer_id: String,
+    run_id_str: String,
+    timer_kind: String,
+    due_at_ms: i64,
+    run_state: String,
+    run_rev: i64,
+    workflow_version_id: String,
+    def_hash: String,
+    bundle_hash: String,
+    project_id_str: String,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Expiration atomique des workflow_timers avec transition unique et libération des workers/baux"
+)]
+fn tx_expire_due_workflow_timers(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
+    let daemon = read_daemon_state_conn(tx)?;
+    if daemon.mode != DaemonMode::Ready {
+        return Ok(Vec::new());
+    }
+    let due_rows: Vec<DueWorkflowTimerRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.timer_id, t.run_id, t.timer_kind, t.due_at_ms,
+                    r.state, r.revision, r.workflow_version_id, v.content_hash,
+                    r.effective_bundle_hash, m.project_id
+             FROM workflow_timers t
+             JOIN workflow_runs r ON r.run_id = t.run_id
+             JOIN missions m ON m.mission_id = r.mission_id
+             JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+             WHERE t.state = 'armed'
+               AND t.due_at_ms <= ?1
+               AND r.state IN ('running', 'blocked')
+             ORDER BY t.due_at_ms ASC, t.timer_id ASC",
+        )?;
+        let rows = stmt.query_map([now.as_i64()], |r| {
+            Ok(DueWorkflowTimerRow {
+                timer_id: r.get(0)?,
+                run_id_str: r.get(1)?,
+                timer_kind: r.get(2)?,
+                due_at_ms: r.get(3)?,
+                run_state: r.get(4)?,
+                run_rev: r.get(5)?,
+                workflow_version_id: r.get(6)?,
+                def_hash: r.get(7)?,
+                bundle_hash: r.get(8)?,
+                project_id_str: r.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut seen_runs = std::collections::HashSet::new();
+    let mut emitted = Vec::new();
+
+    for due in due_rows {
+        if !seen_runs.insert(due.run_id_str.clone()) {
+            continue;
+        }
+        let run_id: RunId = due.run_id_str.parse()?;
+        let project_id: ProjectId = due.project_id_str.parse()?;
+        let cur_state = parse_run_state(&due.run_state)?;
+        let has_unresolved_actions: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM actions
+                WHERE run_id = ?1
+                  AND state IN ('dispatching', 'in_flight', 'outcome_unknown', 'cancel_requested')
+                  AND disposition IS NULL
+            )",
+            [&due.run_id_str],
+            |r| r.get(0),
+        )?;
+        let activities_closed = !has_unresolved_actions;
+        let target_state =
+            transition_run(cur_state, RunEvent::DeadlineExceeded { activities_closed })?;
+        let next_run_rev = Revision::new(u64::try_from(due.run_rev).unwrap_or(0).saturating_add(1));
+
+        // Libérer les réservations et baux de tout worker replay actif sur ce run.
+        let active_workers: Vec<(String, Option<String>, Option<String>)> = {
+            let mut wstmt = tx.prepare(
+                "SELECT rw.replay_worker_id, cr.reservation_id, rl.lease_id
+                 FROM replay_workers rw
+                 LEFT JOIN capacity_reservations cr
+                   ON cr.owner_type = 'replay_worker'
+                  AND cr.owner_id = rw.replay_worker_id
+                  AND cr.state = 'held'
+                 LEFT JOIN resource_leases rl
+                   ON rl.owner_type = 'replay_worker'
+                  AND rl.owner_id = rw.replay_worker_id
+                  AND rl.state IN ('held', 'suspect', 'reconciling')
+                 WHERE rw.run_id = ?1
+                   AND rw.state IN ('queued', 'admitted', 'running', 'draining')",
+            )?;
+            let wrows =
+                wstmt.query_map([&due.run_id_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            wrows.collect::<Result<Vec<_>, _>>()?
+        };
+        let worker_target = if activities_closed {
+            "failed"
+        } else {
+            "checkpointed"
+        };
+        for (worker_id_str, res_opt, lease_opt) in active_workers {
+            tx.execute(
+                "UPDATE replay_workers SET state = ?1, revision = revision + 1
+                 WHERE replay_worker_id = ?2",
+                params![worker_target, worker_id_str],
+            )?;
+            if let Some(lease_str) = lease_opt {
+                let lease_id: LeaseId = lease_str.parse()?;
+                tx_release_lease(tx, lease_id)?;
+            }
+            if let Some(res_str) = res_opt {
+                let res_id: ReservationId = res_str.parse()?;
+                tx_release_capacity_reservation_verified(tx, now, res_id)?;
+            }
+        }
+
+        if activities_closed {
+            tx.execute(
+                "UPDATE step_instances SET state = 'failed', revision = revision + 1
+                 WHERE run_id = ?1 AND state IN ('pending', 'ready', 'running', 'waiting', 'blocked')",
+                [&due.run_id_str],
+            )?;
+            tx.execute(
+                "UPDATE workflow_runs SET state = ?1, revision = ?2, ended_at_ms = ?3
+                 WHERE run_id = ?4",
+                params![
+                    target_state.to_string(),
+                    i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+                    now.as_i64(),
+                    &due.run_id_str,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE workflow_runs SET state = ?1, revision = ?2
+                 WHERE run_id = ?3",
+                params![
+                    target_state.to_string(),
+                    i64::try_from(next_run_rev.as_u64()).unwrap_or(i64::MAX),
+                    &due.run_id_str,
+                ],
+            )?;
+        }
+
+        let event_type = if activities_closed {
+            "RunTerminated"
+        } else {
+            "RunBlocked"
+        };
+        let cursor = append_internal_event(
+            tx,
+            cfg,
+            &daemon,
+            now,
+            AggregateKind::WorkflowRun.as_str(),
+            run_id.as_uuid(),
+            next_run_rev,
+            Some(project_id),
+            event_type,
+            &json!({
+                "run_id": run_id,
+                "workflow_version_id": due.workflow_version_id,
+                "definition_hash": due.def_hash,
+                "effective_bundle_hash": due.bundle_hash,
+                "state": target_state.to_string(),
+                "code": "DEADLINE_EXCEEDED",
+                "message": format!("Échéance workflow `{}` dépassée (due_at_ms={})", due.timer_kind, due.due_at_ms),
+                "timer_id": due.timer_id,
+                "timer_kind": due.timer_kind,
+                "due_at_ms": due.due_at_ms,
+                "expired_at_ms": now,
+                "activities_closed": activities_closed,
+                "ended_at_ms": activities_closed.then_some(now),
+            }),
+        )?;
+        let fired_event_id: Option<String> = tx
+            .query_row(
+                "SELECT event_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
+                params![
+                    cursor.stream_id.to_string(),
+                    i64::try_from(cursor.sequence.as_u64()).unwrap_or(i64::MAX),
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "UPDATE workflow_timers
+             SET state = 'fired', fired_event_id = ?1, revision = revision + 1
+             WHERE timer_id = ?2",
+            params![fired_event_id, &due.timer_id],
+        )?;
+        tx.execute(
+            "UPDATE workflow_timers
+             SET state = 'cancelled', revision = revision + 1
+             WHERE run_id = ?1 AND state = 'armed'",
+            [&due.run_id_str],
+        )?;
+        emitted.push((run_id, cursor));
+    }
+
+    Ok(emitted)
 }
 
 struct StagedReplayEvidence {
@@ -4057,6 +4288,7 @@ fn read_mechanical_replay_state_conn(
         step_activations_used: header.step_activations_used,
         max_step_activations: header.max_step_activations,
         workflow_json: header.workflow_json,
+        pinned_inputs: header.pinned_inputs,
         automation,
         step_id: worker.step_id,
         definition_node_id,
@@ -4078,6 +4310,7 @@ struct ReplayRunHeader {
     step_activations_used: u64,
     max_step_activations: u64,
     workflow_json: Value,
+    pinned_inputs: Option<serde_json::Map<String, Value>>,
 }
 
 fn read_replay_run_header_conn(
@@ -4091,14 +4324,26 @@ fn read_replay_run_header_conn(
         mission_id,
         workflow_version_id,
         def_hash_str,
+        bundle_hash_str,
         run_state,
         run_rev,
         used_acts,
         max_acts,
-    ): (String, String, String, String, String, i64, i64, i64) = conn
+    ): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+    ) = conn
         .query_row(
-            "SELECT m.project_id, r.mission_id, r.workflow_version_id, v.content_hash, r.state,
-                    r.revision, r.step_activations_used, r.max_step_activations
+            "SELECT m.project_id, r.mission_id, r.workflow_version_id, v.content_hash,
+                    r.effective_bundle_hash, r.state, r.revision, r.step_activations_used,
+                    r.max_step_activations
              FROM workflow_runs r
              JOIN missions m ON m.mission_id = r.mission_id
              JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
@@ -4114,6 +4359,7 @@ fn read_replay_run_header_conn(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )
@@ -4121,6 +4367,11 @@ fn read_replay_run_header_conn(
         .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
     let def_hash = parse_hash(&def_hash_str)?;
     let def_bytes = read_verified_object_bytes_conn(conn, cfg, def_hash)?;
+    let bundle_hash = parse_hash(&bundle_hash_str)?;
+    let pinned_inputs = read_verified_object_bytes_conn(conn, cfg, bundle_hash)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|doc| doc.get("inputs").and_then(Value::as_object).cloned());
     Ok(ReplayRunHeader {
         project_id: proj_str.parse()?,
         mission_id,
@@ -4130,6 +4381,7 @@ fn read_replay_run_header_conn(
         step_activations_used: u64::try_from(used_acts).unwrap_or(0),
         max_step_activations: u64::try_from(max_acts).unwrap_or(0),
         workflow_json: serde_json::from_slice(&def_bytes)?,
+        pinned_inputs,
     })
 }
 

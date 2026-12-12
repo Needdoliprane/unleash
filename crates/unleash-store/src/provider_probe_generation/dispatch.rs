@@ -15,7 +15,6 @@ use unleash_domain::{
     ActionId, ActionState, DispatchId, MicrosAmount, ProviderProbeId, Revision, Sha256Digest,
     TimestampMs,
 };
-use unleash_protocol::ProviderPricing;
 use unleash_protocol::provider_probe::{
     OllamaChatPlacement, OllamaChatRequestBinding, ProbeNativeDurations, ProbeTerminalKind,
     ProbeUsage, REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect, admitted_ollama_chat_digest,
@@ -680,13 +679,14 @@ fn finish_generation_execution(
         continuation.daemon_epoch,
         &continuation,
     )?;
-    dispose_budget(tx, probe, binding.action_id, budget)?;
+    dispose_budget(tx, config, probe, binding.action_id, budget)?;
     super::placement::refresh_waiting_remote_probes(tx, config, now)
 }
 
 /// Applique le sort budgétaire d'une issue terminale ; une sonde locale n'a aucune réservation.
 fn dispose_budget(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     probe: ProviderProbeId,
     action: ActionId,
     budget: BudgetOutcome<'_>,
@@ -701,7 +701,7 @@ fn dispose_budget(
     }
     match budget {
         BudgetOutcome::Release => crate::budgets::tx_release_action_budget(tx, action),
-        BudgetOutcome::Settle(usage) => match priced_cost(tx, probe, usage)? {
+        BudgetOutcome::Settle(usage) => match priced_cost(tx, config, probe, usage)? {
             Some(cost) => crate::budgets::tx_settle_action_budget(tx, action, cost),
             // Un coût inconnu n'est pas zéro : la réservation reste engagée sur le compte.
             None => crate::budgets::tx_mark_action_budget_unknown(tx, action),
@@ -709,10 +709,11 @@ fn dispose_budget(
     }
 }
 
-/// Coût d'usage au tarif inline figé du profil ; inconnu sans usage, sans tarif applicable ou
-/// si un jeton ou un taux nécessaire manque.
+/// Coût d'usage au tarif figé (inline ou catalogue) du profil ; inconnu sans usage, sans tarif
+/// applicable ou si un jeton ou un taux nécessaire manque.
 fn priced_cost(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     probe: ProviderProbeId,
     usage: Option<&ProbeUsage>,
 ) -> Result<Option<MicrosAmount>, StoreError> {
@@ -729,13 +730,12 @@ fn priced_cost(
     let profile =
         crate::provider_profiles::resolve(tx, identity, preparation.requested_profile_version)?
             .ok_or_else(|| unavailable("profil du probe absent au règlement"))?;
-    let price = match profile.configuration.payload.pricing() {
-        ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. } => {
-            Some(entry)
-        }
-        _ => None,
-    };
-    Ok(price.and_then(|price| crate::budgets::priced_probe_cost(usage, price)))
+    let price =
+        crate::provider_profiles::resolve_effective_price(tx, config, &profile.configuration)?
+            .map(|(entry, _)| entry);
+    Ok(price
+        .as_ref()
+        .and_then(|price| crate::budgets::priced_probe_cost(usage, price)))
 }
 
 /// Admit an `Observation` phase only through the port dedicated to a generation dispatch.

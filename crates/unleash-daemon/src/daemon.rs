@@ -2064,6 +2064,27 @@ fn spawn_wal_maintenance_scheduler(
                 }
                 Err(_) => return,
             }
+            let wf_timer_store = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || wf_timer_store.expire_due_workflow_timers())
+                .await
+            {
+                Ok(Ok(expired)) => {
+                    for (_, cursor) in expired {
+                        publish_committed_events_ordered(
+                            &strong,
+                            cursor.stream_id,
+                            cursor.sequence.as_u64(),
+                            1,
+                            &[],
+                        )
+                        .await;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "Balayage d'expiration workflow_timers différé");
+                }
+                Err(_) => return,
+            }
         }
     })
 }

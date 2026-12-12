@@ -67,6 +67,9 @@ pub struct CreateRunPayload {
     pub selection_reason: String,
     /// Digest of the scope manifest retained by the current mission revision.
     pub scope_ref: Sha256Digest,
+    /// Optional pinned structured inputs for operational workflows (e.g. `for_each` over `/input/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Closed argument object for `GetRun`.

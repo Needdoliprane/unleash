@@ -4,14 +4,35 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T14:19:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T14:55:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
 - **Branche active** : `fix/consolidated-claude-codex` (créée depuis `dev@e9ca6874` ; `main@b760ba0a`)
 - **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git courant** : `e9ca6874` (+ Lot 1 Mandat 58 vérifié & committé, Lot 2 en cours)
-- **État `git status`** : Lot 1 committé sur `fix/consolidated-claude-codex`, Lot 2 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `981abaf4` (+ Lot 2 Mandat 58 vérifié & prêt à committer, Lot 3 en cours)
+- **État `git status`** : Lot 1 (`981abaf4`) + Lot 2 committés sur `fix/consolidated-claude-codex`, Lot 3 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0ak. **`2026-12-12T14:55:30+01:00` — `[DONE]` Lot 2 Mandat 58 (`g0038-consolidated-claude-codex`) — Workflows/Harness/Catalogue (`CDX-UNL-013/015/022/023/024/025`) & Worker v2 / CLI / Pairing (`CDX-UNL-004/005/011/012/014/029/030`, `CDX-SYS-005..007/010`) ; `[EN COURS]` Lot 3** :
+     - **Lot 2A — Workflows, Harness, Store & Catalogue** :
+       - **`CDX-UNL-022`** (`crates/unleash-store/src/{provider_profiles,provider_probes,conversation_turns/admission,provider_probe_generation*}.rs`) : résolution effective `resolve_effective_price(conn, config, configuration)` pour `ProviderPricing::Catalog` (vérification `catalog_binding`, `catalog_digest`, `entry_json_pointer`, `entry_digest`, extraction `InlineProviderPrice` sans inventer `0` sur `price: null`), câblée sur chat et sondes distantes + test unitaire `t_cdx_unl_022_catalog_pricing_resolves_for_remote_probe_and_chat`.
+       - **`CDX-UNL-024`** (`crates/unleash-daemon/src/ipc/workflows_auto/workflows.rs`) : `SimExplorer` corrige l'exclusivité `choice` (1er cas `Some(true)` uniquement, jamais `otherwise` après un match ; garde inconnue ⇒ `guard_unknown` → `BoundedPartial`), évalue `rep.until()` après chaque itération et marque `{node_id}:repeat_cap` → `BoundedPartial` lorsque `max_iterations > 4`, et compte les chemins (pas chaque feuille linéaire).
+       - **`CDX-UNL-025`** (`crates/unleash-store/src/{workflow_publication/catalogue,workflow_run_plan}.rs`) : `is_replay_executable_local_action` aligné sur les 6 opérations `builtin_replay_capabilities()` ; refus `CapabilityDenied(CapabilityUnavailable)` dans `entry_mechanical_replay` **avant tout engagement** d'un run contenant une action `PublicationOnly`.
+       - **`CDX-UNL-023`** (`crates/unleash-protocol/src/workflow_run.rs`, `crates/unleash-store/src/{workflow_run_creation,workflow_run_plan,mechanical_replay}.rs`, `crates/unleash-daemon/src/ipc/workflows_auto/replay_driver.rs`) : `CreateRunPayload.inputs` épinglé dans `effective_bundle_hash`, résolu fail-closed à la préparation pour `for_each /input/...` (absent/non-tableau ⇒ `InvalidArgument` ; `[]` ⇒ 0 action ; N items par lots de `batch_size` ⇒ N actions réelles).
+       - **`CDX-UNL-015`** (`crates/unleash-store/src/{workflow_run_projection,workflow_run_start}.rs`) : `preview_digest` exposé sur `GetRun` et vérifié transactionnellement via `StartRun.expected_preview_digest` (`ContractViolation` sur divergence, zéro activation).
+       - **`CDX-UNL-013`** (`crates/unleash-store/src/mechanical_replay.rs`, `crates/unleash-daemon/src/{daemon,ipc/workflows_auto/replay_driver}.rs`) : `UnleashStore::expire_due_workflow_timers()` consomme les échéances `workflow_timers` armées (`RunEvent::DeadlineExceeded { activities_closed }`, libération workers/baux/réservations, `state='fired'` + `fired_event_id`, idempotent) et est câblé sur le balayage périodique du daemon + `replay_driver`.
+     - **Lot 2B — Worker v2, CLI, Relais C14, Shards ADR-26 & Pairing** :
+       - **`CDX-UNL-004` / `CDX-UNL-005` / `AUD-UNL-002`** (`crates/unleash-aifm-bootstrap/src/runner.rs`, `tests/worker_missions_v2.rs`) : statut terminal réel du run local conservé ; `run_worker_resume_with_options` valide cryptographiquement `/resume-context` **strictement avant** `claim_start` (`run_starts == runs_before_refusals` prouvé sur `403`, `409 POD1_NOT_TERMINATED` et checkpoint altéré).
+       - **`CDX-UNL-029`** (`crates/unleash-aifm-bootstrap/src/{runner,lib}.rs`, `crates/unleash-cli/src/worker_bootstrap.rs`) : `resume_worker_review_v2_with_options` câblé sur `--resume-review` pour `v1` et `v2`.
+       - **`CDX-UNL-011` / `CDX-UNL-012` / `CDX-UNL-014`** (`crates/unleash-cli/src/{worker_bootstrap,lib}.rs`) : options CLI `unleash worker run --shard-id` (pipeline ADR-26 `/shard-context`, `/item-commit`, `/batch-report`) et `--llm-relay-prompt-file` (relais AIFM C14 Zero-Secret) câblées ; `t_aud_unl_018_browser_wiring` (`1/1 PASS`) et `t_aud_unl_010_c14_preset` (`2/2 PASS`) vérifiés au HEAD.
+       - **`CDX-UNL-030`** (`crates/unleash-aifm-bootstrap/src/pair.rs`, `crates/unleash-cli/tests/worker_v2_cli.rs`) : isolation par génération des PEM d'appairage (`generations/gen-<n>/{server-ca,client-cert,client-key}.pem`) avant échange atomique de `paired-identity.json` et `local-pro-config.json`.
+     - **Preuves Lot 2 réellement exécutées** :
+       - `cargo fmt --all -- --check` : **OK** ; `cargo clippy -p unleash-protocol -p unleash-store -p unleash-daemon -p unleash-aifm-bootstrap -p unleash-cli --all-targets --all-features --locked -- -D warnings` : **0 warning**.
+       - `cargo test -p unleash-store provider_probes::budget_tests --locked` : **`9/9 PASS`**.
+       - `cargo test -p unleash-daemon --test t_cdx_lot2a_workflows_catalog --locked` : **`3/3 PASS (2.02s)`** (`013`, `024`, `025`/`015`/`023`).
+       - `cargo test -p unleash-daemon --test t_v1_ipc_3b_c --locked` : **`10/10 PASS (17.30s)`** ; `t_aud_unl_018_browser_wiring` : **`1/1 PASS`** ; `t_f019_demo` : **`5/5 PASS (1.66s)`**.
+       - `cargo test -p unleash-aifm-bootstrap --all-features --locked` : **100 % PASS** ; `cargo test -p unleash-cli --test worker_v2_cli --locked` : **`1/1 PASS (11.37s)`** ; `cargo test -p unleash-model-router aifm_relay --locked` : **`7/7 PASS`**.
+     - **Lot 3 (`[EN COURS]`)** : Transports modèles unifiés (`CDX-UNL-020` : Vertex `Bearer`, CA privée/mTLS & `extra_headers` sur sondes de génération et conversation ; `CDX-UNL-021` : hôte vs classe effective), vérification au HEAD `CDX-UNL-006/007/010/017/018/019` et clôture/disposition `UNL-PNC-1..12`.
 
 0aj. **`2026-12-12T14:19:00+01:00` — `[DONE]` Lot 1 Mandat 58 (`g0038-consolidated-claude-codex`) — GuardPort v1.1 (13 vecteurs JCS/HMAC + `kid`), Cross-Test `ai-guard` Réel, OIDC `viewer` Read-Only & Import Secrets Durable ; `[EN COURS]` Lot 2** :
      - **`FV-3` / `AUD-GUARD-009` / `AUD-X-011` / `PNC-G11` / `CDX-SYS-020`** :

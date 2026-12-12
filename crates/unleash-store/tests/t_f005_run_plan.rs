@@ -345,6 +345,7 @@ fn run_from_source(
         predecessor_run_id: None,
         selection_reason: "select the exact published workflow".to_owned(),
         scope_ref: Sha256Digest::from_bytes(&scopes),
+        inputs: None,
     };
     let mut envelope = fixture.envelope(command, run.as_uuid(), Revision::INITIAL, "CreateRun");
     envelope.project_id = Some(project);

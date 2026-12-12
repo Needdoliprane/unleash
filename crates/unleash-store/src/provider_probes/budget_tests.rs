@@ -180,15 +180,17 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
     let mut divergent = budget.clone();
     divergent.pricing_version = "different-price".to_owned();
     for proposal in [Vec::new(), vec![partial], vec![divergent]] {
+        let cfg = store.config().clone();
         let outcome = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-            validate_admission_budgets(tx, probe, &proposal)
+            validate_admission_budgets(tx, &cfg, probe, &proposal)
         });
         assert!(matches!(outcome, Err(StoreError::InvalidArgument { .. })));
     }
     let reserve = |request: BudgetReservationRequest| {
         let ids = Arc::clone(&store.config().id_generator);
+        let cfg = store.config().clone();
         store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-            validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
+            validate_admission_budgets(tx, &cfg, probe, std::slice::from_ref(&request))?;
             tx_reserve_budgets(tx, ids.as_ref(), &request)
         })
     };
@@ -387,8 +389,9 @@ fn check(
     budgets: &[BudgetReservationRequest],
 ) -> Result<(), StoreError> {
     let budgets = budgets.to_vec();
+    let cfg = store.config().clone();
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-        validate_admission_budgets(tx, probe, &budgets)
+        validate_admission_budgets(tx, &cfg, probe, &budgets)
     })
 }
 
@@ -400,8 +403,9 @@ fn reserve_on_writer(
 ) -> Result<(), StoreError> {
     let request = request.clone();
     let ids = Arc::clone(&store.config().id_generator);
+    let cfg = store.config().clone();
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-        validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
+        validate_admission_budgets(tx, &cfg, probe, std::slice::from_ref(&request))?;
         tx_reserve_budgets(tx, ids.as_ref(), &request)
     })
 }
@@ -1224,8 +1228,9 @@ fn assert_worst_case_overflow_rejected(
         .context
         .preparation;
     prep.limits.max_calls = u64::MAX;
+    let cfg = store_with_live_probe.config().clone();
     let arith_err = store_with_live_probe
-        .read_snapshot(|conn, _| super::remote_probe_worst_case_micros(conn, &prep))
+        .read_snapshot(|conn, _| super::remote_probe_worst_case_micros(conn, &cfg, &prep))
         .unwrap_err();
     assert!(matches!(
         arith_err,
@@ -1303,4 +1308,156 @@ fn t_f012_r01_nonzero_input_rate_cache_rates_and_checked_overflow() {
     );
 
     assert_worst_case_overflow_rejected(&store, probe);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Test bout-en-bout de résolution tarifaire ProviderPricing::Catalog"
+)]
+fn t_cdx_unl_022_catalog_pricing_resolves_for_remote_probe_and_chat() {
+    use crate::provider_profiles::{
+        ProviderCatalogBinding, ProviderCatalogSource, ProviderProfileConfiguration,
+        resolve_effective_price,
+    };
+    use unleash_protocol::{
+        InlineProviderPrice, ProviderPricingStalePolicy, SetProviderProfilePayload,
+        canonical_sha256, canonicalize_to_vec,
+    };
+
+    let dir = local_test_dir("cdx022-catalog-price").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let valid_until_ms = 1_804_377_600_000_u64;
+    let entry_price = InlineProviderPrice {
+        currency: "USD".to_owned(),
+        input_micros_per_million: Some(2_500_000),
+        output_micros_per_million: Some(10_000_000),
+        cached_input_micros_per_million: Some(1_250_000),
+        cache_write_micros_per_million: None,
+        observed_at_ms: 1_796_601_600_000,
+        valid_until_ms,
+        source_url: Some("https://openai.com/api/pricing".to_owned()),
+    };
+    let catalog_doc = serde_json::json!({
+        "catalog_id": "ovpt.unleash.catalog",
+        "catalog_version": "2026.12.adr28.v1",
+        "entries": [
+            {
+                "provider_kind": "openai",
+                "model_id": "gpt-6-luna",
+                "price": entry_price
+            },
+            {
+                "provider_kind": "ollama",
+                "model_id": "llama3",
+                "price": null
+            }
+        ]
+    });
+    let cat_bytes = canonicalize_to_vec(&catalog_doc).unwrap();
+    let cat_digest = canonical_sha256(&catalog_doc).unwrap();
+    let priced_entry_digest = canonical_sha256(catalog_doc.pointer("/entries/0").unwrap()).unwrap();
+    let unpriced_entry_digest =
+        canonical_sha256(catalog_doc.pointer("/entries/1").unwrap()).unwrap();
+
+    let pin = store
+        .prepare_object(crate::PrepareObjectRequest {
+            object_hash: cat_digest,
+            byte_length: u64::try_from(cat_bytes.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: "provider_profile".to_owned(),
+            owner_id: "cdx022-cat".to_owned(),
+        })
+        .unwrap();
+    store.write_prepared_object_bytes(&pin, &cat_bytes).unwrap();
+    store
+        .publish_owned_object_reference(crate::PublishObjectReferenceRequest {
+            pin_id: pin.pin_id,
+            object_hash: cat_digest,
+            object_generation: pin.object_generation,
+            owner_kind: "provider_profile".to_owned(),
+            owner_id: "cdx022-cat".to_owned(),
+            source_field: "catalog".to_owned(),
+        })
+        .unwrap();
+
+    let mk_cfg = |entry_digest: unleash_domain::Sha256Digest, pointer: &str| {
+        let payload: SetProviderProfilePayload = serde_json::from_value(serde_json::json!({
+            "provider_kind": "openai",
+            "dialect": { "kind": "openai_responses", "version": 1 },
+            "endpoint": "https://api.openai.com/v1",
+            "model": "gpt-6-luna",
+            "locality": "approved_remote",
+            "server_management": "user_managed",
+            "declared_capabilities": ["text"],
+            "auth": { "kind": "secret_ref", "secret_ref": "secret-cdx-022" },
+            "pricing": {
+                "kind": "catalog",
+                "catalog_id": "ovpt.unleash.catalog",
+                "catalog_version": "2026.12.adr28.v1",
+                "catalog_digest": cat_digest.as_prefixed_str(),
+                "entry_digest": entry_digest.as_prefixed_str(),
+                "stale_policy": "warn"
+            },
+            "limits": {
+                "max_inflight": 2,
+                "connect_timeout_ms": 5_000,
+                "queue_timeout_ms": 10_000,
+                "load_timeout_ms": 10_000,
+                "first_token_timeout_ms": 15_000,
+                "generation_timeout_ms": 30_000
+            }
+        }))
+        .unwrap();
+        ProviderProfileConfiguration {
+            schema_version: 1,
+            profile_id: uuid::Uuid::from_u128(0xCD22_0001),
+            profile_version: 1,
+            project_id: None,
+            payload,
+            secret_binding: None,
+            catalog_binding: Some(ProviderCatalogBinding {
+                catalog_id: "ovpt.unleash.catalog".to_owned(),
+                catalog_version: "2026.12.adr28.v1".to_owned(),
+                catalog_digest: cat_digest,
+                content_object_hash: cat_digest,
+                entry_json_pointer: pointer.to_owned(),
+                source: ProviderCatalogSource::OvptRelease,
+                published_at_ms: unleash_domain::TimestampMs::new(1_796_601_600_000),
+                valid_until_ms: unleash_domain::TimestampMs::new(
+                    i64::try_from(valid_until_ms).unwrap(),
+                ),
+                imported_at_ms: unleash_domain::TimestampMs::new(1_796_601_600_000),
+            }),
+        }
+    };
+
+    let cfg_ref = store.config().clone();
+    let priced_cfg = mk_cfg(priced_entry_digest, "/entries/0");
+    let resolved = store
+        .read_snapshot(|conn, _| resolve_effective_price(conn, &cfg_ref, &priced_cfg))
+        .unwrap()
+        .expect(
+            "CDX-UNL-022: ProviderPricing::Catalog must resolve its pinned InlineProviderPrice",
+        );
+    assert_eq!(resolved.0, entry_price);
+    assert_eq!(resolved.1, ProviderPricingStalePolicy::Warn);
+
+    let unpriced_cfg = mk_cfg(unpriced_entry_digest, "/entries/1");
+    let unpriced = store
+        .read_snapshot(|conn, _| resolve_effective_price(conn, &cfg_ref, &unpriced_cfg))
+        .unwrap();
+    assert!(
+        unpriced.is_none(),
+        "catalog entry with price: null stays unknown"
+    );
+
+    let tampered_cfg = mk_cfg(
+        unleash_domain::Sha256Digest::from_bytes(b"tampered"),
+        "/entries/0",
+    );
+    let err = store
+        .read_snapshot(|conn, _| resolve_effective_price(conn, &cfg_ref, &tampered_cfg))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvariantViolation(_)));
 }

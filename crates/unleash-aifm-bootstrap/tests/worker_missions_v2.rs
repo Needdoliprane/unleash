@@ -2766,7 +2766,8 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
     ));
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
 
-    // 3. Rejets 403 APPROVAL_DENIED_OR_REVOKED & 403 MISSION_REVOKED -> 0 appel Tool Proxy !
+    // 3. Rejets 403 APPROVAL_DENIED_OR_REVOKED & 403 MISSION_REVOKED -> 0 appel Tool Proxy & 0 StartRun local (CDX-UNL-005) !
+    let runs_before_refusals = ipc.state.lock().unwrap().run_starts;
     for (idx, (code, expected_status)) in [
         (ERR_APPROVAL_DENIED_OR_REVOKED, "denied_or_revoked"),
         (ERR_MISSION_REVOKED, "mission_revoked"),
@@ -2814,8 +2815,17 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         assert_eq!(res_dec.rejection_code.as_deref(), Some(code));
         assert_eq!(res_dec.external_effects_executed, 0);
         assert!(res_dec.execution_id.is_none());
+        assert!(
+            res_dec.claim_start.is_none(),
+            "CDX-UNL-005: claim_start doit rester None sur refus /resume-context"
+        );
     }
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
+    assert_eq!(
+        ipc.state.lock().unwrap().run_starts,
+        runs_before_refusals,
+        "CDX-UNL-005: 0 StartRun local sur 403 APPROVAL_DENIED_OR_REVOKED / MISSION_REVOKED"
+    );
 
     // 3b. Conflit 409 POD1_NOT_TERMINATED sur /resume-context -> AifmConflict(409, POD1_NOT_TERMINATED).
     let pod1_alive_attempt = next_v4();
@@ -2917,6 +2927,11 @@ async fn t_v2_pod1_checkpoint_suspend_and_pod2_resume_lifecycle() {
         BootstrapError::IntegrityViolation { .. }
     ));
     assert_eq!(server.state.lock().unwrap().tool_proxy_calls, 3);
+    assert_eq!(
+        ipc.state.lock().unwrap().run_starts,
+        runs_before_refusals,
+        "CDX-UNL-005: 0 StartRun local sur 409 POD1_NOT_TERMINATED ou falsification /resume-context"
+    );
 }
 
 #[tokio::test]
@@ -3246,22 +3261,29 @@ async fn t_v2_hector_local_pro_pairing_persists_0600_enforces_local_only_and_rej
     assert_eq!(outcome.model_policy, WorkerModelPolicy::LocalOnly);
     assert_eq!(outcome.listening_ports_opened, 0);
 
+    let loaded_local_pro = PairedLocalProConfig::load_from_path(&outcome.config_path).unwrap();
     for private_file in [
-        pair_dir.join("server-ca.pem"),
-        pair_dir.join("client-cert.pem"),
-        pair_dir.join("client-key.pem"),
+        loaded_local_pro.server_ca_pem_path.clone(),
+        loaded_local_pro.client_cert_pem_path.clone(),
+        loaded_local_pro.client_key_pem_path.clone(),
         pair_dir.join("paired-identity.json"),
         pair_dir.join("local-pro-config.json"),
     ] {
         let mode = std::fs::symlink_metadata(&private_file).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600, "{} doit être en 0600", private_file.display());
     }
+    assert!(
+        loaded_local_pro
+            .client_key_pem_path
+            .to_string_lossy()
+            .contains(&format!("gen-{}", outcome.generation)),
+        "CDX-UNL-030: le matériel PEM doit être isolé par génération pour bascule atomique"
+    );
     for private_dir in [&pair_dir, &outcome.rendezvous_dir, &outcome.data_root] {
         let mode = std::fs::symlink_metadata(private_dir).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o700, "{} doit être en 0700", private_dir.display());
     }
 
-    let loaded_local_pro = PairedLocalProConfig::load_from_path(&outcome.config_path).unwrap();
     assert!(!loaded_local_pro.allow_external);
     assert_eq!(loaded_local_pro.model_policy, WorkerModelPolicy::LocalOnly);
 

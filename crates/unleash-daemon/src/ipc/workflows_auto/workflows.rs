@@ -1332,7 +1332,7 @@ impl SimExplorer<'_> {
                 .push(format!("{}:profondeur", node.id().as_str()));
             return;
         }
-        if self.paths_visited >= self.max_paths {
+        if self.steps.len() >= self.max_paths {
             self.unexplored_branches.push(node.id().as_str().to_owned());
             return;
         }
@@ -1371,12 +1371,11 @@ impl SimExplorer<'_> {
     }
 
     fn push_leaf(&mut self, entry: Value) {
-        self.paths_visited += 1;
         self.steps.push(entry);
     }
 
     fn visit_child(&mut self, child: &Node, next_depth: usize) {
-        if self.paths_visited >= self.max_paths {
+        if self.steps.len() >= self.max_paths {
             self.unexplored_branches
                 .push(child.id().as_str().to_owned());
         } else {
@@ -1384,42 +1383,70 @@ impl SimExplorer<'_> {
         }
     }
 
+    /// CDX-UNL-024 : applique la sémantique de sélection exclusive du moteur réel
+    /// (premier cas vrai uniquement ; `otherwise` uniquement si tous les cas sont faux ;
+    /// garde inconnue marquée `unexplored_branches` → `BoundedPartial`, sans mélanger de
+    /// feuilles mutuellement exclusives dans la même trace).
     fn visit_choice(&mut self, node_id: &str, choice: &ChoiceNode, depth: usize) {
         for (idx, case) in choice.cases().enumerate() {
-            if evaluate_guard_with_fixtures(case.when(), self.fixtures).unwrap_or(true) {
-                self.visit(case.then(), depth + 1);
-            } else {
-                self.unexplored_branches
-                    .push(format!("{node_id}:case_{idx}"));
+            match evaluate_guard_with_fixtures(case.when(), self.fixtures) {
+                Some(true) => {
+                    self.visit(case.then(), depth + 1);
+                    return;
+                }
+                Some(false) => {}
+                None => {
+                    self.unexplored_branches
+                        .push(format!("{node_id}:case_{idx}:guard_unknown"));
+                    return;
+                }
             }
         }
         self.visit(choice.otherwise(), depth + 1);
     }
 
+    /// CDX-UNL-024 : évalue la garde `until` après chaque itération et signale toute
+    /// coupure par la borne de simulation (`repeat_cap`) ou garde `until` inconnue dans
+    /// `unexplored_branches` pour marquer explicitement `BoundedPartial`.
     fn visit_repeat(&mut self, node_id: &str, rep: &RepeatNode, depth: usize) {
-        let iters = usize::try_from(rep.max_iterations().get())
-            .unwrap_or(1)
-            .min(4);
-        for _ in 0..iters {
-            if self.paths_visited >= self.max_paths {
+        let max_iters = usize::try_from(rep.max_iterations().get()).unwrap_or(1);
+        let sim_cap = max_iters.min(4);
+        for iter in 0..sim_cap {
+            if self.steps.len() >= self.max_paths {
                 self.unexplored_branches.push(node_id.to_owned());
-                break;
+                return;
             }
             self.visit(rep.body(), depth + 1);
+            match evaluate_guard_with_fixtures(rep.until(), self.fixtures) {
+                Some(true) => return,
+                Some(false) => {}
+                None => {
+                    self.unexplored_branches
+                        .push(format!("{node_id}:until_unknown:iter_{iter}"));
+                    return;
+                }
+            }
+        }
+        if max_iters > sim_cap {
+            self.unexplored_branches
+                .push(format!("{node_id}:repeat_cap"));
         }
     }
 
     fn visit_for_each(&mut self, node_id: &str, fe: &ForEachNode, depth: usize) {
-        let count = resolve_pointer_value(self.fixtures, fe.items_path().as_str())
+        let total = resolve_pointer_value(self.fixtures, fe.items_path().as_str())
             .and_then(Value::as_array)
-            .map_or(1, Vec::len)
-            .min(self.max_paths);
+            .map_or(1, Vec::len);
+        let count = total.min(self.max_paths);
+        if total > count {
+            self.unexplored_branches
+                .push(format!("{node_id}:for_each_cap"));
+        }
         if count == 0 {
-            self.paths_visited += 1;
             return;
         }
         for _ in 0..count {
-            if self.paths_visited >= self.max_paths {
+            if self.steps.len() >= self.max_paths {
                 self.unexplored_branches.push(node_id.to_owned());
                 break;
             }
@@ -1438,14 +1465,11 @@ fn simulate_ast_paths(
     let mut explorer = SimExplorer {
         fixtures,
         max_paths: cap,
-        paths_visited: 0,
+        paths_visited: 1,
         steps: Vec::new(),
         unexplored_branches: Vec::new(),
     };
     explorer.visit(definition.body(), 0);
-    if explorer.paths_visited == 0 {
-        explorer.paths_visited = 1;
-    }
     let bounded_count = u64::try_from(explorer.paths_visited.min(cap)).unwrap_or(1);
     let status = if explorer.unexplored_branches.is_empty() {
         StoreSimStatus::Completed

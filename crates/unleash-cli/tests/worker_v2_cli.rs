@@ -1079,8 +1079,15 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
     assert_eq!(pair_json["allow_external"], false);
     assert_eq!(pair_json["model_policy"], "local_only");
     assert_eq!(pair_json["listening_ports_opened"], 0);
+    let paired_identity: Value = serde_json::from_str(
+        &std::fs::read_to_string(pair_dir.join("paired-identity.json")).unwrap(),
+    )
+    .unwrap();
+    let paired_ca_crt = PathBuf::from(paired_identity["server_ca_pem_path"].as_str().unwrap());
+    let paired_cli_crt = PathBuf::from(paired_identity["client_cert_pem_path"].as_str().unwrap());
+    let paired_cli_key = PathBuf::from(paired_identity["client_key_pem_path"].as_str().unwrap());
     assert_eq!(
-        std::fs::symlink_metadata(pair_dir.join("client-key.pem"))
+        std::fs::symlink_metadata(&paired_cli_key)
             .unwrap()
             .permissions()
             .mode()
@@ -1088,14 +1095,16 @@ fn cli_binary_executes_v2_pair_artifact_checkpoint_suspend_and_pod2_resume() {
         0o600
     );
 
+    // CDX-UNL-030 : réutiliser directement l'identité mTLS issue de `unleash worker pair`
+    // (CA, certificat client et clé privée) pour piloter les runs CLI ultérieurs.
     let write_cfg = |filename: &str, m: Uuid, a: Uuid, state_name: &str| -> PathBuf {
         let p = dir.path().join(filename);
         let cfg = json!({
             "schema_version": "unleash.aifm-bootstrap-config.v2",
             "base_url": aifm_origin,
-            "server_ca_pem_path": ca_crt,
-            "client_cert_pem_path": cli_crt,
-            "client_key_pem_path": cli_key,
+            "server_ca_pem_path": paired_ca_crt,
+            "client_cert_pem_path": paired_cli_crt,
+            "client_key_pem_path": paired_cli_key,
             "bearer_token_path": bearer_path,
             "allowed_bootstrap_origins": [aifm_origin],
             "expected_installation_id": inst_id.hyphenated().to_string(),
