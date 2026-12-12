@@ -598,7 +598,7 @@ pub struct WorkerMissionManifest {
     /// Profil egress optionnel (`v2`, ex. `none`, `c12_only`, `connect_permits`).
     pub egress_profile: Option<String>,
     /// Bundle d'exécution webhook & pièces jointes assainies (`aifm.workflow-execution.v1`).
-    pub workflow_execution_bundle: Option<WorkflowExecutionBundleV1>,
+    pub workflow_execution_bundle: Option<Box<WorkflowExecutionBundleV1>>,
 }
 
 #[derive(Deserialize)]
@@ -627,7 +627,7 @@ struct WorkerMissionManifestV2Raw {
     #[serde(default, deserialize_with = "deserialize_optional_egress_profile")]
     egress_profile: Option<String>,
     #[serde(default)]
-    workflow_execution_bundle: Option<WorkflowExecutionBundleV1>,
+    workflow_execution_bundle: Option<Box<WorkflowExecutionBundleV1>>,
 }
 
 impl<'de> Deserialize<'de> for WorkerMissionManifest {
