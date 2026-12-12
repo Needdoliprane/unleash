@@ -356,7 +356,7 @@ pub struct BootstrapOutcome {
     pub acknowledgement: AcknowledgementSummary,
     /// Bundle webhook `aifm.workflow-execution.v1` matérialisé (pages PNG assainies + entrées), si présent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_bundle: Option<MaterializedWorkflowBundleV1>,
+    pub materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
 }
 
 impl BootstrapOutcome {
@@ -560,16 +560,16 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
             .and_then(Path::parent)
             .unwrap_or(validated.daemon.rendezvous_dir.as_path())
             .join("sanitized-bundles");
-        Some(
-            materialize_workflow_execution_bundle(
+        Some(Box::new(
+            Box::pin(materialize_workflow_execution_bundle(
                 http_client,
                 validated.mission.mission_id,
                 validated.mission.attempt_id,
                 bundle,
                 &bundle_root,
-            )
+            ))
             .await?,
-        )
+        ))
     } else {
         None
     };

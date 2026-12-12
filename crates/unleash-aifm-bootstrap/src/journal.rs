@@ -132,7 +132,7 @@ pub(crate) struct PersistedBootstrapState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_egress_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) materialized_bundle: Option<MaterializedWorkflowBundleV1>,
+    pub(crate) materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
 }
 
 impl PersistedBootstrapState {

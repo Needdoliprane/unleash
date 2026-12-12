@@ -243,7 +243,7 @@ struct ClaimStartInternal {
     effective_allow_external: bool,
     effective_model_policy: Option<WorkerModelPolicy>,
     effective_egress_profile: Option<String>,
-    materialized_bundle: Option<MaterializedWorkflowBundleV1>,
+    materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
 }
 
 #[expect(
@@ -1813,7 +1813,7 @@ pub struct WorkerV2StepContext {
     /// Contexte figé de revue lorsque `mission_kind == MissionKind::CommitReview`.
     pub review_context: Option<WorkerReviewContext>,
     /// Bundle webhook `aifm.workflow-execution.v1` matérialisé (pages PNG assainies + entrées), si présent.
-    pub materialized_bundle: Option<MaterializedWorkflowBundleV1>,
+    pub materialized_bundle: Option<Box<MaterializedWorkflowBundleV1>>,
     next_event_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
