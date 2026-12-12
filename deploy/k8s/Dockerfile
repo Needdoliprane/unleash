@@ -115,4 +115,4 @@ RUN chmod 0755 \
 USER 1000:1000
 WORKDIR /tmp
 ENTRYPOINT ["/usr/local/bin/unleash"]
-CMD ["--help"]
+CMD ["auto-entrypoint"]

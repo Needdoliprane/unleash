@@ -122,7 +122,8 @@ fn normalize_operator_actor(operator_actor: Option<&str>) -> Option<&str> {
         .strip_prefix("oidc:")
         .or_else(|| actor.strip_prefix("password:"))
         .or_else(|| actor.strip_prefix("otp:"))
-        .or_else(|| actor.strip_prefix("proxy:"))?;
+        .or_else(|| actor.strip_prefix("proxy:"))
+        .or_else(|| actor.strip_prefix("aiguard:"))?;
     (!suffix.is_empty()).then_some(actor)
 }
 

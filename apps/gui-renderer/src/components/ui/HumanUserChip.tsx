@@ -18,6 +18,8 @@ function formatAuthModeLabel(mode: WebAuthMode): string {
       return "SSO OIDC";
     case "trusted_proxy":
       return "Proxy de confiance";
+    case "persistent_confined_ui":
+      return "Passerelle AI-Guard";
   }
 }
 

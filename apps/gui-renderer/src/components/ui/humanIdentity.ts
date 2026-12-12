@@ -5,7 +5,7 @@ import type { WebAuthMode, WebAuthStatus } from "../../ipc/webBridge";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_TOKEN_PATTERN = /^[0-9a-f]{16,}$/i;
 const PREFIXED_MACHINE_PATTERN = /^(?:oidc|otp|local|sub|token|session|sha256):/i;
-const HUMAN_PREFIX_PATTERN = /^(?:password|proxy):(.+)$/i;
+const HUMAN_PREFIX_PATTERN = /^(?:password|proxy|aiguard):(.+)$/i;
 
 export function looksLikeMachineId(value: string): boolean {
   const trimmed = value.trim();
@@ -25,6 +25,8 @@ export function formatAuthModeFallbackName(mode: WebAuthMode): string {
       return "Opérateur";
     case "trusted_proxy":
       return "Opérateur délégué";
+    case "persistent_confined_ui":
+      return "Propriétaire du workspace";
     case "none":
       return "Session locale";
   }

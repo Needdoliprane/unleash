@@ -40,8 +40,9 @@ function decodeConnectorTargets(value: unknown) {
 
 export function NativeSecretsSettings({ transport }: { transport: TransportAdapter }) {
   const runtime = useRuntimeContext();
+  const managedModelsOnly = !runtime.allowLocalApiKeys;
   const isRemoteWebWithoutNativeVault =
-    runtime.runtimeMode === "web" && !transport.completeNativeSecretImport;
+    managedModelsOnly || (runtime.runtimeMode === "web" && !transport.completeNativeSecretImport);
   const [attempt, setAttempt] = useState(0);
   const [targetPreset, setTargetPreset] = useState<"native_os_prompt" | "connector">(
     "native_os_prompt",
@@ -105,9 +106,11 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
         <div>
           <h3 className="panel-title">Coffre de secrets</h3>
           <p className="space-subtitle">
-            {isRemoteWebWithoutNativeVault
-              ? "Mode Web sécurisé : vos clés API et jetons restent isolés côté hôte et ne transitent jamais par le navigateur."
-              : "Les imports utilisateur passent par la fenêtre sécurisée du système."}
+            {managedModelsOnly
+              ? "Modèles gérés par votre organisation via AIFM : aucune clé API locale n’est stockée ni requise dans ce workspace confiné."
+              : isRemoteWebWithoutNativeVault
+                ? "Mode Web sécurisé : vos clés API et jetons restent isolés côté hôte et ne transitent jamais par le navigateur."
+                : "Les imports utilisateur passent par la fenêtre sécurisée du système."}
           </p>
         </div>
         <Button className="control-button" onPress={refresh}>
@@ -175,13 +178,15 @@ export function NativeSecretsSettings({ transport }: { transport: TransportAdapt
         <div
           className="ui-wizard-info-box space-mt-2"
           role="note"
-          data-testid="web-secrets-isolation-notice"
+          data-testid={
+            managedModelsOnly ? "managed-secrets-aifm-notice" : "web-secrets-isolation-notice"
+          }
         >
           <Lock size={15} strokeWidth={2} aria-hidden="true" />
           <span>
-            L’import interactif de nouveaux secrets est désactivé dans le navigateur pour protéger
-            vos clés. Vous pouvez consulter l’état des références ci-dessus ou en révoquer une en un
-            clic.
+            {managedModelsOnly
+              ? "Modèles gérés par votre organisation via AIFM — l’ajout de clés API brutes est désactivé dans ce workspace persistant confiné."
+              : "L’import interactif de nouveaux secrets est désactivé dans le navigateur pour protéger vos clés. Vous pouvez consulter l’état des références ci-dessus ou en révoquer une en un clic."}
           </span>
         </div>
       ) : (

@@ -132,4 +132,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
+### g0036-persistent-confined-ui — Profil Worker Persistant avec Web UI Confinée pour AI-Guard (Mandat 42) — En cours
+
+[Fiche](goals/g0036-persistent-confined-ui/goal.md) · [Journal](goals/g0036-persistent-confined-ui/journal.md)
+
 ## Travaux à venir

@@ -210,10 +210,26 @@ fn extract_trusted_proxy_identity(
 /// # Errors
 /// Retourne [`HttpApiError`] (`421 Misdirected Request`) si l'en-tête `Host` est absent, dupliqué
 /// ou ne correspond ni à `public_origin` ni à l'hôte loopback attendu.
+#[cfg(test)]
 pub(crate) fn validate_host_header(
     headers: &HeaderMap,
     public_origin: Option<&NormalizedOrigin>,
     bound_addr: SocketAddr,
+) -> Result<(), HttpApiError> {
+    validate_host_header_for_mode(headers, public_origin, bound_addr, false)
+}
+
+/// Variante de [`validate_host_header`] acceptant un hôte interne sur `bound_addr.port()` lorsque
+/// le mode `persistent_confined_ui` (passerelle signée HMAC `ai-guard`) est explicitement actif.
+///
+/// # Errors
+/// Retourne [`HttpApiError`] (`421 Misdirected Request`) si l'en-tête `Host` est absent, dupliqué,
+/// malformé ou hors périmètre autorisé.
+pub(crate) fn validate_host_header_for_mode(
+    headers: &HeaderMap,
+    public_origin: Option<&NormalizedOrigin>,
+    bound_addr: SocketAddr,
+    allow_confined_internal_host: bool,
 ) -> Result<(), HttpApiError> {
     let mut all_hosts = headers.get_all(HOST).iter();
     let Some(first) = all_hosts.next() else {
@@ -240,6 +256,8 @@ pub(crate) fn validate_host_header(
     if let Some(origin) = public_origin {
         if origin.matches_host_header(trimmed)
             || matches_exact_bound_addr_header(trimmed, bound_addr)
+            || (allow_confined_internal_host
+                && matches_bound_port_host_header(trimmed, bound_addr.port()))
         {
             return Ok(());
         }
@@ -248,13 +266,25 @@ pub(crate) fn validate_host_header(
         ));
     }
 
-    if matches_loopback_host_header(trimmed, bound_addr.port()) {
+    if matches_loopback_host_header(trimmed, bound_addr.port())
+        || (allow_confined_internal_host
+            && matches_bound_port_host_header(trimmed, bound_addr.port()))
+    {
         return Ok(());
     }
 
     Err(HttpApiError::misdirected_request(
         "En-tête Host non autorisé (protection anti DNS-rebinding).",
     ))
+}
+
+fn matches_bound_port_host_header(host_header: &str, bound_port: u16) -> bool {
+    let lower = host_header.to_ascii_lowercase();
+    match split_host_and_port(&lower) {
+        Some((host_part, Some(port))) => !host_part.is_empty() && port == bound_port,
+        Some((host_part, None)) => !host_part.is_empty() && (bound_port == 80 || bound_port == 443),
+        None => false,
+    }
 }
 
 fn matches_exact_bound_addr_header(host_header: &str, bound_addr: SocketAddr) -> bool {
@@ -298,17 +328,18 @@ fn split_host_and_port(host_header: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// Vérifie les en-têtes anti-CSRF `Sec-Fetch-Site` et `Origin` avant authentification.
+/// Vérifie les en-têtes anti-CSRF `Sec-Fetch-Site` et `Origin` avant authentification, avec prise
+/// en charge du mode `persistent_confined_ui` (passerelle `ai-guard`).
 ///
 /// # Errors
-/// Retourne [`HttpApiError`] (`403 Forbidden`) si `Sec-Fetch-Site` vaut `cross-site`/`same-site`
-/// ou si `Origin` est absent (quand requis) ou divergent de l'origine attendue.
-pub(crate) fn validate_origin_and_fetch_site(
+/// Retourne [`HttpApiError`] (`403 Forbidden`) si `Sec-Fetch-Site` ou `Origin` viole la garde CSRF.
+pub(crate) fn validate_origin_and_fetch_site_for_mode(
     headers: &HeaderMap,
     public_origin: Option<&NormalizedOrigin>,
     bound_addr: SocketAddr,
     is_secure: bool,
     require_origin: bool,
+    allow_confined_proxy_origin: bool,
 ) -> Result<(), HttpApiError> {
     // 1. Sec-Fetch-Site : accepter uniquement "same-origin" ou "none" s'il est présent.
     let mut fetch_sites = headers.get_all(SEC_FETCH_SITE_HEADER).iter();
@@ -354,6 +385,8 @@ pub(crate) fn validate_origin_and_fetch_site(
 
     let matches_expected = if let Some(expected) = public_origin {
         parsed_origin == *expected
+    } else if allow_confined_proxy_origin {
+        parsed_origin.is_https() || is_loopback_host(&parsed_origin.host)
     } else {
         let expected_scheme = if is_secure { "https" } else { "http" };
         parsed_origin.scheme == expected_scheme

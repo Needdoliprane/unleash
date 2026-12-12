@@ -48,6 +48,8 @@ function makeRuntime(overrides: Partial<RuntimeContextValue> = {}): RuntimeConte
   return {
     runtimeMode: "tauri",
     remoteSession: null,
+    persistentWorkspace: null,
+    allowLocalApiKeys: true,
     hasNativeSecretChannel: true,
     hasAifmConfigured: false,
     localOnlyEnforced: false,

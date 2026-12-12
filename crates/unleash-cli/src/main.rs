@@ -383,8 +383,19 @@ async fn main() -> ExitCode {
         }
     }
     let cli = Cli::from_arg_matches_mut(&mut arguments).unwrap_or_else(|error| error.exit());
+    if matches!(cli.command, Commands::AutoEntrypoint)
+        && !unleash_cli::persistent_ui::is_persistent_confined_ui_env_enabled()
+    {
+        let _ = Cli::command().print_help();
+        let _ = writeln!(std::io::stdout().lock());
+        return CliExit::Success.into();
+    }
     match &cli.command {
-        Commands::Web { .. } => {
+        Commands::Web { .. }
+        | Commands::AutoEntrypoint
+        | Commands::Worker {
+            action: unleash_cli::WorkerCommand::PersistentUi(_),
+        } => {
             unleash_platform::logging::init_stderr_tracing(
                 unleash_platform::logging::LogLevel::Info,
             );

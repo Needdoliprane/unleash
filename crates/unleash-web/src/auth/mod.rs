@@ -6,6 +6,7 @@
 //! - [`WebLogoutResult`] (`POST /api/v1/auth/logout`)
 //! - [`WebLoginPayload`] (`POST /api/v1/auth/login`)
 
+pub mod aiguard_proxy;
 pub mod oidc;
 pub mod otp;
 pub mod password;
@@ -16,12 +17,37 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+use crate::auth::aiguard_proxy::AiGuardProxyAuthenticator;
 use crate::auth::oidc::OidcAuthenticator;
 use crate::auth::otp::OtpAuthenticator;
 use crate::auth::password::PasswordAuthenticator;
 use crate::auth::proxy::TrustedProxyAuthenticator;
 use crate::config::{AuthMode, ValidatedConfig};
 use crate::error::WebError;
+
+/// Métadonnées non secrètes d'un workspace persistant confiné `ai-guard` (`Mandat 42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentWorkspaceStatus {
+    /// Identifiant UUID du workspace.
+    pub workspace_id: String,
+    /// Identifiant UUID du tenant propriétaire.
+    pub tenant_id: String,
+    /// Libellé humain du workspace affiché dans le bandeau supérieur.
+    pub label: String,
+    /// URL `https://` optionnelle de retour vers Hector / AIFM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_url: Option<String>,
+    /// Mode `GuardPort` en vigueur (`required_fail_closed`).
+    pub guardport_mode: String,
+    /// Indique si le Relais LLM AIFM C14 Zero-Secret est actif.
+    pub c14_relay_configured: bool,
+    /// Identifiant de profil modèle souverain C14 actif.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_profile_id: Option<String>,
+    /// Indique si la saisie de clés API locales est autorisée (`false` par défaut en mode confiné).
+    pub allow_local_api_keys: bool,
+}
 
 /// Capacités locales exposées au renderer dans `/api/v1/auth/status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +88,9 @@ pub struct WebAuthStatus {
     pub secure_context_required_for_clipboard: bool,
     /// Capacités locales autorisées sur cette instance.
     pub capabilities: WebCapabilities,
+    /// Métadonnées du workspace persistant confiné lorsqu'`auth_mode == persistent_confined_ui`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_workspace: Option<PersistentWorkspaceStatus>,
 }
 
 /// Réponse JSON canonique de `POST /api/v1/auth/logout`.
@@ -145,6 +174,8 @@ pub enum AuthRuntime {
     Oidc(Box<OidcAuthenticator>),
     /// Mode `trusted_proxy`.
     TrustedProxy(TrustedProxyAuthenticator),
+    /// Mode opt-in `persistent_confined_ui` (passerelle signée HMAC `ai-guard`).
+    PersistentConfinedUi(AiGuardProxyAuthenticator),
 }
 
 impl AuthRuntime {
@@ -210,6 +241,26 @@ impl AuthRuntime {
                     None,
                 ))
             }
+            AuthMode::PersistentConfinedUi => {
+                let pc_cfg = validated
+                    .config
+                    .auth
+                    .persistent_confined_ui
+                    .clone()
+                    .ok_or_else(|| {
+                        WebError::Auth(String::from(
+                            "configuration [web.auth.persistent_confined_ui] absente",
+                        ))
+                    })?;
+                let key = validated
+                    .aiguard_proxy_hmac_key
+                    .clone()
+                    .ok_or_else(|| WebError::Auth(String::from("clé HMAC ai-guard non chargée")))?;
+                Ok((
+                    Self::PersistentConfinedUi(AiGuardProxyAuthenticator::new(pc_cfg, key)?),
+                    None,
+                ))
+            }
         }
     }
 
@@ -222,6 +273,7 @@ impl AuthRuntime {
             Self::Password(_) => AuthMode::Password,
             Self::Oidc(_) => AuthMode::Oidc,
             Self::TrustedProxy(_) => AuthMode::TrustedProxy,
+            Self::PersistentConfinedUi(_) => AuthMode::PersistentConfinedUi,
         }
     }
 

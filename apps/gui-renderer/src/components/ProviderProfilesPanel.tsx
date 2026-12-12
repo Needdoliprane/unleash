@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { Button } from "react-aria-components";
 import {
   PROFILE_LABEL_HEADER,
@@ -1018,6 +1019,8 @@ function ScopedProfiles({
   refreshProjects: () => void;
 }) {
   const target = useContext(NavigationTargetContext);
+  const runtime = useRuntimeContext();
+  const managedModelsOnly = !runtime.allowLocalApiKeys;
   const [targetNonce, setTargetNonce] = useState<number | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<ProviderProfileRow | null>(null);
@@ -1042,6 +1045,7 @@ function ScopedProfiles({
 
   useEffect(() => {
     if (
+      !managedModelsOnly &&
       openWizardRequest !== undefined &&
       openWizardRequest > 0 &&
       openWizardRequest !== handledWizardReqRef.current
@@ -1049,7 +1053,7 @@ function ScopedProfiles({
       handledWizardReqRef.current = openWizardRequest;
       setWizardOpen(true);
     }
-  }, [openWizardRequest]);
+  }, [managedModelsOnly, openWizardRequest]);
   const listRequest = useMemo(
     () => ({ project_id: scope, payload: { limit: 50, after_profile_id: cursor } }),
     [scope, cursor],
@@ -1255,35 +1259,53 @@ function ScopedProfiles({
 
   return (
     <>
+      {managedModelsOnly ? (
+        <div
+          className="ui-wizard-info-box space-mb-2"
+          role="note"
+          data-testid="managed-models-aifm-notice"
+        >
+          <Cpu size={16} strokeWidth={1.85} aria-hidden="true" />
+          <span>
+            <strong>Modèles gérés par votre organisation via AIFM</strong> — les clés API locales
+            sont désactivées dans ce workspace persistant confiné ; sélectionnez directement un
+            profil souverain provisionné via le relais AIFM C14.
+          </span>
+        </div>
+      ) : null}
       <div className="provider-settings-actions">
-        <Button
-          className="control-button control-button-primary"
-          data-testid="provider-wizard-open"
-          onPress={() => {
-            setWizardOpen(true);
-          }}
-        >
-          <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
-          <span>Ajouter un fournisseur IA</span>
-        </Button>
-        <Button
-          className="control-button"
-          aria-expanded={creating === "local"}
-          onPress={() => {
-            setCreating(creating === "local" ? null : "local");
-          }}
-        >
-          {creating === "local" ? "Fermer l’ajout" : "Ajouter un profil local"}
-        </Button>
-        <Button
-          className="control-button"
-          aria-expanded={creating === "cloud"}
-          onPress={() => {
-            setCreating(creating === "cloud" ? null : "cloud");
-          }}
-        >
-          {creating === "cloud" ? "Fermer l’ajout cloud" : "Ajouter un profil cloud"}
-        </Button>
+        {!managedModelsOnly ? (
+          <>
+            <Button
+              className="control-button control-button-primary"
+              data-testid="provider-wizard-open"
+              onPress={() => {
+                setWizardOpen(true);
+              }}
+            >
+              <PlusCircle size={15} strokeWidth={1.85} aria-hidden="true" />
+              <span>Ajouter un fournisseur IA</span>
+            </Button>
+            <Button
+              className="control-button"
+              aria-expanded={creating === "local"}
+              onPress={() => {
+                setCreating(creating === "local" ? null : "local");
+              }}
+            >
+              {creating === "local" ? "Fermer l’ajout" : "Ajouter un profil local"}
+            </Button>
+            <Button
+              className="control-button"
+              aria-expanded={creating === "cloud"}
+              onPress={() => {
+                setCreating(creating === "cloud" ? null : "cloud");
+              }}
+            >
+              {creating === "cloud" ? "Fermer l’ajout cloud" : "Ajouter un profil cloud"}
+            </Button>
+          </>
+        ) : null}
         <Button className="control-button" onPress={reload}>
           Actualiser les profils
         </Button>
@@ -1293,31 +1315,35 @@ function ScopedProfiles({
           {rowActionMessage}
         </p>
       ) : null}
-      <ProviderSetupWizard
-        isOpen={wizardOpen}
-        onClose={() => {
-          setWizardOpen(false);
-        }}
-        transport={transport}
-        scope={scope}
-        onSaved={reload}
-        existingProfiles={activeProfiles}
-      />
-      {creating === "local" ? (
-        <LocalProviderProfileForm
-          transport={transport}
-          scope={scope}
-          onSaved={reload}
-          profiles={activeProfiles}
-        />
-      ) : null}
-      {creating === "cloud" ? (
-        <CloudProviderProfileForm
-          transport={transport}
-          scope={scope}
-          onSaved={reload}
-          suggestedModels={activeProfiles}
-        />
+      {!managedModelsOnly ? (
+        <>
+          <ProviderSetupWizard
+            isOpen={wizardOpen}
+            onClose={() => {
+              setWizardOpen(false);
+            }}
+            transport={transport}
+            scope={scope}
+            onSaved={reload}
+            existingProfiles={activeProfiles}
+          />
+          {creating === "local" ? (
+            <LocalProviderProfileForm
+              transport={transport}
+              scope={scope}
+              onSaved={reload}
+              profiles={activeProfiles}
+            />
+          ) : null}
+          {creating === "cloud" ? (
+            <CloudProviderProfileForm
+              transport={transport}
+              scope={scope}
+              onSaved={reload}
+              suggestedModels={activeProfiles}
+            />
+          ) : null}
+        </>
       ) : null}
 
       <div className="ui-analytics-grid">

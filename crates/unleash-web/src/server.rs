@@ -46,7 +46,10 @@ use unleash_protocol::{OperationKind, OperationName};
 use zeroize::Zeroizing;
 
 use crate::assets::StaticAssets;
-use crate::auth::{AuthRuntime, WebAuthStatus, WebCapabilities, WebLoginPayload, WebLogoutResult};
+use crate::auth::{
+    AuthRuntime, PersistentWorkspaceStatus, WebAuthStatus, WebCapabilities, WebLoginPayload,
+    WebLogoutResult,
+};
 use crate::config::{AuthMode, LoadedTlsMaterial, NormalizedOrigin, ValidatedConfig, WebConfig};
 use crate::error::{HttpApiError, WebError};
 use crate::secrets::{
@@ -57,7 +60,7 @@ use crate::security::{
     extract_csrf_header, format_clear_oidc_tx_cookie, format_clear_preauth_csrf_cookie,
     format_clear_session_cookie, format_oidc_tx_cookie, format_preauth_csrf_cookie,
     format_session_set_cookie, oidc_tx_cookie_name, preauth_csrf_cookie_name, resolve_peer_context,
-    session_cookie_name, validate_host_header, validate_origin_and_fetch_site,
+    session_cookie_name, validate_host_header_for_mode, validate_origin_and_fetch_site_for_mode,
 };
 use crate::session::{
     MAX_ACTIVE_SESSIONS, SessionSnapshot, SessionStore, constant_time_eq_str,
@@ -159,6 +162,7 @@ impl fmt::Debug for WebServerOptions {
 struct WebAppState {
     config: WebConfig,
     public_origin: Option<NormalizedOrigin>,
+    base_path: Option<String>,
     remote_mode: bool,
     https_required: bool,
     is_native_tls: bool,
@@ -311,6 +315,7 @@ impl WebServer {
         let state = Arc::new(WebAppState {
             config: validated.config,
             public_origin: validated.public_origin,
+            base_path: validated.base_path,
             remote_mode: validated.remote_mode,
             https_required: validated.https_required,
             is_native_tls,
@@ -537,11 +542,14 @@ async fn handle_request(
         trusted_proxy_cfg,
     );
 
+    let is_persistent_confined = matches!(state.auth, AuthRuntime::PersistentConfinedUi(_));
+
     // 1. Validation anti-DNS-rebinding (`Host`) avant toute authentification ou routage.
-    if let Err(err) = validate_host_header(
+    if let Err(err) = validate_host_header_for_mode(
         req.headers(),
         state.public_origin.as_ref(),
         state.bound_addr,
+        is_persistent_confined,
     ) {
         tracing::warn!(
             client_ip = %peer.client_ip,
@@ -569,7 +577,22 @@ async fn handle_request(
     }
 
     let method = req.method().clone();
-    let path = req.uri().path().to_owned();
+    let path = strip_configured_base_path(req.uri().path(), state.base_path.as_deref());
+
+    // 1c. En mode `persistent_confined_ui`, vérifier la signature cryptographique AI-Guard
+    //     sur TOUTE requête hors sonde `/api/v1/healthz` (y compris `/`, `/assets/*` et `/api/v1/*`).
+    if let AuthRuntime::PersistentConfinedUi(ref proxy_auth) = state.auth
+        && !(method == Method::GET && path == "/api/v1/healthz")
+        && let Err(err) = proxy_auth.verify_headers(req.headers())
+    {
+        tracing::warn!(
+            client_ip = %peer.client_ip,
+            path = %path,
+            status = err.status.as_u16(),
+            "Requête persistent_confined_ui refusée par vérification HMAC AI-Guard"
+        );
+        return build_error_response(&err, peer.is_secure);
+    }
 
     // 2. Politique HTTPS obligatoire hors loopback / public_origin HTTPS.
     if state.https_required && !peer.is_secure {
@@ -597,6 +620,21 @@ async fn handle_request(
     route_request(method, &path, req, &peer, &state).await
 }
 
+fn strip_configured_base_path(raw_path: &str, base_path: Option<&str>) -> String {
+    let Some(prefix) = base_path.filter(|p| !p.is_empty() && *p != "/") else {
+        return raw_path.to_owned();
+    };
+    if raw_path == prefix {
+        return String::from("/");
+    }
+    if let Some(rest) = raw_path.strip_prefix(prefix)
+        && rest.starts_with('/')
+    {
+        return rest.to_owned();
+    }
+    raw_path.to_owned()
+}
+
 fn enforce_csrf_origin_gate(
     method: &Method,
     path: &str,
@@ -611,12 +649,14 @@ fn enforce_csrf_origin_gate(
     } else {
         return None;
     };
-    if let Err(err) = validate_origin_and_fetch_site(
+    let allow_confined_proxy_origin = matches!(state.auth, AuthRuntime::PersistentConfinedUi(_));
+    if let Err(err) = validate_origin_and_fetch_site_for_mode(
         headers,
         state.public_origin.as_ref(),
         state.bound_addr,
         peer.is_secure,
         require_origin,
+        allow_confined_proxy_origin,
     ) {
         tracing::warn!(
             client_ip = %peer.client_ip,
@@ -763,6 +803,28 @@ fn build_auth_status(
     display_name: Option<String>,
     csrf_token: Option<String>,
 ) -> WebAuthStatus {
+    let persistent_workspace = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let cfg = proxy_auth.config();
+            let label = cfg
+                .workspace_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| String::from("Workspace persistant"), ToOwned::to_owned);
+            Some(PersistentWorkspaceStatus {
+                workspace_id: cfg.workspace_id.to_string(),
+                tenant_id: cfg.tenant_id.to_string(),
+                label,
+                return_url: cfg.return_url.clone(),
+                guardport_mode: String::from("required_fail_closed"),
+                c14_relay_configured: cfg.c14_relay_configured,
+                model_profile_id: cfg.model_profile_id.clone(),
+                allow_local_api_keys: cfg.allow_local_api_keys,
+            })
+        }
+        _ => None,
+    };
     WebAuthStatus {
         auth_mode: state.auth.mode(),
         authenticated,
@@ -776,6 +838,7 @@ fn build_auth_status(
             secret_write_only: state.config.allow_web_secret_write_only,
             remote_oauth: false,
         },
+        persistent_workspace,
     }
 }
 
@@ -818,8 +881,21 @@ fn require_authenticated_session(
     state: &WebAppState,
     require_csrf: bool,
 ) -> Result<(String, SessionSnapshot), HttpApiError> {
-    let Some((raw_token, snapshot)) = resolve_active_session(headers, peer, state) else {
-        return Err(HttpApiError::unauthorized("Authentification requise."));
+    let (raw_token, snapshot) = match &state.auth {
+        AuthRuntime::PersistentConfinedUi(proxy_auth) => {
+            let verified = proxy_auth.verify_headers(headers)?;
+            (
+                String::new(),
+                SessionSnapshot {
+                    session_id: verified.session_id,
+                    actor_label: verified.actor_label,
+                    display_name: verified.display_name,
+                    csrf_token: verified.csrf_token,
+                },
+            )
+        }
+        _ => resolve_active_session(headers, peer, state)
+            .ok_or_else(|| HttpApiError::unauthorized("Authentification requise."))?,
     };
     if require_csrf {
         let Some(presented) = extract_csrf_header(headers) else {
@@ -847,6 +923,22 @@ fn handle_auth_status(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
+    if let AuthRuntime::PersistentConfinedUi(ref proxy_auth) = state.auth {
+        return match proxy_auth.verify_headers(headers) {
+            Ok(verified) => {
+                let status = build_auth_status(
+                    state,
+                    true,
+                    Some(verified.actor_label),
+                    verified.display_name,
+                    Some(verified.csrf_token.as_str().to_owned()),
+                );
+                build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false)
+            }
+            Err(err) => build_error_response(&err, peer.is_secure),
+        };
+    }
+
     if let Some((_, session)) = resolve_active_session(headers, peer, state) {
         let status = build_auth_status(
             state,
@@ -896,7 +988,7 @@ fn handle_auth_status(
         AuthRuntime::Password(_) | AuthRuntime::OneTimeCode(_) => {
             issue_preauth_csrf_status(headers, peer, state)
         }
-        AuthRuntime::Oidc(_) => {
+        AuthRuntime::Oidc(_) | AuthRuntime::PersistentConfinedUi(_) => {
             let status = build_auth_status(state, false, None, None, None);
             build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false)
         }
@@ -1371,10 +1463,18 @@ fn handle_auth_logout(
     peer: &PeerContext,
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
-    let (raw_token, _snapshot) = match require_authenticated_session(headers, peer, state, true) {
+    let (raw_token, snapshot) = match require_authenticated_session(headers, peer, state, true) {
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
+    if matches!(state.auth, AuthRuntime::PersistentConfinedUi(_)) {
+        state.core.cancel_session_streams(&snapshot.session_id);
+        let result = WebLogoutResult {
+            logged_out: true,
+            end_session_url: None,
+        };
+        return build_json_response(StatusCode::OK, &result, peer.is_secure, &[], false);
+    }
 
     let Some(revoked) = state.sessions.revoke(&raw_token) else {
         return build_error_response(
@@ -1476,6 +1576,8 @@ fn ipc_operator_actor_for_session(actor_label: &str) -> Option<String> {
         ("otp:", s)
     } else if let Some(s) = trimmed.strip_prefix("proxy:") {
         ("proxy:", s)
+    } else if let Some(s) = trimmed.strip_prefix("aiguard:") {
+        ("aiguard:", s)
     } else {
         return None;
     };
@@ -1702,7 +1804,12 @@ async fn handle_static_asset(
     state: &WebAppState,
 ) -> Response<BoxBody<Bytes, std::io::Error>> {
     let assets = state.assets.clone();
-    let resolved = match tokio::task::spawn_blocking(move || assets.resolve(&path)).await {
+    let base_path = state.base_path.clone();
+    let resolved = match tokio::task::spawn_blocking(move || {
+        assets.resolve_with_base_path(&path, base_path.as_deref())
+    })
+    .await
+    {
         Ok(res) => res,
         Err(_) => Err(HttpApiError::internal(
             "Tâche de lecture d'asset statique interrompue.",

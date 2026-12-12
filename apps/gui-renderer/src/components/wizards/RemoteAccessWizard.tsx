@@ -16,6 +16,8 @@ function authModeHumanLabel(mode: WebAuthMode): string {
       return "Code temporaire à usage unique";
     case "trusted_proxy":
       return "Authentification par passerelle frontale";
+    case "persistent_confined_ui":
+      return "Workspace persistant confiné par AI-Guard";
     case "none":
       return "Accès local sans authentification";
   }

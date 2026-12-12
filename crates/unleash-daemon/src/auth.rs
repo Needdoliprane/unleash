@@ -86,6 +86,7 @@ fn is_valid_attested_operator_actor(actor: &str) -> bool {
         .or_else(|| actor.strip_prefix("password:"))
         .or_else(|| actor.strip_prefix("otp:"))
         .or_else(|| actor.strip_prefix("proxy:"))
+        .or_else(|| actor.strip_prefix("aiguard:"))
     else {
         return false;
     };

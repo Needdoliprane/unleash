@@ -15,6 +15,7 @@ import { operatorUidFromDaemonStatus } from "./spaces/chat/chatViews";
 import { NavigationTargetContext, type NavigationTarget } from "./ipc/navigationTarget";
 import { CommandPalette } from "./components/CommandPalette";
 import { Icon } from "./components/Icons";
+import { PersistentWorkspaceBanner } from "./components/PersistentWorkspaceBanner";
 import { RemoteAuthGate } from "./components/RemoteAuthGate";
 import { Skeleton } from "./components/Skeleton";
 import { SpaceErrorBoundary } from "./components/SpaceErrorBoundary";
@@ -1018,12 +1019,17 @@ export function App({
     selectSpace("activity");
   }, [selectSpace]);
 
+  const persistentWorkspace = webAuthStatus?.persistent_workspace ?? null;
+  const allowLocalApiKeys = persistentWorkspace ? persistentWorkspace.allow_local_api_keys : true;
+
   const runtimeContextValue = useMemo<RuntimeContextValue>(
     () => ({
       runtimeMode: effectiveDemoMode ? "demo" : isAutoWebMode ? "web" : "tauri",
       remoteSession: webAuthStatus,
+      persistentWorkspace,
+      allowLocalApiKeys,
       hasNativeSecretChannel: Boolean(transport.completeNativeSecretImport),
-      hasAifmConfigured: false,
+      hasAifmConfigured: Boolean(persistentWorkspace?.c14_relay_configured),
       localOnlyEnforced: false,
       sseConnected: !transportDisconnectDetected && connectionState === "connected",
       openProviderWizard,
@@ -1034,6 +1040,7 @@ export function App({
       openTerminalActivity,
     }),
     [
+      allowLocalApiKeys,
       connectionState,
       effectiveDemoMode,
       isAutoWebMode,
@@ -1043,6 +1050,7 @@ export function App({
       openSecurityGuard,
       openTerminalActivity,
       openWorkflowWizard,
+      persistentWorkspace,
       transport.completeNativeSecretImport,
       transportDisconnectDetected,
       webAuthStatus,
@@ -1160,6 +1168,12 @@ export function App({
                 </>
               }
             />
+            {persistentWorkspace ? (
+              <PersistentWorkspaceBanner
+                workspace={persistentWorkspace}
+                connected={connectionState === "connected"}
+              />
+            ) : null}
             {effectiveDemoMode && (
               <div className="demo-mode-banner" role="note" data-testid="demo-mode-banner">
                 Mode démo — données synthétiques

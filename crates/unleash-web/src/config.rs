@@ -20,6 +20,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use unleash_platform::assert_not_under_claude;
 use url::Url;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::WebError;
@@ -81,6 +82,8 @@ pub enum AuthMode {
     Oidc,
     /// Identité déléguée par un reverse proxy appartenant à `trusted_proxies`.
     TrustedProxy,
+    /// Mode opt-in worker persistant confiné derrière la passerelle signée `ai-guard` (`Mandat 42`).
+    PersistentConfinedUi,
 }
 
 impl AuthMode {
@@ -93,6 +96,7 @@ impl AuthMode {
             Self::Password => "password",
             Self::Oidc => "oidc",
             Self::TrustedProxy => "trusted_proxy",
+            Self::PersistentConfinedUi => "persistent_confined_ui",
         }
     }
 }
@@ -113,8 +117,9 @@ impl FromStr for AuthMode {
             "password" => Ok(Self::Password),
             "oidc" => Ok(Self::Oidc),
             "trusted_proxy" => Ok(Self::TrustedProxy),
+            "persistent_confined_ui" => Ok(Self::PersistentConfinedUi),
             other => Err(WebError::Config(format!(
-                "auth_mode inconnu `{other}` (attendu : none, one_time_code, password, oidc, trusted_proxy)"
+                "auth_mode inconnu `{other}` (attendu : none, one_time_code, password, oidc, trusted_proxy, persistent_confined_ui)"
             ))),
         }
     }
@@ -138,6 +143,9 @@ pub struct WebConfig {
     /// Origine publique canonique (`https://hote[:port]`, obligatoire hors loopback).
     #[serde(default)]
     pub public_origin: Option<String>,
+    /// Préfixe inverse-proxy optionnel (ex. `/ui-proxy/workspaces/<uuid>`, sans `/` final).
+    #[serde(default)]
+    pub base_path: Option<String>,
     /// Répertoire des assets compilés `apps/gui-renderer/dist`.
     #[serde(default)]
     pub dist_dir: Option<PathBuf>,
@@ -181,6 +189,7 @@ impl Default for WebConfig {
         Self {
             listen_addr: default_listen_addr(),
             public_origin: None,
+            base_path: None,
             dist_dir: None,
             auth_mode: AuthMode::None,
             allow_unauthenticated_remote: false,
@@ -232,6 +241,9 @@ pub struct WebAuthConfig {
     /// Profil reverse proxy authentifiant (`[web.auth.trusted_proxy]`).
     #[serde(default)]
     pub trusted_proxy: Option<TrustedProxyConfig>,
+    /// Profil worker persistant confiné `ai-guard` (`[web.auth.persistent_confined_ui]`).
+    #[serde(default)]
+    pub persistent_confined_ui: Option<PersistentConfinedUiConfig>,
 }
 
 /// Configuration du profil OIDC (`[web.auth.oidc]`).
@@ -345,6 +357,58 @@ impl Default for TrustedProxyConfig {
     }
 }
 
+/// Durée maximale par défaut de dérive d'horloge acceptée pour `x-aiguard-auth-ts` (5 minutes).
+pub const DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Configuration du profil `persistent_confined_ui` (`Mandat 42` / `aifm.persistent-workspace.v1`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentConfinedUiConfig {
+    /// Identifiant UUID du workspace persistant épinglé au démarrage (`AIGUARD_WORKSPACE_ID`).
+    pub workspace_id: Uuid,
+    /// Identifiant UUID du tenant épinglé au démarrage (`AIGUARD_TENANT_ID`).
+    pub tenant_id: Uuid,
+    /// Identifiant principal du propriétaire exclusif autorisé (`AIGUARD_OWNER_PRINCIPAL_ID`).
+    pub owner_principal_id: String,
+    /// Fichier secret confiné (`0400`/`0600`) contenant la clé HMAC-SHA256 hexadécimale (`AIGUARD_PROXY_AUTH_KEY_FILE`).
+    pub proxy_auth_key_file: PathBuf,
+    /// Libellé humain optionnel du workspace affiché dans le bandeau UI.
+    #[serde(default)]
+    pub workspace_label: Option<String>,
+    /// URL de retour strictement `https://` vers Hector / AIFM (`UNLEASH_RETURN_URL`).
+    #[serde(default)]
+    pub return_url: Option<String>,
+    /// Profil modèle Relais LLM AIFM C14 actif (`UNLEASH_MODEL_PROFILE`).
+    #[serde(default)]
+    pub model_profile_id: Option<String>,
+    /// Indique que le relais LLM AIFM C14 Zero-Secret est configuré (`UNLEASH_C14_RELAY_URL`).
+    #[serde(default = "default_true")]
+    pub c14_relay_configured: bool,
+    /// Indique si la saisie de clés API locales est autorisée (toujours `false` par défaut en mode confiné).
+    #[serde(default)]
+    pub allow_local_api_keys: bool,
+    /// Fenêtre maximale d'écart d'horloge acceptée sur `x-aiguard-auth-ts` (`5..=3600`, défaut `300`).
+    #[serde(default = "default_aiguard_proxy_max_clock_skew_secs")]
+    pub max_clock_skew_secs: u64,
+}
+
+impl fmt::Debug for PersistentConfinedUiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentConfinedUiConfig")
+            .field("workspace_id", &self.workspace_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("owner_principal_id", &self.owner_principal_id)
+            .field("proxy_auth_key_file", &"<REDACTED_PATH>")
+            .field("workspace_label", &self.workspace_label)
+            .field("return_url", &self.return_url)
+            .field("model_profile_id", &self.model_profile_id)
+            .field("c14_relay_configured", &self.c14_relay_configured)
+            .field("allow_local_api_keys", &self.allow_local_api_keys)
+            .field("max_clock_skew_secs", &self.max_clock_skew_secs)
+            .finish()
+    }
+}
+
 /// Origine HTTP/HTTPS normalisée et validée (sans userinfo, chemin, query ni fragment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedOrigin {
@@ -440,6 +504,8 @@ pub struct ValidatedConfig {
     pub config: WebConfig,
     /// Origine publique normalisée lorsqu'elle est fournie.
     pub public_origin: Option<NormalizedOrigin>,
+    /// Préfixe de chemin inverse-proxy normalisé (ex. `/ui-proxy/workspaces/<uuid>`, sans `/` final).
+    pub base_path: Option<String>,
     /// Répertoire d'assets statiques résolu (si existant ou configuré explicitement).
     pub dist_dir: Option<PathBuf>,
     /// Indique si le serveur est exposé hors loopback ou configuré avec une origine publique distante.
@@ -454,6 +520,8 @@ pub struct ValidatedConfig {
     pub oidc_client_secret: Option<Zeroizing<String>>,
     /// Bundle CA PEM OIDC chargé si `auth_mode == AuthMode::Oidc` et `ca_cert_file` renseigné.
     pub oidc_ca_pem: Option<Vec<u8>>,
+    /// Clé HMAC-SHA256 `ai-guard` décodée (`>= 32` octets) si `auth_mode == AuthMode::PersistentConfinedUi`.
+    pub aiguard_proxy_hmac_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for ValidatedConfig {
@@ -461,6 +529,7 @@ impl fmt::Debug for ValidatedConfig {
         f.debug_struct("ValidatedConfig")
             .field("config", &self.config)
             .field("public_origin", &self.public_origin)
+            .field("base_path", &self.base_path)
             .field("dist_dir", &self.dist_dir)
             .field("remote_mode", &self.remote_mode)
             .field("https_required", &self.https_required)
@@ -474,6 +543,10 @@ impl fmt::Debug for ValidatedConfig {
                 &self.oidc_client_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("oidc_ca_configured", &self.oidc_ca_pem.is_some())
+            .field(
+                "aiguard_proxy_hmac_key",
+                &self.aiguard_proxy_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -518,14 +591,25 @@ impl WebConfig {
     ///
     /// # Errors
     /// Retourne [`WebError`] dès qu'une règle de sécurité, borne ou permission échoue.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validation séquentielle fail-closed complète de WebConfig (ADR-27 + Mandat 42)"
+    )]
     pub fn validate(self) -> Result<ValidatedConfig, WebError> {
         self.validate_no_claude_paths()?;
         self.validate_numeric_bounds()?;
 
         let is_loopback_bind = self.listen_addr.ip().is_loopback();
+        let is_persistent_confined = self.auth_mode == AuthMode::PersistentConfinedUi;
 
-        // 1. Validation de `public_origin` (obligatoire hors loopback ; HTTPS requis dès que
-        //    l'écoute ou l'origine est distante, sauf opt-in explicite `allow_insecure_http_remote`).
+        // 0. Validation du préfixe de chemin optionnel (`UNLEASH_WEB_BASE_PATH`).
+        let base_path = match &self.base_path {
+            Some(raw) => Some(validate_web_base_path(raw)?),
+            None => None,
+        };
+
+        // 1. Validation de `public_origin` (obligatoire hors loopback sauf en mode
+        //    `persistent_confined_ui` derrière la passerelle interne signée `ai-guard`).
         let public_origin = if let Some(raw) = &self.public_origin {
             let parsed = NormalizedOrigin::parse(raw, true)?;
             if !parsed.is_https()
@@ -539,7 +623,7 @@ impl WebConfig {
             }
             Some(parsed)
         } else {
-            if !is_loopback_bind {
+            if !is_loopback_bind && !is_persistent_confined {
                 return Err(WebError::Config(String::from(
                     "public_origin (https://...) est obligatoire lors d'une exposition hors loopback",
                 )));
@@ -547,7 +631,8 @@ impl WebConfig {
             None
         };
 
-        let remote_mode = !is_loopback_bind
+        let remote_mode = is_persistent_confined
+            || !is_loopback_bind
             || public_origin
                 .as_ref()
                 .is_some_and(|o| !is_loopback_host(&o.host));
@@ -559,19 +644,28 @@ impl WebConfig {
             )));
         }
 
-        // 3. Transport HTTPS requis en mode distant sauf opt-in explicite.
+        // 3. Transport HTTPS requis en mode distant sauf opt-in explicite ou liaison interne
+        //    confinée `persistent_confined_ui` (TLS externe terminé par `ai-guard`, auth HMAC).
         let has_https_transport = self.tls.is_some() || !self.trusted_proxies.is_empty();
-        if remote_mode && !has_https_transport && !self.allow_insecure_http_remote {
+        if remote_mode
+            && !is_persistent_confined
+            && !has_https_transport
+            && !self.allow_insecure_http_remote
+        {
             return Err(WebError::Config(String::from(
                 "exposition distante refusée sans [web.tls] ni trusted_proxies configurés (HTTPS obligatoire)",
             )));
         }
 
-        let https_required = (remote_mode && !self.allow_insecure_http_remote)
-            || self.tls.is_some()
-            || public_origin
-                .as_ref()
-                .is_some_and(|o| o.is_https() && !self.allow_insecure_http_remote);
+        let https_required = if is_persistent_confined {
+            self.tls.is_some()
+        } else {
+            (remote_mode && !self.allow_insecure_http_remote)
+                || self.tls.is_some()
+                || public_origin
+                    .as_ref()
+                    .is_some_and(|o| o.is_https() && !self.allow_insecure_http_remote)
+        };
 
         // 4. Politique `allow_web_secret_write_only` (HTTPS + auth forte OIDC ou Password uniquement).
         if self.allow_web_secret_write_only {
@@ -621,6 +715,7 @@ impl WebConfig {
         Ok(ValidatedConfig {
             config: self,
             public_origin,
+            base_path,
             dist_dir,
             remote_mode,
             https_required,
@@ -628,6 +723,7 @@ impl WebConfig {
             password_hash: auth_secrets.password_hash,
             oidc_client_secret: auth_secrets.oidc_client_secret,
             oidc_ca_pem: auth_secrets.oidc_ca_pem,
+            aiguard_proxy_hmac_key: auth_secrets.aiguard_proxy_hmac_key,
         })
     }
 
@@ -654,6 +750,9 @@ impl WebConfig {
             && let Some(ref out) = otp.output_file
         {
             assert_not_under_claude(out)?;
+        }
+        if let Some(ref pc) = self.auth.persistent_confined_ui {
+            assert_not_under_claude(&pc.proxy_auth_key_file)?;
         }
         Ok(())
     }
@@ -734,6 +833,7 @@ impl WebConfig {
             }
             AuthMode::Oidc => self.validate_oidc_auth(),
             AuthMode::TrustedProxy => self.validate_trusted_proxy_auth(),
+            AuthMode::PersistentConfinedUi => self.validate_persistent_confined_ui_auth(),
         }
     }
 
@@ -801,6 +901,61 @@ impl WebConfig {
         }
         Ok(LoadedAuthSecrets::default())
     }
+
+    fn validate_persistent_confined_ui_auth(&self) -> Result<LoadedAuthSecrets, WebError> {
+        let pc = self.auth.persistent_confined_ui.as_ref().ok_or_else(|| {
+            WebError::Config(String::from(
+                "auth_mode = \"persistent_confined_ui\" requiert la section [web.auth.persistent_confined_ui]",
+            ))
+        })?;
+        if pc.workspace_id.is_nil() {
+            return Err(WebError::Config(String::from(
+                "auth.persistent_confined_ui.workspace_id ne doit pas être nul",
+            )));
+        }
+        if pc.tenant_id.is_nil() {
+            return Err(WebError::Config(String::from(
+                "auth.persistent_confined_ui.tenant_id ne doit pas être nul",
+            )));
+        }
+        let owner = pc.owner_principal_id.trim();
+        if owner.is_empty()
+            || owner != pc.owner_principal_id
+            || owner.len() > 128
+            || owner.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(WebError::Config(String::from(
+                "auth.persistent_confined_ui.owner_principal_id invalide",
+            )));
+        }
+        if !(5..=3_600).contains(&pc.max_clock_skew_secs) {
+            return Err(WebError::Config(format!(
+                "auth.persistent_confined_ui.max_clock_skew_secs={} hors bornes (5..=3600)",
+                pc.max_clock_skew_secs
+            )));
+        }
+        if let Some(ref ret) = pc.return_url {
+            validate_https_return_url(ret)?;
+        }
+        let raw_hex = read_confined_secret_string(
+            &pc.proxy_auth_key_file,
+            "auth.persistent_confined_ui.proxy_auth_key_file",
+        )?;
+        let decoded = hex::decode(raw_hex.trim()).map_err(|_| WebError::SecretFile {
+            field: "auth.persistent_confined_ui.proxy_auth_key_file",
+            reason: String::from("clé HMAC hexadécimale invalide"),
+        })?;
+        if decoded.len() < 32 {
+            return Err(WebError::SecretFile {
+                field: "auth.persistent_confined_ui.proxy_auth_key_file",
+                reason: String::from("clé HMAC trop courte (attendu >= 32 octets / 64 hex)"),
+            });
+        }
+        Ok(LoadedAuthSecrets {
+            aiguard_proxy_hmac_key: Some(Zeroizing::new(decoded)),
+            ..LoadedAuthSecrets::default()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -808,6 +963,92 @@ struct LoadedAuthSecrets {
     password_hash: Option<Zeroizing<String>>,
     oidc_client_secret: Option<Zeroizing<String>>,
     oidc_ca_pem: Option<Vec<u8>>,
+    aiguard_proxy_hmac_key: Option<Zeroizing<Vec<u8>>>,
+}
+
+const fn default_aiguard_proxy_max_clock_skew_secs() -> u64 {
+    DEFAULT_AIGUARD_PROXY_MAX_CLOCK_SKEW_SECS
+}
+
+/// Valide et normalise un préfixe inverse-proxy (`UNLEASH_WEB_BASE_PATH`, ex. `/ui-proxy/workspaces/<uuid>`).
+///
+/// # Errors
+/// Retourne [`WebError::Config`] si le préfixe est malformé, contient une traversée ou des caractères interdits.
+pub fn validate_web_base_path(raw: &str) -> Result<String, WebError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Err(WebError::Config(String::from(
+            "base_path ne peut pas être vide ni réduit à `/` (omettre base_path pour la racine)",
+        )));
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if !normalized.starts_with('/')
+        || normalized.len() > 256
+        || normalized.contains("//")
+        || normalized.contains(['\\', '\0', '?', '#', '"', '\'', '<', '>'])
+        || normalized
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(WebError::Config(format!(
+            "base_path invalide `{trimmed}` (attendu /segment/... sans traversée ni caractères spéciaux)"
+        )));
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return Err(WebError::Config(format!(
+            "base_path `{trimmed}` contient une traversée ou un encodage interdit"
+        )));
+    }
+    if normalized
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(WebError::Config(format!(
+            "base_path `{trimmed}` contient un segment invalide"
+        )));
+    }
+    Ok(normalized.to_owned())
+}
+
+/// Valide strictement une URL de retour `UNLEASH_RETURN_URL` (`https://` uniquement, sans userinfo ni contrôle).
+///
+/// # Errors
+/// Retourne [`WebError::Config`] si le schéma n'est pas `https://` ou si l'URL est malformée.
+pub fn validate_https_return_url(raw: &str) -> Result<String, WebError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(WebError::Config(String::from(
+            "return_url invalide (vide, trop longue ou caractères interdits)",
+        )));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| WebError::Config(format!("return_url invalide `{trimmed}` : {err}")))?;
+    if parsed.scheme() != "https" {
+        return Err(WebError::Config(format!(
+            "return_url `{trimmed}` doit utiliser strictement https://"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WebError::Config(String::from(
+            "return_url ne doit jamais contenir d'identifiants (userinfo)",
+        )));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(WebError::Config(format!(
+            "return_url `{trimmed}` sans hôte valide"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn default_listen_addr() -> SocketAddr {
