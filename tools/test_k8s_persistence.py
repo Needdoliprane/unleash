@@ -66,6 +66,33 @@ class K8sPersistenceAndProbesTests(unittest.TestCase):
         # Piste 12: merged CA bundle preserves system CAs alongside OVPT CA.
         self.assertIn("ca-bundle.crt", text)
 
+        # Mandat 23 HA-Warm-Recovery hardening: explicit exemption annotations, selector label, preStop drain.
+        self.assertIn("app: unleash", text)
+        self.assertIn('ovpt.io/ha-tier: "HA-Warm-Recovery"', text)
+        self.assertIn("preStop:", text)
+        self.assertIn("terminationGracePeriodSeconds: 60", text)
+
+    def test_prod_ha_overlay_declares_active_web_and_lease_coordinator(self) -> None:
+        prod_dir = REPO_ROOT / "deploy" / "k8s" / "overlays" / "prod-ha"
+        web_yaml = (prod_dir / "deployment-web-ha.yaml").read_text(encoding="utf-8")
+        daemon_yaml = (prod_dir / "deployment-daemon-ha.yaml").read_text(encoding="utf-8")
+        pdb_yaml = (prod_dir / "pdb.yaml").read_text(encoding="utf-8")
+        rbac_yaml = (prod_dir / "rbac-lease.yaml").read_text(encoding="utf-8")
+        web_toml = (prod_dir / "unleash-web.toml").read_text(encoding="utf-8")
+
+        self.assertIn("replicas: 2", web_yaml)
+        self.assertIn("maxUnavailable: 0", web_yaml)
+        self.assertIn("topologySpreadConstraints:", web_yaml)
+        self.assertIn("preStop:", web_yaml)
+        self.assertIn("session_signing_key_file", web_toml)
+
+        self.assertIn("replicas: 2", daemon_yaml)
+        self.assertIn("topologySpreadConstraints:", daemon_yaml)
+        self.assertIn("UNLEASH_HA_LEASE_NAME", daemon_yaml)
+        self.assertIn("unleash-scheduler-leader", rbac_yaml)
+        self.assertIn("coordination.k8s.io", rbac_yaml)
+        self.assertIn("minAvailable: 1", pdb_yaml)
+
     def test_verify_k8s_unleash_checks_nfs_and_hard_kill_persistence(self) -> None:
         text = VERIFY_K8S_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("/var/lib/unleash-persist/current/COMPLETE.json", text)
