@@ -55,18 +55,27 @@ pub enum TempDirError {
     },
 }
 
-/// Crée un répertoire temporaire local sous `/tmp` (sur Unix) avec un chemin court
-/// compatible avec la limite macOS `SUN_LEN` (104 octets pour les sockets Unix).
+/// Crée un répertoire temporaire local sous `UNLEASH_TEST_TMPDIR` si défini, sinon `/tmp` sur Unix,
+/// avec un chemin compatible avec la limite macOS `SUN_LEN` (104 octets pour les sockets Unix).
 ///
 /// Le préfixe fourni est assaini (caractères ASCII alphanumériques, `-` et `_` uniquement)
 /// et borné à 16 caractères pour garantir une longueur finale maîtrisée, jamais sur SMB.
 ///
 /// # Errors
-/// - [`TempDirError::Io`] si la création ou la canonisation sous `/tmp` échoue.
+/// - [`TempDirError::Io`] si la création ou la canonisation du chemin échoue.
 /// - [`TempDirError::PathTooLong`] si le chemin brut ou canonique dépasse [`MAX_TEMP_DIR_PATH_BYTES`].
 /// - [`TempDirError::ForbiddenDocumentationPath`] si le chemin résolu touche `.claude/`.
 pub fn local_test_dir(prefix: &str) -> Result<TempDir, TempDirError> {
     let base = local_tmp_base();
+    if !base.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "racine temporaire non absolue",
+        )
+        .into());
+    }
+    validate_no_claude_component(&base)?;
+    validate_no_claude_component(&std::fs::canonicalize(&base)?)?;
     let sanitized = sanitize_prefix(prefix);
     let dir = Builder::new()
         .prefix(&sanitized)
@@ -132,6 +141,9 @@ pub(crate) fn validate_no_claude_component(path: &Path) -> Result<(), TempDirErr
 }
 
 fn local_tmp_base() -> PathBuf {
+    if let Some(base) = std::env::var_os("UNLEASH_TEST_TMPDIR") {
+        return PathBuf::from(base);
+    }
     #[cfg(unix)]
     {
         PathBuf::from("/tmp")
@@ -181,7 +193,7 @@ mod tests {
     fn test_local_test_dir_creates_short_path_under_tmp() {
         let dir = local_test_dir("my_very_long_prefix_exceeding_limits_123456789").unwrap();
         let raw = dir.path();
-        assert!(raw.starts_with("/tmp"));
+        assert!(raw.starts_with(local_tmp_base()));
         assert!(raw.as_os_str().len() <= MAX_TEMP_DIR_PATH_BYTES);
         let sock = socket_path_in(raw, "daemon.sock").unwrap();
         assert!(sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
