@@ -127,7 +127,9 @@ describe("WorkflowRunPanel Mandat Actif 11 Lot 3.3", () => {
 
     await screen.findByTestId("workflow-run-state");
     expect(screen.queryByText("Workers de replay actifs")).toBeNull();
-    expect(screen.getByText("Workers de replay observés").nextElementSibling?.textContent).toBe("3");
+    expect(screen.getByText("Workers de replay observés").nextElementSibling?.textContent).toBe(
+      "3",
+    );
   });
 
   it("reports all observed workers without labelling queued or ended workers active", async () => {

@@ -88,7 +88,9 @@ function runDetails(value: unknown, target: RunTarget | null) {
         ];
       })
     : [];
-  const replayWorkersCount = Array.isArray(fields.replay_workers) ? fields.replay_workers.length : 0;
+  const replayWorkersCount = Array.isArray(fields.replay_workers)
+    ? fields.replay_workers.length
+    : 0;
   const previewDigest =
     typeof fields.preview_digest === "string" && fields.preview_digest.length > 0
       ? fields.preview_digest

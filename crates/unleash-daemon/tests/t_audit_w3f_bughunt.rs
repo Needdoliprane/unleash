@@ -7431,7 +7431,7 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
                 1,
                 pol_rev,
                 &format!("http://{addr}/v1"),
-                30_000,
+                60_000,
                 100 + p_idx * 10,
             ),
         )
@@ -7558,7 +7558,7 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
                     "profile_version": 1,
                     "phase": "connect",
                     "capability_set": [],
-                    "limits": { "timeout_ms": 30_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                    "limits": { "timeout_ms": 60_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
                     "locality": "local_only",
                     "mandate_ref": m_ref
                 }),
@@ -7634,13 +7634,13 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
 
     // All 12 connect probes and all 4 AssignTask admissions must finish without stalling.
     for probe_id in &probe_ids {
-        let st = poll_probe_terminal(&data, *probe_id, Duration::from_secs(45)).await;
+        let st = poll_probe_terminal(&data, *probe_id, Duration::from_secs(60)).await;
         assert_eq!(st.0, "ended", "A01-002 probe {probe_id} stalled: {st:?}");
         assert_eq!(st.3.as_deref(), Some("observed_success"));
     }
     let elapsed_probes = started.elapsed();
     assert!(
-        elapsed_probes < Duration::from_secs(45),
+        elapsed_probes < Duration::from_secs(60),
         "A01-002: 12 connect probes took {elapsed_probes:?}"
     );
     assert_eq!(

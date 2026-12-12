@@ -1383,13 +1383,25 @@ it("T-F005-001 M16 — relit un aperçu périmé avant confirmation explicite", 
         return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
       case "op_get_run":
         expect(input).toEqual({ project_id: projectId, payload: { run_id: runId } });
-        return Promise.resolve(response({ ...prepared, revision, automation: { automation_version_id: "a", data_revision_id: "d", automation_mode: "replay" }, preview_digest: digest() }));
+        return Promise.resolve(
+          response({
+            ...prepared,
+            revision,
+            automation: {
+              automation_version_id: "a",
+              data_revision_id: "d",
+              automation_mode: "replay",
+            },
+            preview_digest: digest(),
+          }),
+        );
       case "op_start_run":
         attempts.push(input as GuiCommandInput);
         revision = 2;
         return Promise.reject(
           Object.assign(new Error("Révision périmée"), {
-            code: "ContractViolation", reason_code: "STALE_EVIDENCE",
+            code: "ContractViolation",
+            reason_code: "STALE_EVIDENCE",
             retry_class: "after_refresh",
           }),
         );
@@ -1417,7 +1429,9 @@ it("T-F005-001 M16 — relit un aperçu périmé avant confirmation explicite", 
 
 it("T-F005-001 M16 — un worker terminé ne figure pas comme actif", async () => {
   const transport = new FixtureTransport({
-    queries: { GetRun: response({ ...prepared, state: "succeeded", replay_workers: [{ state: "ended" }] }) },
+    queries: {
+      GetRun: response({ ...prepared, state: "succeeded", replay_workers: [{ state: "ended" }] }),
+    },
   });
   render(<WorkflowRunViewer transport={transport} projectId={projectId} runId={runId} />);
   await userEvent.setup().click(await screen.findByText("Informations techniques du run"));

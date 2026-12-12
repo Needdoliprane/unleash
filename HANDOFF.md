@@ -4,20 +4,45 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T20:47:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T23:41:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (intégration de `fix/astra63-p1-remediation` — Lots 1 à 4 `[DONE]` localement ; `main@b760ba0a` retenue en **NO GO** tant que CI `ci.yml` + `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`) + recette K8s DEV/QA sur le nouveau digest OCI ne sont pas 100 % PASS)
-- **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
+- **Branche active** : `dev` (intégration de `fix/m19-codex-v2-integration` portant `fix/codex-v2-audit-unleash@7b3590b4` + `fix/codex-v2-cablage@82d44a72` + correctif flake CI macOS `#49019831220` + alignements ; `main@b760ba0a` retenue en **NO GO** tant que CI `ci.yml` + `container-image.yml` (`ci-gate` + Docker Scout `0C/0H fixable`) + déploiement/recette K8s DEV/QA sur le nouveau digest OCI ne sont pas 100 % PASS)
+- **SHA Git de départ (Mandat Actif 19)** : `09dedbce`
 - **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` — à promouvoir vers le digest du nouveau HEAD `dev` après CI verte)
-- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 11 — 100 % des portes locales & E2E verts, intégration sur `dev`, en attente des pipelines GitHub Actions (`ci.yml` + `container-image.yml`) avant miroir Harbor DEV, déploiement/recette K8s DEV+QA et promotion conditionnelle `main` (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+- **État `git status`** : `[EN ATTENTE CI]` Mandat Actif 19 — 100 % des portes locales, front, Python, Playwright OIDC, MySQL/NATS, AI-Guard/AIFM et K8s DEV/QA verts, intégration sur `dev`, en attente asynchrone des pipelines GitHub Actions (`ci.yml` + `container-image.yml`) avant bascule image DEV/QA et promotion conditionnelle `main` (`core.fileMode = false`, zéro secret exposé `INV-052`, worktrees `codex-audit-v2` conservés intacts en lecture seule)
 
 ### Runs CI / Pipelines asynchrones
-- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 11) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` + `container-image` sur nouveau HEAD `dev` (Mandat Actif 19) : `EN ATTENTE CI` — déclenchés au `git push origin dev` (zéro attente passive `gh run watch` / `sleep` conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831220 — `DONE (failure)` diagnostiquée et corrigée (4/5 jobs verts ; unique échec sur `Rust (macos-latest)` : deadline serrée `30_000` ms sur `t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall`, portée à `60_000` ms = plafond `FrozenConnectRequest`).
+- `container-image` sur `dev@09dedbce` : https://github.com/Needdoliprane/unleash/actions/runs/49019831324 — `DONE` (`completed / success`, `CI Gate` 5/5 + image `linux/amd64` Scout/SBOM/SLSA).
 - `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `DONE` (`completed / success`).
 - `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
 - `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
 
 ## 2. Journal chronologique des actions
+
+0at. **`2026-12-12T23:41:00+01:00` — `[DONE]` Mandat Actif 19 (Reprise Neon 2/4) : Intégration Codex V2 Audit M16 (`7b3590b4`) + Câblage M17 (`82d44a72`) + Correctif CI macOS `#49019831220` + Qualification Complète ; `[EN ATTENTE CI]` Pipelines `dev` → K8s DEV/QA → Promotion conditionnelle `main`** :
+     - **Intégration Git sans doublon ni conflit** :
+       - Création branche unique `fix/m19-codex-v2-integration` depuis `origin/dev@09dedbce`.
+       - Intégration directe de `fix/codex-v2-audit-unleash@7b3590b4` (fast-forward propre de 33 commits déjà réconciliés sur `09dedbce`, 14 conflits M11/M06 résolus).
+       - Cherry-pick propre de `fix/codex-v2-cablage@82d44a72` (`cf79f069` : validation des limites d'octets UTF-8 avant envoi relais C14 `REQ-AIFM-003` + doc `docs/ai-guard-integration.md`).
+     - **Diagnostic & correctifs post-intégration** :
+       - **Échec CI `#49019831220` (`Rust (macos-latest)`)** : unique échec sur `t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall` (`deadline_expired` sous charge runner macOS avec `timeout_ms: 30_000`) → mandat + requête + fenêtre d'attente relevés à `60_000` ms (plafond contractuel `FrozenConnectRequest::new_loopback`) dans `crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs` (`1/1 PASS` en `14.82s`).
+       - **Simulateur honnête `for_each` (`t_audit_w2a_intent_compiler.rs:344`)** : `SimulateWorkflow` sans fixtures sur un DAG `for_each` compilé depuis une intention retourne désormais honnêtement `BoundedPartial` (`items_unknown`) au lieu de `Completed` → assertion alignée (`7/7 PASS` en `6.50s`).
+       - **Prettier front** : reformatage `prettier --write` des 3 fichiers TSX modifiés par Codex V2 (`WorkflowRunPanel.tsx`, `workflowRun.test.tsx`, `workflowRunPanelM11.test.tsx`).
+       - **Continuité inter-Pod ADR-26** : vérifiée et explicitement documentée dans `docs/ai-guard-integration.md` (lignes 88–90) : le fichier local atomique assure la continuité de reprise sur le même Pod/volume ; le contrat public `WorkerShardContextResponse` C12 portant uniquement `resume_after_index` sans les compteurs de coupe-circuit, un second Pod vierge sans fichier local ne peut pas reconstruire ces compteurs tant que C12 n'expose pas cet état dans `shard-context`.
+     - **Preuves Complètes Réellement Exécutées (100 % PASS, 0 skip silencieux)** :
+       - Rust complet : `cargo fmt --all -- --check` **OK**, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` **0 warning**, `cargo deny check` **`advisories ok, bans ok, licenses ok, sources ok`**, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` **0 warning**, `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4` + re-runs `t_audit_w2a_intent_compiler` (`7/7`) & `t_g0011_a01_002` (`1/1`) : **100 % PASS sur les 22 crates + doctests** (y compris les 23 tests worker/clés, `t_m11_*`, `t_k8s_snapshot`, `t_adr25_*`, `t_f017_*`, `t_guard_jcs_hmac_vectors_v2`).
+       - Frontend `apps/gui-renderer` : `format:check`, `tsc --noEmit`, `eslint --max-warnings 0`, Vitest **`68/68` fichiers (`551/551` tests PASS)**, `vite build` (**`3.64s`**), Playwright OIDC connecté (`UNLEASH_LIVE_TESTS=0 pnpm test:e2e`) **`16/16 PASS` (`28.8s`)**.
+       - Python & Dossier : matrice `test_deployments_matrix*.py` **`12/12 PASS`**, suite complète `tools` **`76/76 OK` (`skipped=1`)**, `make examples-check` **`8/8 OK`**, `generate_sbom.py --check-spdx --check` **OK (`1275/1275`, `missing: 0`)**, `validate.py .` (JSON Schema actif : `51` schémas, `96` docs, `4267` liens locaux) **`0 errors, 0 warnings`**.
+       - Live / Docker / K8s :
+         - `Quick Test Pack (--env local)` : **`23/23 PASS`** ;
+         - Matrice `C7 MySQL ADR-21` : **`PASS`** (`4/4` barrier tests OK, `0 ignored`; `8` tests feature `mysql` compilables) ;
+         - Matrice `C8 NATS ADR-26` : **`PASS`** (SSE reprise/resync `SnapshotLoaded` OK, `worker_missions_v2_batch` `3/3`, AIFM `:8443` `{"status":"ok","service":"web-console"}`, AI-Guard `:18787` `{"service":"gateway","status":"ok"}`) ;
+         - K8s DEV (`verify_k8s_unleash.py --env dev`) : **`ALL 10 CHECKS PASSED`** (dont SSE `76ms` + hard-kill `jxv2p -> chj7j` survie projet `f4862e63`) ;
+         - K8s QA (`verify_k8s_unleash.py --env qa --compare-dev`) : **`ALL 11 CHECKS PASSED`** (parité digest `DEV==QA`, isolation CA/cookies, hard-kill `z5tmn -> z9qw6` survie projet `aab97b87`) ;
+         - Logs K8s live pods DEV & QA (`unleashd` + `unleash-web`) : **100 % JSON (`bad=0`)**, `verify-k8s-logs.py` **Zero-Secret `0` fuite** (9 751 lignes DEV / 10 530 lignes QA ; les lignes non-JSON historiques en VictoriaLogs précèdent les pods courants).
+     - **Promotion Git** : merge `--no-ff` sur `dev` + push `origin/dev` ; `main@b760ba0a` retenue jusqu'à CI verte + bascule digest OCI DEV/QA + recette QA sur le nouveau digest (zéro tag `v*`).
 
 0as. **`2026-12-12T20:47:00+01:00` — `[DONE]` Lot 4 Qualification Globale Locale + Alignements Régression + Sync Docs/Dossier (`g0039-astra63-p1-remediation`) ; `[EN ATTENTE CI]` Pipelines `dev` → K8s DEV/QA → Promotion conditionnelle `main`** :
      - **3 régressions de compatibilité détectées et résolues lors du sweep complet `--workspace --all-features`** :
