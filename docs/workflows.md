@@ -67,3 +67,5 @@ Un nœud `fail` interrompt sa séquence simulée. La règle de jonction détermi
 Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worker et sa réservation sans compter de ligne fictive. Un curseur déjà avancé reste soumis aux contrôles de fin.
 
 « Workers de replay observés » inclut aussi les workers terminés. Le détail de chaque état reste dans la projection du run.
+
+Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
