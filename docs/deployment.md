@@ -46,3 +46,5 @@ make up-nats
 Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL. Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
 
 La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 vérifie aussi la présence des tests MySQL et le refus explicite du backend. Elle ne qualifie pas un serveur MySQL.
+
+Lors d’une sauvegarde ou restauration gérée, chaque objet est lu par blocs de 8 Kio. Sa taille et son SHA-256 sont vérifiés avant le renommage du fichier de destination.

@@ -2405,8 +2405,7 @@ pub(crate) fn execute_restore_backup(
     for entry in &val.manifest.included_objects {
         let src_obj = safe_artifact_path(&bkp_objs_dir, &entry.relative_path)?;
         let dst_obj = safe_artifact_path(&target_config.artifacts_dir, &entry.relative_path)?;
-        let obj_bytes = fs::read(&src_obj)?;
-        write_atomic_durable(&dst_obj, &obj_bytes, 0o600)?;
+        crate::backup::copy_verified_object(&src_obj, &dst_obj, entry)?;
     }
 
     let capsule_dst = safe_artifact_path(&target_config.artifacts_dir, &capsule_rel)?;
@@ -3114,4 +3113,25 @@ mod historical_manifest_tests {
                 .contains("limite")
         );
     }
+}
+
+#[test]
+fn t_f002_m16_restore_rechecks_contents_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source");
+    let dst = dir.path().join("object");
+    let bytes = vec![42u8; 100_000];
+    let entry = crate::backup::BackupObjectEntry {
+        object_hash: Sha256Digest::from_bytes(&bytes),
+        object_generation: 1,
+        relative_path: "object".into(),
+        byte_length: 100_000,
+    };
+    fs::write(&src, vec![0u8; 100_000]).unwrap();
+    fs::write(&dst, b"original").unwrap();
+    assert!(crate::backup::copy_verified_object(&src, &dst, &entry).is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"original");
+    fs::write(&src, &bytes).unwrap();
+    crate::backup::copy_verified_object(&src, &dst, &entry).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), bytes);
 }

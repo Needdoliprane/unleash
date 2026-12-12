@@ -333,6 +333,53 @@ fn inspect_backup_snapshot(snapshot_db: &Path) -> Result<SnapshotInspection, Sto
     })
 }
 
+pub(crate) fn copy_verified_object(
+    src: &Path,
+    dst: &Path,
+    entry: &BackupObjectEntry,
+) -> Result<(), StoreError> {
+    crate::fs_sync::write_atomic_with(dst, 0o600, |file| verify_object_stream(src, file, entry))
+}
+
+fn verify_object_stream(
+    src: &Path,
+    out: &mut impl Write,
+    entry: &BackupObjectEntry,
+) -> Result<(), StoreError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input = File::open(src)?;
+    let mut buffer = [0; 8192];
+    let mut hash = Sha256::new();
+    let mut len = 0u64;
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        len += n as u64;
+        if len > entry.byte_length {
+            break;
+        }
+        let chunk = buffer.split_at(n).0;
+        hash.update(chunk);
+        out.write_all(chunk)?;
+    }
+    if len != entry.byte_length {
+        return Err(StoreError::RestoreIncomplete(format!(
+            "taille objet divergente pour {}",
+            entry.relative_path
+        )));
+    }
+    if Sha256Digest::from_raw_bytes(hash.finalize().into()) != entry.object_hash {
+        return Err(StoreError::StorageCorrupt(format!(
+            "empreinte SHA-256 corrompue pour {}",
+            entry.relative_path
+        )));
+    }
+    Ok(())
+}
+
 fn copy_and_verify_backup_objects(
     artifacts_dir: &Path,
     backup_objects_dir: &Path,
@@ -349,22 +396,8 @@ fn copy_and_verify_backup_objects(
                 entry.relative_path
             )));
         }
-        let bytes = fs::read(&src)?;
-        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if actual_len != entry.byte_length {
-            return Err(StoreError::RestoreIncomplete(format!(
-                "taille objet divergente pour {} ({actual_len} vs {})",
-                entry.relative_path, entry.byte_length
-            )));
-        }
-        if Sha256Digest::from_bytes(&bytes) != entry.object_hash {
-            return Err(StoreError::StorageCorrupt(format!(
-                "empreinte SHA-256 corrompue pour {}",
-                entry.relative_path
-            )));
-        }
         let dst = safe_artifact_path(backup_objects_dir, &entry.relative_path)?;
-        write_atomic_durable(&dst, &bytes, 0o600)?;
+        copy_verified_object(&src, &dst, entry)?;
     }
     Ok(())
 }
@@ -1067,20 +1100,7 @@ pub(crate) fn validate_backup_dir(
                 entry.relative_path
             )));
         }
-        let bytes = fs::read(&obj_path)?;
-        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if len_u64 != entry.byte_length {
-            return Err(StoreError::RestoreIncomplete(format!(
-                "taille objet altérée dans la sauvegarde : {}",
-                entry.relative_path
-            )));
-        }
-        if Sha256Digest::from_bytes(&bytes) != entry.object_hash {
-            return Err(StoreError::StorageCorrupt(format!(
-                "empreinte SHA-256 altérée dans la sauvegarde : {}",
-                entry.relative_path
-            )));
-        }
+        verify_object_stream(&obj_path, &mut std::io::sink(), entry)?;
         verified_count += 1;
     }
 

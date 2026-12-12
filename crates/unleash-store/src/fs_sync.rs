@@ -203,6 +203,14 @@ pub(crate) fn open_private_file(
 /// # Errors
 /// Retourne [`StoreError::Io`] si la création, l'écriture, la synchronisation ou le renommage échoue.
 pub fn write_atomic_durable(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+    write_atomic_with(dest, mode, |file| Ok(file.write_all(bytes)?))
+}
+
+pub(crate) fn write_atomic_with(
+    dest: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let parent = dest.parent().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -222,8 +230,11 @@ pub fn write_atomic_durable(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), 
             .write(true)
             .open(&tmp_path)?;
         set_file_permissions(&tmp_file, mode)?;
-        tmp_file.write_all(bytes)?;
-        tmp_file.sync_all()?;
+        if let Err(err) = write(&mut tmp_file).and_then(|()| Ok(tmp_file.sync_all()?)) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
 
     fs::rename(&tmp_path, dest)?;
