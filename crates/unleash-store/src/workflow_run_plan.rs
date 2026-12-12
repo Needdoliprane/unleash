@@ -1547,6 +1547,7 @@ pub(crate) struct EntryMechanicalReplay {
     pub item_count: u64,
     pub has_for_each: bool,
     pub scope_ids: Vec<String>,
+    pub timeout_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1986,14 +1987,34 @@ impl RunPlan {
             None => (self.definition_hash, 0_u64),
         };
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
+        let timeout_seconds = min_action_timeout_seconds(body);
         Ok(EntryMechanicalReplay {
             node_id,
             data_digest,
             item_count,
             has_for_each,
             scope_ids,
+            timeout_seconds,
         })
     }
+}
+
+fn min_action_timeout_seconds(root: &Value) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("action")
+            && let Some(secs) = node
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+        {
+            best = Some(best.map_or(secs, |cur| cur.min(secs)));
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    best
 }
 
 fn ast_contains_task_node(root: &Value) -> bool {

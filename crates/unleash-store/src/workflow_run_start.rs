@@ -654,8 +654,12 @@ fn record_mechanical_start(
             now.as_i64(),
         ],
     )?;
+    let step_due = match mech.timeout_seconds {
+        Some(action_secs) => deadline(now, start.entry.max_duration_seconds.min(action_secs))?,
+        None => due,
+    };
     arm_timer(tx, config, id, None, "run_deadline", due)?;
-    arm_timer(tx, config, id, Some(step_id), "step_timeout", due)?;
+    arm_timer(tx, config, id, Some(step_id), "step_timeout", step_due)?;
     run_event(
         "NodeActivated",
         envelope,

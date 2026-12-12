@@ -473,8 +473,13 @@ impl UnleashStore {
                 ));
             }
             validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
-            tx_begin_replay_action(tx, &cfg, &daemon, now, &req)
-        })
+            if let Some(expired_err) =
+                tx_enforce_run_deadlines_or_expire(tx, &cfg, now, req.run_id)?
+            {
+                return Ok(Err(expired_err));
+            }
+            Ok(tx_begin_replay_action(tx, &cfg, &daemon, now, &req))
+        })?
     }
 
     /// Promeut atomiquement une action mécanique en `outcome_unknown` sous chemin critique (`Critical`)
@@ -615,6 +620,13 @@ impl UnleashStore {
         let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
+            if req.outcome_state == "observed_success"
+                && let Some(run_id) = lookup_worker_run_id_tx(tx, req.replay_worker_id)?
+                && let Some(expired_err) =
+                    tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)?
+            {
+                return Ok(Err(expired_err));
+            }
             if let Some((_, Some(handle))) = result.as_ref() {
                 tx_publish_owned_reference(
                     tx,
@@ -657,8 +669,12 @@ impl UnleashStore {
                     adv,
                 )?;
             }
-            Ok(last_cursor)
+            Ok(Ok(last_cursor))
         });
+        let outcome = match outcome {
+            Ok(inner) => inner,
+            Err(err) => Err(err),
+        };
         if outcome.is_err()
             && let Some(pin) = pin
         {
@@ -739,6 +755,13 @@ impl UnleashStore {
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, req.replay_worker_id, req.lease_id, req.fence)?;
+            if req.outcome_state == "observed_success"
+                && let Some(run_id) = lookup_worker_run_id_tx(tx, req.replay_worker_id)?
+                && let Some(expired_err) =
+                    tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)?
+            {
+                return Ok(Err(expired_err));
+            }
             let meta = tx_mark_replay_action_finished(
                 tx,
                 &cfg,
@@ -755,8 +778,8 @@ impl UnleashStore {
                     "step_id incoherent lors de la clôture d'action after_batch",
                 ));
             }
-            Ok(meta.cursor)
-        })
+            Ok(Ok(meta.cursor))
+        })?
     }
 
     /// Referme durablement `for_each_cursors` (`phase = 'body'`, `batch_start = next_index`)
@@ -965,12 +988,48 @@ impl UnleashStore {
         done: GuardTruth,
         detail: Option<&str>,
     ) -> Result<EventCursor, StoreError> {
+        self.complete_mechanical_replay_run_with_guard_options(
+            run_id,
+            replay_worker_id,
+            reservation_id,
+            lease_id,
+            fence,
+            done,
+            detail,
+            false,
+        )
+    }
+
+    /// Clôt durablement le corps d'un run mécanique en précisant si un `for_each` conditionnel
+    /// (`choice` / `repeat`) n'a jamais été activé par la branche exécutée.
+    ///
+    /// # Errors
+    /// Refuse la clôture si l'échéance est dépassée, si un curseur `for_each` activé ou inconditionnel
+    /// n'est pas achevé, ou si une action échoue/bloque.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Clôture atomique mécanique portant la garde finale évaluée et le mode for_each conditionnel"
+    )]
+    pub fn complete_mechanical_replay_run_with_guard_options(
+        &self,
+        run_id: RunId,
+        replay_worker_id: ReplayWorkerId,
+        reservation_id: ReservationId,
+        lease_id: LeaseId,
+        fence: Fence,
+        done: GuardTruth,
+        detail: Option<&str>,
+        allow_unactivated_for_each: bool,
+    ) -> Result<EventCursor, StoreError> {
         let cfg = self.config().clone();
         let detail_owned = detail.map(str::to_owned);
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
-            tx_complete_replay_run(
+            if let Some(expired_err) = tx_enforce_run_deadlines_or_expire(tx, &cfg, now, run_id)? {
+                return Ok(Err(expired_err));
+            }
+            Ok(tx_complete_replay_run(
                 tx,
                 &cfg,
                 &daemon,
@@ -982,8 +1041,9 @@ impl UnleashStore {
                 fence,
                 done,
                 detail_owned.as_deref(),
-            )
-        })
+                allow_unactivated_for_each,
+            ))
+        })?
     }
 
     /// Passe un run mécanique en échec (`failed`) ou blocage sur effet inconnu (`blocked`)
@@ -1155,19 +1215,70 @@ struct DueWorkflowTimerRow {
     project_id_str: String,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Expiration atomique des workflow_timers avec transition unique et libération des workers/baux"
-)]
+fn lookup_worker_run_id_tx(
+    tx: &Transaction<'_>,
+    replay_worker_id: ReplayWorkerId,
+) -> Result<Option<RunId>, StoreError> {
+    tx.query_row(
+        "SELECT run_id FROM replay_workers WHERE replay_worker_id = ?1",
+        [replay_worker_id.to_string()],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|s| s.parse::<RunId>().map_err(StoreError::from))
+    .transpose()
+}
+
+fn tx_enforce_run_deadlines_or_expire(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    run_id: RunId,
+) -> Result<Option<StoreError>, StoreError> {
+    let run_str = run_id.to_string();
+    let due_kind: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT timer_kind, due_at_ms
+             FROM workflow_timers
+             WHERE run_id = ?1 AND state = 'armed' AND due_at_ms <= ?2
+             ORDER BY due_at_ms ASC, timer_id ASC LIMIT 1",
+            params![run_str, now.as_i64()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((timer_kind, due_at_ms)) = due_kind else {
+        return Ok(None);
+    };
+    let _ = tx_expire_due_workflow_timers_inner(tx, cfg, now, Some(run_id))?;
+    Ok(Some(invalid(&format!(
+        "échéance `{timer_kind}` dépassée (due_at_ms={due_at_ms}, now_ms={})",
+        now.as_i64()
+    ))))
+}
+
 fn tx_expire_due_workflow_timers(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
     now: TimestampMs,
 ) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
+    tx_expire_due_workflow_timers_inner(tx, cfg, now, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Expiration atomique des workflow_timers avec transition unique et libération des workers/baux"
+)]
+fn tx_expire_due_workflow_timers_inner(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    only_run_id: Option<RunId>,
+) -> Result<Vec<(RunId, EventCursor)>, StoreError> {
     let daemon = read_daemon_state_conn(tx)?;
     if daemon.mode != DaemonMode::Ready {
         return Ok(Vec::new());
     }
+    let only_run_str = only_run_id.map(|id| id.to_string());
     let due_rows: Vec<DueWorkflowTimerRow> = {
         let mut stmt = tx.prepare(
             "SELECT t.timer_id, t.run_id, t.timer_kind, t.due_at_ms,
@@ -1180,9 +1291,10 @@ fn tx_expire_due_workflow_timers(
              WHERE t.state = 'armed'
                AND t.due_at_ms <= ?1
                AND r.state IN ('running', 'blocked')
+               AND (?2 IS NULL OR t.run_id = ?2)
              ORDER BY t.due_at_ms ASC, t.timer_id ASC",
         )?;
-        let rows = stmt.query_map([now.as_i64()], |r| {
+        let rows = stmt.query_map(params![now.as_i64(), only_run_str], |r| {
             Ok(DueWorkflowTimerRow {
                 timer_id: r.get(0)?,
                 run_id_str: r.get(1)?,
@@ -1238,7 +1350,7 @@ fn tx_expire_due_workflow_timers(
                   AND rl.owner_id = rw.replay_worker_id
                   AND rl.state IN ('held', 'suspect', 'reconciling')
                  WHERE rw.run_id = ?1
-                   AND rw.state IN ('queued', 'admitted', 'running', 'draining')",
+                   AND rw.state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable')",
             )?;
             let wrows =
                 wstmt.query_map([&due.run_id_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -1247,7 +1359,7 @@ fn tx_expire_due_workflow_timers(
         let worker_target = if activities_closed {
             "failed"
         } else {
-            "checkpointed"
+            "reconciling"
         };
         for (worker_id_str, res_opt, lease_opt) in active_workers {
             tx.execute(
@@ -3796,13 +3908,21 @@ fn tx_complete_replay_run(
     fence: Fence,
     done: GuardTruth,
     detail: Option<&str>,
+    allow_unactivated_for_each: bool,
 ) -> Result<EventCursor, StoreError> {
     let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
     let run_str = run_id.to_string();
     let worker_str = replay_worker_id.to_string();
     let cur_run_state = parse_run_state(&row.run_state)?;
     let target_run_state = transition_run(cur_run_state, RunEvent::BodyClosed { done })?;
-    tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
+    tx_verify_complete_replay_preconditions(
+        tx,
+        cfg,
+        &run_str,
+        &row.step_id,
+        &row.def_hash,
+        allow_unactivated_for_each,
+    )?;
 
     let next_worker_rev =
         Revision::new(u64::try_from(row.worker_rev).unwrap_or(0).saturating_add(1));
@@ -4613,10 +4733,42 @@ fn read_replay_actions_conn(
         .collect()
 }
 
+fn has_unconditional_for_each(node: &Value) -> bool {
+    match node.get("kind").and_then(Value::as_str) {
+        Some("for_each") => true,
+        Some("sequence") => node
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().any(has_unconditional_for_each)),
+        Some("parallel") => node
+            .get("branches")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(has_unconditional_for_each)),
+        _ => false,
+    }
+}
+
+fn for_each_is_conditionally_gated_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    def_hash_str: &str,
+) -> Result<bool, StoreError> {
+    let def_hash = parse_hash(def_hash_str)?;
+    let def_bytes = read_verified_object_bytes_conn(tx, cfg, def_hash)?;
+    let workflow: Value = serde_json::from_slice(&def_bytes)?;
+    let Some(body) = workflow.get("body") else {
+        return Ok(false);
+    };
+    Ok(!has_unconditional_for_each(body))
+}
+
 fn tx_verify_complete_replay_preconditions(
     tx: &Transaction<'_>,
+    cfg: &StoreConfig,
     run_str: &str,
     step_id: &str,
+    def_hash_str: &str,
+    allow_unactivated_for_each: bool,
 ) -> Result<(), StoreError> {
     if let Some((item_count, next_index, batch_start, phase)) = tx
         .query_row(
@@ -4635,9 +4787,16 @@ fn tx_verify_complete_replay_preconditions(
         .optional()?
         && (next_index != item_count || batch_start != item_count || phase != "body")
     {
-        return Err(invalid(
-            "clôture du run refusée : le curseur for_each n'est pas terminé",
-        ));
+        let unactivated_conditional = allow_unactivated_for_each
+            && next_index == 0
+            && batch_start == 0
+            && phase == "body"
+            && for_each_is_conditionally_gated_tx(tx, cfg, def_hash_str)?;
+        if !unactivated_conditional {
+            return Err(invalid(
+                "clôture du run refusée : le curseur for_each n'est pas terminé",
+            ));
+        }
     }
     let bad_actions: bool = tx.query_row(
         "SELECT EXISTS(

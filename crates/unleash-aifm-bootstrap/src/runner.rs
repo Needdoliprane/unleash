@@ -2848,9 +2848,88 @@ pub async fn run_worker_resume_with_options(
     }
 
     let _resume_lock = acquire_lock_blocking(&resume_journal_path).await?;
-    if let Some(prev) =
+    if let Some(mut prev) =
         load_resume_dispatch_state(&resume_journal_path, cfg.mission_id(), cfg.attempt_id())?
     {
+        if matches!(
+            prev.stage,
+            ResumeDispatchStage::Executed | ResumeDispatchStage::NotExecuted
+        ) && !prev.report_published
+        {
+            let claim_id = prev.claim_id.as_deref().unwrap_or(prev.pod_uid.as_str());
+            let done_seq = prev.done_event_seq.unwrap_or(2);
+            let done_step_id = prev
+                .done_step_id
+                .clone()
+                .unwrap_or_else(|| String::from("tool_proxy_execute"));
+            let (event_kind, status_str, progress_pct, steps_completed, external_effects_executed) =
+                match prev.stage {
+                    ResumeDispatchStage::Executed => (
+                        WorkerEventKind::RunCompleted,
+                        "executed",
+                        100_u8,
+                        1_u64,
+                        1_u64,
+                    ),
+                    _ => (
+                        WorkerEventKind::RunFailed,
+                        "not_executed",
+                        0_u8,
+                        0_u64,
+                        0_u64,
+                    ),
+                };
+            let done_event = WorkerEventRequest::new(
+                cfg.mission_id(),
+                cfg.attempt_id(),
+                done_seq,
+                event_kind,
+                done_step_id,
+                String::from(status_str),
+                progress_pct,
+                None,
+                Some(counters_map(&[
+                    ("steps_completed", steps_completed),
+                    ("steps_total", 1),
+                    ("llm_calls", 0),
+                    ("artifacts_deposited", 0),
+                    ("tool_calls", external_effects_executed),
+                ])),
+            )?;
+            let ev2_idem = derive_v2_idempotency_key(
+                "event",
+                cfg.mission_id(),
+                cfg.attempt_id(),
+                &[claim_id.as_bytes(), &done_seq.to_be_bytes()],
+            );
+            let _ev2 = pre_http_client
+                .publish_event(&ev2_idem, &done_event)
+                .await?;
+            prev.report_published = true;
+            save_resume_dispatch_state(&resume_journal_path, &prev)?;
+            return Ok(WorkerResumeOutcome {
+                schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
+                status: String::from(status_str),
+                mission_id: cfg.mission_id(),
+                attempt_id: cfg.attempt_id(),
+                pod_uid: prev.pod_uid,
+                claim_start: None,
+                checkpoint_state: CheckpointState::WaitingHumanApproval,
+                checkpoint_digest: prev.checkpoint_digest,
+                approval_request_id: prev.approval_request_id,
+                approval_resolution: None,
+                action_id: prev.action_id.and_then(|s| Uuid::parse_str(&s).ok()),
+                action_canonical_digest: prev.action_canonical_digest,
+                connector_id: prev.connector_id,
+                external_effects_executed,
+                outcome: prev.outcome,
+                execution_id: prev.execution_id,
+                replayed: prev.replayed,
+                reconcilable: prev.reconcilable,
+                summary: prev.summary,
+                rejection_code: prev.rejection_code,
+            });
+        }
         return Err(BootstrapError::UncertainStartState {
             stage: prev.stage.as_str().to_owned(),
             reason: String::from(
@@ -2931,6 +3010,11 @@ pub async fn run_worker_resume_with_options(
                 replayed: None,
                 reconcilable: None,
                 rejection_code: Some(code.clone()),
+                claim_id: None,
+                done_event_seq: None,
+                done_step_id: None,
+                summary: None,
+                report_published: true,
             };
             save_resume_dispatch_state(&resume_journal_path, &terminal_journal)?;
 
@@ -3209,6 +3293,11 @@ pub async fn run_worker_resume_with_options(
     );
     let _ev1 = http_client.publish_event(&ev1_idem, &resumed_event).await?;
 
+    let done_step_id = blob
+        .step_id
+        .clone()
+        .unwrap_or_else(|| String::from("tool_proxy_execute"));
+
     // Écrire le marqueur Dispatching AVANT tout envoi réseau vers Tool Proxy C15 (at-most-once strict).
     let mut dispatch_state = PersistedResumeDispatchState {
         schema_version: String::from(SCHEMA_RESUME_JOURNAL_V2),
@@ -3230,6 +3319,11 @@ pub async fn run_worker_resume_with_options(
         replayed: None,
         reconcilable: None,
         rejection_code: None,
+        claim_id: Some(claim_start.claim_id.to_string()),
+        done_event_seq: Some(done_seq),
+        done_step_id: Some(done_step_id.clone()),
+        summary: None,
+        report_published: false,
     };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
@@ -3269,42 +3363,55 @@ pub async fn run_worker_resume_with_options(
     dispatch_state.execution_id = Some(proxy_resp.execution_id.clone());
     dispatch_state.replayed = Some(proxy_resp.replayed);
     dispatch_state.reconcilable = Some(proxy_resp.reconcilable);
+    dispatch_state.summary = Some(proxy_resp.summary.clone());
 
-    let (status_str, external_effects_executed) = match proxy_resp.outcome {
-        ToolExecutionOutcome::Unknown => {
-            dispatch_state.stage = ResumeDispatchStage::Unknown;
-            save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
-            return Err(BootstrapError::UncertainStartState {
-                stage: ResumeDispatchStage::Unknown.as_str().to_owned(),
-                reason: format!(
-                    "Tool Proxy C15 retourne outcome=UNKNOWN (execution_id={}, reconcilable={}) ; jamais considéré comme succès ni réessayé (INV-035)",
-                    proxy_resp.execution_id, proxy_resp.reconcilable
-                ),
-            });
-        }
-        ToolExecutionOutcome::Executed => {
-            dispatch_state.stage = ResumeDispatchStage::Executed;
-            ("executed", 1_u64)
-        }
-        ToolExecutionOutcome::NotExecuted => {
-            dispatch_state.stage = ResumeDispatchStage::NotExecuted;
-            ("not_executed", 0_u64)
-        }
-    };
+    let (done_kind, status_str, progress_pct, steps_completed, external_effects_executed) =
+        match proxy_resp.outcome {
+            ToolExecutionOutcome::Unknown => {
+                dispatch_state.stage = ResumeDispatchStage::Unknown;
+                save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
+                return Err(BootstrapError::UncertainStartState {
+                    stage: ResumeDispatchStage::Unknown.as_str().to_owned(),
+                    reason: format!(
+                        "Tool Proxy C15 retourne outcome=UNKNOWN (execution_id={}, reconcilable={}) ; jamais considéré comme succès ni réessayé (INV-035)",
+                        proxy_resp.execution_id, proxy_resp.reconcilable
+                    ),
+                });
+            }
+            ToolExecutionOutcome::Executed => {
+                dispatch_state.stage = ResumeDispatchStage::Executed;
+                (
+                    WorkerEventKind::RunCompleted,
+                    "executed",
+                    100_u8,
+                    1_u64,
+                    1_u64,
+                )
+            }
+            ToolExecutionOutcome::NotExecuted => {
+                dispatch_state.stage = ResumeDispatchStage::NotExecuted;
+                (
+                    WorkerEventKind::RunFailed,
+                    "not_executed",
+                    0_u8,
+                    0_u64,
+                    0_u64,
+                )
+            }
+        };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
     let done_event = WorkerEventRequest::new(
         claim_start.mission_id,
         claim_start.attempt_id,
         done_seq,
-        WorkerEventKind::RunCompleted,
-        blob.step_id
-            .unwrap_or_else(|| String::from("tool_proxy_execute")),
+        done_kind,
+        done_step_id,
         String::from(status_str),
-        100,
+        progress_pct,
         None,
         Some(counters_map(&[
-            ("steps_completed", 1),
+            ("steps_completed", steps_completed),
             ("steps_total", 1),
             ("llm_calls", 0),
             ("artifacts_deposited", 0),
@@ -3318,6 +3425,8 @@ pub async fn run_worker_resume_with_options(
         &[claim_start.claim_id.as_bytes(), &done_seq.to_be_bytes()],
     );
     let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
+    dispatch_state.report_published = true;
+    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
     Ok(WorkerResumeOutcome {
         schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),

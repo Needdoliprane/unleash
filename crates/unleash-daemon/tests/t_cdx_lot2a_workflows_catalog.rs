@@ -674,7 +674,7 @@ async fn t_cdx_unl_025_015_023_publication_only_preview_digest_and_for_each_inpu
             "contract_profile": { "id": "workflow.contract.acquire", "version": 1 },
             "scope_key": "selected.exports",
             "inputs": {},
-            "timeout_seconds": 5,
+            "timeout_seconds": 30,
             "max_attempts": 1,
             "retry_policy": "never"
         },
@@ -1095,7 +1095,7 @@ async fn t_cdx_unl_013_armed_workflow_timer_expires_deterministically() {
             "contract_profile": { "id": "demo.contract.observe", "version": 1 },
             "scope_key": "selected.exports",
             "inputs": {},
-            "timeout_seconds": 5,
+            "timeout_seconds": 30,
             "max_attempts": 1,
             "retry_policy": "never"
         },

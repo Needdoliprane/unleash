@@ -84,6 +84,81 @@ def _load_module(name: str, path: Path):
 
 
 class ContainerHardeningTests(unittest.TestCase):
+    def test_snapshot_witness_requires_replacement_and_same_project(self) -> None:
+        import io
+        import json
+        import uuid
+        from unittest.mock import patch
+
+        verifier = _load_module("verify_k8s", REPO_ROOT / "tools/e2e/verify_k8s_unleash.py")
+        project, pod_id = str(uuid.uuid4()), str(uuid.uuid4())
+        pod = {
+            "metadata": {"name": "unleash-a", "uid": pod_id},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "initContainerStatuses": [
+                    {
+                        "name": "init-unleashd-dirs",
+                        "state": {"terminated": {"exitCode": 0}},
+                    }
+                ],
+            },
+        }
+        state = {
+            "stream_id": str(uuid.uuid4()),
+            "authority_generation": str(uuid.uuid4()),
+        }
+        result = {"project_id": project, "name": "witness", "created_at_ms": 1}
+        probe_result = 0
+
+        def kubectl(_root, _env, *args, **kwargs):
+            if args[-1] == "status":
+                data = state
+            elif args[-3:] == ("project", "show", project):
+                data = {"result": result, "watermark": {"stream_id": state["stream_id"]}}
+            else:
+                cmd_str = " ".join(args)
+                self.assertIn("/var/lib/unleash-persist/current/unleash-authority.db", cmd_str)
+                self.assertIn("/var/lib/unleash-persist/data/db.sqlite", cmd_str)
+                return subprocess.CompletedProcess(args, probe_result, "")
+            return subprocess.CompletedProcess(args, 0, json.dumps(data))
+
+        argv = ["--env", "dev", "--snapshot-project", project]
+        with (
+            patch.object(verifier, "get_active_unleash_pod", return_value=pod),
+            patch.object(verifier, "kubectl", side_effect=kubectl),
+            patch.object(verifier, "load_handoff_in_memory", side_effect=AssertionError),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            self.assertEqual(verifier.main(argv), 0)
+            receipt = json.loads(stdout.getvalue())
+            after = [*argv, "--after-pod-loss", receipt["pod_uid"], receipt["digest"]]
+            with self.assertRaisesRegex(RuntimeError, "UID"):
+                verifier.main(after)
+            pod["metadata"]["uid"] = str(uuid.uuid4())
+            self.assertEqual(verifier.main(after), 0)
+            for record, field in [
+                (state, "authority_generation"),
+                (state, "stream_id"),
+                (result, "name"),
+            ]:
+                with (
+                    self.subTest(field=field),
+                    patch.dict(record, {field: str(uuid.uuid4())}),
+                    self.assertRaisesRegex(RuntimeError, "witness"),
+                ):
+                    verifier.main(after)
+            probe_result = 1
+            with (
+                patch.object(verifier.time, "monotonic", side_effect=[0, 76]),
+                self.assertRaisesRegex(RuntimeError, "NFS"),
+            ):
+                verifier.main(after)
+            pod["status"]["initContainerStatuses"] = []
+            with self.assertRaisesRegex(RuntimeError, "init"):
+                verifier.main(after)
+
     def test_k8s_dockerfile_pinned_debian_trixie_minimal_runtime(self) -> None:
         text = DOCKERFILE_PATH.read_text(encoding="utf-8")
         from_lines = [

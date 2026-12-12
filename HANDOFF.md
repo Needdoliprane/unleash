@@ -4,16 +4,41 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T18:00:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T18:59:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (prête pour promotion fast-forward `dev` → `main`, zéro tag `v*`)
-- **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git de l'image OCI qualifiée** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
-- **État `git status`** : Clôture intégrale Mandat 58 (Lots 1–4 + CI `ci.yml` & `container-image.yml` 100 % verts + Docker Scout `0C/0H fixable` + K8s DEV & QA E2E 100 % PASS, `core.fileMode = false`, zéro secret exposé `INV-052`)
+- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, inclut `db2cdc22` ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
+- **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
+- **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
+- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lot 1 `[DONE]` (prêt au commit), démarrage Lot 2 (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+
+### Runs CI / Pipelines asynchrones
+- `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `EN ATTENTE CI` (polling passif stoppé conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
+- `ci` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810913 — `DONE` (`5/5 success`).
+- `container-image` sur `dev@db2cdc22` : https://github.com/Needdoliprane/unleash/actions/runs/48993810914 — `DONE` (`6/6 success`, Docker Scout `0C/0H fixable`).
 
 ## 2. Journal chronologique des actions
 
-0an. **`2026-12-12T18:00:00+01:00` — `[DONE]` Clôture complète Mandat 58 (`g0038-consolidated-claude-codex`) — CI GitHub Actions (`ci.yml` + `container-image.yml` bloquée par `ci-gate`), Docker Scout `0C / 0H fixable`, Miroir Harbor DEV & Qualification E2E K8s DEV + QA 100 % PASS ; Promotion `dev` → `main`** :
+0ap. **`2026-12-12T18:59:00+01:00` — `[DONE]` Lot 1 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 2 (Simulateur/Moteur AST, Qualification, CSV/Pinning/Digest, Circuit-Breaker ADR-26)** :
+     - **Lot 1.1 — Monotonie atomique sauvegardes + restauration streaming `< 128 MiB` + reprise idempotente + témoin K8s NFS (`cf673da0`)** :
+       - `crates/unleash-store/src/{backup.rs,persist_sync.rs}`, `crates/unleash-daemon/src/main.rs`, `tools/e2e/verify_k8s_unleash.py`, `tools/test_container_hardening.py` : verrou exclusif `.publish.lock`, `ensure_monotonic_snapshot` (refus `StaleFence` si `(daemon_epoch, last_event_sequence)` régresse ou lignée diverge), copie streaming sans `fs::read` sur les objets (`160 MiB < 128 MiB` RSS prouvé), reprise idempotente de `restore_snapshot`, drapeaux `--snapshot-project` / `--after-pod-loss` compatibles `--persist-sync-dir` et `--snapshot-dir`.
+       - Preuves exécutées : `cargo test --locked -p unleash-daemon --test t_k8s_snapshot` (**`3/3 PASS`**), `python3 -B -m unittest tools/test_container_hardening.py -v` (**`12/12 OK`**).
+     - **Lot 1.2 — Expiration transactionnelle des échéances & timeouts individuels d'action** :
+       - `crates/unleash-store/src/{workflow_run_plan.rs,workflow_run_start.rs,mechanical_replay.rs}` : `step_timeout` armé à `min(run_deadline, action_timeout)`, contrôle transactionnel `tx_enforce_run_deadlines_or_expire` dans `begin_mechanical_replay_action`, `finish_mechanical_item_action_result`, `finish_mechanical_after_batch_action` et `complete_mechanical_replay_run_with_guard_options`, correction état worker `'reconciling'` (ex-`'checkpointed'` invalide en `CHECK` SQLite) lors d'une expiration avec action en vol.
+       - Preuves exécutées : `t_m11_1_2_transactional_run_deadline_999_ok_1000_and_1001_rejected` (**PASS**), `t_m11_1_2_action_timeout_5000ms_in_60000ms_run_armed_at_5000ms_and_expires_at_5001ms` (**PASS**), `t_cdx_lot2a_workflows_catalog` (**`3/3 PASS`**).
+     - **Lot 1.3 — Clôture rejeu & libération réservations sur `for_each` non sélectionné + propagation `/input/<champ>`** :
+       - `crates/unleash-harness/src/engine/automation/replay.rs` (`execute_mechanical_replay_with_inputs` lisant `CreateRun.inputs` dans `/input/...`), `crates/unleash-store/src/mechanical_replay.rs` (`allow_unactivated_for_each` uniquement si `for_each` est conditionnellement gardé), `crates/unleash-daemon/src/ipc/workflows_auto/replay_driver.rs` (`for_each_entered` suivi + échec `complete_run_and_notify` libérant explicitement worker/bail/réservation).
+       - Preuve exécutée : `t_m11_1_3_choice_for_each_both_selected_and_unselected_close_and_release_worker` (**PASS** : branches `direct` et `loop` en `succeeded`, worker `ended`, `0` réservation retenue).
+     - **Lot 1.4 — Cohérence Worker AIFM (`NotExecuted -> RunFailed`, récupération rapport manquant après `Stage::Executed`, v1.2 `forbidden`)** :
+       - `crates/unleash-aifm-bootstrap/src/{journal.rs,runner.rs}`, `crates/unleash-cli/tests/worker_v2_cli.rs` : `NotExecuted` émet `RunFailed` (`status=not_executed`, `progress_percent=0`, `tool_calls=0`), journalisation `report_published` permettant la republication idempotente du seul événement terminal manquant avec `0` nouvel appel Tool Proxy, `worker_v2_cli.rs` aligné sur `model_policy: "forbidden"`.
+       - Preuves exécutées : `worker_missions_v2` (**`13/13 PASS`** dont `t_m11_1_4_not_executed_emits_run_failed_and_stage_executed_recovers_missing_report`), `worker_v2_cli` (**`1/1 PASS`**).
+     - **Enchaînement** : Démarrage immédiat du **Lot 2** (`[EN COURS]`).
+
+0ao. **`2026-12-12T18:22:00+01:00` — `[DONE]` Initialisation Mandat Actif 11 (`g0039-astra63-p1-remediation`)** :
+     - Promotion `dev` → `main` suspendue (**NO GO** confirmé sur `db2cdc22` par la campagne 62 tests Astra 6.3).
+     - Branche dédiée `fix/astra63-p1-remediation` créée depuis `dev@dabd18a3` ; worktree de référence `/Volumes/Home/MacStudioData/tmp/codex-astra-63/wt-unleash` conservé intact en lecture seule.
+     - Démarrage Lot 1 en TDD RED → GREEN + portage sélectif `1a3d3994` / `e89dde3f` / `cf673da0`.
+
+0an. **`2026-12-12T18:00:00+01:00` — `[DONE]` Clôture complète Mandat 58 (`g0038-consolidated-claude-codex`) — CI GitHub Actions (`ci.yml` + `container-image.yml` bloquée par `ci-gate`), Docker Scout `0C / 0H fixable`, Miroir Harbor DEV & Qualification E2E K8s DEV + QA 100 % PASS ; Promotion `dev` → `main` retenue sur ouverture Mandat Actif 11** :
      - **Intégration `dev` & fix flake CI macOS** :
        - Lot 4 committé (`6e9a2f4c`) et mergé dans `dev` (`b1639953`), branche locale `fix/consolidated-claude-codex` supprimée.
        - Sur `b1639953`, `ci` ([run `48989191611`](https://github.com/Needdoliprane/unleash/actions/runs/48989191611)) a passé **5/5 `success`**, tandis que `container-image` ([run `48989191624`](https://github.com/Needdoliprane/unleash/actions/runs/48989191624)) a prouvé le blocage effectif de `ci-gate` sur un flake de deadline `2000ms` dans `provider_service_evaluation::tests::nominal_generation_adopts_owned_listener` sur runner macOS chargé.
