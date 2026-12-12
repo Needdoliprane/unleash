@@ -4,12 +4,12 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T18:59:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T19:34:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, inclut `db2cdc22` ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
+- **Branche active** : `fix/astra63-p1-remediation` (créée depuis `dev@dabd18a3`, Lot 1 committé `01d67814`, Lot 2 prêt au commit ; `main@b760ba0a` retenue en **NO GO** tant que Mandat Actif 11 non clôturé)
 - **SHA Git de départ (`g0039-astra63-p1-remediation`)** : `dabd18a3`
 - **SHA Git de l'image OCI déployée (Mandat 58)** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
-- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lot 1 `[DONE]` (prêt au commit), démarrage Lot 2 (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
+- **État `git status`** : `[EN COURS]` Mandat Actif 11 — Lot 1 `[DONE]` (`01d67814`), Lot 2 `[DONE]`, démarrage Lot 3 (`core.fileMode = false`, zéro secret exposé `INV-052`, `wt-unleash` conservé intact en lecture seule)
 
 ### Runs CI / Pipelines asynchrones
 - `ci` sur `dev@dabd18a3` : https://github.com/Needdoliprane/unleash/actions/runs/49001682263 — `EN ATTENTE CI` (polling passif stoppé conformément à la règle #8 `ovtp-pragmatic-staff-fix`).
@@ -18,7 +18,26 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 2. Journal chronologique des actions
 
-0ap. **`2026-12-12T18:59:00+01:00` — `[DONE]` Lot 1 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 2 (Simulateur/Moteur AST, Qualification, CSV/Pinning/Digest, Circuit-Breaker ADR-26)** :
+0aq. **`2026-12-12T19:34:00+01:00` — `[DONE]` Lot 2 Mandat Actif 11 (`g0039-astra63-p1-remediation`) ; `[EN COURS]` Lot 3 (Matrice E2E 9 contre-exemples, CI `container-image`, GUI `WorkflowRunPanel`, portages sélectifs `372a1048`/`e8b6bc9c`)** :
+     - **Lot 2.1 — Simulateur & Moteur AST (`workflows.rs`, `replay.rs`, `automation/mod.rs`)** :
+       - Simulateur : `NodeKind::Fail` arrête immédiatement la visite, retourne `StoreSimStatus::Failed`, `completion_satisfied=false` et `failure_code` ; `visit_for_each` injecte `/items/<node_id>` (et alias `/items/<tail>`) par élément pour évaluer les gardes par ligne.
+       - Moteur : `Sequence` et `Repeat` désenveloppent `outputs` (plus de double `outputs/outputs/`) ; gardes indéterminées (`ChoiceSelection::Suspended`, `Repeat` `GuardTruth::Unknown`) retournent `AutomationError::GuardUnknown` (`GUARD_UNKNOWN`) ; `Repeat` épuisé retourne `AutomationError::LoopExhausted` (`LOOP_EXHAUSTED`).
+     - **Lot 2.2 — Qualification fidèle (`automations.rs`)** :
+       - Zéro ligne synthétique `dry-run-0` lorsqu'une révision CSV explicite (`spec.sample_dr.is_some()`) contient 0 ligne ; vérification `replay_action_executable` et `V12DryRunPort::validate_action_implementation` refusant `demo.data.render` (aucun producteur local) dès la qualification.
+     - **Lot 2.3 — Identité CSV, épinglage `right_source` & vrai `item_results_digest` (`workflow_run_plan.rs`, `mechanical_replay.rs`, `data.rs`, `replay_driver.rs`, `replay_reconcile.rs`, `replay.rs`)** :
+       - Préservation de `row_id_column` (`ValidateAutomationData` → `evaluation_reports.required_checks` → `MechanicalAutomationInputs` → `build_items_for_replay`, ex. `INV-42` au lieu de `row-000000`).
+       - Épinglage SHA-256 de `right_source` dans `RunAutomationPlan.pinned_project_sources` (inclus dans `effective_bundle_hash` / `preview_digest`) et vérification fail-closed `STALE_EVIDENCE` dans `replay_reconcile.rs` si `right.csv` dérive avant exécution.
+       - `BatchSummary.item_results_digest` calculé sur `(item_index, item, &step_out)` avec `target_id`/`business_identity`/`mutation_count` observés.
+     - **Lot 2.4 — Circuit-breaker ADR-26 & `resume_after_index` (`v2.rs`, `runner.rs`)** :
+       - `decode_shard_context_strict` rejette `resume_after_index >= shard.items.len()` ; `BatchCircuitBreakerState` + `execute_batch_shard_with_state` et persistance `0600` côté `run_worker_batch_shard` conservent les compteurs cumulés à travers une reprise.
+     - **Preuves Lot 2 réellement exécutées** :
+       - `cargo test --locked -p unleash-harness --test t_m11_lot2_replay_engine` : **`3/3 PASS (0.00s)`**
+       - `cargo test --locked -p unleash-aifm-bootstrap --test worker_missions_v2_batch` : **`3/3 PASS (0.30s)`**
+       - `cargo test --locked -p unleash-daemon --lib t_f019_015` : **`4/4 PASS (1.42s)`** ; `t_m11_2_3_reconcile` : **`1/1 PASS (0.33s)`**
+       - `cargo test --locked -p unleash-daemon --test t_m11_lot2_sim_qualif_csv` : **`3/3 PASS (2.40s)`**
+     - **Enchaînement** : Démarrage immédiat du **Lot 3** (`[EN COURS]`).
+
+0ap. **`2026-12-12T18:59:00+01:00` — `[DONE]` Lot 1 Mandat Actif 11 (`g0039-astra63-p1-remediation`, commit `01d67814`)** :
      - **Lot 1.1 — Monotonie atomique sauvegardes + restauration streaming `< 128 MiB` + reprise idempotente + témoin K8s NFS (`cf673da0`)** :
        - `crates/unleash-store/src/{backup.rs,persist_sync.rs}`, `crates/unleash-daemon/src/main.rs`, `tools/e2e/verify_k8s_unleash.py`, `tools/test_container_hardening.py` : verrou exclusif `.publish.lock`, `ensure_monotonic_snapshot` (refus `StaleFence` si `(daemon_epoch, last_event_sequence)` régresse ou lignée diverge), copie streaming sans `fs::read` sur les objets (`160 MiB < 128 MiB` RSS prouvé), reprise idempotente de `restore_snapshot`, drapeaux `--snapshot-project` / `--after-pod-loss` compatibles `--persist-sync-dir` et `--snapshot-dir`.
        - Preuves exécutées : `cargo test --locked -p unleash-daemon --test t_k8s_snapshot` (**`3/3 PASS`**), `python3 -B -m unittest tools/test_container_hardening.py -v` (**`12/12 OK`**).

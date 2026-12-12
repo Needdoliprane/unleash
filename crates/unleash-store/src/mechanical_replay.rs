@@ -6,6 +6,8 @@
 //! et fences (`resource_leases`), au curseur durable `for_each_cursors` et au journal
 //! des effets `actions` (`origin_kind='replay'`), sans aucun appel modèle.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
@@ -60,6 +62,10 @@ pub struct MechanicalAutomationInputs {
     pub row_count: u64,
     /// Octets bruts vérifiés du dataset.
     pub data_bytes: Vec<u8>,
+    /// Colonne d'identité métier déclarée par le schéma CSV (`row_id_column` / `join_key`).
+    pub row_id_column: Option<String>,
+    /// Empreintes SHA-256 épinglées des fichiers CSV secondaires du projet (ex. `right_source`).
+    pub pinned_project_sources: BTreeMap<String, Sha256Digest>,
 }
 
 /// État durable du worker de replay attaché à un step mécanique.
@@ -4505,58 +4511,143 @@ fn read_replay_run_header_conn(
     })
 }
 
+struct RawReplayAutomationRow {
+    automation_version_id: String,
+    data_revision_id: String,
+    automation_mode: String,
+    model_policy: String,
+    data_hash_str: String,
+    profile_hash_str: String,
+    row_count_i64: i64,
+    validation_report_id: Option<String>,
+    av_hash_str: String,
+    bundle_hash_str: String,
+}
+
 fn read_replay_automation_inputs_conn(
     conn: &Connection,
     cfg: &StoreConfig,
     run_str: &str,
 ) -> Result<Option<MechanicalAutomationInputs>, StoreError> {
-    let auto_row: Option<(String, String, String, String, String, String, i64)> = conn
+    let auto_row: Option<RawReplayAutomationRow> = conn
         .query_row(
             "SELECT ar.automation_version_id, ar.data_revision_id, ar.automation_mode,
-                    ar.model_policy, adr.content_hash, adr.parser_profile_hash, adr.row_count
+                    ar.model_policy, adr.content_hash, adr.parser_profile_hash, adr.row_count,
+                    adr.validation_report_id, av.content_hash, wr.effective_bundle_hash
              FROM automation_runs ar
              JOIN automation_data_revisions adr ON adr.data_revision_id = ar.data_revision_id
+             JOIN automation_versions av ON av.automation_version_id = ar.automation_version_id
+             JOIN workflow_runs wr ON wr.run_id = ar.run_id
              WHERE ar.run_id = ?1",
             [run_str],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
+                Ok(RawReplayAutomationRow {
+                    automation_version_id: r.get(0)?,
+                    data_revision_id: r.get(1)?,
+                    automation_mode: r.get(2)?,
+                    model_policy: r.get(3)?,
+                    data_hash_str: r.get(4)?,
+                    profile_hash_str: r.get(5)?,
+                    row_count_i64: r.get(6)?,
+                    validation_report_id: r.get(7)?,
+                    av_hash_str: r.get(8)?,
+                    bundle_hash_str: r.get(9)?,
+                })
             },
         )
         .optional()?;
     auto_row
-        .map(
-            |(
-                automation_version_id,
-                data_revision_id,
-                automation_mode,
-                model_policy,
-                data_hash_str,
-                profile_hash_str,
-                row_count_i64,
-            )| {
-                let data_content_hash = parse_hash(&data_hash_str)?;
-                let data_bytes = read_verified_object_bytes_conn(conn, cfg, data_content_hash)?;
-                Ok(MechanicalAutomationInputs {
-                    automation_version_id,
-                    data_revision_id,
-                    automation_mode,
-                    model_policy,
-                    data_content_hash,
-                    parser_profile_hash: parse_hash(&profile_hash_str)?,
-                    row_count: u64::try_from(row_count_i64).unwrap_or(0),
-                    data_bytes,
-                })
-            },
-        )
+        .map(|row| {
+            let data_content_hash = parse_hash(&row.data_hash_str)?;
+            let data_bytes = read_verified_object_bytes_conn(conn, cfg, data_content_hash)?;
+            let row_id_column = resolve_automation_row_id_column_conn(
+                conn,
+                cfg,
+                row.validation_report_id.as_deref(),
+                &row.av_hash_str,
+            )?;
+            let pinned_project_sources =
+                read_pinned_project_sources_from_bundle_conn(conn, cfg, &row.bundle_hash_str)?;
+            Ok(MechanicalAutomationInputs {
+                automation_version_id: row.automation_version_id,
+                data_revision_id: row.data_revision_id,
+                automation_mode: row.automation_mode,
+                model_policy: row.model_policy,
+                data_content_hash,
+                parser_profile_hash: parse_hash(&row.profile_hash_str)?,
+                row_count: u64::try_from(row.row_count_i64).unwrap_or(0),
+                data_bytes,
+                row_id_column,
+                pinned_project_sources,
+            })
+        })
         .transpose()
+}
+
+fn extract_row_id_column_from_json(doc: &Value) -> Option<String> {
+    if let Some(col) = doc.get("row_id_column").and_then(Value::as_str)
+        && !col.trim().is_empty()
+    {
+        return Some(col.to_owned());
+    }
+    if let Some(params) = doc.get("parameters").and_then(Value::as_object) {
+        if let Some(col) = params.get("row_id_column").and_then(Value::as_str)
+            && !col.trim().is_empty()
+        {
+            return Some(col.to_owned());
+        }
+        if let Some(jk) = params.get("join_key").and_then(Value::as_str)
+            && !jk.trim().is_empty()
+        {
+            return Some(jk.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_automation_row_id_column_conn(
+    conn: &Connection,
+    cfg: &StoreConfig,
+    validation_report_id: Option<&str>,
+    av_hash_str: &str,
+) -> Result<Option<String>, StoreError> {
+    if let Some(report_id) = validation_report_id {
+        let checks_str: Option<String> = conn
+            .query_row(
+                "SELECT required_checks FROM evaluation_reports WHERE evaluation_report_id = ?1",
+                [report_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = checks_str
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(col) = extract_row_id_column_from_json(&val)
+        {
+            return Ok(Some(col));
+        }
+    }
+    if let Ok(av_hash) = parse_hash(av_hash_str)
+        && let Ok(av_bytes) = read_verified_object_bytes_conn(conn, cfg, av_hash)
+        && let Ok(av_val) = serde_json::from_slice::<Value>(&av_bytes)
+        && let Some(col) = extract_row_id_column_from_json(&av_val)
+    {
+        return Ok(Some(col));
+    }
+    Ok(None)
+}
+
+fn read_pinned_project_sources_from_bundle_conn(
+    conn: &Connection,
+    cfg: &StoreConfig,
+    bundle_hash_str: &str,
+) -> Result<BTreeMap<String, Sha256Digest>, StoreError> {
+    let bundle_hash = parse_hash(bundle_hash_str)?;
+    let bytes = read_verified_object_bytes_conn(conn, cfg, bundle_hash)?;
+    let plan: crate::workflow_run_plan::RunPlan = serde_json::from_slice(&bytes)?;
+    Ok(plan
+        .automation
+        .map(|a| a.pinned_project_sources)
+        .unwrap_or_default())
 }
 
 fn read_replay_worker_row_conn(

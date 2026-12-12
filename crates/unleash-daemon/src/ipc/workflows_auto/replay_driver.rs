@@ -19,7 +19,7 @@ use unleash_domain::{
     Sha256Digest, StepId, StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
-use unleash_harness::engine::automation::csv::import_csv_revision;
+use unleash_harness::engine::automation::csv::{CsvSchema, import_csv_revision};
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
     ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
@@ -916,7 +916,11 @@ fn build_items_for_replay(
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
         let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
             .ok_or_else(|| "profil CSV de la révision de données inconnu".to_owned())?;
-        let rev = import_csv_revision(&auto.data_bytes, &profile, None, 1, None)
+        let schema = auto.row_id_column.as_ref().map(|col| CsvSchema {
+            columns: Vec::new(),
+            row_id_column: Some(col.clone()),
+        });
+        let rev = import_csv_revision(&auto.data_bytes, &profile, schema.as_ref(), 1, None)
             .map_err(|err| err.to_string())?;
         return Ok(rev
             .rows

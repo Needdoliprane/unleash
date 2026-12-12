@@ -1286,7 +1286,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 for child in seq.steps() {
                     last_out = self.execute_node(child, frame)?;
                 }
-                let val = serde_json::json!({"status": "succeeded", "outputs": last_out});
+                let inner_outputs = last_out.get("outputs").cloned().unwrap_or(last_out);
+                let val = serde_json::json!({"status": "succeeded", "outputs": inner_outputs});
                 let _ = self
                     .results
                     .insert(node.id().as_str().to_owned(), val.clone());
@@ -1425,7 +1426,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         let branch = match selection {
             ChoiceSelection::Selected(node) => node,
             ChoiceSelection::Suspended => {
-                return Err(AutomationError::ContractViolation {
+                return Err(AutomationError::GuardUnknown {
                     reason: format!("garde choice indéterminée pour `{node_id}`"),
                 });
             }
@@ -1450,11 +1451,12 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             let last_out = self.execute_node(repeat.body(), &iter_frame)?;
             match evaluate_guard(repeat.until(), &|path| self.read_projection(path)) {
                 Ok(GuardTruth::True) => {
+                    let inner_last = last_out.get("outputs").cloned().unwrap_or(last_out);
                     let out = serde_json::json!({
                         "status": "succeeded",
                         "outputs": {
                             "iterations": iter + 1,
-                            "last_outputs": last_out,
+                            "last_outputs": inner_last,
                         }
                     });
                     self.results = baseline_results;
@@ -1463,7 +1465,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
                 Ok(GuardTruth::False) => {}
                 Ok(GuardTruth::Unknown) => {
-                    return Err(AutomationError::ContractViolation {
+                    return Err(AutomationError::GuardUnknown {
                         reason: format!("garde repeat indéterminée pour `{node_id}`"),
                     });
                 }
@@ -1474,10 +1476,9 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
             }
         }
-        Err(AutomationError::BoundExceeded {
-            resource: "repeat_iterations",
-            actual: max_iter,
-            limit: max_iter,
+        Err(AutomationError::LoopExhausted {
+            node_id: node_id.to_owned(),
+            max_iterations: max_iter,
         })
     }
 
@@ -1635,7 +1636,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             };
             let step_res = self.execute_node(ctx.fe.body(), &item_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
-            step_res?;
+            let step_out = step_res?;
             self.action_port.on_for_each_item_completed(
                 ctx.loop_id,
                 item_index,
@@ -1645,7 +1646,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             if ctx.is_top_level {
                 self.total_completed = self.total_completed.saturating_add(1);
             }
-            batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
+            batch_digests.push(canonical_jcs_digest(&(item_index, item, &step_out))?);
         }
 
         let summary = BatchSummary {
@@ -1845,9 +1846,20 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         match outcome.effect {
             EffectStatus::Succeeded => {
                 self.effect_barrier.mark_succeeded(key);
+                let fallback = match &outcome.target {
+                    TargetObservation::UniqueMatch {
+                        target_id,
+                        business_identity,
+                    } => serde_json::json!({
+                        "mutation_count": outcome.mutation_count,
+                        "target_id": target_id,
+                        "business_identity": business_identity,
+                    }),
+                    _ => serde_json::json!({ "mutation_count": outcome.mutation_count }),
+                };
                 let out = serde_json::json!({
                     "status": "succeeded",
-                    "outputs": self.action_outputs(key, serde_json::json!({ "mutation_count": outcome.mutation_count }))?,
+                    "outputs": self.action_outputs(key, fallback)?,
                 });
                 let _ = self.results.insert(leaf_id.to_owned(), out.clone());
                 Ok(out)

@@ -1317,16 +1317,20 @@ struct AstSimulationOutcome {
     status: StoreSimStatus,
 }
 
-struct SimExplorer<'a> {
-    fixtures: &'a Map<String, Value>,
+struct SimExplorer {
+    fixtures: Map<String, Value>,
     max_paths: usize,
     paths_visited: usize,
     steps: Vec<Value>,
     unexplored_branches: Vec<String>,
+    failed_code: Option<String>,
 }
 
-impl SimExplorer<'_> {
+impl SimExplorer {
     fn visit(&mut self, node: &Node, depth: usize) {
+        if self.failed_code.is_some() {
+            return;
+        }
         if depth > 48 {
             self.unexplored_branches
                 .push(format!("{}:profondeur", node.id().as_str()));
@@ -1337,11 +1341,14 @@ impl SimExplorer<'_> {
             return;
         }
         match node.kind() {
-            NodeKind::Fail(fail) => self.push_leaf(json!({
-                "node_id": node.id().as_str(),
-                "kind": "fail",
-                "code": fail.code(),
-            })),
+            NodeKind::Fail(fail) => {
+                self.push_leaf(json!({
+                    "node_id": node.id().as_str(),
+                    "kind": "fail",
+                    "code": fail.code(),
+                }));
+                self.failed_code = Some(fail.code().to_owned());
+            }
             NodeKind::Task(task) => self.push_leaf(json!({
                 "node_id": node.id().as_str(),
                 "kind": "task",
@@ -1356,11 +1363,17 @@ impl SimExplorer<'_> {
             })),
             NodeKind::Sequence(seq) => {
                 for step in seq.steps() {
+                    if self.failed_code.is_some() {
+                        break;
+                    }
                     self.visit_child(step, depth + 1);
                 }
             }
             NodeKind::Parallel(par) => {
                 for branch in par.branches() {
+                    if self.failed_code.is_some() {
+                        break;
+                    }
                     self.visit_child(branch, depth + 1);
                 }
             }
@@ -1375,6 +1388,9 @@ impl SimExplorer<'_> {
     }
 
     fn visit_child(&mut self, child: &Node, next_depth: usize) {
+        if self.failed_code.is_some() {
+            return;
+        }
         if self.steps.len() >= self.max_paths {
             self.unexplored_branches
                 .push(child.id().as_str().to_owned());
@@ -1389,7 +1405,7 @@ impl SimExplorer<'_> {
     /// feuilles mutuellement exclusives dans la même trace).
     fn visit_choice(&mut self, node_id: &str, choice: &ChoiceNode, depth: usize) {
         for (idx, case) in choice.cases().enumerate() {
-            match evaluate_guard_with_fixtures(case.when(), self.fixtures) {
+            match evaluate_guard_with_fixtures(case.when(), &self.fixtures) {
                 Some(true) => {
                     self.visit(case.then(), depth + 1);
                     return;
@@ -1412,12 +1428,18 @@ impl SimExplorer<'_> {
         let max_iters = usize::try_from(rep.max_iterations().get()).unwrap_or(1);
         let sim_cap = max_iters.min(4);
         for iter in 0..sim_cap {
+            if self.failed_code.is_some() {
+                return;
+            }
             if self.steps.len() >= self.max_paths {
                 self.unexplored_branches.push(node_id.to_owned());
                 return;
             }
             self.visit(rep.body(), depth + 1);
-            match evaluate_guard_with_fixtures(rep.until(), self.fixtures) {
+            if self.failed_code.is_some() {
+                return;
+            }
+            match evaluate_guard_with_fixtures(rep.until(), &self.fixtures) {
                 Some(true) => return,
                 Some(false) => {}
                 None => {
@@ -1434,9 +1456,11 @@ impl SimExplorer<'_> {
     }
 
     fn visit_for_each(&mut self, node_id: &str, fe: &ForEachNode, depth: usize) {
-        let total = resolve_pointer_value(self.fixtures, fe.items_path().as_str())
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len);
+        let resolved_items: Option<Vec<Value>> =
+            resolve_pointer_value(&self.fixtures, fe.items_path().as_str())
+                .and_then(Value::as_array)
+                .cloned();
+        let total = resolved_items.as_ref().map_or(1, Vec::len);
         let count = total.min(self.max_paths);
         if total > count {
             self.unexplored_branches
@@ -1445,12 +1469,54 @@ impl SimExplorer<'_> {
         if count == 0 {
             return;
         }
-        for _ in 0..count {
+        let path_tail = fe
+            .items_path()
+            .as_str()
+            .rsplit('/')
+            .next()
+            .filter(|seg| !seg.is_empty() && *seg != node_id)
+            .map(ToOwned::to_owned);
+        let prev_items = self.fixtures.get("items").cloned();
+        for idx in 0..count {
+            if self.failed_code.is_some() {
+                break;
+            }
             if self.steps.len() >= self.max_paths {
                 self.unexplored_branches.push(node_id.to_owned());
                 break;
             }
+            if let Some(ref arr) = resolved_items
+                && let Some(item_val) = arr.get(idx)
+            {
+                let mut items_obj = match self.fixtures.get("items") {
+                    Some(Value::Object(existing)) => existing.clone(),
+                    _ => Map::new(),
+                };
+                let scope_entry = json!({
+                    "index": idx,
+                    "value": item_val,
+                });
+                items_obj.insert(node_id.to_owned(), scope_entry.clone());
+                if let Some(ref alias) = path_tail {
+                    items_obj.insert(alias.clone(), scope_entry);
+                }
+                self.fixtures
+                    .insert("items".to_owned(), Value::Object(items_obj));
+            }
             self.visit(fe.body(), depth + 1);
+        }
+        if self.failed_code.is_none()
+            && let Some(after_node) = fe.after_batch()
+        {
+            self.visit_child(after_node, depth + 1);
+        }
+        match prev_items {
+            Some(prev) => {
+                self.fixtures.insert("items".to_owned(), prev);
+            }
+            None => {
+                self.fixtures.remove("items");
+            }
         }
     }
 }
@@ -1463,21 +1529,44 @@ fn simulate_ast_paths(
 ) -> AstSimulationOutcome {
     let cap = usize::try_from(max_paths).unwrap_or(1).max(1);
     let mut explorer = SimExplorer {
-        fixtures,
+        fixtures: fixtures.clone(),
         max_paths: cap,
         paths_visited: 1,
         steps: Vec::new(),
         unexplored_branches: Vec::new(),
+        failed_code: None,
     };
     explorer.visit(definition.body(), 0);
     let bounded_count = u64::try_from(explorer.paths_visited.min(cap)).unwrap_or(1);
-    let status = if explorer.unexplored_branches.is_empty() {
-        StoreSimStatus::Completed
+    let (status, completion_satisfied) = if explorer.failed_code.is_some() {
+        (StoreSimStatus::Failed, false)
     } else {
-        StoreSimStatus::BoundedPartial
+        let st = if explorer.unexplored_branches.is_empty() {
+            StoreSimStatus::Completed
+        } else {
+            StoreSimStatus::BoundedPartial
+        };
+        let done =
+            evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
+        (st, done)
     };
-    let completion_satisfied =
-        evaluate_guard_with_fixtures(definition.success_when(), fixtures).unwrap_or(false);
+    let mut trace_obj = serde_json::Map::new();
+    trace_obj.insert(
+        "workflow_id".to_owned(),
+        json!(definition.workflow_id().as_str()),
+    );
+    trace_obj.insert(
+        "schema_version".to_owned(),
+        json!(definition.schema_version()),
+    );
+    trace_obj.insert(
+        "completion_satisfied".to_owned(),
+        json!(completion_satisfied),
+    );
+    if let Some(ref code) = explorer.failed_code {
+        trace_obj.insert("failure_code".to_owned(), json!(code));
+    }
+    trace_obj.insert("steps".to_owned(), json!(explorer.steps));
     AstSimulationOutcome {
         explored_paths_count: bounded_count,
         unexplored_branches: explorer.unexplored_branches,
@@ -1486,12 +1575,7 @@ fn simulate_ast_paths(
             "seed": seed,
             "fixture_keys": fixtures.keys().collect::<Vec<_>>(),
         }),
-        trace: json!({
-            "workflow_id": definition.workflow_id().as_str(),
-            "schema_version": definition.schema_version(),
-            "completion_satisfied": completion_satisfied,
-            "steps": explorer.steps,
-        }),
+        trace: Value::Object(trace_obj),
         limitations: vec![
             "Simulation déterministe pure sans exécution d'outil ni appel modèle.".to_owned(),
         ],

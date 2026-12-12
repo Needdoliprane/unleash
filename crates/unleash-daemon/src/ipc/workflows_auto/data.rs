@@ -1168,6 +1168,7 @@ async fn commit_validate_automation_data(
         "max_rows": parse_profile.max_rows,
         "row_count": csv_rev.rows.len(),
         "headers": csv_rev.headers,
+        "row_id_column": csv_schema.as_ref().and_then(|s| s.row_id_column.as_deref()),
         "normalized_digest": csv_rev.normalized_digest.as_prefixed_str(),
         "parameters": payload.parameters,
     });

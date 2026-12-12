@@ -84,7 +84,7 @@ pub use runner::{
     run_worker_v2_with_options, validate_worker_step_completion_state,
 };
 pub use v2::{
-    BatchItemOutcome, BatchShardItem, BatchShardReport, BatchShardSpec,
+    BatchCircuitBreakerState, BatchItemOutcome, BatchShardItem, BatchShardReport, BatchShardSpec,
     DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES, DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, EventTriggerMetadata,
     ExecutionProfile, ItemDisposition, MAX_BATCH_REPORT_REQUEST_BYTES, MAX_BATCH_SHARD_ITEMS,
     MAX_EVENT_KEY_BYTES, MAX_ITEM_COMMIT_REQUEST_BYTES, MAX_SHARD_CONTEXT_REQUEST_BYTES,
@@ -94,6 +94,7 @@ pub use v2::{
     WorkerBatchReportRequest, WorkerItemCommitReceipt, WorkerItemCommitRequest,
     WorkerShardContextRequest, WorkerShardContextResponse, decode_batch_report_receipt_strict,
     decode_item_commit_receipt_strict, decode_shard_context_strict, execute_batch_shard,
+    execute_batch_shard_with_state,
 };
 pub use wire::{
     AifmErrorCode, AppliedWorkflowReport, ERR_ACKNOWLEDGEMENT_CONFLICT, ERR_REVIEW_REPORT_CONFLICT,

@@ -266,6 +266,16 @@ pub enum AutomationError {
         /// Ressource saturée.
         reason: String,
     },
+    /// Boucle `repeat` épuisée sans que la garde `until` ne devienne vraie (`LOOP_EXHAUSTED`).
+    #[error(
+        "boucle repeat `{node_id}` épuisée après {max_iterations} itération(s) (`LOOP_EXHAUSTED`)"
+    )]
+    LoopExhausted {
+        /// Identifiant du nœud `repeat`.
+        node_id: String,
+        /// Nombre maximal d'itérations atteint.
+        max_iterations: u64,
+    },
     /// Violation de contrat d'état ou de transition.
     #[error("violation de contrat : {reason}")]
     ContractViolation {
@@ -288,6 +298,7 @@ impl AutomationError {
             | Self::StaleEvidence { .. }
             | Self::BundleUnavailable { .. }
             | Self::DoneNotMet { .. }
+            | Self::LoopExhausted { .. }
             | Self::ContractViolation { .. } => ErrorClass::ContractViolation,
             Self::ModelCallsForbidden { .. }
             | Self::VersionRevokedOrDeprecated { .. }
@@ -325,6 +336,7 @@ impl AutomationError {
             Self::PermissionDenied { .. } => "PERMISSION_EXPANSION_DENIED",
             Self::DoneNotMet { .. } => "DONE_NOT_MET",
             Self::GuardUnknown { .. } => "GUARD_UNKNOWN",
+            Self::LoopExhausted { .. } => "LOOP_EXHAUSTED",
             Self::PoolExhausted { .. } => "BACKPRESSURE",
             Self::ContractViolation { .. } => "CONTRACT_REJECTED",
         }
@@ -356,6 +368,7 @@ impl AutomationError {
             | Self::IsolationUnavailable { .. }
             | Self::BundleUnavailable { .. }
             | Self::DoneNotMet { .. }
+            | Self::LoopExhausted { .. }
             | Self::ContractViolation { .. } => RetryClass::AfterHumanDecision,
         }
     }
