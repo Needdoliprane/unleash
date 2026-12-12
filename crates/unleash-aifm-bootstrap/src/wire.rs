@@ -382,7 +382,10 @@ impl WorkflowExecutionBundleV1 {
         }
         for att in &self.attachments {
             if att.cdr_status == "REJECTED_ATTACHMENT" {
-                return Err(format!("Pièce jointe rejetée interdite dans le bundle: {}", att.filename));
+                return Err(format!(
+                    "Pièce jointe rejetée interdite dans le bundle: {}",
+                    att.filename
+                ));
             }
             if att.trust_mode == "untrusted" && att.cdr_status != "SANITIZED" {
                 return Err(format!(
@@ -392,7 +395,10 @@ impl WorkflowExecutionBundleV1 {
             }
             for page in &att.sanitized_pages {
                 if page.mime != "image/png" && page.mime != "image/webp" {
-                    return Err(format!("Type MIME page assainie non autorisé: {}", page.mime));
+                    return Err(format!(
+                        "Type MIME page assainie non autorisé: {}",
+                        page.mime
+                    ));
                 }
             }
         }
@@ -455,12 +461,7 @@ pub struct WorkerWebhookAttachmentPageRequest {
 impl WorkerWebhookAttachmentPageRequest {
     /// Construit une requête fermée pour récupérer une page PNG assainie depuis AIFM C12.
     #[must_use]
-    pub fn new(
-        mission_id: Uuid,
-        attempt_id: Uuid,
-        attachment_id: Uuid,
-        page_number: u32,
-    ) -> Self {
+    pub fn new(mission_id: Uuid, attempt_id: Uuid, attachment_id: Uuid, page_number: u32) -> Self {
         Self {
             schema_version: String::from(SCHEMA_ATTACHMENT_PAGE_REQUEST_V1),
             mission_id: mission_id.hyphenated().to_string(),
@@ -508,10 +509,7 @@ impl WorkerWebhookAttachmentPageResponse {
     ) -> Result<Vec<u8>, BootstrapError> {
         if self.schema_version != SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1 {
             return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "schema_version page CDR inattendu: {}",
-                    self.schema_version
-                ),
+                reason: format!("schema_version page CDR inattendu: {}", self.schema_version),
             });
         }
         let png_bytes = BASE64_STANDARD
@@ -555,11 +553,10 @@ pub fn decode_webhook_attachment_page_strict(
     let text = std::str::from_utf8(body).map_err(|err| BootstrapError::IntegrityViolation {
         reason: format!("réponse /webhook-attachment-page non UTF-8: {err}"),
     })?;
-    let resp: WorkerWebhookAttachmentPageResponse = from_json_str_strict(text).map_err(|err| {
-        BootstrapError::IntegrityViolation {
+    let resp: WorkerWebhookAttachmentPageResponse =
+        from_json_str_strict(text).map_err(|err| BootstrapError::IntegrityViolation {
             reason: format!("réponse /webhook-attachment-page invalide: {err}"),
-        }
-    })?;
+        })?;
     if resp.schema_version != SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1 {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(

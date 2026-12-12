@@ -313,18 +313,16 @@ pub async fn materialize_workflow_execution_bundle(
                 use std::os::unix::fs::DirBuilderExt as _;
                 builder.mode(0o700);
             }
-            builder.create(parent).map_err(|err| {
-                BootstrapError::StatePersistence {
+            builder
+                .create(parent)
+                .map_err(|err| BootstrapError::StatePersistence {
                     path: parent.display().to_string(),
                     reason: format!("création répertoire bundle assaini échouée : {err}"),
-                }
-            })?;
+                })?;
         }
-        write_private_file_atomic(path, bytes).map_err(|err| {
-            BootstrapError::StatePersistence {
-                path: path.display().to_string(),
-                reason: format!("écriture atomique fichier assaini échouée : {err}"),
-            }
+        write_private_file_atomic(path, bytes).map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("écriture atomique fichier assaini échouée : {err}"),
         })?;
     }
 

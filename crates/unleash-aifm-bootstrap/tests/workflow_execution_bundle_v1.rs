@@ -111,10 +111,22 @@ fn consumes_valid_cdr_sanitized_bundle_and_verifies_page_sha256() {
         .as_ref()
         .expect("bundle present");
     assert_eq!(bundle.inputs["candidat_nom"], "Alice Martin");
-    assert!(bundle.verify_sanitized_page_bytes(att_id, 1, png_bytes).is_ok());
+    assert!(
+        bundle
+            .verify_sanitized_page_bytes(att_id, 1, png_bytes)
+            .is_ok()
+    );
     // Tampered bytes or non-PNG rejected fail-closed!
-    assert!(bundle.verify_sanitized_page_bytes(att_id, 1, b"%PDF-raw-unsanitized").is_err());
-    assert!(bundle.verify_sanitized_page_bytes(att_id, 1, b"\x89PNG\r\n\x1a\nTAMPERED").is_err());
+    assert!(
+        bundle
+            .verify_sanitized_page_bytes(att_id, 1, b"%PDF-raw-unsanitized")
+            .is_err()
+    );
+    assert!(
+        bundle
+            .verify_sanitized_page_bytes(att_id, 1, b"\x89PNG\r\n\x1a\nTAMPERED")
+            .is_err()
+    );
 }
 
 #[test]
@@ -230,7 +242,12 @@ fn decodes_and_verifies_webhook_attachment_page_wire_contract() {
 
 fn spawn_mock_mtls_c12_page_server(
     response_body: Vec<u8>,
-) -> (String, InstallationTrustConfig, LoadedTrustMaterial, tempfile::TempDir) {
+) -> (
+    String,
+    InstallationTrustConfig,
+    LoadedTrustMaterial,
+    tempfile::TempDir,
+) {
     let dir = local_test_dir("webhook-bundle-mtls").expect("tempdir");
     let root = dir.path();
     let openssl = if Path::new("/usr/bin/openssl").is_file() {
@@ -259,26 +276,101 @@ fn spawn_mock_mtls_c12_page_server(
     )
     .expect("ext.cnf");
 
-    run_ssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca.key"]);
     run_ssl(&[
-        "req", "-new", "-x509", "-key", "ca.key", "-out", "ca.crt", "-days", "1", "-subj",
-        "/CN=WebhookBundleTestCA", "-config", "ext.cnf", "-extensions", "ca",
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        "ca.key",
+    ]);
+    run_ssl(&[
+        "req",
+        "-new",
+        "-x509",
+        "-key",
+        "ca.key",
+        "-out",
+        "ca.crt",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=WebhookBundleTestCA",
+        "-config",
+        "ext.cnf",
+        "-extensions",
+        "ca",
     ]);
     for (name, ext) in [("server", "server"), ("client", "client")] {
         let key = format!("{name}.key");
         let csr = format!("{name}.csr");
         let crt = format!("{name}.crt");
-        run_ssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &key]);
-        run_ssl(&["req", "-new", "-key", &key, "-out", &csr, "-subj", &format!("/CN={name}"), "-config", "ext.cnf"]);
         run_ssl(&[
-            "x509", "-req", "-in", &csr, "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
-            "-out", &crt, "-days", "1", "-sha256", "-extfile", "ext.cnf", "-extensions", ext,
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &key,
+        ]);
+        run_ssl(&[
+            "req",
+            "-new",
+            "-key",
+            &key,
+            "-out",
+            &csr,
+            "-subj",
+            &format!("/CN={name}"),
+            "-config",
+            "ext.cnf",
+        ]);
+        run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            &crt,
+            "-days",
+            "1",
+            "-sha256",
+            "-extfile",
+            "ext.cnf",
+            "-extensions",
+            ext,
         ]);
     }
-    run_ssl(&["x509", "-in", "server.crt", "-outform", "DER", "-out", "server.der"]);
-    run_ssl(&["pkcs8", "-topk8", "-nocrypt", "-in", "server.key", "-outform", "DER", "-out", "server.pk8.der"]);
+    run_ssl(&[
+        "x509",
+        "-in",
+        "server.crt",
+        "-outform",
+        "DER",
+        "-out",
+        "server.der",
+    ]);
+    run_ssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "server.key",
+        "-outform",
+        "DER",
+        "-out",
+        "server.pk8.der",
+    ]);
 
-    let server_cert = CertificateDer::from(std::fs::read(root.join("server.der")).expect("server.der"));
+    let server_cert =
+        CertificateDer::from(std::fs::read(root.join("server.der")).expect("server.der"));
     let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         std::fs::read(root.join("server.pk8.der")).expect("server.pk8.der"),
     ));
@@ -317,9 +409,10 @@ fn spawn_mock_mtls_c12_page_server(
     client_id.push(b'\n');
     client_id.extend_from_slice(&std::fs::read(root.join("client.key")).expect("client.key"));
 
-    let digest: Sha256Digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        .parse()
-        .expect("digest");
+    let digest: Sha256Digest =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .parse()
+            .expect("digest");
     let trust = InstallationTrustConfig {
         base_origin: origin.clone(),
         allowed_bootstrap_origins: BTreeSet::from([origin.clone()]),
@@ -416,7 +509,11 @@ async fn materializes_verified_sanitized_png_pages_over_mtls_and_never_loads_raw
     let png_path = &mat.attachments[0].pages[0].local_path;
     assert_eq!(std::fs::read(png_path).expect("png bytes"), png_bytes);
     assert_eq!(
-        std::fs::metadata(png_path).expect("meta").permissions().mode() & 0o777,
+        std::fs::metadata(png_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     let txt_path = mat.attachments[0]
@@ -496,8 +593,14 @@ async fn materialization_fails_closed_on_tampered_png_or_raw_pdf_and_writes_zero
     )
     .await
     .expect_err("tampered raw PDF must fail closed");
-    assert!(matches!(err, BootstrapError::IntegrityViolation { .. }), "{err:?}");
-    assert!(!out_root.exists(), "zero files must be written on integrity failure");
+    assert!(
+        matches!(err, BootstrapError::IntegrityViolation { .. }),
+        "{err:?}"
+    );
+    assert!(
+        !out_root.exists(),
+        "zero files must be written on integrity failure"
+    );
 
     // Bundle containing quarantine_s3_key MUST be rejected by deny_unknown_fields
     let bad_quarantine = sample_manifest_with_bundle(json!({
