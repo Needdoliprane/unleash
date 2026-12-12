@@ -13,8 +13,8 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 
 ## 2. Frontière MySQL (`ADR-21`) en V1
 
-En V1, **SQLite WAL est l'unique moteur runtime actif** d'`unleashd` (writer unique dédié, sauvegarde à chaud via `RequestBackup`).
-Conformément à `ADR-21`, `StorageBackend::MySql` échoue volontairement à la barrière de démarrage (`StorageBackendUnavailable`, fail-closed) si aucun serveur MySQL qualifié n'est provisionné avec la feature dédiée. Pour vérifier cette barrière sur votre poste :
+En V1, **SQLite WAL est l'unique moteur runtime sélectionnable** d'`unleashd` (writer unique dédié, sauvegarde à chaud via `RequestBackup`).
+Conformément à `ADR-21`, `StorageBackend::MySql` n'est **pas** un backend de production sélectionnable en CLI/daemon normal : la barrière de démarrage échoue volontairement fail-closed (`StorageBackendUnavailable`), tandis que le harnais MySQL reste réservé aux tests qualifiés. Pour vérifier cette barrière sur votre poste :
 
 ```sh
 make up-mysql
@@ -24,11 +24,11 @@ Cela affiche la frontière V1 et exécute le test de barrière réel `t_f001_006
 
 ## 3. Flux temps réel SSE & architecture NATS (`ADR-26`)
 
-Par invariant (`INV-032` / `ADR-24` / `ADR-26`), **aucune dépendance NATS ou PostgreSQL** n'existe dans les crates Unleash.
-- **NATS JetStream** vit **au-dessus** d'Unleash dans le coordinateur `AIFM C12` pour le partitionnement multi-entreprises (`per_event` / `micro_batch` : 1 workflow = 1 entreprise, DLQ et circuit-breaker).
+Par invariant (`INV-032` / `ADR-24` / `ADR-26`), **aucune dépendance NATS ou PostgreSQL** n'existe dans les crates Unleash : Unleash n'embarque pas de mode serveur NATS autonome.
+- **NATS JetStream + PostgreSQL** vivent **au-dessus** d'Unleash dans le coordinateur externe `AIFM C12` pour le partitionnement multi-entreprises (`per_event` / `micro_batch` : 1 workflow = 1 entreprise, DLQ et circuit-breaker).
 - **Unleash** expose nativement :
   - le flux HTTP **SSE `/api/v1/events`** (reprise `Last-Event-ID` ou `ResyncRequired`) ;
-  - la passerelle CLI opt-in `worker-missions.v2` (`crates/unleash-aifm-bootstrap`).
+  - la passerelle CLI opt-in `worker-missions.v2` (`unleash worker run --shard-id ...`, `crates/unleash-aifm-bootstrap`).
 
 Vérifier les deux avec :
 ```sh
@@ -38,8 +38,8 @@ make up-nats
 ## 4. Docker Compose autonome vs `ovtp-ops`
 
 - [`deploy/web/compose.local.yaml`](../deploy/web/compose.local.yaml) démarre une pile isolée sous le nom de projet Compose `unleash-local` et le port `DOCKER_WEB_PORT=17433` pour ne jamais entrer en collision avec `unleash-ovtp-ops` (`:17432`).
-- `make down-all` arrête proprement vos processus locaux et la pile `unleash-local` en préservant les volumes.
-- `make reset CONFIRM=1` purge **exclusivement** `$(DATA_ROOT)` et les conteneurs/volumes `unleash-local`, avec blocage strict empêchant toute atteinte à `/`, `$HOME`, au dépôt ou à `ovtp_ops_pg_data`.
+- `make down-all` vérifie l'arrêt réel d'`unleashd` et de la pile `unleash-local` avant suppression des fichiers de rendez-vous et propage toute erreur d'arrêt.
+- `make reset CONFIRM=1` purge **exclusivement** `$(DATA_ROOT)` (uniquement si un marqueur d'appartenance `dev-seed/seed.json`, `unleash-authority.db` ou `.unleash-make-root` est présent) et les conteneurs/volumes `unleash-local`, avec blocage strict empêchant toute atteinte à un répertoire non marqué, `/`, `$HOME`, au dépôt ou à `ovtp_ops_pg_data`.
 
 ## 5. Kubernetes DEV / QA
 

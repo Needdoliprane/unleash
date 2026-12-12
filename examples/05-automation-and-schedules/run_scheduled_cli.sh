@@ -26,9 +26,14 @@ EMPTY_FILE=$(mktemp)
 echo '{}' >"$EMPTY_FILE"
 trap 'rm -f "$PAYLOAD_FILE" "$EMPTY_FILE"' EXIT
 
-python3 - "$MISSION_ID" "$AV_ID" "$AV_DIGEST" "$DR_ID" "$SCOPE_REF_JSON" "$PAYLOAD_FILE" <<'PY'
+AUTOMATION_VERSION="${AUTOMATION_VERSION:-1}"
+python3 - "$MISSION_ID" "$AV_ID" "$AV_DIGEST" "$DR_ID" "$SCOPE_REF_JSON" "$PAYLOAD_FILE" "$AUTOMATION_VERSION" <<'PY'
 import json, sys
 from pathlib import Path
+
+version = int(sys.argv[7])
+if version < 1:
+    raise SystemExit("AUTOMATION_VERSION doit être >= 1")
 
 doc = {
     "mission_id": sys.argv[1],
@@ -36,7 +41,7 @@ doc = {
     "source": {
         "kind": "automation_version",
         "id": sys.argv[2],
-        "version": 1,
+        "version": version,
         "digest": sys.argv[3],
         "automation_mode": "replay",
         "data_revision_ref": sys.argv[4],
@@ -49,6 +54,8 @@ PY
 
 if [ -n "${UNLEASH_SOCKET_PATH:-}" ]; then
     set -- --socket "$UNLEASH_SOCKET_PATH"
+elif [ -n "${DATA_ROOT:-}" ]; then
+    set -- --socket "${DATA_ROOT%/}/rendezvous/unleashd.sock"
 else
     set --
 fi

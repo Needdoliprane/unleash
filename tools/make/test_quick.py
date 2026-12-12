@@ -82,13 +82,20 @@ def main() -> int:
         )
         ref = sim_rcpt.get("result_ref") or ""
         sim_id = ref.split(":", 1)[1] if ":" in ref else ref
-        sim_proj = (
-            cli.query("GetWorkflowSimulation", {"simulation_id": sim_id}, project_id=proj_id)
-            if sim_id
-            else {}
-        )
+        if not sim_id:
+            raise RuntimeError(f"SimulateWorkflow n'a retourné aucun simulation_id : {sim_rcpt}")
+        sim_proj = cli.query("GetWorkflowSimulation", {"simulation_id": sim_id}, project_id=proj_id)
+        sim_status = sim_proj.get("result_status")
+        sim_paths = sim_proj.get("explored_paths_count")
+        sim_trace = sim_proj.get("trace")
+        if sim_status not in ("completed", "succeeded") or not isinstance(sim_paths, int) or sim_paths < 1:
+            raise RuntimeError(
+                f"CDX-UNL-027: simulation invalide ou incomplète : status={sim_status!r}, paths={sim_paths!r}, proj={sim_proj}"
+            )
+        if not isinstance(sim_trace, dict) or not sim_trace.get("steps"):
+            raise RuntimeError(f"CDX-UNL-027: trace de simulation absente ou vide : {sim_proj}")
         print(
-            f"[test-quick] 4/5 Workflow validé + dry-run OK (simulation={sim_id}, paths={sim_proj.get('explored_paths_count', 'ok')})"
+            f"[test-quick] 4/5 Workflow validé + dry-run OK (simulation={sim_id}, status={sim_status}, paths={sim_paths})"
         )
 
         backup_id = str(uuid.uuid4())

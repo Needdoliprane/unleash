@@ -73,7 +73,7 @@ fn admit_replay(store: &UnleashStore, pool: PoolId, worker_id: ReplayWorkerId) -
 #[test]
 fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_no_duplicate() {
     let dir = local_test_dir("auto01-store-replay-cycle").unwrap();
-    let (f, create, caller) = workflow_run::prepare(
+    let (f, mut create, caller) = workflow_run::prepare(
         StoreConfig::new(dir.path()),
         ActorId::new("user:workflow-fixture").unwrap(),
         AgentLevel::N,
@@ -124,6 +124,7 @@ fn t_auto01_store_zero_agent_for_each_start_interrupt_and_resume_renewed_fence_n
                 json!({"success_when": {"op": "exists", "path": "/results/rows/outputs"}});
         },
     );
+    create.payload.insert("inputs".into(), json!({"rows": []}));
     let pool = PoolId::from_u128(0xF019_0001);
     f.store
         .configure_execution_pool(ExecutionPoolParams {
@@ -545,6 +546,8 @@ fn t_auto01_stale_fence_guards_abandon_effect_and_non_first_action_scope_freeze(
         .unwrap();
     let project = create.project_id.unwrap();
     let run_id = workflow_run::RUN;
+    let mut create = create;
+    create.payload.insert("inputs".into(), json!({"rows": []}));
     f.store
         .create_prepared_workflow_run(create, caller.clone())
         .unwrap();
@@ -919,6 +922,8 @@ fn t_b8_auto_pause_active_control_revision_does_not_race_item_progress() {
         })
         .unwrap();
     let run_id = workflow_run::RUN;
+    let mut create = create;
+    create.payload.insert("inputs".into(), json!({"rows": []}));
     f.store
         .create_prepared_workflow_run(create, caller.clone())
         .unwrap();
@@ -1103,6 +1108,10 @@ fn t_a01_102_cross_run_effect_barrier_blocks_unresolved_key_across_runs_in_same_
         .unwrap();
     let project = create_a.project_id.unwrap();
     let run_a = workflow_run::RUN;
+    let mut create_a = create_a;
+    create_a
+        .payload
+        .insert("inputs".into(), json!({"rows": []}));
     f.store
         .create_prepared_workflow_run(create_a.clone(), caller.clone())
         .unwrap();
@@ -1307,6 +1316,8 @@ fn t_a01_103_pause_acked_then_epoch_crash_recovers_to_paused_and_frees_slot_plus
         .finish_daemon_recovery(prev_1, ev_1.event_id, Vec::new())
         .unwrap();
     let run_id = workflow_run::RUN;
+    let mut create = create;
+    create.payload.insert("inputs".into(), json!({"rows": []}));
     f.store
         .create_prepared_workflow_run(create, caller.clone())
         .unwrap();

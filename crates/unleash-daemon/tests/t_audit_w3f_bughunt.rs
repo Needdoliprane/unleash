@@ -3264,7 +3264,8 @@ async fn t_auto01_synthetic_workflow_version_for_each_zero_agents_starts_cleanly
                 "digest": wf_digest
             },
             "purpose": "operational",
-            "selection_reason": "AUTO-01 synthetic workflow check"
+            "selection_reason": "AUTO-01 synthetic workflow check",
+            "inputs": { "rows": [] }
         }),
     ))
     .await

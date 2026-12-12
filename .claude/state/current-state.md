@@ -132,4 +132,8 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
+### g0038-consolidated-claude-codex — Clôture Consolidée Audits Claude (04/06) + Codex (52 & 53) (Mandat 58) — En cours
+
+[Fiche](goals/g0038-consolidated-claude-codex/goal.md) · [Journal](goals/g0038-consolidated-claude-codex/journal.md)
+
 ## Travaux à venir

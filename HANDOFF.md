@@ -4,14 +4,68 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T15:02:30+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T15:55:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `fix/consolidated-claude-codex` (créée depuis `dev@e9ca6874` ; `main@b760ba0a`)
+- **Branche active** : `fix/consolidated-claude-codex` (prête pour intégration sur `dev` ; base `dev@e9ca6874` ; `main@b760ba0a`)
 - **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git courant** : `c148e634` (+ Lot 3 Mandat 58 vérifié & prêt à committer, Lot 4 en cours)
-- **État `git status`** : Lot 1 (`981abaf4`) + Lot 2 (`c148e634`) + Lot 3 committés sur `fix/consolidated-claude-codex`, Lot 4 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `c3a89f37` (+ Lot 4A/4B/4C vérifiés 100 % verts en local, prêts pour merge `dev` → CI → K8s DEV & QA → `main`)
+- **État `git status`** : Lots 1 (`981abaf4`), 2 (`c148e634`), 3 (`c3a89f37`) committés + Lot 4 prêt à committer (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0am. **`2026-12-12T15:55:00+01:00` — `[DONE]` Lot 4A/4B/4C Mandat 58 (`g0038-consolidated-claude-codex`) — CI Bloquante `ci-gate` (`CDX-UNL-009`), Honnêteté Scripts/Tests (`CDX-UNL-026..033`), Sync Docs (`CDX-UNL-034..037`) & 100 % des Portes Locales Vertes ; `[EN COURS]` Merge `dev`, CI GitHub Actions, K8s DEV/QA & Promotion `main`** :
+     - **`CDX-UNL-009` / `NEW-UNL-CI`** (`.github/workflows/{ci,container-image}.yml`, `tools/bench/gates.sh`, `tools/test_container_hardening.py`) :
+       - Ajout `workflow_call:` dans `ci.yml` avec concurrence scopée `ci-${{ github.workflow }}-${{ github.ref }}` (zéro auto-annulation entre `push` et `workflow_call`) + `--skip t_aiguard_live_cross_` sur le sweep `--ignored` sans binaire externe.
+       - Ajout job bloquant `ci-gate: uses: ./.github/workflows/ci.yml` + `needs: [ci-gate]` sur `build-and-push` dans `container-image.yml`, et moindre privilège (`permissions: contents: read` en tête, `packages: write` uniquement sur `build-and-push` après `ci-gate`).
+       - Test de régression ajouté dans `tools/test_container_hardening.py::test_container_workflow_supply_chain_and_cve_gate_before_push`.
+     - **`CDX-UNL-026..033` (Honnêteté Scripts, Recettes & Tests)** :
+       - `CDX-UNL-026` (`tools/e2e/verify_k8s_unleash.py`) : `assert sse_live_event.is_set()` rendu bloquant en Check 08 ; ajout `--expected-digest <sha256:...>` bloquant en Check 01b.
+       - `CDX-UNL-027` (`tools/make/{test_quick,unleash_ipc}.py`) : assertions strictes `result_status in ("completed","succeeded")`, `explored_paths_count >= 1`, `trace.steps` non vide ; ajout paramètre `inputs` sur `create_validate_publish_run_workflow`.
+       - `CDX-UNL-023` (`examples/04-workflow-complete-multi-agents/run.sh`) : passage explicite `inputs={"lots": [...]}` (3 lots) et assertions `item_count == 3`, `next_index == 3`, `len(replay_actions) >= 3`.
+       - `CDX-UNL-028` (`examples/05-automation-and-schedules/run_scheduled_cli.sh`) : dérivation `--socket "${DATA_ROOT%/}/rendezvous/unleashd.sock"` + variable `AUTOMATION_VERSION`.
+       - `CDX-UNL-032` (`apps/gui-renderer/src/__tests__/security.test.tsx`) : test pont AST Rust (`unleash-gui-core` / `pulldown-cmark` JSON exact) → DOM `ChatMarkdown` prouvant l'inertie HTML/SVG/URL.
+       - `CDX-UNL-033` (`tools/make/{common,daemon}.sh`) : marqueur de propriété `.unleash-make-root` / `dev-seed/seed.json` / `unleash-authority.db` exigé avant `make reset CONFIRM=1`, confirmation réelle d'arrêt PID avant retrait du socket/PID, propagation d'erreur Compose.
+     - **`CDX-UNL-034..037` (Sync Docs & Manifests)** :
+       - Alignement `docs/ai-guard-integration.md`, `docs/web-and-oidc.md`, `docs/workflows.md`, `docs/deployment.md`, `.claude/specs/worker-missions-v2.md`, `deploy/web/ai-guard-ingress-unleash-web.yaml` (ajout explicite `command: ["/usr/local/bin/unleashd"]`).
+     - **Alignement tests existants suite au durcissement `CDX-UNL-023` & `CDX-UNL-025`** :
+       - `t_audit_w3f_bughunt.rs`, `t_auto01_mechanical_replay.rs`, `t_journey_001_cancel_at_admission.rs` : `inputs: {"rows": []}` explicite pour `for_each /input/rows`.
+       - `t_g0018_f010_git_qualif.rs` (`t_f010_008`) : `demo.data.reconcile` (opération qualifiée) au lieu de `workflow.output.verify` (`PublicationOnly`).
+     - **Preuves Portes Locales 100 % Vertes** :
+       - `cargo fmt --all -- --check` : **OK**
+       - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` : **0 warning (`41.59s`)**
+       - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` : **0 warning**
+       - `cargo deny check` : **`advisories ok, bans ok, licenses ok, sources ok`**
+       - `TERM=xterm-256color UNLEASH_LIVE_TESTS=0 cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=4` + re-run ciblé des 3 suites alignées (`t_g0018_f010_git_qualif` **5/5**, `t_auto01_mechanical_replay` **10/10**, `t_journey_001_cancel_at_admission` **5/5**) : **100 % PASS sur tout le workspace (22 crates + doctests)**
+       - Frontend (`pnpm run format:check && typecheck && lint && test && build`) : **100 % PASS (`vite build 3.89s`, `CDX-UNL-032` inclus)**
+       - `python3 -B -m unittest discover -s tools -v` : **`62/62 OK` (`skipped=1`)** ; `make examples-check` : **`8/8 OK`** ; SPDX **`1268/1268 (missing: 0)`** & SBOM `--check` : **OK** ; `tools/design-package/{sync,current_state,regen,validate}.py .` : **`0 errors`**
+     - **Matrice Consolidée de Clôture Mandat 58 (`AUD-UNL-001..022`, `UNL-PNC-1..12`, `CDX-UNL-001..037`, `CDX-SYS-005..008`, `FV-3`/`PNC-G11`/`CDX-SYS-020`/`NEW-UNL-CI`)** :
+       - **Claude Audit `AUD-UNL-001..022` & Faux Verts / Interop** :
+         - `AUD-UNL-001/004/005/006` + `FV-3` + `PNC-G11` + `CDX-SYS-008/020` : **CLÔTURÉ** (Phase 2 `resolve_action_approval` obligatoire, négociation `approval_v1`, `GuardOptional` sans repli sur `Unauthorized`, 13 vecteurs JCS/HMAC v2 épinglés SHA-256 + `kid` multi-clés, cross-test réel `agentsandbox` `t_aiguard_live_cross_v1_1` `1/1 PASS`).
+         - `AUD-UNL-002` (`CDX-UNL-004`) : **CLÔTURÉ** (statut terminal réel du run local uniquement ; 6/6 états prouvés sans mock complaisant).
+         - `AUD-UNL-003` (`CDX-UNL-006`) : **CLÔTURÉ** (pointeur atomique NFS + init fail-closed + `test_k8s_persistence.py` `3/3 OK` + Check 10b K8s hard-kill).
+         - `AUD-UNL-007/008` : **CLÔTURÉ** (`RemoteHttpsDnsResolver` anti-SSRF / anti-loopback littéral + `redteam_sovereignty_and_redirects`).
+         - `AUD-UNL-009/010` + `AUD-X-010` (`CDX-UNL-011`, `UNL-PNC-10`) : **CLÔTURÉ** (`--llm-relay-prompt-file` câblé sur `unleash worker run`, preset `aifm_relay` aligné, canonicalisation `ryu` + `raw-bytes-v1`, `t_aud_unl_010_c14_preset` `2/2 PASS`).
+         - `AUD-UNL-011` (`CDX-UNL-012`) : **CLÔTURÉ** (pipeline batch/shards ADR-26 `--shard-id` câblé sur `unleash worker run`, tests `worker_missions_v2_batch` `100 % PASS`).
+         - `AUD-UNL-012..017` (`CDX-UNL-010/017/018/019`) : **CLÔTURÉ** (`--hector-intent-file`/`stdin` hors argv, streaming borné, trousseau/ACL, `RevokeSecretReference` suppression réelle + propagation d'erreur, rédaction `-passin`/arguments, `isolated_child_tmp_dir` hors `control.secret` prouvé `8/8 PASS`).
+         - `AUD-UNL-018` (`CDX-UNL-014`) : **CLÔTURÉ** (`t_aud_unl_018_browser_wiring` `1/1 PASS`).
+         - `AUD-UNL-019/020` (`CDX-UNL-007`) : **CLÔTURÉ** (`/api/v1/healthz` IPC borné `200`/`503` prouvé `2/2 PASS`, sondes K8s réelles).
+         - `AUD-UNL-021/022` (`CDX-UNL-008/016/031`) : **CLÔTURÉ** (rôle OIDC `viewer` strictement `403` sur mutations/import secrets, imputation acteur OIDC jusqu'au ledger, import secrets lié à `owner_actor` et clôturé `state='completed'` en SQLite).
+       - **Codex Audit `CDX-UNL-001..037` & `CDX-SYS-005..008`** :
+         - `001..003` + `CDX-SYS-008` : **CLÔTURÉ** (Lot 1, `agentsandbox` réel `1/1 PASS`).
+         - `004/005/029/030` : **CLÔTURÉ** (Lot 2B : statut vrai, `/resume-context` validé strictement avant `claim-start` avec `run_starts == 0` sur refus, `--resume-review` v1+v2, isolation PEM `generations/gen-<n>`).
+         - `006/007` : **CLÔTURÉ** (Lot 3 : NFS atomique + `/api/v1/healthz` IPC).
+         - `008/016/031` : **CLÔTURÉ** (Lot 1 : OIDC `viewer` `403`, imputation acteur, clôture durable import secrets).
+         - `009` (`NEW-UNL-CI`) : **CLÔTURÉ** (Lot 4A : `workflow_call` + `ci-gate` bloquant + moindre privilège `packages: write`).
+         - `010/017/018/019` : **CLÔTURÉ** (Lot 3 : vérifié au HEAD).
+         - `011/012/014` + `CDX-SYS-005..007` : **CLÔTURÉ** (Lot 2B : CLI C14/shards ADR-26 câblés, bootstrap versionné `unleash.workflow.v1.2`, navigateur `t_aud_unl_018_browser_wiring` `1/1 PASS` ; qualification live C12/JetStream reste du périmètre inter-dépôts C12).
+         - `013/015/022/023/024/025` : **CLÔTURÉ** (Lot 2A : `expire_due_workflow_timers`, `preview_digest` + `expected_preview_digest`, `ProviderPricing::Catalog`, `CreateRun.inputs` épinglés, `SimExplorer` `choice`/`repeat`, refus `PublicationOnly` avant engagement ; `t_cdx_lot2a_workflows_catalog` `3/3 PASS`, `budget_tests` `9/9 PASS`).
+         - `020/021` : **CLÔTURÉ** (Lot 3 : transport unifié Vertex `Bearer`, CA privée/mTLS, `extra_headers` ; `probe_transport_tests` `13/13 PASS`, `provider_profile` `100 % PASS`).
+         - `026..028/032/033` : **CLÔTURÉ** (Lot 4B : `verify_k8s_unleash.py` SSE bloquant + `--expected-digest`, `test_quick.py`, `examples/04` & `05`, test pont AST Rust→DOM `CDX-UNL-032`, gardes `make down/reset`).
+         - `034..037` : **CLÔTURÉ** (Lot 4C : alignement docs, `ai-guard-ingress-unleash-web.yaml`, `worker-missions-v2.md`).
+       - **Pistes `UNL-PNC-1..12` (Audit Claude §5.5)** :
+         - `UNL-PNC-1` (même-UID local) : **DOCUMENTÉ / FRONTIÈRE OS** (UDS `0600` par utilisateur OS selon `INV-032` ; isolation inter-processus exige mode strict / conteneur dédié).
+         - `UNL-PNC-2` (`trusted_proxies` K8s) : **CLÔTURÉ** (CIDR exacts des pods Traefik : `10.110.0.0/16` DEV, `10.120.0.0/16` QA).
+         - `UNL-PNC-3/4/6/7/8/9/11/12` : **TRACÉS / BORNÉS** (`UNL-PNC-5` et `UNL-PNC-10` **CLÔTURÉS** au code ; `UNL-PNC-3` worker bearer hors manifeste par défaut ; `UNL-PNC-4/6/7` politique `model_policy` vérifiée serveur sur `automation_runs` et `CreateRun` ; `UNL-PNC-8` clé publique non secrète + vérification Ed25519 anti-downgrade ; `UNL-PNC-9` aucun site `u64 > 2^53` exploitable ; `UNL-PNC-11` Seatbelt profil documenté / confinement strict conteneurisé en K8s ; `UNL-PNC-12` `emptyDir 4Gi` + `SSL_CERT_FILE` documenté pour K8s homelab).
 
 0al. **`2026-12-12T15:02:30+01:00` — `[DONE]` Lot 3 Mandat 58 (`g0038-consolidated-claude-codex`) — Transports Modèles Unifiés (`CDX-UNL-020/021`), Sécurité Locale & Résilience K8s (`CDX-UNL-006/007/010/017/018/019`) & Pistes `UNL-PNC-1..12` ; `[EN COURS]` Lot 4** :
      - **`CDX-UNL-020`** (`crates/unleash-model-router/src/{probe_transport.rs,probe_transport/exchange.rs,conversation_transport.rs,conversation_transport/remote.rs}`, `crates/unleash-store/src/provider_probe_generation/placement/remote.rs`, `crates/unleash-daemon/src/{provider_probe_generation_service/decision.rs,conversation_service.rs}`) :

@@ -5,13 +5,14 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -115,7 +116,7 @@ jobs:
           cargo build --workspace --all-features --locked --bin unleash --bin unleash-process-host --bin unleash-agent-worker
           cargo test --workspace --all-features --locked --no-fail-fast -- --ignored \
             --skip live_ --skip local_ollama_e2e_ \
-            --skip t_f002_mysql_ --skip t_lot5_aiguard_bin_ \
+            --skip t_f002_mysql_ --skip t_lot5_aiguard_bin_ --skip t_aiguard_live_cross_ \
             --skip ::nominal_generation_listener_fixture \
             --skip ::ollama_fixture_child \
             --skip ::t_f012_generation_active_mandate_persists_one_result_and_replays_after_restart \

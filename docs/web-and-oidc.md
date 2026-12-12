@@ -14,16 +14,17 @@
 
 ## 2. Protections réseau & navigateur
 
-- **Santé & bootstrap** : `GET /api/v1/auth/status` retourne `200 OK` JSON (`auth_mode`, `csrf_token`, etc.).
+- **Origine dédiée & assets construits** : en déploiement standard (`none`, `one_time_code`, `password`, `oidc`, `trusted_proxy`), `unleash-web` suppose une origine dédiée (ex. `https://unleash.example.com`) et nécessite le bundle compilé `apps/gui-renderer/dist` (`make build` ou `pnpm --dir apps/gui-renderer run build`). Pour un montage derrière préfixe de chemin (ex. `/ui-proxy/workspaces/<id>`), utiliser le profil opt-in `persistent_confined_ui` avec `UNLEASH_WEB_BASE_PATH` (injecte `<meta name="unleash-base-path">` consommé par `webBridge.ts`, les assets, l'API et le flux SSE).
+- **Santé & bootstrap** : `GET /api/v1/healthz` sonde le daemon `unleashd` par IPC borné (`200` sain / `503` si socket figé) ; `GET /api/v1/auth/status` retourne `200 OK` JSON (`auth_mode`, `csrf_token`, etc.).
 - **Anti-CSRF & DNS rebinding** : toute mutation/requête `POST /api/v1/{query,command}/...` valide `Host`, `Origin` (ou `Sec-Fetch-Site`), le cookie de session `HttpOnly` et l'en-tête `X-Unleash-CSRF`.
-- **CSP stricte & zéro secret navigateur (`INV-052`)** : les clés API ne transitent pas vers le navigateur ; `allow_web_secret_write_only` est désactivé par défaut.
+- **CSP stricte & zéro secret navigateur (`INV-052`)** : les clés API ne transitent pas vers le navigateur ; `allow_web_secret_write_only` est désactivé par défaut (et lié strictement à l'acteur authentifié + clôture durable `secret_import_sessions.state = 'completed'` lorsqu'activé).
 - **Flux temps réel SSE** : `GET /api/v1/events` avec reprise `Last-Event-ID` et bornage de connexions simultanées.
 
 ## 3. Rôles RBAC (`oidc` / `trusted_proxy`)
 
 Dans [`examples/07-web-ui-and-oidc/unleash-web-oidc.toml`](../examples/07-web-ui-and-oidc/unleash-web-oidc.toml) et [`deploy/web/unleash-web.example.toml`](../deploy/web/unleash-web.example.toml) :
-- **`unleash-operator`** : lecture complète + exécution des commandes autorisées.
-- **`unleash-viewer`** : lecture seule ; toute commande de mutation renvoie `403`.
+- **`unleash-operator`** (`allowed_roles`) : lecture complète + exécution des commandes autorisées (identité OIDC propagée jusqu'au ledger d'`unleashd`).
+- **`unleash-viewer`** (rôle lecture seule, explicité via `read_only_roles` ou reconnu sans rôle opérateur) : lecture seule (`GET /api/v1/operations`, `POST /api/v1/query/*`, `GET /api/v1/events`) ; toute commande `POST /api/v1/command/*` et tout import de secret `POST /api/v1/secrets/import-write-only` renvoient `403 Forbidden` sans toucher `unleashd`. Par défaut, si `unleash-viewer` n'est pas listé dans `allowed_roles` ni `read_only_roles`, la connexion OIDC est refusée fail-closed (`403`).
 
 ## 4. Démarrer en mode OIDC derrière reverse proxy (`ovtp-ops`)
 
