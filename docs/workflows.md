@@ -69,3 +69,5 @@ Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worke
 « Workers de replay observés » inclut aussi les workers terminés. Le détail de chaque état reste dans la projection du run.
 
 Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empreinte de la ligne courante. Une collection absente rend l’exploration partielle.
+
+Le délai d’une action démarre à son envoi. À l’échéance du run ou de l’action, le moteur refuse une réussite tardive. Un effet incertain conserve sa place et son bail jusqu’à réconciliation. Le balayage suivant clôt le run en échec avec `DEADLINE_EXCEEDED`.

@@ -1002,6 +1002,7 @@ struct DurableReplayPort<'a> {
     reconciliation_nodes: BTreeMap<String, ActionNode>,
     observed_outputs: HashMap<String, Value>,
     node_operations: BTreeMap<String, String>,
+    node_timeouts: BTreeMap<String, u64>,
     node_scopes: BTreeMap<String, String>,
     confirmed_keys: HashSet<String>,
     abandoned_keys: HashSet<String>,
@@ -1019,6 +1020,7 @@ impl<'a> DurableReplayPort<'a> {
         ev_tx: &'a mpsc::Sender<EventCursor>,
     ) -> Self {
         let mut node_operations = BTreeMap::new();
+        let mut node_timeouts = BTreeMap::new();
         let mut reconciliation_nodes = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
         let mut loop_ids = Vec::new();
@@ -1030,6 +1032,10 @@ impl<'a> DurableReplayPort<'a> {
                 if action.operation().id.as_str() == "demo.data.reconcile" {
                     reconciliation_nodes.insert(node.id().as_str().to_owned(), action.clone());
                 }
+                node_timeouts.insert(
+                    node.id().as_str().to_owned(),
+                    action.timeout_seconds().get(),
+                );
                 node_operations.insert(
                     node.id().as_str().to_owned(),
                     action.operation().id.as_str().to_owned(),
@@ -1090,6 +1096,7 @@ impl<'a> DurableReplayPort<'a> {
                 })
                 .collect(),
             node_operations,
+            node_timeouts,
             node_scopes,
             confirmed_keys,
             abandoned_keys,
@@ -1184,7 +1191,10 @@ impl<'a> DurableReplayPort<'a> {
             provider_idempotency_key: effect_key.to_owned(),
             payload_hash: Sha256Digest::from_bytes(payload_bytes),
         };
-        let res = self.runtime.store.begin_mechanical_replay_action(req);
+        let res = self
+            .runtime
+            .store
+            .begin_timed_replay_action(req, self.node_timeouts.get(leaf_id).copied());
         self.check_interrupted_on_err(res)
     }
 }

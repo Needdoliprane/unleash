@@ -350,3 +350,113 @@ fn t_f019_007_m16_any_success_releases_skipped_loop() {
         );
     }
 }
+
+#[test]
+fn t_f005_m16_deadline_retains_inflight_capacity() {
+    let dir = local_test_dir("m16-deadline").unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    let clock = Arc::new(unleash_testkit::ManualClock::default());
+    cfg.clock = clock.clone();
+    let mut bench = DriverTestBench::new_with_dir_and_config(dir, cfg);
+    let run_id = RunId::from_u128(0xD005_8010);
+    bench.create_and_start_run(run_id);
+    let (worker_id, active) = bench.admit_worker(run_id);
+    let store = &bench.runtime.store;
+    store
+        .start_mechanical_replay_worker(
+            worker_id,
+            active.reservation_id,
+            active.lease_id,
+            active.fence,
+        )
+        .unwrap();
+    let state = store.inspect_mechanical_replay_state(run_id).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let definition = ast::decode(&serde_json::to_vec(&state.workflow_json).unwrap()).unwrap();
+    let mut port = DurableReplayPort::new(&bench.runtime, &state, &active, &definition, &tx);
+    let action = port
+        .begin_action("observe_0", "implementation", "m16:observe")
+        .unwrap();
+    assert!(matches!(
+        action,
+        BeginMechanicalActionOutcome::Dispatched { .. }
+    ));
+    clock.advance_ms(4999);
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+    clock.advance_ms(1);
+    assert_eq!(store.expire_due_workflow_timers().unwrap().len(), 1);
+    let after = store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(after.run_state, "blocked");
+    assert_eq!(after.worker.state, "reconciling");
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+    assert!(store.read_snapshot(|conn,_| Ok(conn.query_row(
+        "SELECT c.state='reconciling' AND l.state='reconciling' FROM capacity_reservations c,resource_leases l WHERE c.reservation_id=?1 AND l.lease_id=?2",
+        rusqlite::params![active.reservation_id.to_string(),active.lease_id.to_string()],|r|r.get::<_,bool>(0))?)).unwrap());
+
+    // Simuler la décision de réconciliation pour isoler le deuxième passage du balayage.
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE actions SET disposition='external_effect_confirmed_by_evidence'
+             WHERE state='outcome_unknown' AND disposition IS NULL",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.expire_due_workflow_timers().unwrap().len(), 1);
+    let ended = store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(ended.run_state, "failed");
+    assert!(ended.active_reservation.is_none());
+    assert!(store.expire_due_workflow_timers().unwrap().is_empty());
+}
+
+#[test]
+fn t_f005_m16_deadline_beats_driver_failure() {
+    let dir = local_test_dir("m16-before-sweep").unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    let clock = Arc::new(unleash_testkit::ManualClock::default());
+    cfg.clock = clock.clone();
+    let mut bench = DriverTestBench::new_with_dir_and_config(dir, cfg);
+    let run_id = RunId::from_u128(0xD005_8010);
+    bench.create_and_start_run(run_id);
+    let (worker_id, active) = bench.admit_worker(run_id);
+    let store = &bench.runtime.store;
+    store
+        .start_mechanical_replay_worker(
+            worker_id,
+            active.reservation_id,
+            active.lease_id,
+            active.fence,
+        )
+        .unwrap();
+    let state = store.inspect_mechanical_replay_state(run_id).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let definition = ast::decode(&serde_json::to_vec(&state.workflow_json).unwrap()).unwrap();
+    let mut port = DurableReplayPort::new(&bench.runtime, &state, &active, &definition, &tx);
+    clock.advance_ms(86_400_000);
+    assert!(
+        port.begin_action("observe_0", "implementation", "late")
+            .is_err()
+    );
+    let cursor = store
+        .fail_or_block_mechanical_replay_run(
+            run_id,
+            worker_id,
+            Some((active.reservation_id, active.lease_id, active.fence)),
+            "CONTRACT_REJECTED",
+            "late",
+            false,
+        )
+        .unwrap();
+    let fired: bool = store.read_snapshot(|conn,_| Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_timers t JOIN events e ON e.event_id=t.fired_event_id
+        WHERE t.state='fired' AND e.sequence=?1)",[i64::try_from(cursor.sequence.as_u64()).unwrap()],|r|r.get(0))?)).unwrap();
+    assert!(fired);
+    let ended = store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(ended.run_state, "failed");
+    assert!(ended.actions.is_empty());
+}

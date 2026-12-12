@@ -771,7 +771,7 @@ fn run_event(
     })
 }
 
-fn deadline(now: TimestampMs, seconds: u32) -> Result<i64, StoreError> {
+pub(crate) fn deadline(now: TimestampMs, seconds: u32) -> Result<i64, StoreError> {
     now.as_i64()
         .checked_add(i64::from(seconds) * 1000)
         .ok_or_else(|| invalid("workflow deadline outside the storage range"))
