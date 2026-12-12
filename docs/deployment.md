@@ -50,3 +50,5 @@ La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8
 Lors d’une sauvegarde ou restauration gérée, chaque objet est lu par blocs de 8 Kio. Sa taille et son SHA-256 sont vérifiés avant le renommage du fichier de destination.
 
 Pour un même flux SQLite, la publication de `current` compare le couple (époque, séquence) sous verrou de volume. L’ancien instantané reste courant en cas de régression. Si sa base ou son marqueur est corrompu, la comparaison reprend sur la génération intègre de repli.
+
+La condition C5 exige le bilan final `23/23 PASS` du pack local, un code de sortie nul et aucune erreur signalée. Le pack compte les contrôles terminés. Une ligne isolée `OK` ou `[PASS]` ne valide plus la campagne.

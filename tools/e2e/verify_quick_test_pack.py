@@ -179,6 +179,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
     base_a = "https://unleash-a.ovpt.localhost:17434"
     base_b = "https://unleash-b.ovpt.localhost:17435"
 
+    passed = 0
     # 1. Positive logins & isolated data checks across Principale, A, B
     assert_login_and_revocation(
         ssl_ctx=ssl_ctx,
@@ -192,6 +193,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
         expected_profile_prefix_count=3,
         label="local:principal(:17432)",
     )
+    passed += 1
     assert_login_and_revocation(
         ssl_ctx=ssl_ctx,
         host_ip_map=host_ip_map,
@@ -204,6 +206,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
         expected_profile_prefix_count=3,
         label="local:entreprise-a(:17434)",
     )
+    passed += 1
     assert_login_and_revocation(
         ssl_ctx=ssl_ctx,
         host_ip_map=host_ip_map,
@@ -216,6 +219,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
         expected_profile_prefix_count=3,
         label="local:entreprise-b(:17435)",
     )
+    passed += 1
 
     for uname in ("admin-entreprise-a", "user1-a"):
         assert_login_and_revocation(
@@ -230,6 +234,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
             expected_profile_prefix_count=3,
             label="local:entreprise-a(:17434)",
         )
+        passed += 1
 
     for uname in ("admin-entreprise-b", "user1-b"):
         assert_login_and_revocation(
@@ -244,6 +249,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
             expected_profile_prefix_count=3,
             label="local:entreprise-b(:17435)",
         )
+        passed += 1
 
     assert_login_and_revocation(
         ssl_ctx=ssl_ctx,
@@ -257,6 +263,7 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
         expected_profile_prefix_count=3,
         label="local:principal(:17432)",
     )
+    passed += 1
 
     # 2. Cross-tenant & individual fail-closed 403 checks
     negative_matrix = [
@@ -275,9 +282,12 @@ def verify_local(ovtp_ops: Path, cert_export: Path) -> None:
                 password=users[uname]["password"],
                 desc=f"{lbl}:{uname}",
             )
+            passed += 1
             print(f"  [PASS] {lbl}: `{uname}` fail-closed refused (403, 0 cookie, API 401)")
 
-    print("=== Quick Test Pack (--env local) 100 % PASS ===")
+    if passed != 23:
+        raise SystemExit(f"Quick Test Pack (--env local) {passed}/23 contrôles exécutés")
+    print(f"=== Quick Test Pack (--env local) {passed}/23 PASS ===")
 
 
 def verify_k8s(env_name: str, ovtp_ops: Path) -> None:

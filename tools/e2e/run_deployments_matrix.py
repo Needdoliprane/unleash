@@ -1011,7 +1011,11 @@ def check_c4_oidc(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
 
 def check_c5_docker_compose() -> ConditionResult:
     rc, out = run_cmd_checked(["python3", "-B", "tools/e2e/verify_quick_test_pack.py", "--env", "local"], cwd=REPO_ROOT, timeout=180)
-    passed = rc == 0 and ("PASS" in out or "OK" in out)
+    passed = (
+        rc == 0
+        and out.strip().splitlines()[-1:] == ["=== Quick Test Pack (--env local) 23/23 PASS ==="]
+        and not re.search(r"\[FAIL\]|\bFAILED\b|\bFAIL:", out)
+    )
     tail = [line for line in out.strip().splitlines()[-6:] if line.strip()]
     return ConditionResult(
         5,
@@ -1021,7 +1025,7 @@ def check_c5_docker_compose() -> ConditionResult:
         "verify_quick_test_pack.py --env local (Principale, Entreprise A, Entreprise B)",
         passed,
         "PASS (23/23 contrôles OK)" if passed else f"FAIL (rc={rc})",
-        [f"Sortie `verify_quick_test_pack.py --env local` (exit `{rc}`) : " + (" | ".join(tail[-2:]) if tail else "ok")],
+        [f"Sortie `verify_quick_test_pack.py --env local` (exit `{rc}`) : " + (" | ".join(tail[-2:]) if tail else "aucune sortie")],
     )
 
 

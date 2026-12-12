@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from tools.e2e import run_deployments_matrix as matrix
@@ -22,3 +25,38 @@ class MatrixEvidence(unittest.TestCase):
                 result = matrix.check_c7_mysql()
                 self.assertEqual(result.passed, expected)
                 self.assertEqual(result.summary.startswith("PASS"), expected)
+
+    @patch.object(matrix, "run_cmd_checked")
+    def test_local_pack_requires_a_complete_final_count(self, run):
+        for rc, message in [
+            (0, "[PASS] one check OK"),
+            (0, "=== Quick Test Pack (--env local) 1/23 PASS ==="),
+            (0, "=== Quick Test Pack (--env local) 1/1 PASS ==="),
+            (0, "[FAIL] check\n=== Quick Test Pack (--env local) 23/23 PASS ==="),
+            (1, "=== Quick Test Pack (--env local) 23/23 PASS ==="),
+        ]:
+            with self.subTest(message=message):
+                run.return_value = rc, message
+                result = matrix.check_c5_docker_compose()
+                self.assertFalse(result.passed)
+                self.assertNotIn("23/23", result.summary)
+
+    @patch.object(matrix, "run_cmd_checked")
+    def test_local_pack_summary_matches_the_producer(self, run):
+        from tools.e2e import verify_quick_test_pack as pack
+
+        output = io.StringIO()
+        with (
+            patch.object(pack, "load_users_map"),
+            patch.object(pack, "make_strict_ssl_context"),
+            patch.object(pack, "assert_login_and_revocation") as positive,
+            patch.object(pack, "assert_oidc_denied_403") as negative,
+            redirect_stdout(output),
+        ):
+            pack.verify_local(Path("unused"), Path("unused"))
+        self.assertEqual((positive.call_count, negative.call_count), (8, 15))
+        self.assertIn("23/23", output.getvalue().splitlines()[-1])
+        run.return_value = 0, output.getvalue()
+        result = matrix.check_c5_docker_compose()
+        self.assertTrue(result.passed)
+        self.assertIn("23/23", result.summary)
