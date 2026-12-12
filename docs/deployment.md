@@ -56,3 +56,5 @@ Lors d’une sauvegarde ou restauration gérée, chaque objet est lu par blocs d
 Pour un même flux SQLite, la publication de `current` compare le couple (époque, séquence) sous verrou de volume. L’ancien instantané reste courant en cas de régression ou de changement de lignée. Si sa base ou son marqueur est corrompu, la comparaison reprend sur la génération intègre de repli.
 
 La condition C5 exige le bilan final `23/23 PASS` du pack local, un code de sortie nul et aucune erreur signalée. Le pack compte les contrôles terminés. Une ligne isolée `OK` ou `[PASS]` ne valide plus la campagne.
+
+Pour vérifier le calcul des verdicts sans déployer, lancez `python3 -B -m unittest discover -v -s tools -p "test_deployments_matrix*.py"`. Ces tests utilisent des doubles locaux et incluent la lecture du bilan produit par le pack.
