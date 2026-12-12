@@ -37,3 +37,5 @@ make example-05-automation
 - Les binaires `Chrome for Testing` + `chromedriver` sont **opt-in côté poste hôte** (inventoriés passivement par `GetHealth` ; jamais téléchargés implicitement et absents par conception de l'image conteneur minimale `debian:13-slim` de Kubernetes).
 
 Pour qualifier un workflow v1.2 avec un échantillon CSV, fournissez au moins une ligne de données en plus de l’en-tête.
+
+L’empreinte de lot inclut la projection des résultats observés après chaque ligne. À entrées identiques, une sortie différente change cette empreinte. La clé de reprise du crochet reste liée aux entrées.
