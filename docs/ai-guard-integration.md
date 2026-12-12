@@ -82,3 +82,5 @@ La réponse `shard-context` doit contenir `resume_after_index`. C12 indique expl
 Si C12 acquitte un élément mais signale un curseur plus avancé, le worker séquentiel arrête la passe avant l’élément suivant et le rapport final. Réconciliez l’élément déjà invoqué et le curseur côté C12 avant toute reprise.
 
 Si C12 a reçu l’événement final mais que sa confirmation locale échoue, la reprise sur le même journal réémet cet événement avec le même identifiant. Une fois la confirmation enregistrée, une nouvelle ouverture ne publie rien.
+
+Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Un autre Pod sans ce fichier ne peut pas retrouver les compteurs à partir du seul curseur.

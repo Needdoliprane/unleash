@@ -691,7 +691,7 @@ pub(crate) fn save_resume_dispatch_state(
     save_private_json_state(path, state, "journal de reprise")
 }
 
-fn save_private_json_state<T: Serialize>(
+pub(crate) fn save_private_json_state<T: Serialize>(
     path: &Path,
     state: &T,
     label: &str,

@@ -3636,7 +3636,11 @@ pub struct WorkerBatchOutcome {
     pub receipt: WorkerBatchReportReceipt,
 }
 
-fn sequential_commit_index(receipt: &WorkerItemCommitReceipt) -> Result<u32, BootstrapError> {
+fn checkpoint_shard_commit(
+    receipt: &WorkerItemCommitReceipt,
+    path: &Path,
+    cb_state: &crate::v2::BatchCircuitBreakerState,
+) -> Result<u32, BootstrapError> {
     if receipt.last_committed_index != receipt.item_index {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
@@ -3645,12 +3649,16 @@ fn sequential_commit_index(receipt: &WorkerItemCommitReceipt) -> Result<u32, Boo
             ),
         });
     }
+    crate::journal::save_private_json_state(path, cb_state, "coupe-circuit du shard")?;
     Ok(receipt.last_committed_index)
 }
 
 #[test]
 fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
+    let dir = unleash_testkit::local_test_dir("cb-order").unwrap();
+    let state = crate::v2::BatchCircuitBreakerState::default();
     for last in [1, 3, 999] {
+        let path = dir.path().join(format!("{last}.json"));
         let wire = serde_json::to_vec(&json!({
             "schema_version": crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2,
             "correlation_id": "11111111-1111-4111-8111-111111111111",
@@ -3660,11 +3668,42 @@ fn adr26_m16_sequential_pass_stops_when_c12_is_ahead() {
         .unwrap();
         let receipt = crate::v2::decode_item_commit_receipt_strict(&wire).unwrap();
         assert_eq!(
-            sequential_commit_index(&receipt).is_ok(),
+            checkpoint_shard_commit(&receipt, &path, &state).is_ok(),
             last == 1,
             "last={last}"
         );
+        assert_eq!(path.exists(), last == 1);
     }
+}
+
+#[test]
+fn adr26_m16_checkpoint_requires_durable_breaker_state() {
+    let dir = unleash_testkit::local_test_dir("cb-fault").unwrap();
+    let path = dir.path().join("cb.json");
+    let receipt = crate::v2::decode_item_commit_receipt_strict(
+        &serde_json::to_vec(&json!({
+            "schema_version": crate::v2::SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+            "correlation_id": "11111111-1111-4111-8111-111111111111",
+            "shard_id": "22222222-2222-4222-8222-222222222222",
+            "item_index": 9, "last_committed_index": 9,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let state = crate::v2::BatchCircuitBreakerState {
+        executed_samples: 10,
+        hard_failures: 10,
+        tripped: true,
+    };
+    std::fs::create_dir(&path).unwrap();
+    assert!(checkpoint_shard_commit(&receipt, &path, &state).is_err());
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(checkpoint_shard_commit(&receipt, &path, &state).unwrap(), 9);
+    let raw = crate::journal::read_verified_private_state_file(&path)
+        .unwrap()
+        .unwrap();
+    let restored: crate::v2::BatchCircuitBreakerState = serde_json::from_str(&raw).unwrap();
+    assert_eq!(restored, state);
 }
 
 /// Orchestre le pipeline complet `ADR-26` sur les 3 routes mTLS `worker-missions.v2` :
@@ -3741,22 +3780,16 @@ where
     let cb_state_path = cfg
         .state_file_path()
         .and_then(Path::parent)
-        .or(Some(cfg.rendezvous_dir()))
-        .map(|dir| {
-            dir.join(format!(
-                "shard-cb-{}-{}.json",
-                validated.mission.mission_id.hyphenated(),
-                options.shard_id.hyphenated()
-            ))
-        });
+        .unwrap_or_else(|| cfg.rendezvous_dir())
+        .join(format!(
+            "shard-cb-{}-{}.json",
+            validated.mission.mission_id.hyphenated(),
+            options.shard_id.hyphenated()
+        ));
     let mut cb_state = if effective_resume.is_some()
-        && let Some(ref p) = cb_state_path
-        && p.exists()
+        && let Some(raw) = crate::journal::read_verified_private_state_file(&cb_state_path)?
     {
-        let raw = std::fs::read(p).map_err(|err| BootstrapError::IntegrityViolation {
-            reason: format!("lecture état coupe-circuit shard impossible : {err}"),
-        })?;
-        serde_json::from_slice::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
+        serde_json::from_str::<crate::v2::BatchCircuitBreakerState>(&raw).map_err(|err| {
             BootstrapError::IntegrityViolation {
                 reason: format!("état coupe-circuit shard corrompu : {err}"),
             }
@@ -3833,21 +3866,13 @@ where
         let commit_rcpt = http_client
             .commit_shard_item(&commit_idem, &commit_req)
             .await?;
-        last_committed_index = Some(sequential_commit_index(&commit_rcpt)?);
+        last_committed_index = Some(checkpoint_shard_commit(
+            &commit_rcpt,
+            &cb_state_path,
+            &cb_state,
+        )?);
         committed_items = committed_items.saturating_add(1);
         outcomes.push(item_outcome);
-        if let Some(ref p) = cb_state_path
-            && let Ok(bytes) = serde_json::to_vec(&cb_state)
-        {
-            let tmp = p.with_extension("json.tmp");
-            let _ = std::fs::write(&tmp, &bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, p);
-        }
     }
 
     let report = BatchShardReport {
