@@ -499,7 +499,7 @@ function RunDetail({
             ) : null}
             {detail.replayWorkersCount > 0 ? (
               <>
-                <dt>Workers de replay actifs</dt>
+                <dt>Workers de replay observés</dt>
                 <dd>{String(detail.replayWorkersCount)}</dd>
               </>
             ) : null}
@@ -679,7 +679,7 @@ function RunDetail({
             { label: "Usage", value: detail.purpose },
             { label: "Révision", value: String(detail.revision) },
             { label: "Étapes suivies", value: String(detail.forEachCursors.length) },
-            { label: "Workers de replay actifs", value: String(detail.replayWorkersCount) },
+            { label: "Workers de replay observés", value: String(detail.replayWorkersCount) },
           ]}
           rawData={detail.snapshot}
         />

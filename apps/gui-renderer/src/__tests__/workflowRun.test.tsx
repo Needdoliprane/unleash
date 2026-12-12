@@ -1414,3 +1414,13 @@ it("T-F005-001 M16 — relit un aperçu périmé avant confirmation explicite", 
   expect(attempts[1]?.payload).toEqual({ expected_preview_digest: digest() });
   expect(attempts[1]?.command_id).not.toEqual(attempts[0]?.command_id);
 });
+
+it("T-F005-001 M16 — un worker terminé ne figure pas comme actif", async () => {
+  const transport = new FixtureTransport({
+    queries: { GetRun: response({ ...prepared, state: "succeeded", replay_workers: [{ state: "ended" }] }) },
+  });
+  render(<WorkflowRunViewer transport={transport} projectId={projectId} runId={runId} />);
+  await userEvent.setup().click(await screen.findByText("Informations techniques du run"));
+  expect(screen.queryByText("Workers de replay actifs")).not.toBeInTheDocument();
+  expect(screen.getByText("Workers de replay observés")).toBeVisible();
+});
