@@ -68,3 +68,5 @@ Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,cl
 - sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
 
 En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
+
+Après un résultat connu du proxy, le journal conserve l’événement final et sa clé jusqu’à l’accusé de réception. La reprise du même Pod peut renvoyer cet événement à C12 sans rappeler le proxy. Une issue incertaine exige toujours une réconciliation.

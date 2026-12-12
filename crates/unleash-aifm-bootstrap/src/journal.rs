@@ -246,6 +246,8 @@ pub(crate) struct PersistedResumeDispatchState {
     pub(crate) checkpoint_digest: String,
     pub(crate) stage: ResumeDispatchStage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_publication: Option<(String, crate::wire_v2::WorkerEventRequest)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) approval_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) approval_id: Option<String>,

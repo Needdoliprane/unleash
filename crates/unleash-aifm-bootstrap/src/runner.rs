@@ -2851,12 +2851,17 @@ pub async fn run_worker_resume_with_options(
     if let Some(prev) =
         load_resume_dispatch_state(&resume_journal_path, cfg.mission_id(), cfg.attempt_id())?
     {
-        return Err(BootstrapError::UncertainStartState {
-            stage: prev.stage.as_str().to_owned(),
-            reason: String::from(
-                "reprise Pod 2 déjà engagée ou terminée pour cette tentative ; aucun réenvoi Tool Proxy autorisé",
-            ),
-        });
+        return republish_terminal(
+            prev,
+            |saved| save_resume_dispatch_state(&resume_journal_path, saved),
+            &pod_uid,
+            options
+                .checkpoint_digest
+                .as_deref()
+                .or(cfg.checkpoint_digest()),
+            async |key, event| pre_http_client.publish_event(key, event).await.map(|_| ()),
+        )
+        .await;
     }
 
     let saved_ckpt = load_checkpoint_state(&checkpoint_journal_path, cfg.mission_id())?;
@@ -2914,6 +2919,7 @@ pub async fn run_worker_resume_with_options(
                 pod_uid: pod_uid.clone(),
                 checkpoint_digest: expected_checkpoint_digest.clone(),
                 stage: ResumeDispatchStage::DeniedOrRevoked,
+                terminal_publication: None,
                 approval_request_id: saved_ckpt.as_ref().map(|c| c.approval_request_id.clone()),
                 approval_id: None,
                 previous_evaluation_id: saved_ckpt
@@ -3217,6 +3223,7 @@ pub async fn run_worker_resume_with_options(
         pod_uid: pod_uid.clone(),
         checkpoint_digest: resume_ctx.checkpoint_digest.clone(),
         stage: ResumeDispatchStage::Dispatching,
+        terminal_publication: None,
         approval_request_id: Some(approval_request_id.clone()),
         approval_id: Some(approval_resolution.approval_id.clone()),
         previous_evaluation_id: Some(approval_resolution.previous_evaluation_id.clone()),
@@ -3291,8 +3298,6 @@ pub async fn run_worker_resume_with_options(
             ("not_executed", 0_u64)
         }
     };
-    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
-
     let done_event = resume_terminal_event(
         claim_start.mission_id,
         claim_start.attempt_id,
@@ -3300,14 +3305,21 @@ pub async fn run_worker_resume_with_options(
         blob.step_id,
         status_str,
         external_effects_executed,
-    )?;
+    )
+    .inspect_err(|_| {
+        let _ = save_resume_dispatch_state(&resume_journal_path, &dispatch_state);
+    })?;
     let ev2_idem = derive_v2_idempotency_key(
         "event",
         claim_start.mission_id,
         claim_start.attempt_id,
         &[claim_start.claim_id.as_bytes(), &done_seq.to_be_bytes()],
     );
-    let _ev2 = http_client.publish_event(&ev2_idem, &done_event).await?;
+    dispatch_state.terminal_publication = Some((ev2_idem.clone(), done_event.clone()));
+    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
+    http_client.publish_event(&ev2_idem, &done_event).await?;
+    dispatch_state.terminal_publication = None;
+    save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
     Ok(WorkerResumeOutcome {
         schema_version: String::from(SCHEMA_WORKER_RESUME_OUTCOME_V2),
@@ -3875,7 +3887,127 @@ fn t_adr25_m16_terminal_event_reports_only_executed_steps() {
             resume_terminal_event(Uuid::new_v4(), Uuid::new_v4(), 4, None, status, count).unwrap();
         assert_eq!(event.event_kind, kind);
         let counters = event.counters.unwrap();
-        assert_eq!(counters["steps_completed"], count);
-        assert_eq!(counters["tool_calls"], count);
+        assert_eq!(counters.get("steps_completed"), Some(&count));
+        assert_eq!(counters.get("tool_calls"), Some(&count));
     }
+}
+
+async fn republish_terminal(
+    mut prev: PersistedResumeDispatchState,
+    acknowledge: impl FnOnce(&PersistedResumeDispatchState) -> Result<(), BootstrapError>,
+    pod: &str,
+    digest: Option<&str>,
+    publish: impl AsyncFnOnce(&str, &WorkerEventRequest) -> Result<(), BootstrapError>,
+) -> Result<WorkerResumeOutcome, BootstrapError> {
+    let uncertain = || BootstrapError::UncertainStartState {
+        stage: prev.stage.as_str().to_owned(),
+        reason:
+            "Aucun événement terminal confirmé pour cette reprise. Réémission Tool Proxy interdite."
+                .into(),
+    };
+    let (key, event) = prev.terminal_publication.as_ref().ok_or_else(uncertain)?;
+    let count = match (prev.stage, prev.outcome) {
+        (ResumeDispatchStage::Executed, Some(ToolExecutionOutcome::Executed)) => 1,
+        (ResumeDispatchStage::NotExecuted, Some(ToolExecutionOutcome::NotExecuted)) => 0,
+        _ => return Err(uncertain()),
+    };
+    let mission_id = Uuid::parse_str(&prev.mission_id).map_err(|_| uncertain())?;
+    let attempt_id = Uuid::parse_str(&prev.attempt_id).map_err(|_| uncertain())?;
+    if prev.pod_uid != pod
+        || digest.is_some_and(|d| d != prev.checkpoint_digest)
+        || *event
+            != resume_terminal_event(
+                mission_id,
+                attempt_id,
+                event.sequence,
+                Some(event.step_id.clone()),
+                prev.stage.as_str(),
+                count,
+            )?
+    {
+        return Err(uncertain());
+    }
+    publish(key, event).await?;
+    prev.terminal_publication = None;
+    acknowledge(&prev)?;
+    Ok(WorkerResumeOutcome {
+        schema_version: SCHEMA_WORKER_RESUME_OUTCOME_V2.into(),
+        status: prev.stage.as_str().into(),
+        mission_id,
+        attempt_id,
+        pod_uid: prev.pod_uid,
+        claim_start: None,
+        checkpoint_state: CheckpointState::WaitingHumanApproval,
+        checkpoint_digest: prev.checkpoint_digest,
+        approval_request_id: prev.approval_request_id,
+        approval_resolution: None,
+        action_id: prev.action_id.and_then(|id| Uuid::parse_str(&id).ok()),
+        action_canonical_digest: prev.action_canonical_digest,
+        connector_id: prev.connector_id,
+        external_effects_executed: count,
+        outcome: prev.outcome,
+        execution_id: prev.execution_id,
+        replayed: prev.replayed,
+        reconcilable: prev.reconcilable,
+        summary: None,
+        rejection_code: None,
+    })
+}
+
+#[tokio::test]
+async fn t_adr25_m16_republish_terminal_after_lost_ack() {
+    let (mission, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = resume_terminal_event(mission, attempt, 4, None, "executed", 1).unwrap();
+    let mut snapshot = serde_json::json!({"schema_version":SCHEMA_RESUME_JOURNAL_V2,"mission_id":mission,"attempt_id":attempt,
+        "pod_uid":"pod","checkpoint_digest":"checkpoint","stage":"executed","outcome":ToolExecutionOutcome::Executed});
+    let previous = serde_json::from_value(snapshot.clone()).unwrap();
+    assert!(
+        republish_terminal(previous, |_| panic!(), "pod", None, async |_, _| panic!())
+            .await
+            .is_err()
+    );
+    snapshot.as_object_mut().unwrap().insert(
+        "terminal_publication".into(),
+        serde_json::json!(["idem", event]),
+    );
+    let mut calls = vec![];
+    for lost in [true, false] {
+        let saved = serde_json::from_value(snapshot.clone()).unwrap();
+        let mut acked = false;
+        let reply = republish_terminal(
+            saved,
+            |confirmed| {
+                assert!(confirmed.terminal_publication.is_none());
+                acked = true;
+                Ok(())
+            },
+            "pod",
+            Some("checkpoint"),
+            async |key, body| {
+                calls.push((key.to_owned(), body.clone()));
+                if lost {
+                    Err(BootstrapError::IntegrityViolation {
+                        reason: "ack lost".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(acked, !lost);
+        if lost {
+            assert!(reply.is_err());
+        } else {
+            assert_eq!(reply.unwrap().external_effects_executed, 1);
+        }
+    }
+    assert_eq!(calls, vec![("idem".to_owned(), event); 2]);
+    *snapshot.get_mut("stage").unwrap() = serde_json::json!("unknown");
+    let unknown = serde_json::from_value(snapshot).unwrap();
+    assert!(
+        republish_terminal(unknown, |_| panic!(), "pod", None, async |_, _| panic!())
+            .await
+            .is_err()
+    );
 }
