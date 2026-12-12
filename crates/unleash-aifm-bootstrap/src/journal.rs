@@ -15,7 +15,7 @@ use unleash_platform::{assert_not_under_claude, write_private_file_atomic};
 use unleash_protocol::from_json_str_strict;
 use uuid::Uuid;
 
-use crate::bootstrap::PinnedWorkflowBinding;
+use crate::bootstrap::{MaterializedWorkflowBundleV1, PinnedWorkflowBinding};
 use crate::error::BootstrapError;
 use crate::wire::{
     AppliedWorkflowReport, MissionKind, WorkerModelPolicy, WorkerReviewContext,
@@ -131,6 +131,8 @@ pub(crate) struct PersistedBootstrapState {
     pub(crate) manifest_model_policy: Option<WorkerModelPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_egress_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) materialized_bundle: Option<MaterializedWorkflowBundleV1>,
 }
 
 impl PersistedBootstrapState {
@@ -1011,6 +1013,7 @@ mod tests {
             manifest_allow_external: None,
             manifest_model_policy: None,
             manifest_egress_profile: None,
+            materialized_bundle: None,
         };
         save_bootstrap_state(&state_path, &st).unwrap();
         let hl = dir.path().join("state-hl.json");
@@ -1054,6 +1057,7 @@ mod tests {
             manifest_allow_external: None,
             manifest_model_policy: None,
             manifest_egress_profile: None,
+            materialized_bundle: None,
         };
         assert_eq!(base.effective_stage(), BootstrapStage::AckDispatched);
 

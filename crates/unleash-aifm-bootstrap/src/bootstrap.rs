@@ -7,6 +7,7 @@
 //! d'exécution métier ni créer de run.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ use unleash_domain::{
     Sha256Digest,
 };
 use unleash_platform::{
-    MAX_UNIX_SOCKET_PATH_BYTES, SOCKET_FILENAME, validate_unix_socket_path_len,
+    MAX_UNIX_SOCKET_PATH_BYTES, SOCKET_FILENAME, assert_not_under_claude,
+    validate_unix_socket_path_len, write_private_file_atomic,
 };
 use unleash_protocol::dto::WorkflowVersionProjection;
 use unleash_protocol::workflow_validation::WorkflowValidationStatus;
@@ -40,7 +42,7 @@ use crate::wire::{
     AppliedWorkflowReport, SCHEMA_ACK_RECEIPT_V1, STATUS_WORKER_DECLARATION_RECORDED,
     VerifiedAssignment, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
     WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest, WorkerModelPolicy,
-    parse_canonical_uuid,
+    WorkerWebhookAttachmentPageRequest, WorkflowExecutionBundleV1, parse_canonical_uuid,
 };
 
 /// Nombre maximal de rejeux `/acknowledge` sur coupure avant persistance serveur (`/acknowledgement` = `409`).
@@ -142,6 +144,193 @@ pub struct AcknowledgementSummary {
     pub receipt: WorkerAcknowledgementReceipt,
 }
 
+/// Page PNG assainie matérialisée localement après vérification cryptographique SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedSanitizedPageV1 {
+    /// Numéro de page 1-indexé.
+    pub page_number: u32,
+    /// Type MIME vérifié (`image/png` ou `image/webp`).
+    pub mime: String,
+    /// Empreinte SHA-256 vérifiée contre le bundle `aifm.workflow-execution.v1`.
+    pub sha256: String,
+    /// Largeur en pixels.
+    pub width: u32,
+    /// Hauteur en pixels.
+    pub height: u32,
+    /// Taille vérifiée en octets.
+    pub size_bytes: u64,
+    /// Chemin local confiné (`0600`) du fichier PNG vérifié dans l'espace de travail worker.
+    pub local_path: PathBuf,
+}
+
+/// Pièce jointe assainie CDR / `trusted` matérialisée dans l'espace de travail du worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedWebhookAttachmentV1 {
+    /// Identifiant UUID canonique de la pièce jointe.
+    pub attachment_id: String,
+    /// Nom de fichier assaini.
+    pub filename: String,
+    /// Type MIME réel détecté par magic bytes.
+    pub detected_mime: String,
+    /// Politique de confiance appliquée (`untrusted` ou `trusted`).
+    pub trust_mode: String,
+    /// Verdict CDR (`SANITIZED` ou `DIRECT_TRUSTED`).
+    pub cdr_status: String,
+    /// Texte OCR ou statique assaini (jamais d'octets binaires bruts non désarmés).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_text: Option<String>,
+    /// Chemin local confiné (`0600`) du texte assaini, si présent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_text_path: Option<PathBuf>,
+    /// Pages PNG rasterisées vérifiées et matérialisées localement.
+    #[serde(default)]
+    pub pages: Vec<MaterializedSanitizedPageV1>,
+}
+
+/// Bundle `aifm.workflow-execution.v1` matérialisé dans l'espace de travail confiné du worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedWorkflowBundleV1 {
+    /// Identifiant UUID de l'événement webhook AIFM.
+    pub event_uid: String,
+    /// Identifiant UUID du trigger webhook AIFM.
+    pub trigger_id: String,
+    /// Mode de confiance des pièces jointes (`untrusted` ou `trusted`).
+    pub trust_mode: String,
+    /// Empreinte SHA-256 vérifiée du workflow publié.
+    pub workflow_sha256: String,
+    /// Variables d'entrée mappées déclarativement vers le workflow.
+    pub inputs: Value,
+    /// Pièces jointes assainies matérialisées (zéro original brut).
+    pub attachments: Vec<MaterializedWebhookAttachmentV1>,
+    /// Répertoire confiné (`0700`) contenant `inputs.json` et les pages PNG assainies.
+    pub workspace_dir: PathBuf,
+}
+
+/// Matérialise dans `target_root` les seules pièces jointes assainies d'un bundle
+/// `aifm.workflow-execution.v1` en téléchargeant chaque page PNG depuis AIFM C12 via
+/// [`AifmHttpClient::fetch_webhook_attachment_page`] et en vérifiant son empreinte SHA-256
+/// avant toute écriture disque (`0600`, zéro original brut).
+///
+/// # Errors
+/// Retourne [`BootstrapError`] en cas d'invariant CDR/Zero-Secret violé, chemin `.claude/`
+/// interdit, échec réseau C12, signature PNG invalide ou divergence SHA-256 (fail-closed).
+pub async fn materialize_workflow_execution_bundle(
+    client: &AifmHttpClient,
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    bundle: &WorkflowExecutionBundleV1,
+    target_root: &Path,
+) -> Result<MaterializedWorkflowBundleV1, BootstrapError> {
+    bundle
+        .validate()
+        .map_err(|reason| BootstrapError::IntegrityViolation { reason })?;
+    assert_not_under_claude(target_root)?;
+
+    let event_uuid = parse_canonical_uuid(&bundle.event_uid).map_err(|reason| {
+        BootstrapError::IntegrityViolation {
+            reason: format!("event_uid invalide dans le bundle : {reason}"),
+        }
+    })?;
+    let workspace_dir = target_root.join(format!("webhook-bundle-{}", event_uuid.hyphenated()));
+    assert_not_under_claude(&workspace_dir)?;
+
+    let mut materialized_attachments = Vec::with_capacity(bundle.attachments.len());
+    let mut staged_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+
+    for att in &bundle.attachments {
+        let att_uuid = parse_canonical_uuid(&att.attachment_id).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("attachment_id invalide dans le bundle : {reason}"),
+            }
+        })?;
+        let att_dir = workspace_dir.join(att_uuid.hyphenated().to_string());
+        let mut pages = Vec::with_capacity(att.sanitized_pages.len());
+
+        for page in &att.sanitized_pages {
+            let req = WorkerWebhookAttachmentPageRequest::new(
+                mission_id,
+                attempt_id,
+                att_uuid,
+                page.page_number,
+            );
+            let (resp, verified_png) = client.fetch_webhook_attachment_page(&req, bundle).await?;
+            let local_path = att_dir.join(format!("page-{:03}.png", page.page_number));
+            staged_files.push((local_path.clone(), verified_png));
+            pages.push(MaterializedSanitizedPageV1 {
+                page_number: resp.page_number,
+                mime: resp.mime,
+                sha256: resp.sha256,
+                width: resp.width,
+                height: resp.height,
+                size_bytes: page.size_bytes,
+                local_path,
+            });
+        }
+
+        let sanitized_text_path = if let Some(ref txt) = att.sanitized_text {
+            let txt_path = att_dir.join("sanitized.txt");
+            staged_files.push((txt_path.clone(), txt.as_bytes().to_vec()));
+            Some(txt_path)
+        } else {
+            None
+        };
+
+        materialized_attachments.push(MaterializedWebhookAttachmentV1 {
+            attachment_id: att.attachment_id.clone(),
+            filename: att.filename.clone(),
+            detected_mime: att.detected_mime.clone(),
+            trust_mode: att.trust_mode.clone(),
+            cdr_status: att.cdr_status.clone(),
+            sanitized_text: att.sanitized_text.clone(),
+            sanitized_text_path,
+            pages,
+        });
+    }
+
+    // Write verified files ONLY after every single page across the entire bundle passed SHA-256 verification.
+    let materialized = MaterializedWorkflowBundleV1 {
+        event_uid: bundle.event_uid.clone(),
+        trigger_id: bundle.trigger_id.clone(),
+        trust_mode: bundle.trust_mode.clone(),
+        workflow_sha256: bundle.workflow_sha256.clone(),
+        inputs: bundle.inputs.clone(),
+        attachments: materialized_attachments,
+        workspace_dir: workspace_dir.clone(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&materialized).map_err(|err| {
+        BootstrapError::IntegrityViolation {
+            reason: format!("sérialisation du bundle matérialisé impossible : {err}"),
+        }
+    })?;
+    staged_files.push((workspace_dir.join("inputs.json"), manifest_bytes));
+
+    for (path, bytes) in &staged_files {
+        if let Some(parent) = path.parent() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(parent).map_err(|err| {
+                BootstrapError::StatePersistence {
+                    path: parent.display().to_string(),
+                    reason: format!("création répertoire bundle assaini échouée : {err}"),
+                }
+            })?;
+        }
+        write_private_file_atomic(path, bytes).map_err(|err| {
+            BootstrapError::StatePersistence {
+                path: path.display().to_string(),
+                reason: format!("écriture atomique fichier assaini échouée : {err}"),
+            }
+        })?;
+    }
+
+    Ok(materialized)
+}
+
 /// Résultat structuré complet du bootstrap worker AIFM (`0` run métier lancé).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapOutcome {
@@ -167,6 +356,9 @@ pub struct BootstrapOutcome {
     pub daemon: DaemonBootstrapIdentity,
     /// Preuve vérifiée de l'acquittement AIFM.
     pub acknowledgement: AcknowledgementSummary,
+    /// Bundle webhook `aifm.workflow-execution.v1` matérialisé (pages PNG assainies + entrées), si présent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_bundle: Option<MaterializedWorkflowBundleV1>,
 }
 
 impl BootstrapOutcome {
@@ -351,6 +543,39 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
     let local_doc_version =
         extract_and_verify_workflow_version(&workflow_text_utf8, &manifest.workflow.name)?;
 
+    // Étape 2b (Mandat 08) : si le manifeste transporte un bundle `aifm.workflow-execution.v1`,
+    // vérifier que `workflow_sha256` correspond exactement au digest du workflow publié et
+    // matérialiser uniquement les pages PNG assainies vérifiées SHA-256 (zéro original brut).
+    let materialized_bundle = if let Some(ref bundle) = manifest.workflow_execution_bundle {
+        if bundle.workflow_sha256 != manifest.workflow.digest {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "divergence workflow_sha256 entre le bundle ({}) et le manifeste ({})",
+                    bundle.workflow_sha256, manifest.workflow.digest
+                ),
+            });
+        }
+        let bundle_root = validated
+            .daemon
+            .state_file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(validated.daemon.rendezvous_dir.as_path())
+            .join("sanitized-bundles");
+        Some(
+            materialize_workflow_execution_bundle(
+                http_client,
+                validated.mission.mission_id,
+                validated.mission.attempt_id,
+                bundle,
+                &bundle_root,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Étape 3 : application et relecture complètes sur le daemon local via IPC public.
     let applied = apply_and_reread_workflow(
         ipc,
@@ -446,6 +671,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
         manifest_allow_external: manifest.allow_external,
         manifest_model_policy: manifest.model_policy,
         manifest_egress_profile: manifest.egress_profile.clone(),
+        materialized_bundle: materialized_bundle.clone(),
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &dispatched_state)?;
@@ -503,6 +729,7 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed_with_manifest(
             recovered_via_read,
             receipt,
         },
+        materialized_bundle,
     };
     Ok((outcome, confirmed_state, Some(manifest)))
 }
@@ -790,6 +1017,7 @@ fn persist_recovered_acknowledgement_outcome(
         manifest_allow_external: existing.manifest_allow_external,
         manifest_model_policy: existing.manifest_model_policy,
         manifest_egress_profile: existing.manifest_egress_profile.clone(),
+        materialized_bundle: existing.materialized_bundle.clone(),
     };
     if let Some(ref state_path) = validated.daemon.state_file_path {
         save_bootstrap_state(state_path, &confirmed_state)?;
@@ -813,6 +1041,7 @@ fn persist_recovered_acknowledgement_outcome(
             recovered_via_read: !existing.ack_confirmed,
             receipt,
         },
+        materialized_bundle: existing.materialized_bundle.clone(),
     };
     Ok((outcome, confirmed_state))
 }
@@ -1985,6 +2214,7 @@ mod tests {
             manifest_allow_external: None,
             manifest_model_policy: None,
             manifest_egress_profile: None,
+            materialized_bundle: None,
         };
         let state_path = dir.path().join("state.json");
         save_bootstrap_state(&state_path, &state).unwrap();

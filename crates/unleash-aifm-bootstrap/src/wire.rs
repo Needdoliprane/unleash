@@ -26,6 +26,15 @@ pub const SCHEMA_MANIFEST_V1: &str = "aifm.worker-mission.v1";
 /// Version de schéma de la réponse manifeste v2 universelle de `/fetch` (`ADR-25`).
 pub const SCHEMA_MANIFEST_V2: &str = "aifm.worker-mission.v2";
 
+/// Version de schéma du bundle d'exécution webhook & pièces assainies (`Mandat 08`).
+pub const SCHEMA_WORKFLOW_EXECUTION_V1: &str = "aifm.workflow-execution.v1";
+
+/// Version de schéma de la requête `/internal/v1/worker-missions/webhook-attachment-page`.
+pub const SCHEMA_ATTACHMENT_PAGE_REQUEST_V1: &str = "aifm.worker.attachment-page.request.v1";
+
+/// Version de schéma de la réponse `/internal/v1/worker-missions/webhook-attachment-page`.
+pub const SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1: &str = "aifm.worker.attachment-page.v1";
+
 /// Version de schéma de la requête `/internal/v1/worker-missions/acknowledge`.
 pub const SCHEMA_ACK_REQUEST_V1: &str = "aifm.worker-acknowledgement-request.v1";
 
@@ -261,6 +270,307 @@ impl std::fmt::Display for WorkerModelPolicy {
     }
 }
 
+/// Page rasterisée propre (PNG) issue du pipeline CDR AIFM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SanitizedAttachmentPageV1 {
+    /// Numéro de page 1-indexé.
+    pub page_number: u32,
+    /// Type MIME vérifié (`image/png` ou `image/webp`).
+    pub mime: String,
+    /// Empreinte SHA-256 de la page PNG désarmée.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub sha256: String,
+    /// Largeur en pixels de la page rasterisée.
+    pub width: u32,
+    /// Hauteur en pixels de la page rasterisée.
+    pub height: u32,
+    /// Taille en octets de la page rasterisée.
+    pub size_bytes: u64,
+}
+
+/// Pièce jointe assainie (CDR images ou extraction directe `trusted`) dans le bundle d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExecutionAttachmentV1 {
+    /// Identifiant UUID de la pièce jointe assainie.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attachment_id: String,
+    /// Nom de fichier assaini.
+    pub filename: String,
+    /// Type MIME réel détecté par magic bytes.
+    pub detected_mime: String,
+    /// Politique de confiance appliquée (`untrusted` ou `trusted`).
+    pub trust_mode: String,
+    /// Statut CDR (`SANITIZED` ou `DIRECT_TRUSTED`).
+    pub cdr_status: String,
+    /// Nombre de pages rasterisées disponibles.
+    pub sanitized_pages_count: u32,
+    /// Métadonnées et empreintes SHA-256 des pages rasterisées propres.
+    #[serde(default)]
+    pub sanitized_pages: Vec<SanitizedAttachmentPageV1>,
+    /// Texte OCR ou statique assaini extrait par le worker CDR.
+    #[serde(default)]
+    pub sanitized_text: Option<String>,
+    /// Rapport CDR détaillé (éléments neutralisés, DPI, digests).
+    #[serde(default)]
+    pub cdr_report: Value,
+}
+
+/// Configuration relais LLM C14 Zero-Secret embarquée dans le bundle d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExecutionC14RelayV1 {
+    /// Route interne mTLS C12 du relais LLM C14.
+    pub endpoint: String,
+    /// Garantie Worker Zero-Secret (doit valoir `true`).
+    pub zero_secret: bool,
+}
+
+/// Politique GuardPort v1.1 embarquée dans le bundle d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExecutionGuardPortV1 {
+    /// Version du protocole GuardPort (`v1.1`).
+    pub version: String,
+    /// Approbation humaine obligatoire pour tout effet externe.
+    pub require_approval_for_external_effects: bool,
+    /// Niveau MFA requis (`urn:ovpt:loa:2`).
+    pub mfa_acr: String,
+}
+
+/// Bundle canonique `aifm.workflow-execution.v1` livré au worker éphémère Unleash au démarrage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExecutionBundleV1 {
+    /// Version de schéma (`aifm.workflow-execution.v1`).
+    pub schema_version: String,
+    /// Identifiant UUID de l'événement webhook AIFM.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub event_uid: String,
+    /// Identifiant UUID du trigger webhook AIFM.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub trigger_id: String,
+    /// Mode de confiance des pièces jointes (`untrusted` ou `trusted`).
+    pub trust_mode: String,
+    /// Empreinte SHA-256 attendue du workflow publié.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub workflow_sha256: String,
+    /// Variables d'entrée mappées déclarativement vers le workflow.
+    #[serde(default)]
+    pub inputs: Value,
+    /// Liste des seules pièces jointes assainies (zéro original brut).
+    #[serde(default)]
+    pub attachments: Vec<WorkflowExecutionAttachmentV1>,
+    /// Configuration du relais LLM C14 Zero-Secret.
+    pub c14_relay: WorkflowExecutionC14RelayV1,
+    /// Politique GuardPort v1.1 d'approbation humaine 4-yeux.
+    pub guardport: WorkflowExecutionGuardPortV1,
+}
+
+impl WorkflowExecutionBundleV1 {
+    /// Valide strictement les invariants CDR / Zero-Secret du bundle avant exécution du DAG.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SCHEMA_WORKFLOW_EXECUTION_V1 {
+            return Err(format!("schema_version inattendu: {}", self.schema_version));
+        }
+        if !matches!(self.trust_mode.as_str(), "untrusted" | "trusted") {
+            return Err(format!("trust_mode invalide: {}", self.trust_mode));
+        }
+        if !self.c14_relay.zero_secret {
+            return Err("Invariant Worker Zero-Secret violé (c14_relay.zero_secret=false)".into());
+        }
+        for att in &self.attachments {
+            if att.cdr_status == "REJECTED_ATTACHMENT" {
+                return Err(format!("Pièce jointe rejetée interdite dans le bundle: {}", att.filename));
+            }
+            if att.trust_mode == "untrusted" && att.cdr_status != "SANITIZED" {
+                return Err(format!(
+                    "Pièce untrusted non désarmée par CDR refusée fail-closed: {}",
+                    att.filename
+                ));
+            }
+            for page in &att.sanitized_pages {
+                if page.mime != "image/png" && page.mime != "image/webp" {
+                    return Err(format!("Type MIME page assainie non autorisé: {}", page.mime));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Vérifie qu'une page PNG téléchargée depuis C12 correspond exactement au digest SHA-256 annoncé.
+    pub fn verify_sanitized_page_bytes(
+        &self,
+        attachment_id: &str,
+        page_number: u32,
+        png_bytes: &[u8],
+    ) -> Result<(), String> {
+        let att = self
+            .attachments
+            .iter()
+            .find(|a| a.attachment_id == attachment_id)
+            .ok_or_else(|| "attachment_id absent du bundle".to_string())?;
+        let page = att
+            .sanitized_pages
+            .iter()
+            .find(|p| p.page_number == page_number)
+            .ok_or_else(|| "page_number absent du bundle".to_string())?;
+        if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("Page CDR reçue n'est pas un PNG valide".into());
+        }
+        let actual = prefixed_sha256(png_bytes);
+        if actual != page.sha256 {
+            return Err(format!(
+                "Digest SHA-256 page CDR divergent (attendu {}, obtenu {actual})",
+                page.sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Taille maximale d'une réponse `/internal/v1/worker-missions/webhook-attachment-page` (8 MiB).
+pub const MAX_ATTACHMENT_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/webhook-attachment-page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWebhookAttachmentPageRequest {
+    /// Version de schéma (`aifm.worker.attachment-page.request.v1`).
+    pub schema_version: String,
+    /// UUID canonique de la mission attribuée.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID canonique de la pièce jointe assainie.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attachment_id: String,
+    /// Numéro de page 1-indexé (`1..=200`).
+    pub page_number: u32,
+}
+
+impl WorkerWebhookAttachmentPageRequest {
+    /// Construit une requête fermée pour récupérer une page PNG assainie depuis AIFM C12.
+    #[must_use]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        attachment_id: Uuid,
+        page_number: u32,
+    ) -> Self {
+        Self {
+            schema_version: String::from(SCHEMA_ATTACHMENT_PAGE_REQUEST_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            attachment_id: attachment_id.hyphenated().to_string(),
+            page_number,
+        }
+    }
+}
+
+/// Réponse fermée de `POST /internal/v1/worker-missions/webhook-attachment-page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWebhookAttachmentPageResponse {
+    /// Version de schéma (`aifm.worker.attachment-page.v1`).
+    pub schema_version: String,
+    /// UUID canonique de la pièce jointe.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attachment_id: String,
+    /// Numéro de page 1-indexé.
+    pub page_number: u32,
+    /// Type MIME vérifié (`image/png` ou `image/webp`).
+    pub mime: String,
+    /// Empreinte SHA-256 annoncée de la page rasterisée.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub sha256: String,
+    /// Largeur en pixels.
+    pub width: u32,
+    /// Hauteur en pixels.
+    pub height: u32,
+    /// Image PNG assainie encodée en Base64 standard.
+    pub content_base64: String,
+}
+
+impl WorkerWebhookAttachmentPageResponse {
+    /// Décode le contenu Base64 et vérifie l'en-tête PNG ainsi que l'empreinte SHA-256
+    /// contre le bundle `aifm.workflow-execution.v1` épinglé.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si le schéma, le Base64, les magic bytes
+    /// PNG ou l'empreinte SHA-256 divergent du bundle.
+    pub fn decode_and_verify_png(
+        &self,
+        bundle: &WorkflowExecutionBundleV1,
+    ) -> Result<Vec<u8>, BootstrapError> {
+        if self.schema_version != SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version page CDR inattendu: {}",
+                    self.schema_version
+                ),
+            });
+        }
+        let png_bytes = BASE64_STANDARD
+            .decode(self.content_base64.trim().as_bytes())
+            .map_err(|err| BootstrapError::IntegrityViolation {
+                reason: format!("décodage base64 page CDR échoué: {err}"),
+            })?;
+        let actual_sha = prefixed_sha256(&png_bytes);
+        if actual_sha != self.sha256 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "digest SHA-256 page CDR incohérent avec la réponse ({} != {})",
+                    actual_sha, self.sha256
+                ),
+            });
+        }
+        bundle
+            .verify_sanitized_page_bytes(&self.attachment_id, self.page_number, &png_bytes)
+            .map_err(|reason| BootstrapError::IntegrityViolation { reason })?;
+        Ok(png_bytes)
+    }
+}
+
+/// Décode strictement une réponse `/internal/v1/worker-missions/webhook-attachment-page`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la taille dépasse [`MAX_ATTACHMENT_PAGE_BYTES`],
+/// si l'UTF-8 ou le JSON est invalide ou si `schema_version` diffère de
+/// [`SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1`].
+pub fn decode_webhook_attachment_page_strict(
+    body: &[u8],
+) -> Result<WorkerWebhookAttachmentPageResponse, BootstrapError> {
+    if body.is_empty() || body.len() > MAX_ATTACHMENT_PAGE_BYTES {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "taille réponse /webhook-attachment-page hors bornes ({} octets)",
+                body.len()
+            ),
+        });
+    }
+    let text = std::str::from_utf8(body).map_err(|err| BootstrapError::IntegrityViolation {
+        reason: format!("réponse /webhook-attachment-page non UTF-8: {err}"),
+    })?;
+    let resp: WorkerWebhookAttachmentPageResponse = from_json_str_strict(text).map_err(|err| {
+        BootstrapError::IntegrityViolation {
+            reason: format!("réponse /webhook-attachment-page invalide: {err}"),
+        }
+    })?;
+    if resp.schema_version != SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "schema_version inattendu '{}' (attendu '{}')",
+                resp.schema_version, SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1
+            ),
+        });
+    }
+    Ok(resp)
+}
+
 /// Manifeste complet retourné par `POST /internal/v1/worker-missions/fetch` (`v1` ou `v2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerMissionManifest {
@@ -280,6 +590,8 @@ pub struct WorkerMissionManifest {
     pub model_policy: Option<WorkerModelPolicy>,
     /// Profil egress optionnel (`v2`, ex. `none`, `c12_only`, `connect_permits`).
     pub egress_profile: Option<String>,
+    /// Bundle d'exécution webhook & pièces jointes assainies (`aifm.workflow-execution.v1`).
+    pub workflow_execution_bundle: Option<WorkflowExecutionBundleV1>,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +619,8 @@ struct WorkerMissionManifestV2Raw {
     model_policy: Option<WorkerModelPolicy>,
     #[serde(default, deserialize_with = "deserialize_optional_egress_profile")]
     egress_profile: Option<String>,
+    #[serde(default)]
+    workflow_execution_bundle: Option<WorkflowExecutionBundleV1>,
 }
 
 impl<'de> Deserialize<'de> for WorkerMissionManifest {
@@ -333,11 +647,15 @@ impl<'de> Deserialize<'de> for WorkerMissionManifest {
                     allow_external: None,
                     model_policy: None,
                     egress_profile: None,
+                    workflow_execution_bundle: None,
                 })
             }
             SCHEMA_MANIFEST_V2 => {
                 let raw: WorkerMissionManifestV2Raw =
                     serde_json::from_value(value).map_err(de::Error::custom)?;
+                if let Some(ref bundle) = raw.workflow_execution_bundle {
+                    bundle.validate().map_err(de::Error::custom)?;
+                }
                 Ok(Self {
                     schema_version: raw.schema_version,
                     mission: raw.mission,
@@ -347,6 +665,7 @@ impl<'de> Deserialize<'de> for WorkerMissionManifest {
                     allow_external: raw.allow_external,
                     model_policy: raw.model_policy,
                     egress_profile: raw.egress_profile,
+                    workflow_execution_bundle: raw.workflow_execution_bundle,
                 })
             }
             other => Err(de::Error::custom(format!(
@@ -372,7 +691,8 @@ impl Serialize for WorkerMissionManifest {
         let field_count = 5
             + usize::from(self.allow_external.is_some())
             + usize::from(self.model_policy.is_some())
-            + usize::from(self.egress_profile.is_some());
+            + usize::from(self.egress_profile.is_some())
+            + usize::from(self.workflow_execution_bundle.is_some());
         let mut state = serializer.serialize_struct("WorkerMissionManifest", field_count)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("mission", &self.mission)?;
@@ -387,6 +707,9 @@ impl Serialize for WorkerMissionManifest {
         }
         if let Some(ref egress_profile) = self.egress_profile {
             state.serialize_field("egress_profile", egress_profile)?;
+        }
+        if let Some(ref bundle) = self.workflow_execution_bundle {
+            state.serialize_field("workflow_execution_bundle", bundle)?;
         }
         state.end()
     }
