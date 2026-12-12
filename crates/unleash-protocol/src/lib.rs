@@ -54,10 +54,11 @@ pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
     CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,
     DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope,
-    ExpiredControlSource, HOST_PROTOCOL_VERSION, HelloRequest, HelloResponse, LineageStatus,
-    MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolVersion,
-    QueryEnvelope, QueryResponse, READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity,
-    SubscribeEventsFrame, SubscribeEventsRequest, encode_base64_standard,
+    ExpiredControlSource, HOST_PROTOCOL_VERSION, HelloRequest, HelloResponse, IpcTraceContext,
+    IpcTraceContextFrame, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
+    READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
+    SubscribeEventsRequest, TRACE_CONTEXT_CAPABILITY, encode_base64_standard,
 };
 pub use errors::{
     ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass, UnknownReasonCodeError,

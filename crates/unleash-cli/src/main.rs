@@ -390,29 +390,49 @@ async fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout().lock());
         return CliExit::Success.into();
     }
-    match &cli.command {
+    let is_long_running_service = matches!(
+        &cli.command,
         Commands::Web { .. }
-        | Commands::AutoEntrypoint
+            | Commands::AutoEntrypoint
+            | Commands::Worker {
+                action: unleash_cli::WorkerCommand::PersistentUi(_),
+            }
+    );
+    match &cli.command {
+        Commands::Web { .. } => {
+            unleash_platform::logging::init_service_tracing(
+                "unleash-web",
+                unleash_platform::logging::LogLevel::Info,
+                !cli.json,
+            );
+        }
+        Commands::AutoEntrypoint
         | Commands::Worker {
             action: unleash_cli::WorkerCommand::PersistentUi(_),
         } => {
-            unleash_platform::logging::init_stderr_tracing(
+            unleash_platform::logging::init_service_tracing(
+                "unleash-worker",
                 unleash_platform::logging::LogLevel::Info,
+                !cli.json,
             );
         }
         Commands::Tui { .. } => {
             unleash_platform::logging::init_stderr_tracing_if_env_set();
         }
         _ => {
-            unleash_platform::logging::init_stderr_tracing(
+            unleash_platform::logging::init_service_tracing(
+                "unleash-cli",
                 unleash_platform::logging::LogLevel::Warn,
+                false,
             );
         }
     }
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
-            if !matches!(cli.command, Commands::Tui { .. } | Commands::Web { .. }) || emit_json {
+            if (!matches!(cli.command, Commands::Tui { .. }) && !is_long_running_service)
+                || emit_json
+            {
                 let mut out = std::io::stdout().lock();
                 if !emit_json
                     && let Commands::Provider { action } = &cli.command
@@ -428,12 +448,23 @@ async fn main() -> ExitCode {
             success_exit(&val).into()
         }
         Err(err) => {
-            let mut err_out = std::io::stderr().lock();
-            if emit_json {
-                let payload = error_json(&err);
-                let _ = writeln!(err_out, "{payload}");
+            if is_long_running_service
+                && !emit_json
+                && unleash_platform::logging::is_json_log_format_env()
+            {
+                tracing::error!(
+                    error_code = "SERVICE_RUNTIME_ERROR",
+                    error = %err,
+                    "service.exited_with_error"
+                );
             } else {
-                let _ = writeln!(err_out, "{err}");
+                let mut err_out = std::io::stderr().lock();
+                if emit_json {
+                    let payload = error_json(&err);
+                    let _ = writeln!(err_out, "{payload}");
+                } else {
+                    let _ = writeln!(err_out, "{err}");
+                }
             }
             cli_error_exit(&err).into()
         }

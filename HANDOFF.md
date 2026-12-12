@@ -4,14 +4,43 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T12:38:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T13:00:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (alignée 1:1 avec `main` en fast-forward sur demande explicite de Louis)
-- **SHA Git de départ (`g0036-persistent-confined-ui`)** : `ea3021d1`
-- **SHA Git courant** : `6f54e5a5` (+ ce commit de traçabilité `HANDOFF.md`, promu `--ff-only` sur `main`)
-- **État `git status`** : propre (worktree `.claude/worktree/mandat-08-webhooks` retiré, `validate.py .` `0 errors`, `core.fileMode = false`, zéro secret exposé `INV-052`)
+- **Branche active** : `goal/g0037-ovpt-json-logging-trace` (créée depuis `dev@b760ba0a`, `main` synchronisé à `b760ba0a`)
+- **SHA Git de départ (`g0037-ovpt-json-logging-trace`)** : `b760ba0a`
+- **SHA Git courant** : `b760ba0a` (+ Lots 1, 2 & 3 Mandat 45 terminés et prouvés en E2E local ; Lot 4 portes complètes & déploiement K8s DEV/QA en cours)
+- **État `git status`** : travaux `g0037` Lot 4 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0ag. **`2026-12-12T13:00:30+01:00` — `[DONE]` Lots 2 & 3 Mandat 45 (`g0037-ovpt-json-logging-trace`) & `[EN COURS]` Lot 4 (Portes workspace, CI OCI, déploiement K8s DEV & QA + preuve live VictoriaLogs)** :
+     - **Lot 2 (`[DONE]`)** :
+       - `crates/unleash-protocol/src/{envelopes,lib}.rs` : capacité opt-in `TRACE_CONTEXT_CAPABILITY = "trace_context_v1"` + DTOs fermés `IpcTraceContext` / `IpcTraceContextFrame` (zéro rupture de schéma `unleash.ipc.v2` ni `ts-rs`).
+       - `crates/unleash-client/src/{transport,client,events}.rs` : envoi pipelined d'`IpcTraceContextFrame` avant `CommandEnvelope`, `QueryEnvelope` et `SubscribeEventsRequest` lorsque `trace_context_v1` est négocié et qu'un `TraceContext` est actif.
+       - `crates/unleash-daemon/src/ipc/mod.rs` : annonce `trace_context_v1` dans `HelloResponse.capabilities`, consommation par requête dans `dispatch_incoming_frame`, ouverture d'un span enfant `ipc.request` (`parent_span_id == unleash_web.span_id`) et émission structurée `ipc.query.completed`, `ipc.command.completed` et `ipc.subscribe.started`.
+       - `crates/unleash-web/src/server.rs` : middleware HTTP englobant 100 % des requêtes (`X-Request-ID` & `traceparent` validés/générés et renvoyés dans chaque réponse, `scope_trace_context`, `http.request.completed` avec `http_method`, `http_path` sans query string, `http_status`, `duration_ms`, `actor_type`, `tenant_id`, `error_code`, filtrage à `debug` des sondes `kube-probe/*` `200 OK` sur `/api/v1/healthz`).
+       - `crates/unleash-daemon/src/main.rs` & `crates/unleash-cli/src/{main,web,persistent_ui}.rs` : bascule `init_service_tracing(...)` (`stdout` en mode JSON pour `init-unleashd-dirs`, `unleashd`, `unleash-web`, `unleash-worker`, `stderr` préservé pour `--ready-json` et CLI `--json`), suppression des `writeln!` texte brut en mode JSON.
+       - Propagation HTTP sortante (`X-Request-ID` + `traceparent`) : `crates/unleash-guard-adapter/src/adapter.rs`, `crates/unleash-aifm-bootstrap/src/client.rs`, `crates/unleash-model-router/src/aifm_relay.rs`.
+     - **Lot 3 (`[DONE]`)** :
+       - `deploy/k8s/base/deployment.yaml` : ajout `UNLEASH_LOG_FORMAT=json` + `UNLEASH_LOG_SERVICE` (`init-unleashd-dirs`, `unleashd`, `unleash-web`).
+       - `crates/unleash-cli/tests/logging_trace_propagation.rs` : test E2E réel multi-processus (`unleashd` + `unleash web serve`).
+       - **Preuves Lots 2 & 3** :
+         - `cargo clippy -p unleash-platform -p unleash-protocol -p unleash-client -p unleash-guard-adapter -p unleash-model-router -p unleash-aifm-bootstrap -p unleash-daemon -p unleash-web -p unleash-cli --all-targets --all-features --locked -- -D warnings` : **0 warning**.
+         - `UNLEASH_LIVE_TESTS=0 cargo test -p unleash-cli --test logging_trace_propagation --locked -- --nocapture` : **`1/1 PASS` (`2.60s`)** — 100 % NDJSON sur `stdout` (`stderr` vide), `X-Request-ID` + `traceparent` bout-en-bout (`unleashd.parent_span_id == unleash_web.span_id`), query string strippée, 0 fuite des 4 secrets canaris, silence des sondes `kube-probe/*`.
+         - `UNLEASH_LIVE_TESTS=0 cargo test -p unleash-web --test healthz_daemon_probe --locked` : **`2/2 PASS` (`1.53s`)**.
+     - **Lot 4 (`[EN COURS]`)** : portes complètes workspace (`fmt`, `clippy`, `doc`, `deny`, tests, SBOM/SPDX, `validate.py`, `kustomize`), intégration `dev`, CI OCI `dolicorp/unleash`, miroir Harbor DEV, déploiement K8s DEV & QA et preuves réelles `verify-k8s-logs.py` + `verify_k8s_unleash.py` + requête VictoriaLogs.
+
+0af. **`2026-12-12T12:50:00+01:00` — `[DONE]` Lot 1 Mandat 45 (`g0037-ovpt-json-logging-trace`)** :
+     - **Lot 1 (`[DONE]`)** — `crates/unleash-platform/src/logging.rs` (+ `crates/unleash-platform/Cargo.toml`, `crates/unleash-cli/Cargo.toml`, `Cargo.lock` sans aucune nouvelle dépendance externe) :
+       - Format NDJSON canonique OVPT (`timestamp` RFC 3339 UTC ms `Z`, `level` minuscule `debug|info|warn|error`, `service`, `message`, `target`), sélection via `UNLEASH_LOG_FORMAT=json|pretty|text` (auto-`json` sous `KUBERNETES_SERVICE_HOST`), héritage complet des champs typés des spans `tracing` (`CURRENT_SPAN_STACK`), `strip_query_string` automatique sur `http_path`/`path`, rédaction Zero-Secret renforcée (`dckr_pat_`, `dckr_oat_`, `Set-Cookie:`, `client_secret`, `?code=`, `?state=`, `?token=`, `Bearer `, JWT, clés OpenAI/Google, PEM).
+       - `TraceContext` (`request_id`, `trace_id`, `span_id`, `parent_span_id`, `tenant_id`), validation `X-Request-ID` & `traceparent` W3C, `for_child_hop()`, `tokio::task_local!` (`scope_trace_context` / `current_trace_context`).
+       - **Preuves Lot 1** : `cargo clippy -p unleash-platform --all-targets --all-features --locked -- -D warnings` (**0 warning**), `cargo test -p unleash-platform --lib logging --locked` (**`5/5 PASS`**).
+     - **Lot 2 (`[EN COURS]`)** — Propagation bout-en-bout (`unleash-protocol`, `unleash-client`, `unleash-daemon`, `unleash-web`, `unleash-cli`, sorties HTTP `unleash-guard-adapter`, `unleash-aifm-bootstrap`, `unleash-model-router`).
+
+0ae. **`2026-12-12T12:44:00+01:00` — `[DONE]` Démarrage & cadrage Mandat 45 (`g0037-ovpt-json-logging-trace`) — Uniformisation Logs JSON OVPT & Traçabilité Bout-en-Bout** :
+     - Lecture des références canoniques `/Volumes/personal_folder/ovtp-ops/docs/logging-contract.md`, `reports/k8s-logs-qualification-dev-qa.md` (constat initial Unleash : `0.0 %` JSON sur DEV/QA, texte `tracing` + `writeln!` démarrage `unleash-web`) et `scripts/verify-k8s-logs.py`.
+     - Branche locale `goal/g0037-ovpt-json-logging-trace` créée depuis `dev@b760ba0a`, fiche `.claude/state/goals/g0037-ovpt-json-logging-trace/goal.md` initialisée.
+     - Démarrage immédiat du **Lot 1** : enrichissement de `crates/unleash-platform/src/logging.rs` (NDJSON OVPT `timestamp`/`level`/`service`/`message`, héritage des spans `tracing`, `TraceContext` W3C `X-Request-ID`/`traceparent` + `tokio::task_local!`, rédaction Zero-Secret renforcée — zéro nouvelle dépendance externe).
 
 0ad. **`2026-12-12T12:38:00+01:00` — `[DONE]` Synchronisation `dev` (incluant PR #1 `feat/webhooks-cdr-triggers@6f54e5a5`) et promotion fast-forward de `main` (demande explicite de Louis)** :
      - **Intégration PR #1 (`feat/webhooks-cdr-triggers`)** : PR #1 mergée dans `origin/dev@6f54e5a5` (incluant `7eb2f17d` résolvant `clippy::large_futures`), CI `.github/workflows/ci.yml` (`48930819660`) **`success`** et `container-image` (`48930819624`) **`success`**.

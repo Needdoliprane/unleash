@@ -129,7 +129,28 @@ async fn run_serve(
         "http"
     };
 
+    tracing::info!(
+        scheme,
+        listen_addr = %bound_addr,
+        auth_mode = auth_mode.as_str(),
+        unauthenticated_remote_warning = server.unauthenticated_remote_warning(),
+        "unleash-web.listening"
+    );
+    if server.unauthenticated_remote_warning() {
+        tracing::warn!(
+            auth_mode = auth_mode.as_str(),
+            "auth_mode=none actif en mode distant (allow_unauthenticated_remote=true) : protéger par VPN ou reverse proxy authentifiant"
+        );
+    }
+    if server.initial_one_time_code().is_some()
+        && let Some(path) = otp_output_file.as_deref()
     {
+        tracing::info!(
+            otp_output_file = %path.display(),
+            "Code unique opérateur écrit en mode 0600 (non journalisé)"
+        );
+    }
+    if !unleash_platform::logging::is_json_log_format_env() {
         let mut err_out = std::io::stderr().lock();
         write_startup_operator_notices(
             &mut err_out,
@@ -143,6 +164,11 @@ async fn run_serve(
     }
 
     server.serve_until(wait_shutdown_signal()).await?;
+    tracing::info!(
+        listen_addr = %bound_addr,
+        auth_mode = auth_mode.as_str(),
+        "unleash-web.stopped"
+    );
 
     Ok(json!({
         "status": "stopped",

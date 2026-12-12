@@ -58,6 +58,11 @@ spec:
               fi
               mkdir -p /var/lib/unleash/data/artifacts /var/lib/unleash/data/maintenance
               chmod a-s,u=rwx,go= /var/lib/unleash/data /var/lib/unleash/home /var/lib/unleash/config /var/lib/unleash/state /run/unleash-rdv/rdv
+          env:
+            - name: UNLEASH_LOG_FORMAT
+              value: json
+            - name: UNLEASH_LOG_SERVICE
+              value: init-unleashd-dirs
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -149,6 +154,10 @@ spec:
               value: /var/lib/unleash/config/ca-bundle.crt
             - name: UNLEASH_LIVE_TESTS
               value: "0"
+            - name: UNLEASH_LOG_FORMAT
+              value: json
+            - name: UNLEASH_LOG_SERVICE
+              value: unleashd
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -237,6 +246,10 @@ spec:
               value: /run/unleash-rdv/rdv/daemon.sock
             - name: UNLEASH_LIVE_TESTS
               value: "0"
+            - name: UNLEASH_LOG_FORMAT
+              value: json
+            - name: UNLEASH_LOG_SERVICE
+              value: unleash-web
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

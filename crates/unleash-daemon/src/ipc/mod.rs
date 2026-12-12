@@ -22,18 +22,20 @@ use tokio::net::{UnixListener, UnixStream};
 #[cfg(all(test, feature = "mysql"))]
 use tokio::sync::MutexGuard;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tracing::Instrument as _;
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ProjectId,
     RequestId, Sequence, Sha256Digest, StreamId,
 };
+use unleash_platform::logging::{TraceContext, current_trace_context, scope_trace_context};
 use unleash_platform::verify_same_uid_peer;
 use unleash_protocol::{
     ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor,
-    EventEnvelope, HelloRequest, HelloResponse, IpcError, MAX_CLIENT_UPLOAD_BYTES, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode,
-    ReceiptState, RetryClass, SubscribeEventsRequest, from_json_str_strict,
-    parse_json_value_strict,
+    EventEnvelope, HelloRequest, HelloResponse, IpcError, IpcTraceContextFrame,
+    MAX_CLIENT_UPLOAD_BYTES, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, SubscribeEventsRequest,
+    TRACE_CONTEXT_CAPABILITY, from_json_str_strict, parse_json_value_strict,
 };
 #[cfg(all(test, feature = "mysql"))]
 use unleash_store::mysql::MySqlProjectStore;
@@ -829,6 +831,7 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
         access.upload_budget.clone(),
         CLIENT_UPLOAD_TTL,
     );
+    let mut pending_trace: Option<TraceContext> = None;
     loop {
         let now = Instant::now();
         uploads.purge_expired(now);
@@ -888,7 +891,16 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
             }
         };
 
-        if !dispatch_incoming_frame(&mut stream, &backend, &session, &mut uploads, &frame).await {
+        if !Box::pin(dispatch_incoming_frame(
+            &mut stream,
+            &backend,
+            &session,
+            &mut uploads,
+            &mut pending_trace,
+            &frame,
+        ))
+        .await
+        {
             uploads.clear();
             return;
         }
@@ -978,7 +990,7 @@ async fn perform_hello_handshake(
     };
 
     let (authority_generation, daemon_epoch, daemon_instance_id, stream_id) = backend.identity();
-    let capabilities = match backend {
+    let mut capabilities = match backend {
         SocketBackend::Sqlite(_) => session_capability_labels(&session),
         #[cfg(all(test, feature = "mysql"))]
         SocketBackend::MySql(_) => {
@@ -992,6 +1004,13 @@ async fn perform_hello_handshake(
             granted
         }
     };
+    if !capabilities
+        .iter()
+        .any(|cap| cap == TRACE_CONTEXT_CAPABILITY)
+    {
+        capabilities.push(TRACE_CONTEXT_CAPABILITY.to_owned());
+        capabilities.sort();
+    }
     let resp = HelloResponse {
         protocol_version: ProtocolVersion,
         authority_generation,
@@ -1019,6 +1038,7 @@ async fn dispatch_incoming_frame(
     backend: &SocketBackend,
     session: &AuthenticatedSession,
     uploads: &mut ConnectionUploads,
+    pending_trace: &mut Option<TraceContext>,
     frame: &[u8],
 ) -> bool {
     let text = match std::str::from_utf8(frame) {
@@ -1067,46 +1087,40 @@ async fn dispatch_incoming_frame(
     let now = Instant::now();
     uploads.purge_expired(now);
 
+    if obj.contains_key("trace_context") {
+        *pending_trace = decode_trace_context_frame(frame);
+        // Trame pipelined sans accusé : la requête/commande/souscription suivante la consomme.
+        return true;
+    }
+
     if obj.contains_key("command_type") {
-        return match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
-            Ok(cmd) => {
-                let upload_slot = uploads.take_for_command(&session.actor_id, cmd.command_id, now);
-                match backend {
-                    SocketBackend::Sqlite(state) => {
-                        !handle_command_frame(stream, state, session, cmd, upload_slot).await
-                    }
-                    #[cfg(all(test, feature = "mysql"))]
-                    SocketBackend::MySql(state) => {
-                        drop(upload_slot);
-                        handle_mysql_command(stream, state, session, &cmd).await
-                    }
-                }
-            }
-            Err(ipc_err) => {
-                if let Some(cid) = extract_command_id_hint(obj) {
-                    let _ = uploads.take_for_command(&session.actor_id, cid, now);
-                }
-                write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
-                    .await
-                    .is_ok()
-            }
-        };
+        let incoming_trace = pending_trace.take();
+        return run_with_ipc_trace(
+            incoming_trace,
+            Box::pin(dispatch_command_frame(
+                stream, backend, session, uploads, frame, obj, now,
+            )),
+        )
+        .await;
     }
 
     if obj.contains_key("query_type") {
-        return match decode_strict_with_v1_check::<QueryEnvelope>(frame) {
-            Ok(query) => handle_query_frame(stream, backend, session, query)
-                .await
-                .is_ok(),
-            Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
-                .await
-                .is_ok(),
-        };
+        let incoming_trace = pending_trace.take();
+        return run_with_ipc_trace(
+            incoming_trace,
+            Box::pin(dispatch_query_frame(stream, backend, session, frame)),
+        )
+        .await;
     }
 
     if obj.contains_key("after_sequence") && obj.contains_key("stream_id") {
+        let incoming_trace = pending_trace.take();
         uploads.clear();
-        handle_subscribe_frame(stream, backend, session, text).await;
+        run_with_ipc_trace(
+            incoming_trace,
+            Box::pin(handle_subscribe_frame(stream, backend, session, text)),
+        )
+        .await;
         return false;
     }
 
@@ -1117,6 +1131,7 @@ async fn dispatch_incoming_frame(
         return handle_upload_segment_frame(stream, backend, session, uploads, text, obj).await;
     }
 
+    *pending_trace = None;
     let ipc = IpcError::new(
         ErrorCode::InvalidArgument,
         None,
@@ -1126,6 +1141,109 @@ async fn dispatch_incoming_frame(
     write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
         .await
         .is_ok()
+}
+
+fn decode_trace_context_frame(frame: &[u8]) -> Option<TraceContext> {
+    decode_strict_with_v1_check::<IpcTraceContextFrame>(frame)
+        .ok()
+        .and_then(|decoded| {
+            TraceContext {
+                request_id: decoded.trace_context.request_id,
+                trace_id: decoded.trace_context.trace_id,
+                span_id: decoded.trace_context.span_id,
+                parent_span_id: decoded.trace_context.parent_span_id,
+                tenant_id: decoded.trace_context.tenant_id,
+            }
+            .validated()
+        })
+}
+
+async fn dispatch_query_frame(
+    stream: &mut UnixStream,
+    backend: &SocketBackend,
+    session: &AuthenticatedSession,
+    frame: &[u8],
+) -> bool {
+    match decode_strict_with_v1_check::<QueryEnvelope>(frame) {
+        Ok(query) => handle_query_frame(stream, backend, session, query)
+            .await
+            .is_ok(),
+        Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok(),
+    }
+}
+
+async fn dispatch_command_frame(
+    stream: &mut UnixStream,
+    backend: &SocketBackend,
+    session: &AuthenticatedSession,
+    uploads: &mut ConnectionUploads,
+    frame: &[u8],
+    obj: &Map<String, Value>,
+    now: Instant,
+) -> bool {
+    match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
+        Ok(cmd) => {
+            let upload_slot = uploads.take_for_command(&session.actor_id, cmd.command_id, now);
+            match backend {
+                SocketBackend::Sqlite(state) => {
+                    !handle_command_frame(stream, state, session, cmd, upload_slot).await
+                }
+                #[cfg(all(test, feature = "mysql"))]
+                SocketBackend::MySql(state) => {
+                    drop(upload_slot);
+                    handle_mysql_command(stream, state, session, &cmd).await
+                }
+            }
+        }
+        Err(ipc_err) => {
+            if let Some(cid) = extract_command_id_hint(obj) {
+                let _ = uploads.take_for_command(&session.actor_id, cid, now);
+            }
+            write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                .await
+                .is_ok()
+        }
+    }
+}
+
+async fn run_with_ipc_trace<F>(incoming: Option<TraceContext>, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    let Some(parent) = incoming else {
+        return fut.await;
+    };
+    let child = parent.for_child_hop();
+    let span = tracing::info_span!(
+        "ipc.request",
+        request_id = child.request_id.as_str(),
+        trace_id = child.trace_id.as_str(),
+        span_id = child.span_id.as_str(),
+        parent_span_id = tracing::field::Empty,
+        tenant_id = tracing::field::Empty,
+    );
+    if let Some(ref parent_span) = child.parent_span_id {
+        span.record("parent_span_id", parent_span.as_str());
+    }
+    if let Some(ref tenant_id) = child.tenant_id {
+        span.record("tenant_id", tenant_id.as_str());
+    }
+    scope_trace_context(child, fut).instrument(span).await
+}
+
+const fn actor_type_for_session(session: &AuthenticatedSession) -> &'static str {
+    match session.client_kind {
+        ClientKind::Cli | ClientKind::Tui | ClientKind::Gui => "user",
+        ClientKind::Worker => "worker",
+        ClientKind::Probe => "service",
+        _ => "system",
+    }
+}
+
+fn ipc_error_code_label(code: ErrorCode) -> String {
+    format!("{code:?}")
 }
 
 fn extract_command_id_hint(obj: &Map<String, Value>) -> Option<CommandId> {
@@ -1276,8 +1394,31 @@ async fn handle_subscribe_frame(
     };
 
     if let Err(ipc) = authorize_subscription(session, &sub_req) {
+        let error_code = ipc_error_code_label(ipc.code);
+        tracing::warn!(
+            operation = "SubscribeEvents",
+            actor_type = actor_type_for_session(session),
+            error_code = error_code.as_str(),
+            "ipc.subscribe.denied"
+        );
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return;
+    }
+
+    if current_trace_context().is_some() {
+        tracing::info!(
+            operation = "SubscribeEvents",
+            actor_type = actor_type_for_session(session),
+            after_sequence = sub_req.after_sequence.as_u64(),
+            "ipc.subscribe.started"
+        );
+    } else {
+        tracing::debug!(
+            operation = "SubscribeEvents",
+            actor_type = actor_type_for_session(session),
+            after_sequence = sub_req.after_sequence.as_u64(),
+            "ipc.subscribe.started"
+        );
     }
 
     match backend {
@@ -1340,7 +1481,18 @@ async fn handle_query_frame(
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<(), std::io::Error> {
+    let started = Instant::now();
+    let actor_type = actor_type_for_session(session);
     if let Err(ipc) = authorize_query(session, &query) {
+        let error_code = ipc_error_code_label(ipc.code);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(
+            operation = query.query_type.as_str(),
+            actor_type,
+            duration_ms,
+            error_code = error_code.as_str(),
+            "ipc.query.completed"
+        );
         return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
     }
 
@@ -1362,11 +1514,49 @@ async fn handle_query_frame(
             }
         }
         #[cfg(all(test, feature = "mysql"))]
-        SocketBackend::MySql(state) => query_mysql_projects(state, session, query).await,
+        SocketBackend::MySql(state) => query_mysql_projects(state, session, query.clone()).await,
     };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match reply {
-        Ok(resp) => write_json_frame_timeout(stream, &resp, RESPONSE_WRITE_TIMEOUT).await,
-        Err(ipc) => write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await,
+        Ok(resp) => {
+            if current_trace_context().is_some() {
+                tracing::info!(
+                    operation = query.query_type.as_str(),
+                    actor_type,
+                    duration_ms,
+                    "ipc.query.completed"
+                );
+            } else {
+                tracing::debug!(
+                    operation = query.query_type.as_str(),
+                    actor_type,
+                    duration_ms,
+                    "ipc.query.completed"
+                );
+            }
+            write_json_frame_timeout(stream, &resp, RESPONSE_WRITE_TIMEOUT).await
+        }
+        Err(ipc) => {
+            let error_code = ipc_error_code_label(ipc.code);
+            if matches!(ipc.code, ErrorCode::InternalFailure) {
+                tracing::error!(
+                    operation = query.query_type.as_str(),
+                    actor_type,
+                    duration_ms,
+                    error_code = error_code.as_str(),
+                    "ipc.query.completed"
+                );
+            } else {
+                tracing::warn!(
+                    operation = query.query_type.as_str(),
+                    actor_type,
+                    duration_ms,
+                    error_code = error_code.as_str(),
+                    "ipc.query.completed"
+                );
+            }
+            write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await
+        }
     }
 }
 
@@ -1696,6 +1886,33 @@ async fn execute_guarded_command(
     }
 }
 
+fn log_ipc_command_error(
+    operation: &str,
+    actor_type: &'static str,
+    started: Instant,
+    code: ErrorCode,
+) {
+    let error_code = ipc_error_code_label(code);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if matches!(code, ErrorCode::InternalFailure) {
+        tracing::error!(
+            operation,
+            actor_type,
+            duration_ms,
+            error_code = error_code.as_str(),
+            "ipc.command.completed"
+        );
+    } else {
+        tracing::warn!(
+            operation,
+            actor_type,
+            duration_ms,
+            error_code = error_code.as_str(),
+            "ipc.command.completed"
+        );
+    }
+}
+
 /// Retourne `true` si le hook `PostCommitAction::DropConnection` demande de couper la connexion sans réponse.
 async fn handle_command_frame(
     stream: &mut UnixStream,
@@ -1704,11 +1921,14 @@ async fn handle_command_frame(
     cmd: CommandEnvelope,
     upload_slot: Option<ConnectionUploadSlot>,
 ) -> bool {
+    let started = Instant::now();
+    let actor_type = actor_type_for_session(session);
     if let Err(mut ipc) = authorize_command(session, &cmd) {
         if !audit_security_denial(state, session, &cmd, &ipc).await {
             ipc.message = String::from("Commande refusée ; audit indisponible ou indéterminé");
             tracing::warn!("Échec ou délai dépassé lors de l'audit du refus de commande");
         }
+        log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     }
@@ -1718,6 +1938,7 @@ async fn handle_command_frame(
         state.current_mode(),
         &cmd,
     ) {
+        log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     }
@@ -1726,6 +1947,7 @@ async fn handle_command_frame(
         && !session.actor_ref.starts_with("uid:")
         && let Err(ipc) = ensure_principal_registered(&state.store, session).await
     {
+        log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     }
@@ -1733,6 +1955,7 @@ async fn handle_command_frame(
     // Backpressure immédiate côté serveur IPC avant attente
     let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = mutation_backpressure(cmd.command_id);
+        log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     };
@@ -1741,6 +1964,7 @@ async fn handle_command_frame(
     } else {
         let Some(guard) = state.access.begin_non_restore_mutation() else {
             let ipc = restore_barrier_rejected_error(&cmd);
+            log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
             let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
             return false;
         };
@@ -1749,6 +1973,7 @@ async fn handle_command_frame(
 
     let dispatch_res = execute_guarded_command(state, session, &cmd, upload_slot).await;
     drop(non_restore_guard);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let receipt = match dispatch_res {
         Ok(DispatchResponse::Command(receipt)) => receipt,
@@ -1757,14 +1982,24 @@ async fn handle_command_frame(
                 "Réponse de requête inattendue pour une commande",
                 Some(cmd.command_id),
             );
+            log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
             let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
             return false;
         }
         Err(ipc) => {
+            log_ipc_command_error(&cmd.command_type, actor_type, started, ipc.code);
             let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
             return false;
         }
     };
+
+    tracing::info!(
+        operation = cmd.command_type.as_str(),
+        actor_type,
+        duration_ms,
+        receipt_state = ?receipt.state,
+        "ipc.command.completed"
+    );
 
     if let Some(ref hook) = state.post_commit_hook
         && hook.after_commit(&cmd) == PostCommitAction::DropConnection

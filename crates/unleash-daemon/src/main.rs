@@ -65,7 +65,16 @@ struct Args {
 )]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    unleash_platform::logging::init_stderr_tracing(unleash_platform::logging::LogLevel::Info);
+    let default_service = if args.hydrate_only {
+        "init-unleashd-dirs"
+    } else {
+        "unleashd"
+    };
+    unleash_platform::logging::init_service_tracing(
+        default_service,
+        unleash_platform::logging::LogLevel::Info,
+        !args.ready_json,
+    );
 
     if args.hydrate_only {
         return run_hydrate_only(&args);
@@ -82,21 +91,35 @@ async fn main() -> ExitCode {
                 );
             }
             Err(err) => {
-                let mut err_out = std::io::stderr().lock();
-                let _ = writeln!(
-                    err_out,
-                    "Échec vérification PRAGMA integrity_check au démarrage (fail-closed) : {err}"
+                tracing::error!(
+                    error_code = "SQLITE_INTEGRITY_CHECK_FAILED",
+                    error = %err,
+                    "Échec vérification PRAGMA integrity_check au démarrage (fail-closed)"
                 );
+                if !unleash_platform::logging::is_json_log_format_env() {
+                    let mut err_out = std::io::stderr().lock();
+                    let _ = writeln!(
+                        err_out,
+                        "Échec vérification PRAGMA integrity_check au démarrage (fail-closed) : {err}"
+                    );
+                }
                 return ExitCode::FAILURE;
             }
         }
     }
     if args.persist_sync_dir.is_some() && !(1..=3600).contains(&args.persist_sync_interval_secs) {
-        let mut err_out = std::io::stderr().lock();
-        let _ = writeln!(
-            err_out,
+        tracing::error!(
+            error_code = "INVALID_ARGUMENT",
+            persist_sync_interval_secs = args.persist_sync_interval_secs,
             "--persist-sync-interval-secs doit être compris entre 1 et 3600"
         );
+        if !unleash_platform::logging::is_json_log_format_env() {
+            let mut err_out = std::io::stderr().lock();
+            let _ = writeln!(
+                err_out,
+                "--persist-sync-interval-secs doit être compris entre 1 et 3600"
+            );
+        }
         return ExitCode::FAILURE;
     }
 
@@ -214,8 +237,15 @@ async fn main() -> ExitCode {
                 Some(issue) => format!("{issue} : {err}"),
                 None => err.to_string(),
             };
-            let mut err_out = std::io::stderr().lock();
-            let _ = writeln!(err_out, "{report}");
+            tracing::error!(
+                error_code = "DAEMON_STARTUP_FAILED",
+                error = %report,
+                "Échec au démarrage du daemon OVPT Unleash"
+            );
+            if !unleash_platform::logging::is_json_log_format_env() {
+                let mut err_out = std::io::stderr().lock();
+                let _ = writeln!(err_out, "{report}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -271,13 +301,25 @@ async fn wait_sigterm(sig: &mut Option<tokio::signal::unix::Signal>) {
 
 fn run_hydrate_only(args: &Args) -> ExitCode {
     let Some(ref data_root) = args.data_root else {
-        let mut err_out = std::io::stderr().lock();
-        let _ = writeln!(err_out, "--hydrate-only exige --data-root");
+        tracing::error!(
+            error_code = "INVALID_ARGUMENT",
+            "--hydrate-only exige --data-root"
+        );
+        if !unleash_platform::logging::is_json_log_format_env() {
+            let mut err_out = std::io::stderr().lock();
+            let _ = writeln!(err_out, "--hydrate-only exige --data-root");
+        }
         return ExitCode::FAILURE;
     };
     let Some(ref persist_dir) = args.persist_sync_dir else {
-        let mut err_out = std::io::stderr().lock();
-        let _ = writeln!(err_out, "--hydrate-only exige --persist-sync-dir");
+        tracing::error!(
+            error_code = "INVALID_ARGUMENT",
+            "--hydrate-only exige --persist-sync-dir"
+        );
+        if !unleash_platform::logging::is_json_log_format_env() {
+            let mut err_out = std::io::stderr().lock();
+            let _ = writeln!(err_out, "--hydrate-only exige --persist-sync-dir");
+        }
         return ExitCode::FAILURE;
     };
     match hydrate_from_persist_root(persist_dir, data_root) {
@@ -304,8 +346,15 @@ fn run_hydrate_only(args: &Args) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            let mut err_out = std::io::stderr().lock();
-            let _ = writeln!(err_out, "Hydratation fail-closed refusée : {err}");
+            tracing::error!(
+                error_code = "HYDRATION_FAILED",
+                error = %err,
+                "Hydratation fail-closed refusée"
+            );
+            if !unleash_platform::logging::is_json_log_format_env() {
+                let mut err_out = std::io::stderr().lock();
+                let _ = writeln!(err_out, "Hydratation fail-closed refusée : {err}");
+            }
             ExitCode::FAILURE
         }
     }

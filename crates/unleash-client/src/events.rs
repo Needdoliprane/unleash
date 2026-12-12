@@ -38,6 +38,7 @@ impl EventStreamReader {
         request: &SubscribeEventsRequest,
     ) -> Result<Self, ClientError> {
         let mut conn = IpcConnection::connect(config).await?;
+        conn.send_active_trace_context().await?;
         conn.send_json_frame(request, "SubscribeEventsRequest")
             .await?;
         Ok(Self { conn })
