@@ -3293,23 +3293,13 @@ pub async fn run_worker_resume_with_options(
     };
     save_resume_dispatch_state(&resume_journal_path, &dispatch_state)?;
 
-    let done_event = WorkerEventRequest::new(
+    let done_event = resume_terminal_event(
         claim_start.mission_id,
         claim_start.attempt_id,
         done_seq,
-        WorkerEventKind::RunCompleted,
-        blob.step_id
-            .unwrap_or_else(|| String::from("tool_proxy_execute")),
-        String::from(status_str),
-        100,
-        None,
-        Some(counters_map(&[
-            ("steps_completed", 1),
-            ("steps_total", 1),
-            ("llm_calls", 0),
-            ("artifacts_deposited", 0),
-            ("tool_calls", external_effects_executed),
-        ])),
+        blob.step_id,
+        status_str,
+        external_effects_executed,
     )?;
     let ev2_idem = derive_v2_idempotency_key(
         "event",
@@ -3842,4 +3832,50 @@ pub fn format_worker_batch_human_summary(outcome: &WorkerBatchOutcome) -> String
         outcome.report.skipped_circuit_open_count,
         outcome.report.circuit_breaker_tripped,
     )
+}
+
+fn resume_terminal_event(
+    mission_id: Uuid,
+    attempt_id: Uuid,
+    done_seq: u64,
+    step_id: Option<String>,
+    status_str: &str,
+    external_effects_executed: u64,
+) -> Result<WorkerEventRequest, BootstrapError> {
+    WorkerEventRequest::new(
+        mission_id,
+        attempt_id,
+        done_seq,
+        if external_effects_executed == 1 {
+            WorkerEventKind::RunCompleted
+        } else {
+            WorkerEventKind::RunFailed
+        },
+        step_id.unwrap_or_else(|| String::from("tool_proxy_execute")),
+        String::from(status_str),
+        100,
+        None,
+        Some(counters_map(&[
+            ("steps_completed", external_effects_executed),
+            ("steps_total", 1),
+            ("llm_calls", 0),
+            ("artifacts_deposited", 0),
+            ("tool_calls", external_effects_executed),
+        ])),
+    )
+}
+
+#[test]
+fn t_adr25_m16_terminal_event_reports_only_executed_steps() {
+    for (status, count, kind) in [
+        ("not_executed", 0, WorkerEventKind::RunFailed),
+        ("executed", 1, WorkerEventKind::RunCompleted),
+    ] {
+        let event =
+            resume_terminal_event(Uuid::new_v4(), Uuid::new_v4(), 4, None, status, count).unwrap();
+        assert_eq!(event.event_kind, kind);
+        let counters = event.counters.unwrap();
+        assert_eq!(counters["steps_completed"], count);
+        assert_eq!(counters["tool_calls"], count);
+    }
 }

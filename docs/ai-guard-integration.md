@@ -66,3 +66,5 @@ UNLEASH_TEST_AIGUARD_BIN=/chemin/vers/agentsandbox \
 Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,claim-start,run,resume,pair}`), **aucune clé LLM ni jeton OAuth** ne réside dans le pod worker :
 - les appels modèles passent par le relais mTLS `C14` (`worker-missions.v2`) ;
 - sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
+
+En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec zéro étape accomplie et zéro appel comptabilisé. Seul `EXECUTED` confirme cette étape.
