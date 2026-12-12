@@ -1524,8 +1524,9 @@ def verify_environment(
             if expected_digest.startswith("sha256:")
             else f"sha256:{expected_digest}"
         )
-        assert digests == {norm_expected}, (
-            f"CDX-UNL-026: running pod imageID digests {sorted(digests)} do not match "
+        running_digests = set(digests.values())
+        assert running_digests == {norm_expected}, (
+            f"CDX-UNL-026: running pod imageID digests {digests} do not match "
             f"--expected-digest {norm_expected}"
         )
         print(f"  [PASS] Check 01b (Expected digest): pod serves exact digest {norm_expected}")
