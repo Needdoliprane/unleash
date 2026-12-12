@@ -48,3 +48,5 @@ Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomizatio
 La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 vérifie aussi la présence des tests MySQL et le refus explicite du backend. Elle ne qualifie pas un serveur MySQL.
 
 Lors d’une sauvegarde ou restauration gérée, chaque objet est lu par blocs de 8 Kio. Sa taille et son SHA-256 sont vérifiés avant le renommage du fichier de destination.
+
+Pour un même flux SQLite, la publication de `current` compare le couple (époque, séquence) sous verrou de volume. L’ancien instantané reste courant en cas de régression. Si sa base ou son marqueur est corrompu, la comparaison reprend sur la génération intègre de repli.

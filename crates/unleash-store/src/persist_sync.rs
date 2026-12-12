@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -170,6 +170,17 @@ pub fn local_data_fingerprint(
     }))
 }
 
+fn ledger_position(path: &Path) -> Result<Option<(String, i64, i64)>, StoreError> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "daemon_state")? {
+        return Ok(None);
+    }
+    Ok(db.query_row(
+        "SELECT stream_id,daemon_epoch,(SELECT coalesce(max(sequence),0) FROM events) FROM daemon_state",
+        [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+    ).optional()?)
+}
+
 /// Produit un instantané à chaud cohérent de `local_data_root` vers `persist_root` et promeut
 /// atomiquement le lien symbolique `current`.
 ///
@@ -195,6 +206,14 @@ pub fn sync_live_snapshot(
     }
     fs::create_dir_all(persist_root)?;
 
+    // La rétention supprime les générations incomplètes. Sérialiser toute la copie pour ce seul volume.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(persist_root.join(".publish.lock"))?;
+    lock.lock()?;
+    let mut published = false;
     let created_at_ms = current_unix_ms();
     let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -215,6 +234,36 @@ pub fn sync_live_snapshot(
             copy_dir_durable(&src_artifacts, &dst_artifacts)?;
         }
 
+        let mut rejections = Vec::new();
+        let mut current = resolve_current_symlink(persist_root, &mut rejections);
+        if !rejections.is_empty() {
+            return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
+        }
+        if let Some(dir) = &current
+            && generation_digest(dir)?.is_none()
+        {
+            // Après un repli, comparer au même snapshot intègre que l’hydratation.
+            current = scan_persist_inventory(persist_root)?
+                .generations_newest_first
+                .into_iter()
+                .find(|path| verify_generation_dir(path).is_ok());
+            if current.is_none() {
+                return Err(StoreError::RestoreIncomplete(
+                    "aucune génération valide".into(),
+                ));
+            }
+        }
+        if let Some(current) = current
+            && let Some((stream, epoch, seq)) =
+                ledger_position(&current.join(AUTHORITY_DB_FILENAME))?
+            && let Some((next_stream, next_epoch, next_seq)) = ledger_position(&dst_db_path)?
+            && stream == next_stream
+            && (next_epoch, next_seq) < (epoch, seq)
+        {
+            return Err(StoreError::RestoreIncomplete(
+                "publication antérieure au snapshot courant".into(),
+            ));
+        }
         let marker = PersistSnapshotMarker {
             schema_version: SNAPSHOT_MARKER_SCHEMA_VERSION.to_owned(),
             generation_name: generation_name.clone(),
@@ -230,6 +279,8 @@ pub fn sync_live_snapshot(
         sync_dir(&generation_dir)?;
 
         swap_current_symlink_atomic(persist_root, &generation_name)?;
+        published = true;
+        sync_dir(persist_root)?;
 
         let pruned_generations = prune_old_generations(
             persist_root,
@@ -246,7 +297,7 @@ pub fn sync_live_snapshot(
         })
     })();
 
-    if sync_result.is_err() {
+    if sync_result.is_err() && !published {
         let _ = fs::remove_dir_all(&generation_dir);
     }
     sync_result
@@ -483,32 +534,31 @@ fn resolve_current_symlink(persist_root: &Path, rejections: &mut Vec<String>) ->
     Some(resolved)
 }
 
-fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
-    let marker_path = gen_dir.join(COMPLETE_MARKER_NAME);
-    let marker_raw = fs::read(&marker_path)
-        .map_err(|err| format!("marqueur {COMPLETE_MARKER_NAME} illisible ({err})"))?;
-    let marker: PersistSnapshotMarker = serde_json::from_slice(&marker_raw)
-        .map_err(|err| format!("marqueur {COMPLETE_MARKER_NAME} invalide ({err})"))?;
+fn generation_digest(dir: &Path) -> Result<Option<String>, StoreError> {
+    let marker_path = dir.join(COMPLETE_MARKER_NAME);
+    let db_path = dir.join(AUTHORITY_DB_FILENAME);
+    if !marker_path.try_exists()? || !db_path.try_exists()? {
+        return Ok(None);
+    }
+    let Ok(marker) = serde_json::from_slice::<PersistSnapshotMarker>(&fs::read(marker_path)?)
+    else {
+        return Ok(None);
+    };
     if marker.schema_version != SNAPSHOT_MARKER_SCHEMA_VERSION {
-        return Err(format!(
-            "schema_version inattendue dans {COMPLETE_MARKER_NAME} : {}",
-            marker.schema_version
-        ));
+        return Ok(None);
     }
-    let db_path = gen_dir.join(AUTHORITY_DB_FILENAME);
-    if !db_path.is_file() {
-        return Err(format!("{AUTHORITY_DB_FILENAME} absent"));
-    }
-    let (actual_sha256, actual_bytes) =
-        hash_file(&db_path).map_err(|err| format!("calcul SHA-256 impossible ({err})"))?;
-    if actual_bytes != marker.db_bytes || actual_sha256 != marker.db_sha256 {
-        return Err(format!(
-            "empreinte divergente (attendu {} / {} B, lu {} / {} B)",
-            marker.db_sha256, marker.db_bytes, actual_sha256, actual_bytes
-        ));
-    }
-    verify_sqlite_file_integrity(&db_path, true)?;
-    Ok(actual_sha256)
+    let (digest, bytes) = hash_file(&db_path)?;
+    Ok((digest == marker.db_sha256 && bytes == marker.db_bytes).then_some(digest))
+}
+
+fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
+    let digest = generation_digest(gen_dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!("{COMPLETE_MARKER_NAME} ou base absent, invalide ou empreinte divergente")
+        })?;
+    verify_sqlite_file_integrity(&gen_dir.join(AUTHORITY_DB_FILENAME), true)?;
+    Ok(digest)
 }
 
 fn verify_legacy_dir(dir: &Path) -> Result<String, String> {
@@ -691,7 +741,6 @@ fn swap_current_symlink_atomic(persist_root: &Path, target_name: &str) -> Result
     }
     std::os::unix::fs::symlink(target_name, &tmp_link)?;
     fs::rename(&tmp_link, &final_link)?;
-    sync_dir(persist_root)?;
     Ok(())
 }
 
@@ -854,4 +903,45 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+#[test]
+fn t_f002_m16_current_never_moves_back_within_a_stream() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let db = Connection::open(source.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE daemon_state(stream_id TEXT, daemon_epoch INTEGER);
+        INSERT INTO daemon_state VALUES('stream',3);
+        CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
+    )
+    .unwrap();
+    let publish = || sync_live_snapshot(source.path(), dest.path(), 3);
+    publish().unwrap();
+    let current = || fs::read_link(dest.path().join("current")).unwrap();
+    let first = current();
+    db.execute_batch("UPDATE events SET sequence=19").unwrap();
+    assert!(publish().is_err());
+    assert_eq!(current(), first);
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=2;UPDATE events SET sequence=21")
+        .unwrap();
+    assert!(publish().is_err());
+    assert_eq!(current(), first);
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=3")
+        .unwrap();
+    for target in [AUTHORITY_DB_FILENAME, COMPLETE_MARKER_NAME] {
+        publish().unwrap();
+        assert_ne!(current(), first);
+        fs::write(dest.path().join(current()).join(target), b"broken").unwrap();
+        let local = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            hydrate_from_persist_root(dest.path(), local.path()).unwrap(),
+            HydrationOutcome::Restored {
+                source_kind: HydrationSourceKind::CompleteGenerationFallback,
+                ..
+            }
+        ));
+        sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
+        verify_generation_dir(&dest.path().join(current())).unwrap();
+    }
 }
