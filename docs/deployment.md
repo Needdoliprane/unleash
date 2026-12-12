@@ -11,6 +11,10 @@ Ce guide compare les modes de déploiement disponibles dans le [`Makefile`](../M
 | **Docker Compose OIDC** | `make up-oidc` | Volume dédié + réseau `ovtp-identity` | `https://unleash.ovpt.localhost:17432` | Recette SSO Keycloak multi-comptes |
 | **Kubernetes DEV / QA** | `make k8s-dry-run` / `make up-k8s-dev` | XFS local WAL + sync NFS (`PVC`) | Ingress TLS (`cert-manager` + Keycloak) | Environnement partagé DEV/QA |
 
+### Jobs éphémères AI-Guard
+
+Avec `AIGUARD_EXECUTION_MODE` défini, `auto-entrypoint` refuse de terminer sur l’aide (code 2). Une image de mission doit fournir une commande explicite `unleash worker run` ou `unleash worker resume`, la configuration `--aifm-config` et les entrées de l’étape attendue. La présence des seuls identifiants de mission ne déclenche aucun travail. Le mode UI persistant s’utilise sans `AIGUARD_EXECUTION_MODE`.
+
 ## 2. Frontière MySQL (`ADR-21`) en V1
 
 En V1, **SQLite WAL est l'unique moteur runtime sélectionnable** d'`unleashd` (writer unique dédié, sauvegarde à chaud via `RequestBackup`).
