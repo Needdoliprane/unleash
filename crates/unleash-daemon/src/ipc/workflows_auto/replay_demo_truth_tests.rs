@@ -302,3 +302,51 @@ fn t_f019_demo_render_in_flight_remains_unresolved() {
     );
     assert!(after.actions.first().unwrap().outputs.is_none());
 }
+
+#[test]
+fn t_f019_007_m16_any_success_releases_skipped_loop() {
+    for loop_first in [false, true] {
+        let mut def = demo_truth_definition(
+            "demo.data.observe",
+            &json!({"op":"eq","path":"/results/root/status","value":"succeeded"}),
+        );
+        let mut direct = def.get_mut("body").unwrap().take();
+        let rows = json!({"id":"rows","kind":"for_each","items":{"source":"path","path":"/input/rows"},"max_items":1,"batch_size":1,"body":direct});
+        *direct.get_mut("id").unwrap() = json!("direct");
+        let mut branches = vec![direct, rows];
+        if loop_first {
+            branches.reverse();
+        }
+        *def.get_mut("body").unwrap() =
+            json!({"id":"root","kind":"parallel","join":"any_success","branches":branches});
+        let dir = local_test_dir("m16-loop").unwrap();
+        let cfg = StoreConfig::new(dir.path());
+        let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(def));
+        let run = RunId::from_u128(0xD019_0711);
+        bench.create_and_start_run_with_inputs(
+            run,
+            Some(serde_json::Map::from_iter([(
+                "rows".to_owned(),
+                json!([1]),
+            )])),
+        );
+        let (_, active) = bench.admit_worker(run);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(drive_mechanical_run_once(&bench.runtime, run));
+        let store = &bench.runtime.store;
+        let after = store.inspect_mechanical_replay_state(run).unwrap();
+        assert_eq!(after.run_state, "succeeded", "loop_first={loop_first}");
+        assert_eq!(after.worker.state, "ended");
+        assert_eq!(after.cursor.map(|c| c.next_index), loop_first.then_some(1));
+        let released: (String,String) =store.read_snapshot(|conn,_| Ok(conn.query_row(
+            "SELECT (SELECT state FROM capacity_reservations WHERE reservation_id=?1),(SELECT state FROM resource_leases WHERE lease_id=?2)",
+            rusqlite::params![active.reservation_id.to_string(),active.lease_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
+        assert_eq!(
+            (released.0.as_str(), released.1.as_str()),
+            ("released", "released")
+        );
+    }
+}

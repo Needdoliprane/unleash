@@ -942,6 +942,7 @@ impl UnleashStore {
             fence,
             GuardTruth::True,
             None,
+            false,
         )
     }
 
@@ -964,6 +965,7 @@ impl UnleashStore {
         fence: Fence,
         done: GuardTruth,
         detail: Option<&str>,
+        skipped_loop: bool,
     ) -> Result<EventCursor, StoreError> {
         let cfg = self.config().clone();
         let detail_owned = detail.map(str::to_owned);
@@ -982,6 +984,7 @@ impl UnleashStore {
                 fence,
                 done,
                 detail_owned.as_deref(),
+                skipped_loop,
             )
         })
     }
@@ -3796,12 +3799,22 @@ fn tx_complete_replay_run(
     fence: Fence,
     done: GuardTruth,
     detail: Option<&str>,
+    skipped_loop: bool,
 ) -> Result<EventCursor, StoreError> {
     let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
     let run_str = run_id.to_string();
     let worker_str = replay_worker_id.to_string();
     let cur_run_state = parse_run_state(&row.run_state)?;
     let target_run_state = transition_run(cur_run_state, RunEvent::BodyClosed { done })?;
+    if skipped_loop {
+        // Seule la boucle préarmée, jamais visitée et sans progression, peut être écartée.
+        tx.execute(
+            "DELETE FROM for_each_cursors WHERE step_id=?1 AND run_id=?2
+             AND item_count>0 AND next_index=0 AND batch_start=0 AND phase='body'
+             AND item_results_ref IS NULL AND revision=1",
+            params![row.step_id, run_str],
+        )?;
+    }
     tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
 
     let next_worker_rev =

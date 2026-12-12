@@ -754,8 +754,21 @@ async fn execute_replay_body(
     };
 
     match outcome {
-        BlockingReplayOutcome::Completed { done, detail } => {
-            complete_run_and_notify(runtime, run_id, worker_id, &active, done, detail).await;
+        BlockingReplayOutcome::Completed {
+            done,
+            detail,
+            skipped_loop,
+        } => {
+            complete_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                &active,
+                done,
+                detail,
+                skipped_loop,
+            )
+            .await;
         }
         BlockingReplayOutcome::Interrupted { pause_requested } => {
             checkpoint_interrupted_run(runtime, worker_id, &active, pause_requested).await;
@@ -778,6 +791,7 @@ async fn execute_replay_body(
 
 enum BlockingReplayOutcome {
     Completed {
+        skipped_loop: bool,
         done: GuardTruth,
         detail: Option<String>,
     },
@@ -849,6 +863,7 @@ fn run_blocking_ast_replay(
         &caps,
     ) {
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::True,
             detail: None,
         },
@@ -862,10 +877,12 @@ fn run_blocking_ast_replay(
             }
         }
         Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::False,
             detail: Some(reason),
         },
         Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
+            skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::Unknown,
             detail: Some(reason),
         },
@@ -976,7 +993,8 @@ struct DurableReplayPort<'a> {
     worker_id: ReplayWorkerId,
     lease_id: LeaseId,
     fence: Fence,
-    top_for_each_id: Option<String>,
+    visited_loop: bool,
+    loop_ids: Vec<String>,
     next_cursor_index: u64,
     batch_start_index: u64,
     project_id: ProjectId,
@@ -1003,10 +1021,10 @@ impl<'a> DurableReplayPort<'a> {
         let mut node_operations = BTreeMap::new();
         let mut reconciliation_nodes = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
-        let mut top_for_each_id = None;
+        let mut loop_ids = Vec::new();
         for node in definition.body().walk() {
-            if top_for_each_id.is_none() && matches!(node.kind(), NodeKind::ForEach(_)) {
-                top_for_each_id = Some(node.id().as_str().to_owned());
+            if matches!(node.kind(), NodeKind::ForEach(_)) {
+                loop_ids.push(node.id().as_str().to_owned());
             }
             if let NodeKind::Action(action) = node.kind() {
                 if action.operation().id.as_str() == "demo.data.reconcile" {
@@ -1054,7 +1072,8 @@ impl<'a> DurableReplayPort<'a> {
             worker_id: state.worker.replay_worker_id,
             lease_id: active.lease_id,
             fence: active.fence,
-            top_for_each_id,
+            visited_loop: false,
+            loop_ids,
             next_cursor_index,
             batch_start_index,
             project_id: state.project_id,
@@ -1183,6 +1202,10 @@ pub(super) fn validate_builtin_replay_action_implementation(
 }
 
 impl ReplayActionPort for DurableReplayPort<'_> {
+    fn on_node_completed(&mut self, node_id: &str, _succeeded: bool) {
+        self.visited_loop |= self.loop_ids.iter().any(|id| id == node_id);
+    }
+
     fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
         if let Some(operation) = self.node_operations.get(leaf_id) {
             validate_builtin_replay_action_implementation(operation)?;
@@ -1324,11 +1347,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         batch_size: usize,
         has_after_batch: bool,
     ) -> Result<(), AutomationError> {
-        if self
-            .top_for_each_id
-            .as_deref()
-            .is_some_and(|top| top != loop_id)
-        {
+        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
             return Ok(());
         }
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
@@ -1411,11 +1430,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         loop_id: &str,
         batch: &BatchSummary,
     ) -> Result<(), AutomationError> {
-        if self
-            .top_for_each_id
-            .as_deref()
-            .is_some_and(|top| top != loop_id)
-        {
+        if self.loop_ids.first().is_some_and(|top| top != loop_id) {
             return Ok(());
         }
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
@@ -1461,6 +1476,7 @@ async fn complete_run_and_notify(
     active: &unleash_store::ActiveMechanicalReservation,
     done: GuardTruth,
     detail: Option<String>,
+    skipped_loop: bool,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
@@ -1475,6 +1491,7 @@ async fn complete_run_and_notify(
             fence,
             done,
             detail.as_deref(),
+            skipped_loop,
         )
     })
     .await

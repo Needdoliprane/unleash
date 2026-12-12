@@ -63,3 +63,5 @@ Pour les payloads complets et prêts à l'emploi, consultez :
 La fiche joint l’empreinte de l’aperçu à `StartRun`. Si le serveur répond `STALE_EVIDENCE`, elle relit le run et attend votre confirmation avant tout nouvel envoi.
 
 Un nœud `fail` interrompt sa séquence simulée. La règle de jonction détermine si une branche parallèle en échec fait échouer la simulation.
+
+Si la branche retenue n’entre pas dans la boucle, sa clôture libère le worker et sa réservation sans compter de ligne fictive. Un curseur déjà avancé reste soumis aux contrôles de fin.
