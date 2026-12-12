@@ -4,16 +4,42 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T13:00:30+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T13:57:30+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `goal/g0037-ovpt-json-logging-trace` (créée depuis `dev@b760ba0a`, `main` synchronisé à `b760ba0a`)
+- **Branche active** : `dev` (Mandat 45 `g0037-ovpt-json-logging-trace` intégré, déployé et qualifié en live sur K8s DEV & QA ; `main` inchangé à `b760ba0a`)
 - **SHA Git de départ (`g0037-ovpt-json-logging-trace`)** : `b760ba0a`
-- **SHA Git courant** : `b760ba0a` (+ Lots 1, 2 & 3 Mandat 45 terminés et prouvés en E2E local ; Lot 4 portes complètes & déploiement K8s DEV/QA en cours)
-- **État `git status`** : travaux `g0037` Lot 4 en cours (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `62547824` (+ commit final promotion overlays K8s DEV/QA + clôture `g0037`)
+- **État `git status`** : clôture `g0037` en cours de commit sur `dev` (`core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
 
-0ag. **`2026-12-12T13:00:30+01:00` — `[DONE]` Lots 2 & 3 Mandat 45 (`g0037-ovpt-json-logging-trace`) & `[EN COURS]` Lot 4 (Portes workspace, CI OCI, déploiement K8s DEV & QA + preuve live VictoriaLogs)** :
+0ah. **`2026-12-12T13:57:30+01:00` — `[DONE]` Clôture Mandat 45 (`g0037-ovpt-json-logging-trace`) — CI 100 % Verte (`dev@62547824`), OCI `dolicorp/unleash`, K8s DEV & QA & Preuves Live VictoriaLogs** :
+     - **Portes locales & intégration `dev@62547824`** :
+       - `cargo fmt --all -- --check` **OK**, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` **0 warning**, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` **0 warning**, `cargo deny check` **OK** (`advisories/bans/licenses/sources ok`, zéro nouvelle dépendance externe), tests unitaires/intégration des 8 crates modifiés + `unleash-daemon` (`t_m1_admin_auth_ipc`, `t_f001_004_auth_capabilities`) **0 échec**, `unittest` Python **20/20 OK**, SPDX **1266/1266 (`missing: 0`)**, SBOM `qualification/packaging/sbom.cdx.json` régénéré & `--check` **OK**, `design-package/validate.py .` **0 errors**, `kubectl kustomize deploy/k8s/overlays/{dev,qa}` **OK**.
+       - Branche `goal/g0037-ovpt-json-logging-trace` (`edc8c92e`) fusionnée `--no-ff` dans `dev@62547824`, branche locale supprimée, poussée sur `origin/dev`.
+     - **CI GitHub Actions (`dev@62547824`)** :
+       - `ci.yml` (`48973208870`) : **5/5 jobs `success`** (`Dépendances (cargo-deny)` `51s`, `Dossier de conception` `22s`, `GUI Renderer (React/TypeScript)` `3m51s`, `Rust (ubuntu-latest)` `29m29s`, `Rust (macos-latest)` `39m8s`).
+       - `container-image.yml` (`48973208837`) : **`success` (`13m19s`)**, Docker Scout **`0 Critical / 0 High fixable`** pré-push & post-push, index OCI immuable `linux/amd64` + SBOM + SLSA `mode=max` publié :
+         - Docker Hub public : `docker.io/dolicorp/unleash:sha-62547824@sha256:9668e7b7d67df725047fca9102516c883c100a68574e4a8edd45d23349655ef1` (`linux/amd64` manifest `sha256:a577f667…` + attestation `sha256:1b15907e…`).
+         - Miroir Harbor DEV bit-à-bit (`3.8s`) : `registry.k8s.home.arpa/dev/unleash:sha-62547824@sha256:9668e7b7d67df725047fca9102516c883c100a68574e4a8edd45d23349655ef1`.
+     - **Déploiement & E2E Live K8s DEV + QA (`deploy/k8s/overlays/{dev,qa}/kustomization.yaml`)** :
+       - **K8s DEV (`kubectl --context dev -n unleash`)** : rollout `unleash-5c97bbd776-827g5` `2/2 Running` en `7s`, `python3 -B tools/e2e/verify_k8s_unleash.py --env dev` — **ALL 10 CHECKS + Check 10b PASS** (OIDC PKCE S256, RBAC négatif `403`, CSRF/Origin/SFS `403`, SSE `73ms`, NFS atomique `2 088 960 B`, hard-kill survival `unleash-5c97bbd776-827g5 -> unleash-5c97bbd776-2rf4k`).
+       - **K8s QA (`kubectl --context qa -n unleash`)** : `--dry-run=server` PASS (`qa-immutable-images` + PSS `restricted`, zéro `imagePullSecret`), rollout `unleash-55ff58c85f-v4pt4` `2/2 Running` en `7s`, `python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev` — **ALL 11 CHECKS + Check 10b PASS** (SSE `78ms`, hard-kill survival `unleash-55ff58c85f-v4pt4 -> unleash-55ff58c85f-bjm86`, `Check 11` : `imageID` DEV=QA `sha256:9668e7b7…`, CAs distinctes, cookie DEV refusé `401` sur QA).
+     - **Qualification Live `ovtp-logging` / VictoriaLogs (DEV & QA)** :
+       - `verify-k8s-logs.py --env dev` & `--env qa` : **Zero-Secret `0` fuite sur `10 721` (DEV) et `9 741` (QA) lignes** (les `76` lignes DEV / `41` lignes QA pré-déploiement dans la fenêtre glissante `24h` proviennent des anciens pods `sha-b1c6bc25`).
+       - Mesure VictoriaLogs directe sur les nouveaux pods post-déploiement (`_time:15m`) :
+         - **DEV (`unleash-5c97bbd776-*`)** : **`83/83` lignes = `100.0 %` JSON, `100.0 %` `timestamp`/`level`/`service`, `invalid=0`, `leaks=0`**.
+         - **QA (`unleash-55ff58c85f-*`)** : **`79/79` lignes = `100.0 %` JSON, `100.0 %` `timestamp`/`level`/`service`, `invalid=0`, `leaks=0`**.
+       - **Preuve live corrélation bout-en-bout (`X-Request-ID` + `traceparent` W3C, query `?token=secret…` strippée)** :
+         - **DEV** (`request_id:="req-trace-proof-unleash-dev-001"`, `trace_id="4bf92f3577b34da6a3ce929d0e0e4736"`) :
+           1. `unleash-web` (`unleash-5c97bbd776-2rf4k`) : `parent_span_id="00f067aa0ba902b7"` → `span_id="763ad211b13fdad4"`, `http_method="GET"`, `http_path="/api/v1/healthz"`, `http_status=200`, `duration_ms=5`.
+           2. `unleashd` (`unleash-5c97bbd776-2rf4k`) : `parent_span_id="763ad211b13fdad4"` → `span_id="e6f31a5e1189c183"`, `operation="GetDaemonStatus"`, `duration_ms=5`.
+         - **QA** (`request_id:="req-trace-proof-unleash-qa-001"`, `trace_id="4bf92f3577b34da6a3ce929d0e0e4736"`) :
+           1. `unleash-web` (`unleash-55ff58c85f-bjm86`) : `parent_span_id="00f067aa0ba902b7"` → `span_id="5e934c08a9d66010"`, `http_method="GET"`, `http_path="/api/v1/healthz"`, `http_status=200`, `duration_ms=5`.
+           2. `unleashd` (`unleash-55ff58c85f-bjm86`) : `parent_span_id="5e934c08a9d66010"` → `span_id="d1c033f4f6bf4151"`, `operation="GetDaemonStatus"`, `duration_ms=5`.
+     - **Statut `g0037-ovpt-json-logging-trace`** : **`done`** (`4/4` lots implémentés, vérifiés et qualifiés en live sur DEV & QA).
+
+0ag. **`2026-12-12T13:00:30+01:00` — `[DONE]` Lots 2 & 3 Mandat 45 (`g0037-ovpt-json-logging-trace`)** :
      - **Lot 2 (`[DONE]`)** :
        - `crates/unleash-protocol/src/{envelopes,lib}.rs` : capacité opt-in `TRACE_CONTEXT_CAPABILITY = "trace_context_v1"` + DTOs fermés `IpcTraceContext` / `IpcTraceContextFrame` (zéro rupture de schéma `unleash.ipc.v2` ni `ts-rs`).
        - `crates/unleash-client/src/{transport,client,events}.rs` : envoi pipelined d'`IpcTraceContextFrame` avant `CommandEnvelope`, `QueryEnvelope` et `SubscribeEventsRequest` lorsque `trace_context_v1` est négocié et qu'un `TraceContext` est actif.

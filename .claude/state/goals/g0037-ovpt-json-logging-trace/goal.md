@@ -1,8 +1,9 @@
 # g0037-ovpt-json-logging-trace — Uniformisation Logs JSON OVPT & Traçabilité Bout-en-Bout (Mandat 45)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-12T12:41:00+01:00 par l'utilisateur ; outil : Antigravity
-- Branche : `goal/g0037-ovpt-json-logging-trace` ; base : `dev@b760ba0a`
+- Terminé : 2026-12-12T13:57:00+01:00
+- Branche : `goal/g0037-ovpt-json-logging-trace` (fusionnée `--no-ff` sur `dev@62547824` et supprimée) ; base : `dev@b760ba0a`
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
@@ -29,17 +30,17 @@ Mandat 45 (`/Volumes/personal_folder/ovtp-ops/docs/logging-contract.md`, `report
 
 ## Critères de terminé
 
-- [ ] Lot 1 : `unleash-platform::logging` JSON NDJSON OVPT + spans + `TraceContext` + tests unitaires.
-- [ ] Lot 2 : Middleware HTTP `unleash-web`, propagation IPC `unleash-client` ↔ `unleashd`, propagation HTTP sortante, zéro texte brut K8s.
-- [ ] Lot 3 : `deploy/k8s/base/deployment.yaml` configuré JSON + test E2E `logging_trace_propagation` (JSON + corrélation + Zero-Secret).
-- [ ] Lot 4 : Gates + CI OCI `0C/0H` + déploiement K8s DEV & QA + `verify-k8s-logs.py` (>= 95 % JSON / 0 leaks) + preuve live VictoriaLogs DEV & QA + clôture `HANDOFF.md`.
+- [x] Lot 1 : `unleash-platform::logging` JSON NDJSON OVPT + spans + `TraceContext` + tests unitaires (`5/5 PASS`).
+- [x] Lot 2 : Middleware HTTP `unleash-web`, propagation IPC `trace_context_v1` `unleash-client` ↔ `unleashd`, propagation HTTP sortante (`unleash-guard-adapter`, `unleash-aifm-bootstrap`, `unleash-model-router`), zéro texte brut K8s.
+- [x] Lot 3 : `deploy/k8s/base/deployment.yaml` configuré JSON + test E2E `crates/unleash-cli/tests/logging_trace_propagation.rs` (`1/1 PASS`, 100 % NDJSON + corrélation + Zero-Secret + filtrage `kube-probe`).
+- [x] Lot 4 : Gates + CI `ci.yml` (`48973208870` `5/5 success`) + CI OCI `container-image` (`48973208837` `success`, `0C/0H fixable`, `sha256:9668e7b7…`) + miroir Harbor DEV + déploiement K8s DEV & QA (`verify_k8s_unleash.py` 10/10 DEV & 11/11 QA) + VictoriaLogs (`100.0 %` JSON sur pods post-déploiement DEV `83/83` & QA `79/79`, `0` fuite, preuve corrélation `unleash-web` → `unleashd` DEV & QA) + clôture `HANDOFF.md`.
 
 ## Plan
 
 | Tâche | Objectif | Écriture exclusive | Dépend de | Rôle | Niveau / modèle | Vérification | Statut |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | T0 | Recon contrat OVPT & audit logging Unleash, branche & `HANDOFF.md` | `.claude/state/goals/g0037-*/`, `HANDOFF.md` | — | `coordinator` | `frontier` | Branche `goal/g0037-ovpt-json-logging-trace` sur `b760ba0a` | done |
-| T1 | Lot 1 — `unleash-platform::logging` (JSON NDJSON, spans, `TraceContext`, Zero-Secret) | `crates/unleash-platform/` | T0 | `implementer` | `frontier` | `cargo test -p unleash-platform --lib logging` | in_progress |
-| T2 | Lot 2 — Middleware HTTP `unleash-web`, IPC `trace_context_v1` `client ↔ daemon`, sortants HTTP, suppression prints bruts | `crates/unleash-{protocol,client,daemon,web,cli,guard-adapter,aifm-bootstrap,model-router}/` | T1 | `implementer` | `frontier` | `cargo test -p unleash-web --test logging_trace_propagation` | pending |
-| T3 | Lot 3 — `deploy/k8s/base/deployment.yaml` + tests K8s/workspace | `deploy/k8s/`, `tools/` | T2 | `implementer` | `frontier` | `fmt`/`clippy`/`doc`/`deny`/`test`/`unittest`/`validate.py` | pending |
-| T4 | Lot 4 — Intégration `dev`, CI OCI `0C/0H` + Harbor DEV, déploiement DEV & QA, `verify-k8s-logs.py` & preuve VictoriaLogs | `deploy/k8s/overlays/`, `HANDOFF.md`, `.claude/state/` | T3 | `verifier` | `frontier` | `verify-k8s-logs.py` DEV/QA + preuve `request_id` VictoriaLogs DEV/QA | pending |
+| T1 | Lot 1 — `unleash-platform::logging` (JSON NDJSON, spans, `TraceContext`, Zero-Secret) | `crates/unleash-platform/` | T0 | `implementer` | `frontier` | `cargo test -p unleash-platform --lib logging` (`5/5 PASS`) | done |
+| T2 | Lot 2 — Middleware HTTP `unleash-web`, IPC `trace_context_v1` `client ↔ daemon`, sortants HTTP, suppression prints bruts | `crates/unleash-{protocol,client,daemon,web,cli,guard-adapter,aifm-bootstrap,model-router}/` | T1 | `implementer` | `frontier` | `logging_trace_propagation` (`1/1 PASS`), `healthz_daemon_probe` (`2/2 PASS`), 8 crates + daemon IPC `0` échec | done |
+| T3 | Lot 3 — `deploy/k8s/base/deployment.yaml` + tests K8s/workspace | `deploy/k8s/`, `tools/` | T2 | `implementer` | `frontier` | `fmt`/`clippy`/`doc`/`deny`/`test`/`unittest` (`20/20`)/SBOM/SPDX (`1266/1266`)/`validate.py` (`0 errors`) | done |
+| T4 | Lot 4 — Intégration `dev`, CI OCI `0C/0H` + Harbor DEV, déploiement DEV & QA, `verify-k8s-logs.py` & preuve VictoriaLogs | `deploy/k8s/overlays/`, `HANDOFF.md`, `.claude/state/` | T3 | `verifier` | `frontier` | CI `48973208870` (`5/5`) + OCI `48973208837` (`sha256:9668e7b7…`), `verify_k8s_unleash.py` DEV (`10/10`) & QA (`11/11`), VictoriaLogs `100.0 %` JSON + trace `unleash-web`→`unleashd` DEV & QA | done |
