@@ -2425,6 +2425,49 @@ mod tests {
     }
 
     #[test]
+    fn m16_followup_cdr_receipt_and_page_are_distinct() {
+        let png = BASE64_STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let hash = prefixed_sha256(&png);
+        let mut bundle: WorkflowExecutionBundleV1 = serde_json::from_value(serde_json::json!({
+            "schema_version": SCHEMA_WORKFLOW_EXECUTION_V1, "event_uid": id,
+            "trigger_id": "22222222-2222-4222-8222-222222222222",
+            "workflow_sha256": FIXTURE_RAW_DIGEST, "trust_mode": "untrusted",
+            "attachments": [{
+                "attachment_id": id, "filename": "sample.pdf", "detected_mime": "application/pdf",
+                "trust_mode": "untrusted", "cdr_status": "SANITIZED", "sanitized_pages_count": 1,
+                "sanitized_pages": [{
+                    "page_number": 1, "mime": "image/png", "sha256": hash,
+                    "width": 1, "height": 1, "size_bytes": png.len()
+                }]
+            }],
+            "c14_relay": {"endpoint": "/internal/v1/worker-missions/llm-relay", "zero_secret": true},
+            "guardport": {"version": "v1.1", "require_approval_for_external_effects": true, "mfa_acr": "urn:ovpt:loa:2"}
+        })).unwrap();
+        bundle.validate().unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema_version": SCHEMA_ATTACHMENT_PAGE_RESPONSE_V1, "attachment_id": id, "page_number": 1,
+            "mime": "image/png", "sha256": hash, "width": 1, "height": 1, "content_base64": BASE64_STANDARD.encode(&png)
+        })).unwrap();
+        let receipt = prefixed_sha256(&body);
+        verify_sha256_header(HEADER_RECEIPT_SHA256, &[receipt.as_str()], &body).unwrap();
+        assert!(verify_sha256_header(HEADER_RECEIPT_SHA256, &[hash.as_str()], &body).is_err());
+        let page = decode_webhook_attachment_page_strict(&body).unwrap();
+        assert_eq!(page.decode_and_verify_png(&bundle).unwrap(), png);
+        bundle
+            .attachments
+            .first_mut()
+            .unwrap()
+            .sanitized_pages
+            .first_mut()
+            .unwrap()
+            .sha256 = prefixed_sha256(b"another page");
+        assert!(page.decode_and_verify_png(&bundle).is_err());
+    }
+
+    #[test]
     fn sha256_header_rejects_missing_multiple_or_mismatched() {
         let body = br#"{"ok":true}"#;
         let expected = prefixed_sha256(body);

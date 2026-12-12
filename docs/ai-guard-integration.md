@@ -72,3 +72,5 @@ En reprise, `NOT_EXECUTED` produit `RUN_FAILED` avec zéro étape accomplie et z
 Après un résultat connu du proxy, le journal conserve l’événement final et sa clé jusqu’à l’accusé de réception. La reprise du même Pod peut renvoyer cet événement à C12 sans rappeler le proxy. Une issue incertaine exige toujours une réconciliation.
 
 `resume_after_index` désigne un élément du shard reçu. Dès le décodage, un index supérieur ou égal à sa longueur est refusé.
+
+Pour une page CDR, `X-AIFM-Receipt-SHA256` couvre la réponse JSON. Le manifeste engage séparément les octets PNG décodés. Les deux contrôles doivent réussir.
