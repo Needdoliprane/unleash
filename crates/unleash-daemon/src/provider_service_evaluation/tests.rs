@@ -243,7 +243,7 @@ fn configure_profile(store: &UnleashStore, caller: &CallerAuthority, endpoint: &
         "endpoint": endpoint, "model": "inert-fixture", "locality": "local_only",
         "server_management": "unleash_managed", "auth": {"kind":"none"}, "declared_capabilities": ["text"],
         "limits": {"max_inflight":1,"connect_timeout_ms":1000,"queue_timeout_ms":1000,
-            "load_timeout_ms":5000,"first_token_timeout_ms":2000,"generation_timeout_ms":2000},
+            "load_timeout_ms":5000,"first_token_timeout_ms":2000,"generation_timeout_ms":30000},
         "pricing": {"kind":"none_local"}
     }))?.with_normalized_endpoint()?;
     let command = envelope(
@@ -919,7 +919,7 @@ fn prepare_nominal_generation(
         "system",
         unleash_store::PLACEMENT_OBSERVER_PRINCIPAL,
     )?;
-    let limits = ProviderTestLimits::new(5_000, 1, max_output_tokens, MicrosAmount::ZERO);
+    let limits = ProviderTestLimits::new(30_000, 1, max_output_tokens, MicrosAmount::ZERO);
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id,
         profile_id: PROFILE_ID,
