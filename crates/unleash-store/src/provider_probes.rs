@@ -25,8 +25,8 @@ use unleash_domain::{
     ProjectId, ProviderProbeId, ReceiptId, Revision, RunId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement, ReasonCode,
-    Sensitivity, canonical_sha256,
+    EventCausationKind, ProviderDialectKind, ProviderServerManagement, ReasonCode, Sensitivity,
+    canonical_sha256,
 };
 
 // Banc de génération partagé par inclusion ; les autres cas vivent dans les tests d'intégration.
@@ -449,6 +449,7 @@ pub(crate) fn profile(
 /// d'entrée et de sortie explicitement renseignés : `None` reste inconnu, jamais zéro.
 pub(crate) fn remote_pricing_status(
     conn: &Connection,
+    config: &StoreConfig,
     preparation: &ProviderProbePreparation,
     deadline_ms: i64,
 ) -> Result<crate::PricingCheckStatus, StoreError> {
@@ -459,8 +460,8 @@ pub(crate) fn remote_pricing_status(
     let configured =
         crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
             .ok_or_else(|| invalid("version exacte du profil absente"))?;
-    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
-        configured.configuration.payload.pricing()
+    let Some((entry, stale_policy)) =
+        crate::provider_profiles::resolve_effective_price(conn, config, &configured.configuration)?
     else {
         return Ok(crate::PricingCheckStatus::Missing);
     };
@@ -472,7 +473,10 @@ pub(crate) fn remote_pricing_status(
     }
     if integer(entry.valid_until_ms)? < deadline_ms {
         return Ok(crate::PricingCheckStatus::Stale {
-            stale_policy_warn: false,
+            stale_policy_warn: matches!(
+                stale_policy,
+                unleash_protocol::ProviderPricingStalePolicy::Warn
+            ),
         });
     }
     Ok(crate::PricingCheckStatus::Valid)
@@ -483,6 +487,7 @@ pub(crate) fn remote_pricing_status(
 /// jeton), des taux de cache éventuels, de `max_output_tokens` et de `max_calls` (F012-R01).
 pub(crate) fn remote_probe_worst_case_micros(
     conn: &Connection,
+    config: &StoreConfig,
     preparation: &ProviderProbePreparation,
 ) -> Result<MicrosAmount, StoreError> {
     let identity = preparation
@@ -492,8 +497,8 @@ pub(crate) fn remote_probe_worst_case_micros(
     let configured =
         crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
             .ok_or_else(|| invalid("version exacte du profil absente"))?;
-    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
-        configured.configuration.payload.pricing()
+    let Some((entry, _stale_policy)) =
+        crate::provider_profiles::resolve_effective_price(conn, config, &configured.configuration)?
     else {
         return Err(StoreError::PricingUnknown {
             model_id: preparation.resolved_model_id.clone(),
@@ -555,6 +560,7 @@ pub(crate) fn remote_probe_worst_case_micros(
 
 fn ensure_remote_pricing_valid(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     preparation: &ProviderProbePreparation,
     profile: &ProbeProfileSnapshot,
     deadline: i64,
@@ -562,7 +568,7 @@ fn ensure_remote_pricing_valid(
     if profile.declared_locality != DataLocality::ApprovedRemote {
         return Ok(());
     }
-    match remote_pricing_status(tx, preparation, deadline)? {
+    match remote_pricing_status(tx, config, preparation, deadline)? {
         crate::PricingCheckStatus::Valid => {}
         crate::PricingCheckStatus::Missing => {
             return Err(StoreError::PricingUnknown {
@@ -777,7 +783,7 @@ pub(crate) fn prepare_tx(
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, project)?;
     }
     let (profile, deadline) =
-        validate_probe_profile_and_budget_tx(tx, preparation, now, grant.expires_at_ms)?;
+        validate_probe_profile_and_budget_tx(tx, config, preparation, now, grant.expires_at_ms)?;
     let scope: i64 = if let Some(project) = project {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -841,6 +847,7 @@ pub(crate) fn prepare_tx(
 
 fn validate_probe_profile_and_budget_tx(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     preparation: &ProviderProbePreparation,
     now: TimestampMs,
     grant_expires_at_ms: TimestampMs,
@@ -862,9 +869,9 @@ fn validate_probe_profile_and_budget_tx(
         .checked_add(integer(preparation.limits.timeout_ms)?)
         .ok_or_else(|| invalid("deadline probe hors plage"))?;
     let deadline = deadline.min(grant_expires_at_ms.as_i64());
-    ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
+    ensure_remote_pricing_valid(tx, config, preparation, &profile, deadline)?;
     if profile.declared_locality == DataLocality::ApprovedRemote {
-        let worst_case = remote_probe_worst_case_micros(tx, preparation)?;
+        let worst_case = remote_probe_worst_case_micros(tx, config, preparation)?;
         if worst_case > preparation.limits.max_cost_usd_micros {
             return Err(StoreError::InvalidArgument {
                 reason: Some(ReasonCode::BudgetExhausted),
@@ -1158,6 +1165,7 @@ pub(crate) fn reject_unqualified_dispatch(
 /// Validate a proposal against the frozen product budget without reserving anything.
 pub(crate) fn validate_admission_budgets(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     probe: ProviderProbeId,
     budgets: &[crate::BudgetReservationRequest],
 ) -> Result<(), StoreError> {
@@ -1175,7 +1183,7 @@ pub(crate) fn validate_admission_budgets(
         return Ok(());
     }
     let expected_max_micros = if context.profile.declared_locality == DataLocality::ApprovedRemote {
-        match remote_pricing_status(tx, &context.preparation, context.deadline.as_i64())? {
+        match remote_pricing_status(tx, config, &context.preparation, context.deadline.as_i64())? {
             crate::PricingCheckStatus::Valid => {}
             crate::PricingCheckStatus::Missing => {
                 return Err(StoreError::PricingUnknown {
@@ -1188,7 +1196,7 @@ pub(crate) fn validate_admission_budgets(
                 });
             }
         }
-        let worst_case = remote_probe_worst_case_micros(tx, &context.preparation)?;
+        let worst_case = remote_probe_worst_case_micros(tx, config, &context.preparation)?;
         if worst_case > context.preparation.limits.max_cost_usd_micros {
             return Err(StoreError::InvalidArgument {
                 reason: Some(ReasonCode::BudgetExhausted),

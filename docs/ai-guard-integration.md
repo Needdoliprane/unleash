@@ -4,11 +4,11 @@ AI-Guard forme avec Unleash une frontière de contrôle fail-closed sur les effe
 
 ## 1. Architecture et canal sécurisé
 
-- **Transport** : HTTPS TLS 1.2+ avec authentification mutuelle (**`https_mtls`**) et signature canonique **HMAC-SHA256** (RFC 8785) sur chaque réponse `/v1/health`, `/v1/capabilities` et `/v1/evaluate`.
+- **Transport** : HTTPS TLS 1.2+ avec authentification mutuelle (**`https_mtls`**) et signature canonique **HMAC-SHA256** (RFC 8785) sur `/v1/health`, `/v1/capabilities` et `/v1/evaluate` (obligatoire lorsque le profil Guard configure une clé HMAC ou rotation multi-clés par `kid` ; 13 vecteurs officiels épinglés SHA-256 dans `crates/unleash-guard-adapter/tests/fixtures/guard-v1-jcs-hmac-vectors.json`).
 - **Zéro redirection / zéro proxy implicite** : `HttpGuardAdapter` désactive redirections, proxies et retries automatiques sur effet incertain.
 - **Modes `ConfigureGuard`** :
   - `broker_only` : courtier interne seul sans Guard externe.
-  - `guard_optional` : Guard externe avec repli pré-autorisé explicite.
+  - `guard_optional` : Guard externe avec repli pré-autorisé explicite uniquement sur indisponibilité/timeout (`Unavailable`/`Timeout`) ; un refus d'authentification ou de signature (`Unauthorized`, HTTP 401/403) reste **strictement fail-closed** sans repli local.
   - `guard_required` : fail-closed total — aucune action sensible ne s'exécute si AI-Guard est indisponible ou sa référence secrète révoquée.
 
 ## 2. Les 3 décisions & boucle d'approbation humaine (`approval_v1`)
@@ -37,20 +37,29 @@ sequenceDiagram
 
 ![Approbation humaine GuardPort v1.1 dans l'interface Web](assets/guardport-human-approval.png)
 
-## 3. Tester immédiatement la boucle complète (`make up-guard`)
+## 3. Démonstration locale vs qualification croisée réelle contre `agentsandbox`
 
+### Démonstration locale (`make up-guard`, pair simulé)
 ```sh
 make up-guard
 # ou
 make example-08-ai-guard
 ```
 
-[`examples/08-unleash-with-ai-guard/run.sh`](../examples/08-unleash-with-ai-guard/run.sh) démarre un serveur `GuardPort v1.1` mTLS + HMAC complet (`tools/make/guard_mock.py`), configure `unleashd` avec `guard_required`, puis vérifie successivement :
+[`examples/08-unleash-with-ai-guard/run.sh`](../examples/08-unleash-with-ai-guard/run.sh) est une **recette locale autonome** démarrant un pair simulé `GuardPort v1.1` mTLS + HMAC (`tools/make/guard_mock.py`), configure `unleashd` avec `guard_required`, puis vérifie successivement :
 1. `ReadGuardHealth` → `healthy` ;
 2. `allow` → sauvegarde immédiate `completed` ;
 3. `deny` → blocage ;
-4. `require_approval` → attente durable → `ResolveActionApproval(approve)` → `observed_success` ;
-5. Kill-switch `RevokeSecretReference` → blocage immédiat de toute nouvelle action.
+4. `require_approval` → attente durable → `ResolveActionApproval(approve)` → Phase 2 `POST /v1/evaluate` (`approval_v1`) → `observed_success` ;
+5. Kill-switch `RevokeSecretReference` → suppression réelle du coffre et blocage immédiat de toute nouvelle action.
+
+### Qualification croisée réelle contre le vrai binaire `agentsandbox` (`ai-guard`)
+Pour qualifier la boucle Phase 1 → décision opérateur réelle `/api/v1/human/approvals/{id}/decide` → `ResolveActionApproval` → Phase 2 `POST /v1/evaluate` (`Approve ⇒ dispatch_count == 1`, `Deny ⇒ dispatch_count == 0`) contre le vrai binaire `ai-guard` :
+
+```sh
+UNLEASH_TEST_AIGUARD_BIN=/chemin/vers/agentsandbox \
+  cargo test -p unleash-daemon --test t_aiguard_live_cross_v1_1 --locked -- --ignored --nocapture
+```
 
 ## 4. Mode Worker opt-in Zero-Secret (`ADR-25`)
 

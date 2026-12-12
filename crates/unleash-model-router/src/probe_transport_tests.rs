@@ -1144,3 +1144,154 @@ fn t_f_func_01_probe_accepts_gemini_alt_sse_and_openrouter_prefix_and_rejects_se
     assert_eq!(frozen_or.payload_digest().as_raw_bytes().len(), 32);
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Couvre Vertex Bearer + extra_headers + CA privée PEM valide et CA privée refusée"
+)]
+async fn t_cdx_unl_020_vertex_bearer_extra_headers_and_private_ca_pem() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let wrong_tls = TlsFixture::new()?;
+    let gemini_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":1,\"totalTokenCount\":5},\"modelVersion\":\"gemini-2.5-pro\"}\n\n";
+
+    // 1. Forbidden extra headers MUST be rejected pre-network (`CDX-UNL-020`).
+    for forbidden in ["authorization", "x-goog-api-key", "x-forwarded-for", "host"] {
+        let probe = request(RemoteProbeDialect::GoogleGeminiNative, 443)?;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(forbidden.to_owned(), "injected".to_owned());
+        assert!(
+            probe.with_extra_headers(map).is_err(),
+            "forbidden extra header {forbidden} must be rejected"
+        );
+    }
+
+    // 2. Vertex AI (`with_bearer_auth(true)`) + private CA PEM (`with_tls_config`) + `extra_headers`
+    //    executed with `ProbeTlsRoots::platform()` (NO test root pin override): proves private CA PEM
+    //    is actually loaded by the remote generation probe transport!
+    let source = TcpListener::bind("127.0.0.1:0").await?;
+    let port = source.local_addr()?.port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(serve(source, tls.server.clone(), sse(gemini_sse), done_rx));
+    let broker = Broker::new()?;
+    let mut extras = std::collections::BTreeMap::new();
+    extras.insert("x-title".to_owned(), "Unleash-CDX020".to_owned());
+    extras.insert(
+        "http-referer".to_owned(),
+        "https://unleash.local".to_owned(),
+    );
+    let req = request(RemoteProbeDialect::GoogleGeminiNative, port)?
+        .with_bearer_auth(true)
+        .with_placement_class(unleash_protocol::PlacementClass::SelfHostedPrivate)
+        .with_tls_config(unleash_protocol::ProviderTlsConfig {
+            ca_cert_file: Some(tls.ca_pem_path.to_string_lossy().into_owned()),
+            client_cert_file: None,
+            client_key_file: None,
+        })
+        .with_extra_headers(extras.clone())?;
+    let auth = authority(&broker, DataLocality::ApprovedRemote);
+    let act_intent = intent(
+        &broker,
+        RemoteProbeDialect::GoogleGeminiNative,
+        port,
+        &auth,
+        req.body_digest(),
+    )?;
+    let decision = match broker.engine.authorize_action(act_intent, &auth).await? {
+        AuthorizationOutcome::Authorized(d) => d,
+        AuthorizationOutcome::ApprovalRequired { .. } => return Err("unexpected approval".into()),
+    };
+    let obs_port = Arc::new(Port::default());
+    let exec = execute_remote_probe(
+        req,
+        BrokerDispatch {
+            broker: &broker.engine,
+            action: ACTION,
+            decision: &decision.decision_ref,
+            fence: broker.fence,
+            authority: &auth,
+            clock: broker.clock.clone(),
+            secrets: &broker.secrets,
+        },
+        obs_port.as_ref(),
+        |_| Ok(()),
+        &ProbeTlsRoots::platform(),
+    )
+    .await?;
+    let _ = done_tx.send(());
+    let capture = worker.await??;
+    assert!(
+        exec.receipt.is_ok(),
+        "Vertex Bearer + private CA PEM + extra_headers probe must succeed: {:?}",
+        exec.receipt
+    );
+    let raw_req = String::from_utf8_lossy(&capture.request).to_ascii_lowercase();
+    assert!(
+        raw_req.contains(&format!(
+            "authorization: bearer {}",
+            TOKEN.to_ascii_lowercase()
+        )),
+        "CDX-UNL-020: Vertex probe MUST send Authorization: Bearer, got:\n{raw_req}"
+    );
+    assert!(
+        !raw_req.contains("x-goog-api-key:"),
+        "CDX-UNL-020: Vertex Bearer probe must NOT send x-goog-api-key, got:\n{raw_req}"
+    );
+    assert!(
+        raw_req.contains("x-title: unleash-cdx020")
+            && raw_req.contains("http-referer: https://unleash.local"),
+        "CDX-UNL-020: extra_headers must be propagated, got:\n{raw_req}"
+    );
+
+    // 3. Wrong private CA PEM MUST fail closed (TLS verification failure, never succeeds).
+    let source2 = TcpListener::bind("127.0.0.1:0").await?;
+    let port2 = source2.local_addr()?.port();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let worker2 = tokio::spawn(serve(source2, tls.server.clone(), sse(gemini_sse), stop_rx));
+    let broker2 = Broker::new()?;
+    let req2 = request(RemoteProbeDialect::GoogleGeminiNative, port2)?
+        .with_bearer_auth(true)
+        .with_placement_class(unleash_protocol::PlacementClass::SelfHostedPrivate)
+        .with_tls_config(unleash_protocol::ProviderTlsConfig {
+            ca_cert_file: Some(wrong_tls.ca_pem_path.to_string_lossy().into_owned()),
+            client_cert_file: None,
+            client_key_file: None,
+        })
+        .with_extra_headers(extras)?;
+    let auth2 = authority(&broker2, DataLocality::ApprovedRemote);
+    let act_intent2 = intent(
+        &broker2,
+        RemoteProbeDialect::GoogleGeminiNative,
+        port2,
+        &auth2,
+        req2.body_digest(),
+    )?;
+    let decision2 = match broker2.engine.authorize_action(act_intent2, &auth2).await? {
+        AuthorizationOutcome::Authorized(d) => d,
+        AuthorizationOutcome::ApprovalRequired { .. } => return Err("unexpected approval".into()),
+    };
+    let obs_port2 = Arc::new(Port::default());
+    let exec2 = execute_remote_probe(
+        req2,
+        BrokerDispatch {
+            broker: &broker2.engine,
+            action: ACTION,
+            decision: &decision2.decision_ref,
+            fence: broker2.fence,
+            authority: &auth2,
+            clock: broker2.clock.clone(),
+            secrets: &broker2.secrets,
+        },
+        obs_port2.as_ref(),
+        |_| Ok(()),
+        &ProbeTlsRoots::platform(),
+    )
+    .await?;
+    let _ = stop_tx.send(());
+    let _ = worker2.await;
+    assert!(
+        exec2.receipt.is_err(),
+        "CDX-UNL-020: untrusted private CA PEM MUST fail closed"
+    );
+    Ok(())
+}

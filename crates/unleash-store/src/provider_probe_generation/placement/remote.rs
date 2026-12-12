@@ -5,6 +5,7 @@
 //! La décision n'appartient à aucun client : le writer la déduit de l'état durable (profil
 //! versionné, mandat actif, contexte figé) et l'engage avec l'éligibilité de la sonde.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -13,8 +14,8 @@ use unleash_domain::{
     ActionState, DataLocality, ProviderProbeId, ReceiptId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProviderAuthentication, ProviderServerManagement, canonical_sha256,
-    canonicalize_to_vec,
+    CommandEnvelope, PlacementClass, ProviderAuthentication, ProviderKind,
+    ProviderServerManagement, ProviderTlsConfig, canonical_sha256, canonicalize_to_vec,
     provider_probe::{
         RemoteProbeDialect, RemoteProbePlacement, RemoteProbeRequestBinding,
         admitted_remote_probe_digest, remote_probe_body,
@@ -186,6 +187,14 @@ pub struct RemoteProbeTransport {
     pub secret_ref: SecretRef,
     /// Nom d'en-tête personnalisé si `ProviderAuthentication::CustomHeader` est configuré.
     pub custom_auth_header: Option<String>,
+    /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`, `CDX-UNL-020`).
+    pub use_bearer_auth: bool,
+    /// Configuration TLS/mTLS optionnelle du profil (CA privée PEM et identité client, `CDX-UNL-020`).
+    pub tls: Option<ProviderTlsConfig>,
+    /// En-têtes HTTP non-secrets optionnels déclarés sur le profil validé (`CDX-UNL-020`).
+    pub extra_headers: BTreeMap<String, String>,
+    /// Classe de placement effective du profil (`CDX-UNL-020`).
+    pub placement: PlacementClass,
 }
 
 /// Entrées validées d'une sonde distante admise, portées par la place d'exécution.
@@ -254,6 +263,14 @@ pub(crate) struct RemoteQualification {
     pub(crate) secret_ref: SecretRef,
     /// Nom d'en-tête HTTP d'authentification personnalisé si déclaré.
     pub(crate) custom_auth_header: Option<String>,
+    /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`).
+    pub(crate) use_bearer_auth: bool,
+    /// Configuration TLS/mTLS optionnelle du profil.
+    pub(crate) tls: Option<ProviderTlsConfig>,
+    /// En-têtes HTTP non-secrets optionnels du profil.
+    pub(crate) extra_headers: BTreeMap<String, String>,
+    /// Classe de placement effective du profil.
+    pub(crate) placement: PlacementClass,
 }
 
 /// Transport distant qualifié d'un profil pour une localité demandée, s'il en existe un.
@@ -273,12 +290,17 @@ pub(crate) fn qualification(
         return None;
     }
     let dialect = RemoteProbeDialect::qualified(payload.dialect())?;
-    let (secret_ref, custom_auth_header) = match payload.auth() {
-        ProviderAuthentication::SecretRef { secret_ref } => (secret_ref, None),
+    let (secret_ref, custom_auth_header, use_bearer_auth) = match payload.auth() {
+        ProviderAuthentication::SecretRef { secret_ref } => (
+            secret_ref,
+            None,
+            dialect == RemoteProbeDialect::GoogleGeminiNative
+                && payload.provider_kind() == ProviderKind::GoogleVertex,
+        ),
         ProviderAuthentication::CustomHeader {
             header_name,
             secret_ref,
-        } => (secret_ref, Some(header_name.clone())),
+        } => (secret_ref, Some(header_name.clone()), false),
         _ => return None,
     };
     let destination = payload.endpoint_destination().ok()?;
@@ -289,6 +311,10 @@ pub(crate) fn qualification(
         route,
         secret_ref: secret_ref.clone(),
         custom_auth_header,
+        use_bearer_auth,
+        tls: payload.tls().filter(|cfg| !cfg.is_empty()).cloned(),
+        extra_headers: payload.extra_headers().clone(),
+        placement: payload.effective_placement_class(),
     })
 }
 
@@ -442,7 +468,10 @@ fn engaged(
     }))
 }
 
-fn refresh_budget_waiting_remote_probes(tx: &Transaction<'_>) -> Result<(), StoreError> {
+fn refresh_budget_waiting_remote_probes(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+) -> Result<(), StoreError> {
     let budget_waiting: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT probe_id FROM provider_probes
@@ -457,6 +486,7 @@ fn refresh_budget_waiting_remote_probes(tx: &Transaction<'_>) -> Result<(), Stor
             && record.context.remote_endpoint.is_some()
             && let Ok(worst_case) = crate::provider_probes::remote_probe_worst_case_micros(
                 tx,
+                config,
                 &record.context.preparation,
             )
             && crate::provider_probes::ensure_remote_probe_budget_available_tx(
@@ -490,7 +520,7 @@ pub(crate) fn refresh_waiting_remote_probes(
     let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
         return Ok(());
     };
-    refresh_budget_waiting_remote_probes(tx)?;
+    refresh_budget_waiting_remote_probes(tx, config)?;
     let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let daemon = read_daemon_state_conn(tx)?;
     for candidate in &snapshot.queued {
@@ -708,6 +738,10 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         dialect: qualification.dialect,
         secret_ref: qualification.secret_ref.clone(),
         custom_auth_header: qualification.custom_auth_header,
+        use_bearer_auth: qualification.use_bearer_auth,
+        tls: qualification.tls,
+        extra_headers: qualification.extra_headers,
+        placement: qualification.placement,
     };
     Ok(AdmittedRemoteProbeInputs {
         probe,
@@ -872,6 +906,7 @@ impl UnleashStore {
         &self,
         probe: ProviderProbeId,
     ) -> Result<Option<BudgetReservationRequest>, StoreError> {
+        let config = self.config().clone();
         self.read_snapshot(move |conn, _| {
             let Some(record) = crate::provider_probes::read_context(conn, probe)? else {
                 return Ok(None);
@@ -882,6 +917,7 @@ impl UnleashStore {
             }
             let pricing_status = crate::provider_probes::remote_pricing_status(
                 conn,
+                &config,
                 &context.preparation,
                 context.deadline.as_i64(),
             )?;
@@ -921,6 +957,7 @@ impl UnleashStore {
             }
             let max_micros = crate::provider_probes::remote_probe_worst_case_micros(
                 conn,
+                &config,
                 &context.preparation,
             )?;
             if max_micros > context.preparation.limits.max_cost_usd_micros {

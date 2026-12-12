@@ -790,6 +790,17 @@ fn remote_request(
         request = request
             .with_custom_auth_header(header_name.clone())
             .map_err(|_| ProbeTransportError::InvalidRequest)?;
+    } else if transport.use_bearer_auth {
+        request = request.with_bearer_auth(true);
+    }
+    request = request.with_placement_class(transport.placement);
+    if let Some(ref tls) = transport.tls {
+        request = request.with_tls_config(tls.clone());
+    }
+    if !transport.extra_headers.is_empty() {
+        request = request
+            .with_extra_headers(transport.extra_headers.clone())
+            .map_err(|_| ProbeTransportError::InvalidRequest)?;
     }
     if request.payload_digest() != transport.request_digest {
         return Err(ProbeTransportError::InvalidRequest.into());

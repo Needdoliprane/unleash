@@ -116,11 +116,29 @@ class ContainerHardeningTests(unittest.TestCase):
 
     def test_container_workflow_supply_chain_and_cve_gate_before_push(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for raw_line in text.splitlines():
             if re.match(r"^\s*-?\s*uses:\s*", raw_line):
+                if re.match(r"^\s*-?\s*uses:\s*\./\.github/workflows/", raw_line):
+                    continue
                 self.assertRegex(
                     raw_line, SHA40_USES_RE, f"Unpinned GitHub Action in container-image.yml: {raw_line}"
                 )
+
+        # CDX-UNL-009 / NEW-UNL-CI: blocking ci-gate on exact SHA before build-and-push,
+        # and least-privilege top-level permissions (packages: write only on build-and-push).
+        self.assertIn("workflow_call:", ci_text)
+        self.assertIn("github.workflow", ci_text)
+        self.assertIn("ci-gate:", text)
+        self.assertIn("uses: ./.github/workflows/ci.yml", text)
+        self.assertIn("needs: [ci-gate]", text)
+        top_section = text.split("jobs:", 1)[0]
+        self.assertNotIn(
+            "packages: write",
+            top_section,
+            "packages: write must be scoped to build-and-push after ci-gate, not top-level",
+        )
+        self.assertLess(text.index("ci-gate:"), text.index("build-and-push:"))
 
         self.assertIn("provenance: mode=max", text)
         self.assertIn("sbom: true", text)

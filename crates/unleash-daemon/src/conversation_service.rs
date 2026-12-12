@@ -585,6 +585,11 @@ fn prepare_remote_request(
     if let Some(tls) = payload.tls().filter(|cfg| !cfg.is_empty()) {
         request = request.with_tls_config(tls.clone());
     }
+    if !payload.extra_headers().is_empty() {
+        request = request
+            .with_extra_headers(payload.extra_headers().clone())
+            .map_err(|_| invalid("conversation_remote_request_invalid"))?;
+    }
     Ok(Request::Remote(Box::new(request)))
 }
 fn text_only_authority(

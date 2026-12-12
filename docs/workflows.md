@@ -8,12 +8,13 @@ Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v
 flowchart LR
     Draft["1. CreateWorkflowDraft\n(Brouillon JSON v1.2)"]
     Val["2. ValidateWorkflowDraft\n(Schéma, bornes, pointeurs, RFC 8785)"]
-    Sim["3. SimulateWorkflow\n(Dry-run sans effet externe)"]
+    Sim["3. SimulateWorkflow (optionnel)\n(Dry-run sans effet externe)"]
     Pub["4. PublishWorkflowVersion\n(Version immuable vN)"]
-    Run["5. CreateRun + StartRun\n(Exécution durable harness)"]
-    Done["6. GetRun\n(succeeded / failed / stopped)"]
+    Run["5. CreateRun (+ inputs) + StartRun (+ expected_preview_digest)\n(Exécution durable harness)"]
+    Done["6. GetRun\n(succeeded / failed / cancelled)"]
 
-    Draft --> Val --> Sim --> Pub --> Run --> Done
+    Draft --> Val --> Pub --> Run --> Done
+    Val -.-> Sim
 ```
 
 ## Anatomie des nœuds disponibles (`v1.2`)
@@ -21,22 +22,22 @@ flowchart LR
 | Nœud (`kind`) | Rôle | Champs obligatoires clés |
 | --- | --- | --- |
 | `sequence` | Enchaînement ordonné d'étapes | `id`, `steps` (`[Node, ...]`) |
-| `action` | Feuille d'opération qualifiée | `operation` (`{id, version}`), `contract_profile`, `scope_key`, `inputs`, `timeout_seconds`, `max_attempts`, `retry_policy` |
-| `choice` | Branchement conditionnel déterministe | `cases` (`[{when, then}]`), `otherwise` |
-| `parallel` | Branches concurrentes avec jointure | `branches` (`[Node, ...]`), `join` (`all` \| `any_success` \| `quorum`) |
-| `for_each` | Itération bornée par lots | `items` (`{"source": "path", "path": "/input/lots"}`), `max_items` (`1..=10000`), `batch_size` (`1..=1000`), `body`, `after_batch?` |
+| `action` | Feuille d'opération qualifiée | `operation` (`{id, version}`), `contract_profile`, `scope_key`, `inputs`, `timeout_seconds`, `max_attempts`, `retry_policy` (les opérations `publication_only` sont refusées `CapabilityDenied` avant engagement au `StartRun`) |
+| `choice` | Branchement conditionnel déterministe | `cases` (`[{when, then}]`), `otherwise` (1er cas vrai exclusif ; `otherwise` jamais visité si une branche correspond) |
+| `parallel` | Branches concurrentes avec jointure | `branches` (`[Node, ...]`), `join` (`all` \| `any_success` \| `quorum` — `quorum` exige `required_successes`) |
+| `for_each` | Itération bornée par lots | `items` (`{"source": "path", "path": "/input/lots"}`), `max_items` (`1..=10000`), `batch_size` (`1..=1000`), `body`, `after_batch?` (paramètres épinglés via `CreateRun.inputs`) |
 | `repeat` | Boucle bornée avec garde de sortie | `body`, `until`, `max_iterations` (`1..=100`) |
 | `fail` | Échec explicite typé | `code`, `message` |
 
-Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`.
+Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Les échéances `budget.max_duration_seconds` sont armées en base (`workflow_timers`) et consommées de façon déterministe (`RunEvent::DeadlineExceeded`).
 
 ### Règle critique sur les pointeurs de projection (`ProjectionPath`)
 
-Tout champ `path` (dans une garde `when`, un `for_each.items.path` ou `ActionInput::Path`) doit commencer par `/` et viser exclusivement l'une des **4 racines autorisées** :
-- `/input/...` (paramètres d'entrée du run)
+Tout champ `path` (dans une garde `when`, un `for_each.items.path` ou `ActionInput::Path`) doit commencer par `/` et viser exclusivement les racines autorisées par le compilateur :
+- `/input/...` (paramètres épinglés à `CreateRun.inputs`)
 - `/results/...` (sorties structurées d'une étape précédente, ex. `/results/ingest/status`)
 - `/facts/...` (faits de projection)
-- `/items/...` ou `/items` (collection d'itération `for_each`)
+- `/items/...` ou `/items` (collection d'itération `for_each` ; dans le corps d'une boucle, l'item courant est résolu via `/item/...`)
 
 ## Politique modèles & garde-fous
 

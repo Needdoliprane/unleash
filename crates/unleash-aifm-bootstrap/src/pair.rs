@@ -612,9 +612,17 @@ fn persist_paired_state_files(
     claim: HectorPairingClaimResponse,
     verified: VerifiedPairingClaim,
 ) -> Result<PairingOutcome, BootstrapError> {
-    let ca_path = state_dir.join("server-ca.pem");
-    let cert_path = state_dir.join("client-cert.pem");
-    let key_path = state_dir.join("client-key.pem");
+    // CDX-UNL-030 : isoler le matériel PEM par génération sous `generations/gen-<generation>/`
+    // avant de basculer atomiquement `paired-identity.json` et `local-pro-config.json`.
+    // Ainsi, une coupure en cours de ré-appairage laisse intacte et lisible la génération précédente.
+    let generations_root = state_dir.join("generations");
+    prepare_private_pairing_dir(&generations_root)?;
+    let gen_dir = generations_root.join(format!("gen-{}", claim.generation));
+    prepare_private_pairing_dir(&gen_dir)?;
+
+    let ca_path = gen_dir.join("server-ca.pem");
+    let cert_path = gen_dir.join("client-cert.pem");
+    let key_path = gen_dir.join("client-key.pem");
     let identity_path = state_dir.join("paired-identity.json");
     let config_path = state_dir.join("local-pro-config.json");
 

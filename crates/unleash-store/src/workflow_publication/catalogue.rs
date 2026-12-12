@@ -479,6 +479,23 @@ pub fn qualified_local_workflow_actions() -> impl Iterator<Item = (&'static str,
         .map(|operation_id| (*operation_id, 1))
 }
 
+/// Subset of local workflow actions that have a real mechanical replay executor
+/// (mirrors `unleash_harness::engine::automation::builtin_replay_capabilities()`, `CDX-UNL-025`).
+const REPLAY_EXECUTABLE_LOCAL_ACTIONS: &[&str] = &[
+    "demo.data.reconcile",
+    "demo.data.observe",
+    "demo.data.render",
+    "fixture.rows-replay",
+    "fixture.observe-row",
+    "fixture.record-batch",
+];
+
+/// Returns `true` iff `(operation_id, version)` has an executable mechanical replay handler.
+#[must_use]
+pub(crate) fn is_replay_executable_local_action(operation_id: &str, version: u64) -> bool {
+    version == 1 && REPLAY_EXECUTABLE_LOCAL_ACTIONS.contains(&operation_id)
+}
+
 fn ensure_intent_questions_resolved(
     conn: &Connection,
     project: ProjectId,

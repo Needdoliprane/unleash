@@ -448,8 +448,11 @@ pub(crate) fn commit_tx(
     {
         let snapshot =
             crate::provider_probes::profile(tx, &prepared.preparation.profile_version_ref)?;
-        let worst_case =
-            crate::provider_probes::remote_probe_worst_case_micros(tx, &prepared.preparation)?;
+        let worst_case = crate::provider_probes::remote_probe_worst_case_micros(
+            tx,
+            config,
+            &prepared.preparation,
+        )?;
         crate::provider_probes::ensure_remote_probe_budget_available_tx(
             tx,
             &snapshot.provider_id,

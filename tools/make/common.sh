@@ -125,8 +125,24 @@ stop_pid_file() {
                 done
                 if kill -0 "$pid" 2>/dev/null; then
                     kill -KILL "$pid" 2>/dev/null || true
+                    j=0
+                    while [ "$j" -lt 10 ]; do
+                        if ! kill -0 "$pid" 2>/dev/null; then
+                            break
+                        fi
+                        sleep 0.2
+                        j=$((j + 1))
+                    done
+                fi
+                if kill -0 "$pid" 2>/dev/null; then
+                    echo "[down] ERREUR : $label (PID $pid) toujours actif après SIGKILL ; fichier PID conservé." >&2
+                    return 1
                 fi
                 echo "[down] $label arrêté (PID $pid)"
+                ;;
+            *)
+                echo "[down] AVERTISSEMENT : PID $pid ne correspond pas à $expected_substr ; non tué." >&2
+                return 1
                 ;;
         esac
     fi

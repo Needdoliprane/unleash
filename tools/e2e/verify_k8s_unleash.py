@@ -1193,6 +1193,9 @@ def verify_sse_stream(
         t_sse.join(timeout=5)
 
     assert not sse_error, f"SSE reader raised unexpected error: {sse_error[0]!r}"
+    assert sse_live_event.is_set(), (
+        "CDX-UNL-026: SSE stream received snapshot but did NOT observe live CreateProject event within timeout"
+    )
     joined = "".join(sse_chunks)
     assert "id: " in joined and "data: " in joined, "SSE stream missing id:/data: framing"
 
@@ -1489,6 +1492,7 @@ def verify_environment(
     compare_dev: bool,
     homelab_dir: Path,
     ovtp_ops_dir: Path,
+    expected_digest: str | None = None,
 ) -> int:
     if compare_dev and env != "qa":
         raise SystemExit("--compare-dev is only supported with --env qa")
@@ -1514,6 +1518,17 @@ def verify_environment(
 
     # Check 01: K8s resources & isolation
     pod_name, digests = verify_k8s_resources_and_isolation(homelab_dir, env)
+    if expected_digest:
+        norm_expected = (
+            expected_digest
+            if expected_digest.startswith("sha256:")
+            else f"sha256:{expected_digest}"
+        )
+        assert digests == {norm_expected}, (
+            f"CDX-UNL-026: running pod imageID digests {sorted(digests)} do not match "
+            f"--expected-digest {norm_expected}"
+        )
+        print(f"  [PASS] Check 01b (Expected digest): pod serves exact digest {norm_expected}")
 
     # Check 02: HTTP -> HTTPS 301 redirect
     verify_http_redirect(target_ip, web_host)
@@ -1611,6 +1626,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OVTP_OPS_DIR,
         help="Path to ovtp-ops directory containing .state/k8s-<env>/clients/unleash/handoff.json.",
     )
+    parser.add_argument(
+        "--expected-digest",
+        default=None,
+        help="Optional exact OCI digest (sha256:...) required on all running pod containers (CDX-UNL-026).",
+    )
     return parser
 
 
@@ -1623,6 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
         compare_dev=args.compare_dev,
         homelab_dir=args.homelab_dir,
         ovtp_ops_dir=args.ovtp_ops_dir,
+        expected_digest=args.expected_digest,
     )
 
 

@@ -312,6 +312,7 @@ class UnleashCli:
         reason: str = "demo workflow run",
         wait_terminal: bool = True,
         timeout_s: float = 30.0,
+        inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         draft_id = str(uuid.uuid4())
         val_id = str(uuid.uuid4())
@@ -357,23 +358,26 @@ class UnleashCli:
             },
             project_id=project_id,
         )
+        create_payload: dict[str, Any] = {
+            "mission_id": mission_id,
+            "source": {
+                "kind": "workflow_version",
+                "id": wf_id,
+                "version": 1,
+                "digest": digest,
+            },
+            "purpose": "operational",
+            "predecessor_run_id": None,
+            "selection_reason": reason,
+            "scope_ref": scope_ref,
+        }
+        if inputs is not None:
+            create_payload["inputs"] = inputs
         self.command(
             "CreateRun",
             run_id,
             0,
-            {
-                "mission_id": mission_id,
-                "source": {
-                    "kind": "workflow_version",
-                    "id": wf_id,
-                    "version": 1,
-                    "digest": digest,
-                },
-                "purpose": "operational",
-                "predecessor_run_id": None,
-                "selection_reason": reason,
-                "scope_ref": scope_ref,
-            },
+            create_payload,
             project_id=project_id,
         )
         self.command("StartRun", run_id, 1, {}, project_id=project_id)

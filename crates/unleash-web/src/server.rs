@@ -1003,6 +1003,24 @@ fn build_auth_status(
     display_name: Option<String>,
     csrf_token: Option<String>,
 ) -> WebAuthStatus {
+    build_auth_status_with_access(
+        state,
+        authenticated,
+        actor_label,
+        display_name,
+        false,
+        csrf_token,
+    )
+}
+
+fn build_auth_status_with_access(
+    state: &WebAppState,
+    authenticated: bool,
+    actor_label: Option<String>,
+    display_name: Option<String>,
+    read_only: bool,
+    csrf_token: Option<String>,
+) -> WebAuthStatus {
     let persistent_workspace = match &state.auth {
         AuthRuntime::PersistentConfinedUi(proxy_auth) => {
             let cfg = proxy_auth.config();
@@ -1030,12 +1048,13 @@ fn build_auth_status(
         authenticated,
         actor_label,
         display_name: if authenticated { display_name } else { None },
+        read_only: authenticated && read_only,
         csrf_token,
         unauthenticated_remote_warning: state.auth.unauthenticated_remote_warning(),
         remote_mode: state.remote_mode,
         secure_context_required_for_clipboard: true,
         capabilities: WebCapabilities {
-            secret_write_only: state.config.allow_web_secret_write_only,
+            secret_write_only: state.config.allow_web_secret_write_only && !read_only,
             remote_oauth: false,
         },
         persistent_workspace,
@@ -1090,6 +1109,7 @@ fn require_authenticated_session(
                     session_id: verified.session_id,
                     actor_label: verified.actor_label,
                     display_name: verified.display_name,
+                    read_only: false,
                     csrf_token: verified.csrf_token,
                 },
             )
@@ -1140,11 +1160,12 @@ fn handle_auth_status(
     }
 
     if let Some((_, session)) = resolve_active_session(headers, peer, state) {
-        let status = build_auth_status(
+        let status = build_auth_status_with_access(
             state,
             true,
             Some(session.actor_label),
             session.display_name,
+            session.read_only,
             Some(session.csrf_token.as_str().to_owned()),
         );
         return build_json_response(StatusCode::OK, &status, peer.is_secure, &[], false);
@@ -1617,10 +1638,11 @@ async fn handle_oidc_callback(
         .await
     {
         Ok(user) => {
-            match state.sessions.create_or_rotate_with_display_name(
+            match state.sessions.create_or_rotate_with_access(
                 previous_session_cookie.as_deref(),
                 user.actor_label.clone(),
                 user.display_name,
+                user.read_only,
                 user.end_session_endpoint,
             ) {
                 Ok(outcome) => {
@@ -1629,6 +1651,7 @@ async fn handle_oidc_callback(
                     tracing::info!(
                         actor = %user.actor_label,
                         auth_mode = "oidc",
+                        read_only = user.read_only,
                         client_ip = %peer.client_ip,
                         "Authentification SSO OIDC réussie"
                     );
@@ -1802,6 +1825,19 @@ async fn handle_command_operation(
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
+    if session.read_only {
+        tracing::warn!(
+            actor = %session.actor_label,
+            operation = op_name.as_str(),
+            "Commande de mutation refusée : session Web en lecture seule (viewer, CDX-UNL-008)"
+        );
+        return build_error_response(
+            &HttpApiError::forbidden(
+                "Accès lecture seule (rôle viewer) : toute commande de mutation est interdite.",
+            ),
+            peer.is_secure,
+        );
+    }
     let op = match resolve_web_operation(&op_name, OperationKind::Command) {
         Ok(op) => op,
         Err(err) => return build_error_response(&err, peer.is_secure),
@@ -1837,11 +1873,12 @@ async fn handle_command_operation(
             if state.config.allow_web_secret_write_only
                 && let Some(meta) = maybe_secret_meta
             {
+                let accepted_at_ms = u64::try_from(receipt.accepted_at.timestamp_millis()).ok();
                 let mut reg = state
                     .secret_registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Err(err) = reg.register(&meta) {
+                if let Err(err) = reg.register(&session.actor_label, &meta, accepted_at_ms) {
                     tracing::warn!(
                         actor = %session.actor_label,
                         error = %err.payload.message,
@@ -1969,6 +2006,18 @@ async fn handle_secret_import_write_only(
         Ok(pair) => pair,
         Err(err) => return build_error_response(&err, peer.is_secure),
     };
+    if session.read_only {
+        tracing::warn!(
+            actor = %session.actor_label,
+            "Import de secret refusé : session Web en lecture seule (viewer, CDX-UNL-008)"
+        );
+        return build_error_response(
+            &HttpApiError::forbidden(
+                "Accès lecture seule (rôle viewer) : l'import de secrets est interdit.",
+            ),
+            peer.is_secure,
+        );
+    }
     let body =
         match read_bounded_body(req, MAX_SECRET_IMPORT_BODY_BYTES, state.body_read_timeout).await {
             Ok(b) => Zeroizing::new(b),

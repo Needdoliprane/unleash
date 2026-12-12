@@ -99,6 +99,7 @@ pub struct WebSecretImportOutcome {
 
 #[derive(Debug, Clone)]
 struct BoundImportSession {
+    owner_actor: String,
     target_ref: String,
     expected_purpose: String,
     expires_at_ms: u64,
@@ -118,7 +119,12 @@ impl WebSecretImportRegistry {
             .retain(|_, entry| entry.in_flight || now_ms < entry.expires_at_ms);
     }
 
-    pub(crate) fn register(&mut self, meta: &BeginSecretImportMeta) -> Result<(), HttpApiError> {
+    pub(crate) fn register(
+        &mut self,
+        owner_actor: &str,
+        meta: &BeginSecretImportMeta,
+        accepted_at_ms: Option<u64>,
+    ) -> Result<(), HttpApiError> {
         let expected_purpose = meta
             .purpose
             .as_deref()
@@ -139,9 +145,32 @@ impl WebSecretImportRegistry {
             ));
         }
         self.purge_expired(now_ms);
-        if !self.sessions.contains_key(&meta.session_id)
-            && (self.sessions.len() >= MAX_TRACKED_SESSIONS
-                || self.completed.len() >= MAX_COMPLETED_TOMBSTONES)
+        // CDX-UNL-031 : un rejeu idempotent ne prolonge jamais l'échéance initiale et ne change
+        // jamais le propriétaire de la session d'import.
+        if let Some(existing) = self.sessions.get(&meta.session_id) {
+            if existing.owner_actor != owner_actor {
+                return Err(HttpApiError::forbidden(
+                    "Session d'import secrète appartenant à un autre acteur.",
+                ));
+            }
+            if existing.target_ref != meta.target_ref
+                || existing.expected_purpose != expected_purpose
+            {
+                return Err(HttpApiError::bad_request(
+                    "Rejeu BeginSecretImport divergent de la session enregistrée.",
+                ));
+            }
+            return Ok(());
+        }
+        let anchor_ms = accepted_at_ms.unwrap_or(now_ms).min(now_ms);
+        let expires_at_ms = anchor_ms.saturating_add(SESSION_TTL_MS);
+        if now_ms >= expires_at_ms {
+            return Err(HttpApiError::bad_request(
+                "Session d'import secrète déjà expirée.",
+            ));
+        }
+        if self.sessions.len() >= MAX_TRACKED_SESSIONS
+            || self.completed.len() >= MAX_COMPLETED_TOMBSTONES
         {
             return Err(HttpApiError::too_many_requests(
                 "Capacité maximale de sessions d'import secrètes atteinte.",
@@ -151,16 +180,21 @@ impl WebSecretImportRegistry {
         self.sessions.insert(
             meta.session_id.clone(),
             BoundImportSession {
+                owner_actor: owner_actor.to_owned(),
                 target_ref: meta.target_ref.clone(),
                 expected_purpose,
-                expires_at_ms: now_ms.saturating_add(SESSION_TTL_MS),
+                expires_at_ms,
                 in_flight: false,
             },
         );
         Ok(())
     }
 
-    fn claim(&mut self, req: &WebSecretImportRequest) -> Result<SecretRef, HttpApiError> {
+    fn claim(
+        &mut self,
+        actor_label: &str,
+        req: &WebSecretImportRequest,
+    ) -> Result<SecretRef, HttpApiError> {
         validate_identifier(&req.import_session_id, "import_session_id")?;
         validate_identifier(&req.secret_ref_id, "secret_ref_id")?;
         if req.purpose.trim().is_empty()
@@ -185,6 +219,14 @@ impl WebSecretImportRegistry {
                 "import_session_id inconnu, expiré ou non enregistré par BeginSecretImport.",
             ));
         };
+        if entry.owner_actor != actor_label {
+            return Err(HttpApiError::forbidden(
+                "import_session_id lié à un autre acteur authentifié.",
+            ));
+        }
+        if now_ms >= entry.expires_at_ms {
+            return Err(HttpApiError::bad_request("import_session_id expiré."));
+        }
         if entry.in_flight {
             return Err(HttpApiError::bad_request(
                 "Import déjà en cours pour cet import_session_id.",
@@ -277,7 +319,7 @@ pub(crate) async fn execute_write_only_secret_import(
         let mut guard = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.claim(&req)?
+        guard.claim(actor_label, &req)?
     };
     let in_flight_guard = InFlightGuard::new(Arc::clone(registry), req.import_session_id.clone());
 
@@ -363,21 +405,46 @@ mod tests {
             target_ref: String::from("provider-openai"),
             purpose: None,
         };
-        assert!(reg.register(&no_purpose).is_err());
+        assert!(reg.register("oidc:alice", &no_purpose, None).is_err());
 
         let blank_purpose = BeginSecretImportMeta {
             session_id: String::from("sess-2"),
             target_ref: String::from("provider-openai"),
             purpose: Some(String::from("   ")),
         };
-        assert!(reg.register(&blank_purpose).is_err());
+        assert!(reg.register("oidc:alice", &blank_purpose, None).is_err());
 
         let valid = BeginSecretImportMeta {
             session_id: String::from("sess-3"),
             target_ref: String::from("provider-openai"),
             purpose: Some(String::from("api_key")),
         };
-        assert!(reg.register(&valid).is_ok());
+        assert!(reg.register("oidc:alice", &valid, None).is_ok());
+
+        // CDX-UNL-031 : un autre acteur ne peut pas s'approprier la session au rejeu ni au claim.
+        let other_actor_replay = reg.register("oidc:bob", &valid, None);
+        assert!(
+            matches!(other_actor_replay, Err(ref e) if e.status == http::StatusCode::FORBIDDEN),
+            "rejeu par un autre acteur doit retourner 403"
+        );
+        let original_exp = reg.sessions.get("sess-3").expect("entry").expires_at_ms;
+        assert!(reg.register("oidc:alice", &valid, None).is_ok());
+        assert_eq!(
+            reg.sessions.get("sess-3").expect("entry").expires_at_ms,
+            original_exp,
+            "un rejeu idempotent ne doit jamais prolonger l'échéance initiale"
+        );
+        let expired = BeginSecretImportMeta {
+            session_id: String::from("sess-expired"),
+            target_ref: String::from("provider-openai"),
+            purpose: Some(String::from("api_key")),
+        };
+        let old_accepted = current_unix_ms_nonneg().saturating_sub(SESSION_TTL_MS + 1_000);
+        assert!(
+            reg.register("oidc:alice", &expired, Some(old_accepted))
+                .is_err(),
+            "une session déjà expirée selon accepted_at canonique doit être refusée"
+        );
     }
 
     #[test]
@@ -385,11 +452,15 @@ mod tests {
         let registry = Arc::new(Mutex::new(WebSecretImportRegistry::default()));
         {
             let mut reg = registry.lock().expect("lock");
-            reg.register(&BeginSecretImportMeta {
-                session_id: String::from("sess-drop"),
-                target_ref: String::from("provider-key"),
-                purpose: Some(String::from("api_key")),
-            })
+            reg.register(
+                "oidc:alice",
+                &BeginSecretImportMeta {
+                    session_id: String::from("sess-drop"),
+                    target_ref: String::from("provider-key"),
+                    purpose: Some(String::from("api_key")),
+                },
+                None,
+            )
             .expect("register");
         }
 
@@ -402,9 +473,14 @@ mod tests {
 
         {
             let mut reg = registry.lock().expect("lock");
-            assert!(reg.claim(&make_req()).is_ok());
+            let other_claim = reg.claim("oidc:bob", &make_req());
+            assert!(
+                matches!(other_claim, Err(ref e) if e.status == http::StatusCode::FORBIDDEN),
+                "un autre acteur ne peut pas consommer la session d'import d'alice"
+            );
+            assert!(reg.claim("oidc:alice", &make_req()).is_ok());
             // Une réclamation concurrente est rejetée tant que in_flight == true.
-            assert!(reg.claim(&make_req()).is_err());
+            assert!(reg.claim("oidc:alice", &make_req()).is_err());
         }
 
         // L'abandon du garde sans finish() (ex. annulation async / JoinError) remet in_flight à false.
@@ -413,7 +489,7 @@ mod tests {
 
         let mut reg = registry.lock().expect("lock");
         assert!(
-            reg.claim(&make_req()).is_ok(),
+            reg.claim("oidc:alice", &make_req()).is_ok(),
             "la session doit redevenir réclamable après drop du garde in_flight"
         );
     }

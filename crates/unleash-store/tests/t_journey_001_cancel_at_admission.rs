@@ -149,6 +149,7 @@ impl MechanicalBench {
             "scope_manifest_hash": self.scope_hash,
             "predecessor_run_id": null,
             "selection_reason": "journey-001 test run",
+            "inputs": { "rows": [] },
         }))
         .unwrap();
         self.f

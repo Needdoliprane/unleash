@@ -289,7 +289,7 @@ pub enum WorkerCommand {
     /// Consomme `/claim-start` (`emit_once`) et lance exactement un `CreateRun`/`StartRun` épinglé.
     ClaimStart(WorkerBootstrapArgs),
     /// Exécute le parcours complet (`commit_review` v1/v2 ou `worker-missions.v2`).
-    Run(WorkerRunArgs),
+    Run(Box<WorkerRunArgs>),
     /// Reprend un checkpoint `WAITING_HUMAN_APPROVAL` sur Pod 2 et déclenche au plus une fois le Tool Proxy `C15`.
     Resume(WorkerResumeArgs),
     /// Appaire en sortie HTTPS exclusive un worker personnel `Hector Local Pro` (`allow_external=false`, `0600`).

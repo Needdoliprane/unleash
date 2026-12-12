@@ -2129,7 +2129,7 @@ async fn t_f010_008_semantic_conflict_two_workflows_validation_step_and_report_l
     let step_validate = json!({
         "id": "validate_semantic",
         "kind": "action",
-        "operation": { "id": "workflow.output.verify", "version": 1 },
+        "operation": { "id": "demo.data.reconcile", "version": 1 },
         "contract_profile": { "id": "demo.contract.observe", "version": 1 },
         "scope_key": "implementation",
         "inputs": { "command": { "source": "literal", "value": "rustc --crate-type lib src/lib.rs" } },
@@ -2242,7 +2242,7 @@ async fn t_f010_008_semantic_conflict_two_workflows_validation_step_and_report_l
                 caps,
                 vec![
                     "demo.data.observe".to_owned(),
-                    "workflow.output.verify".to_owned()
+                    "demo.data.reconcile".to_owned()
                 ]
             );
         }

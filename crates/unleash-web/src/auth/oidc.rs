@@ -148,6 +148,8 @@ pub struct OidcAuthenticatedUser {
     pub actor_label: String,
     /// Nom d'affichage humain extrait des claims vérifiés (`name` -> `preferred_username` -> `email`).
     pub display_name: Option<String>,
+    /// `true` lorsque l'identité n'est admise que via un rôle en lecture seule (`viewer`, `CDX-UNL-008`).
+    pub read_only: bool,
     /// Endpoint `end_session_endpoint` découvert (si présent et strictement HTTPS).
     pub end_session_endpoint: Option<String>,
 }
@@ -157,9 +159,37 @@ impl fmt::Debug for OidcAuthenticatedUser {
         f.debug_struct("OidcAuthenticatedUser")
             .field("actor_label", &self.actor_label)
             .field("display_name", &self.display_name)
+            .field("read_only", &self.read_only)
             .field("end_session_endpoint", &self.end_session_endpoint)
             .finish()
     }
+}
+
+fn is_viewer_role_name(role: &str, cfg: &OidcAuthConfig) -> bool {
+    if cfg.read_only_roles.iter().any(|ro| ro == role) {
+        return true;
+    }
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "viewer" | "unleash-viewer" | "readonly" | "read_only" | "read-only" | "unleash-readonly"
+    )
+}
+
+/// Détermine si les rôles OIDC vérifiés cantonnent la session en lecture seule (`CDX-UNL-008`).
+///
+/// Retourne `true` dès que l'utilisateur est admis exclusivement via un ou plusieurs rôles
+/// lecture seule (`read_only_roles` ou rôles `viewer` standards) sans rôle opérateur/admin.
+fn is_oidc_session_read_only(roles: &BTreeSet<String>, cfg: &OidcAuthConfig) -> bool {
+    let admitted: Vec<&str> = if cfg.allowed_roles.is_empty() {
+        roles.iter().map(String::as_str).collect()
+    } else {
+        cfg.allowed_roles
+            .iter()
+            .filter(|allowed| roles.contains(allowed.as_str()))
+            .map(String::as_str)
+            .collect()
+    };
+    !admitted.is_empty() && admitted.iter().all(|role| is_viewer_role_name(role, cfg))
 }
 
 /// Client OIDC BFF complet avec cache discovery/JWKS et magasin borné de transactions PKCE.
@@ -419,10 +449,12 @@ impl OidcAuthenticator {
         drop(id_token);
         drop(access_token);
         self.enforce_allowlists(&sub, email_for_allowlist.as_deref(), &roles)?;
+        let read_only = is_oidc_session_read_only(&roles, &self.config);
 
         Ok(OidcAuthenticatedUser {
             actor_label: format!("oidc:{sub}"),
             display_name,
+            read_only,
             end_session_endpoint: discovery.end_session_endpoint,
         })
     }

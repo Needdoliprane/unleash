@@ -258,6 +258,8 @@ pub(crate) struct RunPlan {
     bindings: BTreeMap<String, RunBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<RunAutomationPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Map<String, Value>>,
 }
 
 pub(crate) struct PlanSource<'a> {
@@ -268,6 +270,7 @@ pub(crate) struct PlanSource<'a> {
     pub scope_manifest_hash: Sha256Digest,
     pub publication: Option<&'a RunPublicationProvenance>,
     pub automation: Option<&'a ResolvedAutomationRun>,
+    pub inputs: Option<&'a Map<String, Value>>,
 }
 
 pub(crate) fn resolve(
@@ -347,6 +350,7 @@ pub(crate) fn resolve(
         scopes: scopes.scopes,
         bindings,
         automation: source.automation.map(ResolvedAutomationRun::to_plan),
+        inputs: source.inputs.cloned(),
     })
 }
 
@@ -1931,6 +1935,16 @@ impl RunPlan {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("missing mechanical entry node identity"))?
             .to_owned();
+        // CDX-UNL-025 : refuser avant engagement tout workflow contenant une action PublicationOnly
+        // sans exécuteur de rejeu qualifié (refus typé, zéro activation).
+        if let Some((op_id, op_ver)) = first_publication_only_action(body) {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::CapabilityUnavailable,
+                message: format!(
+                    "L'opération `{op_id}` (v{op_ver}) est déclarée PublicationOnly et ne dispose pas d'exécuteur de rejeu mécanique qualifié"
+                ),
+            });
+        }
         let has_for_each = contains_json_for_each(body);
         let auto_data: Option<(String, i64)> = conn
             .query_row(
@@ -1954,6 +1968,21 @@ impl RunPlan {
                 verify_automation_workflow_bounds(workflow, mode, count)?;
                 (parse_hash(&hash_str)?, count)
             }
+            None if has_for_each => {
+                // CDX-UNL-023 : résoudre explicitement les entrées épinglées `CreateRun.inputs`
+                // pour un `for_each` sur `/input/...` (refus fail-closed si absent/non-tableau,
+                // distinction explicite liste vide `[]` vs N items en lots).
+                let items_path = first_for_each_items_path(body).ok_or_else(|| {
+                    invalid("nœud for_each sans items.path résolvable pour CreateRun")
+                })?;
+                let items = resolve_pinned_for_each_items(self.inputs.as_ref(), &items_path)?;
+                let count = u64::try_from(items.len()).map_err(|_| {
+                    StoreError::InvariantViolation("for_each item_count overflow".to_owned())
+                })?;
+                verify_automation_workflow_bounds(workflow, "replay", count)?;
+                let digest = canonical_sha256(&Value::Array(items))?;
+                (digest, count)
+            }
             None => (self.definition_hash, 0_u64),
         };
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
@@ -1976,6 +2005,76 @@ fn ast_contains_task_node(root: &Value) -> bool {
         push_workflow_children(&mut pending, node);
     }
     false
+}
+
+fn first_publication_only_action(root: &Value) -> Option<(String, u64)> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("action") {
+            let op_id = node
+                .pointer("/operation/id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let op_ver = node
+                .pointer("/operation/version")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if !crate::workflow_publication::is_replay_executable_local_action(op_id, op_ver) {
+                return Some((op_id.to_owned(), op_ver));
+            }
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    None
+}
+
+fn first_for_each_items_path(root: &Value) -> Option<String> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("for_each") {
+            return node
+                .pointer("/items/path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    None
+}
+
+/// Résout un tableau d'items pour `for_each` depuis les entrées épinglées `CreateRun.inputs`
+/// (`CDX-UNL-023`). Refuse fail-closed si l'entrée attendue manque ou n'est pas un tableau JSON.
+pub(crate) fn resolve_pinned_for_each_items(
+    inputs: Option<&Map<String, Value>>,
+    items_path: &str,
+) -> Result<Vec<Value>, StoreError> {
+    let Some(map) = inputs else {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!(
+                "for_each requiert CreateRun.inputs contenant un tableau à `{items_path}`"
+            ),
+        });
+    };
+    let root = Value::Object(map.clone());
+    let resolved = if let Some(rest) = items_path.strip_prefix("/input") {
+        if rest.is_empty() {
+            root.get("input")
+        } else {
+            root.pointer(rest).or_else(|| root.pointer(items_path))
+        }
+    } else {
+        root.pointer(items_path)
+    };
+    let Some(arr) = resolved.and_then(Value::as_array) else {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!(
+                "for_each items_path `{items_path}` absent ou non-tableau dans CreateRun.inputs"
+            ),
+        });
+    };
+    Ok(arr.clone())
 }
 
 fn contains_json_for_each(root: &Value) -> bool {

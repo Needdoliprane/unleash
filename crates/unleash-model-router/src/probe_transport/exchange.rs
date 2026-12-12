@@ -13,7 +13,7 @@ use std::time::Duration;
 use reqwest::header::HeaderValue;
 use unleash_domain::Sha256Digest;
 use unleash_protocol::{
-    canonical_sha256,
+    PlacementClass, ProviderTlsConfig, canonical_sha256,
     provider_probe::{
         ProbeTerminalKind, ProbeUsage, REMOTE_PROBE_MAX_RESPONSE_BYTES, RemoteProbeDialect,
     },
@@ -25,9 +25,8 @@ use crate::anthropic_transport::ANTHROPIC_VERSION;
 use crate::gemini::{GeminiOutcome, GeminiStream};
 use crate::openai::{OpenAiOutcome, OpenAiStream};
 use crate::provider_answer::{ProviderAnswer, ProviderRefusal, classify_provider_answer};
-use crate::transport::{
-    RetryAfter, https_client_builder, is_allowed_gemini_query, parse_retry_after,
-};
+use crate::tls::{ProviderTransportSecurity, build_provider_http_client_with_fixture_roots};
+use crate::transport::{RetryAfter, is_allowed_gemini_query, parse_retry_after};
 
 use super::ProbeTlsRoots;
 
@@ -74,10 +73,58 @@ pub(super) struct FrozenExchange<'a> {
     pub(super) credential: HeaderValue,
     /// En-tête d'authentification personnalisé optionnel (`ProviderAuthentication::CustomHeader`).
     pub(super) custom_auth_header: Option<&'a str>,
+    /// Force `Authorization: Bearer` (ex. Vertex AI `OAuth2` sur `GoogleGeminiNative`, `CDX-UNL-020`).
+    pub(super) use_bearer_auth: bool,
+    /// Configuration TLS/mTLS optionnelle du profil (CA privée PEM et identité mTLS).
+    pub(super) tls: Option<&'a ProviderTlsConfig>,
+    /// En-têtes HTTP non-secrets optionnels propagés depuis le profil validé (`CDX-UNL-020`).
+    pub(super) extra_headers: &'a BTreeMap<String, String>,
+    /// Classe de placement effective du profil (`CDX-UNL-020`).
+    pub(super) placement: PlacementClass,
     /// Délai d'établissement de la connexion, en millisecondes.
     pub(super) connect_ms: u64,
     /// Délai de l'échange entier, en millisecondes.
     pub(super) total_ms: u64,
+}
+
+fn apply_probe_auth(
+    request: reqwest::RequestBuilder,
+    url: &reqwest::Url,
+    dialect: RemoteProbeDialect,
+    credential: HeaderValue,
+    custom_auth_header: Option<&str>,
+    use_bearer_auth: bool,
+) -> Result<reqwest::RequestBuilder, ExchangeFailure> {
+    if dialect == RemoteProbeDialect::GoogleGeminiNative && !is_allowed_gemini_query(url) {
+        return Err(ExchangeFailure::Unknown);
+    }
+    if let Some(header_name) = custom_auth_header {
+        let name = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| ExchangeFailure::Unknown)?;
+        let req = if dialect == RemoteProbeDialect::AnthropicMessages {
+            request.header("anthropic-version", ANTHROPIC_VERSION)
+        } else {
+            request
+        };
+        return Ok(req.header(name, credential));
+    }
+    if use_bearer_auth {
+        let req = if dialect == RemoteProbeDialect::AnthropicMessages {
+            request.header("anthropic-version", ANTHROPIC_VERSION)
+        } else {
+            request
+        };
+        return Ok(req.header(reqwest::header::AUTHORIZATION, credential));
+    }
+    Ok(match dialect {
+        RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
+            request.header(reqwest::header::AUTHORIZATION, credential)
+        }
+        RemoteProbeDialect::AnthropicMessages => request
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("x-api-key", credential),
+        RemoteProbeDialect::GoogleGeminiNative => request.header("x-goog-api-key", credential),
+    })
 }
 
 /// Échange unique vers la route autorisée : aucun proxy, aucune redirection suivie, aucun essai
@@ -93,48 +140,39 @@ pub(super) async fn exchange(
         body,
         credential,
         custom_auth_header,
+        use_bearer_auth,
+        tls,
+        extra_headers,
+        placement,
         connect_ms,
         total_ms,
     } = frozen;
-    let client = roots
-        .apply(
-            https_client_builder(remaining_ms.min(total_ms))
-                .connect_timeout(Duration::from_millis(connect_ms)),
-        )
-        .build()
+    let effective_placement = match placement {
+        PlacementClass::LocalLoopback => PlacementClass::SelfHostedPrivate,
+        other => other,
+    };
+    let security = ProviderTransportSecurity {
+        placement: effective_placement,
+        tls: tls.cloned(),
+        connect_timeout: Duration::from_millis(connect_ms),
+        request_timeout: Duration::from_millis(remaining_ms.min(total_ms)),
+        extra_headers: extra_headers.clone(),
+        allow_loopback_for_tests: roots.is_pinned() || cfg!(test),
+    };
+    let client = build_provider_http_client_with_fixture_roots(&security, roots.pinned_certs())
         .map_err(|_| ExchangeFailure::Unknown)?;
     let request = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
-    let request = if let Some(header_name) = custom_auth_header {
-        if dialect == RemoteProbeDialect::GoogleGeminiNative && !is_allowed_gemini_query(url) {
-            return Err(ExchangeFailure::Unknown);
-        }
-        let name = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
-            .map_err(|_| ExchangeFailure::Unknown)?;
-        let req = if dialect == RemoteProbeDialect::AnthropicMessages {
-            request.header("anthropic-version", ANTHROPIC_VERSION)
-        } else {
-            request
-        };
-        req.header(name, credential)
-    } else {
-        match dialect {
-            RemoteProbeDialect::OpenaiResponses | RemoteProbeDialect::OpenaiChatCompletions => {
-                request.header(reqwest::header::AUTHORIZATION, credential)
-            }
-            RemoteProbeDialect::AnthropicMessages => request
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("x-api-key", credential),
-            RemoteProbeDialect::GoogleGeminiNative => {
-                if !is_allowed_gemini_query(url) {
-                    return Err(ExchangeFailure::Unknown);
-                }
-                request.header("x-goog-api-key", credential)
-            }
-        }
-    };
+    let request = apply_probe_auth(
+        request,
+        url,
+        dialect,
+        credential,
+        custom_auth_header,
+        use_bearer_auth,
+    )?;
     // Une redirection n'est jamais suivie : le client la refuse et son issue reste inconnue.
     let mut response = request.send().await.map_err(|_| ExchangeFailure::Unknown)?;
     let status = response.status().as_u16();

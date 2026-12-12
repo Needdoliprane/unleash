@@ -203,6 +203,14 @@ pub(crate) fn wake_mechanical_replays(state: &DaemonRuntimeState) {
     stream_notify(runtime.stream_id).notify_waiters();
     drop(runtime_handle.spawn(async move {
         let _activity = activity;
+        let store_timers = Arc::clone(&runtime.store);
+        if let Ok(Ok(expired)) =
+            tokio::task::spawn_blocking(move || store_timers.expire_due_workflow_timers()).await
+        {
+            for (_, cursor) in expired {
+                runtime.publish_cursor(cursor, 2).await;
+            }
+        }
         let store = Arc::clone(&runtime.store);
         let runs = tokio::task::spawn_blocking(move || store.list_active_mechanical_replay_runs())
             .await
@@ -251,6 +259,14 @@ async fn run_driver_loop(runtime: MechanicalReplayRuntime, run_id: RunId, reg: D
 }
 
 async fn drive_mechanical_run_once(runtime: &MechanicalReplayRuntime, run_id: RunId) {
+    let store_timers = Arc::clone(&runtime.store);
+    if let Ok(Ok(expired)) =
+        tokio::task::spawn_blocking(move || store_timers.expire_due_workflow_timers()).await
+    {
+        for (_, cursor) in expired {
+            runtime.publish_cursor(cursor, 2).await;
+        }
+    }
     let store = Arc::clone(&runtime.store);
     let rec_res =
         tokio::task::spawn_blocking(move || store.recover_or_requeue_mechanical_worker(run_id))
@@ -560,6 +576,10 @@ fn should_wake_after_replay_decision(
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Boucle d'admission worker replay avec expiration des timers et veille réactive"
+)]
 async fn admit_and_start_worker(
     runtime: &MechanicalReplayRuntime,
     state: &mut MechanicalReplayState,
@@ -572,6 +592,21 @@ async fn admit_and_start_worker(
     let mut observed_rev = None;
 
     while runtime.accepting() {
+        let store_timers = Arc::clone(&runtime.store);
+        if let Ok(Ok(expired)) =
+            tokio::task::spawn_blocking(move || store_timers.expire_due_workflow_timers()).await
+            && !expired.is_empty()
+        {
+            for (_, cursor) in expired {
+                runtime.publish_cursor(cursor, 2).await;
+            }
+            if let Some(fresh) = load_replay_state(runtime, run_id).await
+                && fresh.run_state != "running"
+            {
+                *state = fresh;
+                return false;
+            }
+        }
         let need_seed = observed_rev != Some(state.worker.revision);
         match try_admit_replay_worker_once(Arc::clone(&runtime.store), worker_id, need_seed).await {
             Ok(Ok((commit_opt, decision, wakeups, seeded))) => {
@@ -780,7 +815,7 @@ fn run_blocking_ast_replay(
             };
         }
     };
-    let items = match build_items_for_replay(state) {
+    let items = match build_items_for_replay(state, &definition) {
         Ok(items) => items,
         Err(msg) => {
             return BlockingReplayOutcome::Failed {
@@ -841,7 +876,24 @@ fn run_blocking_ast_replay(
     }
 }
 
-fn build_items_for_replay(state: &MechanicalReplayState) -> Result<Vec<Value>, String> {
+fn find_first_for_each_items_path(node: &ast::Node) -> Option<&str> {
+    match node.kind() {
+        NodeKind::ForEach(fe) => Some(fe.items_path().as_str()),
+        NodeKind::Sequence(seq) => seq.steps().find_map(find_first_for_each_items_path),
+        NodeKind::Parallel(par) => par.branches().find_map(find_first_for_each_items_path),
+        NodeKind::Choice(ch) => ch
+            .cases()
+            .find_map(|c| find_first_for_each_items_path(c.then()))
+            .or_else(|| find_first_for_each_items_path(ch.otherwise())),
+        NodeKind::Repeat(rep) => find_first_for_each_items_path(rep.body()),
+        NodeKind::Action(_) | NodeKind::Task(_) | NodeKind::Fail(_) => None,
+    }
+}
+
+fn build_items_for_replay(
+    state: &MechanicalReplayState,
+    definition: &Definition,
+) -> Result<Vec<Value>, String> {
     if let Some(ref auto) = state.automation {
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
         let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
@@ -853,6 +905,29 @@ fn build_items_for_replay(state: &MechanicalReplayState) -> Result<Vec<Value>, S
             .iter()
             .map(|r| serde_json::json!({ "row_id": r.row_id, "cells": r.raw_cells }))
             .collect());
+    }
+    if let Some(items_path) = find_first_for_each_items_path(definition.body()) {
+        let Some(ref inputs) = state.pinned_inputs else {
+            return Err(format!(
+                "for_each items_path `{items_path}` requiert CreateRun.inputs épinglés"
+            ));
+        };
+        let root = Value::Object(inputs.clone());
+        let resolved = if let Some(rest) = items_path.strip_prefix("/input") {
+            if rest.is_empty() {
+                root.get("input")
+            } else {
+                root.pointer(rest).or_else(|| root.pointer(items_path))
+            }
+        } else {
+            root.pointer(items_path)
+        };
+        let Some(arr) = resolved.and_then(Value::as_array) else {
+            return Err(format!(
+                "for_each items_path `{items_path}` absent ou non-tableau dans CreateRun.inputs"
+            ));
+        };
+        return Ok(arr.clone());
     }
     let count = state
         .cursor
@@ -1813,20 +1888,35 @@ mod tests {
         }
 
         fn create_and_start_run(&mut self, run_id: RunId) -> Revision {
+            self.create_and_start_run_with_inputs(run_id, None)
+        }
+
+        fn create_and_start_run_with_inputs(
+            &mut self,
+            run_id: RunId,
+            inputs: Option<serde_json::Map<String, Value>>,
+        ) -> Revision {
             let create_seq = self.alloc_seq();
+            let mut create_body = json!({
+                "mission_id": self.mission,
+                "mission_revision": 1,
+                "workflow_version_id": DRIVER_WF_VERSION,
+                "scope_manifest_hash": self.scope_hash,
+                "predecessor_run_id": null,
+                "selection_reason": "driver unit test run",
+            });
+            if let Some(inp) = inputs {
+                create_body
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("inputs".to_owned(), Value::Object(inp));
+            }
             let create_env = self.make_env(
                 create_seq,
                 run_id.as_uuid(),
                 Revision::INITIAL,
                 "CreateRun",
-                json!({
-                    "mission_id": self.mission,
-                    "mission_revision": 1,
-                    "workflow_version_id": DRIVER_WF_VERSION,
-                    "scope_manifest_hash": self.scope_hash,
-                    "predecessor_run_id": null,
-                    "selection_reason": "driver unit test run",
-                }),
+                create_body,
             );
             self.runtime
                 .store

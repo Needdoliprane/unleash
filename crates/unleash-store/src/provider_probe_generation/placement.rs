@@ -539,7 +539,7 @@ fn observe_eligibility(
     let local_budget = profile.configuration.payload.locality() == DataLocality::LocalOnly;
     let available = validate_capacity(tx, server, profile).and_then(|()| {
         if local_budget {
-            crate::provider_probes::validate_admission_budgets(tx, probe, &[])
+            crate::provider_probes::validate_admission_budgets(tx, config, probe, &[])
         } else {
             Ok(())
         }

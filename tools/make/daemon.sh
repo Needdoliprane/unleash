@@ -12,6 +12,7 @@ shift || true
 
 start_daemon_bg() {
     ensure_runtime_dirs
+    : >"$DATA_ROOT/.unleash-make-root"
     require_binaries
 
     if is_pid_running "$DAEMON_PID_FILE" "unleashd" && daemon_health_ok; then
@@ -295,7 +296,10 @@ cmd_down() {
             i=$((i + 1))
         done
     fi
-    stop_pid_file "$DAEMON_PID_FILE" "unleashd" "unleashd"
+    if ! stop_pid_file "$DAEMON_PID_FILE" "unleashd" "unleashd"; then
+        echo "[down] ERREUR : unleashd n'a pas confirmé son arrêt ; socket conservé ($SOCKET_PATH)." >&2
+        return 1
+    fi
     rm -f "$SOCKET_PATH"
     echo "[down] Arrêt local propre terminé (aucun processus résiduel)."
 }
@@ -303,7 +307,12 @@ cmd_down() {
 cmd_down_all() {
     cmd_down
     if command -v docker >/dev/null 2>&1; then
-        run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --remove-orphans >/dev/null 2>&1 || true
+        if ! run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --remove-orphans >/dev/null 2>&1; then
+            if docker ps --filter "label=com.docker.compose.project=unleash-local" -q 2>/dev/null | grep -q .; then
+                echo "[down-all] ERREUR : des conteneurs unleash-local restent actifs après docker compose down." >&2
+                return 1
+            fi
+        fi
         echo "[down-all] Conteneurs locaux deploy/web/compose.local.yaml arrêtés (données conservées)."
     fi
 }
@@ -317,6 +326,7 @@ cmd_reset() {
 
     python3 - "$DATA_ROOT" "$REPO_ROOT" "$HOME" <<'PY'
 import os, sys
+from pathlib import Path
 raw_target, raw_repo, raw_home = sys.argv[1:4]
 targets = {os.path.abspath(raw_target), os.path.realpath(raw_target)}
 repos = {os.path.abspath(raw_repo), os.path.realpath(raw_repo)}
@@ -344,11 +354,33 @@ for t in targets:
     if "ovtp_ops_pg_data" in t or "ovtp-ops" in os.path.basename(t):
         sys.stderr.write(f"[reset] REFUS : chemin protégé '{t}'.\n")
         sys.exit(2)
+
+# CDX-UNL-033: partager la garde de propriété de `unleash dev seed` — refuser tout répertoire
+# existant non vide dépourvu de marqueur d'appartenance Unleash.
+target_path = Path(os.path.abspath(raw_target))
+if target_path.exists():
+    if any(target_path.iterdir()):
+        has_marker = (
+            (target_path / "dev-seed" / "seed.json").is_file()
+            or (target_path / "unleash-authority.db").is_file()
+            or (target_path / ".unleash-make-root").is_file()
+        )
+        if not has_marker:
+            sys.stderr.write(
+                f"[reset] REFUS : répertoire non marqué Unleash '{target_path}' "
+                "(attendu dev-seed/seed.json, unleash-authority.db ou .unleash-make-root).\n"
+            )
+            sys.exit(2)
 PY
 
     cmd_down
     if command -v docker >/dev/null 2>&1; then
-        run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --volumes --remove-orphans >/dev/null 2>&1 || true
+        if ! run_with_timeout 15 docker compose -f "$REPO_ROOT/deploy/web/compose.local.yaml" -p unleash-local down --volumes --remove-orphans >/dev/null 2>&1; then
+            if docker ps --filter "label=com.docker.compose.project=unleash-local" -q 2>/dev/null | grep -q .; then
+                echo "[reset] ERREUR : échec de l'arrêt Compose unleash-local ; DATA_ROOT conservé." >&2
+                return 1
+            fi
+        fi
     fi
     rm -rf "$DATA_ROOT"
     echo "[reset] DATA_ROOT ($DATA_ROOT) et stack unleash-local réinitialisés (ovtp_ops_pg_data jamais touché)."

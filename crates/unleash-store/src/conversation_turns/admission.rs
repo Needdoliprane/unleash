@@ -7,7 +7,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use unleash_domain::{InvocationId, MicrosAmount, TimestampMs};
-use unleash_protocol::{ProviderPricing, ReasonCode, canonical_sha256};
+use unleash_protocol::{ReasonCode, canonical_sha256};
 
 pub(crate) fn check_live(
     conn: &Connection,
@@ -126,6 +126,7 @@ fn applicable_accounts(
 
 pub(crate) fn budget_proposal(
     conn: &Connection,
+    config: &StoreConfig,
     context: &ConversationTurnContext,
     hash: unleash_domain::Sha256Digest,
 ) -> Result<Vec<BudgetReservationRequest>, StoreError> {
@@ -141,8 +142,8 @@ pub(crate) fn budget_proposal(
         }
         return Ok(Vec::new());
     }
-    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
-        context.profile.payload.pricing()
+    let Some((entry, _stale_policy)) =
+        crate::provider_profiles::resolve_effective_price(conn, config, &context.profile)?
     else {
         return Err(StoreError::PricingUnknown {
             model_id: context.profile.payload.model().into(),
@@ -236,7 +237,7 @@ pub(crate) fn validate_budgets(
         [turn.to_string()],
         |r| r.get(0),
     )?;
-    let expected = budget_proposal(conn, &context, hash.parse()?)?;
+    let expected = budget_proposal(conn, config, &context, hash.parse()?)?;
     if expected != budgets {
         return Err(invalid("conversation_budget_binding_mismatch"));
     }
@@ -357,7 +358,7 @@ impl crate::UnleashStore {
             })?;
             snapshot=crate::admission::read_snapshot(tx,&config,pool,now)?;
             let all_lack=inventories.apply(tx,&daemon,now,&mut snapshot)?;
-            let proposal=budget_proposal(tx,&context,hash.parse()?)?;
+            let proposal=budget_proposal(tx,&config,&context,hash.parse()?)?;
             let (outcome,report)=crate::admission::commit_selection(tx,&config,now,&daemon,&snapshot,all_lack,move|snap|decide(snap,unit,proposal))?;
             let admitted=match outcome {
                 crate::AdmissionOutcome::Unchanged=>None,

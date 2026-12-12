@@ -344,6 +344,8 @@ spec:
           # Sur nœud hors ligne / préchargé (convention AI-Guard), fixer `imagePullPolicy: Never`.
           image: registry.example.com/ovpt/unleashd@sha256:0000000000000000000000000000000000000000000000000000000000000000
           imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/unleashd
           # Utilise un sous-répertoire dédié `/run/unleash/rdv` créé en mode `0700`
           # par `ensure_private_rendezvous_dir` (jamais la racine `0777`/`2775` de
           # l'`emptyDir` `/run/unleash`, qui serait refusée fail-closed au démarrage).

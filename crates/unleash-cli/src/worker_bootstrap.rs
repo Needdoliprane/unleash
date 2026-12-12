@@ -18,13 +18,13 @@ use unleash_aifm_bootstrap::{
     ReviewReportInput, ReviewRunOptions, WorkerBatchOptions, WorkerBootstrapConfig,
     WorkerLlmRelayOptions, WorkerPairRequest, WorkerResumeOptions, WorkerStepDecision,
     WorkerStepOutput, WorkerV2RunOptions, read_confined_cli_input_file, read_hector_intent_file,
-    read_hector_intent_stdin, read_verified_review_report_file, resume_worker_review_with_options,
-    run_worker_batch_shard, run_worker_bootstrap_v2_with_options,
-    run_worker_claim_start_v2_with_options, run_worker_llm_relay, run_worker_pair,
-    run_worker_pipeline_with_options, run_worker_resume_with_options, run_worker_v2_with_options,
-    validate_artifact_filename, validate_git_revision_40, validate_run_observe_timeout_ms,
-    validate_sanitized_action_payload, validate_step_identifier,
-    validate_worker_step_completion_state,
+    read_hector_intent_stdin, read_verified_review_report_file,
+    resume_worker_review_v2_with_options, run_worker_batch_shard,
+    run_worker_bootstrap_v2_with_options, run_worker_claim_start_v2_with_options,
+    run_worker_llm_relay, run_worker_pair, run_worker_pipeline_with_options,
+    run_worker_resume_with_options, run_worker_v2_with_options, validate_artifact_filename,
+    validate_git_revision_40, validate_run_observe_timeout_ms, validate_sanitized_action_payload,
+    validate_step_identifier, validate_worker_step_completion_state,
 };
 use unleash_platform::{SOCKET_FILENAME, assert_not_under_claude};
 use unleash_protocol::from_json_str_strict;
@@ -57,14 +57,14 @@ pub struct WorkerRunArgs {
     /// Fichier UTF-8 contenant le rapport Markdown produit pour `commit_review`.
     #[arg(
         long,
-        required_unless_present_any = ["resume_review", "artifact_file", "step_action_file"],
+        required_unless_present_any = ["resume_review", "artifact_file", "step_action_file", "shard_id", "llm_relay_prompt_file"],
         conflicts_with = "resume_review"
     )]
     pub review_report_file: Option<PathBuf>,
     /// Fichier d'artefact structuré (`<= 4 MiB` inline) à déposer vers `C07`.
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "step_action_file"]
+        conflicts_with_all = ["review_report_file", "resume_review", "step_action_file", "shard_id", "llm_relay_prompt_file"]
     )]
     pub artifact_file: Option<PathBuf>,
     /// Nature fermée de l'artefact (`report`, `patch`, `log_summary`, `dataset_extract`, `web_capture`).
@@ -82,9 +82,41 @@ pub struct WorkerRunArgs {
     /// Descripteur JSON fermé d'étape v2 (`complete` ou `require_approval` checkpoint).
     #[arg(
         long,
-        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file"]
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "shard_id", "llm_relay_prompt_file"]
     )]
     pub step_action_file: Option<PathBuf>,
+    /// Exécute un shard batch ADR-26 (`/shard-context` -> `/item-commit` -> `/batch-report`)
+    /// directement depuis `unleash worker run` (`CDX-UNL-012`).
+    #[arg(
+        long,
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "llm_relay_prompt_file"]
+    )]
+    pub shard_id: Option<Uuid>,
+    /// Identifiant `pod_uid` optionnel pour l'exécution shard `--shard-id`.
+    #[arg(long, requires = "shard_id")]
+    pub pod_uid: Option<String>,
+    /// Index optionnel déjà commité localement pour reprise monotone `--shard-id`.
+    #[arg(long, requires = "shard_id")]
+    pub resume_after_index: Option<u32>,
+    /// Fichier JSON optionnel de dispositions par item pour `--shard-id`.
+    #[arg(long, requires = "shard_id")]
+    pub item_outcomes_file: Option<PathBuf>,
+    /// Fichier UTF-8 contenant le prompt à relayer via le relais LLM Zero-Secret C14
+    /// au sein du run de mission (`CDX-UNL-011`), avec dépôt corrélé du résultat sur `C07`.
+    #[arg(
+        long,
+        conflicts_with_all = ["review_report_file", "resume_review", "artifact_file", "step_action_file", "shard_id"]
+    )]
+    pub llm_relay_prompt_file: Option<PathBuf>,
+    /// Capacité demandée au relais C14 (`generate`, `embed`, `rerank`, `judge_jev`).
+    #[arg(long, requires = "llm_relay_prompt_file", default_value = "generate")]
+    pub llm_relay_capability: String,
+    /// Plafond optionnel de jetons de sortie pour `--llm-relay-prompt-file`.
+    #[arg(long, requires = "llm_relay_prompt_file")]
+    pub llm_relay_max_output_tokens: Option<u32>,
+    /// Identifiant fournisseur optionnel demandé au relais C14 pour `--llm-relay-prompt-file`.
+    #[arg(long, requires = "llm_relay_prompt_file")]
+    pub llm_relay_provider_id: Option<String>,
     /// Chemin optionnel du journal privé `0600` de checkpoint (défaut : `<state_file_path>.checkpoint.json`).
     #[arg(long, conflicts_with = "resume_review")]
     pub checkpoint_journal: Option<PathBuf>,
@@ -314,16 +346,27 @@ pub async fn run_pipeline(
     };
 
     if args.resume_review {
-        let WorkerBootstrapConfig::V1(v1_cfg) = cfg else {
-            return Err(CliError::Bootstrap(BootstrapError::ConfigValidation {
-                reason: String::from(
-                    "--resume-review ne s'applique qu'aux configurations v1 commit_review ; utiliser `unleash worker resume` en v2",
-                ),
-            }));
-        };
+        // CDX-UNL-029 : la réconciliation de revue interrompue fonctionne sur v1 ET v2 sans
+        // relancer claim-start ni le callback métier.
         let outcome =
-            resume_worker_review_with_options(&v1_cfg, review_options, current_unix_secs).await?;
+            resume_worker_review_v2_with_options(&cfg, review_options, current_unix_secs).await?;
         return Ok(serde_json::to_value(&outcome)?);
+    }
+
+    if let Some(shard_id) = args.shard_id {
+        // CDX-UNL-012 : pilotage du pipeline batch/shards ADR-26 directement depuis `worker run`.
+        let batch_args = WorkerBatchArgs {
+            aifm_config: args.aifm_config.clone(),
+            shard_id,
+            pod_uid: args.pod_uid.clone(),
+            resume_after_index: args.resume_after_index,
+            item_outcomes_file: args.item_outcomes_file.clone(),
+        };
+        return run_batch(&batch_args, None).await;
+    }
+
+    if let Some(ref prompt_path) = args.llm_relay_prompt_file {
+        return run_v2_with_llm_relay_prompt_file(args, &cfg, review_options, prompt_path).await;
     }
 
     if let Some(ref artifact_path) = args.artifact_file {
@@ -410,6 +453,89 @@ async fn run_commit_review_pipeline(
             .await?;
             Ok(serde_json::to_value(&outcome)?)
         }
+    }
+}
+
+async fn run_v2_with_llm_relay_prompt_file(
+    args: &WorkerRunArgs,
+    cfg: &WorkerBootstrapConfig,
+    review_options: ReviewRunOptions,
+    prompt_path: &Path,
+) -> Result<Value, CliError> {
+    assert_not_under_claude(prompt_path)?;
+    let capability = parse_llm_relay_capability(&args.llm_relay_capability)?;
+    let raw_bytes =
+        read_confined_cli_input_file(prompt_path, 256 * 1024, "--llm-relay-prompt-file")?;
+    let prompt = String::from_utf8(raw_bytes).map_err(|_| {
+        CliError::Bootstrap(BootstrapError::ConfigValidation {
+            reason: String::from("--llm-relay-prompt-file doit contenir de l'UTF-8 valide"),
+        })
+    })?;
+    let max_output_tokens = args.llm_relay_max_output_tokens;
+    let provider_id = args.llm_relay_provider_id.clone();
+    let v2_opts = WorkerV2RunOptions {
+        review: review_options,
+        checkpoint_journal_path: args.checkpoint_journal.clone(),
+        requires_external_llm: true,
+    };
+    let outcome = run_worker_v2_with_options(
+        cfg,
+        v2_opts,
+        |step_ctx| async move {
+            validate_worker_step_completion_state(&step_ctx.local_run_state)?;
+            let relay_resp = step_ctx
+                .relay_llm(
+                    "llm_relay_step",
+                    capability,
+                    &prompt,
+                    None,
+                    max_output_tokens,
+                    provider_id,
+                )
+                .await?;
+            let artifact_doc = serde_json::json!({
+                "schema_version": "unleash.worker.llm-relay-artifact.v2",
+                "receipt_id": relay_resp.receipt_id,
+                "provider_id": relay_resp.provider_id,
+                "egress_class": relay_resp.egress_class,
+                "accounting_status": relay_resp.accounting_status,
+                "output_text": relay_resp.output_text,
+            });
+            let payload = serde_json::to_vec(&artifact_doc).map_err(|err| {
+                BootstrapError::IntegrityViolation {
+                    reason: format!("sérialisation artefact relais C14 impossible : {err}"),
+                }
+            })?;
+            Ok(WorkerStepDecision::Complete(WorkerStepOutput {
+                artifacts: vec![ArtifactInputSpec {
+                    step_id: String::from("llm_relay_step"),
+                    artifact_kind: ArtifactKind::Report,
+                    filename: String::from("llm-relay-result.json"),
+                    mime_type: String::from("application/json"),
+                    payload,
+                    provenance: None,
+                }],
+                llm_calls: 1,
+                tool_calls: 0,
+                steps_completed: 1,
+                steps_total: 1,
+            }))
+        },
+        current_unix_secs,
+    )
+    .await?;
+    Ok(serde_json::to_value(&outcome)?)
+}
+
+fn parse_llm_relay_capability(raw: &str) -> Result<LlmRelayCapability, CliError> {
+    match raw {
+        "generate" => Ok(LlmRelayCapability::Generate),
+        "embed" => Ok(LlmRelayCapability::Embed),
+        "rerank" => Ok(LlmRelayCapability::Rerank),
+        "judge_jev" => Ok(LlmRelayCapability::JudgeJev),
+        other => Err(CliError::InvalidArgument(format!(
+            "capacité relais C14 inconnue '{other}' (attendu: generate, embed, rerank, judge_jev)"
+        ))),
     }
 }
 

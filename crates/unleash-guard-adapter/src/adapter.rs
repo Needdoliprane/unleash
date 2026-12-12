@@ -41,6 +41,7 @@ const HEADER_CONTRACT_VERSION: &str = "x-unleash-guard-contract";
 const HEADER_MAPPING_PROFILE: &str = "x-unleash-guard-mapping-profile";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
 const HEADER_TIMEOUT_MS: &str = "x-unleash-timeout-ms";
+const HEADER_GUARD_KEY_ID: &str = "x-unleash-guard-key-id";
 const APPROVAL_V1_CONSTRAINT_KIND: &str = "unleash.approval_v1.request";
 const MAX_OBSERVED_LEN: usize = 128;
 const MAX_AUDIT_REF_LEN: usize = 517;
@@ -304,16 +305,14 @@ impl HttpGuardAdapter {
             "évaluation AI-Guard HTTP sortante"
         );
 
-        let text = self
+        let (text, hmac_key_id) = self
             .send_and_read_bounded(req_builder, &request.request_id)
             .await?;
 
         let parsed = GuardEvaluateResponse::parse_strict(&text)?;
 
         // E4 : authentifier la réponse par HMAC avant d'interpréter schema_version, request_id ou sémantique.
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
 
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
@@ -385,7 +384,7 @@ impl HttpGuardAdapter {
             "évaluation AI-Guard HTTP v1.1 sortante"
         );
 
-        let text = self
+        let (text, hmac_key_id) = self
             .send_and_read_bounded_with_contract(
                 req_builder,
                 &request.request_id,
@@ -396,9 +395,7 @@ impl HttpGuardAdapter {
         let parsed = GuardEvaluateResponseV1_1::parse_strict(&text)?;
 
         // E4 : authentifier la réponse v1.1 par HMAC avant d'interpréter schema_version ou champs.
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
 
         if parsed.schema_version != CONTRACT_VERSION_V1_1 {
             return Err(GuardAdapterError::IncompatibleProtocol {
@@ -455,12 +452,10 @@ impl HttpGuardAdapter {
             "sonde santé AI-Guard HTTP"
         );
 
-        let text = self.send_and_read_bounded(req_builder, &request_id).await?;
+        let (text, hmac_key_id) = self.send_and_read_bounded(req_builder, &request_id).await?;
         if self.config.contract_version() == CONTRACT_VERSION_V1_1 {
             let parsed = GuardHealthResponseV1_1::parse_strict(&text)?;
-            if let Some(key) = self.config.hmac_key_bytes() {
-                parsed.verify_hmac(key)?;
-            }
+            self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
             if parsed.schema_version != CONTRACT_VERSION_V1_1 {
                 return Err(GuardAdapterError::IncompatibleProtocol {
                     expected: String::from(CONTRACT_VERSION_V1_1),
@@ -495,9 +490,7 @@ impl HttpGuardAdapter {
 
         let parsed = GuardHealthResponse::parse_strict(&text)?;
 
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
 
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
@@ -724,11 +717,17 @@ impl HttpGuardAdapter {
 
             if status == StatusCode::OK {
                 validate_response_content_type(&response)?;
+                let hmac_key_id = response
+                    .headers()
+                    .get(HEADER_GUARD_KEY_ID)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let text =
                     read_bounded_utf8_body(&mut response, max_bytes, timeout_ms, true).await?;
                 return Ok(BoundedHttpReply {
                     status,
                     body: text,
+                    hmac_key_id,
                     parsed_error: None,
                 });
             }
@@ -744,6 +743,7 @@ impl HttpGuardAdapter {
             Ok(BoundedHttpReply {
                 status,
                 body: text,
+                hmac_key_id: None,
                 parsed_error,
             })
         };
@@ -757,7 +757,7 @@ impl HttpGuardAdapter {
         &self,
         req_builder: reqwest::RequestBuilder,
         request_id: &str,
-    ) -> Result<String, GuardAdapterError> {
+    ) -> Result<(String, Option<String>), GuardAdapterError> {
         self.send_and_read_bounded_with_contract(
             req_builder,
             request_id,
@@ -771,15 +771,39 @@ impl HttpGuardAdapter {
         req_builder: reqwest::RequestBuilder,
         request_id: &str,
         contract_version: &str,
-    ) -> Result<String, GuardAdapterError> {
+    ) -> Result<(String, Option<String>), GuardAdapterError> {
         let reply = self
             .send_and_read_bounded_reply_with_contract(req_builder, request_id, contract_version)
             .await?;
         if reply.status == StatusCode::OK {
-            Ok(reply.body)
+            Ok((reply.body, reply.hmac_key_id))
         } else {
             Err(map_http_error_status(&reply, contract_version))
         }
+    }
+
+    fn verify_response_hmac<F>(
+        &self,
+        kid: Option<&str>,
+        verify_fn: F,
+    ) -> Result<(), GuardAdapterError>
+    where
+        F: Fn(&[u8]) -> Result<(), GuardAdapterError>,
+    {
+        let candidates = self.config.resolve_hmac_candidates(kid)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut last_err = None;
+        for key in candidates {
+            match verify_fn(key) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| GuardAdapterError::Unauthorized {
+            reason: String::from("signature HMAC invalide pour l'ensemble des clés autorisées"),
+        }))
     }
 
     /// Relit l'état durable d'une révocation auprès de `GET /v1/revocations/{revocation_id}`.
@@ -807,14 +831,12 @@ impl HttpGuardAdapter {
 
         let request_id = self.next_request_id()?;
         let url = self.endpoint_segments(&["revocations", revocation_id])?;
-        let text = self
+        let (text, hmac_key_id) = self
             .send_and_read_bounded(self.client.get(url), &request_id)
             .await?;
         let parsed = WireRevocationResponse::parse_strict(&text)?;
 
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
         validate_revocation_response(
             &parsed,
             self.config.contract_version(),
@@ -878,12 +900,10 @@ impl HttpGuardAdapter {
             .post(url)
             .header(CONTENT_TYPE, "application/json")
             .body(body_json);
-        let text = self.send_and_read_bounded(req_builder, &request_id).await?;
+        let (text, hmac_key_id) = self.send_and_read_bounded(req_builder, &request_id).await?;
         let parsed = WireRevocationResponse::parse_strict(&text)?;
 
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
         validate_revocation_response(
             &parsed,
             self.config.contract_version(),
@@ -902,14 +922,12 @@ impl HttpGuardAdapter {
     ) -> Result<GuardRemotePolicySummary, GuardAdapterError> {
         let request_id = self.next_request_id()?;
         let url = self.endpoint_segments(&["policy", "summary"])?;
-        let text = self
+        let (text, hmac_key_id) = self
             .send_and_read_bounded(self.client.get(url), &request_id)
             .await?;
         let parsed = WirePolicySummaryResponse::parse_strict(&text)?;
 
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
                 expected: self.config.contract_version().to_owned(),
@@ -937,14 +955,12 @@ impl HttpGuardAdapter {
         let audit_ref = normalize_audit_lookup_ref(raw)?;
         let request_id = self.next_request_id()?;
         let url = self.endpoint_segments(&["audit", &audit_ref])?;
-        let text = self
+        let (text, hmac_key_id) = self
             .send_and_read_bounded(self.client.get(url), &request_id)
             .await?;
         let parsed = WireAuditReferenceResponse::parse_strict(&text)?;
 
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        self.verify_response_hmac(hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))?;
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
                 expected: self.config.contract_version().to_owned(),
@@ -1033,11 +1049,8 @@ impl HttpGuardAdapter {
 
         let parsed = WireCapabilitiesResponse::parse_strict(&reply.body)
             .map_err(GuardAdapterError::into_guard_port_error)?;
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed
-                .verify_hmac(key)
-                .map_err(GuardAdapterError::into_guard_port_error)?;
-        }
+        self.verify_response_hmac(reply.hmac_key_id.as_deref(), |key| parsed.verify_hmac(key))
+            .map_err(GuardAdapterError::into_guard_port_error)?;
         let caps = validate_capabilities_response(
             &parsed,
             self.config.contract_version(),
@@ -1071,6 +1084,7 @@ impl HttpGuardAdapter {
 struct BoundedHttpReply {
     status: StatusCode,
     body: String,
+    hmac_key_id: Option<String>,
     parsed_error: Option<WireGuardErrorResponse>,
 }
 

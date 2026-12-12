@@ -36,11 +36,23 @@ fn demo_truth_bench_with_definition(
     MechanicalReplayState,
     unleash_store::ActiveMechanicalReservation,
 ) {
+    demo_truth_bench_with_definition_and_inputs(label, definition, None)
+}
+
+fn demo_truth_bench_with_definition_and_inputs(
+    label: &str,
+    definition: Value,
+    inputs: Option<serde_json::Map<String, Value>>,
+) -> (
+    DriverTestBench,
+    MechanicalReplayState,
+    unleash_store::ActiveMechanicalReservation,
+) {
     let dir = local_test_dir(label).unwrap();
     let cfg = StoreConfig::new(dir.path());
     let mut bench = DriverTestBench::new_with_definition(dir, cfg, Some(definition));
     let run = RunId::from_u128(0xD019_1601);
-    bench.create_and_start_run(run);
+    bench.create_and_start_run_with_inputs(run, inputs);
     let (worker, active) = bench.admit_worker(run);
     bench
         .runtime
@@ -211,8 +223,13 @@ fn t_f019_demo_unreached_render_does_not_block_empty_loop() {
         "items":{"source":"path","path":"/input/rows"},
         "max_items":1,"batch_size":1,"body":render
     });
-    let (bench, state, active) =
-        demo_truth_bench_with_definition("f019-demo-unreached-render", definition);
+    let mut empty_rows = serde_json::Map::new();
+    empty_rows.insert("rows".to_owned(), json!([]));
+    let (bench, state, active) = demo_truth_bench_with_definition_and_inputs(
+        "f019-demo-unreached-render",
+        definition,
+        Some(empty_rows),
+    );
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
     while rx.try_recv().is_ok() {}

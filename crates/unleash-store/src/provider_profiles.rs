@@ -714,6 +714,103 @@ pub(crate) fn resolve(
     }))
 }
 
+/// Résout l'entrée tarifaire effective (`InlineProviderPrice`) et sa politique de péremption
+/// d'un profil fournisseur, y compris `ProviderPricing::Catalog` depuis l'objet catalogue
+/// épinglé et vérifié (`catalog_digest` + `entry_digest` RFC 8785, `CDX-UNL-022`).
+///
+/// Retourne `Ok(None)` pour `ProviderPricing::NoneLocal` ou lorsqu'une entrée de catalogue n'a
+/// aucun tarif monétaire (`price: null`, ex. profils locaux/auto-hébergés).
+pub(crate) fn resolve_effective_price(
+    conn: &Connection,
+    config: &StoreConfig,
+    configuration: &ProviderProfileConfiguration,
+) -> Result<
+    Option<(
+        unleash_protocol::InlineProviderPrice,
+        unleash_protocol::ProviderPricingStalePolicy,
+    )>,
+    StoreError,
+> {
+    match configuration.payload.pricing() {
+        ProviderPricing::UserImport {
+            entry,
+            stale_policy,
+        }
+        | ProviderPricing::UserDeclared {
+            entry,
+            stale_policy,
+        } => Ok(Some((entry.clone(), *stale_policy))),
+        ProviderPricing::Catalog {
+            catalog_id,
+            catalog_version,
+            catalog_digest,
+            entry_digest,
+            stale_policy,
+        } => {
+            let Some(binding) = &configuration.catalog_binding else {
+                return Err(StoreError::InvariantViolation(
+                    "profil tarifié par catalogue sans catalog_binding".to_owned(),
+                ));
+            };
+            if binding.entry_json_pointer.is_empty()
+                || binding.catalog_id != *catalog_id
+                || binding.catalog_version != *catalog_version
+                || binding.catalog_digest != *catalog_digest
+                || binding.content_object_hash != *catalog_digest
+            {
+                return Err(StoreError::InvariantViolation(
+                    "catalog_binding divergent du tarif catalogue du profil".to_owned(),
+                ));
+            }
+            let bytes = crate::objects::read_verified_object_bytes_conn(
+                conn,
+                config,
+                binding.content_object_hash,
+            )?;
+            let catalog: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if canonical_sha256(&catalog)? != *catalog_digest {
+                return Err(StoreError::InvariantViolation(
+                    "empreinte du catalogue épinglé divergente".to_owned(),
+                ));
+            }
+            let entry = catalog
+                .pointer(&binding.entry_json_pointer)
+                .ok_or_else(|| {
+                    StoreError::InvariantViolation(
+                        "entrée exacte du catalogue épinglé introuvable".to_owned(),
+                    )
+                })?;
+            if canonical_sha256(entry)? != *entry_digest {
+                return Err(StoreError::InvariantViolation(
+                    "empreinte de l'entrée catalogue épinglée divergente".to_owned(),
+                ));
+            }
+            // Deux formats supportés : entrée `ModelCatalogEntry` (champ `price: Option<InlineProviderPrice>`)
+            // ou directement un objet `InlineProviderPrice`.
+            if let Some(price_val) = entry.get("price") {
+                if price_val.is_null() {
+                    return Ok(None);
+                }
+                let price: unleash_protocol::InlineProviderPrice =
+                    serde_json::from_value(price_val.clone()).map_err(|_| {
+                        StoreError::InvariantViolation(
+                            "champ price de l'entrée catalogue illisible".to_owned(),
+                        )
+                    })?;
+                return Ok(Some((price, *stale_policy)));
+            }
+            let price: unleash_protocol::InlineProviderPrice =
+                serde_json::from_value(entry.clone()).map_err(|_| {
+                    StoreError::InvariantViolation(
+                        "entrée tarifaire catalogue illisible".to_owned(),
+                    )
+                })?;
+            Ok(Some((price, *stale_policy)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Recoupe l'identité et la version configurées au point d'utilisation.
 pub(crate) fn validate_probe_use(
     tx: &Transaction<'_>,

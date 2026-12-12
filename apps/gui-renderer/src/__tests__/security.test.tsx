@@ -157,4 +157,59 @@ describe("AC-F014-014 — Neutralisation des injections et absence de canari sec
       expect(reportRegion.textContent).toContain(label);
     }
   });
+
+  it("CDX-UNL-032: rend de façon inerte un JSON AST exact issu de unleash-gui-core (pulldown-cmark)", async () => {
+    // Charge exactement la forme JSON sérialisée par `unleash_gui_core::markdown::parse_markdown_ast`
+    // (pulldown-cmark Rust) pour un document contenant HTML brut, SVG/onerror, javascript:/data: et lien sûr.
+    const rustSerializedAstJson = JSON.stringify({
+      blocks: [
+        {
+          kind: "heading",
+          level: 1,
+          children: [{ kind: "text", text: "Rapport Rust AST" }],
+        },
+        {
+          kind: "paragraph",
+          children: [
+            { kind: "text", text: "[HTML bloqué]" },
+            { kind: "text", text: " " },
+            { kind: "text", text: "[URL bloquée]" },
+            { kind: "text", text: " " },
+            {
+              kind: "link",
+              href: "https://unleash.example/audit",
+              title: null,
+              children: [{ kind: "text", text: "Lien vérifié" }],
+            },
+          ],
+        },
+        {
+          kind: "code_block",
+          language: "html",
+          code: "<script>window.__never=1</script><svg onload=alert(1)>",
+        },
+      ],
+      truncated: false,
+      total_nodes: 9,
+      blocked_raw_html_count: 1,
+      blocked_url_count: 1,
+    });
+    const parsedFromRust = JSON.parse(rustSerializedAstJson) as MarkdownDocumentAst;
+    const transport = new FixtureTransport({
+      markdown: () => parsedFromRust,
+    });
+
+    const { container } = render(<ChatMarkdown body="# Rapport Rust AST" transport={transport} />);
+    await screen.findByText("Lien vérifié");
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("svg")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    const anchors = Array.from(container.querySelectorAll("a"));
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute("href")).toBe("https://unleash.example/audit");
+    expect(container.querySelector("pre code")?.textContent).toBe(
+      "<script>window.__never=1</script><svg onload=alert(1)>",
+    );
+  });
 });

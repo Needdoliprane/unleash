@@ -134,6 +134,9 @@ pub struct WorkflowRunProjection {
     pub definition_hash: Sha256Digest,
     /// Digest of the immutable effective plan.
     pub effective_bundle_hash: Sha256Digest,
+    /// Deterministic digest of the prepared run preview (`CDX-UNL-015`), verifiable via
+    /// `StartRun.expected_preview_digest`.
+    pub preview_digest: Sha256Digest,
     /// Durable state.
     pub state: String,
     /// Current revision.
@@ -161,6 +164,28 @@ pub struct WorkflowRunProjection {
     /// Replay actions recorded for the run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replay_actions: Vec<ReplayActionProjection>,
+}
+
+/// Computes the canonical preview digest binding a prepared run to its immutable plan,
+/// workflow definition, effective bundle (including pinned inputs) and automation metadata
+/// (`CDX-UNL-015`).
+///
+/// # Errors
+/// Returns [`StoreError`] if canonical JSON serialization fails.
+pub(crate) fn compute_run_preview_digest(
+    workflow_version_id: &str,
+    definition_hash: Sha256Digest,
+    effective_bundle_hash: Sha256Digest,
+    automation: Option<&AutomationRunMetadataProjection>,
+) -> Result<Sha256Digest, StoreError> {
+    unleash_protocol::canonical_sha256(&serde_json::json!({
+        "schema_version": "unleash.run-preview.v1",
+        "workflow_version_id": workflow_version_id,
+        "definition_hash": definition_hash.as_prefixed_str(),
+        "effective_bundle_hash": effective_bundle_hash.as_prefixed_str(),
+        "automation": automation,
+    }))
+    .map_err(StoreError::from)
 }
 
 pub(crate) fn get_run_conn(
@@ -219,6 +244,12 @@ pub(crate) fn get_run_conn(
         },
     )?;
     let replay = load_replay_run_projection_details(conn, run, project)?;
+    let preview_digest = compute_run_preview_digest(
+        &workflow_version_id,
+        definition_hash,
+        effective_bundle_hash,
+        replay.automation.as_ref(),
+    )?;
     let (mut steps, steps_coverage) = load_step_projection(conn, run)?;
     step_facts::project_facts(conn, run, project, &mut steps)?;
     let terminal_observation = load_terminal_observation(conn, run, project)?;
@@ -229,6 +260,7 @@ pub(crate) fn get_run_conn(
         workflow_version_id,
         definition_hash,
         effective_bundle_hash,
+        preview_digest,
         state,
         revision,
         purpose,

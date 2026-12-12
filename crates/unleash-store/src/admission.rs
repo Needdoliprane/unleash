@@ -1272,7 +1272,7 @@ where
     if let AdmissionUnit::Probe(probe) = unit
         && !crate::provider_probe_connect::validate_admission_budgets(tx, probe, &budgets)?
     {
-        crate::provider_probes::validate_admission_budgets(tx, probe, &budgets)?;
+        crate::provider_probes::validate_admission_budgets(tx, config, probe, &budgets)?;
     }
     if let AdmissionUnit::Invocation(invocation) = unit {
         crate::conversation_turns::admission::validate_budgets(tx, config, invocation, &budgets)?;

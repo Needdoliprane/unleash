@@ -16,6 +16,7 @@ on:
       - "rust-toolchain.toml"
       - "crates/**"
       - "apps/gui-renderer/**"
+      - ".github/workflows/ci.yml"
       - ".github/workflows/container-image.yml"
   release:
     types: [published]
@@ -28,15 +29,25 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: container-image-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # Blocking CI gate on the exact immutable SHA before any OCI build or push
+  # (CDX-UNL-009 / NEW-UNL-CI). `packages: write` is granted only to `build-and-push`
+  # after `ci-gate` succeeds.
+  ci-gate:
+    name: CI Gate (exact SHA)
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
     name: Container Image (linux/amd64 -> GHCR + Docker Hub)
+    needs: [ci-gate]
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     outputs:
       digest: ${{ steps.build.outputs.digest }}

@@ -64,10 +64,14 @@ with DaemonSession() as cli:
         proj_id, mission_id, scope_ref, wf_doc,
         workflow_id=f"ex04_complete_{uuid.uuid4().hex[:6]}",
         reason="Exemple 04 parallel+choice+for_each",
+        inputs={"lots": [{"lot": "lot-01"}, {"lot": "lot-02"}, {"lot": "lot-03"}]},
     )
     assert out["run"].get("state") == "succeeded", out["run"]
-    actions = out["run"].get("replay_actions") or out["run"].get("steps", [])
-    print(f"3/4 Workflow complet exécuté : {out['run_id']} -> {out['run']['state']} ({len(actions)} actions exécutées)")
+    cursors = out["run"].get("for_each_cursors") or []
+    assert cursors and cursors[0].get("item_count") == 3 and cursors[0].get("next_index") == 3, cursors
+    actions = out["run"].get("replay_actions") or []
+    assert len(actions) >= 3, f"CDX-UNL-023: attendu >= 3 actions for_each, reçu {len(actions)}"
+    print(f"3/4 Workflow complet exécuté : {out['run_id']} -> {out['run']['state']} ({len(actions)} actions, 3 lots traités)")
 
     _try_optional_live_llm(cli, proj_id)
 print("[OK] Exemple 04 terminé avec succès.")

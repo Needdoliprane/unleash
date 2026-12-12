@@ -38,7 +38,8 @@ use unleash_store::restore::{
     read_restore_barrier_manifest, remove_restore_barrier_file, write_restore_barrier_manifest,
 };
 use unleash_store::security_recovery_ext::{
-    BeginSecretImportRequest, ResumeRecoveredInvocationRequest, SecretImportClientKind,
+    BeginSecretImportRequest, CompleteSecretImportRequest, ResumeRecoveredInvocationRequest,
+    SecretImportClientKind,
 };
 use unleash_store::{
     ActionOutcomeDisposition, AggregateKind, ApprovalDecision, CallerAuthority, CallerRole,
@@ -1463,7 +1464,7 @@ async fn handle_set_secret_reference(
     .map_err(|_| internal_ipc_error("Lecture secret_references interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    let (namespace, purpose, secret_kind, backend_kind) = meta?;
+    let (namespace, purpose, secret_kind, backend_kind, pending_import) = meta?;
     let input = SecretReferenceInput {
         secret_ref_id: secret_ref_id.clone(),
         secret_ref: payload.opaque_secret_ref,
@@ -1491,8 +1492,32 @@ async fn handle_set_secret_reference(
         },
         Vec::new(),
     );
-    run_prepared_command(state, session, prepared).await
+    let receipt = run_prepared_command(state, session, prepared).await?;
+    // CDX-UNL-031 : clôturer durablement la session BeginSecretImport associée dans le Store.
+    if let Some((import_session_id, expected_revision)) = pending_import {
+        let complete_req = CompleteSecretImportRequest {
+            command_id: CommandId::from_uuid(Uuid::new_v4()),
+            request_id: cmd.request_id,
+            actor_id: session.actor_id.clone(),
+            authority_generation: cmd.authority_generation,
+            import_session_id,
+            expected_revision,
+            secret_ref_id,
+        };
+        let store_close = Arc::clone(&state.store);
+        let close_res =
+            tokio::task::spawn_blocking(move || store_close.complete_secret_import(complete_req))
+                .await;
+        if let Err(err) = close_res {
+            tracing::warn!(error = %err, "Clôture durable CompleteSecretImport interrompue");
+        } else if let Ok(Err(err)) = close_res {
+            tracing::warn!(error = %err, "Clôture durable CompleteSecretImport non applicable");
+        }
+    }
+    Ok(receipt)
 }
+
+type SecretRefResolvedMeta = (String, String, String, String, Option<(String, Revision)>);
 
 #[expect(
     clippy::too_many_arguments,
@@ -1508,7 +1533,7 @@ fn resolve_secret_reference_metadata_conn(
     scope_id: &str,
     cmd_project: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
-) -> Result<Result<(String, String, String, String), IpcError>, StoreError> {
+) -> Result<Result<SecretRefResolvedMeta, IpcError>, StoreError> {
     let existing: Option<(String, String, String, String, String, String)> = conn
         .query_row(
             "SELECT namespace, purpose, secret_kind, backend_kind, scope_kind, scope_id
@@ -1552,12 +1577,12 @@ fn resolve_secret_reference_metadata_conn(
                 "Une commande globale ne peut pas écraser la portée projet d'une référence secrète existante",
             )));
         }
-        return Ok(Ok((ns, purpose, skind, backend)));
+        return Ok(Ok((ns, purpose, skind, backend, None)));
     }
 
-    let import_meta: Option<(String, String, String)> = conn
+    let import_meta: Option<(String, String, String, String, i64)> = conn
         .query_row(
-            "SELECT namespace, purpose, secret_kind
+            "SELECT import_session_id, namespace, purpose, secret_kind, revision
              FROM secret_import_sessions
              WHERE target_kind = ?1 AND target_id = ?2
                AND scope_kind = ?3 AND scope_id = ?4
@@ -1565,11 +1590,18 @@ fn resolve_secret_reference_metadata_conn(
              ORDER BY created_at_ms DESC
              LIMIT 1",
             params![target_kind, target_id, scope_kind, scope_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    if let Some((ns, purpose, skind)) = import_meta {
-        return Ok(Ok((ns, purpose, skind, String::from("os_keychain"))));
+    if let Some((import_session_id, ns, purpose, skind, rev)) = import_meta {
+        let revision = Revision::new(u64::try_from(rev).unwrap_or(1));
+        return Ok(Ok((
+            ns,
+            purpose,
+            skind,
+            String::from("os_keychain"),
+            Some((import_session_id, revision)),
+        )));
     }
 
     Ok(Ok((
@@ -1577,6 +1609,7 @@ fn resolve_secret_reference_metadata_conn(
         String::from("credential"),
         String::from("opaque_ref"),
         String::from("os_keychain"),
+        None,
     )))
 }
 

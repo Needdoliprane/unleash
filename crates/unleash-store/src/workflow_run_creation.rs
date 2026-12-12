@@ -42,6 +42,8 @@ struct Inputs {
     scope_manifest_hash: Sha256Digest,
     predecessor_run_id: Option<RunId>,
     selection_reason: String,
+    #[serde(default, rename = "inputs")]
+    pinned_parameters: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +94,7 @@ impl Request {
                             scope_manifest_hash: request.scope_ref,
                             predecessor_run_id: request.predecessor_run_id,
                             selection_reason: request.selection_reason.clone(),
+                            pinned_parameters: request.inputs.clone(),
                         },
                         None,
                     ))
@@ -122,6 +125,7 @@ impl Request {
                             scope_manifest_hash: request.scope_ref,
                             predecessor_run_id: request.predecessor_run_id,
                             selection_reason: request.selection_reason.clone(),
+                            pinned_parameters: request.inputs.clone(),
                         },
                         Some(resolved),
                     ))
@@ -345,6 +349,7 @@ impl UnleashStore {
                     scope_manifest_hash: inputs.scope_manifest_hash,
                     publication: source_provenance.as_ref(),
                     automation: automation.as_ref(),
+                    inputs: inputs.pinned_parameters.as_ref(),
                 },
             )?;
             Ok((inputs, plan, daemon.daemon_epoch, source_provenance))

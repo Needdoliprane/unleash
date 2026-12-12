@@ -172,11 +172,26 @@ fn replay(
     classify_command_replay(conn, &daemon, &caller.actor_id, envelope, digest)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartRunWirePayload {
+    #[serde(default)]
+    expected_preview_digest: Option<Sha256Digest>,
+}
+
+fn parse_start_payload(envelope: &CommandEnvelope) -> Result<StartRunWirePayload, StoreError> {
+    if envelope.payload.is_empty() {
+        return Ok(StartRunWirePayload::default());
+    }
+    serde_json::from_value(Value::Object(envelope.payload.clone()))
+        .map_err(|_| invalid("invalid operational workflow start envelope"))
+}
+
 fn check_envelope(envelope: &CommandEnvelope, caller: &CallerAuthority) -> Result<(), StoreError> {
+    let _payload = parse_start_payload(envelope)?;
     if envelope.command_type != COMMAND
         || envelope.aggregate_id.is_nil()
         || envelope.project_id.is_none()
-        || !envelope.payload.is_empty()
         || envelope.actor_ref.as_deref() != Some(caller.actor_id.as_str())
     {
         return Err(invalid("invalid operational workflow start envelope"));
@@ -339,6 +354,32 @@ fn prepare_start(
     )?;
     require_revision(envelope, run.mission_revision, plan.mission_revision)?;
     plan.require_current_project_scopes(project, run.project_revision, envelope.command_id)?;
+    let start_payload = parse_start_payload(envelope)?;
+    if let Some(expected_preview) = start_payload.expected_preview_digest {
+        let auto_meta = plan.automation.as_ref().map(|a| {
+            crate::workflow_run_projection::AutomationRunMetadataProjection {
+                automation_version_id: a.automation_version_id.clone(),
+                data_revision_id: a.data_revision_id.clone(),
+                automation_mode: a.automation_mode.clone(),
+                model_policy: a.model_policy.clone(),
+                driver_manifest_hash: a.driver_manifest_hash,
+            }
+        });
+        let actual_preview = crate::workflow_run_projection::compute_run_preview_digest(
+            &run.version,
+            run.definition,
+            run.bundle,
+            auto_meta.as_ref(),
+        )?;
+        if expected_preview != actual_preview {
+            return Err(StoreError::ContractViolation {
+                reason: None,
+                message: format!(
+                    "expected_preview_digest ({expected_preview}) diverge de l'aperçu préparé du run ({actual_preview})"
+                ),
+            });
+        }
+    }
     let entry = plan.start_entry(
         conn,
         config,
