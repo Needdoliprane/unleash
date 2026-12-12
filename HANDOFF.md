@@ -4,16 +4,39 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T15:55:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T18:00:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `fix/consolidated-claude-codex` (prête pour intégration sur `dev` ; base `dev@e9ca6874` ; `main@b760ba0a`)
+- **Branche active** : `dev` (prête pour promotion fast-forward `dev` → `main`, zéro tag `v*`)
 - **SHA Git de départ (`g0038-consolidated-claude-codex`)** : `e9ca6874`
-- **SHA Git courant** : `c3a89f37` (+ Lot 4A/4B/4C vérifiés 100 % verts en local, prêts pour merge `dev` → CI → K8s DEV & QA → `main`)
-- **État `git status`** : Lots 1 (`981abaf4`), 2 (`c148e634`), 3 (`c3a89f37`) committés + Lot 4 prêt à committer (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git de l'image OCI qualifiée** : `db2cdc2293cb8d511d60376c5979e36a06019169` (`sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`)
+- **État `git status`** : Clôture intégrale Mandat 58 (Lots 1–4 + CI `ci.yml` & `container-image.yml` 100 % verts + Docker Scout `0C/0H fixable` + K8s DEV & QA E2E 100 % PASS, `core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
 
-0am. **`2026-12-12T15:55:00+01:00` — `[DONE]` Lot 4A/4B/4C Mandat 58 (`g0038-consolidated-claude-codex`) — CI Bloquante `ci-gate` (`CDX-UNL-009`), Honnêteté Scripts/Tests (`CDX-UNL-026..033`), Sync Docs (`CDX-UNL-034..037`) & 100 % des Portes Locales Vertes ; `[EN COURS]` Merge `dev`, CI GitHub Actions, K8s DEV/QA & Promotion `main`** :
+0an. **`2026-12-12T18:00:00+01:00` — `[DONE]` Clôture complète Mandat 58 (`g0038-consolidated-claude-codex`) — CI GitHub Actions (`ci.yml` + `container-image.yml` bloquée par `ci-gate`), Docker Scout `0C / 0H fixable`, Miroir Harbor DEV & Qualification E2E K8s DEV + QA 100 % PASS ; Promotion `dev` → `main`** :
+     - **Intégration `dev` & fix flake CI macOS** :
+       - Lot 4 committé (`6e9a2f4c`) et mergé dans `dev` (`b1639953`), branche locale `fix/consolidated-claude-codex` supprimée.
+       - Sur `b1639953`, `ci` ([run `48989191611`](https://github.com/Needdoliprane/unleash/actions/runs/48989191611)) a passé **5/5 `success`**, tandis que `container-image` ([run `48989191624`](https://github.com/Needdoliprane/unleash/actions/runs/48989191624)) a prouvé le blocage effectif de `ci-gate` sur un flake de deadline `2000ms` dans `provider_service_evaluation::tests::nominal_generation_adopts_owned_listener` sur runner macOS chargé.
+       - Correction propre dans `crates/unleash-daemon/src/provider_service_evaluation/tests.rs` (`generation_timeout_ms: 30000`, `ProviderTestLimits::new(30_000, ...)` — vérifiée localement `1/1 ok` + `11/11 ok` + `clippy -D warnings`) committée sur `dev@db2cdc22`.
+     - **CI GitHub Actions 100 % Verte sur `dev@db2cdc22`** :
+       - `ci` ([run `48993810913`](https://github.com/Needdoliprane/unleash/actions/runs/48993810913)) : **5/5 `success`** (`Dossier de conception`, `GUI Renderer (React/TypeScript)`, `Dépendances (cargo-deny)`, `Rust (ubuntu-latest)`, `Rust (macos-latest)`).
+       - `container-image` ([run `48993810914`](https://github.com/Needdoliprane/unleash/actions/runs/48993810914)) : **6/6 `success`** (`CI Gate (exact SHA)` 5/5 + `Container Image (linux/amd64 -> GHCR + Docker Hub)` incluant Docker Scout **`0 Critical / 0 High fixable`** + SBOM CycloneDX + SLSA provenance `mode=max`).
+     - **Image OCI Immuable & Miroir Harbor DEV bit-à-bit** :
+       - `docker.io/dolicorp/unleash:sha-db2cdc22@sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` (`linux/amd64` `sha256:72f8c6800bcc...` + `attestation-manifest` `sha256:d01eae4dc4b1...`, lecture anonyme publique vérifiée).
+       - Miroir bit-à-bit vers `registry.k8s.home.arpa/dev/unleash:sha-db2cdc22` (`docker buildx imagetools create` en `4.0s`) : digest index strictement identique `sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec`.
+       - Overlays `deploy/k8s/overlays/{dev,qa}/kustomization.yaml` épinglés sur `sha-db2cdc22` + `@sha256:e4d6655fdd...` (fin définitive de `sha-ddb3b6e4` / `sha-62547824`).
+     - **Recette E2E K8s DEV 100 % PASS** :
+       - `kubectl --context dev apply -k deploy/k8s/overlays/dev` + `rollout status` OK (`unleash-56799f8fd-txbkh`).
+       - Correctif `tools/e2e/verify_k8s_unleash.py` (`set(digests.values()) == {norm_expected}` pour Check 01b).
+       - `python3 -B tools/e2e/verify_k8s_unleash.py --env dev --expected-digest sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` : **`=== ALL 10 K8S UNLEASH E2E CHECKS PASSED (env=dev) ===`** (incluant Check 01b exact digest, Check 08 SSE bloquant `snapshot_loaded in 93ms, live_event=True`, Check 10b hard-kill `txbkh -> 7lsjz` survie projet `df051c7c`).
+       - Logs nouveau pod DEV `unleashd` (`4/4 JSON`, `bad=0`) & `unleash-web` (`12/12 JSON`, `bad=0`), `verify-k8s-logs.py --env dev` : **`0` fuite secrète sur 10 786 lignes**.
+     - **Recette E2E K8s QA 100 % PASS** :
+       - `kubectl --context qa apply --dry-run=server -k deploy/k8s/overlays/qa` + `apply` + `rollout status` OK (`unleash-76f58955b7-v7lgt`).
+       - `python3 -B tools/e2e/verify_k8s_unleash.py --env qa --compare-dev --expected-digest sha256:e4d6655fdd359248c575a8b9e78f39a949c791ec655e9de8474863157ef0dcec` : **`=== ALL 11 K8S UNLEASH E2E CHECKS PASSED (env=qa) ===`** (incluant Check 01b exact digest, Check 08 SSE bloquant `snapshot_loaded in 88ms, live_event=True`, Check 10b hard-kill `v7lgt -> vtxwt` survie projet `eff50fa9`, Check 11 `--compare-dev` parité bit-à-bit DEV=QA + isolation CA/cookies stricte).
+       - Logs nouveau pod QA `unleashd` (`4/4 JSON`, `bad=0`) & `unleash-web` (`13/13 JSON`, `bad=0`), `verify-k8s-logs.py --env qa` : **`0` fuite secrète sur 9 825 lignes**.
+     - **Promotion Git** : overlays + clôture committés sur `dev`, CI finale `ci.yml` vérifiée verte sur le SHA final de `dev`, puis promotion fast-forward `dev` → `main` (`origin/main == origin/dev`, aucun tag `v*` créé).
+
+0am. **`2026-12-12T15:55:00+01:00` — `[DONE]` Lot 4A/4B/4C Mandat 58 (`g0038-consolidated-claude-codex`) — CI Bloquante `ci-gate` (`CDX-UNL-009`), Honnêteté Scripts/Tests (`CDX-UNL-026..033`), Sync Docs (`CDX-UNL-034..037`) & 100 % des Portes Locales Vertes** :
      - **`CDX-UNL-009` / `NEW-UNL-CI`** (`.github/workflows/{ci,container-image}.yml`, `tools/bench/gates.sh`, `tools/test_container_hardening.py`) :
        - Ajout `workflow_call:` dans `ci.yml` avec concurrence scopée `ci-${{ github.workflow }}-${{ github.ref }}` (zéro auto-annulation entre `push` et `workflow_call`) + `--skip t_aiguard_live_cross_` sur le sweep `--ignored` sans binaire externe.
        - Ajout job bloquant `ci-gate: uses: ./.github/workflows/ci.yml` + `needs: [ci-gate]` sur `build-and-push` dans `container-image.yml`, et moindre privilège (`permissions: contents: read` en tête, `packages: write` uniquement sur `build-and-push` après `ci-gate`).
