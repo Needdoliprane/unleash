@@ -73,3 +73,5 @@ Les gardes de simulation dans `for_each` voient l’index, la valeur et l’empr
 Dès l’échéance du run ou de l’action, le moteur enregistre l’expiration dans la transaction qui refuse une admission, une observation ou une clôture tardive. Sans effet en attente, le run échoue avec `DEADLINE_EXCEEDED`. Un effet incertain bloque le run et conserve sa place et son bail jusqu’à réconciliation.
 
 Avec `for_each`, le simulateur passe par `after_batch` après chaque lot complet et après le dernier lot incomplet. Les gardes du lot disposent des bornes, du nombre de lignes terminées et de `is_last`. Un tableau vide ne déclenche aucune action. Un échec arrête la boucle et une limite de simulation laisse la trace partielle.
+
+Quand une opération tardive déclenche l’expiration, le pilote diffuse l’événement déjà enregistré aux abonnés. Ils peuvent observer le blocage ou la fin du run sans attendre une nouvelle écriture.

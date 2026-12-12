@@ -565,3 +565,68 @@ fn t_f005_m16_deadline_commits_before_refusing_late_replay() {
         assert!(store.expire_due_workflow_timers().unwrap().is_empty());
     }
 }
+
+#[test]
+fn t_f005_m16_deadline_reaches_live_subscriber_without_another_commit() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut counts = Vec::new();
+    for at_completion in [false, true] {
+        let dir = local_test_dir("m16-feed").unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        let clock = Arc::new(unleash_testkit::ManualClock::default());
+        cfg.clock = clock.clone();
+        let mut bench = DriverTestBench::new_with_dir_and_config(dir, cfg);
+        let run = RunId::from_u128(0xD005_8012);
+        bench.create_and_start_run(run);
+        let (worker, lease) = bench.admit_worker(run);
+        let runtime = &bench.runtime;
+        let store = &runtime.store;
+        let cursor = store
+            .start_mechanical_replay_worker(
+                worker,
+                lease.reservation_id,
+                lease.lease_id,
+                lease.fence,
+            )
+            .unwrap();
+        rt.block_on(runtime.publish_cursor(cursor, 1));
+        let state = store.inspect_mechanical_replay_state(run).unwrap();
+        let mut sub = runtime.subscriptions.observe_internal();
+        clock.advance_ms(60_000);
+        if at_completion {
+            rt.block_on(complete_run_and_notify(
+                runtime,
+                run,
+                worker,
+                &lease,
+                GuardTruth::True,
+                None,
+                false,
+            ));
+        } else {
+            rt.block_on(execute_replay_body(runtime, state, lease));
+        }
+        let events = rt.block_on(drain_published(&mut sub));
+        assert_eq!(
+            store
+                .inspect_mechanical_replay_state(run)
+                .unwrap()
+                .run_state,
+            "failed"
+        );
+        counts.push(
+            events
+                .iter()
+                .filter(|e| {
+                    e.aggregate_id == run.as_uuid()
+                        && e.event_type == "RunTerminated"
+                        && e.payload.get("code") == Some(&json!("DEADLINE_EXCEEDED"))
+                })
+                .count(),
+        );
+    }
+    assert_eq!(counts, [1, 1]);
+}

@@ -483,8 +483,12 @@ impl UnleashStore {
             )?;
             let run_id = run.parse()?;
             if replay_expired(tx, run_id, now)? {
-                tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?;
-                return Ok(Err(invalid("échéance du replay dépassée")));
+                let Some((_, cursor)) =
+                    tx_expire_due_workflow_timers(tx, &cfg, now, Some(run_id))?.pop()
+                else {
+                    return Err(invalid("échéance du replay dépassée"));
+                };
+                return Ok(Err(StoreError::ReplayExpired { cursor }));
             }
             let value = operation(tx, now, daemon, cfg)?;
             Ok(Ok(value))

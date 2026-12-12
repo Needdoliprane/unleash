@@ -754,6 +754,11 @@ async fn execute_replay_body(
     };
 
     match outcome {
+        BlockingReplayOutcome::Expired(cursor) => {
+            runtime.publish_cursor(cursor, 4).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+        }
         BlockingReplayOutcome::Completed {
             done,
             detail,
@@ -790,6 +795,7 @@ async fn execute_replay_body(
 }
 
 enum BlockingReplayOutcome {
+    Expired(EventCursor),
     Completed {
         skipped_loop: bool,
         done: GuardTruth,
@@ -853,7 +859,7 @@ fn run_blocking_ast_replay(
     };
     let caps = builtin_replay_capabilities();
 
-    match execute_mechanical_replay_with_inputs(
+    let result = execute_mechanical_replay_with_inputs(
         &definition,
         &items,
         state.pinned_inputs.as_ref(),
@@ -862,7 +868,11 @@ fn run_blocking_ast_replay(
         &mut gate,
         &mut barrier,
         &caps,
-    ) {
+    );
+    if let Some(cursor) = port.expiration {
+        return BlockingReplayOutcome::Expired(cursor);
+    }
+    match result {
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
             skipped_loop: !port.loop_ids.is_empty() && !port.visited_loop,
             done: GuardTruth::True,
@@ -1011,6 +1021,7 @@ struct DurableReplayPort<'a> {
     confirmed_keys: HashSet<String>,
     abandoned_keys: HashSet<String>,
     ev_tx: &'a mpsc::Sender<EventCursor>,
+    expiration: Option<EventCursor>,
     interrupted: bool,
     pause_requested: bool,
 }
@@ -1105,6 +1116,7 @@ impl<'a> DurableReplayPort<'a> {
             confirmed_keys,
             abandoned_keys,
             ev_tx,
+            expiration: None,
             interrupted: false,
             pause_requested: false,
         }
@@ -1116,6 +1128,10 @@ impl<'a> DurableReplayPort<'a> {
     ) -> Result<T, AutomationError> {
         match res {
             Ok(v) => Ok(v),
+            Err(err @ StoreError::ReplayExpired { cursor }) => {
+                self.expiration = Some(cursor);
+                Err(map_store_err_to_automation(err))
+            }
             Err(err) => {
                 self.checkpoint_poll()?;
                 Err(map_store_err_to_automation(err))
@@ -1130,6 +1146,7 @@ impl<'a> DurableReplayPort<'a> {
     ) -> Result<EventCursor, AutomationError> {
         match res {
             Ok(cursor) => Ok(cursor),
+            Err(StoreError::ReplayExpired { .. }) => self.check_interrupted_on_err(res),
             Err(err) => {
                 tracing::error!(
                     run_id = %self.run_id,
@@ -1510,7 +1527,7 @@ async fn complete_run_and_notify(
     })
     .await;
     match res {
-        Ok(Ok(cursor)) => {
+        Ok(Ok(cursor) | Err(StoreError::ReplayExpired { cursor })) => {
             runtime.publish_cursor(cursor, 4).await;
             stream_notify(runtime.stream_id).notify_waiters();
             runtime.wake_scheduler();
