@@ -296,7 +296,7 @@ async fn run_worker_claim_start_internal(
             }
             other => {
                 let (_outcome, confirmed, manifest) =
-                    execute_bootstrap_to_ack_confirmed_with_manifest(
+                    Box::pin(execute_bootstrap_to_ack_confirmed_with_manifest(
                         &validated,
                         &http_client,
                         &mut ipc,
@@ -304,7 +304,7 @@ async fn run_worker_claim_start_internal(
                         other.as_ref(),
                         &options,
                         clock_now_secs,
-                    )
+                    ))
                     .await?;
                 (confirmed, manifest)
             }
@@ -2161,8 +2161,12 @@ where
         });
     }
 
-    let internal =
-        run_worker_claim_start_internal(cfg, options.review.bootstrap, &clock_now_secs).await?;
+    let internal = Box::pin(run_worker_claim_start_internal(
+        cfg,
+        options.review.bootstrap,
+        &clock_now_secs,
+    ))
+    .await?;
     if options.requires_external_llm && !internal.effective_allow_external {
         return Err(BootstrapError::ConfigValidation {
             reason: String::from(
@@ -2850,7 +2854,12 @@ pub async fn run_worker_resume_with_options(
             ),
         })?;
 
-    let internal = run_worker_claim_start_internal(cfg, options.bootstrap, &clock_now_secs).await?;
+    let internal = Box::pin(run_worker_claim_start_internal(
+        cfg,
+        options.bootstrap,
+        &clock_now_secs,
+    ))
+    .await?;
     let claim_start = internal.claim_outcome;
     let http_client = internal.http_client;
 
