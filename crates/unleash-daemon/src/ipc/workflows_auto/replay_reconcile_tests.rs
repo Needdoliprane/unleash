@@ -87,6 +87,9 @@ fn reconciliation_bench_with_guard(
         "content_hash",
     );
     let profile_hash = Sha256Digest::from_bytes(b"rfc4180");
+    let right_digest = Sha256Digest::from_bytes(b"id,qty,currency\ninvoice-a,3,EUR\n");
+    let mut pinned_project_sources = BTreeMap::new();
+    pinned_project_sources.insert("right.csv".to_owned(), right_digest);
     state.automation = Some(unleash_store::MechanicalAutomationInputs {
         automation_version_id: "fixture.reconciliation:v1".to_owned(),
         data_revision_id: "repaired-left".to_owned(),
@@ -96,6 +99,8 @@ fn reconciliation_bench_with_guard(
         parser_profile_hash: profile_hash,
         row_count: 1,
         data_bytes: left,
+        row_id_column: Some("id".to_owned()),
+        pinned_project_sources,
     });
     (bench, state, active)
 }
@@ -400,6 +405,30 @@ fn t_f019_015_reconcile_preserves_false_and_unknown_completion_guards() {
                 .state,
             "observed_success"
         );
+    }
+}
+
+#[test]
+fn t_m11_2_3_reconcile_rejects_modified_right_source_after_pinning() {
+    let (bench, state, active) = reconciliation_bench("m11-reconcile-right-drift");
+    // Mutate right.csv on disk AFTER preview/pinning (CreateRun) and BEFORE execution!
+    let right_path = bench.dir.path().join("csv-sources").join("right.csv");
+    std::fs::write(&right_path, b"id,qty,currency\ninvoice-a,999,EUR\n").unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = run_blocking_ast_replay(&bench.runtime, &state, &active, &tx);
+    while rx.try_recv().is_ok() {}
+    match outcome {
+        BlockingReplayOutcome::Failed { code, message } => {
+            assert_eq!(
+                code, "STALE_EVIDENCE",
+                "modified right.csv must fail fail-closed with STALE_EVIDENCE, got {code}: {message}"
+            );
+            assert!(
+                message.contains("right.csv"),
+                "message must mention right.csv, got: {message}"
+            );
+        }
+        _ => panic!("expected Failed(STALE_EVIDENCE) when right.csv drifts after CreateRun"),
     }
 }
 

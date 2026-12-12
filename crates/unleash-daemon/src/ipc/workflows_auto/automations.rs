@@ -2710,10 +2710,36 @@ fn validate_oracles_for_q20(
 
 #[derive(Default)]
 struct V12DryRunPort {
+    node_operations: std::collections::BTreeMap<String, String>,
     executed_steps: Vec<(String, bool)>,
 }
 
+impl V12DryRunPort {
+    fn for_definition(def: &ast::Definition) -> Self {
+        let mut node_operations = std::collections::BTreeMap::new();
+        for node in def.body().walk() {
+            if let NodeKind::Action(action) = node.kind() {
+                node_operations.insert(
+                    node.id().as_str().to_owned(),
+                    action.operation().id.as_str().to_owned(),
+                );
+            }
+        }
+        Self {
+            node_operations,
+            executed_steps: Vec::new(),
+        }
+    }
+}
+
 impl ReplayActionPort for V12DryRunPort {
+    fn validate_action_implementation(&self, leaf_id: &str) -> Result<(), AutomationError> {
+        if let Some(op) = self.node_operations.get(leaf_id) {
+            super::replay_driver::validate_builtin_replay_action_implementation(op)?;
+        }
+        Ok(())
+    }
+
     fn execute_item(
         &mut self,
         step_id: &str,
@@ -2797,6 +2823,33 @@ fn evaluate_v1_2_static_checks(
         "status": if ast_fail_free { "pass" } else { "fail" },
     }));
 
+    let mut replay_actions_ok = true;
+    if exec_mode == ExecutionMode::DeterministicReplay {
+        for node in def.body().walk() {
+            if let NodeKind::Action(action) = node.kind()
+                && let Err(err) =
+                    super::replay_driver::validate_builtin_replay_action_implementation(
+                        action.operation().id.as_str(),
+                    )
+            {
+                replay_actions_ok = false;
+                checks.push(json!({
+                    "check_id": "replay_action_executable",
+                    "status": "fail",
+                    "node_id": node.id().as_str(),
+                    "operation": action.operation().id.as_str(),
+                    "detail": err.to_string(),
+                }));
+            }
+        }
+        if replay_actions_ok {
+            checks.push(json!({
+                "check_id": "replay_action_executable",
+                "status": "pass",
+            }));
+        }
+    }
+
     let budget_ok = spec
         .budget_micros
         .is_none_or(|limit| def.budget().max_cost_microusd().get() <= limit);
@@ -2806,8 +2859,13 @@ fn evaluate_v1_2_static_checks(
     }));
 
     V12StaticChecks {
-        all_passed: refs_ok && mode_policy_ok && bounds_ok && ast_fail_free && budget_ok,
-        replay_eligible: refs_ok && mode_policy_ok && bounds_ok,
+        all_passed: refs_ok
+            && mode_policy_ok
+            && bounds_ok
+            && ast_fail_free
+            && replay_actions_ok
+            && budget_ok,
+        replay_eligible: refs_ok && mode_policy_ok && bounds_ok && replay_actions_ok,
     }
 }
 
@@ -2845,6 +2903,7 @@ fn evaluate_v1_2_workflow(
         let dry_ok = execute_v1_2_replay_dry_run(
             &def,
             &items,
+            spec.sample_dr.is_some(),
             &mut checks,
             &mut denied_attempts,
             &mut executed_steps,
@@ -2899,11 +2958,12 @@ fn extract_v1_2_sample_items(
 fn execute_v1_2_replay_dry_run(
     def: &ast::Definition,
     items: &[Value],
+    has_explicit_sample: bool,
     checks: &mut Vec<Value>,
     denied_attempts: &mut u64,
     executed_steps: &mut Vec<(String, bool)>,
 ) -> bool {
-    let mut port = V12DryRunPort::default();
+    let mut port = V12DryRunPort::for_definition(def);
     let mut null_port = NullModelPort;
     let mut gate = ModelDispatchGate::forbidden(&mut null_port);
     let mut barrier = EffectBarrierRegistry::default();
@@ -2917,12 +2977,13 @@ fn execute_v1_2_replay_dry_run(
             .map_or(1, |c| usize::try_from(c.get()).unwrap_or(1).max(1)),
     };
     let synthetic_items;
-    let effective_items = if items.is_empty() && contains_root_input_for_each(def.body()) {
-        synthetic_items = [json!({ "row_id": "dry-run-0", "cells": {} })];
-        &synthetic_items[..]
-    } else {
-        items
-    };
+    let effective_items =
+        if !has_explicit_sample && items.is_empty() && contains_root_input_for_each(def.body()) {
+            synthetic_items = [json!({ "row_id": "dry-run-0", "cells": {} })];
+            &synthetic_items[..]
+        } else {
+            items
+        };
     let caps = builtin_replay_capabilities();
     let res = execute_mechanical_replay_with_capabilities(
         def,

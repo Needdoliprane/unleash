@@ -195,6 +195,15 @@ pub fn sync_live_snapshot(
     }
     fs::create_dir_all(persist_root)?;
 
+    let lock_path = persist_root.join(".publish.lock");
+    let lock_file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+
     let created_at_ms = current_unix_ms();
     let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -205,6 +214,28 @@ pub fn sync_live_snapshot(
     let sync_result = (|| -> Result<PersistSyncOutcome, StoreError> {
         let dst_db_path = generation_dir.join(AUTHORITY_DB_FILENAME);
         let sqlite_user_version = backup_sqlite_online(&src_db_path, &dst_db_path)?;
+
+        // Monotonie atomique sous verrou : un ancien producteur (époque/séquence inférieure) ne peut
+        // jamais écraser une génération déjà publiée par un producteur plus récent.
+        if let Some(current_target) = resolve_current_symlink(persist_root, &mut Vec::new()) {
+            let existing_db = current_target.join(AUTHORITY_DB_FILENAME);
+            if existing_db.is_file() {
+                let existing_conn =
+                    Connection::open_with_flags(&existing_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let candidate_conn =
+                    Connection::open_with_flags(&dst_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                if let (Ok(existing_lineage), Ok(candidate_lineage)) = (
+                    crate::backup::read_snapshot_lineage(&existing_conn),
+                    crate::backup::read_snapshot_lineage(&candidate_conn),
+                ) {
+                    crate::backup::ensure_monotonic_snapshot(
+                        &existing_lineage,
+                        &candidate_lineage,
+                        true,
+                    )?;
+                }
+            }
+        }
 
         let (db_sha256, db_bytes) = hash_and_sync_file(&dst_db_path)?;
         set_path_permissions(&dst_db_path, 0o600)?;

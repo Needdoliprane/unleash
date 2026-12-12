@@ -271,6 +271,16 @@ pub(crate) struct PersistedResumeDispatchState {
     pub(crate) reconcilable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rejection_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claim_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) done_event_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) done_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) report_published: bool,
 }
 
 /// Verrou exclusif `flock` porté par un fichier compagnon `0600` (`<state>.lock`).

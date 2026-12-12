@@ -104,8 +104,8 @@ cmd_seed() {
 
     if [ "${RESET:-0}" = "1" ]; then
         echo "[seed] Réinitialisation demandée (RESET=1) pour DATA_ROOT=$DATA_ROOT..."
+        check_reset_target
         cmd_down
-        rm -rf "$RUNTIME_DIR"
         SEED_TMP=$(mktemp -d)
         chmod 0700 "$SEED_TMP"
         "$BIN_DIR/unleash" dev seed \
@@ -317,13 +317,7 @@ cmd_down_all() {
     fi
 }
 
-cmd_reset() {
-    if [ "${CONFIRM:-0}" != "1" ]; then
-        echo "[reset] REFUS : confirmez explicitement avec \`make reset CONFIRM=1\`." >&2
-        echo "  Cible qui serait purgée : $DATA_ROOT (+ volumes Docker locaux unleash-local uniquement)" >&2
-        exit 2
-    fi
-
+check_reset_target() {
     python3 - "$DATA_ROOT" "$REPO_ROOT" "$HOME" <<'PY'
 import os, sys
 from pathlib import Path
@@ -355,9 +349,12 @@ for t in targets:
         sys.stderr.write(f"[reset] REFUS : chemin protégé '{t}'.\n")
         sys.exit(2)
 
-# CDX-UNL-033: partager la garde de propriété de `unleash dev seed` — refuser tout répertoire
-# existant non vide dépourvu de marqueur d'appartenance Unleash.
+# CDX-UNL-033 + REQ-PERSIST-005: refuser tout lien symbolique et tout répertoire existant non vide
+# dépourvu de marqueur d'appartenance Unleash.
 target_path = Path(os.path.abspath(raw_target))
+if target_path.is_symlink() or (target_path / "runtime").is_symlink():
+    sys.stderr.write(f"[reset] REFUS : lien symbolique interdit '{target_path}'.\n")
+    sys.exit(2)
 if target_path.exists():
     if any(target_path.iterdir()):
         has_marker = (
@@ -372,6 +369,16 @@ if target_path.exists():
             )
             sys.exit(2)
 PY
+}
+
+cmd_reset() {
+    if [ "${CONFIRM:-0}" != "1" ]; then
+        echo "[reset] REFUS : confirmez explicitement avec \`make reset CONFIRM=1\`." >&2
+        echo "  Cible qui serait purgée : $DATA_ROOT (+ volumes Docker locaux unleash-local uniquement)" >&2
+        exit 2
+    fi
+
+    check_reset_target
 
     cmd_down
     if command -v docker >/dev/null 2>&1; then

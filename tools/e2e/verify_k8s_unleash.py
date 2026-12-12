@@ -779,6 +779,80 @@ def verify_viewer_rbac_refused(
     print("  [PASS] Check 06 (RBAC negative): unleash-viewer refused (403, zero session cookie, API 401)")
 
 
+def snapshot_witness(
+    root: Path, env: str, project: str, before: list[str] | None = None
+) -> dict[str, str]:
+    """Observe a named project through IPC and verify its witness inside the published NFS snapshot."""
+    pod = get_active_unleash_pod(root, env)
+    name, uid = pod["metadata"]["name"], pod["metadata"]["uid"]
+    if before and uid == before[0]:
+        raise RuntimeError("Pod UID unchanged")
+    status = pod["status"]
+    if (
+        pod["metadata"].get("deletionTimestamp")
+        or status.get("phase") != "Running"
+        or not any(
+            c["type"] == "Ready" and c["status"] == "True"
+            for c in status.get("conditions", [])
+        )
+    ):
+        raise RuntimeError("Pod not ready")
+    if not any(
+        c["name"] == "init-unleashd-dirs"
+        and c["state"].get("terminated", {}).get("exitCode") == 0
+        for c in status.get("initContainerStatuses", [])
+    ):
+        raise RuntimeError("No successful snapshot init")
+
+    prefix = ("--request-timeout=10s", "-n", "unleash", "exec", name, "-c", "unleashd", "--")
+    cli = (
+        *prefix,
+        "/usr/local/bin/unleash",
+        "--socket",
+        "/run/unleash-rdv/rdv/daemon.sock",
+        "--timeout-ms",
+        "3000",
+        "--json",
+    )
+    state = json.loads(kubectl(root, env, *cli, "status").stdout)
+    response = json.loads(kubectl(root, env, *cli, "project", "show", project).stdout)
+    row = response["result"]
+    if row["project_id"] != project or state["stream_id"] != response["watermark"]["stream_id"]:
+        raise RuntimeError("Unexpected project or stream in witness")
+    probe = """grep -Eq ' /var/lib/unleash-persist nfs[0-9]* ' /proc/mounts || exit 2
+test -s /var/lib/unleash/data/unleash-authority.db || exit 2
+if test -s /var/lib/unleash-persist/current/unleash-authority.db; then
+  grep -aFq -- "$1" /var/lib/unleash-persist/current/unleash-authority.db
+elif test -s /var/lib/unleash-persist/data/db.sqlite; then
+  grep -aFq -- "$1" /var/lib/unleash-persist/data/db.sqlite
+else
+  exit 1
+fi"""
+    deadline = time.monotonic() + 75
+    while True:
+        rc = kubectl(root, env, *prefix, "sh", "-c", probe, "check", project, check=False).returncode
+        if rc == 0:
+            break
+        if rc != 1 or time.monotonic() >= deadline:
+            raise RuntimeError("Missing NFS snapshot witness")
+        time.sleep(2)
+    if get_active_unleash_pod(root, env)["metadata"]["uid"] != uid:
+        raise RuntimeError("Pod UID changed during observation")
+    fields = [
+        env,
+        before[0] if before else uid,
+        state["authority_generation"],
+        state["stream_id"],
+        project,
+        row["name"],
+        row["created_at_ms"],
+    ]
+    digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    if before and digest != before[1]:
+        raise RuntimeError("Restored witness differs from original")
+    return {"project_id": project, "pod_uid": uid, "digest": digest}
+
+
 def verify_api_csrf_and_persistence(
     homelab_dir: Path,
     env: str,
@@ -1632,12 +1706,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional exact OCI digest (sha256:...) required on all running pod containers (CDX-UNL-026).",
     )
+    parser.add_argument(
+        "--snapshot-project",
+        type=uuid.UUID,
+        help="Observe an existing snapshot witness via IPC only (REQ-PERSIST-010).",
+    )
+    parser.add_argument(
+        "--after-pod-loss",
+        nargs=2,
+        metavar=("OLD_UID", "DIGEST"),
+        help="Compare the replacement Pod against a prior --snapshot-project receipt.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.after_pod_loss and not args.snapshot_project:
+        parser.error("--after-pod-loss requires --snapshot-project")
+    if args.snapshot_project:
+        if args.compare_dev or args.ip:
+            parser.error("--snapshot-project is independent of the web checks")
+        print(
+            json.dumps(
+                snapshot_witness(
+                    args.homelab_dir,
+                    args.env,
+                    str(args.snapshot_project),
+                    args.after_pod_loss,
+                )
+            )
+        )
+        return 0
     return verify_environment(
         env=args.env,
         explicit_ip=args.ip,

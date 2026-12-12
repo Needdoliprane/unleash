@@ -19,11 +19,11 @@ use unleash_domain::{
     Sha256Digest, StepId, StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, ActionNode, Definition, NodeKind};
-use unleash_harness::engine::automation::csv::import_csv_revision;
+use unleash_harness::engine::automation::csv::{CsvSchema, import_csv_revision};
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
     ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
-    execute_mechanical_replay_with_capabilities,
+    execute_mechanical_replay_with_inputs,
 };
 use unleash_harness::engine::automation::{
     AutomationError, ModelDispatchGate, NullModelPort, builtin_replay_capabilities,
@@ -754,8 +754,21 @@ async fn execute_replay_body(
     };
 
     match outcome {
-        BlockingReplayOutcome::Completed { done, detail } => {
-            complete_run_and_notify(runtime, run_id, worker_id, &active, done, detail).await;
+        BlockingReplayOutcome::Completed {
+            done,
+            detail,
+            for_each_entered,
+        } => {
+            complete_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                &active,
+                done,
+                detail,
+                !for_each_entered,
+            )
+            .await;
         }
         BlockingReplayOutcome::Interrupted { pause_requested } => {
             checkpoint_interrupted_run(runtime, worker_id, &active, pause_requested).await;
@@ -780,6 +793,7 @@ enum BlockingReplayOutcome {
     Completed {
         done: GuardTruth,
         detail: Option<String>,
+        for_each_entered: bool,
     },
     Interrupted {
         pause_requested: bool,
@@ -839,9 +853,10 @@ fn run_blocking_ast_replay(
     };
     let caps = builtin_replay_capabilities();
 
-    match execute_mechanical_replay_with_capabilities(
+    match execute_mechanical_replay_with_inputs(
         &definition,
         &items,
+        state.pinned_inputs.as_ref(),
         &budget,
         &mut port,
         &mut gate,
@@ -851,6 +866,7 @@ fn run_blocking_ast_replay(
         Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed {
             done: GuardTruth::True,
             detail: None,
+            for_each_entered: port.for_each_entered,
         },
         Err(_) if port.interrupted => BlockingReplayOutcome::Interrupted {
             pause_requested: port.pause_requested,
@@ -864,10 +880,12 @@ fn run_blocking_ast_replay(
         Err(AutomationError::DoneNotMet { reason }) => BlockingReplayOutcome::Completed {
             done: GuardTruth::False,
             detail: Some(reason),
+            for_each_entered: port.for_each_entered,
         },
         Err(AutomationError::GuardUnknown { reason }) => BlockingReplayOutcome::Completed {
             done: GuardTruth::Unknown,
             detail: Some(reason),
+            for_each_entered: port.for_each_entered,
         },
         Err(err) => BlockingReplayOutcome::Failed {
             code: err.reason_code().to_owned(),
@@ -898,7 +916,11 @@ fn build_items_for_replay(
         let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
         let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
             .ok_or_else(|| "profil CSV de la révision de données inconnu".to_owned())?;
-        let rev = import_csv_revision(&auto.data_bytes, &profile, None, 1, None)
+        let schema = auto.row_id_column.as_ref().map(|col| CsvSchema {
+            columns: Vec::new(),
+            row_id_column: Some(col.clone()),
+        });
+        let rev = import_csv_revision(&auto.data_bytes, &profile, schema.as_ref(), 1, None)
             .map_err(|err| err.to_string())?;
         return Ok(rev
             .rows
@@ -977,6 +999,7 @@ struct DurableReplayPort<'a> {
     lease_id: LeaseId,
     fence: Fence,
     top_for_each_id: Option<String>,
+    for_each_entered: bool,
     next_cursor_index: u64,
     batch_start_index: u64,
     project_id: ProjectId,
@@ -1055,6 +1078,7 @@ impl<'a> DurableReplayPort<'a> {
             lease_id: active.lease_id,
             fence: active.fence,
             top_for_each_id,
+            for_each_entered: next_cursor_index > 0 || batch_start_index > 0,
             next_cursor_index,
             batch_start_index,
             project_id: state.project_id,
@@ -1331,6 +1355,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         {
             return Ok(());
         }
+        self.for_each_entered = true;
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
         if idx_u64 < self.next_cursor_index {
             return Ok(());
@@ -1418,6 +1443,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         {
             return Ok(());
         }
+        self.for_each_entered = true;
         let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
         if end_exclusive <= self.batch_start_index {
             return Ok(());
@@ -1461,13 +1487,14 @@ async fn complete_run_and_notify(
     active: &unleash_store::ActiveMechanicalReservation,
     done: GuardTruth,
     detail: Option<String>,
+    allow_unactivated_for_each: bool,
 ) {
     let store = Arc::clone(&runtime.store);
     let res_id = active.reservation_id;
     let lease_id = active.lease_id;
     let fence = active.fence;
-    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
-        store.complete_mechanical_replay_run_with_guard(
+    let res = tokio::task::spawn_blocking(move || {
+        store.complete_mechanical_replay_run_with_guard_options(
             run_id,
             worker_id,
             res_id,
@@ -1475,13 +1502,45 @@ async fn complete_run_and_notify(
             fence,
             done,
             detail.as_deref(),
+            allow_unactivated_for_each,
         )
     })
-    .await
-    {
-        runtime.publish_cursor(cursor, 4).await;
-        stream_notify(runtime.stream_id).notify_waiters();
-        runtime.wake_scheduler();
+    .await;
+    match res {
+        Ok(Ok(cursor)) => {
+            runtime.publish_cursor(cursor, 4).await;
+            stream_notify(runtime.stream_id).notify_waiters();
+            runtime.wake_scheduler();
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                %run_id,
+                %worker_id,
+                %err,
+                "Échec de clôture mécanique du run ; libération explicite du worker et de la réservation"
+            );
+            fail_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                active,
+                "REPLAY_COMPLETION_FAILED",
+                &err.to_string(),
+            )
+            .await;
+        }
+        Err(join_err) => {
+            tracing::error!(%run_id, %worker_id, %join_err, "Tâche de clôture mécanique interrompue");
+            fail_run_and_notify(
+                runtime,
+                run_id,
+                worker_id,
+                active,
+                "REPLAY_COMPLETION_FAILED",
+                &join_err.to_string(),
+            )
+            .await;
+        }
     }
 }
 

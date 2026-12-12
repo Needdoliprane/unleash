@@ -217,6 +217,8 @@ pub(crate) struct RunAutomationPlan {
     pub driver_manifest_hash: Sha256Digest,
     pub contract_manifest_hash: Sha256Digest,
     pub data_content_hash: Sha256Digest,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_project_sources: BTreeMap<String, Sha256Digest>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,7 +234,7 @@ pub(crate) struct ResolvedAutomationRun {
 }
 
 impl ResolvedAutomationRun {
-    fn to_plan(&self) -> RunAutomationPlan {
+    fn to_plan(&self, pinned_project_sources: BTreeMap<String, Sha256Digest>) -> RunAutomationPlan {
         RunAutomationPlan {
             automation_version_id: self.automation_version_id.clone(),
             data_revision_id: self.data_revision_id.clone(),
@@ -241,6 +243,7 @@ impl ResolvedAutomationRun {
             driver_manifest_hash: self.driver_manifest_hash,
             contract_manifest_hash: self.contract_manifest_hash,
             data_content_hash: self.data_content_hash,
+            pinned_project_sources,
         }
     }
 }
@@ -340,6 +343,11 @@ pub(crate) fn resolve(
         };
         bindings.insert(id, binding);
     }
+    let pinned_project_sources = if source.automation.is_some() {
+        pin_reconcile_right_sources(conn, source.project_id, &workflow.body)?
+    } else {
+        BTreeMap::new()
+    };
     Ok(RunPlan {
         schema_version: 1,
         workflow_version_id: source.workflow_version_id.to_owned(),
@@ -349,9 +357,93 @@ pub(crate) fn resolve(
         scope_manifest_hash: source.scope_manifest_hash,
         scopes: scopes.scopes,
         bindings,
-        automation: source.automation.map(ResolvedAutomationRun::to_plan),
+        automation: source
+            .automation
+            .map(|auto| auto.to_plan(pinned_project_sources)),
         inputs: source.inputs.cloned(),
     })
+}
+
+fn pin_reconcile_right_sources(
+    conn: &Connection,
+    project_id: ProjectId,
+    body: &Value,
+) -> Result<BTreeMap<String, Sha256Digest>, StoreError> {
+    let mut right_paths = Vec::new();
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("action")
+            && node
+                .get("operation")
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+                == Some("demo.data.reconcile")
+            && let Some(inputs) = node.get("inputs").and_then(Value::as_object)
+        {
+            let left = inputs.get("left_source").and_then(Value::as_str);
+            let right = inputs.get("right_source").and_then(Value::as_str);
+            if let Some(r) = right
+                && left != Some(r)
+                && !right_paths.iter().any(|existing: &String| existing == r)
+            {
+                right_paths.push(r.to_owned());
+            }
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    if right_paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let root_opt: Option<String> = conn
+        .query_row(
+            "SELECT primary_root_path FROM projects WHERE project_id = ?1",
+            [project_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(root_str) = root_opt.filter(|s| !s.trim().is_empty()) else {
+        return Err(invalid(
+            "racine projet requise pour épingler les sources CSV secondaires",
+        ));
+    };
+    let root_canon = std::fs::canonicalize(&root_str)
+        .map_err(|_| invalid("racine projet inaccessible pour épingler les sources CSV"))?;
+    let mut pinned = BTreeMap::new();
+    for rel in right_paths {
+        let rel_path = std::path::Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::RootDir
+                )
+            })
+        {
+            return Err(invalid(
+                "chemin de source CSV secondaire hors périmètre projet",
+            ));
+        }
+        let target_canon = std::fs::canonicalize(root_canon.join(rel_path)).map_err(|_| {
+            invalid("source CSV secondaire introuvable pour épinglage avant StartRun")
+        })?;
+        if !target_canon.starts_with(&root_canon) {
+            return Err(invalid(
+                "source CSV secondaire hors périmètre projet (lien symbolique refusé)",
+            ));
+        }
+        let meta = std::fs::metadata(&target_canon)
+            .map_err(|_| invalid("métadonnées source CSV secondaire inaccessibles"))?;
+        if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
+            return Err(invalid(
+                "source CSV secondaire invalide ou supérieure à 10 Mio",
+            ));
+        }
+        let bytes = std::fs::read(&target_canon)
+            .map_err(|_| invalid("lecture source CSV secondaire impossible"))?;
+        pinned.insert(rel, Sha256Digest::from_bytes(&bytes));
+    }
+    Ok(pinned)
 }
 
 fn verify_task_coordinates(
@@ -1547,6 +1639,7 @@ pub(crate) struct EntryMechanicalReplay {
     pub item_count: u64,
     pub has_for_each: bool,
     pub scope_ids: Vec<String>,
+    pub timeout_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1986,14 +2079,34 @@ impl RunPlan {
             None => (self.definition_hash, 0_u64),
         };
         let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
+        let timeout_seconds = min_action_timeout_seconds(body);
         Ok(EntryMechanicalReplay {
             node_id,
             data_digest,
             item_count,
             has_for_each,
             scope_ids,
+            timeout_seconds,
         })
     }
+}
+
+fn min_action_timeout_seconds(root: &Value) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("action")
+            && let Some(secs) = node
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+        {
+            best = Some(best.map_or(secs, |cur| cur.min(secs)));
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    best
 }
 
 fn ast_contains_task_node(root: &Value) -> bool {

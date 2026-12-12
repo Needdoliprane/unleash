@@ -7,19 +7,19 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::json;
 use unleash_aifm_bootstrap::{
-    ArtifactScanStatus, BatchShardItem, BatchShardSpec, BootstrapError, CheckpointState,
-    DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES, DEFAULT_CIRCUIT_BREAKER_RATIO_BPS, EventTriggerMetadata,
-    ExecutionProfile, ItemDisposition, LlmRelayAccountingStatus, LlmRelayCapability,
-    LlmRelayEgressClass, MAX_BATCH_SHARD_ITEMS, MissionKind, SCHEMA_ARTIFACT_RECEIPT_V2,
-    SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2, SCHEMA_CHECKPOINT_RECEIPT_V2,
-    SCHEMA_EVENT_RECEIPT_V2, SCHEMA_ITEM_COMMIT_RECEIPT_V2, SCHEMA_LLM_RELAY_RESPONSE_V2,
-    SCHEMA_RESUME_CONTEXT_V2, SCHEMA_SHARD_CONTEXT_V2, SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2,
-    ToolExecutionOutcome, WorkerBatchReportRequest, canonical_ascii_json_bytes,
-    decode_artifact_receipt_strict, decode_batch_report_receipt_strict,
+    ArtifactScanStatus, BatchCircuitBreakerState, BatchShardItem, BatchShardSpec, BootstrapError,
+    CheckpointState, DEFAULT_CIRCUIT_BREAKER_MIN_SAMPLES, DEFAULT_CIRCUIT_BREAKER_RATIO_BPS,
+    EventTriggerMetadata, ExecutionProfile, ItemDisposition, LlmRelayAccountingStatus,
+    LlmRelayCapability, LlmRelayEgressClass, MAX_BATCH_SHARD_ITEMS, MissionKind,
+    SCHEMA_ARTIFACT_RECEIPT_V2, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_SHARD_V2,
+    SCHEMA_CHECKPOINT_RECEIPT_V2, SCHEMA_EVENT_RECEIPT_V2, SCHEMA_ITEM_COMMIT_RECEIPT_V2,
+    SCHEMA_LLM_RELAY_RESPONSE_V2, SCHEMA_RESUME_CONTEXT_V2, SCHEMA_SHARD_CONTEXT_V2,
+    SCHEMA_TOOL_PROXY_EXECUTE_RESPONSE_V2, ToolExecutionOutcome, WorkerBatchReportRequest,
+    canonical_ascii_json_bytes, decode_artifact_receipt_strict, decode_batch_report_receipt_strict,
     decode_checkpoint_receipt_strict, decode_event_receipt_strict,
     decode_item_commit_receipt_strict, decode_llm_relay_response_strict,
     decode_resume_context_strict, decode_shard_context_strict, decode_tool_proxy_response_strict,
-    decode_v2_error_strict, execute_batch_shard, prefixed_sha256,
+    decode_v2_error_strict, execute_batch_shard, execute_batch_shard_with_state, prefixed_sha256,
 };
 use uuid::Uuid;
 
@@ -313,5 +313,94 @@ fn adr25_and_adr26_v2_receipt_decoders_enforce_closed_schemas()
         decode_batch_report_receipt_strict(&unknown_field_json),
         Err(BootstrapError::IntegrityViolation { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn t_m11_2_4_shard_context_rejects_resume_after_index_ge_items_len_and_cb_persists_across_resume()
+-> Result<(), Box<dyn std::error::Error>> {
+    let corr_id = Uuid::from_u128(0x2600_9999_0000_4000_8000_0000_0000_0001)
+        .hyphenated()
+        .to_string();
+    let mission_id = Uuid::from_u128(0x2600_9999_0000_4000_8000_0000_0000_0002)
+        .hyphenated()
+        .to_string();
+    let attempt_id = Uuid::from_u128(0x2600_9999_0000_4000_8000_0000_0000_0003)
+        .hyphenated()
+        .to_string();
+
+    let tenant_id = Uuid::from_u128(0x2600_9999_0000_4000_8000_0000_0000_0099)
+        .hyphenated()
+        .to_string();
+
+    // 1. decode_shard_context_strict MUST reject resume_after_index >= shard.items.len() (not only >= 1000).
+    let small_shard = build_shard(7, 3, &tenant_id)?;
+    for bad_idx in [3_u32, 5_u32, 999_u32] {
+        let raw = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_SHARD_CONTEXT_V2,
+            "correlation_id": corr_id,
+            "shard": small_shard,
+            "resume_after_index": bad_idx
+        }))?;
+        let err = decode_shard_context_strict(&raw)
+            .expect_err("resume_after_index >= items.len() must be rejected");
+        assert!(
+            matches!(err, BootstrapError::IntegrityViolation { .. }),
+            "bad_idx={bad_idx} got: {err}"
+        );
+    }
+
+    // 2. Circuit-breaker state preserved across shard resume:
+    //    15-item shard with min_samples=10, ratio=5000 bps.
+    //    Pass 1 fails items 0..=8 (9 hard failures), crashes before item 9.
+    //    Pass 2 resumes after index 8 with persisted BatchCircuitBreakerState:
+    //    item 9 fails -> 10/10 >= 50% -> circuit trips IMMEDIATELY, items 10..=14 are SkippedCircuitOpen!
+    let mut shard = build_shard(8, 15, &tenant_id)?;
+    shard.circuit_breaker_min_samples = 10;
+    shard.circuit_breaker_failure_ratio_bps = 5_000;
+
+    let mut cb_state = BatchCircuitBreakerState::default();
+    for item in shard.items.iter().take(9) {
+        let disp = ItemDisposition::FailedDlq {
+            error_code: String::from("ERR_DOWNSTREAM"),
+            reason: format!("fail {}", item.item_index),
+        };
+        cb_state.record_executed(&disp, &shard);
+    }
+    assert!(
+        !cb_state.tripped,
+        "9 samples < min_samples=10 -> still closed"
+    );
+    assert_eq!(cb_state.executed_samples, 9);
+    assert_eq!(cb_state.hard_failures, 9);
+
+    let mut resumed_exec_indices = Vec::new();
+    let resumed_report = execute_batch_shard_with_state(
+        &shard,
+        &mission_id,
+        &attempt_id,
+        Some(8),
+        &mut cb_state,
+        |item| {
+            resumed_exec_indices.push(item.item_index);
+            ItemDisposition::FailedDlq {
+                error_code: String::from("ERR_DOWNSTREAM"),
+                reason: format!("fail {}", item.item_index),
+            }
+        },
+        || 1_796_600_000,
+    )?;
+
+    assert_eq!(
+        resumed_exec_indices,
+        vec![9],
+        "only item 9 may execute before circuit trips at cumulative 10/10"
+    );
+    assert!(resumed_report.circuit_breaker_tripped);
+    assert_eq!(resumed_report.failed_dlq_count, 1);
+    assert_eq!(resumed_report.skipped_circuit_open_count, 5);
+    assert!(cb_state.tripped);
+    assert_eq!(cb_state.executed_samples, 10);
+    assert_eq!(cb_state.hard_failures, 10);
     Ok(())
 }

@@ -29,7 +29,7 @@ flowchart LR
 | `repeat` | Boucle bornée avec garde de sortie | `body`, `until`, `max_iterations` (`1..=100`) |
 | `fail` | Échec explicite typé | `code`, `message` |
 
-Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Les échéances `budget.max_duration_seconds` sont armées en base (`workflow_timers`) et consommées de façon déterministe (`RunEvent::DeadlineExceeded`).
+Les champs racine obligatoires d'un document sont `schema_version` (`"unleash.workflow.v1.2"`), `workflow_id`, `version`, `name`, `description`, `model_policy`, `bindings`, `budget`, `body` et `completion.success_when`. Les échéances `budget.max_duration_seconds` et les timeouts individuels d'action `timeout_seconds` sont armés en base (`workflow_timers`, `min(run_deadline, action_timeout)`) et vérifiés transactionnellement à chaque admission, observation et clôture (`RunEvent::DeadlineExceeded`). Une garde de `choice`/`repeat` indéterminée renvoie `GUARD_UNKNOWN`, une boucle `repeat` épuisée renvoie `LOOP_EXHAUSTED`, et toute dérive des sources épinglées avant `StartRun` renvoie `STALE_EVIDENCE` (rafraîchissement d'aperçu avec la nouvelle `expected_preview_digest`).
 
 ### Règle critique sur les pointeurs de projection (`ProjectionPath`)
 
