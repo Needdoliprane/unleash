@@ -65,6 +65,8 @@ UNLEASH_TEST_AIGUARD_BIN=/chemin/vers/agentsandbox \
 
 ## 4. Mode Worker opt-in Zero-Secret (`ADR-25`)
 
+Le relais C12/C14 compte les octets UTF-8 avant envoi. Le plafond du prompt est de 16 384 pour `generate`, 4 096 pour `judge_jev`, 2 048 pour `rerank` et 4 096 pour `embed` sans documents. Avec documents, `embed` transmet ceux-ci à la place du prompt (plafond C12 du prompt de 32 768 octets). Chaque document est limité à 4 096 octets, avec 8 documents au plus pour `embed` et 32 pour `rerank`.
+
 Lorsqu'Unleash est lancé en mode worker confiné (`unleash worker {bootstrap,claim-start,run,resume,pair}`), **aucune clé LLM ni jeton OAuth** ne réside dans le pod worker :
 - les appels modèles passent par le relais mTLS `C14` (`worker-missions.v2`) ;
 - sur `require_approval`, le worker dépose un checkpoint durable et libère immédiatement son pod avant reprise sur un autre pod après approbation humaine (`--pod-uid`, `--checkpoint-digest`).
