@@ -4043,3 +4043,89 @@ async fn t_adr25_m16_republish_terminal_after_lost_ack() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn t_adr25_m16_reopen_after_receipt_before_local_commit() {
+    let dir = unleash_testkit::local_test_dir("m16-ack").unwrap();
+    let path = dir.path().join("resume.json");
+    for (stage, outcome, count) in [
+        ("executed", ToolExecutionOutcome::Executed, 1),
+        ("not_executed", ToolExecutionOutcome::NotExecuted, 0),
+    ] {
+        let (mission, attempt, claim) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let seq = 7_u64;
+        let key = derive_v2_idempotency_key(
+            "event",
+            mission,
+            attempt,
+            &[claim.as_bytes(), &seq.to_be_bytes()],
+        );
+        let event = resume_terminal_event(
+            mission,
+            attempt,
+            seq,
+            Some("approve_invoice".into()),
+            stage,
+            count,
+        )
+        .unwrap();
+        let pending = serde_json::from_value(json!({
+            "schema_version": SCHEMA_RESUME_JOURNAL_V2, "mission_id": mission,
+            "attempt_id": attempt, "pod_uid": "pod-test", "checkpoint_digest": "checkpoint",
+            "stage": stage, "outcome": outcome, "terminal_publication": [key, event]
+        }))
+        .unwrap();
+        save_resume_dispatch_state(&path, &pending).unwrap();
+        let reopen = || {
+            load_resume_dispatch_state(&path, mission, attempt)
+                .unwrap()
+                .unwrap()
+        };
+        let mut sent = vec![];
+        for interrupted in [true, false] {
+            let result = republish_terminal(
+                reopen(),
+                |state| {
+                    if interrupted {
+                        return Err(BootstrapError::StatePersistence {
+                            path: path.display().to_string(),
+                            reason: "interruption avant confirmation locale".into(),
+                        });
+                    }
+                    save_resume_dispatch_state(&path, state)
+                },
+                "pod-test",
+                Some("checkpoint"),
+                async |id, body| {
+                    sent.push((id.to_owned(), body.clone()));
+                    Ok(())
+                },
+            )
+            .await;
+            if interrupted {
+                assert!(matches!(
+                    result,
+                    Err(BootstrapError::StatePersistence { .. })
+                ));
+                assert_eq!(reopen(), pending);
+            } else {
+                let confirmed = result.unwrap();
+                assert_eq!(confirmed.external_effects_executed, count);
+                assert_eq!(confirmed.outcome, Some(outcome));
+                assert!(reopen().terminal_publication.is_none());
+            }
+        }
+        assert_eq!(sent, vec![(key, event); 2]);
+        assert!(
+            republish_terminal(
+                reopen(),
+                |_| panic!(),
+                "pod-test",
+                None,
+                async |_, _| panic!()
+            )
+            .await
+            .is_err()
+        );
+    }
+}
