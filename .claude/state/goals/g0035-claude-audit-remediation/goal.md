@@ -1,8 +1,8 @@
 # g0035-claude-audit-remediation — Remédiation Audit Claude Unleash (Mandat 33 : Vagues 0, 1, 2 & 3 + 12 pistes)
 
-- Statut : in_progress
+- Statut : done
 - Demandé : 2026-12-11T15:34:54Z par l'utilisateur ; outil : Antigravity
-- Branches : `goal/g0035-claude-audit-vague-0-1` (Phase A intégrée sur `dev@b003433b`), `goal/g0035-phase-b-vague-2-3` (Phase B en cours) ; base : `dev@56949026`
+- Branches : `goal/g0035-claude-audit-vague-0-1` (Phase A intégrée sur `dev@b003433b`), `goal/g0035-phase-b-vague-2-3` (Phase B intégrée sur `dev@b1c6bc25`) ; base : `dev@56949026`
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
@@ -30,7 +30,9 @@ Jalon : Remédiation Audit Claude (Phase A : Vague 0 + Vague 1) — Features : F
 - [x] Vague 0 : `AUD-UNL-002`, `014`, `017`, `012`, `013`, `015`, `016` reproduits en rouge (`RED`), corrigés et passés au vert (`GREEN`).
 - [x] Vague 1 : `AUD-UNL-001`, `004`, `005`, `006`, `007`, `008`, `022`, `021` reproduits en rouge (`RED`), corrigés et passés au vert (`GREEN`), incluant test croisé contre vrai `ai-guard`.
 - [x] Gates complètes : `cargo fmt`, `clippy -- -D warnings`, `cargo test --workspace --all-features --locked` (`0 failed` en `--test-threads=4`), `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo deny check`, `ts-rs` drift (`0`), `generate_sbom.py --check-spdx`/`--check`, frontend `format:check`/`typecheck`/`lint`/`test`/`build`, `design-package/validate.py` (`0 errors`).
-- [x] `HANDOFF.md` mis à jour AVANT/APRÈS Vague 0 et AVANT/APRÈS Vague 1 ; intégration `--no-ff` sur `dev` & push `origin/dev`.
+- [x] Vague 2 & Vague 3 + 12 pistes §6 : `AUD-UNL-003` (`≡ AUD-X-016`), `009`, `010`, `011`, `018`, `019`, `020`, `AUD-X-010`, `AUD-X-011` et pistes 1–12 vérifiés/corrigés en RED→GREEN (`316 suites, 2 452 passed, 0 failed, 113 ignored`).
+- [x] Image OCI `linux/amd64` `sha-b1c6bc25@sha256:97c47037…` (Docker Scout `0C/0H fixable`, SBOM + SLSA `mode=max`) publiée CI `48911218872`, miroitée Harbor DEV, déployée & qualifiée en réel sur K8s DEV (`10/10` + `Check 10b` hard-kill) et K8s QA (`11/11` `--compare-dev` + `Check 10b` hard-kill).
+- [x] `HANDOFF.md` mis à jour en continu ; intégration `--no-ff` sur `dev` & push `origin/dev`.
 
 ## Plan
 
@@ -43,4 +45,4 @@ Jalon : Remédiation Audit Claude (Phase A : Vague 0 + Vague 1) — Features : F
 | T4 | Revue critique indépendante & remédiation (`AUD-UNL-002`, `015`, `022`) | `crates/unleash-{aifm-bootstrap,cli,platform,tui,gui-core,web}/`, `HANDOFF.md`, `.claude/state/` | T3 | `verifier` | `frontier` | RED→GREEN + `324 suites, 2 439 passed, 0 failed`, `agentsandbox` `2/2`, frontend `539/539`, `design-package` `0 errors` | done |
 | T5 | Vague 2 (`AUD-UNL-003` ≡ `AUD-X-016`, `AUD-UNL-019`, `AUD-UNL-020`, Piste 12) | `crates/unleash-{store,daemon,gui-core,web}/`, `deploy/k8s/base/deployment.yaml`, `tools/{test_k8s_persistence.py,e2e/verify_k8s_unleash.py}` | T4 | `implementer` | `frontier` | `t_aud_unl_003_persist_sync` 5/5, `healthz_daemon_probe` 2/2, `test_k8s_persistence.py` 3/3 (vrai `unleashd` + SIGKILL) | done |
 | T6 | Vague 3 (`AUD-UNL-009`, `010`, `011`, `018`, `AUD-X-010`, `AUD-X-011`, Pistes 1–12) | `crates/unleash-{aifm-bootstrap,cli,model-router,guard-adapter,daemon,tui}/`, `deploy/k8s/base/networkpolicy.yaml`, `docs/automations-and-agents.md` | T5 | `implementer` | `frontier` | `t_aud_unl_010_c14_preset` 2/2, `t_aud_x_011_hmac_off_loopback` 2/2, `t_aud_unl_018_browser_wiring` 1/1, `worker_missions_v2` 12/12, `cli_binary` 15/15 | done |
-| T7 | Gates finales, intégration `--no-ff` `dev`, build OCI & E2E K8s DEV/QA (`--force --grace-period=0`) | `HANDOFF.md`, `.claude/state/`, `deploy/k8s/overlays/{dev,qa}/` | T6 | `verifier` | `frontier` | `fmt`/`clippy`/`doc`/`deny`/CI + `verify_k8s_unleash.py --env dev` & `--env qa --compare-dev` | in_progress |
+| T7 | Gates finales, intégration `--no-ff` `dev`, build OCI & E2E K8s DEV/QA (`--force --grace-period=0`) | `HANDOFF.md`, `.claude/state/`, `deploy/k8s/overlays/{dev,qa}/` | T6 | `verifier` | `frontier` | `container-image` `48911218872` SUCCESS (`sha256:97c47037…`), K8s DEV `10/10` + `Check 10b` PASS, K8s QA `11/11` (`--compare-dev`) + `Check 10b` PASS | done |

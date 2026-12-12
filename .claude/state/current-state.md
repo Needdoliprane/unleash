@@ -132,8 +132,4 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
 
-### g0035-claude-audit-remediation — Remédiation Audit Claude Unleash (Mandat 33 : Vagues 0, 1, 2 & 3 + 12 pistes) — En cours
-
-[Fiche](goals/g0035-claude-audit-remediation/goal.md) · [Journal](goals/g0035-claude-audit-remediation/journal.md)
-
 ## Travaux à venir

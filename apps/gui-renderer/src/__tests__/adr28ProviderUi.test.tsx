@@ -383,7 +383,7 @@ describe("ADR-28 — badges de placement, TLS et sondes dans ProviderProfilesPan
     render(<ProviderProfilesPanel transport={transport} />);
     expect(await screen.findByText("Auto-hébergé")).toBeVisible();
     expect(screen.getByText("CA privée + mTLS")).toBeVisible();
-    expect(screen.getByText(/certificat CA privé/)).toBeVisible();
+    expect(await screen.findByText(/certificat CA privé/)).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Détails de Qwen/Qwen3-32B" }));
     expect(
