@@ -4,14 +4,19 @@ Document vivant maintenu en continu à chaque étape selon la règle globale per
 
 ## 1. Identité d'exécution
 
-- **Date / heure (dernière mise à jour)** : `2026-12-12T04:31:00+01:00`
+- **Date / heure (dernière mise à jour)** : `2026-12-12T12:38:00+01:00`
 - **Projet** : `OVPT Unleash` (`/Volumes/personal_folder/Unleash`)
-- **Branche active** : `dev` (`main` intouché)
+- **Branche active** : `dev` (alignée 1:1 avec `main` en fast-forward sur demande explicite de Louis)
 - **SHA Git de départ (`g0036-persistent-confined-ui`)** : `ea3021d1`
-- **SHA Git courant** : `d7879cd9` (+ clôture `HANDOFF.md` / `goal.md` / `current-state.md`)
-- **État `git status`** : propre hors `.claude/worktree/` externe (`core.fileMode = false`, zéro secret exposé `INV-052`)
+- **SHA Git courant** : `6f54e5a5` (+ ce commit de traçabilité `HANDOFF.md`, promu `--ff-only` sur `main`)
+- **État `git status`** : propre (worktree `.claude/worktree/mandat-08-webhooks` retiré, `validate.py .` `0 errors`, `core.fileMode = false`, zéro secret exposé `INV-052`)
 
 ## 2. Journal chronologique des actions
+
+0ad. **`2026-12-12T12:38:00+01:00` — `[DONE]` Synchronisation `dev` (incluant PR #1 `feat/webhooks-cdr-triggers@6f54e5a5`) et promotion fast-forward de `main` (demande explicite de Louis)** :
+     - **Intégration PR #1 (`feat/webhooks-cdr-triggers`)** : PR #1 mergée dans `origin/dev@6f54e5a5` (incluant `7eb2f17d` résolvant `clippy::large_futures`), CI `.github/workflows/ci.yml` (`48930819660`) **`success`** et `container-image` (`48930819624`) **`success`**.
+     - **Nettoyage & validations locales** : worktree `.claude/worktree/mandat-08-webhooks` retiré proprement, branche locale `feat/webhooks-cdr-triggers` supprimée, `validate.py .` **`0 errors`**, `generate_sbom.py --check-spdx` **`1265/1265, missing: 0`** & `--check` **OK**, `current_state.py --check .` **à jour**. La branche locale externe `fix/astra-63-audit-fixes` (`34d8a373`, en conflit avec `g0035`/`g0036`) est laissée intacte hors périmètre conformément à l'arbitrage de Louis.
+     - **Promotion `main`** : alignement `dev` sur `origin/dev`, enregistrement `HANDOFF.md`, push `origin/dev`, fast-forward `git checkout main && git merge --ff-only dev` et push `origin/main` (sur demande explicite utilisateur), puis retour sur `dev`.
 
 0ac. **`2026-12-12T04:31:00+01:00` — `[DONE]` Clôture Mandat 42 (`g0036-persistent-confined-ui`) — CI 100 % Verte (`dev@d7879cd9`), OCI Public `dolicorp/unleash` & Miroir Harbor DEV** :
      - **Intégration `dev`** : `goal/g0036-persistent-confined-ui` (`3db92183`) fusionnée `--no-ff` dans `dev@d7879cd9`, branche locale supprimée, poussée sur `origin/dev`.
