@@ -1094,6 +1094,11 @@ def check_c6_sqlite(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Condition
         d1.stop()
 
 
+def cargo_pass_count(rc: int, output: str) -> int:
+    match = re.search(r"test result: ok\. (\d+) passed; 0 failed;", output)
+    return int(match[1]) if rc == 0 and match else 0
+
+
 def check_c7_mysql() -> ConditionResult:
     env = load_bench_env()
     rc_barrier, out_barrier = run_cmd_checked(
@@ -1111,10 +1116,10 @@ def check_c7_mysql() -> ConditionResult:
     daemon_rs = (REPO_ROOT / "crates/unleash-daemon/src/daemon.rs").read_text(encoding="utf-8")
     has_fail_closed_mysql = "config.storage_backend != StorageBackend::Sqlite" in daemon_rs and "StorageBackendUnavailable" in daemon_rs
 
-    passed = rc_barrier == 0 and rc_list == 0 and has_fail_closed_mysql
-    summary_m = re.search(r"test result: ok\. (\d+) passed", out_barrier)
-    barrier_passed = summary_m.group(1) if summary_m else "?"
+    barrier_passed = cargo_pass_count(rc_barrier, out_barrier)
     mysql_list_lines = [ln for ln in out_list.splitlines() if ln.strip().endswith(": test")]
+    passed = (barrier_passed >= 4 and rc_list == 0 and bool(mysql_list_lines)
+              and has_fail_closed_mysql and "t_f002_001_explicit_mysql_does_not_open_sqlite ... ok" in out_barrier)
     return ConditionResult(
         7,
         "Stockage MySQL (ADR-21 — frontière implémentée)",
@@ -1122,10 +1127,10 @@ def check_c7_mysql() -> ConditionResult:
         "SQLite seul actif V1 (MySQL 8.4 derrière feature mysql)",
         "t_f001_006_startup_barrier + inspection daemon.rs + feature mysql",
         passed,
-        f"PASS frontière V1 ({barrier_passed}/4 barrier tests OK; {len(mysql_list_lines)} tests feature mysql exigeant serveur MySQL 8.4 TLS)",
+        f"{'PASS' if passed else 'FAIL'} frontière V1 ({barrier_passed} barrier tests OK; {len(mysql_list_lines)} tests feature mysql exigeant serveur MySQL 8.4 TLS)",
         [
-            "`crates/unleash-daemon/src/daemon.rs:811-815` : `StorageBackend::MySql` retourne `DaemonError::StorageBackendUnavailable` avant toute ouverture SQLite (`t_f002_001_explicit_mysql_does_not_open_sqlite` PASS).",
-            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, `0` failed.",
+            "`crates/unleash-daemon/src/daemon.rs` : `StorageBackend::MySql` retourne `DaemonError::StorageBackendUnavailable` avant toute ouverture SQLite (`t_f002_001_explicit_mysql_does_not_open_sqlite`).",
+            f"`cargo test -p unleash-daemon --test t_f001_006_startup_barrier` : `{barrier_passed}` passed, exit `{rc_barrier}`.",
             f"`crates/unleash-daemon/src/daemon/mysql_startup.rs` (`#[cfg(all(test, feature = \"mysql\"))]`) : `{len(mysql_list_lines)}` tests compilables (`EXT-MYSQL`, non exécutables sans serveur MySQL 8.4 TLS dédié ; statut ADR-21 : proposé hors périmètre runtime V1).",
         ],
     )
@@ -1224,9 +1229,8 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
     except Exception as exc:
         aifm_probe = f"erreur ({type(exc).__name__})"
 
-    passed = rc_batch == 0
-    m_b = re.search(r"test result: ok\. (\d+) passed", out_batch)
-    b_cnt = m_b.group(1) if m_b else "?"
+    b_cnt = cargo_pass_count(rc_batch, out_batch)
+    passed = b_cnt > 0
     return ConditionResult(
         8,
         "Bus d'événements NATS (ADR-26)",
@@ -1234,7 +1238,7 @@ def check_c8_nats(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> ConditionRe
         "SSE Last-Event-ID + contrats per_event/micro_batch",
         "SSE reprise/ResyncRequired + Cargo.toml clean + worker_missions_v2_batch + sonde AIFM :8443",
         passed,
-        f"PASS (SSE reprise & resync SnapshotLoaded OK; worker_missions_v2_batch {b_cnt} passed; AIFM :8443 {aifm_probe})",
+        f"{'PASS' if passed else 'FAIL'} (SSE reprise & resync SnapshotLoaded OK; worker_missions_v2_batch {b_cnt} passed; AIFM :8443 {aifm_probe})",
         [
             "Zéro dépendance NATS/PostgreSQL dans `unleash-daemon/Cargo.toml` et `unleash-web/Cargo.toml`.",
             f"Flux SSE `/api/v1/events` : reprise par `Last-Event-ID` après reconnexion sans arrêt `unleashd` + resynchronisation automatique `SnapshotLoaded` (`resync_reason={resync_reason_val}`) sur curseur étranger.",
@@ -1579,10 +1583,9 @@ def check_c10_integrations(bins_dir: Path, dist_dir: Path, tmp_root: Path) -> Co
     suite_summaries = []
     for label, cmd in cargo_suites:
         rc, out = run_cmd_checked(cmd, cwd=REPO_ROOT, env=env, timeout=240)
-        cargo_ok = cargo_ok and (rc == 0)
-        m = re.search(r"test result: ok\. (\d+) passed", out)
-        cnt = m.group(1) if m else "?"
-        suite_summaries.append(f"`{label}` ({'PASS' if rc == 0 else 'FAIL'} {cnt})")
+        cnt = cargo_pass_count(rc, out)
+        cargo_ok = cargo_ok and cnt > 0
+        suite_summaries.append(f"`{label}` ({'PASS' if cnt else 'FAIL'} {cnt})")
     details.append("**10c Appairé AIFM / Hector Local Pro (`worker-missions.v2`) & contrat Guard** : " + ", ".join(suite_summaries) + ".")
 
     return ConditionResult(
