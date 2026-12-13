@@ -95,10 +95,10 @@ pub struct WorkerRunArgs {
     /// Identifiant `pod_uid` optionnel pour l'exécution shard `--shard-id`.
     #[arg(long, requires = "shard_id")]
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement pour reprise monotone `--shard-id`.
+    /// Index local de reprise du shard. Toute avance sur C12 exige une réconciliation.
     #[arg(long, requires = "shard_id")]
     pub resume_after_index: Option<u32>,
-    /// Fichier JSON optionnel de dispositions par item pour `--shard-id`.
+    /// Résultats JSON par index. Chaque item à exécuter exige une disposition explicite.
     #[arg(long, requires = "shard_id")]
     pub item_outcomes_file: Option<PathBuf>,
     /// Fichier UTF-8 contenant le prompt à relayer via le relais LLM Zero-Secret C14
@@ -229,12 +229,11 @@ pub struct WorkerBatchArgs {
     /// Identifiant `pod_uid` optionnel du worker (`^[A-Za-z0-9._:-]{8,128}$`).
     #[arg(long)]
     pub pod_uid: Option<String>,
-    /// Index optionnel déjà commité localement (reprise monotone at-most-once).
+    /// Index local de reprise du shard. Toute avance sur C12 exige une réconciliation.
     #[arg(long)]
     pub resume_after_index: Option<u32>,
-    /// Fichier JSON optionnel (hors `.claude/`) décrivant les dispositions par `item_index`
-    /// (`{"0": {"status": "succeeded", "artifact_ref": "..."}}`). Par défaut chaque item est exécuté
-    /// en `succeeded` déterministe.
+    /// Fichier JSON hors `.claude/` par `item_index` décimal. Chaque item à exécuter
+    /// exige une disposition explicite. Un succès inclut `result_sha256`.
     #[arg(long)]
     pub item_outcomes_file: Option<PathBuf>,
 }
@@ -517,8 +516,9 @@ async fn run_v2_with_llm_relay_prompt_file(
                 }],
                 llm_calls: 1,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: step_ctx.dag_actions_completed,
+                steps_total: step_ctx.dag_actions_total,
+                callback_operations_completed: 1,
             }))
         },
         current_unix_secs,
@@ -580,8 +580,9 @@ async fn run_v2_with_artifact_file(
                 }],
                 llm_calls: 0,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: step_ctx.dag_actions_completed,
+                steps_total: step_ctx.dag_actions_total,
+                callback_operations_completed: 1,
             }))
         },
         current_unix_secs,
@@ -639,8 +640,9 @@ async fn run_v2_with_step_action_file(
                 artifacts,
                 llm_calls: 0,
                 tool_calls: 0,
-                steps_completed: 1,
-                steps_total: 1,
+                steps_completed: 0,
+                steps_total: 0,
+                callback_operations_completed: 1,
             })
         }
         CliStepActionDescriptor::RequireApproval(req) => {
@@ -670,8 +672,12 @@ async fn run_v2_with_step_action_file(
         cfg,
         v2_opts,
         |step_ctx| async move {
-            if matches!(decision, WorkerStepDecision::Complete(_)) {
+            let mut decision = decision;
+            if let WorkerStepDecision::Complete(ref mut output) = decision {
                 validate_worker_step_completion_state(&step_ctx.local_run_state)?;
+                output.steps_completed = step_ctx.dag_actions_completed;
+                output.steps_total = step_ctx.dag_actions_total;
+                output.callback_operations_completed = 1;
             }
             Ok(decision)
         },
@@ -810,6 +816,36 @@ pub async fn run_llm_relay(
     Ok(serde_json::to_value(&outcome)?)
 }
 
+fn batch_disposition(
+    outcomes: &BTreeMap<u32, ItemDisposition>,
+    index: u32,
+) -> Result<ItemDisposition, BootstrapError> {
+    outcomes
+        .get(&index)
+        .cloned()
+        .ok_or_else(|| BootstrapError::IntegrityViolation {
+            reason: format!("résultat absent pour item_index={index} dans --item-outcomes-file"),
+        })
+}
+
+#[test]
+fn m37_batch_requires_a_result_for_each_executed_item() {
+    let result = ItemDisposition::Succeeded {
+        result_sha256: format!("sha256:{}", "b".repeat(64)),
+    };
+    let mut outcomes = BTreeMap::new();
+    assert!(batch_disposition(&outcomes, 0).is_err());
+    outcomes.insert(0, result.clone());
+    assert_eq!(batch_disposition(&outcomes, 0).unwrap(), result);
+    assert!(batch_disposition(&outcomes, 1).is_err());
+    let unknown = ItemDisposition::OutcomeUnknown {
+        action_id: "action-1".into(),
+        reconciliation_ref: "receipt-1".into(),
+    };
+    outcomes.insert(1, unknown.clone());
+    assert_eq!(batch_disposition(&outcomes, 1).unwrap(), unknown);
+}
+
 /// Exécute `unleash worker batch` (`ADR-26` : `/shard-context` -> `/item-commit` -> `/batch-report`, `AUD-UNL-011`).
 ///
 /// # Errors
@@ -849,6 +885,11 @@ pub async fn run_batch(
                         "clé item_index invalide dans item_outcomes_file : '{k}'"
                     ))
                 })?;
+                if k != idx.to_string() {
+                    return Err(CliError::InvalidArgument(String::from(
+                        "item_index doit être un entier décimal canonique",
+                    )));
+                }
                 mapped.insert(idx, v);
             }
             mapped
@@ -864,14 +905,7 @@ pub async fn run_batch(
             pod_uid: args.pod_uid.clone(),
             resume_after_index: args.resume_after_index,
         },
-        |item| {
-            outcomes_map
-                .get(&item.item_index)
-                .cloned()
-                .unwrap_or_else(|| ItemDisposition::Succeeded {
-                    result_sha256: item.payload_sha256.clone(),
-                })
-        },
+        |item| batch_disposition(&outcomes_map, item.item_index),
         current_unix_secs,
     )
     .await?;

@@ -99,11 +99,11 @@ def render(root):
     ]
     for name, milestone, objective, status in open_rows:
         output.extend(["", f"### {milestone} — {STATUS_LABELS[status]}", "", objective])
-        append_actions(output, name, files[name])
+        append_actions(output, name, files[name], goals)
     for name, title, status in other_goals:
         if status in OPEN:
             output.extend(["", f"### {title} — {STATUS_LABELS[status]}"])
-            append_actions(output, name, files[name])
+            append_actions(output, name, files[name], goals)
     output.extend(["", "## Travaux à venir", ""])
     for name, milestone, objective, status in rows:
         if status in UPCOMING:
@@ -134,8 +134,11 @@ def rebase_links(text, base):
     return LINK.sub(rebased, text)
 
 
-def append_actions(output, name, source):
-    output.extend(["", f"[Fiche](goals/{name}/goal.md) · [Journal](goals/{name}/journal.md)"])
+def append_actions(output, name, source, goals):
+    links = f"[Fiche](goals/{name}/goal.md)"
+    if (goals / name / "journal.md").is_file():
+        links += f" · [Journal](goals/{name}/journal.md)"
+    output.extend(["", links])
     actions = section(source, "Actions de clôture ouvertes")
     if actions:
         output.extend(["", rebase_links(actions, f"goals/{name}")])

@@ -80,7 +80,9 @@ required_group = "unleash-operator"
 5. **`oidc` (Keycloak)** : flux **Authorization Code + PKCE S256** complet porté par `unleash-web` (BFF) :
    - `GET /api/v1/auth/oidc/login` : génère `state`, `nonce`, `code_verifier` (stockés dans cookie chiffré/signé court ou état serveur borné) et redirige vers l’endpoint d’autorisation découvert via `.well-known/openid-configuration` (HTTPS vérifié `rustls`, CA custom supportée pour PKI interne).
    - `GET /api/v1/auth/oidc/callback` : échange le `code`, vérifie la signature JWT contre JWKS, `iss`, `aud`, `exp`, `nbf`, `nonce`, ainsi que `allowed_roles` / `allowed_subjects` (fail-closed si vide ou manquant quand configuré).
-   - Les jetons `access_token` / `id_token` / `refresh_token` ne quittent jamais le serveur `unleash-web` ; le navigateur reçoit uniquement un cookie de session opaque `HttpOnly; Secure; SameSite=Strict`.
+   - Après admission, un rôle lecteur standard ou de `read_only_roles` reste en lecture seule en présence de groupes et de rôles génériques. Pour un utilisateur cumulant plusieurs rôles, seul `unleash-operator` ou `unleash-admin` admis et non classé en lecture seule permet les mutations. Les contrôles d’autorisation du daemon restent applicables.
+   - Les jetons `access_token`, `id_token` et `refresh_token` restent sur le serveur `unleash-web`. Le navigateur reçoit un cookie de session `HttpOnly; Secure; SameSite=Strict`, opaque par défaut ou signé pour le partage entre réplicas.
+   - Le réplica qui importe une session signée respecte l’échéance d’origine et son propre plafond depuis l’émission. Un accès ne renouvelle que le délai d’inactivité. L’expiration locale entraîne un refus de réimportation dans la limite du cache de révocations. Le partage de la clé ne distribue ni les révocations ni les dates de dernière activité.
    - `POST /api/v1/auth/logout` : détruit la session côté serveur et propose/exécute la fin de session OIDC (`end_session_endpoint`) si disponible.
 
 ## 3. Contrat HTTP / SSE et pont `webBridge.ts`
@@ -88,7 +90,8 @@ required_group = "unleash-operator"
 ### Routes HTTP fermées (aucun proxy générique)
 - **Statique** : `GET /` et `GET /assets/*` servent le bundle embarqué ou vérifié `apps/gui-renderer/dist` avec CSP stricte et `X-Content-Type-Options: nosniff`.
 - **Auth & session** :
-  - `GET /api/v1/auth/status` : retourne `{ auth_mode, authenticated, actor_label, csrf_token, unauthenticated_remote_warning, remote_mode, secure_context_required_for_clipboard, capabilities: { secret_write_only, remote_oauth } }` (sans jamais exposer de secret). Endpoint de statut et de sonde sans cookie : répond `200` aux sondes de santé locales munies d’un en-tête `Host` valide sans jamais émettre de cookie de session hors contexte sécurisé (HTTPS ou loopback).
+  - `GET /api/v1/auth/status` retourne notamment `{ auth_mode, authenticated, actor_label, read_only, csrf_token, unauthenticated_remote_warning, remote_mode, secure_context_required_for_clipboard, capabilities: { secret_write_only, remote_oauth } }`. Les sondes de santé locales munies d’un en-tête `Host` valide reçoivent `200`. Le serveur émet un cookie de session uniquement sous HTTPS ou en loopback.
+  - Quand `read_only` est vrai, la barre de navigation indique la lecture seule et désactive la création de projet et d’espace de travail. Le pont Web n’envoie aucune commande et conserve les consultations. Le serveur vérifie les droits à chaque requête.
   - `POST /api/v1/auth/login` (modes `password` / `one_time_code`), `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback`, `POST /api/v1/auth/logout`.
 - **Opérations métier (les 200 opérations `PAR-*` uniquement)** :
   - `POST /api/v1/query/{operation}` : exécute une `OperationKind::Query` de la liste blanche (`GuiQueryInput` → `QueryResponse`).
@@ -101,6 +104,7 @@ required_group = "unleash-operator"
   - Content-Type `text/event-stream; charset=utf-8`, en-têtes `Cache-Control: no-cache, no-transform` et `X-Accel-Buffering: no` (désactivation du buffering Nginx/HAProxy).
   - Émet des événements JSON sérialisés `GuiStreamNotification` (`snapshot_loaded`, `events`, `disconnected`) avec `id: <stream_id>:<sequence>` et heartbeat commentaire (`: keepalive\n\n`) toutes les 15 s pour traverser les proxies sans coupure.
   - Reprise sur reconnexion via `EventCursor` et gestion complète de `ResyncRequired`.
+  - Dans un abonnement, ignorer un lot d’événements dont la séquence est inférieure à la dernière séquence acceptée du même flux. Le curseur JSON accepté détermine aussi `Last-Event-ID`. Un nouvel instantané peut réinitialiser cette position. Un autre abonnement démarre avec son propre curseur.
 - **Import de secret optionnel (désactivé par défaut)** :
   - Si `allow_web_secret_write_only = false` (défaut), l’endpoint n’est pas monté (`404`) et `webBridge.ts` laisse `completeNativeSecretImport = undefined`.
   - Si activé explicitement sous HTTPS + auth forte (`oidc` ou `password`), endpoint `POST /api/v1/secrets/import-write-only` lié à une session `BeginSecretImport` active, stockant directement dans le backend coffre/secrets de la sandbox sans jamais relire ni renvoyer la valeur (`Zeroizing`).

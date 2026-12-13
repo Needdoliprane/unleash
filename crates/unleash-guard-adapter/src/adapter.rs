@@ -841,9 +841,11 @@ impl HttpGuardAdapter {
             revocation_id,
             &self.config,
         )?;
+        let audit_deferred = parsed.is_audit_deferred();
         Ok(GuardRevocationReceipt {
             remote_ref: parsed.remote_ref,
             revoked_at_ms: TimestampMs::new(parsed.revoked_at_ms),
+            audit_deferred,
         })
     }
 
@@ -908,9 +910,11 @@ impl HttpGuardAdapter {
             &revocation_id,
             &self.config,
         )?;
+        let audit_deferred = parsed.is_audit_deferred();
         Ok(GuardRevocationReceipt {
             remote_ref: parsed.remote_ref,
             revoked_at_ms: TimestampMs::new(parsed.revoked_at_ms),
+            audit_deferred,
         })
     }
 

@@ -2055,6 +2055,7 @@ async fn t_v2_all_five_mission_kinds_and_v1_backward_compat_succeed() {
                     tool_calls: 1,
                     steps_completed: 2,
                     steps_total: 2,
+                    callback_operations_completed: 1,
                 }))
             },
             now_unix_secs,
@@ -2292,6 +2293,7 @@ async fn t_v2_artifacts_exceed_32kib_and_recover_idempotently_on_dropped_respons
                 tool_calls: 1,
                 steps_completed: 1,
                 steps_total: 1,
+                callback_operations_completed: 1,
             }))
         },
         now_unix_secs,
@@ -3882,6 +3884,7 @@ async fn t_v2_failed_local_run_never_reports_completed() {
                     tool_calls: 0,
                     steps_completed: 1,
                     steps_total: 1,
+                    callback_operations_completed: 1,
                 }))
             },
             now_unix_secs,
@@ -4379,6 +4382,26 @@ async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin
         serde_json::to_value(&shard_spec).unwrap(),
     );
 
+    // La reprise suppose un reçu C12 et le point de contrôle correspondant à l’item 0.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .committed_items
+        .insert(shard_id.to_string(), 0);
+    let checkpoint = state_dir
+        .path()
+        .join(format!("shard-cb-{mission_id}-{shard_id}.json"));
+    std::fs::write(
+        &checkpoint,
+        serde_json::to_vec(&json!({
+            "last_committed_index": 0,
+            "breaker": {"executed_samples": 1, "hard_failures": 0, "tripped": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checkpoint, PermissionsExt::from_mode(0o600)).unwrap();
     let batch_out = run_worker_batch_shard(
         &cfg_ext,
         WorkerBatchOptions {
@@ -4386,8 +4409,10 @@ async fn t_aud_unl_009_and_011_wired_llm_relay_and_batch_shard_and_piste5_origin
             pod_uid: Some(String::from("pod-batch-0001")),
             resume_after_index: Some(0),
         },
-        |item| ItemDisposition::Succeeded {
-            result_sha256: item.payload_sha256.clone(),
+        |item| {
+            Ok(ItemDisposition::Succeeded {
+                result_sha256: item.payload_sha256.clone(),
+            })
         },
         now_unix_secs,
     )

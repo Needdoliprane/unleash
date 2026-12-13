@@ -90,11 +90,11 @@ pub use v2::{
     MAX_EVENT_KEY_BYTES, MAX_ITEM_COMMIT_REQUEST_BYTES, MAX_SHARD_CONTEXT_REQUEST_BYTES,
     MAX_SHARD_RESPONSE_BYTES, SCHEMA_BATCH_REPORT_RECEIPT_V2, SCHEMA_BATCH_REPORT_REQUEST_V2,
     SCHEMA_BATCH_SHARD_V2, SCHEMA_ITEM_COMMIT_RECEIPT_V2, SCHEMA_ITEM_COMMIT_REQUEST_V2,
-    SCHEMA_SHARD_CONTEXT_REQUEST_V2, SCHEMA_SHARD_CONTEXT_V2, WorkerBatchReportReceipt,
-    WorkerBatchReportRequest, WorkerItemCommitReceipt, WorkerItemCommitRequest,
-    WorkerShardContextRequest, WorkerShardContextResponse, decode_batch_report_receipt_strict,
-    decode_item_commit_receipt_strict, decode_shard_context_strict, execute_batch_shard,
-    execute_batch_shard_with_state,
+    SCHEMA_SHARD_CONTEXT_REQUEST_V2, SCHEMA_SHARD_CONTEXT_V2, ShardCircuitBreakerResumeState,
+    WorkerBatchReportReceipt, WorkerBatchReportRequest, WorkerItemCommitReceipt,
+    WorkerItemCommitRequest, WorkerShardContextRequest, WorkerShardContextResponse,
+    decode_batch_report_receipt_strict, decode_item_commit_receipt_strict,
+    decode_shard_context_strict, execute_batch_shard, execute_batch_shard_with_state,
 };
 pub use wire::{
     AifmErrorCode, AppliedWorkflowReport, ERR_ACKNOWLEDGEMENT_CONFLICT, ERR_REVIEW_REPORT_CONFLICT,

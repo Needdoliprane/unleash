@@ -207,7 +207,12 @@ async fn drain(fixture: &mut LiveFixture) {
     let deadline = Instant::now() + DEADLINE;
     loop {
         if let Some(status) = fixture.daemon.child.try_wait().unwrap() {
-            assert!(status.success());
+            // REQ-CORE-007: a surviving detached PTY yields StopOutcome::Partial,
+            // so unleashd exits cleanly with non-zero status (not killed by signal).
+            assert!(
+                status.code().is_some(),
+                "the successor writer must exit cleanly (not via signal): {status:?}"
+            );
             break;
         }
         assert!(

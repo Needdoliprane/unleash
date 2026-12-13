@@ -439,17 +439,13 @@ pub(crate) fn ensure_monotonic_snapshot(
             ),
         });
     }
-    let cand_pos = (candidate.daemon_epoch, candidate.last_event_sequence);
-    let prev_pos = (existing.daemon_epoch, existing.last_event_sequence);
-    let stale = if allow_equal {
-        cand_pos < prev_pos
-    } else {
-        cand_pos <= prev_pos
-    };
-    if stale {
+    if candidate.daemon_epoch < existing.daemon_epoch
+        || candidate.last_event_sequence < existing.last_event_sequence
+        || (!allow_equal && candidate == existing)
+    {
         return Err(StoreError::StaleFence {
             message: format!(
-                "instantané non monotone refusé : candidat (epoch={}, seq={}) <= publié (epoch={}, seq={})",
+                "instantané non monotone refusé : candidat (epoch={}, seq={}), publié (epoch={}, seq={})",
                 candidate.daemon_epoch,
                 candidate.last_event_sequence,
                 existing.daemon_epoch,
@@ -1312,6 +1308,29 @@ pub(crate) fn validate_backup_dir(
         integrity_check_ok,
         foreign_key_violations,
     })
+}
+
+pub(crate) fn hydrate_snapshot_file(
+    local: &StoreConfig,
+    src: &Path,
+    dst: &Path,
+) -> Result<(), StoreError> {
+    if dst.try_exists()? {
+        if !fs::symlink_metadata(dst)?.is_file() || file_digest(dst)? != file_digest(src)? {
+            return Err(StoreError::RestoreIncomplete(
+                "fichier local divergent".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let dir = dst
+        .parent()
+        .ok_or_else(|| StoreError::RestoreIncomplete("destination invalide".into()))?;
+    let stage = StagingFileGuard::snapshot(local, dir)?;
+    stage.copy_from(src)?;
+    // Publier sans écraser un fichier apparu pendant la copie.
+    fs::hard_link(&stage.path, dst)?;
+    Ok(())
 }
 
 struct StagingFileGuard {

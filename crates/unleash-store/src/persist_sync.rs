@@ -228,7 +228,7 @@ pub fn sync_live_snapshot(
         let src_artifacts = local_data_root.join("artifacts");
         if src_artifacts.is_dir() {
             let dst_artifacts = generation_dir.join("artifacts");
-            copy_dir_durable(&src_artifacts, &dst_artifacts)?;
+            copy_dir_durable(&src_artifacts, &dst_artifacts, copy_file_durable)?;
         }
 
         let mut rejections = Vec::new();
@@ -236,15 +236,18 @@ pub fn sync_live_snapshot(
         if !rejections.is_empty() {
             return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
         }
-        if let Some(dir) = &current
-            && generation_digest(dir)?.is_none()
+        if current
+            .as_deref()
+            .map(generation_digest)
+            .transpose()?
+            .flatten()
+            .is_none()
         {
-            // Après un repli, comparer au même snapshot intègre que l’hydratation.
-            current = scan_persist_inventory(persist_root)?
-                .generations_newest_first
-                .into_iter()
-                .find(|path| verify_generation_dir(path).is_ok());
-            if current.is_none() {
+            let mut candidates = scan_persist_inventory(persist_root)?.generations_newest_first;
+            candidates.retain(|path| path != &generation_dir);
+            let previous_required = current.is_some() || !candidates.is_empty();
+            current = fallback_generation(candidates, &mut rejections)?.map(|(path, _)| path);
+            if previous_required && current.is_none() {
                 return Err(StoreError::RestoreIncomplete(
                     "aucune génération valide".into(),
                 ));
@@ -303,7 +306,7 @@ pub fn sync_live_snapshot(
 ///   [`HydrationOutcome::FreshEmpty`].
 /// - Sinon, tente dans l'ordre :
 ///   1. la cible du lien atomique `current` (vérifiée par `COMPLETE.json` + `SHA-256` + `integrity_check`),
-///   2. la génération `gen-*` complète la plus récente,
+///   2. la génération `gen-*` complète à la position de ledger la plus avancée,
 ///   3. le répertoire historique `data/` (migration transparente),
 ///   4. le répertoire orphelin `data.old.*` ou `data.next.*` le plus récent dont la base passe `integrity_check`.
 /// - Si des artefacts existent sur `persist_root` mais qu'aucun n'est intègre, échoue **fail-closed**
@@ -349,22 +352,17 @@ pub fn hydrate_from_persist_root(
         }
     }
 
-    // 2. Générations `gen-*` complètes triées de la plus récente à la plus ancienne.
-    for gen_dir in &inventory.generations_newest_first {
-        match verify_generation_dir(gen_dir) {
-            Ok(db_sha256) => {
-                restore_dir_into_local(gen_dir, local_data_root, false)?;
-                verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
-                return Ok(HydrationOutcome::Restored {
-                    source_dir: gen_dir.clone(),
-                    source_kind: HydrationSourceKind::CompleteGenerationFallback,
-                    db_sha256,
-                });
-            }
-            Err(reason) => {
-                rejection_reasons.push(format!("generation ({}): {reason}", gen_dir.display()));
-            }
-        }
+    // 2. Même référence qu’à la publication, même si les horloges divergent.
+    if let Some((source_dir, db_sha256)) =
+        fallback_generation(inventory.generations_newest_first, &mut rejection_reasons)?
+    {
+        restore_dir_into_local(&source_dir, local_data_root, false)?;
+        verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
+        return Ok(HydrationOutcome::Restored {
+            source_dir,
+            source_kind: HydrationSourceKind::CompleteGenerationFallback,
+            db_sha256,
+        });
     }
 
     // 3. Répertoire historique `data/`.
@@ -555,6 +553,37 @@ fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
     Ok(digest)
 }
 
+fn fallback_generation(
+    candidates: Vec<PathBuf>,
+    rejections: &mut Vec<String>,
+) -> Result<Option<(PathBuf, String)>, StoreError> {
+    let mut best = None;
+    let mut position = None;
+    for path in candidates {
+        let digest = match verify_generation_dir(&path) {
+            Ok(digest) => digest,
+            Err(reason) => {
+                rejections.push(format!("generation ({}): {reason}", path.display()));
+                continue;
+            }
+        };
+        let next = ledger_position(&path.join(AUTHORITY_DB_FILENAME))?;
+        match (&position, &next) {
+            (Some(old), Some(new)) => {
+                if crate::backup::ensure_monotonic_snapshot(new, old, true).is_ok() {
+                    continue;
+                }
+                crate::backup::ensure_monotonic_snapshot(old, new, false)?;
+            }
+            (_, None) if best.is_some() => continue,
+            _ => {}
+        }
+        best = Some((path, digest));
+        position = next;
+    }
+    Ok(best)
+}
+
 fn verify_legacy_dir(dir: &Path) -> Result<String, String> {
     let db_path = dir.join(AUTHORITY_DB_FILENAME);
     if !db_path.is_file() {
@@ -654,24 +683,27 @@ fn restore_dir_into_local(
     local_data_root: &Path,
     copy_wal_sidecars: bool,
 ) -> Result<(), StoreError> {
-    // Nettoie tout reliquat SQLite WAL/SHM avant restauration propre.
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let p = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
-        if p.exists() {
-            fs::remove_file(&p)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => return Err(StoreError::RestoreIncomplete("ledger local actif".into())),
         }
     }
 
     let src_db = src_dir.join(AUTHORITY_DB_FILENAME);
     let dst_db = local_data_root.join(AUTHORITY_DB_FILENAME);
-    copy_file_durable(&src_db, &dst_db, 0o600)?;
+    let config = crate::StoreConfig::new(local_data_root);
+    let install = |src: &Path, dst: &Path| crate::backup::hydrate_snapshot_file(&config, src, dst);
+    install(&src_db, &dst_db)?;
 
     if copy_wal_sidecars {
         for suffix in ["-wal", "-shm"] {
             let sidecar_src = src_dir.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
             if sidecar_src.is_file() {
                 let sidecar_dst = local_data_root.join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
-                copy_file_durable(&sidecar_src, &sidecar_dst, 0o600)?;
+                install(&sidecar_src, &sidecar_dst)?;
             }
         }
     }
@@ -679,10 +711,7 @@ fn restore_dir_into_local(
     let src_artifacts = src_dir.join("artifacts");
     let dst_artifacts = local_data_root.join("artifacts");
     if src_artifacts.is_dir() {
-        if dst_artifacts.exists() {
-            fs::remove_dir_all(&dst_artifacts)?;
-        }
-        copy_dir_durable(&src_artifacts, &dst_artifacts)?;
+        copy_dir_durable(&src_artifacts, &dst_artifacts, install)?;
     } else {
         fs::create_dir_all(&dst_artifacts)?;
     }
@@ -798,8 +827,17 @@ fn prune_old_generations(
     Ok(pruned)
 }
 
-fn copy_dir_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
+fn copy_dir_durable(
+    src: &Path,
+    dst: &Path,
+    install: impl Fn(&Path, &Path) -> Result<(), StoreError> + Copy,
+) -> Result<(), StoreError> {
     fs::create_dir_all(dst)?;
+    if !fs::symlink_metadata(dst)?.is_dir() {
+        return Err(StoreError::RestoreIncomplete(
+            "répertoire local divergent".into(),
+        ));
+    }
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
         let file_type = entry.file_type()?;
@@ -809,18 +847,18 @@ fn copy_dir_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
             continue;
         }
         if file_type.is_dir() {
-            copy_dir_durable(&src_child, &dst_child)?;
+            copy_dir_durable(&src_child, &dst_child, install)?;
         } else if file_type.is_file() {
-            copy_file_durable(&src_child, &dst_child, 0o600)?;
+            install(&src_child, &dst_child)?;
         }
     }
     sync_dir(dst)?;
     Ok(())
 }
 
-fn copy_file_durable(src: &Path, dst: &Path, mode: u32) -> Result<(), StoreError> {
+fn copy_file_durable(src: &Path, dst: &Path) -> Result<(), StoreError> {
     fs::copy(src, dst)?;
-    set_path_permissions(dst, mode)?;
+    set_path_permissions(dst, 0o600)?;
     let file = File::open(dst)?;
     file.sync_all()?;
     Ok(())
@@ -917,6 +955,11 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
     db.execute_batch("UPDATE events SET sequence=19").unwrap();
     assert!(publish().is_err());
     assert_eq!(current(), first);
+    // T-F002-010 : un redémarrage ne justifie pas la perte d’un événement publié.
+    db.execute_batch("UPDATE daemon_state SET daemon_epoch=4")
+        .unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
+    assert_eq!(current(), first);
     db.execute_batch("UPDATE daemon_state SET daemon_epoch=2;UPDATE events SET sequence=21")
         .unwrap();
     assert!(publish().is_err());
@@ -938,6 +981,82 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
         sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
         verify_generation_dir(&dest.path().join(current())).unwrap();
     }
+}
+
+#[test]
+fn t_f002_m37_missing_pointer_keeps_highest_verified_ledger() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let db = Connection::open(source.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+        INSERT INTO daemon_state VALUES(1,'authority','stream',3);
+        CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
+    )
+    .unwrap();
+    let publish = || sync_live_snapshot(source.path(), dest.path(), 3);
+    let first = publish().unwrap();
+    let pointer = dest.path().join(CURRENT_LINK_NAME);
+    fs::remove_file(&pointer).unwrap();
+    db.execute_batch("UPDATE events SET sequence=19").unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
+    assert!(fs::symlink_metadata(&pointer).is_err());
+    db.execute_batch("UPDATE events SET sequence=21").unwrap();
+    let second = publish().unwrap();
+    fs::remove_file(&pointer).unwrap();
+    // Horloge du premier éditeur en avance sur celle du suivant.
+    let future = dest.path().join("gen-999999999999999-1-000001");
+    fs::rename(first.generation_dir, future).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        hydrate_from_persist_root(dest.path(), local.path()).unwrap(),
+        HydrationOutcome::Restored { source_dir, .. } if source_dir == second.generation_dir
+    ));
+    db.execute_batch("UPDATE events SET sequence=20").unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
+}
+
+// T-F002-010 / T-F018-007 : l’init peut être relancé sur un disque déjà utilisé.
+#[test]
+fn t_f002_m37_hydration_preserves_local_progress_and_sidecars() {
+    let source = tempfile::tempdir().unwrap();
+    fs::create_dir(source.path().join("artifacts")).unwrap();
+    fs::write(source.path().join("artifacts/shared"), b"published").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    Connection::open(source.path().join(AUTHORITY_DB_FILENAME))
+        .unwrap()
+        .execute_batch("CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);")
+        .unwrap();
+    sync_live_snapshot(source.path(), dest.path(), 3).unwrap();
+    let hydrate = || hydrate_from_persist_root(dest.path(), local.path());
+    hydrate().unwrap();
+    let extra = local.path().join("artifacts/unique");
+    fs::write(&extra, b"local").unwrap();
+    hydrate().unwrap();
+    assert_eq!(fs::read(extra).unwrap(), b"local");
+    let shared = local.path().join("artifacts/shared");
+    fs::write(&shared, b"changed").unwrap();
+    assert!(hydrate().is_err());
+    assert_eq!(fs::read(&shared).unwrap(), b"changed");
+    fs::write(shared, b"published").unwrap();
+    let db = local.path().join(AUTHORITY_DB_FILENAME);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = local
+            .path()
+            .join(format!("{AUTHORITY_DB_FILENAME}{suffix}"));
+        fs::write(&sidecar, b"in-flight").unwrap();
+        assert!(hydrate().is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"in-flight");
+        fs::remove_file(sidecar).unwrap();
+    }
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("INSERT INTO events VALUES(21)")
+        .unwrap();
+    let before = hash_file(&db).unwrap();
+    assert!(hydrate().is_err());
+    assert_eq!(hash_file(&db).unwrap(), before);
 }
 
 #[test]

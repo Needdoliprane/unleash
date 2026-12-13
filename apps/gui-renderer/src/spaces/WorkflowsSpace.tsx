@@ -11,6 +11,7 @@ import { WorkflowCreationWizard } from "../components/wizards/WorkflowCreationWi
 import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
 import { ProjectContext } from "../ipc/projectContext";
 import { NavigationTargetContext } from "../ipc/navigationTarget";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { CommandReceipt, TimelineEventItem, TransportAdapter } from "../ipc/types";
 import { AutomationsSpace } from "./lazySpaces";
 import { WorkflowDraftsSection } from "./WorkflowDraftsSection";
@@ -54,6 +55,8 @@ export function WorkflowsSpace({
   wizardRequest?: number;
 }) {
   const headingId = useId();
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [subView, setSubView] = useState<WorkflowView>(initialIntent ? "drafts" : initialView);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [createdDraft, setCreatedDraft] = useState<{
@@ -113,15 +116,18 @@ export function WorkflowsSpace({
             <Button
               className="control-button control-button-primary"
               data-testid="workflow-wizard-open"
+              isDisabled={readOnlySession}
               onPress={() => {
-                setWizardOpen(true);
+                if (!readOnlySession) setWizardOpen(true);
               }}
             >
               <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />
               <span>Nouveau workflow guidé</span>
             </Button>
           </div>
-          <WorkflowStartChoices onIntent={describe} onTemplate={templates} />
+          {!readOnlySession ? (
+            <WorkflowStartChoices onIntent={describe} onTemplate={templates} />
+          ) : null}
         </div>
       ) : (
         <div className="panel-header">
@@ -131,8 +137,9 @@ export function WorkflowsSpace({
           <Button
             className="control-button control-button-primary"
             data-testid="workflow-wizard-open"
+            isDisabled={readOnlySession}
             onPress={() => {
-              setWizardOpen(true);
+              if (!readOnlySession) setWizardOpen(true);
             }}
           >
             <Sparkles size={15} strokeWidth={1.85} aria-hidden="true" />

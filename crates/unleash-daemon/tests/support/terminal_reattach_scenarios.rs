@@ -336,7 +336,11 @@ mod renewal_scenarios {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(status) = fixture.daemon.child.try_wait().unwrap() {
-                assert!(status.success(), "the daemon must finish the actual drain");
+                // REQ-CORE-007: surviving detached PTY yields StopOutcome::Partial (clean non-zero exit).
+                assert!(
+                    status.code().is_some(),
+                    "the daemon must finish the actual drain cleanly (not via signal): {status:?}"
+                );
                 break;
             }
             assert!(

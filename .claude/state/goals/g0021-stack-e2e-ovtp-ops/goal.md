@@ -22,10 +22,10 @@ Jalon : Post-M7 E2E & intégration `ovtp-ops` (`ADR-25`, `ADR-27`) — Features 
 
 Objectif atteint et prouvé (`2026-12-07T22:02:00+01:00`) :
 
-- **Gouvernance permanente** : `.claude/rules/handoff-traceability.md`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` et [`HANDOFF.md`](../../../HANDOFF.md) ancrés et validés.
+- **Gouvernance permanente** : `.claude/rules/handoff-traceability.md`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` et [`HANDOFF.md`](../../../../HANDOFF.md) ancrés et validés.
 - **Sécurité dépendances (`814150f1`)** : `serde_json` `1.0.154` → `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`), `cargo deny check` → PASS, SBOM à jour (`generate_sbom.py --check` → PASS).
 - **2 défauts réels corrigés avec non-régression (`23e488da`)** :
   1. `crates/unleash-platform/src/peer_cred.rs` : `SO_PEERCRED` Linux accepte désormais `ucred.pid == 0` à travers des PID namespaces de conteneurs distincts (`pid: None`) tout en vérifiant strictement `uid`/`gid` authentifiés par le noyau (débloque les déploiements sidecar Docker/K8s `unleash-web` ↔ `unleashd`).
   2. `crates/unleash-web/src/server.rs` : `post_logout_redirect_uri` inclut le `/` final canonique aligné avec Keycloak 26.8.2 (`ovtp-ops`).
 - **Stack reproductible `ovtp-ops` (`e214ac43`)** : `deploy/web/{unleash-web.ovtp-ops.example.toml,nginx-ovtp-ops.conf,compose.ovtp-ops.yaml,README.md}` + `tools/e2e/{stage_ovtp_ops_stack.py,run_ovtp_ops_e2e.py,run_business_and_modes_e2e.py}`. Stack active et saine (`unleashd` `network_mode=none` + `unleash-web` + `unleash-proxy` sur `127.0.0.1:17432`), zéro écriture dans `/Volumes/personal_folder/ovtp-ops`.
-- **Preuves complètes** : `ovtp-ops/scripts/verify.py` (**10/10 PASS**), `E2E-01`..`E2E-09` (**9/9 PASS**), `E2E-10`..`E2E-13` (**4/4 PASS**), workspace Linux (`fmt`, `clippy -D warnings`, **314 suites / 2 311 passed / 0 failed / 103 ignored**, `RUSTDOCFLAGS="-D warnings" cargo doc` 25 crates), frontend (`format:check`, `typecheck`, `lint`, `test`, `build`), Python `unittest` (37 tests OK). Voir [`HANDOFF.md`](../../../HANDOFF.md) et le [journal](journal.md).
+- **Preuves complètes** : `ovtp-ops/scripts/verify.py` (**10/10 PASS**), `E2E-01`..`E2E-09` (**9/9 PASS**), `E2E-10`..`E2E-13` (**4/4 PASS**), workspace Linux (`fmt`, `clippy -D warnings`, **314 suites / 2 311 passed / 0 failed / 103 ignored**, `RUSTDOCFLAGS="-D warnings" cargo doc` 25 crates), frontend (`format:check`, `typecheck`, `lint`, `test`, `build`), Python `unittest` (37 tests OK). Voir [`HANDOFF.md`](../../../../HANDOFF.md) et le [journal](journal.md).

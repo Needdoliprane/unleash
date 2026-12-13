@@ -11,6 +11,7 @@ import { CapacityGaugeChart } from "../components/charts/CapacityGaugeChart";
 import { OverviewActivityChart } from "../components/charts/OverviewActivityChart";
 import type { GuidedResumeTarget } from "../components/workflows/guidedSetupViews";
 import { navigationTargetFromEvent, type NavigationTarget } from "../ipc/navigationTarget";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import { decodeDaemonOverview } from "../ipc/connectedProjections";
 import {
   isProfileDetailQualified,
@@ -75,6 +76,8 @@ export function OverviewSpace({
   onCreateAgent?: (level?: AgentNode["level"]) => void;
 }) {
   const headingId = useId();
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const [attempt, setAttempt] = useState(0);
   const [loadedExplicitly, setLoadedExplicitly] = useState(false);
   const [showGuidedSetup, setShowGuidedSetup] = useState(false);
@@ -364,8 +367,11 @@ export function OverviewSpace({
               </div>
               <Button
                 className="control-button"
+                isDisabled={readOnlySession}
                 onPress={() => {
-                  setInternalFocusReq({ target: "create_project", nonce: Date.now() });
+                  if (!readOnlySession) {
+                    setInternalFocusReq({ target: "create_project", nonce: Date.now() });
+                  }
                 }}
               >
                 Créer un projet

@@ -77,14 +77,26 @@ Après un résultat connu du proxy, le journal conserve l’événement final et
 
 `resume_after_index` désigne un élément du shard reçu. Dès le décodage, un index supérieur ou égal à sa longueur est refusé.
 
+Avec `worker batch` ou `worker run --shard-id`, fournissez `--item-outcomes-file` pour les items à exécuter. Ce fichier JSON utilise les index décimaux sans zéro initial comme clés. Une disposition `succeeded` doit fournir le `result_sha256` calculé sur la sortie réelle. Un résultat absent suspend le lot avant le commit de cet item et avant le rapport final. Réconciliez les reçus du préfixe et les résultats manquants avant la reprise. Un item déjà acquitté ou ignoré par le coupe-circuit ne demande aucune entrée.
+
+Le worker reprend après le dernier élément confirmé par C12. Si `--resume-after-index` dépasse ce curseur ou si C12 n’a encore rien confirmé, une avance locale suspend la reprise avant tout appel à l’exécuteur. Réconciliez les reçus avec C12 avant de relancer le shard.
+
 Pour une page CDR, `X-AIFM-Receipt-SHA256` couvre la réponse JSON. Le manifeste engage séparément les octets PNG décodés. Les deux contrôles doivent réussir.
 
 La réponse `shard-context` doit contenir `resume_after_index`. C12 indique explicitement `null` pour une première exécution. Si le champ manque, le worker refuse le contexte avant de traiter le lot.
 
+Le rapport couvre les index consécutifs qui suivent le dernier reçu initial. Les éléments ignorés par le coupe-circuit sont acquittés et comptés séparément. Si tous les éléments ont déjà été acquittés, les cinq compteurs du rapport valent zéro et la liste est vide. C12 contrôle le premier index, la taille et la correspondance avec les événements du shard.
+
 Si C12 acquitte un élément mais signale un curseur plus avancé, le worker séquentiel arrête la passe avant l’élément suivant et le rapport final. Réconciliez l’élément déjà invoqué et le curseur côté C12 avant toute reprise.
+
+Conservez le point de contrôle privé du shard sur un stockage durable accessible au worker de remplacement. Le curseur doit correspondre au dernier reçu C12 et les compteurs doivent couvrir les éléments exécutés. En cas de perte du fichier, de désaccord ou de panne après acquittement, la reprise reste suspendue jusqu’à réconciliation. Le curseur seul ne permet pas de reconstituer les échecs.
 
 Si C12 a reçu l’événement final mais que sa confirmation locale échoue, la reprise sur le même journal réémet cet événement avec le même identifiant. Une fois la confirmation enregistrée, une nouvelle ouverture ne publie rien.
 
-Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Un autre Pod sans ce fichier ne peut pas retrouver les compteurs à partir du seul curseur.
+Après chaque reçu C12 conforme, le worker enregistre les compteurs du coupe-circuit par écriture atomique locale. Si l’écriture échoue, il s’arrête avant l’élément suivant et le rapport final. C12 a déjà acquitté l’élément. Réconciliez le curseur et les compteurs avant reprise. Lorsque C12 fournit le champ optionnel `circuit_breaker_state` (`last_committed_index`, `executed_samples`, `hard_failures`, `tripped`) dans `shard-context`, un Pod de remplacement sans fichier local peut reprendre en toute sécurité dès que cet état est cohérent avec `resume_after_index` (et non contradictoire avec un fichier local résiduel).
+
+Pour les callbacks CLI `unleash worker run` (`--llm-relay-prompt`, `--artifact-file`, `--step-action-file`), les compteurs `steps_completed` / `steps_total` publiés sur `RUN_COMPLETED` reflètent exactement les actions/étapes DAG observées via `GetRun`, tandis que `callback_operations_completed` comptabilise séparément l’opération callback worker.
+
+Lors d’une révocation `GuardPort v1` (`POST /v1/revocations` ou `GET /v1/revocations/{revocation_id}`), Unleash accepte le champ optionnel signé `"audit": "unavailable"` (en excluant strictement `null`, toute autre valeur et tout champ inconnu), vérifie la signature HMAC-SHA256 sur cette projection et signale l’audit différé via `audit_deferred` / incident `guard_revocation_audit_deferred`.
 
 Pour reprendre une simulation de shard avec ses compteurs, passez l’état conservé à `execute_batch_shard_with_state`. La variante `execute_batch_shard` repart avec des compteurs nuls. Le test `adr26_m16_reopened_breaker_matches_uninterrupted_shard` compare le suffixe et l’état final après dix points de reprise locale.

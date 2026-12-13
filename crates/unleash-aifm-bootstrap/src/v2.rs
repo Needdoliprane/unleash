@@ -482,6 +482,20 @@ impl WorkerShardContextRequest {
     }
 }
 
+/// État durable du coupe-circuit ADR-26 retourné par C12 pour relève inter-Pods (`HYP-UNL-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardCircuitBreakerResumeState {
+    /// Dernier `item_index` inclus dans cet état (aligné sur `resume_after_index`).
+    pub last_committed_index: u32,
+    /// Nombre d'items réellement exécutés (hors `SkippedCircuitOpen`).
+    pub executed_samples: u32,
+    /// Nombre d'échecs durs comptabilisés dans la fenêtre du coupe-circuit.
+    pub hard_failures: u32,
+    /// Indique si le coupe-circuit était déjà ouvert avant la perte du Pod.
+    pub tripped: bool,
+}
+
 /// Réponse fermée retournée par `POST /internal/v1/worker-missions/shard-context` (`ADR 0012`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -496,6 +510,9 @@ pub struct WorkerShardContextResponse {
     /// Dernier `item_index` déjà commité avant reprise (`None` si aucun).
     #[serde(deserialize_with = "Option::deserialize")]
     pub resume_after_index: Option<u32>,
+    /// État durable optionnel du coupe-circuit ADR-26 fourni par C12 pour relève sans fichier local (`HYP-UNL-014`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_state: Option<ShardCircuitBreakerResumeState>,
 }
 
 /// Requête fermée pour `POST /internal/v1/worker-missions/item-commit` (`ADR 0012` / `AIFM-033`).
@@ -619,11 +636,52 @@ pub struct BatchShardReport {
     pub skipped_circuit_open_count: u32,
     /// Indique si le circuit-breaker s'est ouvert pendant le shard.
     pub circuit_breaker_tripped: bool,
-    /// Dernier `item_index` ayant produit une issue exécutée (`None` si aucun).
+    /// Dernier index acquitté, y compris les dispositions `skipped_circuit_open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_committed_index: Option<u32>,
     /// Détail ordonné de chaque item évalué ou ignoré.
     pub items: Vec<BatchItemOutcome>,
+}
+
+impl BatchShardReport {
+    fn validate_coverage(&self) -> Result<(), BootstrapError> {
+        let mut next = self.items.first().map_or(0, |item| item.item_index);
+        let mut counts = [0_u32; 5];
+        for item in &self.items {
+            item.validate()?;
+            if item.item_index != next {
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: "suite d’index de rapport discontinue".into(),
+                });
+            }
+            next += 1;
+            match item.disposition {
+                ItemDisposition::Succeeded { .. } => counts[0] += 1,
+                ItemDisposition::RetryableError { .. } => counts[1] += 1,
+                ItemDisposition::FailedDlq { .. } => counts[2] += 1,
+                ItemDisposition::OutcomeUnknown { .. } => counts[3] += 1,
+                ItemDisposition::SkippedCircuitOpen => counts[4] += 1,
+            }
+        }
+        if self
+            .items
+            .last()
+            .is_some_and(|item| Some(item.item_index) != self.last_committed_index)
+            || counts
+                != [
+                    self.succeeded_count,
+                    self.retryable_count,
+                    self.failed_dlq_count,
+                    self.outcome_unknown_count,
+                    self.skipped_circuit_open_count,
+                ]
+        {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: "curseur ou compteurs incohérents avec les dispositions du rapport".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Requête fermée pour `POST /internal/v1/worker-missions/batch-report` (`ADR-26`).
@@ -693,16 +751,7 @@ impl WorkerBatchReportRequest {
                 ),
             });
         }
-        if self.report.succeeded_count > MAX_BATCH_SHARD_ITEMS
-            || self.report.retryable_count > MAX_BATCH_SHARD_ITEMS
-            || self.report.failed_dlq_count > MAX_BATCH_SHARD_ITEMS
-            || self.report.outcome_unknown_count > MAX_BATCH_SHARD_ITEMS
-            || self.report.skipped_circuit_open_count > MAX_BATCH_SHARD_ITEMS
-        {
-            return Err(BootstrapError::IntegrityViolation {
-                reason: String::from("compteur de report hors bornes (<= 1000)"),
-            });
-        }
+        self.report.validate_coverage()?;
         if let Some(last_idx) = self.report.last_committed_index
             && last_idx >= MAX_BATCH_SHARD_ITEMS
         {
@@ -711,9 +760,6 @@ impl WorkerBatchReportRequest {
                     "report.last_committed_index hors bornes ({last_idx} >= {MAX_BATCH_SHARD_ITEMS})"
                 ),
             });
-        }
-        for item in &self.report.items {
-            item.validate()?;
         }
         parse_prefixed_sha256(&self.report_sha256).map_err(|reason| {
             BootstrapError::IntegrityViolation {
@@ -908,7 +954,6 @@ where
             ItemDisposition::SkippedCircuitOpen
         } else {
             let disp = executor(item);
-            last_committed_index = Some(item.item_index);
             match &disp {
                 ItemDisposition::Succeeded { .. } => {
                     succeeded_count = succeeded_count.saturating_add(1);
@@ -930,6 +975,7 @@ where
             disp
         };
 
+        last_committed_index = Some(item.item_index);
         outcomes.push(BatchItemOutcome {
             item_index: item.item_index,
             event_id: item.trigger.event_id.clone(),
@@ -1137,6 +1183,49 @@ mod tests {
     }
 
     #[test]
+    fn adr26_m37_report_matches_covered_suffix_and_counters() {
+        let run = |cursor| {
+            execute_batch_shard(
+                &make_micro_batch_spec(3),
+                TEST_MISSION_ID,
+                TEST_ATTEMPT_ID,
+                cursor,
+                |_| ItemDisposition::Succeeded {
+                    result_sha256: prefixed_sha256(b"result"),
+                },
+                || 1_796_590_300,
+            )
+            .unwrap()
+        };
+        let validate = |report| {
+            WorkerBatchReportRequest::from_report(report)
+                .unwrap()
+                .validate()
+        };
+        assert!(make_micro_batch_spec(0).validate().is_err());
+        for (cursor, size) in [(None, 3), (Some(0), 2), (Some(1), 1), (Some(2), 0)] {
+            let report = run(cursor);
+            assert_eq!(report.items.len(), size);
+            assert_eq!(report.last_committed_index, Some(2));
+            validate(report).unwrap();
+        }
+        let mut wrong = run(None);
+        wrong.succeeded_count -= 1;
+        wrong.retryable_count += 1;
+        assert!(validate(wrong).is_err());
+        let mut duplicate = run(Some(0));
+        duplicate.items.last_mut().unwrap().item_index = 1;
+        assert!(validate(duplicate).is_err());
+        let mut gap = run(None);
+        gap.items.remove(1);
+        gap.succeeded_count -= 1;
+        assert!(validate(gap).is_err());
+        let mut behind = run(Some(1));
+        behind.last_committed_index = Some(1);
+        assert!(validate(behind).is_err());
+    }
+
+    #[test]
     fn adr26_per_event_profile_rejects_multiple_items() {
         let mut spec = make_micro_batch_spec(2);
         spec.execution_profile = ExecutionProfile::PerEvent;
@@ -1241,7 +1330,12 @@ mod tests {
         assert_eq!(report.failed_dlq_count, 2);
         assert_eq!(report.succeeded_count, 8);
         assert_eq!(report.skipped_circuit_open_count, 40);
-        assert_eq!(report.last_committed_index, Some(9));
+        // C12 enregistre aussi les dispositions skipped_circuit_open.
+        assert_eq!(report.last_committed_index, Some(49));
+        WorkerBatchReportRequest::from_report(report.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
         assert!(matches!(
             report.items.get(10).map(|item| &item.disposition),
             Some(ItemDisposition::SkippedCircuitOpen)

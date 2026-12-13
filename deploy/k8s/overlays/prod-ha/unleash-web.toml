@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# Configuration HA-Active (replicas: 2) pour unleash-web derrière Traefik TLS.
-# Les sessions OIDC utilisent la clé partagée HMAC-SHA256 montée en 0400 RAM tmpfs.
+# Configuration HA-Active (replicas: 3, PDB minAvailable: 2) pour unleash-web derrière Traefik TLS.
+# Les sessions OIDC utilisent la clé partagée HMAC-SHA256 montée en 0400 RAM tmpfs
+# et le registre partagé des identifiants de sessions révoquées (HYP-UNL-037).
 
 [web]
 listen_addr = "0.0.0.0:7432"
@@ -14,6 +15,7 @@ trusted_proxies = ["10.120.0.0/16"]
 session_ttl_secs = 28800
 session_idle_timeout_secs = 3600
 session_signing_key_file = "/run/unleash/secrets/session_signing_key.hex"
+session_revocation_file = "/var/run/unleash-web-shared/revoked-sessions.json"
 max_concurrent_sse_per_session = 8
 max_concurrent_sse_global = 64
 

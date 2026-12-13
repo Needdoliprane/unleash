@@ -47,7 +47,7 @@ make up-nats
 
 ## 5. Kubernetes DEV / QA & Haute Disponibilité (`HA-Warm-Recovery` / `HA-Active`)
 
-Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL (`HA-Warm-Recovery`). Le profil prêt pour la production HA (`unleash-web` `replicas: 2` avec sessions signées HMAC-SHA256 + `unleash-daemon` actif-passif sur `Lease` K8s `15s/10s/2s`) est défini dans [`deploy/k8s/overlays/prod-ha`](../deploy/k8s/overlays/prod-ha/kustomization.yaml) et documenté dans [`docs/deployment-ha.md`](deployment-ha.md). Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
+Les overlays [`deploy/k8s/overlays/dev`](../deploy/k8s/overlays/dev/kustomization.yaml) et [`deploy/k8s/overlays/qa`](../deploy/k8s/overlays/qa/kustomization.yaml) appliquent `PodSecurityStandard: restricted`, digests immuables et hydre/sync SQLite WAL (`HA-Warm-Recovery`). **Production HA non qualifiée.** L’[overlay prod-ha](../deploy/k8s/overlays/prod-ha/kustomization.yaml) n’est pas exploitable en actif-passif. Le daemon refuse le mode `active_lease`. Voir les [prérequis et limites](deployment-ha.md). Voir [`deploy/k8s/README.md`](../deploy/k8s/README.md) et utilisez `make k8s-dry-run` avant `make up-k8s-dev`.
 
 La matrice exige des tests Cargo effectivement réussis pour les conditions 7, 8 et 10. La condition 7 exige au moins quatre réussites, dont le refus explicite du backend MySQL, zéro échec, zéro test ignoré et un inventaire MySQL non vide. Elle ne qualifie pas un serveur MySQL.
 

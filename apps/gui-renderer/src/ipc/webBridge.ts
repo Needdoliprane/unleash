@@ -632,6 +632,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
     });
 
   let storedCsrfToken: string | null = null;
+  let readOnlySession = false;
   const resolveCsrfToken = (): string | null =>
     options?.getCsrfToken ? options.getCsrfToken() : storedCsrfToken;
   const pendingNonAuthControllers = new Set<AbortController>();
@@ -746,6 +747,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         const parsed = parseWebAuthStatus(raw);
         if (parsed !== null) {
           storedCsrfToken = parsed.csrf_token;
+          readOnlySession = parsed.read_only === true;
         }
         return parsed;
       } catch {
@@ -765,6 +767,7 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
         throw createServiceUnavailableError();
       }
       storedCsrfToken = parsed.csrf_token;
+      readOnlySession = parsed.read_only === true;
       return parsed;
     },
 
@@ -801,6 +804,15 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
       request: GuiCommandInput,
     ): Promise<CommandReceipt> {
       assertExposedGuiOperation(operation);
+      if (readOnlySession) {
+        throw Object.assign(
+          new Error("Session en lecture seule. La commande n’a pas été envoyée."),
+          {
+            code: "CapabilityDenied",
+            retry_class: "never",
+          },
+        );
+      }
       return requestJson<CommandReceipt>(`/api/v1/command/${encodeURIComponent(operation)}`, {
         method: "POST",
         body: request,
@@ -949,42 +961,22 @@ export function createWebTransportAdapter(options?: WebTransportOptions): WebTra
             onNotification(notification);
             return;
           }
-          if (frame.hasId && frame.id !== null && frame.id.length > 0) {
-            const parsedIdCursor = parseSseEventId(frame.id);
-            if (parsedIdCursor !== null) {
-              if (
-                lastCursor === null ||
-                parsedIdCursor.stream_id !== lastCursor.stream_id ||
-                parsedIdCursor.sequence >= lastCursor.sequence
-              ) {
-                lastCursor = parsedIdCursor;
-                lastEventId = frame.id;
-              }
-            } else {
-              lastEventId = frame.id;
-            }
+          const cursor =
+            notification.kind === "snapshot_loaded" ? notification.watermark : notification.cursor;
+          if (
+            notification.kind === "events" &&
+            lastCursor?.stream_id === cursor.stream_id &&
+            cursor.sequence < lastCursor.sequence
+          ) {
+            return;
           }
-          if (notification.kind === "snapshot_loaded") {
-            reconnectAttempt = 0;
-            awaitingReconnectRecovery = false;
-            disconnectedNotified = false;
-            pendingDisconnectReason = null;
-            lastCursor = notification.watermark;
-            if (notification.watermark.stream_id.length > 0) {
-              lastEventId = formatEventCursorId(notification.watermark);
-            }
-            onNotification(notification);
-          } else {
-            reconnectAttempt = 0;
-            awaitingReconnectRecovery = false;
-            disconnectedNotified = false;
-            pendingDisconnectReason = null;
-            lastCursor = notification.cursor;
-            if (notification.cursor.stream_id.length > 0) {
-              lastEventId = formatEventCursorId(notification.cursor);
-            }
-            onNotification(notification);
-          }
+          reconnectAttempt = 0;
+          awaitingReconnectRecovery = false;
+          disconnectedNotified = false;
+          pendingDisconnectReason = null;
+          lastCursor = cursor;
+          lastEventId = cursor.stream_id.length > 0 ? formatEventCursorId(cursor) : null;
+          onNotification(notification);
         });
 
         let disconnectReason = "Flux d'événements SSE interrompu.";

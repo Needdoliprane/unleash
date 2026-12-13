@@ -4,6 +4,12 @@ Unleash exécute des définitions fermées (`schema_version: "unleash.workflow.v
 
 ## Cycle de vie d'un workflow
 
+Dans le graphe d’un run, une action qui porte un `definition_node_id` apparaît
+sur sa feuille. Une étape parente peut avoir le même `step_id` et conserver son
+propre état de traitement. Elle ne comptabilise cette action qu’en l’absence
+d’un identifiant de feuille. Les exécutions répétées d’une même feuille restent
+distinctes dans son détail.
+
 ```mermaid
 flowchart LR
     Draft["1. CreateWorkflowDraft\n(Brouillon JSON v1.2)"]
@@ -45,6 +51,15 @@ Tout champ `path` (dans une garde `when`, un `for_each.items.path` ou `ActionInp
 - `model_policy: "allowed_bounded"` : autorise des étapes assistées par modèle dans les bornes de budget, jetons et politiques d'isolation actives.
 
 ## Tester immédiatement les 4 paliers
+
+Les démonstrations lisent et initialisent uniquement la base locale
+`unleash-authority.db` du daemon. Si elle manque ou désigne un lien symbolique,
+vérifiez la racine des données avant de reprendre. Les instantanés et les index
+restent exclus de cette sélection.
+
+La sonde lit les compteurs dans une même transaction SQLite. Un zéro exige
+une lecture réussie. Si une table est inaccessible, la sonde échoue et le
+scénario ne peut pas conclure à la libération des workers.
 
 ```sh
 make demo-workflow LEVEL=simple         # Exemple linéaire 3 étapes

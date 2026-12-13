@@ -9,7 +9,7 @@
 
 ## Objectif reformulé
 
-Clôturer l'ensemble des constats résiduels P2, P3 et P4 recensés lors de la certification V1 ([`.claude/audits/V1_AUDIT_CERTIFICATION.md`](../../audits/V1_AUDIT_CERTIFICATION.md)) sans aucune régression de sécurité, souveraineté ou parité :
+Clôturer l'ensemble des constats résiduels P2, P3 et P4 recensés lors de la certification V1 ([`.claude/audits/V1_AUDIT_CERTIFICATION.md`](../../../audits/V1_AUDIT_CERTIFICATION.md)) sans aucune régression de sécurité, souveraineté ou parité :
 1. **F-FUNC-04a [P2]** : Étendre la sonde passive `TestProviderProfile(phase=Inventory)` au-delà d'Ollama (`/api/tags`) aux endpoints OpenAI-compatibles locaux/auto-hébergés/cloud (`.../v1/models`, OpenRouter `/api/v1/models`, préfixes sûrs, `ProviderTlsConfig` CA privée/mTLS, garde DNS anti-IMDS/SSRF, `SecretRef` Bearer / `CustomHeader` / `None` auto-hébergé) et natifs Google Gemini (`/v1beta/models` strictement via en-tête `x-goog-api-key`, zéro `?key=`), en préservant strictement `model_policy=forbidden` et `local_only`.
 2. **F-FUNC-04b [P2]** : Initialiser un subscriber `tracing` sûr sur `stderr` uniquement dans `unleashd` (défaut `info`, respect `RUST_LOG`, journaux démarrage/prêt/arrêt zéro secret `INV-052`) et `unleash` (défaut `warn` hors `RUST_LOG` et `info` pour `unleash web serve`, sortie `stdout` `--json` 100 % pure).
 3. **F-SC-02 [P2]** : Atteindre 100 % de couverture `SPDX-License-Identifier: Apache-2.0` (`python3 -B tools/generate_sbom.py --check-spdx` → 0 fichier manquant) sur `crates/`, `tools/` (`@rust-p2`) et `apps/gui-renderer/src/` (`@ui-p3`).

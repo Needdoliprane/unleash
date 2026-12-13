@@ -538,6 +538,7 @@ impl GuardPort for DeterministicGuardDouble {
             Ok(GuardRevocationReceipt {
                 remote_ref: format!("guard-revoke:{}", request.subject_key),
                 revoked_at_ms: now,
+                audit_deferred: false,
             })
         })
     }

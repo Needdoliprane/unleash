@@ -67,7 +67,7 @@ Chaque fiche `EV-*.json` a été réconciliée clause par clause contre `.claude
   - `EV-F017-001` (publication d'un skill contradictoire + invocation réelle proposant une action interdite au projet via `ActionBroker`),
   - `EV-F017-002` (médiation issue d'un worker pour `GitLocalWrite`/`ProcessExec`/`NetworkEgress`/`TerminalInput` et scellement structurel interdisant tout appel direct aux adaptateurs hors broker ; retrait de `"direct adapter bypass fails"` des `clauses_verified`),
   - `EV-F018-004` (parcours E2E daemon unique compteur=1 -> reçu perdu -> reprise -> `InspectRecovery(unknown)` -> `RecordObservation` -> `ReconcileAction`/`ResolveActionOutcome` -> continuation, et effet externe réel déclenchant `WorkflowRun` bloqué sans injection Store).
-- **Clôtures techniques `g0012-release-cicd` et [`g0013-v1-closure`](../.claude/state/goals/g0013-v1-closure/goal.md)** :
+- **Clôtures techniques `g0012-release-cicd` et [`g0013-v1-closure`](../../.claude/state/goals/g0013-v1-closure/goal.md)** :
   - `JOURNEY-001` (neutralisation du worker admis avant démarrage sur annulation et pause dans `replay_driver.rs` & `mechanical_replay.rs`, `t_journey_001_cancel_*`),
   - `GUI-001` (`AutomationsSpace.tsx` : sauvegarde/màj immédiate de `setupDraftRevision` avant `ValidateGuidedSetup` lors de `handleRecoverStaleSetup` et blocage local si `formValidationError`),
   - `CSV-001` / `CSV-002` (parité stricte RFC 4180 GUI `csvEditor.ts` + TUI `csv_repair.rs` : rejet des guillemets mal placés, `\r` isolés hors guillemets, en-têtes vides et largeurs incohérentes sans troncature ni complétion silencieuse),

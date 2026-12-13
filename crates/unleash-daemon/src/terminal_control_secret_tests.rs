@@ -134,7 +134,12 @@ impl LaunchFixture {
         socket_bytes: Option<usize>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let rendezvous = unleash_testkit::local_test_dir("req-term-003-rdv")?;
-        let data = unleash_testkit::local_test_dir("req-term-003-data")?;
+        let data_prefix = if socket_bytes.is_some() {
+            "d"
+        } else {
+            "req-term-003-data"
+        };
+        let data = unleash_testkit::local_test_dir(data_prefix)?;
         let project_root = unleash_testkit::local_test_dir("req-term-003-project")?;
         std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))?;
         let mut data_root = data.path().canonicalize()?;

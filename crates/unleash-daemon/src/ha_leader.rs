@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Élection de leader opt-in pour le profil Kubernetes `HA-Active` (`coordination.k8s.io/v1` `Lease`).
+//! Modèle local des transitions et du jeton de clôture d’un bail.
 //!
-//! En mode autonome ou `HA-Warm-Recovery` (`SQLite` mono-écrivain), le verrou exclusif OS
-//! [`unleash_platform::AuthorityLock`] suffit. Dans le profil `HA-Active` (`MySQL` ADR-21 + `NATS`
-//! ADR-26, `replicas: 2` en actif-passif côté scheduler/daemon), ce module garantit :
-//! - au plus **un seul** leader actif à tout instant sur un même `Lease` nommé ;
-//! - un jeton de clôture monotone (`fence = lease_transitions`) incrémenté à chaque bascule afin
-//!   qu'un ancien leader ralenti ne puisse jamais provoquer un double déclenchement de workflow ou
-//!   de cron ;
-//! - une bascule automatique en **< 15 s** (paramètres normatifs `ovtp-ops/docs/ha-contract.md` :
-//!   `lease_duration = 15s`, `renew_deadline = 10s`, `retry_period = 2s`) ;
-//! - une libération volontaire immédiate sur `SIGTERM`.
+//! Les garanties du magasin en mémoire restent limitées à ses participants.
+//! Le daemon ne possède ni adaptateur de bail partagé ni vérification distribuée
+//! du jeton avant les effets. Seul le verrou OS protège son autorité locale.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,6 +12,22 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Vérifie le mode demandé avant toute ouverture d’autorité locale.
+///
+/// # Errors
+/// Refuse `active_lease` (sans coordinateur distribué) et tout mode non reconnu.
+pub fn validate_daemon_ha_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), crate::DaemonError> {
+    match mode.and_then(std::ffi::OsStr::to_str).map(str::trim) {
+        None | Some("" | "warm_recovery" | "single_authority") => Ok(()),
+        Some("active_lease") => Err(crate::DaemonError::InvalidConfiguration(
+            "Le mode active_lease nécessite un coordinateur partagé indisponible".to_owned(),
+        )),
+        Some(other) => Err(crate::DaemonError::InvalidConfiguration(format!(
+            "Mode UNLEASH_HA_MODE non reconnu '{other}' (attendu absent, 'warm_recovery' ou 'single_authority')"
+        ))),
+    }
+}
 
 /// Durée maximale normative d'un bail HA (`ovtp-ops/docs/ha-contract.md` §2.2).
 pub const MAX_HA_LEASE_DURATION_MS: u64 = 15_000;

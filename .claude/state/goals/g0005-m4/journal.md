@@ -1,14 +1,16 @@
 # Journal g0005-m4
 
+> Les chemins de preuves en texte simple désignent des pièces historiques absentes du dépôt livré. Le journal conserve leur emplacement et les observations de leur auteur.
+
 ## 24 novembre 2026 — Première tranche indépendante
 
 La branche `goal/g0005-m4` part de M3 à `966fa7dbee0ee61bc9a338d5b6b2432eccf114f5`. Le contrat `ListWorktrees` reprend les définitions communes de projet et de curseur introduites sur M3. Le périmètre fixe l’inventaire d’un dépôt rattaché, la provenance de la branche réservée, la couverture de collecte et la réautorisation à chaque page. REQ-GIT-001 et AC-F010-001 sont reliées au premier essai de lecture de T-F010-001.
 
-`/root/worktree_audit`, Terra 6.1 ultra, compose huit chemins dans l’arbre `9f7709880c27398855193dc0124f5b271ff75885`, au-dessus de `aca95609`. Spec `/root/m3_composition_spec`, Terra 6.1 ultra, vérifie la portée, les états inconnus et la séparation entre inventaire et décision d’adoption. Standards `/root/m3_composition_standards`, Sol 6.1 ultra, vérifie la fermeture des réponses, les références, les fixtures et l’identité des entrées de validation. Les deux avis autorisent l’intégration documentaire. [Projection et blobs](../../../evidence/g0005-m4/f010-list-worktrees/20261124-documentary-integration/projection.log)
+`/root/worktree_audit`, Terra 6.1 ultra, compose huit chemins dans l’arbre `9f7709880c27398855193dc0124f5b271ff75885`, au-dessus de `aca95609`. Spec `/root/m3_composition_spec`, Terra 6.1 ultra, vérifie la portée, les états inconnus et la séparation entre inventaire et décision d’adoption. Standards `/root/m3_composition_standards`, Sol 6.1 ultra, vérifie la fermeture des réponses, les références, les fixtures et l’identité des entrées de validation. Les deux avis autorisent l’intégration documentaire. Projection et blobs (`../../../evidence/g0005-m4/f010-list-worktrees/20261124-documentary-integration/projection.log`)
 
-Le validateur de la composition `6f2189d` a rendu 0 erreur, 0 avertissement, 415 fichiers, 434 empreintes, 27 schémas, 48 documents et 3 834 liens. Les entrées du contrôle et les deux cibles de liens suivies M2 sont identiques sur l’arbre intégré. Les seules différences avec cette composition concernent les deux nouveaux tests Python F006, hors du validateur. Les 35 contrôles statiques de forme F010 et `git diff --check` sont acquis. [Sortie du validateur](../../../evidence/g0000-v1/ipc-contract-composition/20261124/validate.log)
+Le validateur de la composition `6f2189d` a rendu 0 erreur, 0 avertissement, 415 fichiers, 434 empreintes, 27 schémas, 48 documents et 3 834 liens. Les entrées du contrôle et les deux cibles de liens suivies M2 sont identiques sur l’arbre intégré. Les seules différences avec cette composition concernent les deux nouveaux tests Python F006, hors du validateur. Les 35 contrôles statiques de forme F010 et `git diff --check` sont acquis. Sortie du validateur (`../../../evidence/g0000-v1/ipc-contract-composition/20261124/validate.log`)
 
-ROOT importe les huit blobs relus, reconstruit exactement l’arbre et intègre `92b8cd4697ee1caacded9752cdb932cf17a3f22b` dans `fd72e00117987112feb1c3b2704bacd1fb995293`. La branche `task/g0005-m4/f010-documentary` est supprimée par `git branch -d` après contrôle d’ascendance. Le registre Git confirme son absence et le checkout unique reste à `goal/g0003-m2@a4b5ed0`. [Reçu d’intégration](../../../evidence/g0005-m4/f010-list-worktrees/20261124-documentary-integration/integration.json)
+ROOT importe les huit blobs relus, reconstruit exactement l’arbre et intègre `92b8cd4697ee1caacded9752cdb932cf17a3f22b` dans `fd72e00117987112feb1c3b2704bacd1fb995293`. La branche `task/g0005-m4/f010-documentary` est supprimée par `git branch -d` après contrôle d’ascendance. Le registre Git confirme son absence et le checkout unique reste à `goal/g0003-m2@a4b5ed0`. Reçu d’intégration (`../../../evidence/g0005-m4/f010-list-worktrees/20261124-documentary-integration/integration.json`)
 
 Le premier test IPC reste à exécuter en Docker sur le banc isolé. L’export commun `120f95a` conserve le test `791d78a`. Après reprise attestée du banc et fin de F003 puis F005, le mode `run-independent` exécute le filtre `t_f010_001_lists_dirty_external_worktree_without_mutation` avec Git 2.39 ou supérieur. Le raccord du daemon, la pagination réelle, l’adoption Q-10, F009, F016 et les scénarios M4 gardent leurs validations propres. [Reprise des essais](../g0000-v1/journal.md#reprise-commune-des-essais-ipc)
 
@@ -18,7 +20,7 @@ Le premier test IPC reste à exécuter en Docker sur le banc isolé. L’export 
 
 Spec `/root/m3_composition_spec`, Terra 6.1 ultra, relève sur `6907b403` que la collecte disponible mais lacunaire et le curseur expiré doivent mener à deux résultats distincts. L’auteur précise `incomplete` dans le premier cas et `ResyncRequired/CURSOR_EXPIRED`, `after_refresh` et nouvelle première page dans le second. Standards `/root/m3_composition_standards`, Sol 6.1 ultra, vérifie les trois fixtures, les variantes fermées, le maintien de F006/F010 et les dérivés. Les deux revues acceptent le correctif exact `28a5a5c4716af7fe6e06134d9b6a3266221fcf8a`. Les entrées des 29 contrôles statiques sont identiques et leurs résultats restent applicables.
 
-Le validateur final rend 0 erreur et 0 avertissement sur 418 fichiers, 437 empreintes, 27 schémas, 51 documents et 3 837 liens. Le relevé initial porte les onze blobs et le relevé de correction les quatre remplacements. ROOT rapproche les deux, vérifie les octets et les 437 empreintes puis reconstruit l’arbre exact. Le commit de tâche `d28a1b45f8c2a59b627118f6c3dad51fb6e2a3bd` est intégré dans `37d4431852d7ca9187e228c9bfc51d1738eb4b42` sur la branche M4. La branche de tâche intégrée est supprimée par `git branch -d`. Le seul checkout reste à `goal/g0003-m2@a4b5ed0` avec un index sans modification préparée. [Contrôle final](../../../evidence/g0005-m4/f009-discovery-receipt/20261124-contract/validate-cursor.log) · [Reçu d’intégration](../../../evidence/g0005-m4/f009-discovery-receipt/20261124-contract/integration.json)
+Le validateur final rend 0 erreur et 0 avertissement sur 418 fichiers, 437 empreintes, 27 schémas, 51 documents et 3 837 liens. Le relevé initial porte les onze blobs et le relevé de correction les quatre remplacements. ROOT rapproche les deux, vérifie les octets et les 437 empreintes puis reconstruit l’arbre exact. Le commit de tâche `d28a1b45f8c2a59b627118f6c3dad51fb6e2a3bd` est intégré dans `37d4431852d7ca9187e228c9bfc51d1738eb4b42` sur la branche M4. La branche de tâche intégrée est supprimée par `git branch -d`. Le seul checkout reste à `goal/g0003-m2@a4b5ed0` avec un index sans modification préparée. Contrôle final (`../../../evidence/g0005-m4/f009-discovery-receipt/20261124-contract/validate-cursor.log`) · Reçu d’intégration (`../../../evidence/g0005-m4/f009-discovery-receipt/20261124-contract/integration.json`)
 
 Le raccord IPC et les essais T-F009-004/005/008/011 restent `not_run`. Le reçu immuable doit pouvoir être relu lorsqu’il dépasse le plafond de trame. ROOT conserve ce contrat de transport et son essai d’intégralité comme dépendance de F009/F016 pour la V1.
 
@@ -40,7 +42,7 @@ Le premier essai de bout en bout doit récupérer et vérifier un reçu dont la 
 
 Spec `/root/m3_composition_spec` (Terra 6.1 ultra) relève sur `550d880f` qu’une justification de plus de 8 Mio ne tient pas dans la commande et que les entiers des nouveaux reçus doivent être bornés avant canonisation. Standards `/root/m3_composition_standards` (Sol 6.1 ultra) confirme les schémas fermés, les fixtures et la parité catalogue/Rust. ROOT remplace la préimage par un reçu de 8 805 155 octets construit à partir de 20 000 références de sources. L’oracle produit exige des découvertes conservées sous la limite de trame et leur agrégation par le daemon. Le profil de création accepte les entiers de 0 à 2^53−1 avec leurs minimums métier. La suite Python vérifie cette frontière et son dépassement sur les sept champs concernés. [RFC 8785, annexe B](https://www.rfc-editor.org/rfc/rfc8785.html#appendix-B)
 
-Les deux revues statiques acceptent le delta final `f917d9f03132bd03cd2bcf9720920129eb177df4`. `regen.py` reconstruit les deux dérivés en conflit après égalité vérifiée des métadonnées des manifests parents. `validate.py` termine à 0 erreur et 0 avertissement sur 426 fichiers, 445 empreintes, 27 schémas, 59 documents et 3 851 liens. La branche `task/g0005-m4/discovery-artifact-contract@d7cd82d3555ecfb991de2837c1d304d0736c66b4` fixe l’arbre avec `37d4431` et `5a883a8` comme parents. Un seul checkout reste à M2 et l’index partagé n’a aucune modification préparée. [Contrôle final](../../../evidence/g0005-m4/f009-discovery-artifact/20261124-contract/validate-candidate-v2.log) · [Reçu de branche](../../../evidence/g0005-m4/f009-discovery-artifact/20261124-contract/candidate-ref.json)
+Les deux revues statiques acceptent le delta final `f917d9f03132bd03cd2bcf9720920129eb177df4`. `regen.py` reconstruit les deux dérivés en conflit après égalité vérifiée des métadonnées des manifests parents. `validate.py` termine à 0 erreur et 0 avertissement sur 426 fichiers, 445 empreintes, 27 schémas, 59 documents et 3 851 liens. La branche `task/g0005-m4/discovery-artifact-contract@d7cd82d3555ecfb991de2837c1d304d0736c66b4` fixe l’arbre avec `37d4431` et `5a883a8` comme parents. Un seul checkout reste à M2 et l’index partagé n’a aucune modification préparée. Contrôle final (`../../../evidence/g0005-m4/f009-discovery-artifact/20261124-contract/validate-candidate-v2.log`) · Reçu de branche (`../../../evidence/g0005-m4/f009-discovery-artifact/20261124-contract/candidate-ref.json`)
 
 Après reprise du banc, exécuter sur cet arbre `cargo test --locked --offline -p unleash-protocol --test test_operations_catalog` et `python -m unittest discover -s tools/design-package -p test_discovery_artifact_contract.py -v` dans Docker. Un même filtre Rust contrôle les deux rattachements de `ReadArtifact` à la parité de cette composition. Les deux suites et la création puis lecture par blocs sur le socket restent `not_run`.
 
@@ -52,21 +54,21 @@ Sur `d7cd82d`, `/root/m3_run_path` (Terra 6.1 ultra) prépare le scénario Rust 
 
 Spec `/root/m3_composition_spec` (Terra 6.1 ultra) vérifie le témoin de couverture, le refus croisé, l’immutabilité et les règles du curseur. Sur une nouvelle commande de découverte, une collecte expirée rend `ContractViolation/DISCOVERY_CURSOR_EXPIRED` avant engagement, avec reprise depuis la première page. Standards `/root/m3_composition_standards` (Sol 6.1 ultra) vérifie les schémas, les cinq fixtures, les API Rust employées et la compatibilité avec F011 sur `f5607ee`. La revue Spec finale confirme le delta documentaire seul sur `bd1a971`.
 
-Le [validateur exact](../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/validate-v3.log) rend 0 erreur et 0 avertissement pour 431 fichiers, 450 empreintes, 27 schémas et 64 exemples. La branche `task/g0005-m4/discovery-producer-socket@5a19f511442b04b0920ee13cce060561b40c5062` scelle 16 chemins sur `d7cd82d`. [Reçu de branche](../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/candidate-ref.json)
+Le validateur exact (`../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/validate-v3.log`) rend 0 erreur et 0 avertissement pour 431 fichiers, 450 empreintes, 27 schémas et 64 exemples. La branche `task/g0005-m4/discovery-producer-socket@5a19f511442b04b0920ee13cce060561b40c5062` scelle 16 chemins sur `d7cd82d`. Reçu de branche (`../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/candidate-ref.json`)
 
-Le premier échec attendu se trouve sur `DeclareWorkIntent`, absent du routage actuel. Le filtre Rust reste `not_run`. À 11:16:31 UTC, Docker Desktop affiche encore `stopping` dans la même session. Après le rétablissement attesté du banc et les séquences déjà préparées, exécuter le filtre du reçu de branche sur ce SHA. La migration, l’écriture et la lecture autorisée du daemon suivent le premier échec constaté. Les tests de pagination, d’usage effectif et du reçu volumineux restent ouverts. [Observation Desktop](../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/docker-desktop-status.log)
+Le premier échec attendu se trouve sur `DeclareWorkIntent`, absent du routage actuel. Le filtre Rust reste `not_run`. À 11:16:31 UTC, Docker Desktop affiche encore `stopping` dans la même session. Après le rétablissement attesté du banc et les séquences déjà préparées, exécuter le filtre du reçu de branche sur ce SHA. La migration, l’écriture et la lecture autorisée du daemon suivent le premier échec constaté. Les tests de pagination, d’usage effectif et du reçu volumineux restent ouverts. Observation Desktop (`../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/docker-desktop-status.log`)
 
-L’export du scénario F009 et ses 3 index privés ont été retirés après les revues. Les 471 fichiers ont été rapprochés des blobs du candidat. Le retrait vérifié représente 5 551 533 octets logiques. [Preuve de retrait](../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/retirement.json)
+L’export du scénario F009 et ses 3 index privés ont été retirés après les revues. Les 471 fichiers ont été rapprochés des blobs du candidat. Le retrait vérifié représente 5 551 533 octets logiques. Preuve de retrait (`../../../evidence/g0005-m4/f009-discovery-producer/20261124-socket/retirement.json`)
 
 ## 26 novembre — Inventaire Git et reçus synchrones
 
-Le premier essai Docker F010 sur `521f859` termine à 1 échec, code 101. `CreateProject` rend `Accepted` et le test attend `Completed`. L’appel d’inventaire reste à atteindre. [Sortie du premier essai](../../../evidence/g0005-m4/ipc-raccords-20261124/s1-red-521f859.log)
+Le premier essai Docker F010 sur `521f859` termine à 1 échec, code 101. `CreateProject` rend `Accepted` et le test attend `Completed`. L’appel d’inventaire reste à atteindre. Sortie du premier essai (`../../../evidence/g0005-m4/ipc-raccords-20261124/s1-red-521f859.log`)
 
 Sur le worktree M4 existant, `/root/m3_run_path` ajuste le prérequis du scénario. Il accepte `Accepted` ou `Completed`, vérifie les identifiants et les révisions, puis attend le dépôt rattaché via `GetProject`. Les assertions de branche, d’OID et d’état dirty restent en place avec les quatre comparaisons d’octets. `/root/m2_v021_spec` vérifie le diff indépendamment. ROOT scelle le seul fichier de test en `fa49ea756852bff5c389ef45627ed6fd05851b43`, sur `e69dc6b`. `git diff --check` rend 0. Les autres changements locaux de GLM restent dans leur worktree.
 
 Exécuter `cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f010_list_worktrees_ipc t_f010_001_lists_dirty_external_worktree_without_mutation -- --exact` comme premier filtre Docker sur `fa49ea7`. Ce filtre et le contrôle DTO ciblé restent `not_run`.
 
-Le prévol du conteneur `unleash-bench-m4-20261125` observe Git 2.39.5 à 00:17:09 UTC le 25 novembre. Le filtre IPC C4 sur `a6cb8cf` termine à 101 avec `GitVersionUnsupported` à 07:43:35 UTC. Le prévol historique dépasse le minimum 2.39 d’ADR-09. La relecture de `/root/m3_run_path` constate que la fixture fixe `PATH=/usr/bin:/bin` et que le daemon transmet son propre `PATH`. Sur `fa49ea7`, le contrôle de version transforme aussi les erreurs d’exécution autres que le délai en `VersionUnsupported`. Les traces historiques ne montrent pas quel exécutable répondait au daemon. [Prévol historique](../../../evidence/g0000-v1/bench/20261124/logs/preflight-20261125.log) · [Cycle C4](../../../evidence/g0005-m4/ipc-raccords-20261124/cycle-c4-driver.log) · [Sortie IPC](../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g1-s1-ipc.log)
+Le prévol du conteneur `unleash-bench-m4-20261125` observe Git 2.39.5 à 00:17:09 UTC le 25 novembre. Le filtre IPC C4 sur `a6cb8cf` termine à 101 avec `GitVersionUnsupported` à 07:43:35 UTC. Le prévol historique dépasse le minimum 2.39 d’ADR-09. La relecture de `/root/m3_run_path` constate que la fixture fixe `PATH=/usr/bin:/bin` et que le daemon transmet son propre `PATH`. Sur `fa49ea7`, le contrôle de version transforme aussi les erreurs d’exécution autres que le délai en `VersionUnsupported`. Les traces historiques ne montrent pas quel exécutable répondait au daemon. Prévol historique (`../../../evidence/g0000-v1/bench/20261124/logs/preflight-20261125.log`) · Cycle C4 (`../../../evidence/g0005-m4/ipc-raccords-20261124/cycle-c4-driver.log`) · Sortie IPC (`../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g1-s1-ipc.log`)
 
 Avant le filtre F010, comparer les deux recherches de Git sous le même profil de lecture dans le banc du test. Conserver les chemins résolus, la version, la sortie d’erreur et les deux codes. Si les deux appels répondent avec Git 2.39 ou ultérieur, poursuivre le filtre. Le contrôle dans Docker reste `not_run`.
 
@@ -89,17 +91,17 @@ printf 'daemon_status=%s fixture_status=%s\n' "$daemon_status" "$fixture_status"
 test "$daemon_status" -eq 0 && test "$fixture_status" -eq 0
 ```
 
-`/root/worktree_audit` rapproche les traces avec `diagnosing-bugs`. Le processus C4 atteint `ListWorktrees` sur le socket après le rattachement du dépôt. Le code 101 vient du refus `CapabilityDenied/GitVersionUnsupported`, reçu avant les assertions d’inventaire, après 17,93 s. Le journal du cycle attache le cas à `a6cb8cf` et ne donne pas la ligne historique complète. Les autres gates C4, dont le build et Clippy, s’arrêtent sur `E0432` avant un nouveau test produit. `6856860` remplace l’import fautif par `crate::from_json_str_strict` et `e69dc6b` corrige les deux appels. Les changements sont présents sur `fa49ea7`. Le contrôle ciblé du DTO reste ouvert. [Sortie du build C4](../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g0-build.log)
+`/root/worktree_audit` rapproche les traces avec `diagnosing-bugs`. Le processus C4 atteint `ListWorktrees` sur le socket après le rattachement du dépôt. Le code 101 vient du refus `CapabilityDenied/GitVersionUnsupported`, reçu avant les assertions d’inventaire, après 17,93 s. Le journal du cycle attache le cas à `a6cb8cf` et ne donne pas la ligne historique complète. Les autres gates C4, dont le build et Clippy, s’arrêtent sur `E0432` avant un nouveau test produit. `6856860` remplace l’import fautif par `crate::from_json_str_strict` et `e69dc6b` corrige les deux appels. Les changements sont présents sur `fa49ea7`. Le contrôle ciblé du DTO reste ouvert. Sortie du build C4 (`../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g0-build.log`)
 
 La lecture Docker du 26 novembre retrouve `unleash-bench-m4-20261125` sous `44201685`, démarré le 25 novembre à 00:16:55 UTC, image `2d81ec8639f1`, `ExecIDs=null`. Son `PATH` configuré est `/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. Il diffère du `/usr/bin:/bin` de la fixture. Ni cette configuration ni le prévol de 00:17 n’identifient le Git lancé par le daemon de C4. Le delta vers `fa49ea7` conserve le repli de version sur les erreurs de lancement ou de commande, hors délai.
 
 Appliquer RETEX-004 à la reprise. Si les deux sondes réussissent et que le filtre exact reproduit le refus, relever dans le processus du test son seul `PATH`, le chemin résolu et le code et les sorties bornées de la commande de version avec le profil de l’inspecteur. Cette mesure doit départager le choix de l’exécutable, l’échec de la commande et l’interprétation de la sortie. Les deux sondes et le filtre sur `fa49ea7` restent `not_run`.
 
-L’arbitrage A1 s’applique sur la tête après cascade. `CreateProject` et `ReviseProject` engagent leur effet dans la transaction du reçu. L’inventaire A1 doit couvrir les commandes synchrones et différées. Vérifier `Completed` pour un nouvel effet entièrement engagé et `Accepted` pour un traitement encore en cours. Relire les reçus conservés à l’identique, dont les `Accepted` historiques, et maintenir les refus de lignée et de tombstone. La qualification reprend les tests IPC de révision et restauration, les suites d’idempotence et d’atomicité et les scénarios F009/F010. [Décision A1 de ROOT du 25 novembre](../../../evidence/g0000-v1/orchestration.md)
+L’arbitrage A1 s’applique sur la tête après cascade. `CreateProject` et `ReviseProject` engagent leur effet dans la transaction du reçu. L’inventaire A1 doit couvrir les commandes synchrones et différées. Vérifier `Completed` pour un nouvel effet entièrement engagé et `Accepted` pour un traitement encore en cours. Relire les reçus conservés à l’identique, dont les `Accepted` historiques, et maintenir les refus de lignée et de tombstone. La qualification reprend les tests IPC de révision et restauration, les suites d’idempotence et d’atomicité et les scénarios F009/F010. Décision A1 de ROOT du 25 novembre (`../../../evidence/g0000-v1/orchestration.md`)
 
 ### 26 novembre — Recette F010 sur un seul transfert
 
-La recette a été préparée sur `fa49ea756852bff5c389ef45627ed6fd05851b43`. Les deux cibles présentes sont `t_f010_001_lists_dirty_external_worktree_without_mutation` et les sept tests `unleash-protocol::worktrees::tests`. La recette invitée vérifie l’estampille du transfert et les empreintes de 15 entrées ciblées du candidat. Elle compare les deux recherches de Git avec les arguments et variables autorisées par le profil de lecture, puis exécute les cibles dans le même appel journalisé. Elle relève les exécutables résolus, les sorties bornées des sondes et les codes des deux tests. Une issue DTO hors terminal reconnu conserve son code même si le filtre IPC a échoué. Les deux sondes observent le banc et le profil de la fixture. L’exécution Git lancée par le daemon du test conserve son contrôle distinct si le refus se reproduit. `sh -n` et ShellCheck rendent 0. Compilation et essais restent `not_run`. [Recette invitée](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-inventory.sh) · [Entrées de la base](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-fa49ea7-inputs.sha256)
+La recette a été préparée sur `fa49ea756852bff5c389ef45627ed6fd05851b43`. Les deux cibles présentes sont `t_f010_001_lists_dirty_external_worktree_without_mutation` et les sept tests `unleash-protocol::worktrees::tests`. La recette invitée vérifie l’estampille du transfert et les empreintes de 15 entrées ciblées du candidat. Elle compare les deux recherches de Git avec les arguments et variables autorisées par le profil de lecture, puis exécute les cibles dans le même appel journalisé. Elle relève les exécutables résolus, les sorties bornées des sondes et les codes des deux tests. Une issue DTO hors terminal reconnu conserve son code même si le filtre IPC a échoué. Les deux sondes observent le banc et le profil de la fixture. L’exécution Git lancée par le daemon du test conserve son contrôle distinct si le refus se reproduit. `sh -n` et ShellCheck rendent 0. Compilation et essais restent `not_run`. Recette invitée (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-inventory.sh`) · Entrées de la base (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-fa49ea7-inputs.sha256`)
 
 `/root/m3_run_path` recalcule les 15 empreintes depuis Git et vérifie la transmission du SHA et du manifeste à `bench.sh run`. La relecture confirme la conservation de stdout, stderr et du code terminal de chaque étape. ROOT borne aussi la taille des fichiers temporaires au niveau de la sous-coquille qui exécute les sondes. SHA-256 de la recette finale `9c91079ef5abb58be5c6bf84b71e7b1f93e9e3f57096a9090c4d05e74da42d62`. SHA-256 du manifeste `07e548b48c28cefd7660cc1d0d0947221d984916103fe337658554dda798d696`.
 
@@ -121,15 +123,15 @@ UNLEASH_BENCH_SOURCE_LABEL="$label" sh "$bench" run "$container" "$label-invento
     "$(cat "$evidence/$label-inputs.sha256")"
 ```
 
-Le patch GLM d’origine de `git_inspector.rs` et `worktree_inventory.rs` vaut `735cc4d8be424d4db822f66526dc8c5eaa077fa91900ea4e1c7c1f5e269cc258` et son contrôle Git inverse passe avant la correction. ROOT adapte ensuite une ligne de `worktree_inventory.rs` pour que le motif `GitUnavailable { .. }` corresponde à la variante à champs. L’empreinte intermédiaire du fichier corrigé vaut `fbf8979c8c8680225ae44941fa0e5c2c6520c85c3398e58b0ca471bd9eb9865a`. L’inversion de cette ligne redonne exactement l’empreinte du fichier GLM. [Patch d’origine](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-glm-diagnostic.patch) · [Reçu des octets](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-glm-diagnostic.json)
+Le patch GLM d’origine de `git_inspector.rs` et `worktree_inventory.rs` vaut `735cc4d8be424d4db822f66526dc8c5eaa077fa91900ea4e1c7c1f5e269cc258` et son contrôle Git inverse passe avant la correction. ROOT adapte ensuite une ligne de `worktree_inventory.rs` pour que le motif `GitUnavailable { .. }` corresponde à la variante à champs. L’empreinte intermédiaire du fichier corrigé vaut `fbf8979c8c8680225ae44941fa0e5c2c6520c85c3398e58b0ca471bd9eb9865a`. L’inversion de cette ligne redonne exactement l’empreinte du fichier GLM. Patch d’origine (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-glm-diagnostic.patch`) · Reçu des octets (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-glm-diagnostic.json`)
 
 ### 26 novembre — Erreurs du contrôle de version Git
 
-Le log C4 (`a6cb8cf`, code 101) donne `CapabilityDenied/GitVersionUnsupported` lors de `ListWorktrees`. Le prévol Git 2.39.5 ne porte pas sur le sous-processus de cet appel. `/root/m3_run_path` confirme que le contrôle de version de `fa49ea7` transforme des erreurs de lancement ou de lecture en version non prise en charge. Il effaçait ainsi la catégorie de lancement ajoutée par GLM. [Sortie Docker C4](../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g1-s1-ipc.log)
+Le log C4 (`a6cb8cf`, code 101) donne `CapabilityDenied/GitVersionUnsupported` lors de `ListWorktrees`. Le prévol Git 2.39.5 ne porte pas sur le sous-processus de cet appel. `/root/m3_run_path` confirme que le contrôle de version de `fa49ea7` transforme des erreurs de lancement ou de lecture en version non prise en charge. Il effaçait ainsi la catégorie de lancement ajoutée par GLM. Sortie Docker C4 (`../../../evidence/g0005-m4/ipc-raccords-20261124/c4-g1-s1-ipc.log`)
 
 ROOT fige les deux fichiers en `4722c4fac5e22f9f72ebc7dc9c1c323f44ac9fa3`, parent direct `fa49ea7`. `git_version` propage l’erreur de la commande. Une commande lancée avec un statut non nul transmet l’étape et le statut. Le parseur garde le refus pour Git inférieur à 2.39. Le lancement garde sa catégorie dans le message, sans chemin ni sortie Git, et sa projection IPC historique. `launch_kind` devient une fonction ordinaire, car `std::io::Error::kind` n’est pas `const` dans Rust 1.94.1. Spec et Standards ont relu le raccord. Le commit contient seulement les deux fichiers diagnostiques et `git diff --check` rend zéro. [Source Rust 1.94.1](https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/io/error.rs#L967-L975)
 
-Le manifeste SHA-256 `f86990794a27cbb5e2547e5efb5e2b7e5da4e7550e8b7c07c5370e8968fd7089` couvre les 15 entrées de la recette. Treize restent identiques à `fa49ea7`. Les deux autres sont les fichiers du commit. Les 15 empreintes concordent aussi avec l’archive Git de 13 639 680 octets produite avec le périmètre du banc. ROOT retient ce candidat pour observer le prochain terminal F010 sur un transfert. La cause précise du refus C4 reste ouverte et les essais Docker sont `not_run`. [Manifeste du candidat](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-4722c4f-inputs.sha256)
+Le manifeste SHA-256 `f86990794a27cbb5e2547e5efb5e2b7e5da4e7550e8b7c07c5370e8968fd7089` couvre les 15 entrées de la recette. Treize restent identiques à `fa49ea7`. Les deux autres sont les fichiers du commit. Les 15 empreintes concordent aussi avec l’archive Git de 13 639 680 octets produite avec le périmètre du banc. ROOT retient ce candidat pour observer le prochain terminal F010 sur un transfert. La cause précise du refus C4 reste ouverte et les essais Docker sont `not_run`. Manifeste du candidat (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-4722c4f-inputs.sha256`)
 
 ### 27 novembre — Première exécution de l’inventaire F010
 
@@ -184,7 +186,7 @@ banc rend 3 avec 124 côté invité et aucun marqueur terminal. ROOT
 retrouve ensuite le banc inactif. Clippy reste non vérifié. Le lot
 attend ces contrôles et l’intégration sur la branche du jalon.
 
-[Premier essai](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-4722c4f-inventory.log) · [Témoins du correctif](../../../evidence/g0005-m4/ipc-raccords-20261124/f010-6168c05-inventory.log)
+Premier essai (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-4722c4f-inventory.log`) · Témoins du correctif (`../../../evidence/g0005-m4/ipc-raccords-20261124/f010-6168c05-inventory.log`)
 
 ### 27 novembre — Port du producteur ListWorktrees
 
@@ -557,7 +559,7 @@ encore attribuée. Le numéro sera affecté lors du port de la table seule.
 
 ROOT relève les effets du noyau et de la maintenance sur `f7c7a11e`. `/root/m2_v021_spec` vérifie en parallèle les producteurs des missions, agents, terminaux et modèles. `/root/m3_run_path` vérifie les ajouts propres à `8db0871`, `4722c4f` et `5a19f51`. Le contrôle statique rapproche les 23 verbes routés sur M2 avec les lignes de l’inventaire, plus la restauration hors ligne. Sept commandes synchrones proposent encore `Accepted`. Pour `SetProviderProfile`, le Store impose en outre cet état. `AssignTask` engage la mise en file et demande de confirmer sur la tête cascadée où s’arrête l’effet du contrat.
 
-Le digest v2 ne dépend pas de l’état proposé du reçu. Le rejeu relit la réponse d’origine avant la mutation. Le prochain essai A1 réutilise le parcours IPC de projet pour les nouveaux reçus, la fixture Store `t_f002_004_idempotency_lineage` pour l’ancien `Accepted` et les sélections de sauvegarde, purge et arrêt pour la continuation après commit. Le statut des contrôles reste `not_run` sur la tête à composer. [Inventaire et oracles](../../../evidence/g0005-m4/a1-receipt-inventory-20261126/README.md)
+Le digest v2 ne dépend pas de l’état proposé du reçu. Le rejeu relit la réponse d’origine avant la mutation. Le prochain essai A1 réutilise le parcours IPC de projet pour les nouveaux reçus, la fixture Store `t_f002_004_idempotency_lineage` pour l’ancien `Accepted` et les sélections de sauvegarde, purge et arrêt pour la continuation après commit. Le statut des contrôles reste `not_run` sur la tête à composer. Inventaire et oracles (`../../../evidence/g0005-m4/a1-receipt-inventory-20261126/README.md`)
 
 `/root/m2_v021_standards` valide indépendamment les sept corrections, les états incomplets de F006/F009, la réserve `AssignTask` et la conservation de l’ancien reçu avec ses gardes. ROOT vérifie également la condition d’affichage dans le formulaire de profil local sur M2 et M3. Elle traite déjà les deux états du reçu. L’inventaire et sa revue restent des preuves statiques.
 
@@ -849,7 +851,7 @@ Lease correspondante, il observe une intention unique avec la même
 référence et le même curseur au rejeu. Ce témoin utilise le writer
 avant l’appel Git. La modification du contrat et la prochaine
 migration attendent la composition des migrations déjà ouvertes.
-[Formatage de 9b50cba](../../../evidence/g0005-m4/nov27-git-observation/9b50cba-fmt-tmpfs.log)
+Formatage de 9b50cba (`../../../evidence/g0005-m4/nov27-git-observation/9b50cba-fmt-tmpfs.log`)
 
 Clôture d’une ref F009. `task/g0005-m4/discovery-producer-socket@5a19f51`
 est ancêtre de `goal/g0005-m4@5a1835f` et sans checkout enregistré.
@@ -1570,7 +1572,7 @@ pour le premier témoin est réutilisé après vérification qu’il est
 inchangé. Le test compile en 13,54 s. Il donne 0/1/0, 75 filtrés et
 terminal 101, sur « le writer doit accepter le fence du bail courant
 avant sa libération ». Le harnais termine normalement.
-[Contrôle exact](../../../evidence/g0005-m4/f010-dispatch-lease/docker-red-ebd105e.log)
+Contrôle exact (`../../../evidence/g0005-m4/f010-dispatch-lease/docker-red-ebd105e.log`)
 
 Le même agent reprend en écriture sur le journal SQLite du daemon et
 les opérations d’action du writer Store. L’identité du bail, son fence
@@ -1591,7 +1593,7 @@ Rustfmt signale le fichier de fixture, terminal 1. Clippy n’a pas
 (UUID `01a221f9-9100-7123-b82c-b15f1ee82c7d`) donne GO sur le contrôle
 transactionnel et l’oracle de réattribution. L’expiration isolée
 et le parcours avec exécuteur Git restent des vérifications propres.
-[Résultats intermédiaires](../../../evidence/g0005-m4/f010-dispatch-lease/docker-writer-721ad11.log)
+Résultats intermédiaires (`../../../evidence/g0005-m4/f010-dispatch-lease/docker-writer-721ad11.log`)
 
 
 #### Intégration du contrôle du bail F010
@@ -1607,7 +1609,7 @@ passe. Clippy strict `-p unleash-store --lib --test t_f018_012_broker_phases
 avec `--locked --offline` et la même configuration. Terminal 0.
 Le journal a pour SHA-256
 `2c31bdd73113ed386794a1b52df06efa57dfbe0c790fd2b227da1f14c90f80bc`.
-[Qualification au SHA exact](../../../evidence/g0005-m4/f010-dispatch-lease/docker-writer-da0a752.log)
+Qualification au SHA exact (`../../../evidence/g0005-m4/f010-dispatch-lease/docker-writer-da0a752.log`)
 
 ROOT compose `goal/g0005-m4@acd4e1bfa332d44e530dbfaf63ce92be02cf2b31`,
 arbre `5e6a15ee5147d126bfe0d20c9da53925a1e5efdb` identique au candidat.
@@ -1852,7 +1854,7 @@ réutilise le label physique `m3-native-output-completion` et son
 renderer dont les entrées sont identiques. Compilation réussie.
 Le témoin échoue sur `InvalidArgument` à la commande inconnue
 `PrepareIntegration`. Un test exécuté, un échec, terminal 101.
-[Sortie](../../../evidence/g0005-m4/prepare-integration-ipc/red-9dbd4c0.log#L294)
+Sortie (`../../../evidence/g0005-m4/prepare-integration-ipc/red-9dbd4c0.log#L294`)
 
 Le même writer reprend la préparation fast-forward. Il vérifie le
 mandat et la stratégie épinglés, réserve l’essai et son worktree
@@ -1885,8 +1887,8 @@ candidat. `cargo +1.94.1 clippy --locked --offline -p unleash-daemon
 t_f010_prepare_integration_ipc -- -D warnings` passe. Les deux
 commandes prennent le `--config` du registre SQLx verrouillé.
 Terminal 0 pour ces contrôles indépendants.
-[Socket](../../../evidence/g0005-m4/prepare-integration-ipc/candidate-0887918.log#L444) ·
-[Store et Clippy](../../../evidence/g0005-m4/prepare-integration-ipc/store-and-clippy-0887918.log#L83)
+Socket (`../../../evidence/g0005-m4/prepare-integration-ipc/candidate-0887918.log#L444`) ·
+Store et Clippy (`../../../evidence/g0005-m4/prepare-integration-ipc/store-and-clippy-0887918.log#L83`)
 
 La revue Standards distingue un refus certain déjà observé
 et l’absence de résultat. `classify` rend encore
@@ -1916,7 +1918,7 @@ Le premier retour est `POLICY_REFUSED` et le rejeu rend
 `GIT_OUTCOME_UNKNOWN`. Bilan 2 réussites, 1 échec, 0 ignoré,
 terminal 101. Le writer reprend le classement à partir de
 l’observation durable du dispatch corrélé.
-[Rouge métier](../../../evidence/g0005-m4/prepare-integration-ipc/replay-fixtures-25b7c2c.log#L444)
+Rouge métier (`../../../evidence/g0005-m4/prepare-integration-ipc/replay-fixtures-25b7c2c.log#L444`)
 
 ### Rejeu du refus certain de préparation F010
 
@@ -1929,13 +1931,13 @@ ROOT reprend le même filtre IPC en Docker `shared`, image
 ou filtré et terminal 0. Les revues Spec et Standards sont GO sur la
 tranche `ff_only`. La publication, les autres stratégies et la résolution
 des préparations interrompues restent ouvertes.
-[Trois essais IPC](../../../evidence/g0005-m4/prepare-integration-ipc/prepare-replay-2affbcc.log)
+Trois essais IPC (`../../../evidence/g0005-m4/prepare-integration-ipc/prepare-replay-2affbcc.log`)
 
 Rustfmt du daemon et du Store rend 1 avec un diff de présentation.
 `/root/m3_recovery_entry_spec` applique les hunks sur le même checkout.
 ROOT revalide le formatage, les trois cas IPC, les neuf cas SQLite et
 Clippy strict sur le candidat figé avant intégration.
-[Diff Rustfmt](../../../evidence/g0005-m4/prepare-integration-ipc/fmt-2affbcc.log)
+Diff Rustfmt (`../../../evidence/g0005-m4/prepare-integration-ipc/fmt-2affbcc.log`)
 
 ### Intégration de la préparation F010
 

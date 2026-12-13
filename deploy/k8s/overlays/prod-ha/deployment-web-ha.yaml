@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# HA-Active Level 1 (HA-Stateless): unleash-web active-active (replicas: 2)
-# with shared HMAC-SHA256 session signing key (0400 RAM tmpfs), zero-downtime RollingUpdate,
-# topologySpreadConstraints across distinct workers, and graceful preStop drain.
+# HA-Active Level 1 (HA-Stateless): unleash-web active-active (replicas: 3, PDB minAvailable: 2)
+# with shared HMAC-SHA256 session signing key (0400 RAM tmpfs), shared revocation registry,
+# zero-downtime RollingUpdate, topologySpreadConstraints across >= 3 nodes, and graceful preStop drain.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,7 +14,7 @@ metadata:
   annotations:
     ovpt.io/ha-tier: "HA-Stateless"
 spec:
-  replicas: 2
+  replicas: 3
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -169,9 +169,14 @@ spec:
             - name: ovtp-ca
               mountPath: /etc/ovtp-pki
               readOnly: true
+            - name: unleash-web-revocations
+              mountPath: /var/run/unleash-web-shared
             - name: tmp-unleash-web
               mountPath: /tmp
       volumes:
+        - name: unleash-web-revocations
+          persistentVolumeClaim:
+            claimName: unleash-web-revocations-rwx
         - name: unleash-web-secret-ram
           emptyDir:
             medium: Memory

@@ -1473,6 +1473,23 @@ impl WireRevocationRequest {
     }
 }
 
+/// Statut d'audit optionnel d'une réponse de révocation (`HYP-SYS-022/073`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireRevocationAuditStatus {
+    /// La révocation est appliquée immédiatement mais l'écriture d'audit durable est différée.
+    Unavailable,
+}
+
+fn deserialize_non_null_revocation_audit<'de, D>(
+    deserializer: D,
+) -> Result<Option<WireRevocationAuditStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    WireRevocationAuditStatus::deserialize(deserializer).map(Some)
+}
+
 #[derive(Serialize)]
 struct CanonicalRevocationPayload<'a> {
     schema_version: &'a str,
@@ -1488,6 +1505,8 @@ struct CanonicalRevocationPayload<'a> {
     revision: u64,
     revoked_at_ms: i64,
     audit_ref: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<WireRevocationAuditStatus>,
 }
 
 /// Réponse JSON fermée renvoyée par `POST /v1/revocations` et `GET /v1/revocations/{revocation_id}`.
@@ -1520,12 +1539,25 @@ pub struct WireRevocationResponse {
     pub revoked_at_ms: i64,
     /// Référence d'audit associée côté garde.
     pub audit_ref: String,
+    /// Statut d'audit durable différé (`"unavailable"` uniquement ; absent au nominal, `null` refusé).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_revocation_audit"
+    )]
+    pub audit: Option<WireRevocationAuditStatus>,
     /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_sha256: Option<String>,
 }
 
 impl WireRevocationResponse {
+    /// Indique si la garde signale un audit durable différé (`audit: "unavailable"`).
+    #[must_use]
+    pub const fn is_audit_deferred(&self) -> bool {
+        matches!(self.audit, Some(WireRevocationAuditStatus::Unavailable))
+    }
+
     /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`).
     ///
     /// # Errors
@@ -1545,6 +1577,7 @@ impl WireRevocationResponse {
             revision: self.revision,
             revoked_at_ms: self.revoked_at_ms,
             audit_ref: &self.audit_ref,
+            audit: self.audit,
         })
     }
 
@@ -2786,6 +2819,7 @@ mod tests {
             revision: 1,
             revoked_at_ms: 1_764_860_415_000,
             audit_ref: String::from("audit:default:seq:1"),
+            audit: None,
             signature_sha256: None,
         };
         let rev_jcs = String::from_utf8(rev.canonical_signing_bytes().unwrap()).unwrap();

@@ -275,3 +275,104 @@ async fn t_m23_ha_active_two_web_replicas_zero_5xx_on_pod_a_shutdown_and_fail_cl
     pod_b.shutdown().await;
     rogue_pod.shutdown().await;
 }
+
+#[tokio::test]
+async fn t_m46_hyp_unl_037_cross_replica_logout_revokes_cached_session_on_peer_pod() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pw_file = write_secret_file(dir.path(), "pw.hash", &make_argon2_hash("ha-pass-2026!"));
+    let shared_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let key_file = write_secret_file(dir.path(), "session.key", shared_key);
+    let revocation_file = dir.path().join("revoked-sessions.json");
+
+    let mut cfg_a = pod_config(&pw_file, &key_file);
+    cfg_a.session_revocation_file = Some(revocation_file.clone());
+    let mut cfg_b = pod_config(&pw_file, &key_file);
+    cfg_b.session_revocation_file = Some(revocation_file.clone());
+
+    let daemon = FixtureDaemon::start(StreamId::from_u128(0x2300_0002));
+    let pod_a =
+        RunningWebServer::start(cfg_a, daemon.client_config(), WebServerOptions::default()).await;
+    let pod_b =
+        RunningWebServer::start(cfg_b, daemon.client_config(), WebServerOptions::default()).await;
+
+    let client = plain_http_client();
+    let base_a = format!("http://{}", pod_a.addr);
+    let base_b = format!("http://{}", pod_b.addr);
+
+    let pre = client
+        .get(format!("{base_a}/api/v1/auth/status"))
+        .send()
+        .await
+        .expect("pre-auth");
+    let (pre_csrf_val, _) =
+        extract_set_cookie_pair(&pre, "unleash_preauth_csrf").expect("preauth cookie");
+    let pre_status: WebAuthStatus = recv_json(pre).await;
+    let pre_csrf = pre_status.csrf_token.expect("pre csrf");
+
+    let login = with_json(
+        client
+            .post(format!("{base_a}/api/v1/auth/login"))
+            .header("Cookie", format!("unleash_preauth_csrf={pre_csrf_val}"))
+            .header("X-Unleash-CSRF", &pre_csrf)
+            .header("Origin", &base_a),
+        &serde_json::json!({ "username": "operator", "password": "ha-pass-2026!" }),
+    )
+    .send()
+    .await
+    .expect("login");
+    assert_eq!(login.status(), 200);
+    let (session_val, _) =
+        extract_set_cookie_pair(&login, LOCAL_SESSION_COOKIE_NAME).expect("signed cookie");
+    let cookie_hdr = format!("{LOCAL_SESSION_COOKIE_NAME}={session_val}");
+    let login_status: WebAuthStatus = recv_json(login).await;
+    let csrf = login_status.csrf_token.expect("csrf");
+
+    // Warm the session cache on Pod B so Pod B holds it in local RAM too.
+    let query_body = serde_json::json!({ "project_id": null, "payload": {} });
+    let warm_b = with_json(
+        client
+            .post(format!("{base_b}/api/v1/query/ListProjects"))
+            .header("Cookie", &cookie_hdr)
+            .header("X-Unleash-CSRF", &csrf)
+            .header("Origin", &base_b)
+            .header("Sec-Fetch-Site", "same-origin"),
+        &query_body,
+    )
+    .send()
+    .await
+    .expect("warm pod B");
+    assert_eq!(warm_b.status(), 200);
+
+    // Logout on Pod A must immediately invalidate the cached session on Pod B.
+    let logout_a = client
+        .post(format!("{base_a}/api/v1/auth/logout"))
+        .header("Cookie", &cookie_hdr)
+        .header("X-Unleash-CSRF", &csrf)
+        .header("Origin", &base_a)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .expect("logout pod A");
+    assert_eq!(logout_a.status(), 200);
+
+    let after_b = with_json(
+        client
+            .post(format!("{base_b}/api/v1/query/ListProjects"))
+            .header("Cookie", &cookie_hdr)
+            .header("X-Unleash-CSRF", &csrf)
+            .header("Origin", &base_b)
+            .header("Sec-Fetch-Site", "same-origin"),
+        &query_body,
+    )
+    .send()
+    .await
+    .expect("query pod B after logout on pod A");
+    assert_eq!(
+        after_b.status(),
+        401,
+        "Pod B must immediately reject a session revoked on Pod A via shared revocation store"
+    );
+
+    pod_a.shutdown().await;
+    pod_b.shutdown().await;
+}

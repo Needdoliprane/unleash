@@ -37,7 +37,8 @@ pub use wire::{
     GuardEvaluateResponse, GuardEvaluateResponseV1_1, GuardHealthResponse, GuardHealthResponseV1_1,
     IsolationRequirementsV1_1, MAX_WIRE_RESOURCES, MAX_WIRE_VERB_LEN, ReasonEntryV1_1, SubjectV1_1,
     WireAuditReferenceResponse, WireCapabilitiesResponse, WireGuardDecision, WireGuardErrorDetail,
-    WireGuardErrorResponse, WireHealthStatus, WirePolicySummaryResponse, WireRevocationRequest,
-    WireRevocationResponse, hmac_sha256_hex, hmac_sha256_hex_with_domain, parse_revocation_subject,
-    sanitize_attributes, verify_hmac_sha256_hex, verify_hmac_sha256_hex_with_domain,
+    WireGuardErrorResponse, WireHealthStatus, WirePolicySummaryResponse, WireRevocationAuditStatus,
+    WireRevocationRequest, WireRevocationResponse, hmac_sha256_hex, hmac_sha256_hex_with_domain,
+    parse_revocation_subject, sanitize_attributes, verify_hmac_sha256_hex,
+    verify_hmac_sha256_hex_with_domain,
 };

@@ -25,7 +25,9 @@ Cette stratégie concerne l'ingénierie d'Unleash. Elle n'impose pas une étape 
 
 ## Testkit proposé
 
-`unleash-testkit` fournit horloge UTC/monotone injectée, générateur d'IDs déterministe, provider HTTP de fixture, broker espion, filesystem/failpoints qualifiés et petits binaires processus. Les fixtures peuvent : attendre une barrière avant effet, augmenter un compteur externe, perdre un receipt, produire une sortie volumineuse, occuper un port, créer un descendant, changer de groupe et s'arrêter sur signal. Elles n'utilisent pas d'API modèle réelle par défaut et ne contiennent aucun secret utilisateur.
+`unleash-testkit` fournit horloge UTC/monotone injectée, générateur d'IDs déterministe, provider HTTP de fixture, broker espion, filesystem/failpoints qualifiés et petits binaires processus. Les fixtures peuvent attendre une barrière avant effet, augmenter un compteur externe, perdre un receipt, produire une sortie volumineuse, occuper un port, créer un descendant, changer de groupe et s'arrêter sur signal. Elles n'utilisent pas d'API modèle réelle par défaut et ne contiennent aucun secret utilisateur.
+
+Pour les tests natifs, `UNLEASH_TEST_TMPDIR` peut désigner une racine locale absolue hors de `.claude/`. Le testkit réduit le préfixe lisible pour conserver les six caractères aléatoires et respecter la limite de 64 octets sur les chemins brut et canonique. Si la racine seule ne laisse pas assez de place, le test refuse le chemin.
 
 Le provider de fixture sépare acceptation réseau, démarrage du calcul, effet/compteur, réponse et facturation. Il permet de montrer qu'une fermeture de socket n'annule pas nécessairement l'effet. Les adaptateurs de réconciliation déclarent leurs capacités au test ; unknown est un résultat attendu lorsque la preuve n'existe pas.
 

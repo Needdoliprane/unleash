@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -145,6 +146,8 @@ struct SessionEntry {
     read_only: bool,
     csrf_token: Zeroizing<String>,
     created_at: Instant,
+    lifetime: Duration,
+    signed_expiry: Option<i64>,
     last_seen: Instant,
     oidc_end_session_endpoint: Option<String>,
 }
@@ -234,6 +237,7 @@ pub struct SessionStore {
     idle_timeout: Duration,
     max_sessions: usize,
     signing_key: Option<Zeroizing<Vec<u8>>>,
+    revocation_file: Option<PathBuf>,
     sessions: Mutex<HashMap<[u8; 32], SessionEntry>>,
     revoked: Mutex<HashMap<String, i64>>,
 }
@@ -247,9 +251,10 @@ impl fmt::Debug for SessionStore {
             .field("idle_timeout", &self.idle_timeout)
             .field("max_sessions", &self.max_sessions)
             .field("multi_pod_signed", &self.signing_key.is_some())
+            .field("shared_revocation_file", &self.revocation_file.is_some())
             .field("active_count", &count)
             .field("revoked_count", &revoked_count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -275,11 +280,30 @@ impl SessionStore {
         max_sessions: usize,
         signing_key: Option<Zeroizing<Vec<u8>>>,
     ) -> Self {
+        Self::with_capacity_signing_and_revocation(
+            ttl,
+            idle_timeout,
+            max_sessions,
+            signing_key,
+            None,
+        )
+    }
+
+    /// Crée un magasin de sessions multi-Pod avec registre partagé de révocations (`HYP-UNL-037`).
+    #[must_use]
+    pub fn with_capacity_signing_and_revocation(
+        ttl: Duration,
+        idle_timeout: Duration,
+        max_sessions: usize,
+        signing_key: Option<Zeroizing<Vec<u8>>>,
+        revocation_file: Option<PathBuf>,
+    ) -> Self {
         Self {
             ttl,
             idle_timeout,
             max_sessions: max_sessions.max(1),
             signing_key,
+            revocation_file,
             sessions: Mutex::new(HashMap::new()),
             revoked: Mutex::new(HashMap::new()),
         }
@@ -427,6 +451,11 @@ impl SessionStore {
                 read_only,
                 csrf_token,
                 created_at: now,
+                lifetime: self.ttl,
+                signed_expiry: self
+                    .signing_key
+                    .as_ref()
+                    .map(|_| now_unix.saturating_add(ttl_secs)),
                 last_seen: now,
                 oidc_end_session_endpoint,
             },
@@ -463,7 +492,9 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get(&key) {
-            if self.is_expired(entry, now) {
+            if self.expire_locally(entry, now)
+                || self.is_revoked_id(&entry.session_id, Utc::now().timestamp())
+            {
                 guard.remove(&key);
                 return None;
             }
@@ -483,6 +514,14 @@ impl SessionStore {
         let signing_key = self.signing_key.as_ref()?;
         let now_unix = Utc::now().timestamp();
         let payload = verify_signed_session_payload(signing_key, raw_token, now_unix)?;
+        let remaining =
+            Duration::from_secs(u64::try_from(payload.exp.checked_sub(now_unix)?).ok()?);
+        let age =
+            Duration::from_secs(u64::try_from(now_unix.saturating_sub(payload.iat).max(0)).ok()?);
+        let lifetime = remaining.min(self.ttl.checked_sub(age)?);
+        if lifetime.is_zero() {
+            return None;
+        }
         if self.is_revoked_id(&payload.sid, now_unix) {
             return None;
         }
@@ -512,6 +551,8 @@ impl SessionStore {
                 read_only: payload.ro,
                 csrf_token,
                 created_at: now,
+                lifetime,
+                signed_expiry: Some(payload.exp),
                 last_seen: now,
                 oidc_end_session_endpoint: payload.end,
             },
@@ -562,6 +603,7 @@ impl SessionStore {
             .revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.merge_shared_revocations_locked(&mut revoked, now_unix);
         revoked.retain(|_, exp| *exp > now_unix);
         if revoked.len() >= self.max_sessions
             && let Some(oldest_sid) = revoked
@@ -572,6 +614,7 @@ impl SessionStore {
             revoked.remove(&oldest_sid);
         }
         revoked.insert(session_id.to_owned(), expires_at_unix);
+        self.persist_shared_revocations_locked(&revoked);
     }
 
     fn is_revoked_id(&self, session_id: &str, now_unix: i64) -> bool {
@@ -579,8 +622,74 @@ impl SessionStore {
             .revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.merge_shared_revocations_locked(&mut revoked, now_unix);
         revoked.retain(|_, exp| *exp > now_unix);
         revoked.contains_key(session_id)
+    }
+
+    fn merge_shared_revocations_locked(&self, revoked: &mut HashMap<String, i64>, now_unix: i64) {
+        let Some(ref path) = self.revocation_file else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(disk_map) = serde_json::from_str::<HashMap<String, i64>>(&raw) else {
+            return;
+        };
+        for (sid, exp) in disk_map {
+            if exp > now_unix {
+                revoked
+                    .entry(sid)
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+            }
+        }
+    }
+
+    fn persist_shared_revocations_locked(&self, revoked: &HashMap<String, i64>) {
+        let Some(ref path) = self.revocation_file else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(revoked) else {
+            return;
+        };
+        let mut nonce = [0u8; 8];
+        if getrandom::fill(&mut nonce).is_err() {
+            return;
+        }
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("revocations"),
+            hex::encode(nonce)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let Ok(mut f) = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            else {
+                return;
+            };
+            if f.write_all(&payload).is_err() || f.sync_all().is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        if std::fs::write(&tmp_path, &payload).is_err() {
+            return;
+        }
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 
     /// Indique si `session_id` correspond encore à une session active et non expirée.
@@ -600,18 +709,97 @@ impl SessionStore {
     }
 
     fn is_expired(&self, entry: &SessionEntry, now: Instant) -> bool {
-        now.saturating_duration_since(entry.created_at) >= self.ttl
+        now.saturating_duration_since(entry.created_at) >= entry.lifetime
+            || entry
+                .signed_expiry
+                .is_some_and(|exp| exp <= Utc::now().timestamp())
             || now.saturating_duration_since(entry.last_seen) >= self.idle_timeout
     }
 
+    fn expire_locally(&self, entry: &SessionEntry, now: Instant) -> bool {
+        if !self.is_expired(entry, now) {
+            return false;
+        }
+        // Une session inactive ne doit pas revenir par le chemin d’import signé.
+        if let Some(exp) = entry.signed_expiry
+            && exp > Utc::now().timestamp()
+        {
+            self.record_revoked_id(&entry.session_id, exp);
+        }
+        true
+    }
+
     fn purge_expired_locked(&self, map: &mut HashMap<[u8; 32], SessionEntry>, now: Instant) {
-        map.retain(|_, entry| !self.is_expired(entry, now));
+        map.retain(|_, entry| !self.expire_locally(entry, now));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m37_signed_replica_keeps_original_expiry_and_read_only_access() {
+        let key = Zeroizing::new(generate_random_token_256().unwrap().as_bytes().to_vec());
+        let replica = SessionStore::with_capacity_and_signing_key(
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            8,
+            Some(key.clone()),
+        );
+        let now_unix = Utc::now().timestamp();
+        let token = sign_session_payload(
+            &key,
+            &SignedSessionPayload {
+                v: 1,
+                sid: generate_session_id().unwrap(),
+                act: "oidc:reader".into(),
+                dn: None,
+                ro: true,
+                csrf: generate_random_token_256().unwrap().to_string(),
+                iat: now_unix - 540,
+                exp: now_unix + 60,
+                end: None,
+            },
+        )
+        .unwrap();
+        let now = Instant::now();
+        assert!(replica.get_and_touch_at(&token, now).unwrap().read_only);
+        assert!(
+            replica
+                .get_and_touch_at(&token, now + Duration::from_secs(30))
+                .is_some()
+        );
+        assert!(
+            replica
+                .get_and_touch_at(&token, now + Duration::from_secs(60))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn m37_signed_idle_expiry_survives_direct_lookup_and_purge() {
+        for purge in [false, true] {
+            let key = Zeroizing::new(generate_random_token_256().unwrap().as_bytes().to_vec());
+            let store = SessionStore::with_capacity_and_signing_key(
+                Duration::from_secs(600),
+                Duration::from_secs(3),
+                8,
+                Some(key),
+            );
+            let session = store
+                .create_or_rotate(None, "oidc:reader".into(), None)
+                .unwrap()
+                .created;
+            let now = Instant::now() + Duration::from_secs(4);
+            if purge {
+                store.purge_expired_locked(&mut store.sessions.lock().unwrap(), now);
+            } else {
+                assert!(store.get_and_touch_at(&session.cookie_token, now).is_none());
+            }
+            assert!(store.get_and_touch_at(&session.cookie_token, now).is_none());
+        }
+    }
 
     #[test]
     fn session_store_hashes_tokens_rotates_and_enforces_ttl_and_idle() {

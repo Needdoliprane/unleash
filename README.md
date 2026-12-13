@@ -75,6 +75,24 @@ flowchart LR
 
 ---
 
+## Base de développement
+
+Après `make build`, lancer `make seed` avec une racine de développement dédiée.
+La commande appelle `unleash dev seed --data-root <chemin-absolu>` pour créer
+le jeu de données et conserve une base déjà initialisée. Le chemin par défaut
+est `$HOME/.unleash-dev`. Voir [ADR-23](.claude/architecture/adr/ADR-23-current-database-schema.md).
+
+## Ouvrir l’interface graphique sur macOS
+
+Dans une session graphique, avec les dépendances du renderer installées
+et le daemon de développement démarré par `make up`, construire le renderer
+puis ouvrir le client Tauri sur le socket du daemon.
+
+```sh
+pnpm --dir apps/gui-renderer build
+cargo run --locked -p unleash-gui -- --socket "${DATA_ROOT:-$HOME/.unleash-dev}/runtime/rdv/daemon.sock"
+```
+
 ## Quel mode lancer ?
 
 | Mode souhaité | Commande `make` | Cas d'usage & frontière technique V1 |

@@ -12,6 +12,7 @@ import {
 import { Button } from "react-aria-components";
 import { Download, PanelLeft } from "lucide-react";
 import { Icon } from "../components/Icons";
+import { useRuntimeContext } from "../ipc/runtimeContext";
 import type { TransportAdapter } from "../ipc/types";
 import { newUuid } from "../ipc/uuid";
 import {
@@ -186,10 +187,13 @@ function ScopedChat({
   const detail = latestThread(reading);
   const visibleReading =
     detail && reading.state !== "ready" ? { state: "ready" as const, data: detail } : reading;
+  const runtime = useRuntimeContext();
+  const readOnlySession = runtime.remoteSession?.read_only === true;
   const generating = detail?.turns.some(isGenerating) ?? false;
   const conversation = detail?.conversation ?? null;
   const readOnlyThread =
-    conversation !== null && (conversation.missionId !== null || conversation.state !== "open");
+    readOnlySession ||
+    (conversation !== null && (conversation.missionId !== null || conversation.state !== "open"));
   const latestCommit = lastCommit?.conversationId === threadId ? lastCommit : null;
   const latestId = latestCommit?.messageId ?? null;
   const sentTurn = detail?.turns.find((turn) => turn.messageId === latestId);
@@ -416,6 +420,8 @@ function ScopedChat({
   if (demoMode) notice = "Aperçu démo. Connectez le service local pour envoyer un message.";
   else if (!enabled) notice = "Connectez le service local pour envoyer un message.";
   else if (conversation?.missionId) notice = "Poursuivez ce fil depuis Missions.";
+  else if (readOnlySession)
+    notice = "Session en lecture seule — l'envoi de messages est désactivé.";
   else if (readOnlyThread) notice = "Cette conversation est archivée.";
   const pinnedProfile = detail?.turns.at(-1);
 

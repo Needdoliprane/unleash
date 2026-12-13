@@ -181,10 +181,94 @@ pub fn import_csv_revision(
     validate_profile_limits(bytes.len(), profile)?;
     let source_digest = Sha256Digest::from_bytes(bytes);
     let text = decode_utf8_no_bom(bytes)?;
-    let records = parse_rfc4180_records(text, profile)?;
 
-    let (headers, data_records) = extract_headers_and_rows(records, profile)?;
-    validate_row_count_and_width(&headers, &data_records, profile)?;
+    let mut headers: Option<Vec<String>> = None;
+    let mut rows = Vec::new();
+    let mut unique_trackers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seen_row_ids: BTreeSet<String> = BTreeSet::new();
+
+    stream_rfc4180_records(text, profile, |record| {
+        if headers.is_none() {
+            if profile.has_header {
+                validate_headers(&record)?;
+                validate_schema_headers(&record, schema)?;
+                headers = Some(record);
+                return Ok(());
+            }
+            let generated: Vec<String> =
+                (0..record.len()).map(|idx| format!("col_{idx}")).collect();
+            validate_schema_headers(&generated, schema)?;
+            headers = Some(generated);
+        }
+        let active_headers = headers.as_deref().unwrap_or(&[]);
+        if rows.len() >= profile.max_rows {
+            return Err(AutomationError::BoundExceeded {
+                resource: "csv_rows",
+                actual: u64::try_from(rows.len() + 1).unwrap_or(u64::MAX),
+                limit: u64::try_from(profile.max_rows).unwrap_or(u64::MAX),
+            });
+        }
+        if record.len() != active_headers.len() {
+            return Err(AutomationError::InputInvalid {
+                message: format!(
+                    "nombre de colonnes incohérent à la ligne {} : attendu {}, observé {}",
+                    rows.len() + 1 + usize::from(profile.has_header),
+                    active_headers.len(),
+                    record.len()
+                ),
+            });
+        }
+        let row = build_and_validate_row(
+            rows.len(),
+            active_headers,
+            record,
+            schema,
+            &mut unique_trackers,
+            &mut seen_row_ids,
+        )?;
+        rows.push(row);
+        Ok(())
+    })?;
+
+    let headers = match headers {
+        Some(h) => h,
+        None if profile.has_header => {
+            return Err(AutomationError::InputInvalid {
+                message: "fichier CSV vide : ligne d'en-tête requise".to_owned(),
+            });
+        }
+        None if profile.allow_empty => Vec::new(),
+        None => {
+            return Err(AutomationError::InputInvalid {
+                message: "fichier CSV vide refusé par le profil".to_owned(),
+            });
+        }
+    };
+    if rows.is_empty() && !profile.allow_empty {
+        return Err(AutomationError::InputInvalid {
+            message: "aucune ligne de données dans le CSV".to_owned(),
+        });
+    }
+
+    let normalized_digest = canonical_jcs_digest(&NormalizedRevisionPayload {
+        headers: &headers,
+        rows: &rows,
+    })?;
+
+    Ok(AutomationDataRevision {
+        revision,
+        parent_revision_digest,
+        source_digest,
+        normalized_digest,
+        headers,
+        rows,
+    })
+}
+
+fn validate_schema_headers(
+    headers: &[String],
+    schema: Option<&CsvSchema>,
+) -> Result<(), AutomationError> {
     if let Some(schema) = schema {
         for column in schema.columns.iter().filter(|column| column.required) {
             if !headers.contains(&column.name) {
@@ -201,36 +285,7 @@ pub fn import_csv_revision(
             });
         }
     }
-
-    let mut rows = Vec::with_capacity(data_records.len());
-    let mut unique_trackers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut seen_row_ids: BTreeSet<String> = BTreeSet::new();
-
-    for (row_index, cells) in data_records.into_iter().enumerate() {
-        let row = build_and_validate_row(
-            row_index,
-            &headers,
-            cells,
-            schema,
-            &mut unique_trackers,
-            &mut seen_row_ids,
-        )?;
-        rows.push(row);
-    }
-
-    let normalized_digest = canonical_jcs_digest(&NormalizedRevisionPayload {
-        headers: &headers,
-        rows: &rows,
-    })?;
-
-    Ok(AutomationDataRevision {
-        revision,
-        parent_revision_digest,
-        source_digest,
-        normalized_digest,
-        headers,
-        rows,
-    })
+    Ok(())
 }
 
 fn validate_profile_limits(
@@ -281,7 +336,7 @@ struct CsvParserState {
     max_records: usize,
     max_columns: usize,
     max_cell_bytes: usize,
-    records: Vec<Vec<String>>,
+    records_emitted: usize,
     current_row: Vec<String>,
     cell: String,
     in_quotes: bool,
@@ -291,10 +346,21 @@ struct CsvParserState {
 }
 
 impl CsvParserState {
-    fn commit_record(&mut self) -> Result<(), AutomationError> {
+    fn commit_record<F>(&mut self, on_record: &mut F) -> Result<(), AutomationError>
+    where
+        F: FnMut(Vec<String>) -> Result<(), AutomationError>,
+    {
         push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
+        if self.records_emitted >= self.max_records {
+            return Err(AutomationError::BoundExceeded {
+                resource: "csv_rows",
+                actual: u64::try_from(self.records_emitted + 1).unwrap_or(u64::MAX),
+                limit: u64::try_from(self.max_records).unwrap_or(u64::MAX),
+            });
+        }
         let row = std::mem::take(&mut self.current_row);
-        push_record(&mut self.records, row, self.max_records)?;
+        self.records_emitted += 1;
+        on_record(row)?;
         self.field_start = true;
         self.after_closing_quote = false;
         self.row_num += 1;
@@ -320,11 +386,15 @@ impl CsvParserState {
         Ok(())
     }
 
-    fn step_after_quote(
+    fn step_after_quote<F>(
         &mut self,
         ch: char,
         chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    ) -> Result<(), AutomationError> {
+        on_record: &mut F,
+    ) -> Result<(), AutomationError>
+    where
+        F: FnMut(Vec<String>) -> Result<(), AutomationError>,
+    {
         if u8::try_from(ch).ok() == Some(self.sep) {
             push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
             self.field_start = true;
@@ -333,10 +403,10 @@ impl CsvParserState {
         }
         if ch == '\r' && chars.peek() == Some(&'\n') {
             let _ = chars.next();
-            return self.commit_record();
+            return self.commit_record(on_record);
         }
         if ch == '\n' {
-            return self.commit_record();
+            return self.commit_record(on_record);
         }
         Err(AutomationError::InputInvalid {
             message: format!(
@@ -346,11 +416,15 @@ impl CsvParserState {
         })
     }
 
-    fn step_unquoted(
+    fn step_unquoted<F>(
         &mut self,
         ch: char,
         chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    ) -> Result<(), AutomationError> {
+        on_record: &mut F,
+    ) -> Result<(), AutomationError>
+    where
+        F: FnMut(Vec<String>) -> Result<(), AutomationError>,
+    {
         if self.field_start && ch == '"' {
             self.in_quotes = true;
             self.field_start = false;
@@ -372,33 +446,37 @@ impl CsvParserState {
         if ch == '\r' {
             if chars.peek() == Some(&'\n') {
                 let _ = chars.next();
-                return self.commit_record();
+                return self.commit_record(on_record);
             }
             return Err(AutomationError::InputInvalid {
                 message: format!("retour chariot CR nu interdit à la ligne {}", self.row_num),
             });
         }
         if ch == '\n' {
-            return self.commit_record();
+            return self.commit_record(on_record);
         }
         self.field_start = false;
         push_cell_char(&mut self.cell, ch, self.max_cell_bytes)
     }
 }
 
-fn parse_rfc4180_records(
+fn stream_rfc4180_records<F>(
     text: &str,
     profile: &CsvParseProfile,
-) -> Result<Vec<Vec<String>>, AutomationError> {
+    mut on_record: F,
+) -> Result<(), AutomationError>
+where
+    F: FnMut(Vec<String>) -> Result<(), AutomationError>,
+{
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut state = CsvParserState {
         sep: profile.separator.as_byte(),
         max_records: profile.max_rows + usize::from(profile.has_header),
         max_columns: profile.max_columns,
         max_cell_bytes: profile.max_cell_bytes,
-        records: Vec::new(),
+        records_emitted: 0,
         current_row: Vec::new(),
         cell: String::new(),
         in_quotes: false,
@@ -411,9 +489,9 @@ fn parse_rfc4180_records(
         if state.in_quotes {
             state.step_quoted(ch, &mut chars)?;
         } else if state.after_closing_quote {
-            state.step_after_quote(ch, &mut chars)?;
+            state.step_after_quote(ch, &mut chars, &mut on_record)?;
         } else {
-            state.step_unquoted(ch, &mut chars)?;
+            state.step_unquoted(ch, &mut chars, &mut on_record)?;
         }
     }
     if state.in_quotes {
@@ -426,9 +504,9 @@ fn parse_rfc4180_records(
     }
     // Une fin de fichier juste après `\n` ou `\r\n` ne crée pas de ligne fantôme.
     if !state.field_start || !state.current_row.is_empty() || !state.cell.is_empty() {
-        state.commit_record()?;
+        state.commit_record(&mut on_record)?;
     }
-    Ok(state.records)
+    Ok(())
 }
 
 fn push_cell_char(
@@ -464,51 +542,6 @@ fn push_field(
     Ok(())
 }
 
-fn push_record(
-    records: &mut Vec<Vec<String>>,
-    row: Vec<String>,
-    max_records: usize,
-) -> Result<(), AutomationError> {
-    if records.len() >= max_records {
-        return Err(AutomationError::BoundExceeded {
-            resource: "csv_rows",
-            actual: u64::try_from(records.len() + 1).unwrap_or(u64::MAX),
-            limit: u64::try_from(max_records).unwrap_or(u64::MAX),
-        });
-    }
-    records.push(row);
-    Ok(())
-}
-
-fn extract_headers_and_rows(
-    mut records: Vec<Vec<String>>,
-    profile: &CsvParseProfile,
-) -> Result<(Vec<String>, Vec<Vec<String>>), AutomationError> {
-    if records.is_empty() {
-        return if profile.has_header {
-            Err(AutomationError::InputInvalid {
-                message: "fichier CSV vide : ligne d'en-tête requise".to_owned(),
-            })
-        } else if profile.allow_empty {
-            Ok((Vec::new(), Vec::new()))
-        } else {
-            Err(AutomationError::InputInvalid {
-                message: "fichier CSV vide refusé par le profil".to_owned(),
-            })
-        };
-    }
-
-    if profile.has_header {
-        let headers = records.remove(0);
-        validate_headers(&headers)?;
-        Ok((headers, records))
-    } else {
-        let col_count = records.first().map_or(0, Vec::len);
-        let headers = (0..col_count).map(|idx| format!("col_{idx}")).collect();
-        Ok((headers, records))
-    }
-}
-
 fn validate_headers(headers: &[String]) -> Result<(), AutomationError> {
     if headers.is_empty() {
         return Err(AutomationError::InputInvalid {
@@ -526,39 +559,6 @@ fn validate_headers(headers: &[String]) -> Result<(), AutomationError> {
         if !seen.insert(header.as_str()) {
             return Err(AutomationError::InputInvalid {
                 message: format!("nom de colonne dupliqué `{header}`"),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_row_count_and_width(
-    headers: &[String],
-    rows: &[Vec<String>],
-    profile: &CsvParseProfile,
-) -> Result<(), AutomationError> {
-    if rows.is_empty() && !profile.allow_empty {
-        return Err(AutomationError::InputInvalid {
-            message: "aucune ligne de données dans le CSV".to_owned(),
-        });
-    }
-    if rows.len() > profile.max_rows {
-        return Err(AutomationError::BoundExceeded {
-            resource: "csv_rows",
-            actual: u64::try_from(rows.len()).unwrap_or(u64::MAX),
-            limit: u64::try_from(profile.max_rows).unwrap_or(u64::MAX),
-        });
-    }
-    let expected = headers.len();
-    for (idx, row) in rows.iter().enumerate() {
-        if row.len() != expected {
-            return Err(AutomationError::InputInvalid {
-                message: format!(
-                    "nombre de colonnes incohérent à la ligne {} : attendu {}, observé {}",
-                    idx + 1 + usize::from(profile.has_header),
-                    expected,
-                    row.len()
-                ),
             });
         }
     }
@@ -716,4 +716,36 @@ fn parse_i64_strict(raw: &str, row_index: usize, col_name: &str) -> Result<i64, 
                 row_index + 1
             ),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_m46_hyp_unl_030_single_pass_streaming_fails_fast_before_tail_rows() {
+        // Row 1 has an invalid PositiveQuantity AND the tail exceeds max_rows=2.
+        // Single-pass incremental streaming must fail immediately on row 1 (`InputInvalid`)
+        // without pre-materializing the tail records into memory (`BoundExceeded`).
+        let profile = CsvParseProfile {
+            max_rows: 2,
+            ..CsvParseProfile::default()
+        };
+        let schema = CsvSchema {
+            columns: vec![CsvColumnSchema {
+                name: String::from("qty"),
+                column_type: ColumnType::PositiveQuantity,
+                required: true,
+                unique: false,
+            }],
+            row_id_column: None,
+        };
+        let csv = b"qty\nnot_a_number\n1\n2\n3\n4\n";
+        let err = import_csv_revision(csv, &profile, Some(&schema), 1, None)
+            .expect_err("row 1 invalid quantity must fail fast during streaming");
+        assert!(
+            matches!(err, AutomationError::InputInvalid { .. }),
+            "expected InputInvalid on row 1 (streaming fail-fast), got {err:?}"
+        );
+    }
 }
