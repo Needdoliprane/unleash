@@ -828,7 +828,7 @@ pub enum AifmRelayError {
         /// Closed error code.
         code: String,
     },
-    /// C11 budget exhausted or exceeded (`402`).
+    /// C11 budget exhausted or exceeded (`402`, or explicit budget codes on `403`/`429`).
     #[error("AIFM C11 budget exceeded (HTTP {status}, code={code})")]
     BudgetExceeded {
         /// HTTP status code.
@@ -1423,7 +1423,7 @@ fn classify_error_reply(status: StatusCode, headers: &HeaderMap, body: &str) -> 
             status: status_u16,
             code,
         },
-        StatusCode::FORBIDDEN
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
             if matches!(code.as_str(), "BUDGET_EXCEEDED" | "BUDGET_EXHAUSTED") =>
         {
             AifmRelayError::BudgetExceeded {
@@ -1768,6 +1768,49 @@ mod tests {
             wrong_step.validate_against_request(&req, replay_corr),
             Err(AifmRelayError::MalformedResponse { .. })
         ));
+    }
+
+    #[test]
+    fn m37_c12_statuses_distinguish_budget_rate_and_unavailable() {
+        let reply = |status, code: &str, retryable| {
+            let raw = format!(
+                r#"{{"code":"{code}","message":"no provider detail","correlation_id":"{C_UUID}","retryable":{retryable}}}"#
+            );
+            classify_error_reply(status, &HeaderMap::new(), &raw)
+        };
+        let budget = reply(StatusCode::TOO_MANY_REQUESTS, "BUDGET_EXHAUSTED", false);
+        assert!(matches!(
+            budget,
+            AifmRelayError::BudgetExceeded { status: 429, .. }
+        ));
+        assert!(!budget.is_retryable());
+        assert!(matches!(
+            reply(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", false),
+            AifmRelayError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            reply(StatusCode::UNAUTHORIZED, "INVALID_TOKEN", false),
+            AifmRelayError::Unauthorized { .. }
+        ));
+        assert!(matches!(
+            reply(StatusCode::FORBIDDEN, "MISSION_REVOKED", false),
+            AifmRelayError::MissionRevoked { .. }
+        ));
+        for (status, code, retryable) in [
+            (StatusCode::SERVICE_UNAVAILABLE, "C14_UNAVAILABLE", true),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_unavailable_no_external_fallback",
+                false,
+            ),
+            (StatusCode::BAD_GATEWAY, "C14_RELAY_FAILED", false),
+            (StatusCode::CONFLICT, "BUDGET_CLOSED", false),
+            (StatusCode::FORBIDDEN, "BUDGET_EXPIRED", false),
+        ] {
+            let error = reply(status, code, retryable);
+            assert_eq!(error.is_retryable(), retryable);
+            assert!(!error.to_string().contains("no provider detail"));
+        }
     }
 
     #[test]

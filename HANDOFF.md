@@ -1329,3 +1329,9 @@ Fetch avant lot, base 49787cdb. Diagnostic temporaire reproduit avec le test Rus
 2026-12-13T17:01Z depuis a0263a8a, fetch avant lot, base 49787cdb. RED sur le pont, la séquence 12 remplace 15. GREEN en ignorant la trame tardive avant notification, puis abonnements indépendants à 4 et 2, ancienne trame 20 écartée, trois signaux annulés. Le premier essai après correction a refermé dans la fixture un flux déjà annulé. Après correction de cette double fermeture et de trois retours implicites de waitFor, ESLint ciblé sans avertissement puis Vitest webBridge.test.tsx 20/20. Rechargement simulé par un nouveau transport, sans navigateur. RETEX-025.
 
 Contrôles du lot SSE, Vitest 557/557 (69 fichiers) et reprise ciblée des 20 tests après correction des assertions. TypeScript src 295 fichiers sans diagnostic, ESLint, Prettier, Vite, Rust 11+3+3+2, Python 56/56, vue à jour et dossier 0/0 (4 268 liens). Rustfmt et Clippy strict OK. Cinq voisins inchangés.
+
+### 2026-12-13T17:07Z · C14 et mise à jour de la base
+
+Fetch avant lot, nouvelle base d313fffe (mandat 41). Rebase sans conflit de d00cc47e vers e8c9944e, 19 messages identiques, diff agrégé identique hors HANDOFF et suffixe du journal strictement identique. Les références antérieures du mandat 37 restent historiques. Inventaire statique de 18 scénarios de démonstration présents pour 18 référencés. Aucun E2E lancé.
+
+C12 v2_ops.rs:414–416,517–521 émet 429 BUDGET_EXHAUSTED (plafond C11 locataire ou run). RED `cargo test --locked --offline -p unleash-model-router --lib m37_c12_statuses` 0/1 puis GREEN. Le routeur distingue cet épuisement d’un 429 de débit. Neuf réponses C12, dont 503 local sans repli et 502, identifiants synthétiques. Rust modèles 39/39, logs 5/5, CDR 4+3, Vitest 557/557, Python 56/56, dossier 0/0, Rustfmt et Clippy strict OK. Cinq voisins vérifiés, AIFM 18209f76. Aucun crédit ni appel réel.
