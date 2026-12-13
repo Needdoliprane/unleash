@@ -236,15 +236,18 @@ pub fn sync_live_snapshot(
         if !rejections.is_empty() {
             return Err(StoreError::RestoreIncomplete(rejections.join(", ")));
         }
-        if let Some(dir) = &current
-            && generation_digest(dir)?.is_none()
+        if current
+            .as_deref()
+            .map(generation_digest)
+            .transpose()?
+            .flatten()
+            .is_none()
         {
-            // Après un repli, comparer au même snapshot intègre que l’hydratation.
-            current = scan_persist_inventory(persist_root)?
-                .generations_newest_first
-                .into_iter()
-                .find(|path| verify_generation_dir(path).is_ok());
-            if current.is_none() {
+            let mut candidates = scan_persist_inventory(persist_root)?.generations_newest_first;
+            candidates.retain(|path| path != &generation_dir);
+            let previous_required = current.is_some() || !candidates.is_empty();
+            current = fallback_generation(candidates, &mut rejections)?.map(|(path, _)| path);
+            if previous_required && current.is_none() {
                 return Err(StoreError::RestoreIncomplete(
                     "aucune génération valide".into(),
                 ));
@@ -303,7 +306,7 @@ pub fn sync_live_snapshot(
 ///   [`HydrationOutcome::FreshEmpty`].
 /// - Sinon, tente dans l'ordre :
 ///   1. la cible du lien atomique `current` (vérifiée par `COMPLETE.json` + `SHA-256` + `integrity_check`),
-///   2. la génération `gen-*` complète la plus récente,
+///   2. la génération `gen-*` complète à la position de ledger la plus avancée,
 ///   3. le répertoire historique `data/` (migration transparente),
 ///   4. le répertoire orphelin `data.old.*` ou `data.next.*` le plus récent dont la base passe `integrity_check`.
 /// - Si des artefacts existent sur `persist_root` mais qu'aucun n'est intègre, échoue **fail-closed**
@@ -349,22 +352,17 @@ pub fn hydrate_from_persist_root(
         }
     }
 
-    // 2. Générations `gen-*` complètes triées de la plus récente à la plus ancienne.
-    for gen_dir in &inventory.generations_newest_first {
-        match verify_generation_dir(gen_dir) {
-            Ok(db_sha256) => {
-                restore_dir_into_local(gen_dir, local_data_root, false)?;
-                verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
-                return Ok(HydrationOutcome::Restored {
-                    source_dir: gen_dir.clone(),
-                    source_kind: HydrationSourceKind::CompleteGenerationFallback,
-                    db_sha256,
-                });
-            }
-            Err(reason) => {
-                rejection_reasons.push(format!("generation ({}): {reason}", gen_dir.display()));
-            }
-        }
+    // 2. Même référence qu’à la publication, même si les horloges divergent.
+    if let Some((source_dir, db_sha256)) =
+        fallback_generation(inventory.generations_newest_first, &mut rejection_reasons)?
+    {
+        restore_dir_into_local(&source_dir, local_data_root, false)?;
+        verify_local_hydrated_db(local_data_root, Some(&db_sha256))?;
+        return Ok(HydrationOutcome::Restored {
+            source_dir,
+            source_kind: HydrationSourceKind::CompleteGenerationFallback,
+            db_sha256,
+        });
     }
 
     // 3. Répertoire historique `data/`.
@@ -553,6 +551,37 @@ fn verify_generation_dir(gen_dir: &Path) -> Result<String, String> {
         })?;
     verify_sqlite_file_integrity(&gen_dir.join(AUTHORITY_DB_FILENAME), true)?;
     Ok(digest)
+}
+
+fn fallback_generation(
+    candidates: Vec<PathBuf>,
+    rejections: &mut Vec<String>,
+) -> Result<Option<(PathBuf, String)>, StoreError> {
+    let mut best = None;
+    let mut position = None;
+    for path in candidates {
+        let digest = match verify_generation_dir(&path) {
+            Ok(digest) => digest,
+            Err(reason) => {
+                rejections.push(format!("generation ({}): {reason}", path.display()));
+                continue;
+            }
+        };
+        let next = ledger_position(&path.join(AUTHORITY_DB_FILENAME))?;
+        match (&position, &next) {
+            (Some(old), Some(new)) => {
+                if crate::backup::ensure_monotonic_snapshot(new, old, true).is_ok() {
+                    continue;
+                }
+                crate::backup::ensure_monotonic_snapshot(old, new, false)?;
+            }
+            (_, None) if best.is_some() => continue,
+            _ => {}
+        }
+        best = Some((path, digest));
+        position = next;
+    }
+    Ok(best)
 }
 
 fn verify_legacy_dir(dir: &Path) -> Result<String, String> {
@@ -952,6 +981,39 @@ fn t_f002_m16_current_never_moves_back_within_a_stream() {
         sync_live_snapshot(local.path(), dest.path(), 3).unwrap();
         verify_generation_dir(&dest.path().join(current())).unwrap();
     }
+}
+
+#[test]
+fn t_f002_m37_missing_pointer_keeps_highest_verified_ledger() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let db = Connection::open(source.path().join(AUTHORITY_DB_FILENAME)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE daemon_state(singleton INTEGER, authority_generation TEXT, stream_id TEXT, daemon_epoch INTEGER);
+        INSERT INTO daemon_state VALUES(1,'authority','stream',3);
+        CREATE TABLE events(sequence INTEGER); INSERT INTO events VALUES(20);",
+    )
+    .unwrap();
+    let publish = || sync_live_snapshot(source.path(), dest.path(), 3);
+    let first = publish().unwrap();
+    let pointer = dest.path().join(CURRENT_LINK_NAME);
+    fs::remove_file(&pointer).unwrap();
+    db.execute_batch("UPDATE events SET sequence=19").unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
+    assert!(fs::symlink_metadata(&pointer).is_err());
+    db.execute_batch("UPDATE events SET sequence=21").unwrap();
+    let second = publish().unwrap();
+    fs::remove_file(&pointer).unwrap();
+    // Horloge du premier éditeur en avance sur celle du suivant.
+    let future = dest.path().join("gen-999999999999999-1-000001");
+    fs::rename(first.generation_dir, future).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        hydrate_from_persist_root(dest.path(), local.path()).unwrap(),
+        HydrationOutcome::Restored { source_dir, .. } if source_dir == second.generation_dir
+    ));
+    db.execute_batch("UPDATE events SET sequence=20").unwrap();
+    assert!(matches!(publish(), Err(StoreError::StaleFence { .. })));
 }
 
 // T-F002-010 / T-F018-007 : l’init peut être relancé sur un disque déjà utilisé.

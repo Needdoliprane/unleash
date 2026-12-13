@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "d519a935030caba5f3fc08ff59fa1a76b82833ffdfc25d0c3ad260a373dfdcad",
+  "source_tree_digest": "097d70bac67cd04030d400a1efdef9e8c0487e002425bfc91705899b67a0e588",
   "files": [
     {
       "path": "INDEX.md",
@@ -456,8 +456,8 @@
     },
     {
       "path": "architecture/storage-model.md",
-      "sha256": "6c1e06971b4a006011af3b21b4d48b0e5869b20e379666b5eda48fc79a42bd1a",
-      "bytes": 23909,
+      "sha256": "a6aee059880cec0db74aacc0ceb31857178cdd4840150545c0a461be87bc3dcf",
+      "bytes": 24194,
       "media_type": "text/markdown"
     },
     {

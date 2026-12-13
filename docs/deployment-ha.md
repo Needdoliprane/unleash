@@ -36,6 +36,8 @@ Défini dans [`deploy/k8s/base/deployment.yaml`](../deploy/k8s/base/deployment.y
 
 Après un redémarrage, comparez séparément l’époque et la séquence dans le même flux. Par exemple, la publication de (4, 19) après (3, 20) doit échouer avec `StaleFence` et laisser `current` intact.
 
+En cas de perte du lien `current`, la publication et la restauration comparent les positions des générations vérifiées. Ne déduisez pas leur ordre du seul nom de répertoire. Une divergence de lignée ou deux positions incomparables nécessitent une réconciliation hors ligne.
+
 Lancez `--hydrate-only` avant tout démarrage du daemon sur un disque local réservé à cette instance. Une seconde passe reprend les fichiers identiques et complète les absents. Si une base ou un objet diffère, ou si un fichier SQLite annexe subsiste, conservez le disque et rapprochez-le du dernier état publié avant de reprendre. L’installation atomique de chaque fichier nécessite les liens physiques sur le disque local.
 
 ```sh

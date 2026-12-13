@@ -108,6 +108,8 @@ L'outbox transporte au moins une fois ; une inbox déduplique chaque consommateu
 
 Dans une même lignée et un même flux, une publication ne peut diminuer ni l’époque du daemon ni la dernière séquence d’événement. Une époque supérieure ne compense jamais la perte d’événements. La synchronisation périodique peut republier une position inchangée.
 
+En l’absence de `current` ou si l’empreinte de sa cible est invalide, l’hydratation et la publication prennent la même génération intègre de repli. La position du ledger prime sur la date du répertoire. Des lignées ou positions incomparables imposent une réconciliation.
+
 L’hydratation initiale conserve les fichiers locaux. Elle accepte une copie identique sans journal SQLite adjacent, complète les fichiers absents et refuse toute divergence. Un WAL, un SHM ou un journal de transaction local impose une réconciliation préalable.
 
 Le backup associe snapshot SQLite, schema_version, build/source SQLite, authority_generation, stream_id, high-water mark, receipts/tombstones, ledger d'actions/dispatchs/budgets, hashes des objets inclus et état des références Git. Les worktrees peuvent être sauvegardés séparément selon la politique projet ; le manifeste indique précisément ce qui est couvert. Une base seule n'est pas présentée comme sauvegarde complète du code non committé.
